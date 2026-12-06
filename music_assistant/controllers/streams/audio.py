@@ -1250,7 +1250,7 @@ class StreamsAudio:
         channel_value = (
             SPEAKER_CHANNEL_OUTPUT.get(channel, "stereo")
             if channel is not None
-            else self._get_output_channels(player, protocol_id)
+            else self.get_output_channels(player, protocol_id)
         )
         source_channel = None
         channel_mix = ""
@@ -1360,6 +1360,30 @@ class StreamsAudio:
             media_type,
             source_bit_depth,
         )
+
+    def get_output_channels(self, player: PlayerProtocol | None, protocol_id: str) -> str:
+        """
+        Return the configured output channels for the rendering protocol.
+
+        A protocol that rides on another one (such as a Sendspin bridge on an AirPlay
+        output) plays the value stored on the protocol it rides on; any other protocol
+        plays the value stored on itself (the protocol section of the config UI). Else
+        the value stored on the own protocol of its player (the native section) applies,
+        else stereo.
+
+        :param player: The protocol that renders the audio, if it is attached.
+        :param protocol_id: The id of the protocol that renders the audio.
+        """
+        own = player.player.own_protocol if player and player.player else None
+        fallback = (
+            self.mass.config.get_protocol_value(own.protocol_id, CONF_OUTPUT_CHANNELS, "stereo")
+            if own
+            else "stereo"
+        )
+        source_id = protocol_id
+        if player:
+            source_id = player.underlying_protocol_id or player.protocol_id
+        return self.mass.config.get_protocol_value(source_id, CONF_OUTPUT_CHANNELS, fallback)
 
     def item_output_format(
         self, output_codec: ContentType, player: PlayerProtocol, streamdetails: StreamDetails
@@ -5295,7 +5319,7 @@ class StreamsAudio:
         if output_format_str == "pcm":
             content_type = ContentType.from_bit_depth(output_bit_depth)
 
-        output_channels_str = self._get_output_channels(player, player.protocol_id)
+        output_channels_str = self.get_output_channels(player, player.protocol_id)
         fmt = AudioFormat(
             content_type=content_type,
             sample_rate=output_sample_rate,
@@ -5304,30 +5328,6 @@ class StreamsAudio:
         )
         fmt.bit_rate = get_bit_rate(fmt)
         return fmt
-
-    def _get_output_channels(self, player: PlayerProtocol | None, protocol_id: str) -> str:
-        """
-        Return the configured output channels for the rendering protocol.
-
-        A protocol that rides on another one (such as a Sendspin bridge on an AirPlay
-        output) plays the value stored on the protocol it rides on; any other protocol
-        plays the value stored on itself (the protocol section of the config UI). Else
-        the value stored on the own protocol of its player (the native section) applies,
-        else stereo.
-
-        :param player: The protocol that renders the audio, if it is attached.
-        :param protocol_id: The id of the protocol that renders the audio.
-        """
-        own = player.player.own_protocol if player and player.player else None
-        fallback = (
-            self.mass.config.get_protocol_value(own.protocol_id, CONF_OUTPUT_CHANNELS, "stereo")
-            if own
-            else "stereo"
-        )
-        source_id = protocol_id
-        if player:
-            source_id = player.underlying_protocol_id or player.protocol_id
-        return self.mass.config.get_protocol_value(source_id, CONF_OUTPUT_CHANNELS, fallback)
 
     def _get_crossover_params(
         self, protocol_id: str, audio_format: AudioFormat, *, subwoofer: bool
