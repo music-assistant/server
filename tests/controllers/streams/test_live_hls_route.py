@@ -609,7 +609,7 @@ async def test_a_track_as_a_live_stream_is_mixed_as_its_queue_asks(
     mixed_stream = rig.ctrl.audio.get_queue_item_stream_with_smartfade
     mixed_stream.side_effect = rig._item_stream
 
-    _body(await _fetch_item(rig, "index.m3u8"))
+    answered_body(await _fetch_item(rig, "index.m3u8"))
     await _played(rig, _fetch_item, 1)
 
     assert mixed_stream.call_args.kwargs["crossfade_mode"] == mode
@@ -629,7 +629,7 @@ async def test_a_radio_station_as_a_live_stream_goes_out_mixed_with_the_overlay(
     overlay_mix = rig.ctrl.audio.get_overlay_mixed_stream
     overlay_mix.side_effect = lambda _queue, audio, _pcm_format: audio
 
-    _body(await _fetch_item(rig, "index.m3u8"))
+    answered_body(await _fetch_item(rig, "index.m3u8"))
     await _played(rig, _fetch_item, 1)
 
     overlay_mix.assert_called_once_with(rig.rig.queue_data.queue, ANY, PCM_16)
