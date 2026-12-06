@@ -306,9 +306,6 @@ AIRPLAY_LATE_JOIN_RING_MAX_BYTES: Final[int] = 6 * 1024 * 1024
 # is away for longer announces itself on the network once it is back, which is what
 # a member of a group player waits for after the last delay.
 AIRPLAY_REJOIN_ATTEMPT_DELAYS: Final[tuple[int, ...]] = (5, 15, 30, 60, 120)
-AIRPLAY_SOLO_RESUME_GUARD_SECONDS: Final[float] = 30.0
-AIRPLAY_SOLO_RESUME_LIMIT: Final[int] = 3
-AIRPLAY_SOLO_RESUME_WINDOW_SECONDS: Final[float] = 600.0
 # Seconds before the one re-add of the Apple TV of a set that left the session of its
 # speakers: a session opened 5 s after the Apple TV reset one stayed up (measured).
 AIRPLAY_SILENT_MEMBER_REJOIN_DELAY: Final[int] = 5

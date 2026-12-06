@@ -1768,7 +1768,9 @@ class AirPlayStream:
                         return
                     if self.handle_stream_loss():
                         return
-                self._set_idle_and_maybe_resume()
+                player.set_state_from_stream(state=PlaybackState.IDLE, elapsed_time=0, stream=self)
+                if not self.ended_cleanly:
+                    self._restart_lost_queue()
             finally:
                 if self._input_ended:
                     # the binary reports eof only once its drain is done, yet keeps the
@@ -1778,22 +1780,36 @@ class AirPlayStream:
                 else:
                     await self.commands_pipe.remove()
 
-    def _set_idle_and_maybe_resume(self) -> None:
-        """Transition the player to IDLE and schedule bounded resume for solo queue drops."""
-        solo_resume_queue_id: str | None = None
-        if (
-            self.session is not None
-            and not self.ended_cleanly
-            and not self._receiver_closed
-            and not self.superseded
-            and not self.prevent_playback
+    def _restart_lost_queue(self) -> None:
+        """Ask the queue of a solo player that lost its stream to restart where it plays now."""
+        player = self.player
+        media = self.session.media if self.session else None
+        if self._receiver_closed or self.prevent_playback:
+            reason = "another sender or source took the device over"
+        elif (
+            media is None
+            or not media.queue_session_id
+            or player.player is None
+            or media.source_id != player.player.player_id
         ):
-            solo_resume_queue_id = self.player.get_resumable_solo_queue_id(
-                expected_state=PlaybackState.PLAYING
+            # the stream of a group plays the queue of the group or its leader, which the
+            # group re-join covers; a Sendspin bridge stream has no session
+            reason = "it did not play the queue of this player"
+        elif self.mass.player_queues.restart_lost_flow_stream(
+            media.source_id, media.queue_session_id
+        ):
+            player.logger.debug(
+                "Requested a restart of the queue of %s after its stream was lost",
+                player.display_name,
             )
-        self.player.set_state_from_stream(state=PlaybackState.IDLE, elapsed_time=0, stream=self)
-        if solo_resume_queue_id is not None:
-            self.player.schedule_solo_resume(solo_resume_queue_id)
+            return
+        else:
+            reason = "the queue was halted, moved on, played out or restarted too often"
+        player.logger.debug(
+            "Not restarting the queue of %s after its stream was lost: %s",
+            player.display_name,
+            reason,
+        )
 
     def _handle_status_line(self, line: str) -> bool:  # noqa: C901, PLR0912, PLR0915
         """Dispatch one cliairplay status line; True ends the stderr loop."""
