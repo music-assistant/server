@@ -36,6 +36,7 @@ from music_assistant.providers.lrclib import DEFAULT_API_URL as LRCLIB_API_URL
 from music_assistant.providers.phishin.constants import API_BASE_URL as PHISHIN_API_URL
 from music_assistant.providers.spotify.session import API_URL as SPOTIFY_API_URL
 from music_assistant.providers.theaudiodb import API_BASE_URL as THEAUDIODB_API_URL
+from music_assistant.providers.tunein import API_URL as TUNEIN_API_URL
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -71,6 +72,14 @@ SPOTIFY_PARAMS = {"market": "NL", "country": "NL"}
 # a mirror the radios library may pick by DNS, and a station's UUID
 RADIOBROWSER_MIRROR = "de1.api.radio-browser.info"
 STATION_UUID = "96062a7b-0601-11e8-ae97-52543be04c81"
+# the parameters the TuneIn provider adds to each of its requests, and a TuneIn station
+TUNEIN_PARAMS = {"formats": "ogg,aac,wma,mp3,hls", "partnerId": "1", "render": "json"}
+TUNEIN_STATION = "s34682"
+# the bot cookie on TuneIn's answers, as Cloudflare sets it in front of opml.radiotime.com
+TUNEIN_BOT_COOKIE = (
+    "__cf_bm=a1.b2-1765000000-1.0.1.1-c3; HttpOnly; SameSite=None; Partitioned; Secure; "
+    "Path=/; Domain=radiotime.com; Max-Age=1800"
+)
 
 
 class _Matched(Exception):
@@ -467,6 +476,93 @@ async def test_radiobrowser_click_counter_and_streams_stay_direct() -> None:
         await _radiobrowser_route_of(lambda radios: radios.station_click(uuid=STATION_UUID)) is None
     )
     assert await _route_of("https://icecast.omroep.nl/radio1-bb-mp3") is None
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "params"),
+    [
+        ("Search.ashx", {"query": "jazz"}),
+        ("Describe.ashx", {"c": "composite", "detail": "listing", "id": TUNEIN_STATION}),
+    ],
+)
+async def test_tunein_search_and_station_details_are_routed(
+    endpoint: str, params: dict[str, str]
+) -> None:
+    """A search and the details of a station go through the proxy, unless asked for a user."""
+    url = f"{TUNEIN_API_URL}/{endpoint}"
+    route = await _route_of(url, params=params | TUNEIN_PARAMS)
+    assert route is not None
+    assert route.key == "tunein"
+    assert await _route_of(url, params=params | TUNEIN_PARAMS | {"username": "someone"}) is None
+
+
+@pytest.mark.parametrize(
+    ("url", "params"),
+    [
+        # the root menu, as the provider asks for it
+        (f"{TUNEIN_API_URL}/Browse.ashx", TUNEIN_PARAMS),
+        # the local stations and a genre page with its local ones, which TuneIn picks by the
+        # caller's address, at the links of its root menu
+        (
+            "http://opml.radiotime.com/Browse.ashx?c=local&formats=ogg,aac,wma,mp3,hls&partnerId=1",
+            {"render": "json"},
+        ),
+        (
+            "http://opml.radiotime.com/Browse.ashx?id=g11&filter=s&formats=ogg,aac,wma,mp3,hls",
+            {"render": "json"},
+        ),
+        # the stream addresses of a station
+        (f"{TUNEIN_API_URL}/Tune.ashx", {"id": TUNEIN_STATION} | TUNEIN_PARAMS),
+        # the user's favourites
+        (f"{TUNEIN_API_URL}/Browse.ashx", {"c": "presets", "username": "someone"} | TUNEIN_PARAMS),
+    ],
+)
+async def test_tunein_browse_streams_and_favourites_stay_direct(
+    url: str, params: dict[str, str]
+) -> None:
+    """The browse menus, the stream addresses of a station and the favourites stay direct."""
+    assert await _route_of(url, params=params) is None
+
+
+@pytest.mark.parametrize(
+    ("cookie", "routed"),
+    [
+        ("__cf_bm=a1.b2-1765000000", True),
+        ("__cf_bm=a1; _cfuvid=b2; cf_clearance=c3", True),
+        ("__cf_bm=a1; session=user", False),
+        ("session=user", False),
+        # cookie names match exactly
+        ("__CF_BM=a1", False),
+        ("__cf_bm_session=a1", False),
+    ],
+)
+async def test_only_cloudflare_bot_cookies_are_no_login(cookie: str, routed: bool) -> None:
+    """A request with only Cloudflare's bot cookies is routed; any other cookie keeps it direct."""
+    async with aiohttp.ClientSession(middlewares=(_raise_matched_by((ROUTE,)),)) as session:
+        with pytest.raises(_Matched) as matched:
+            await session.get("https://api.example.org/v2/x", headers={hdrs.COOKIE: cookie})
+    assert (matched.value.route is ROUTE) is routed
+
+
+async def test_tunein_search_with_the_bot_cookie_of_an_earlier_answer_is_routed() -> None:
+    """A search is routed with the bot cookie an earlier answer of TuneIn left in the jar."""
+    cookies: list[str] = []
+
+    async def raise_matched(req: ClientRequest, _handler: ClientHandlerType) -> ClientResponse:
+        cookies.extend(req.headers.getall(hdrs.COOKIE, ()))
+        raise _Matched(match_route(ROUTES, req))
+
+    async with aiohttp.ClientSession(middlewares=(raise_matched,)) as session:
+        session.cookie_jar.update_cookies_from_headers(
+            [TUNEIN_BOT_COOKIE], URL(f"{TUNEIN_API_URL}/Tune.ashx")
+        )
+        with pytest.raises(_Matched) as matched:
+            await session.get(
+                f"{TUNEIN_API_URL}/Search.ashx", params={"query": "jazz"} | TUNEIN_PARAMS
+            )
+    assert cookies == ["__cf_bm=a1.b2-1765000000-1.0.1.1-c3"]
+    assert matched.value.route is not None
+    assert matched.value.route.key == "tunein"
 
 
 def test_url_keeps_path_and_query_byte_for_byte() -> None:

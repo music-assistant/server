@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from music_assistant.models import ProviderInstanceType
 
 
+API_URL = "https://opml.radiotime.com"
 CACHE_CATEGORY_STREAMS = 1
 CACHE_CATEGORY_BROWSE_MAP = 2
 
@@ -558,7 +559,7 @@ class TuneInProvider(MusicProvider):
         if endpoint.startswith("http"):
             url = endpoint
         else:
-            url = f"https://opml.radiotime.com/{endpoint}"
+            url = f"{API_URL}/{endpoint}"
             kwargs["formats"] = "ogg,aac,wma,mp3,hls"
             kwargs["partnerId"] = "1"
             kwargs["render"] = "json"
