@@ -321,7 +321,6 @@ async def test_internet_archive_file_stays_direct(url: str) -> None:
     [
         ("shows/1997-11-22", {}),
         ("shows", {"audio_status": "complete_or_partial", "sort": "date:desc", "per_page": 100}),
-        ("shows/random", {}),
         ("search/Tweezer", {"audio_status": "complete_or_partial"}),
         ("tracks", {"song_slug": "tweezer", "per_page": 50, "sort": "likes_count:desc"}),
         ("years", {}),
@@ -330,6 +329,14 @@ async def test_internet_archive_file_stays_direct(url: str) -> None:
 async def test_phishin_api_request_is_routed(endpoint: str, params: dict[str, Any]) -> None:
     """A request to Phish.in's API goes through the proxy."""
     route = await _route_of(f"{PHISHIN_API_URL}/{endpoint}", params=params)
+    assert route is not None
+    assert route.key == "phishin"
+
+
+async def test_phishin_random_show_stays_direct() -> None:
+    """The random show, a different one on every call, stays direct; a show by date is routed."""
+    assert await _route_of(f"{PHISHIN_API_URL}/shows/random") is None
+    route = await _route_of(f"{PHISHIN_API_URL}/shows/1997-11-22")
     assert route is not None
     assert route.key == "phishin"
 

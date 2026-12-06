@@ -66,6 +66,16 @@ async def test_search_with_an_encoded_character_goes_direct(
     assert len(rig.proxy.requests) == 1
 
 
+async def test_random_show_goes_direct(phishin: Rig) -> None:
+    """The random show of the browse folder, a different one on every call, goes directly."""
+    rig = phishin
+    await _make_provider(rig.mass.http_session).browse("phishin://random")
+    [direct] = rig.provider.requests
+    assert direct.raw_path == "/api/v2/shows/random"
+    assert rig.proxy.requests == []
+    assert rig.counters() == {}
+
+
 async def test_used_up_budget_sends_user_requests_directly(phishin: Rig) -> None:
     """A used-up budget sends a user's search directly, as it spends no key."""
     rig = phishin
