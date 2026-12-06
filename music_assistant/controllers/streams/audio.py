@@ -1655,7 +1655,6 @@ class StreamsAudio:
                 async for chunk in source_pcm:
                     yield chunk
             return
-        filter_params: list[str] = []
 
         logger = self.logger.getChild("queue_item_stream")
 
@@ -1748,65 +1747,9 @@ class StreamsAudio:
                 return
             streamdetails = queue_item.streamdetails
             assert streamdetails  # for type checking
-            if (
-                streamdetails.queue_id
-                and streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC
-            ):
-                # a measurement may have finished ahead in the buffer while it got ready
-                streamdetails.volume_normalization_mode = self._resolve_normalization_mode(
-                    streamdetails, streamdetails.queue_id
-                )
-
-            # handle volume normalization
-            gain_correct: float | None = None
-            gain_stage: GainStage | None = None
-            if streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC:
-                if (item_gain := self.item_gains.get(streamdetails)) is None:
-                    start_gain = await self._estimate_start_gain(
-                        queue_item, streamdetails, loudness_estimate
-                    )
-                    item_gain = self.item_gains.get_or_create(streamdetails, start_gain)
-                if GainStage.supports(audio_buffer.pcm_format):
-                    if audio_buffer.mode == BufferMode.ROLLING:
-                        item_gain.follow_rolling_buffer(audio_buffer)
-                    await GainStage.load()
-                    gain_stage = GainStage(
-                        item_gain,
-                        audio_buffer.pcm_format,
-                        partial(self._correct_item_gain, streamdetails, item_gain),
-                    )
-                gain_correct = round(item_gain.gain_at(seek_position_ms / 1000), 2)
-                if gain_stage is None:
-                    filter_params.append(f"volume={gain_correct}dB")
-            elif streamdetails.volume_normalization_mode == VolumeNormalizationMode.FIXED_GAIN:
-                gain_correct = self._fixed_normalization_gain(streamdetails)
-                filter_params.append(f"volume={gain_correct}dB")
-            elif (
-                streamdetails.volume_normalization_mode == VolumeNormalizationMode.MEASUREMENT_ONLY
-            ):
-                target_loudness = (
-                    float(streamdetails.target_loudness)
-                    if streamdetails.target_loudness is not None
-                    else 0.0
-                )
-                if streamdetails.prefer_album_loudness and streamdetails.loudness_album is not None:
-                    gain_correct = target_loudness - float(streamdetails.loudness_album)
-                elif streamdetails.loudness is not None:
-                    gain_correct = target_loudness - float(streamdetails.loudness)
-                else:
-                    gain_correct = 0.0
-                gain_correct = round(gain_correct, 2)
-                filter_params.append(f"volume={gain_correct}dB")
-            streamdetails.volume_normalization_gain_correct = gain_correct
-            # a positive gain can push peaks past full scale, and the gain of a stage can still
-            # be corrected upwards; a player's DSP chain owns its limiting
-            if (
-                gain_stage is not None or (gain_correct is not None and gain_correct > 0)
-            ) and not self._is_dsp_active_for_queue(streamdetails.queue_id):
-                filter_params.append(
-                    f"alimiter=limit={NORMALIZATION_LIMITER_CEILING_DB}dB"
-                    ":level=false:asc=true:latency=true"
-                )
+            filter_params, gain_stage, gain_correct = await self._prepare_volume_normalization(
+                queue_item, streamdetails, audio_buffer, seek_position_ms, loudness_estimate
+            )
 
             # handle playback speed
             if playback_speed != 1.0:
@@ -3554,6 +3497,89 @@ class StreamsAudio:
         if provider is None or provider.type != ProviderType.MUSIC:
             return None
         return cast("MusicProvider", provider)
+
+    async def _prepare_volume_normalization(
+        self,
+        queue_item: QueueItem,
+        streamdetails: StreamDetails,
+        audio_buffer: AudioBuffer,
+        seek_position_ms: int,
+        loudness_estimate: tuple[StreamDetails, asyncio.Task[RelatedLoudness | None]] | None,
+    ) -> tuple[list[str], GainStage | None, float | None]:
+        """
+        Prepare the volume normalization of a queue item stream whose buffer is ready.
+
+        Sets the normalization mode and gain correction of the stream details to what the
+        stream applies.
+
+        :param queue_item: The queue item to stream.
+        :param streamdetails: The stream details the buffer was prepared for.
+        :param audio_buffer: The buffer the stream reads from.
+        :param seek_position_ms: The position the stream starts at, in milliseconds.
+        :param loudness_estimate: The lookup of the item's related loudness, if one was
+            started, with the stream details it was started for.
+        :return: The filter params that apply the gain and its limiter, the gain stage that
+            applies the gain instead of a filter, and the gain correction in dB.
+        """
+        filter_params: list[str] = []
+        if (
+            streamdetails.queue_id
+            and streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC
+        ):
+            # a measurement may have finished ahead in the buffer while it got ready
+            streamdetails.volume_normalization_mode = self._resolve_normalization_mode(
+                streamdetails, streamdetails.queue_id
+            )
+
+        # handle volume normalization
+        gain_correct: float | None = None
+        gain_stage: GainStage | None = None
+        if streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC:
+            if (item_gain := self.item_gains.get(streamdetails)) is None:
+                start_gain = await self._estimate_start_gain(
+                    queue_item, streamdetails, loudness_estimate
+                )
+                item_gain = self.item_gains.get_or_create(streamdetails, start_gain)
+            if GainStage.supports(audio_buffer.pcm_format):
+                if audio_buffer.mode == BufferMode.ROLLING:
+                    item_gain.follow_rolling_buffer(audio_buffer)
+                await GainStage.load()
+                gain_stage = GainStage(
+                    item_gain,
+                    audio_buffer.pcm_format,
+                    partial(self._correct_item_gain, streamdetails, item_gain),
+                )
+            gain_correct = round(item_gain.gain_at(seek_position_ms / 1000), 2)
+            if gain_stage is None:
+                filter_params.append(f"volume={gain_correct}dB")
+        elif streamdetails.volume_normalization_mode == VolumeNormalizationMode.FIXED_GAIN:
+            gain_correct = self._fixed_normalization_gain(streamdetails)
+            filter_params.append(f"volume={gain_correct}dB")
+        elif streamdetails.volume_normalization_mode == VolumeNormalizationMode.MEASUREMENT_ONLY:
+            target_loudness = (
+                float(streamdetails.target_loudness)
+                if streamdetails.target_loudness is not None
+                else 0.0
+            )
+            if streamdetails.prefer_album_loudness and streamdetails.loudness_album is not None:
+                gain_correct = target_loudness - float(streamdetails.loudness_album)
+            elif streamdetails.loudness is not None:
+                gain_correct = target_loudness - float(streamdetails.loudness)
+            else:
+                gain_correct = 0.0
+            gain_correct = round(gain_correct, 2)
+            filter_params.append(f"volume={gain_correct}dB")
+        streamdetails.volume_normalization_gain_correct = gain_correct
+        # a positive gain can push peaks past full scale, and the gain of a stage can still
+        # be corrected upwards; a player's DSP chain owns its limiting
+        if (
+            gain_stage is not None or (gain_correct is not None and gain_correct > 0)
+        ) and not self._is_dsp_active_for_queue(streamdetails.queue_id):
+            filter_params.append(
+                f"alimiter=limit={NORMALIZATION_LIMITER_CEILING_DB}dB"
+                ":level=false:asc=true:latency=true"
+            )
+        return filter_params, gain_stage, gain_correct
 
     def _resolve_normalization_mode(
         self, streamdetails: StreamDetails, queue_id: str

@@ -52,8 +52,8 @@ lyricsgenius==3.12.2
 markdownify==1.2.3
 mashumaro==3.22
 modern_colorthief==0.3.0
-music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.391/music_assistant_frontend-2.17.391-py3-none-any.whl#sha256=9a54568c53ff35780f7b18565bcacc04773a7f27692621e1b9a2a897a2b68da7
-music-assistant-models==1.1.258
+music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.392/music_assistant_frontend-2.17.392-py3-none-any.whl#sha256=24d1996faeb11f0bfca55f140475972804e7741ebc2b546c685e528685ddd2e4
+music-assistant-models==1.1.259
 mutagen==1.48.1
 niconico.py-ma==3.0.0
 nnAudio==0.3.4
