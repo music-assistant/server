@@ -1234,7 +1234,7 @@ class StreamsController(CoreController):
         self._live_hls_streams.release(queue_id, current_session_id)
 
     @_log_not_found
-    async def serve_queue_item_stream(self, request: web.Request) -> web.StreamResponse:  # noqa: PLR0915
+    async def serve_queue_item_stream(self, request: web.Request) -> web.StreamResponse:
         """Stream single queueitem audio to a player."""
         self._log_request(request)
         # what a stream request asks of a provider is playback
@@ -1341,14 +1341,6 @@ class StreamsController(CoreController):
                         err,
                     )
                     raise web.HTTPNotFound(reason=str(err))
-                except MediaNotFoundError as err:
-                    self.logger.info(
-                        "AudioSource %s is not available for player %s: %s",
-                        audio_source_id,
-                        player_id,
-                        err,
-                    )
-                    raise web.HTTPNotFound(reason=str(err)) from err
             await self._ensure_item_streamdetails(request, queue_item)
             if request.method == "GET" and queue_item.media_type == MediaType.PODCAST_EPISODE:
                 await self._wait_for_source_length(request, player, queue_item)

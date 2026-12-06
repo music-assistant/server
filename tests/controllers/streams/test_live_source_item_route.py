@@ -407,25 +407,6 @@ async def test_a_source_that_refuses_gets_a_404_and_is_unselected(
     rig.assert_unselected_with_its_token()
 
 
-async def test_a_source_its_plugin_reports_gone_gets_a_404_and_is_unselected(
-    source_rig: _SourceRig,
-) -> None:
-    """A source that is not there is answered not found, logged once, and still unselected."""
-    rig = source_rig
-    gone = MediaNotFoundError("source is not connected")
-    rig.provider.on_source_selected.side_effect = gone
-
-    with pytest.raises(web.HTTPNotFound) as refusal:
-        await rig.fetch()
-
-    assert refusal.value.reason == "source is not connected"
-    assert rig.events == ["claim item", "end claim", "unselect"]
-    rig.assert_unselected_with_its_token()
-    rig.ctrl.logger.info.assert_called_once_with(
-        "AudioSource %s is not available for player %s: %s", SOURCE_ID, PLAYER_ID, gone
-    )
-
-
 async def test_a_plugin_that_fails_while_it_selects_is_unselected_and_its_error_kept(
     source_rig: _SourceRig,
 ) -> None:
