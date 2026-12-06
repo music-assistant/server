@@ -1222,7 +1222,7 @@ class StreamsController(CoreController):
         """
         return self._delivery_choice(queue_id, queue_item_id) in (Delivery.FILE, Delivery.HLS)
 
-    def release_file_streams(self, queue_id: str, current_session_id: str | None) -> None:
+    def release_queue_streams(self, queue_id: str, current_session_id: str | None) -> None:
         """
         Release the files, HLS streams and live HLS streams of a queue in past sessions.
 
@@ -2998,7 +2998,7 @@ class StreamsController(CoreController):
         session_id = request.match_info["session_id"]
         # kept under the id the url names: the protocol that renders it can change in between
         url_player_id = request.match_info["player_id"]
-        key = _file_key(request, queue_item)
+        key = _queue_item_key(request, queue_item)
         file = self._file_streams.get(url_player_id, key)
         if file is not None and file.output_format.content_type != plan.output_format.content_type:
             # a url names the codec of its file: the item was fetched in another one before,
@@ -3373,7 +3373,7 @@ class StreamsController(CoreController):
             return await self._serve_live_item(request, queue, queue_item, player, plan)
         # kept under the id the url names: the protocol that renders it can change in between
         url_player_id = request.match_info["player_id"]
-        key = _file_key(request, queue_item)
+        key = _queue_item_key(request, queue_item)
         if (hls := self._hls_streams.get(url_player_id, key)) is None:
             frames, mix = self._declared_length(
                 request,
@@ -3544,7 +3544,7 @@ class StreamsController(CoreController):
         assert queue_item.streamdetails is not None
         # kept under the id the url names: the protocol that renders it can change in between
         url_player_id = request.match_info["player_id"]
-        key = _file_key(request, queue_item)
+        key = _queue_item_key(request, queue_item)
         live = self._live_hls_streams.get(url_player_id, key)
         starts = request.method == "GET" and request.match_info["hls_part"] == PLAYLIST_NAME
         if starts and (live is None or live.played_out):
@@ -4961,7 +4961,10 @@ class StreamsController(CoreController):
         """
         assert queue_item.streamdetails is not None
         if "hls_part" in request.match_info:
-            url_player_id, key = request.match_info["player_id"], _file_key(request, queue_item)
+            url_player_id, key = (
+                request.match_info["player_id"],
+                _queue_item_key(request, queue_item),
+            )
             declares_length = (
                 self._hls_streams.get(url_player_id, key) is None
                 and self._live_hls_streams.get(url_player_id, key) is None
@@ -5284,7 +5287,7 @@ async def _serve_audio_source_item_head(
     return resp
 
 
-def _file_key(request: web.Request, queue_item: QueueItem) -> KeptStreamKey:
+def _queue_item_key(request: web.Request, queue_item: QueueItem) -> KeptStreamKey:
     """
     Return what makes the file or HLS stream a request for a queue item asks for.
 
