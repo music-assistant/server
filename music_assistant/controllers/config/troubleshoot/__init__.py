@@ -37,6 +37,7 @@ from music_assistant.controllers.config.troubleshoot.player import (
     run_player_troubleshooter,
 )
 from music_assistant.controllers.config.troubleshoot.provider import run_provider_troubleshooter
+from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ProviderConfig
@@ -154,6 +155,7 @@ async def _run_player_area(session: SetupSession) -> None:
                     *(
                         ConfigValueOption(value=player.player_id, title=player.name)
                         for player in players
+                        if player.type in PLAYBACK_TARGET_TYPES
                     ),
                     ConfigValueOption(NOT_LISTED),
                 ],
