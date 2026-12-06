@@ -67,13 +67,13 @@ from music_assistant.helpers.compare import (
     TrackMatchConfidence,
     compare_artists,
     compare_media_item,
-    compare_strings,
     compare_track,
     compare_track_evidence,
     compare_track_title,
     get_keep_remasters_apart,
     loose_compare_strings,
     track_durations_agree,
+    tracks_share_title_or_artist,
 )
 from music_assistant.helpers.database import UNSET
 from music_assistant.helpers.external_ids import is_valid_isrc, normalize_external_id
@@ -2085,24 +2085,25 @@ class TracksController(MediaControllerBase[Track]):
         return track
 
     async def _confirm_library_candidate(self, db_item: Track, item: Track | ItemMapping) -> bool:
-        """
-        Return True if a library track is the same track as the one being added.
-
-        A track from the user's own files must also share its title or an artist with the
-        library track, as an id in a file's tags may be wrong or reused.
-        """
+        """Return True if a library track is the same track as the one being added."""
         if not await super()._confirm_library_candidate(db_item, item):
             return False
-        provider = self.mass.get_provider(
-            item.provider, return_unavailable=True, provider_type=MusicProvider
-        )
-        if not isinstance(item, Track) or provider is None or provider.is_streaming_provider:
+        # two library tracks are only compared on a recording id that a lookup found for them
+        if not isinstance(item, Track) or item.provider == "library":
             return True
-        return (
-            compare_track_title(db_item.name, item.name)
-            or compare_strings(db_item.name, item.name, strict=False)
-            or compare_artists(db_item.artists, item.artists, any_match=True)
+        # an id in the tags of a user's own file may be wrong or reused, so a match that
+        # involves such a file also needs the title or an artist to agree
+        instances = {item.provider, *(m.provider_instance for m in db_item.provider_mappings)}
+        if not any(self._serves_own_files(instance) for instance in instances):
+            return True
+        return tracks_share_title_or_artist(db_item, item)
+
+    def _serves_own_files(self, provider_instance: str) -> bool:
+        """Return True if a provider instance serves the user's own files."""
+        provider = self.mass.get_provider(
+            provider_instance, return_unavailable=True, provider_type=MusicProvider
         )
+        return provider is not None and not provider.is_streaming_provider
 
     async def _verify_musicbrainz_mapping(self, db_item: Track, mapping: ProviderMapping) -> bool:
         """Return True if a linked track may be added, checked while remasters are kept apart."""

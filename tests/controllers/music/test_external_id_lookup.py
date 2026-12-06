@@ -17,6 +17,7 @@ from music_assistant.mass import MusicAssistant
 from .helpers import ISRC, create_track
 
 MBID = "b1a9c0e9-d987-4042-ae91-78d6a3267d69"
+ISRC_2 = "GBAYE6300412"
 BARCODE = "0724354283857"
 
 
@@ -98,12 +99,7 @@ def _create_album(
 
 
 def _register_provider(music: MusicController, instance_id: str, streaming: bool) -> None:
-    """
-    Register a music provider instance that tracks in a test come from.
-
-    :param instance_id: Provider instance id.
-    :param streaming: Whether it is a streaming provider (False for the user's own files).
-    """
+    """Register a music provider instance: a streaming one, or one for the user's own files."""
     provider = MagicMock()
     provider.type = ProviderType.MUSIC
     provider.available = True
@@ -121,15 +117,7 @@ def _track_with_id(
     artist_name: str,
     external_id: tuple[ExternalID, str] = (ExternalID.ISRC, ISRC),
 ) -> Track:
-    """
-    Create a provider track by the given artist that carries one external id.
-
-    :param provider_instance: Provider instance the track originates from.
-    :param item_id: Provider-native track identifier.
-    :param name: Track title.
-    :param artist_name: Name of the track artist.
-    :param external_id: The (type, value) external id of the track.
-    """
+    """Create a provider track by the given artist that carries one external id."""
     track = create_track(provider_instance, item_id, name=name)
     track.external_ids = {external_id}
     track.artists[0].name = artist_name
@@ -193,35 +181,88 @@ async def test_files_sharing_only_an_id_stay_apart(
 
 
 @pytest.mark.parametrize(
-    ("library_name", "name", "artist_name"),
+    ("first_instance", "second_instance"),
+    [("filesystem_1", "spotify_1"), ("spotify_1", "filesystem_1")],
+    ids=["file first", "file second"],
+)
+async def test_file_and_streaming_track_sharing_only_an_id_stay_apart(
+    music: MusicController, first_instance: str, second_instance: str
+) -> None:
+    """A file and a streaming track that share only an id are two tracks, in either order."""
+    _register_provider(music, "filesystem_1", streaming=False)
+    _register_provider(music, "spotify_1", streaming=True)
+    await music.tracks.add_item_to_library(
+        _track_with_id(first_instance, "slade", "Merry Xmas Everybody", "Slade")
+    )
+    await music.tracks.add_item_to_library(
+        _track_with_id(second_instance, "mozart", "Requiem", "Wolfgang Amadeus Mozart")
+    )
+
+    assert await _library_artist_names(music) == [["Slade"], ["Wolfgang Amadeus Mozart"]]
+
+
+@pytest.mark.parametrize(
+    ("library_name", "library_artist", "name", "artist_name"),
     [
-        ("So What", "So What", "Alecia Moore"),
-        ("So What", "So What (Radio Edit)", "Alecia Moore"),
-        ("Stupid Girls", "Stupid Girl", "Alecia Moore"),
-        ("So What", "Another Title", "pink"),
-        ("So What", "Another Title", "P!nk"),
+        ("So What", "Pink", "So What", "Alecia Moore"),
+        ("So What", "Pink", "SO WHAT", "Alecia Moore"),
+        ("So What", "Pink", "So What (Radio Edit)", "Alecia Moore"),
+        ("Stupid Girls", "Pink", "Stupid Girl", "Alecia Moore"),
+        ("Stupid Girls", "Pink", "Stupid Girl (Radio Edit)", "Alecia Moore"),
+        ("So What", "Pink", "Another Title", "pink"),
+        ("So What", "Pink", "Another Title", "P!nk"),
+        ("Yesterday", "The Beatles", "Another Title", "The Beatels"),
     ],
     ids=[
         "same title",
-        "same title with version",
-        "title spelled otherwise",
-        "same artist",
-        "artist spelled otherwise",
+        "title in capitals",
+        "title with version",
+        "title with typo",
+        "title with typo and version",
+        "artist in lower case",
+        "artist with punctuation",
+        "artist with typo",
     ],
 )
-async def test_files_sharing_an_id_and_a_title_or_artist_merge(
-    music: MusicController, library_name: str, name: str, artist_name: str
+@pytest.mark.parametrize("second_instance", ["filesystem_1", "spotify_1"])
+async def test_tracks_sharing_an_id_and_a_title_or_artist_merge(
+    music: MusicController,
+    library_name: str,
+    library_artist: str,
+    name: str,
+    artist_name: str,
+    second_instance: str,
 ) -> None:
-    """A file that shares an id and its title or an artist with a library track merges."""
+    """A file's library track takes in a track that shares an id and its title or an artist."""
     _register_provider(music, "filesystem_1", streaming=False)
+    _register_provider(music, "spotify_1", streaming=True)
     first = await music.tracks.add_item_to_library(
-        _track_with_id("filesystem_1", "first.mp3", library_name, "Pink")
+        _track_with_id("filesystem_1", "first.mp3", library_name, library_artist)
     )
     second = await music.tracks.add_item_to_library(
-        _track_with_id("filesystem_1", "second.mp3", name, artist_name)
+        _track_with_id(second_instance, "second", name, artist_name)
     )
 
     assert second.item_id == first.item_id
+    assert await music.database.get_count(music.tracks.db_table) == 1
+
+
+async def test_files_a_lookup_found_to_be_one_recording_merge(music: MusicController) -> None:
+    """Two files that a lookup identified as one recording merge, whatever their names."""
+    _register_provider(music, "filesystem_1", streaming=False)
+    await music.tracks.add_item_to_library(
+        _track_with_id("filesystem_1", "track01.mp3", "track01", "[unknown]")
+    )
+    await music.tracks.add_item_to_library(
+        _track_with_id(
+            "filesystem_1", "slade.mp3", "Merry Xmas Everybody", "Slade", (ExternalID.ISRC, ISRC_2)
+        )
+    )
+    assert await music.database.get_count(music.tracks.db_table) == 2
+
+    await music.tracks.set_identifiers("track01.mp3", "filesystem_1", mbid=MBID)
+    await music.tracks.set_identifiers("slade.mp3", "filesystem_1", mbid=MBID)
+
     assert await music.database.get_count(music.tracks.db_table) == 1
 
 
