@@ -25,8 +25,15 @@ from music_assistant.controllers.provider_proxy.routes import (
 from music_assistant.helpers.throttle_retry import ThrottlerManager
 from music_assistant.providers.apple_music.api_client import AppleMusicAPIClient
 from music_assistant.providers.apple_music.live_radio import LIVE_RADIO_FILTER
+from music_assistant.providers.internet_archive.constants import (
+    IA_DOWNLOAD_URL,
+    IA_METADATA_URL,
+    IA_SEARCH_URL,
+    IA_SERVE_URL,
+)
 from music_assistant.providers.lastfm_recommendations.api_client import LastFMAPIClient
 from music_assistant.providers.lrclib import DEFAULT_API_URL as LRCLIB_API_URL
+from music_assistant.providers.phishin.constants import API_BASE_URL as PHISHIN_API_URL
 from music_assistant.providers.spotify.session import API_URL as SPOTIFY_API_URL
 from music_assistant.providers.theaudiodb import API_BASE_URL as THEAUDIODB_API_URL
 
@@ -55,6 +62,9 @@ RELEASE_GROUP_MBID = "aa997ea0-2936-40bd-884d-3af8a0e064dc"
 RECORDING_MBID = "e0f2fd52-c48d-4e2d-a8e0-c2bf5c2c6e8a"
 THEAUDIODB_KEY = {"X-API-KEY": "app-key"}
 APPLE_CATALOG_URL = "https://api.music.apple.com/v1/catalog/us"
+# an Internet Archive item and one of its audio files
+IA_IDENTIFIER = "art_of_war_librivox"
+IA_FILE = "art_of_war_01-02_sun_tzu.mp3"
 # a Spotify request as the provider sends it, with the user's login
 SPOTIFY_LOGIN = {"Authorization": "Bearer user-token"}
 SPOTIFY_PARAMS = {"market": "NL", "country": "NL"}
@@ -266,6 +276,74 @@ async def test_apple_music_playback_and_token_check_stay_direct(method: str, url
     """Playback, license and HLS requests and the developer token check stay direct."""
     headers = {"Authorization": "Bearer app-token"}
     assert await _route_of(url, method=method, headers=headers) is None
+
+
+@pytest.mark.parametrize(
+    ("url", "params"),
+    [
+        (
+            IA_SEARCH_URL,
+            {
+                "output": "json",
+                "rows": 16,
+                "page": 1,
+                "q": "creator:(sun tzu) AND (mediatype:audio OR mediatype:etree)",
+                "sort": "downloads desc",
+            },
+        ),
+        (f"{IA_METADATA_URL}/{IA_IDENTIFIER}", {}),
+    ],
+)
+async def test_internet_archive_search_and_metadata_are_routed(
+    url: str, params: dict[str, Any]
+) -> None:
+    """A search or the metadata of an item goes through the proxy."""
+    route = await _route_of(url, params=params)
+    assert route is not None
+    assert route.key == "archive"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        f"{IA_DOWNLOAD_URL}/{IA_IDENTIFIER}/{IA_FILE}",
+        f"{IA_SERVE_URL}/{IA_IDENTIFIER}/{IA_FILE}",
+        f"{IA_DOWNLOAD_URL}/{IA_IDENTIFIER}/__ia_thumb.jpg",
+    ],
+)
+async def test_internet_archive_file_stays_direct(url: str) -> None:
+    """A file stays direct, also fetched without a Range header, as the provider streams audio."""
+    assert await _route_of(url) is None
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "params"),
+    [
+        ("shows/1997-11-22", {}),
+        ("shows", {"audio_status": "complete_or_partial", "sort": "date:desc", "per_page": 100}),
+        ("search/Tweezer", {"audio_status": "complete_or_partial"}),
+        ("tracks", {"song_slug": "tweezer", "per_page": 50, "sort": "likes_count:desc"}),
+        ("years", {}),
+    ],
+)
+async def test_phishin_api_request_is_routed(endpoint: str, params: dict[str, Any]) -> None:
+    """A request to Phish.in's API goes through the proxy."""
+    route = await _route_of(f"{PHISHIN_API_URL}/{endpoint}", params=params)
+    assert route is not None
+    assert route.key == "phishin"
+
+
+async def test_phishin_random_show_stays_direct() -> None:
+    """The random show, a different one on every call, stays direct; a show by date is routed."""
+    assert await _route_of(f"{PHISHIN_API_URL}/shows/random") is None
+    route = await _route_of(f"{PHISHIN_API_URL}/shows/1997-11-22")
+    assert route is not None
+    assert route.key == "phishin"
+
+
+async def test_phishin_recording_stays_direct() -> None:
+    """A recording, at Phish.in's host outside its API, stays direct."""
+    assert await _route_of("https://phish.in/blob/lqdwh06681xv970zy3b8tjw19g2e.mp3") is None
 
 
 @pytest.mark.parametrize(

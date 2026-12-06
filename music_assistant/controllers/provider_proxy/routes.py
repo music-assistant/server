@@ -35,6 +35,9 @@ class Route:
     subdomains_of: frozenset[str] = frozenset()
     # the paths that go through the proxy; one without a trailing slash matches whole segments
     path_prefixes: tuple[str, ...]
+    # paths below path_prefixes that stay direct, such as an answer that differs on every call;
+    # matched like path_prefixes
+    direct_paths: tuple[str, ...] = ()
     # the app's own key, which the proxy replaces by its own
     app_key_headers: frozenset[str] = frozenset()
     app_key_params: frozenset[str] = frozenset()
@@ -85,6 +88,20 @@ ROUTES: Final[tuple[Route, ...]] = (
         path_prefixes=("/v1/catalog/",),
         app_key_headers=frozenset({"Authorization"}),
         user_credential_headers=frozenset({"Music-User-Token"}),
+    ),
+    Route(
+        key="archive",
+        hosts=frozenset({"archive.org"}),
+        path_prefixes=("/advancedsearch.php", "/metadata/"),
+        direct_spends_shared_key=False,
+    ),
+    Route(
+        key="phishin",
+        hosts=frozenset({"phish.in"}),
+        path_prefixes=("/api/v2/",),
+        # the random show, a different one on every call
+        direct_paths=("/api/v2/shows/random",),
+        direct_spends_shared_key=False,
     ),
     Route(
         key="spotify",
@@ -215,6 +232,8 @@ def _host_matches(route: Route, host: str | None) -> bool:
 def _is_routable(route: Route, req: ClientRequest) -> bool:
     """Return whether a request to one of the route's hosts may go through the proxy."""
     if not any(_path_matches(req.url.raw_path, prefix) for prefix in route.path_prefixes):
+        return False
+    if any(_path_matches(req.url.raw_path, path) for path in route.direct_paths):
         return False
     if any(name in req.headers for name in route.user_credential_headers):
         return False
