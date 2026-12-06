@@ -490,7 +490,7 @@ class StreamFeederMixin(_PlayerQueuesBase):
         self.mass.streams.audio.clear_crossfade_handover(queue_id)
 
         queue_data = self._queue_data.get(queue_id)
-        self.mass.streams.release_file_streams(
+        self.mass.streams.release_queue_streams(
             queue_id, queue_data.session_id if queue_data else None
         )
         queue_items = queue_data.items if queue_data else []

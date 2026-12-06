@@ -186,6 +186,11 @@ ALLOWANCE_RATE: Final[float] = 1.1
 # MP3 encoder needs its first three frames for the same.
 RUN_IN_SECONDS: Final[int] = 1
 
+# Seconds a segment may start ahead of where the player is estimated to play: the start of
+# its playback run plus the time since. A player that reads every listed segment at once
+# keeps the allowance of the stream for a seek. See the usage policy.
+LEAD_CAP_SECONDS: Final[int] = 30
+
 # Every stream goes out at playback speed once it has handed over its head start.
 _PACE: Final[str] = "1.0"
 
