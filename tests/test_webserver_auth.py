@@ -9,7 +9,7 @@ from collections.abc import AsyncGenerator, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from functools import partial
-from sqlite3 import IntegrityError
+from sqlite3 import IntegrityError, OperationalError
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
 
@@ -24,6 +24,7 @@ from music_assistant_models.errors import (
     AuthenticationFailed,
     InsufficientPermissions,
     InvalidDataError,
+    SetupFailedError,
     UserNotFoundError,
 )
 from music_assistant_models.translations import TRANSLATION_RESOLVER
@@ -38,6 +39,7 @@ from music_assistant.constants import (
 from music_assistant.controllers.config import ConfigController
 from music_assistant.controllers.translations import TranslationController
 from music_assistant.controllers.webserver.auth import (
+    DB_SCHEMA_VERSION,
     JOIN_CODE_GLOBAL_FAILURE_CEILING,
     JOIN_CODE_GLOBAL_RATE_LIMIT_KEY,
     JOIN_CODE_LENGTH,
@@ -173,6 +175,76 @@ async def test_has_users_initially_empty(auth_manager: AuthenticationManager) ->
     """
     has_users = auth_manager.has_users
     assert has_users is False
+
+
+async def test_setup_database_stops_when_the_schema_version_can_not_be_read(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """
+    Test that a failing read of the stored schema version stops the setup and keeps the users.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    user = await auth_manager.create_user(username="keepme")
+
+    with (
+        patch.object(
+            auth_manager.database,
+            "get_row",
+            AsyncMock(side_effect=OperationalError("database is locked")),
+        ),
+        pytest.raises(SetupFailedError, match="database is locked"),
+    ):
+        await auth_manager._setup_database()
+
+    assert await auth_manager.get_user(user.user_id) is not None
+
+
+@pytest.mark.parametrize("stored_version", ["not-a-number", None])
+async def test_setup_database_stops_on_an_invalid_schema_version(
+    auth_manager: AuthenticationManager, stored_version: str | None
+) -> None:
+    """
+    Test that a stored schema version that is not a number stops the setup and changes nothing.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param stored_version: The invalid value stored as schema version.
+    """
+    user = await auth_manager.create_user(username="keepme")
+    await _store_auth_schema_version(auth_manager, stored_version)
+
+    with pytest.raises(SetupFailedError, match="schema version"):
+        await auth_manager._setup_database()
+
+    assert await auth_manager.get_user(user.user_id) is not None
+    row = await auth_manager.database.get_row("settings", {"key": "schema_version"})
+    assert row is not None
+    assert row["value"] == stored_version
+
+
+@pytest.mark.parametrize("stored_version", [*range(2, DB_SCHEMA_VERSION + 1), "missing"])
+async def test_setup_database_keeps_the_users_of_a_valid_schema_version(
+    auth_manager: AuthenticationManager, stored_version: int | str
+) -> None:
+    """
+    Test that the setup migrates from every valid stored schema version and keeps the users.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param stored_version: The stored schema version, or "missing" when none is stored.
+    """
+    user = await auth_manager.create_user(username="keepme")
+    if stored_version == "missing":
+        await auth_manager.database.delete("settings", {"key": "schema_version"})
+        await auth_manager.database.commit()
+    else:
+        await _store_auth_schema_version(auth_manager, str(stored_version))
+
+    await auth_manager._setup_database()
+
+    assert await auth_manager.get_user(user.user_id) is not None
+    row = await auth_manager.database.get_row("settings", {"key": "schema_version"})
+    assert row is not None
+    assert row["value"] == str(DB_SCHEMA_VERSION)
 
 
 async def test_create_user(auth_manager: AuthenticationManager) -> None:
@@ -2036,6 +2108,16 @@ def _as_sent(result: dict[str, Any] | AuthFailure) -> dict[str, Any]:
     :param result: The result of the sign-in command.
     """
     return result.to_dict() if isinstance(result, AuthFailure) else result
+
+
+async def _store_auth_schema_version(
+    auth_manager: AuthenticationManager, version: str | None
+) -> None:
+    """Store the given value as schema version of the auth database."""
+    await auth_manager.database.insert_or_replace(
+        "settings", {"key": "schema_version", "value": version, "type": "int"}
+    )
+    await auth_manager.database.commit()
 
 
 @contextmanager
