@@ -932,6 +932,8 @@ class _Rig:
 async def rig() -> AsyncGenerator[_Rig]:
     """Return a bridge of a player that is not registered with Sendspin yet."""
     rig = _Rig()
+    # the conversion the player offers for an artwork URL; a test may swap in the real one
+    rig.protocol.player_artwork_url = MagicMock(side_effect=lambda url: url)
     yield rig
     await rig.close()
 
@@ -4254,6 +4256,34 @@ async def test_a_track_change_while_the_stream_is_requested_reaches_the_player(r
 
     assert rig.client.play_url.await_args.kwargs["metadata"] == _metadata("One")
     rig.client.update_metadata.assert_awaited_once_with(_metadata("Two"))
+
+
+async def test_the_cover_of_the_bridge_goes_through_the_player_conversion(rig: _Rig) -> None:
+    """An https cover is fetched by no SqueezePlay: the bridge asks the player for a URL it can."""
+    rig.protocol.player_artwork_url = MagicMock(
+        side_effect=lambda url: f"http://streams:8097/imageproxy/converted?from={url}"
+    )
+    media = _media("One")
+    media.image_url = "https://cdn.example/cover.jpg"
+    rig.protocol.player.current_media = media
+
+    await rig.start_stream()
+
+    assert rig.client.play_url.await_args.kwargs["metadata"]["image_url"] == (
+        "http://streams:8097/imageproxy/converted?from=https://cdn.example/cover.jpg"
+    )
+    # called for the start and for the current media the player reports
+    assert rig.protocol.player_artwork_url.call_args_list[0] == call(
+        "https://cdn.example/cover.jpg"
+    )
+    # and the same on a change while the stream plays
+    rig.protocol.player.current_media = _media("Two")
+    rig.protocol.player.current_media.image_url = "https://cdn.example/two.jpg"
+    rig.bridge.update_now_playing()
+    await _settle()
+    assert rig.client.update_metadata.await_args.args[0]["image_url"] == (
+        "http://streams:8097/imageproxy/converted?from=https://cdn.example/two.jpg"
+    )
 
 
 async def test_the_player_shows_the_format_of_the_stream_of_the_bridge(rig: _Rig) -> None:
