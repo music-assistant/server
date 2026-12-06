@@ -83,7 +83,6 @@ ROUTE_STUBS = {
     "flow_stream_blends_items": "the live HLS tests set whether a flow blends its items",
     "_resolve_audio_source_request": "the live HLS tests set the source a request names",
 }
-CROSSFADE_STUBS = {**ROUTE_STUBS, "_log_cut_off": "not exercised by these tests yet"}
 
 
 FLAC_16 = AudioFormat(content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16)
@@ -591,7 +590,7 @@ class CrossfadeQueueRig:
         self.mixes = AsyncMock(wraps=audio.smart_fades_mixer.build)
         audio.smart_fades_mixer.build = self.mixes  # type: ignore[method-assign]
 
-        ctrl = self.ctrl = real_streams_controller(mass, audio, CROSSFADE_STUBS)
+        ctrl = self.ctrl = real_streams_controller(mass, audio, ROUTE_STUBS)
         ctrl.logger = MagicMock()
         ctrl._open_item_streams = {}
         ctrl._ended_item_streams = {}
