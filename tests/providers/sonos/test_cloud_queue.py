@@ -162,6 +162,7 @@ def _make_player(items: list[QueueItem], current_index: int = 0) -> tuple[SonosP
     player._woken_from_sleep = False
     player._flow_queue_id = None
     player._flow_media = None
+    player._stream_url_offset = None
     player._stream_media = None
     player._stream_restart_times = []
     player._stream_restarted_generation = None
