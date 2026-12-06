@@ -60,9 +60,9 @@ and device.
 ## Audio transport
 
 `StreamType.CUSTOM`: `get_audio_stream` reads the daemon's stdout and yields PCM; the
-streams controller's realtime pacer (ffmpeg `-readrate` with a small initial burst) is the
-single pacing authority, while stdout backpressure keeps the daemon only a fraction of a
-second ahead so transport commands land quickly.
+streams controller's realtime pacer (playback speed after a small initial burst) is the
+single pacing authority. It reads the PCM no faster, so stdout backpressure keeps the daemon
+little more than a second ahead and transport commands land quickly.
 
 **Pause → clean EOF**: the daemon keeps the pipe open while paused (it just stops
 writing), so the reader detects the gap and ends the stream (`stream_ends_on_pause` is

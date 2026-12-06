@@ -1,0 +1,221 @@
+"""
+Tests for the stream without a length that a queue item goes out as.
+
+A player that takes an item neither as a file nor as an HLS stream gets its audio as one
+stream. It runs until the audio ends, the player hangs up or playback moves on to another
+session. The queue hears once that the item is loaded, and a player that drops a track before
+its end is noted.
+"""
+
+from __future__ import annotations
+
+from contextlib import aclosing
+from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from music_assistant_models.enums import MediaType
+from music_assistant_models.errors import AudioError
+
+from music_assistant.controllers.streams.controller import StreamsController
+from tests.controllers.streams.route_rig import (
+    ITEM_ID,
+    QUEUE_ID,
+    SESSION_ID,
+    SingleItemRig,
+    no_audio,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Callable, Iterator
+
+CHUNK = bytes(range(256)) * 4
+
+
+def _source(rig: SingleItemRig, after_first: Callable[[], None] | None = None) -> None:
+    """
+    Let the item's source give three chunks of audio.
+
+    :param rig: The rig whose item the source plays.
+    :param after_first: What happens once the first chunk is handed over.
+    """
+
+    async def _audio(**_kwargs: Any) -> AsyncGenerator[bytes]:
+        yield CHUNK
+        if after_first is not None:
+            after_first()
+        yield CHUNK
+        yield CHUNK
+
+    rig.ctrl.audio.get_queue_item_stream = MagicMock(side_effect=_audio)
+
+
+async def _encoded(audio_input: AsyncGenerator[bytes], **_kwargs: Any) -> AsyncGenerator[bytes]:
+    """Pass the audio to encode on as it is."""
+    async with aclosing(audio_input):
+        async for chunk in audio_input:
+            yield chunk
+
+
+@pytest.fixture
+def rig() -> Iterator[SingleItemRig]:
+    """Return a rig of a track for a player that takes it as a stream, without an encoder."""
+    rig = SingleItemRig(b"", duration=180)
+    rig.player.fetches_files = False
+    rig.player.requires_content_length = False
+    rig.player.shows_stream_titles = False
+    rig.player.player.stop_called = False
+    rig.queue_data.queue.overlay_enabled = False
+    _source(rig)
+    with patch("music_assistant.controllers.streams.controller.get_ffmpeg_stream", _encoded):
+        yield rig
+
+
+async def test_a_stream_runs_to_the_end_of_its_audio(rig: SingleItemRig) -> None:
+    """The player gets all of the audio, and the queue hears once that the item is loaded."""
+    _resp, body = await rig.fetch()
+
+    assert body == CHUNK * 3
+    rig.ctrl.mass.player_queues.track_loaded_in_buffer.assert_called_once_with(QUEUE_ID, ITEM_ID)
+    rig.ctrl._mark_served_to_end.assert_called_once_with(QUEUE_ID, SESSION_ID, ITEM_ID)
+
+
+async def test_a_stream_ends_when_playback_moves_on_while_it_plays(rig: SingleItemRig) -> None:
+    """The audio of another session is not sent, and the item was not served to its end."""
+
+    def _move_on() -> None:
+        rig.queue_data.session_id = "sess2"
+
+    _source(rig, _move_on)
+
+    _resp, body = await rig.fetch()
+
+    assert body == CHUNK
+    rig.ctrl.logger.debug.assert_any_call(
+        "Ending stream for %s: session %s is no longer current", ITEM_ID, SESSION_ID
+    )
+    rig.ctrl._mark_served_to_end.assert_not_called()
+
+
+async def test_a_stream_without_any_audio_was_not_served_to_its_end(rig: SingleItemRig) -> None:
+    """A source that gives nothing ends the stream, but the player did not get the item."""
+    rig.ctrl.audio.get_queue_item_stream = MagicMock(side_effect=lambda **_kwargs: no_audio())
+
+    _resp, body = await rig.fetch()
+
+    assert body == b""
+    rig.ctrl.mass.player_queues.track_loaded_in_buffer.assert_not_called()
+    rig.ctrl._mark_served_to_end.assert_not_called()
+
+
+async def test_a_stream_counts_as_an_output_stream_while_it_plays(rig: SingleItemRig) -> None:
+    """Audio analysis gives way to playback for as long as the audio is sent, and no longer."""
+    counted: list[int] = []
+
+    async def _audio(**_kwargs: Any) -> AsyncGenerator[bytes]:
+        counted.append(rig.ctrl._active_output_streams)
+        yield CHUNK
+
+    rig.ctrl.audio.get_queue_item_stream = MagicMock(side_effect=_audio)
+
+    await rig.fetch()
+
+    assert counted == [1]
+    assert rig.ctrl._active_output_streams == 0
+
+
+async def test_a_failed_stream_to_a_player_that_needs_a_length_is_closed_at_once(
+    rig: SingleItemRig,
+) -> None:
+    """The player is not left waiting for the rest of a length the stream will never reach."""
+    rig.player.requires_content_length = True
+    rig.ctrl._finish_item_stream = AsyncMock()
+
+    async def _broken_off(**_kwargs: Any) -> AsyncGenerator[bytes]:
+        yield CHUNK
+        raise AudioError("the source broke off")
+
+    rig.ctrl.audio.get_queue_item_stream = MagicMock(side_effect=_broken_off)
+
+    resp, body = await rig.fetch()
+
+    assert body == CHUNK
+    assert not resp.keep_alive
+    rig.ctrl._finish_item_stream.assert_not_awaited()
+    assert rig.ctrl.logger.error.call_args.args[0] == "Error streaming QueueItem %s (%s) to %s: %s"
+
+
+async def test_a_probe_does_not_count_as_the_end_of_the_item(rig: SingleItemRig) -> None:
+    """Only a request for the audio tells that the player is done with the item when it ends."""
+    await rig.fetch(method="HEAD")
+    rig.ctrl._ended_item_ids.assert_not_called()
+
+    await rig.fetch()
+    rig.ctrl._ended_item_ids.assert_called_once_with(QUEUE_ID, SESSION_ID)
+
+
+@pytest.mark.parametrize(
+    ("case", "noted"),
+    [("track", True), ("stopped", False), ("radio", False), ("before_any_audio", False)],
+)
+async def test_a_player_that_drops_a_track_before_its_end_is_noted(
+    rig: SingleItemRig, case: str, noted: bool
+) -> None:
+    """Only a track the player had audio of, and did not stop itself, counts as dropped."""
+    if case == "stopped":
+        rig.player.player.stop_called = True
+    elif case == "radio":
+        streamdetails = rig.queue_item.streamdetails
+        assert streamdetails is not None
+        streamdetails.media_type = MediaType.RADIO
+        streamdetails.duration = None
+    request, download = rig.request(wanted=len(CHUNK))
+    if case == "before_any_audio":
+        download.hang_up()
+
+    await StreamsController.serve_queue_item_stream(rig.ctrl, request)
+
+    warnings = [
+        call
+        for call in rig.ctrl.logger.warning.call_args_list
+        if "disconnected prematurely" in call.args[0]
+    ]
+    if noted:
+        [warning] = warnings
+        assert warning.args[1:] == (
+            "Queue",
+            ITEM_ID,
+            rig.queue_item.uri,
+            "ConnectionResetError",
+            len(CHUNK),
+            None,
+        )
+    else:
+        assert warnings == []
+
+
+async def test_a_stream_closed_because_playback_moved_on_is_not_noted_as_dropped(
+    rig: SingleItemRig,
+) -> None:
+    """A write that fails after the session moved on is the stream being ended on purpose."""
+    request, download = rig.request(wanted=len(CHUNK))
+    write = download.writer.write.side_effect
+
+    async def _write(data: bytes) -> None:
+        if download.body:
+            # the stale response is closed under the player as playback moves on
+            rig.queue_data.session_id = "sess2"
+        await write(data)
+
+    download.writer.write.side_effect = _write
+
+    await StreamsController.serve_queue_item_stream(rig.ctrl, request)
+
+    assert bytes(download.body) == CHUNK
+    assert not any(
+        "disconnected prematurely" in call.args[0]
+        for call in rig.ctrl.logger.warning.call_args_list
+    )
+    rig.ctrl.logger.debug.assert_any_call(
+        "Ending stream for %s: session %s is no longer current", ITEM_ID, SESSION_ID
+    )

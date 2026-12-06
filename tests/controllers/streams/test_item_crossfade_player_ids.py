@@ -3,25 +3,26 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock
 
 from music_assistant_models.enums import CrossfadeMode, IdentifierType
 
-from tests.controllers.streams.test_crossfade_transition import (
+from tests.controllers.streams.transition_rig import (
     STANDARD_CROSSFADE_DURATION,
     TEST_PCM_FORMAT,
-    _queue_item,
+    drain_flow_stream,
+    flow_queue_item,
 )
-from tests.controllers.streams.test_voice_over_transition import _drain
 
 # the real server with fake providers, so the players and their ids are the real ones
 from tests.scenarios.conftest import scenario  # noqa: F401
-from tests.scenarios.test_lifecycle import DEN, PRE_SPLIT_DEN_TV
+from tests.scenarios.players import DEN, PRE_SPLIT_DEN_TV
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
     import pytest
 
     from tests.scenarios.harness import Scenario
@@ -81,8 +82,8 @@ async def _crossfades(
     protocol = mass.players.get_output_protocol(protocol_id)
     assert protocol is not None
     assert protocol.player is mass.players.get_player(player_id)
-    current = _queue_item("item-1", "Current")
-    following = _queue_item("item-2", "Following")
+    current = flow_queue_item("item-1", "Current")
+    following = flow_queue_item("item-2", "Following")
     for item in (current, following):
         item.queue_id = player_id
         item.origin = None
@@ -119,7 +120,7 @@ async def _crossfades(
     monkeypatch.setattr(mass.player_queues, "index_by_id", lambda *_args: 1)
     monkeypatch.setattr(mass.player_queues, "prepare_next_audio_buffer", lambda *_args: None)
 
-    await _drain(
+    await drain_flow_stream(
         audio.get_queue_item_stream_with_smartfade(
             protocol,
             cast("Any", current),

@@ -42,7 +42,10 @@ from music_assistant.constants import (
     CONF_PLAYER_SPLIT_TREE,
     CONF_PLAYERS,
 )
-from music_assistant.controllers.player_queues.constants import CACHE_CATEGORY_PLAYER_QUEUE_ITEMS
+from music_assistant.controllers.player_queues.constants import (
+    CACHE_CATEGORY_PLAYER_QUEUE_ITEMS,
+    PLAYBACK_START_TIMEOUT,
+)
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.helpers.loop_watchdog import LoopWatchdog
 from music_assistant.helpers.util import load_provider_module
@@ -682,13 +685,18 @@ class Scenario:
 
         The track is one of the server's own test music provider (see MUSIC_PROVIDER), loaded
         on first use; no audio is decoded for it. Returns once the player reports that it
-        plays, and raises ScenarioError when it does not get there.
+        plays, and raises ScenarioError when it does not get there. The clock runs while the
+        player gets there, at most PLAYBACK_START_TIMEOUT.
 
         :param player_id: ID of the player, which is the id of its queue.
         """
         if self.mass.get_provider(MUSIC_PROVIDER) is None:
             await self.mass.config._create_provider_instance(MUSIC_PROVIDER, {})
         task = await self.command(self.mass.player_queues.play_media(player_id, TEST_TRACK_URI))
+        # a group reports the state of its leader after a debounce, so let the clock run for it
+        limit = self._clock.now + PLAYBACK_START_TIMEOUT
+        while not task.done() and (due := _next_timer()) is not None and due <= limit:
+            await self.advance(due - self._clock.now)
         if not task.done():
             msg = f"{player_id} did not start playing"
             raise ScenarioError(msg)

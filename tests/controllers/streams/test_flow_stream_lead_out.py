@@ -11,7 +11,7 @@ import pytest
 from music_assistant.controllers.streams import controller as controller_mod
 from music_assistant.controllers.streams.constants import FLOW_STREAM_MAX_LEAD_OUT_SECONDS
 from music_assistant.controllers.streams.controller import StreamsController
-from tests.controllers.streams.test_realtime_sources import _FakeStreamResponse, _flow_handler
+from tests.controllers.streams.route_rig import FakeStreamResponse, flow_handler_stopping_at_encode
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -91,7 +91,7 @@ def _flow_route(
     :param monkeypatch: The pytest monkeypatch fixture.
     :param requires_content_length: Whether the player needs a content length.
     """
-    controller, request, _ = _flow_handler(monkeypatch, is_realtime=False)
+    controller, request, _ = flow_handler_stopping_at_encode(monkeypatch, is_realtime=False)
     controller.mass.players.get_output_protocol.return_value.requires_content_length = (
         requires_content_length
     )
@@ -196,7 +196,7 @@ async def test_a_flow_stream_the_player_left_gets_no_lead_out(
 ) -> None:
     """A player that disconnected mid-stream is not held open, even with the trait."""
     controller, request = _flow_route(monkeypatch, requires_content_length=True)
-    monkeypatch.setattr(_FakeStreamResponse, "write", AsyncMock(side_effect=ConnectionResetError))
+    monkeypatch.setattr(FakeStreamResponse, "write", AsyncMock(side_effect=ConnectionResetError))
 
     await controller.serve_queue_flow_stream(request)
 
