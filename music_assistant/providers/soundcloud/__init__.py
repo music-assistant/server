@@ -48,7 +48,7 @@ from music_assistant.helpers.throttle_retry import (
     parse_retry_after,
     throttle_with_retries,
 )
-from music_assistant.helpers.util import parse_title_and_version
+from music_assistant.helpers.util import collect_cooperatively, parse_title_and_version
 from music_assistant.models.music_provider import MusicProvider, describe_sync_error
 from music_assistant.models.recommendation_payload import RecommendationPayloadMixin
 
@@ -634,18 +634,18 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
                 provider=self.instance_id, summary=False, limit=0
             ):
                 return artists
-            return [x async for x in self.get_library_artists()]
+            return await collect_cooperatively(self.get_library_artists())
         if folder == "tracks":
             if tracks := await self.mass.music.tracks.library_items(
                 provider=self.instance_id, summary=False, limit=0
             ):
                 return tracks
-            return [x async for x in self.get_library_tracks()]
+            return await collect_cooperatively(self.get_library_tracks())
         if playlists := await self.mass.music.playlists.library_items(
             provider=self.instance_id, summary=False, limit=0
         ):
             return playlists
-        return [x async for x in self.get_library_playlists()]
+        return await collect_cooperatively(self.get_library_playlists())
 
     async def _fetch_recommendation_payload(self) -> list[RecommendationFolder]:
         """Fetch and parse the mixed-selection collections as folders with items."""

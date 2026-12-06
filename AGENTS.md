@@ -98,6 +98,14 @@ The longer explanation of how a controller or a provider works lives in a `READM
 
 A change that makes such a README wrong or incomplete updates it in the same PR. A new controller, or a provider whose design needs explaining, comes with one.
 
+## Event loop
+
+The server runs on one event loop, which also feeds audio to the players. Code that holds it for a few hundred milliseconds makes playback stutter, and the loop watchdog logs it.
+
+- A loop over a listing that can grow large (podcast episodes, a library, a long playlist) suspends in every round. An `await` that returns without suspending, such as a cache hit, does not count: add `await asyncio.sleep(0)`. This holds both for an async generator that builds the items and for code that reads all items of one.
+- Read a whole async listing with `collect_cooperatively` from `helpers/util.py`, not with `[x async for x in ...]`.
+- Blocking I/O and heavy CPU work run in a thread (`asyncio.to_thread`), never in a coroutine.
+
 ## Data changes need migrations
 
 Config entries and database rows are live user data. A renamed key, a changed type, a value that

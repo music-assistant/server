@@ -9,7 +9,8 @@ import os
 import socket
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncGenerator, Iterator
+from itertools import pairwise
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -25,6 +26,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import set_cu
 from music_assistant.helpers import util
 from music_assistant.helpers.util import (
     TaskManager,
+    collect_cooperatively,
     detect_charset,
     get_folder_size,
     get_source_ip_for_target,
@@ -1287,3 +1289,28 @@ async def test_cpu_lacks_x86_64_v2(machine: str, cpuinfo: str | Exception, expec
             [cpuinfo] if isinstance(cpuinfo, str) else cpuinfo
         )
         assert await util.cpu_lacks_x86_64_v2() is expected
+
+
+async def test_collect_cooperatively_lets_other_tasks_run_between_items() -> None:
+    """All items come back in order, with other tasks running between them."""
+    turns = 0
+    turns_per_item: list[int] = []
+
+    async def _busy_task() -> None:
+        nonlocal turns
+        while True:
+            turns += 1
+            await asyncio.sleep(0)
+
+    async def _items() -> AsyncGenerator[int]:
+        # never suspends on its own, like a provider building its listing from memory
+        for item in range(5):
+            turns_per_item.append(turns)
+            yield item
+
+    busy_task = asyncio.create_task(_busy_task())
+    try:
+        assert await collect_cooperatively(_items()) == [0, 1, 2, 3, 4]
+    finally:
+        busy_task.cancel()
+    assert all(later > earlier for earlier, later in pairwise(turns_per_item)), turns_per_item
