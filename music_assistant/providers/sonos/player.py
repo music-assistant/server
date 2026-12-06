@@ -1210,8 +1210,12 @@ class SonosPlayer(PlayerProtocol):
             return
         if self._ran_dry[0] != self._loaded_session_id:
             self._ran_dry = (self._loaded_session_id, set())
-        self._ran_dry[1].add(wire_item_id)
-        if len(self._ran_dry[1]) == RAN_DRY_WARNING_AT:
+        ran_dry_on = self._ran_dry[1]
+        if wire_item_id in ran_dry_on:
+            # the speaker reports a failure in an update and again in its final report
+            return
+        ran_dry_on.add(wire_item_id)
+        if len(ran_dry_on) == RAN_DRY_WARNING_AT:
             self.logger.warning(
                 "%s keeps running out of audio: a lower playback quality needs less of its "
                 "network connection",

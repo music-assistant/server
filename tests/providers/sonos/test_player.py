@@ -1153,6 +1153,28 @@ def test_a_speaker_that_keeps_running_out_of_audio_is_named_once(
     assert caplog.text.count("Kantoor keeps running out of audio") == 1
 
 
+def test_a_speaker_reporting_an_item_again_is_not_named_again(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An item reported again at the third item, in its final report, adds no second warning."""
+    player = _make_named_player("Kantoor")
+    warning = "Kantoor keeps running out of audio"
+
+    with caplog.at_level(logging.WARNING, logger="test.sonos.player"):
+        player._loaded_session_id = "session-1"
+        for wire_item_id in ("stream@1", "stream@2", "stream@3"):
+            player.note_failure("ERROR_LSE", wire_item_id)
+        assert caplog.text.count(warning) == 1
+        player.note_failure("ERROR_LSE", "stream@3")
+        player.note_failure("ERROR_BUFFERING", "stream@4")
+        assert caplog.text.count(warning) == 1
+        player._loaded_session_id = "session-2"
+        for wire_item_id in ("stream@1", "stream@2", "stream@3"):
+            player.note_failure("ERROR_LSE", wire_item_id)
+
+    assert caplog.text.count(warning) == 2
+
+
 def test_a_track_refused_by_our_stream_server_has_no_source_to_release() -> None:
     """Test our own 404 never started a source for the track, so there is nothing to free."""
     player = _make_named_player("Kantoor")
