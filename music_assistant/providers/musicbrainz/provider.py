@@ -384,13 +384,17 @@ class MusicbrainzProvider(MetadataProvider):
         searchtracks.append(trackname)
         # the version is sometimes appended to the title and sometimes stored
         # in disambiguation, so we try both
+        results_by_title: dict[str, Any] = {}
         for strict in (True, False):
             for searchtrack in searchtracks:
-                searchstr = re.sub(LUCENE_SPECIAL, r"\\\1", searchtrack)
-                result = await self._api_client.get_data(
-                    "recording",
-                    query=f'"{searchstr}" AND artist:"{searchartist}" AND release:"{searchalbum}"',
-                )
+                # the loose pass compares what the strict pass fetched
+                if searchtrack not in results_by_title:
+                    searchstr = re.sub(LUCENE_SPECIAL, r"\\\1", searchtrack)
+                    query = f'"{searchstr}" AND artist:"{searchartist}" AND release:"{searchalbum}"'
+                    results_by_title[searchtrack] = await self._api_client.get_data(
+                        "recording", query=query
+                    )
+                result = results_by_title[searchtrack]
                 if not result or "recordings" not in result:
                     continue
                 for item in result["recordings"]:
