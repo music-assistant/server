@@ -432,8 +432,9 @@ class ProviderProxyController(CoreController):
         :raises ProxyUnavailableError: The request goes directly to the provider instead.
         :raises ProxyBudgetUsedUpError: The proxy budget is used up and the request has to wait.
         """
-        # a 5xx without X-Cache comes from the proxy failing, or from what stands in front of it
-        if status >= 500 and X_CACHE not in headers:
+        # a 5xx without X-Cache comes from the proxy failing, or from what stands in front of it;
+        # the aggregate's own breaker counts any 5xx, once
+        if status >= 500 and (X_CACHE not in headers or route is AGGREGATE_ROUTE):
             self._record_failure(route)
         else:
             self._record_success(route)
@@ -457,6 +458,7 @@ class ProviderProxyController(CoreController):
         if (
             status == 502
             and X_CACHE in headers
+            and route is not AGGREGATE_ROUTE
             and self._route_breakers[route.key].record_failure()
         ):
             self.logger.warning(

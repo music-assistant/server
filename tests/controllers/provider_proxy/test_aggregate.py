@@ -284,10 +284,21 @@ async def test_a_refused_token_is_renewed_once(registered: Rig) -> None:
     ]
 
 
-async def test_a_failing_proxy_counts_towards_the_aggregate_breaker(registered: Rig) -> None:
-    """A 5xx of the proxy itself is no answer and counts towards the aggregate's breaker only."""
+@pytest.mark.parametrize(
+    "failure",
+    [
+        Answer(503, {}, {"message": "down"}),
+        # the proxy marks a failure behind it as fetched
+        Answer(502, {"X-Cache": "MISS"}, {"error": "Upstream request failed"}),
+    ],
+    ids=["proxy_failing", "provider_failing"],
+)
+async def test_a_failing_proxy_counts_towards_the_aggregate_breaker(
+    registered: Rig, failure: Answer
+) -> None:
+    """A 5xx is no answer and counts once towards the aggregate's breaker only."""
     rig = registered
-    rig.proxy.answers.extend([Answer(503, {}, {"message": "down"})] * 3)
+    rig.proxy.answers.extend([failure] * 3)
 
     for _ in range(3):
         assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is None
