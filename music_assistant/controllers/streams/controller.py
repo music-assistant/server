@@ -2965,15 +2965,14 @@ class StreamsController(CoreController):
         # such as channels mixing, DSP, resampling and, only if needed, encoding to lossy formats
         self.logger.debug("Start serving Queue flow audio stream for %s", queue.display_name)
 
-        flow_stream = self.audio.get_queue_flow_stream(
-            queue=queue,
-            start_queue_item=start_queue_item,
-            pcm_format=plan.pcm_format,
-            session_id=session_id,
-            consumer_connected=lambda: request.transport is not None,
+        flow_stream = self._flow_audio_input(
+            queue,
+            start_queue_item,
+            plan.pcm_format,
+            plan.mix_overlay,
+            session_id,
+            lambda: request.transport is not None,
         )
-        if plan.mix_overlay:
-            flow_stream = self.audio.get_overlay_mixed_stream(queue, flow_stream, plan.pcm_format)
         audio_bytes = self._player_encode(
             flow_stream,
             player,
@@ -3940,15 +3939,9 @@ class StreamsController(CoreController):
         :param plan: The formats and the mixing of the stream.
         :param session_id: The playback session the stream belongs to.
         """
-        flow_stream = self.audio.get_queue_flow_stream(
-            queue=queue,
-            start_queue_item=start_queue_item,
-            pcm_format=plan.pcm_format,
-            session_id=session_id,
-            consumer_connected=live.wanted,
+        flow_stream = self._flow_audio_input(
+            queue, start_queue_item, plan.pcm_format, plan.mix_overlay, session_id, live.wanted
         )
-        if plan.mix_overlay:
-            flow_stream = self.audio.get_overlay_mixed_stream(queue, flow_stream, plan.pcm_format)
         encode = self._encode_live(
             live,
             self._count_as_output_stream(flow_stream),
@@ -4121,6 +4114,36 @@ class StreamsController(CoreController):
         if mix_overlay:
             audio_input = self.audio.get_overlay_mixed_stream(queue, audio_input, pcm_format)
         return audio_input
+
+    def _flow_audio_input(
+        self,
+        queue: PlayerQueue,
+        start_queue_item: QueueItem,
+        pcm_format: AudioFormat,
+        mix_overlay: bool,
+        session_id: str | None,
+        consumer_connected: Callable[[], bool] | None = None,
+    ) -> AsyncGenerator[bytes]:
+        """
+        Return the audio of the flow stream of a queue, as PCM.
+
+        :param queue: The queue the flow stream plays.
+        :param start_queue_item: The item the flow stream starts with.
+        :param pcm_format: PCM format to read the audio in.
+        :param mix_overlay: Whether an overlay is mixed into the stream.
+        :param session_id: The playback session the stream belongs to.
+        :param consumer_connected: Reports whether the consumer of the stream is still there.
+        """
+        flow_stream = self.audio.get_queue_flow_stream(
+            queue=queue,
+            start_queue_item=start_queue_item,
+            pcm_format=pcm_format,
+            session_id=session_id,
+            consumer_connected=consumer_connected,
+        )
+        if mix_overlay:
+            flow_stream = self.audio.get_overlay_mixed_stream(queue, flow_stream, pcm_format)
+        return flow_stream
 
     def _part_audio_input(
         self,
