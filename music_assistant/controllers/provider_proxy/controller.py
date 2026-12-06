@@ -85,6 +85,11 @@ class ProviderProxyController(CoreController):
         self._counters: defaultdict[str, Counter[str]] = defaultdict(Counter)
 
     @property
+    def active(self) -> bool:
+        """Return whether the proxy is switched on, so requests may go through it."""
+        return bool(self._base_url)
+
+    @property
     def session_middlewares(self) -> tuple[ClientMiddlewareType, ...]:
         """Return the middlewares of the shared http sessions: none while the proxy is inactive."""
         return (self._middleware,) if self._base_url else ()

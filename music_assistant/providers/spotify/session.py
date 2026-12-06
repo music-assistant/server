@@ -126,6 +126,7 @@ class SpotifySession:
         """
         if (
             self._shared_app
+            and self.mass.provider_proxy.active
             and self._get_country()
             and current_priority() is not RequestPriority.LOW
         ):
