@@ -202,7 +202,6 @@ _STATION_NOISE_WORDS = frozenset({"vrt", "radio", "fm", "be", "belgie", "belgium
 # brand we abbreviate (or the other way round) still finds it.
 _STATION_SYNONYMS: dict[str, tuple[str, ...]] = {
     "stubru": ("studio", "brussel"),
-    "mnm": ("mnm",),
     "nws": ("nieuws", "news"),
 }
 
