@@ -58,9 +58,9 @@ from tests.controllers.streams.route_rig import (
 from tests.controllers.streams.transition_rig import (
     STANDARD_CROSSFADE_DURATION,
     TEST_PCM_FORMAT,
-    _flow_item,
-    _item_audio,
-    _reported,
+    flow_queue_item,
+    reported_crossfade_modes,
+    voice_over_item_audio,
 )
 
 if TYPE_CHECKING:
@@ -1827,8 +1827,8 @@ async def test_a_pass_from_a_position_takes_no_fade_and_stores_no_duration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A stream that goes on mid-item leaves the fade into the item, and its length, alone."""
-    track = _flow_item("item-1", "Track", duration=40)
-    audio, mass = _item_audio(monkeypatch, next_item=track, load_next=[QueueEmpty])
+    track = flow_queue_item("item-1", "Track", duration=40)
+    audio, mass = voice_over_item_audio(monkeypatch, next_item=track, load_next=[QueueEmpty])
     opened: list[dict[str, Any]] = []
 
     async def _item_stream(*_args: object, **kwargs: Any) -> AsyncGenerator[bytes]:
@@ -1870,7 +1870,7 @@ async def test_a_pass_from_a_position_takes_no_fade_and_stores_no_duration(
     # all but a second of the item was streamed, which a stream from the start would
     # take for its length
     assert track.streamdetails.duration == track.duration == 40
-    assert _reported(mass) == []
+    assert reported_crossfade_modes(mass) == []
     marks.lead_in_ended.assert_not_called()
     # all but the held tail came before the end of the item
     marks.source_read_out.assert_called_once_with(
@@ -1884,9 +1884,9 @@ async def test_the_held_tail_is_cut_at_exactly_the_fade_window(
 ) -> None:
     """Where a fade starts does not depend on the pieces the audio of a track comes in."""
     second = TEST_PCM_FORMAT.pcm_sample_size
-    track = _flow_item("item-1", "Track", duration=20)
-    following = _flow_item("item-2", "Following")
-    audio, _mass = _item_audio(monkeypatch, next_item=following, load_next=[following])
+    track = flow_queue_item("item-1", "Track", duration=20)
+    following = flow_queue_item("item-2", "Following")
+    audio, _mass = voice_over_item_audio(monkeypatch, next_item=following, load_next=[following])
     # a track of 20.4 seconds
     audio_bytes = bytes(range(256)) * (round(20.4 * second) // 256)
 

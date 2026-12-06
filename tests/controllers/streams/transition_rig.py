@@ -63,7 +63,7 @@ OTHER_PROVIDER_ALBUM = ItemMapping(
 )
 
 
-def _buffer(*, duration_available: float = 45.0, eof: bool = True) -> AudioBuffer:
+def resident_buffer(*, duration_available: float = 45.0, eof: bool = True) -> AudioBuffer:
     """Build a valid, fully resident buffer."""
     audio_buffer = MagicMock(spec=AudioBuffer)
     audio_buffer.has_error = False
@@ -77,11 +77,11 @@ def _buffer(*, duration_available: float = 45.0, eof: bool = True) -> AudioBuffe
     return audio_buffer
 
 
-def _flow_item(item_id: str, name: str, duration: int = 300) -> SimpleNamespace:
+def flow_queue_item(item_id: str, name: str, duration: int = 300) -> SimpleNamespace:
     """Build a flow-streamable track with a prepared buffer."""
     streamdetails = SimpleNamespace(
         audio_format=TEST_PCM_FORMAT,
-        buffer=_buffer(),
+        buffer=resident_buffer(),
         fade_in=False,
         stream_error=False,
         tail_overlap=None,
@@ -107,7 +107,7 @@ def _flow_item(item_id: str, name: str, duration: int = 300) -> SimpleNamespace:
     )
 
 
-def _flow_audio(
+def two_track_flow_audio(
     monkeypatch: pytest.MonkeyPatch,
     *,
     next_item: SimpleNamespace | None,
@@ -178,7 +178,7 @@ def _flow_audio(
     return audio, queue, mass
 
 
-def _install_flow_item_streams(
+def install_flow_item_streams(
     monkeypatch: pytest.MonkeyPatch,
     audio: StreamsAudio,
     seconds_per_item: dict[str, int],
@@ -213,7 +213,7 @@ def _install_flow_item_streams(
     return opened, consumed, exhausted_at
 
 
-def _reported(mass: MagicMock) -> list[tuple[str, CrossfadeMode]]:
+def reported_crossfade_modes(mass: MagicMock) -> list[tuple[str, CrossfadeMode]]:
     """Return the crossfade modes published for each queue item, in order."""
     return [
         (call.kwargs["queue_item_id"], call.kwargs["queue_processing"].crossfade_mode)
@@ -221,7 +221,7 @@ def _reported(mass: MagicMock) -> list[tuple[str, CrossfadeMode]]:
     ]
 
 
-def _install_counting_mix(monkeypatch: pytest.MonkeyPatch, audio: StreamsAudio) -> list[None]:
+def install_counting_mix(monkeypatch: pytest.MonkeyPatch, audio: StreamsAudio) -> list[None]:
     """Replace the mixer with the lossless concat stand-in, recording each invocation."""
     calls: list[None] = []
 
@@ -244,9 +244,9 @@ def _install_counting_mix(monkeypatch: pytest.MonkeyPatch, audio: StreamsAudio) 
     return calls
 
 
-def _clip(next_queue_item_id: str = "item-2") -> SimpleNamespace:
+def voice_over_clip(next_queue_item_id: str = "item-2") -> SimpleNamespace:
     """Build a DJ clip that declares a voice over into the given queue item."""
-    clip = _flow_item("item-1", "Clip", duration=CLIP_SECONDS)
+    clip = flow_queue_item("item-1", "Clip", duration=CLIP_SECONDS)
     clip.media_type = MediaType.SOUND_EFFECT
     clip.streamdetails.tail_overlap = TailOverlap(
         duration=OVERLAP, next_queue_item_id=next_queue_item_id
@@ -254,14 +254,14 @@ def _clip(next_queue_item_id: str = "item-2") -> SimpleNamespace:
     return clip
 
 
-def _track(item_id: str, name: str) -> SimpleNamespace:
+def track_without_overlap(item_id: str, name: str) -> SimpleNamespace:
     """Build a track without a declared overlap."""
-    track = _flow_item(item_id, name)
+    track = flow_queue_item(item_id, name)
     track.streamdetails.tail_overlap = None
     return track
 
 
-def _voice_over_audio(
+def voice_over_flow_audio(
     monkeypatch: pytest.MonkeyPatch,
     *,
     next_item: SimpleNamespace,
@@ -269,7 +269,7 @@ def _voice_over_audio(
     crossfade_mode: CrossfadeMode = CrossfadeMode.STANDARD_CROSSFADE,
 ) -> tuple[StreamsAudio, SimpleNamespace, MagicMock]:
     """Build a flow StreamsAudio that renders a voice over with a real VoiceOverFade timing."""
-    audio, queue, mass = _flow_audio(
+    audio, queue, mass = two_track_flow_audio(
         monkeypatch, next_item=next_item, load_next=load_next, crossfade_mode=crossfade_mode
     )
     # the real rule decides whether the declared overlap applies
@@ -309,7 +309,7 @@ def _voice_over_audio(
     return audio, queue, mass
 
 
-async def _drain(stream: AsyncGenerator[bytes]) -> bytes:
+async def drain_flow_stream(stream: AsyncGenerator[bytes]) -> bytes:
     """Collect a flow stream, giving the loop a turn after every chunk."""
     output = bytearray()
     async for chunk in stream:
@@ -318,18 +318,20 @@ async def _drain(stream: AsyncGenerator[bytes]) -> bytes:
     return bytes(output)
 
 
-def _item_audio(
+def voice_over_item_audio(
     monkeypatch: pytest.MonkeyPatch, *, next_item: SimpleNamespace, load_next: Any
 ) -> tuple[StreamsAudio, MagicMock]:
     """Build a StreamsAudio that renders a voice over with a real VoiceOverFade timing."""
-    audio, _queue, mass = _voice_over_audio(monkeypatch, next_item=next_item, load_next=load_next)
+    audio, _queue, mass = voice_over_flow_audio(
+        monkeypatch, next_item=next_item, load_next=load_next
+    )
     # every item streams in the shared test format, whatever the player
     audio.select_pcm_format = AsyncMock(return_value=TEST_PCM_FORMAT)  # type: ignore[method-assign]
     mass.player_queues.index_by_id.return_value = 1
     return audio, mass
 
 
-def _install_item_streams(
+def install_item_streams(
     monkeypatch: pytest.MonkeyPatch, audio: StreamsAudio
 ) -> list[tuple[str, float]]:
     """
@@ -359,7 +361,7 @@ def _install_item_streams(
     return opened
 
 
-def _request(
+def open_item_stream(
     audio: StreamsAudio,
     queue_item: SimpleNamespace,
     crossfade_mode: CrossfadeMode,
@@ -376,14 +378,14 @@ def _request(
     )
 
 
-def _declared_track() -> SimpleNamespace:
+def overlap_planned_track() -> SimpleNamespace:
     """Build the track the clip's overlap was planned against."""
-    track = _track("item-2", "Track")
+    track = track_without_overlap("item-2", "Track")
     track.streamdetails.duration = TRACK_SECONDS
     return track
 
 
-def _queue_item(
+def album_queue_item(
     item_id: str, album: Album | ItemMapping | None, origin: QueueItemOrigin | None = None
 ) -> QueueItem:
     """Build a queue item holding a track on the given album, played from the given origin."""

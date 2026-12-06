@@ -765,7 +765,7 @@ def passthrough_encoding(pacing: list[list[str]]) -> Iterator[list[list[str]]]:
         yield pacing
 
 
-def _make_stream_details(
+def make_buffer_stream_details(
     media_type: MediaType,
     *,
     is_realtime: bool = False,
@@ -789,18 +789,19 @@ def _make_stream_details(
     )
 
 
-class _PcmFormatRequested(Exception):
+class PcmFormatRequested(Exception):
     """Raised to stop the handler once it has decided on crossfading."""
 
 
-class _FfmpegArgsCaptured(Exception):
+class FfmpegArgsCaptured(Exception):
     """Raised to stop the handler once the encode ffmpeg would start."""
 
 
-class _FakeStreamResponse:
+class FakeStreamResponse:
     """Accept the handler's response plumbing without a real HTTP transport."""
 
     def __init__(self, **_kwargs: Any) -> None:
+        """Initialize the response with no type, no length and an open connection."""
         self.content_type: str | None = None
         self.content_length: int | None = None
         self.force_closed = False
@@ -816,7 +817,7 @@ class _FakeStreamResponse:
         """Accept a written chunk."""
 
 
-def _single_item_handler(
+def single_item_handler_stopping_early(
     *,
     is_realtime: bool,
     capture_ffmpeg: pytest.MonkeyPatch | None = None,
@@ -829,7 +830,7 @@ def _single_item_handler(
     Without ``capture_ffmpeg`` it stops once the PCM format is picked; with it, the
     handler runs on to the encode ffmpeg call and records its keyword arguments.
     """
-    streamdetails = _make_stream_details(media_type, is_realtime=is_realtime)
+    streamdetails = make_buffer_stream_details(media_type, is_realtime=is_realtime)
     queue_item = SimpleNamespace(
         queue_id="queue-1",
         queue_item_id="item-1",
@@ -868,7 +869,7 @@ def _single_item_handler(
     async def _select_pcm_format(**kwargs: Any) -> Any:
         seen["crossfade_enabled"] = kwargs["crossfade_enabled"]
         if capture_ffmpeg is None:
-            raise _PcmFormatRequested
+            raise PcmFormatRequested
         return TEST_PCM_FORMAT
 
     audio = MagicMock()
@@ -903,18 +904,18 @@ def _single_item_handler(
 
         def _capture_ffmpeg_args(**kwargs: Any) -> None:
             seen["extra_input_args"] = kwargs["extra_input_args"]
-            raise _FfmpegArgsCaptured
+            raise FfmpegArgsCaptured
 
         capture_ffmpeg.setattr(controller_mod, "get_ffmpeg_stream", _capture_ffmpeg_args)
         capture_ffmpeg.setattr(
             controller_mod,
             "web",
-            SimpleNamespace(StreamResponse=_FakeStreamResponse, HTTPNotFound=web.HTTPNotFound),
+            SimpleNamespace(StreamResponse=FakeStreamResponse, HTTPNotFound=web.HTTPNotFound),
         )
     return controller, request, seen
 
 
-def _flow_handler(
+def flow_handler_stopping_at_encode(
     monkeypatch: pytest.MonkeyPatch, *, is_realtime: bool
 ) -> tuple[Any, MagicMock, dict[str, Any]]:
     """Return a flow stream handler rigged to stop at the encode ffmpeg call."""
@@ -924,7 +925,7 @@ def _flow_handler(
         name="Track",
         uri="library://track/1",
         duration=180,
-        streamdetails=_make_stream_details(MediaType.TRACK, is_realtime=is_realtime),
+        streamdetails=make_buffer_stream_details(MediaType.TRACK, is_realtime=is_realtime),
         media_item=None,
         media_type=MediaType.TRACK,
         extra_attributes={},
@@ -975,13 +976,13 @@ def _flow_handler(
 
     def _capture_ffmpeg_args(**kwargs: Any) -> None:
         seen["extra_input_args"] = kwargs["extra_input_args"]
-        raise _FfmpegArgsCaptured
+        raise FfmpegArgsCaptured
 
     monkeypatch.setattr(controller_mod, "get_ffmpeg_stream", _capture_ffmpeg_args)
     monkeypatch.setattr(
         controller_mod,
         "web",
-        SimpleNamespace(StreamResponse=_FakeStreamResponse, HTTPNotFound=web.HTTPNotFound),
+        SimpleNamespace(StreamResponse=FakeStreamResponse, HTTPNotFound=web.HTTPNotFound),
     )
 
     request = MagicMock()
@@ -997,7 +998,7 @@ def _flow_handler(
     return controller, request, seen
 
 
-def _format(
+def codec_audio_format(
     content_type: ContentType,
     sample_rate: int = 44100,
     bit_depth: int = 16,
@@ -1016,26 +1017,26 @@ def _format(
     )
 
 
-def _streamdetails(item_id: str = "item-1") -> StreamDetails:
+def hi_res_stream_details(item_id: str = "item-1") -> StreamDetails:
     """Return hi-res lossless stream details."""
     return StreamDetails(
         provider="provider",
         item_id=item_id,
-        audio_format=_format(ContentType.FLAC, 96000, 24, bit_rate=3200),
+        audio_format=codec_audio_format(ContentType.FLAC, 96000, 24, bit_rate=3200),
         media_type=MediaType.TRACK,
     )
 
 
-class _OutputPlanRequested(Exception):
+class OutputPlanRequested(Exception):
     """Signal that a stream handler reached output planning."""
 
 
-def _native_stream_handler_context(
+def native_handler_stopping_at_output_plan(
     monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[Any, MagicMock, list[str]]:
     """Return a native HTTP stream handler prepared to stop at output planning."""
     mass = MagicMock()
-    streamdetails = _streamdetails()
+    streamdetails = hi_res_stream_details()
     queue_item = SimpleNamespace(
         queue_id="queue-1",
         queue_item_id="item-1",
@@ -1076,13 +1077,13 @@ def _native_stream_handler_context(
     # the queue's player is no group that shares one stream with its members
     mass.players.get_player.return_value.own_protocol.get_shared_stream.return_value = None
 
-    pcm_format = _format(ContentType.PCM_F32LE, 48000, 32)
-    output_format = _format(ContentType.FLAC, 48000, 24)
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+    output_format = codec_audio_format(ContentType.FLAC, 48000, 24)
     audio = MagicMock()
     audio.select_pcm_format = AsyncMock(return_value=pcm_format)
     audio.select_flow_pcm_format = AsyncMock(return_value=pcm_format)
     audio.get_output_format = AsyncMock(return_value=output_format)
-    audio.get_player_output_plan.side_effect = _OutputPlanRequested
+    audio.get_player_output_plan.side_effect = OutputPlanRequested
 
     controller = cast("Any", object.__new__(StreamsController))
     controller._open_item_streams = {}
@@ -1115,7 +1116,7 @@ def _native_stream_handler_context(
     return controller, request, group_members
 
 
-def _bind_hls(ctrl: Any, player: MagicMock) -> None:
+def serve_flac_as_hls(ctrl: Any, player: MagicMock) -> None:
     """
     Let a rig of a streams controller serve HLS to a player that takes FLAC as HLS.
 
@@ -1130,7 +1131,7 @@ def _bind_hls(ctrl: Any, player: MagicMock) -> None:
     ctrl._live_hls_streams = KeptStreams()
 
 
-def _body(resp: web.StreamResponse) -> bytes:
+def answered_body(resp: web.StreamResponse) -> bytes:
     """
     Return the body of a response that was answered in full.
 
@@ -1141,7 +1142,7 @@ def _body(resp: web.StreamResponse) -> bytes:
     return resp.body
 
 
-async def _decode(mp4: bytes) -> bytes:
+async def decode_fmp4(mp4: bytes) -> bytes:
     """
     Decode fragmented MP4 to 16 bit PCM.
 

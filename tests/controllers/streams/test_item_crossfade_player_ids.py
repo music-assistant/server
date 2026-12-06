@@ -12,8 +12,8 @@ from music_assistant_models.enums import CrossfadeMode, IdentifierType
 from tests.controllers.streams.transition_rig import (
     STANDARD_CROSSFADE_DURATION,
     TEST_PCM_FORMAT,
-    _drain,
-    _flow_item,
+    drain_flow_stream,
+    flow_queue_item,
 )
 
 # the real server with fake providers, so the players and their ids are the real ones
@@ -82,8 +82,8 @@ async def _crossfades(
     protocol = mass.players.get_output_protocol(protocol_id)
     assert protocol is not None
     assert protocol.player is mass.players.get_player(player_id)
-    current = _flow_item("item-1", "Current")
-    following = _flow_item("item-2", "Following")
+    current = flow_queue_item("item-1", "Current")
+    following = flow_queue_item("item-2", "Following")
     for item in (current, following):
         item.queue_id = player_id
         item.origin = None
@@ -120,7 +120,7 @@ async def _crossfades(
     monkeypatch.setattr(mass.player_queues, "index_by_id", lambda *_args: 1)
     monkeypatch.setattr(mass.player_queues, "prepare_next_audio_buffer", lambda *_args: None)
 
-    await _drain(
+    await drain_flow_stream(
         audio.get_queue_item_stream_with_smartfade(
             protocol,
             cast("Any", current),

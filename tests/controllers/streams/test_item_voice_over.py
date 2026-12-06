@@ -16,7 +16,10 @@ from music_assistant_models.streamdetails import TailOverlap
 from music_assistant.controllers.streams.audio import CrossfadeHandover, StreamsAudio
 from music_assistant.controllers.streams.constants import MIN_VOICE_OVER_DURATION, VOICE_OVER_RAMP
 from music_assistant.models.music_provider import ProviderStreamLimitError
-from tests.controllers.streams.route_rig import _FfmpegArgsCaptured, _single_item_handler
+from tests.controllers.streams.route_rig import (
+    FfmpegArgsCaptured,
+    single_item_handler_stopping_early,
+)
 from tests.controllers.streams.transition_rig import (
     CLIP_MARKER,
     CLIP_SECONDS,
@@ -26,14 +29,14 @@ from tests.controllers.streams.transition_rig import (
     TEST_PCM_FORMAT,
     TRACK_MARKER,
     TRACK_SECONDS,
-    _clip,
-    _declared_track,
-    _drain,
-    _install_item_streams,
-    _item_audio,
-    _reported,
-    _request,
-    _track,
+    drain_flow_stream,
+    install_item_streams,
+    open_item_stream,
+    overlap_planned_track,
+    reported_crossfade_modes,
+    track_without_overlap,
+    voice_over_clip,
+    voice_over_item_audio,
 )
 
 if TYPE_CHECKING:
@@ -54,12 +57,12 @@ async def test_clip_plays_over_the_start_of_the_track_through_two_requests(
     The clip streams exactly its own length. The track's request plays the ramp back to
     full level, then its body from where the mix stopped reading it.
     """
-    clip = _clip()
-    track = _declared_track()
-    audio, mass = _item_audio(monkeypatch, next_item=track, load_next=[track, QueueEmpty])
-    opened = _install_item_streams(monkeypatch, audio)
+    clip = voice_over_clip()
+    track = overlap_planned_track()
+    audio, mass = voice_over_item_audio(monkeypatch, next_item=track, load_next=[track, QueueEmpty])
+    opened = install_item_streams(monkeypatch, audio)
 
-    clip_output = await _drain(_request(audio, clip, CrossfadeMode.VOICE_OVER))
+    clip_output = await drain_flow_stream(open_item_stream(audio, clip, CrossfadeMode.VOICE_OVER))
 
     build = cast("Any", audio.smart_fades_mixer.build)
     build.assert_awaited_once()
@@ -71,7 +74,7 @@ async def test_clip_plays_over_the_start_of_the_track_through_two_requests(
     assert handover.crossfade_mode == CrossfadeMode.VOICE_OVER
     assert handover.elapsed_time_offset == OVERLAP
 
-    track_output = await _drain(_request(audio, track, CrossfadeMode.DISABLED))
+    track_output = await drain_flow_stream(open_item_stream(audio, track, CrossfadeMode.DISABLED))
 
     # the overlap is heard once, in the clip's stream
     assert len(track_output) == (TRACK_SECONDS - OVERLAP) * SAMPLE_SIZE
@@ -84,7 +87,7 @@ async def test_clip_plays_over_the_start_of_the_track_through_two_requests(
     assert clip.streamdetails.duration == CLIP_SECONDS
     assert track.streamdetails.duration == TRACK_SECONDS
     assert "queue-1" not in audio._crossfade_handover
-    assert _reported(mass) == [
+    assert reported_crossfade_modes(mass) == [
         ("item-1", CrossfadeMode.DISABLED),
         ("item-1", CrossfadeMode.VOICE_OVER),
         ("item-2", CrossfadeMode.VOICE_OVER),
@@ -100,13 +103,15 @@ async def test_a_declared_overlap_is_held_back_exactly(
     monkeypatch: pytest.MonkeyPatch, overlap: float
 ) -> None:
     """The declaration sizes the hold-back, not the crossfade minimum or the clip's length."""
-    clip = _clip()
+    clip = voice_over_clip()
     clip.streamdetails.tail_overlap = TailOverlap(duration=overlap, next_queue_item_id="item-2")
-    track = _declared_track()
-    audio, _mass = _item_audio(monkeypatch, next_item=track, load_next=[track, QueueEmpty])
-    _install_item_streams(monkeypatch, audio)
+    track = overlap_planned_track()
+    audio, _mass = voice_over_item_audio(
+        monkeypatch, next_item=track, load_next=[track, QueueEmpty]
+    )
+    install_item_streams(monkeypatch, audio)
 
-    output = await _drain(_request(audio, clip, CrossfadeMode.VOICE_OVER))
+    output = await drain_flow_stream(open_item_stream(audio, clip, CrossfadeMode.VOICE_OVER))
 
     build = cast("Any", audio.smart_fades_mixer.build)
     build.assert_awaited_once()
@@ -119,13 +124,15 @@ async def test_clip_tail_plays_plainly_when_another_item_follows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A declared overlap never plays into an item it was not planned against."""
-    clip = _clip()
-    other = _track("item-3", "Other")
+    clip = voice_over_clip()
+    other = track_without_overlap("item-3", "Other")
     other.streamdetails.duration = TRACK_SECONDS
-    audio, _mass = _item_audio(monkeypatch, next_item=other, load_next=[other, QueueEmpty])
-    _install_item_streams(monkeypatch, audio)
+    audio, _mass = voice_over_item_audio(
+        monkeypatch, next_item=other, load_next=[other, QueueEmpty]
+    )
+    install_item_streams(monkeypatch, audio)
 
-    output = await _drain(_request(audio, clip, CrossfadeMode.VOICE_OVER))
+    output = await drain_flow_stream(open_item_stream(audio, clip, CrossfadeMode.VOICE_OVER))
 
     cast("Any", audio.smart_fades_mixer.build).assert_not_awaited()
     assert output == bytes([CLIP_MARKER]) * CLIP_SECONDS * SAMPLE_SIZE
@@ -134,15 +141,17 @@ async def test_clip_tail_plays_plainly_when_another_item_follows(
 
 async def test_an_overlap_below_the_floor_is_a_plain_cut(monkeypatch: pytest.MonkeyPatch) -> None:
     """A declared overlap too short to be heard holds nothing back and mixes nothing."""
-    clip = _clip()
+    clip = voice_over_clip()
     clip.streamdetails.tail_overlap = TailOverlap(
         duration=MIN_VOICE_OVER_DURATION - 0.2, next_queue_item_id="item-2"
     )
-    track = _declared_track()
-    audio, _mass = _item_audio(monkeypatch, next_item=track, load_next=[track, QueueEmpty])
-    _install_item_streams(monkeypatch, audio)
+    track = overlap_planned_track()
+    audio, _mass = voice_over_item_audio(
+        monkeypatch, next_item=track, load_next=[track, QueueEmpty]
+    )
+    install_item_streams(monkeypatch, audio)
 
-    output = await _drain(_request(audio, clip, CrossfadeMode.VOICE_OVER))
+    output = await drain_flow_stream(open_item_stream(audio, clip, CrossfadeMode.VOICE_OVER))
 
     cast("Any", audio.smart_fades_mixer.build).assert_not_awaited()
     assert output == bytes([CLIP_MARKER]) * CLIP_SECONDS * SAMPLE_SIZE
@@ -158,21 +167,23 @@ async def test_a_rate_switch_the_player_cannot_play_gapless_is_a_plain_cut(
     The clip plays whole, and a request for the track made while the clip still streams
     is let go at the clip's end to play the track from its start.
     """
-    clip = _clip()
-    track = _declared_track()
-    audio, mass = _item_audio(monkeypatch, next_item=track, load_next=[track, QueueEmpty])
+    clip = voice_over_clip()
+    track = overlap_planned_track()
+    audio, mass = voice_over_item_audio(monkeypatch, next_item=track, load_next=[track, QueueEmpty])
     audio.select_pcm_format = AsyncMock(  # type: ignore[method-assign]
         return_value=replace(TEST_PCM_FORMAT, sample_rate=48000)
     )
     mass.config.get_protocol_value.return_value = False
-    opened = _install_item_streams(monkeypatch, audio)
+    opened = install_item_streams(monkeypatch, audio)
 
-    clip_stream = _request(audio, clip, CrossfadeMode.VOICE_OVER)
+    clip_stream = open_item_stream(audio, clip, CrossfadeMode.VOICE_OVER)
     first_chunk = await anext(clip_stream)
     assert audio.fade_into_pending("queue-1", "item-2")
-    track_request = asyncio.create_task(_drain(_request(audio, track, CrossfadeMode.DISABLED)))
+    track_request = asyncio.create_task(
+        drain_flow_stream(open_item_stream(audio, track, CrossfadeMode.DISABLED))
+    )
     await asyncio.sleep(0)
-    clip_output = first_chunk + await _drain(clip_stream)
+    clip_output = first_chunk + await drain_flow_stream(clip_stream)
     track_output = await track_request
 
     cast("Any", audio.smart_fades_mixer.build).assert_not_awaited()
@@ -198,12 +209,12 @@ def test_a_declared_overlap_follows_the_sample_rate_rule_of_the_player(
     expected: bool,
 ) -> None:
     """A rate switch only matters between item streams; a flow stream plays one rate."""
-    track = _declared_track()
-    audio, mass = _item_audio(monkeypatch, next_item=track, load_next=[track])
+    track = overlap_planned_track()
+    audio, mass = voice_over_item_audio(monkeypatch, next_item=track, load_next=[track])
     mass.config.get_protocol_value.return_value = player_plays_gapless_across_rates
 
     allowed = audio.crossfade_allowed(
-        cast("Any", _clip()),
+        cast("Any", voice_over_clip()),
         crossfade_mode=CrossfadeMode.VOICE_OVER,
         protocol_id="player-1",
         flow_mode=flow_mode,
@@ -228,11 +239,13 @@ async def test_the_voice_plays_whole_when_the_next_item_fails_to_load(
     monkeypatch: pytest.MonkeyPatch, load_next: list[Any]
 ) -> None:
     """A next item that cannot be loaded costs the voice over, never the end of the voice."""
-    clip = _clip()
-    audio, _mass = _item_audio(monkeypatch, next_item=_declared_track(), load_next=load_next)
-    _install_item_streams(monkeypatch, audio)
+    clip = voice_over_clip()
+    audio, _mass = voice_over_item_audio(
+        monkeypatch, next_item=overlap_planned_track(), load_next=load_next
+    )
+    install_item_streams(monkeypatch, audio)
 
-    output = await _drain(_request(audio, clip, CrossfadeMode.VOICE_OVER))
+    output = await drain_flow_stream(open_item_stream(audio, clip, CrossfadeMode.VOICE_OVER))
 
     cast("Any", audio.smart_fades_mixer.build).assert_not_awaited()
     assert output == bytes([CLIP_MARKER]) * CLIP_SECONDS * SAMPLE_SIZE
@@ -243,12 +256,12 @@ async def test_a_track_without_a_fade_out_never_loads_the_next_item(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A request that only picks up the fade into its item leaves the next item to its own."""
-    track = _declared_track()
-    following = _track("item-3", "Following")
-    audio, mass = _item_audio(monkeypatch, next_item=following, load_next=[following])
-    _install_item_streams(monkeypatch, audio)
+    track = overlap_planned_track()
+    following = track_without_overlap("item-3", "Following")
+    audio, mass = voice_over_item_audio(monkeypatch, next_item=following, load_next=[following])
+    install_item_streams(monkeypatch, audio)
 
-    output = await _drain(_request(audio, track, CrossfadeMode.DISABLED))
+    output = await drain_flow_stream(open_item_stream(audio, track, CrossfadeMode.DISABLED))
 
     mass.player_queues.load_next_queue_item.assert_not_awaited()
     assert output == bytes([TRACK_MARKER]) * TRACK_SECONDS * SAMPLE_SIZE
@@ -259,14 +272,20 @@ async def test_a_fade_mixed_in_another_session_is_discarded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A skip during the clip starts a new session, where the track plays from its start."""
-    clip = _clip()
-    track = _declared_track()
-    audio, _mass = _item_audio(monkeypatch, next_item=track, load_next=[track, QueueEmpty])
-    _install_item_streams(monkeypatch, audio)
-    await _drain(_request(audio, clip, CrossfadeMode.VOICE_OVER, session_id="session-1"))
+    clip = voice_over_clip()
+    track = overlap_planned_track()
+    audio, _mass = voice_over_item_audio(
+        monkeypatch, next_item=track, load_next=[track, QueueEmpty]
+    )
+    install_item_streams(monkeypatch, audio)
+    await drain_flow_stream(
+        open_item_stream(audio, clip, CrossfadeMode.VOICE_OVER, session_id="session-1")
+    )
     stale = audio._crossfade_handover["queue-1"]
 
-    output = await _drain(_request(audio, track, CrossfadeMode.DISABLED, session_id="session-2"))
+    output = await drain_flow_stream(
+        open_item_stream(audio, track, CrossfadeMode.DISABLED, session_id="session-2")
+    )
 
     assert output == bytes([TRACK_MARKER]) * TRACK_SECONDS * SAMPLE_SIZE
     assert track.streamdetails.seek_position == 0
@@ -342,11 +361,13 @@ async def test_a_declared_clip_is_mixed_on_a_gapless_player_with_crossfade_off(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The overlap is the clip's own transition, not the queue's crossfade."""
-    controller, request, seen = _single_item_handler(is_realtime=False, capture_ffmpeg=monkeypatch)
+    controller, request, seen = single_item_handler_stopping_early(
+        is_realtime=False, capture_ffmpeg=monkeypatch
+    )
     _declare_clip(controller)
     controller.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
 
-    with pytest.raises(_FfmpegArgsCaptured):
+    with pytest.raises(FfmpegArgsCaptured):
         await controller.serve_queue_item_stream(request)
 
     assert seen["crossfade_enabled"] is True
@@ -359,11 +380,13 @@ async def test_a_declared_clip_plays_plainly_on_a_player_without_gapless(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A player that leaves a gap between two items gets the clip whole."""
-    controller, request, seen = _single_item_handler(is_realtime=False, capture_ffmpeg=monkeypatch)
+    controller, request, seen = single_item_handler_stopping_early(
+        is_realtime=False, capture_ffmpeg=monkeypatch
+    )
     _declare_clip(controller)
     controller.mass.players.get_output_protocol.return_value.supported_features = set()
 
-    with pytest.raises(_FfmpegArgsCaptured):
+    with pytest.raises(FfmpegArgsCaptured):
         await controller.serve_queue_item_stream(request)
 
     assert seen["crossfade_enabled"] is False
@@ -376,11 +399,13 @@ async def test_a_track_with_crossfade_off_takes_the_fade_into_it(
     monkeypatch: pytest.MonkeyPatch, fade_in_pending: bool
 ) -> None:
     """A track whose queue does not crossfade still plays the voice over the item before mixed."""
-    controller, request, seen = _single_item_handler(is_realtime=False, capture_ffmpeg=monkeypatch)
+    controller, request, seen = single_item_handler_stopping_early(
+        is_realtime=False, capture_ffmpeg=monkeypatch
+    )
     controller.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
     controller.audio.fade_into_pending.return_value = fade_in_pending
 
-    with pytest.raises(_FfmpegArgsCaptured):
+    with pytest.raises(FfmpegArgsCaptured):
         await controller.serve_queue_item_stream(request)
 
     controller.audio.fade_into_pending.assert_called_once_with("queue-1", "item-1")
@@ -403,19 +428,23 @@ async def test_an_early_request_for_the_track_waits_for_the_clips_mix(
     The clip claims the boundary for the item its overlap names before its body goes
     out, so the track's request waits for the mix instead of playing the intro itself.
     """
-    clip = _clip()
-    track = _declared_track()
-    audio, _mass = _item_audio(monkeypatch, next_item=track, load_next=[track, QueueEmpty])
-    opened = _install_item_streams(monkeypatch, audio)
+    clip = voice_over_clip()
+    track = overlap_planned_track()
+    audio, _mass = voice_over_item_audio(
+        monkeypatch, next_item=track, load_next=[track, QueueEmpty]
+    )
+    opened = install_item_streams(monkeypatch, audio)
 
-    clip_stream = _request(audio, clip, CrossfadeMode.VOICE_OVER)
+    clip_stream = open_item_stream(audio, clip, CrossfadeMode.VOICE_OVER)
     first_chunk = await anext(clip_stream)
     assert audio.fade_into_pending("queue-1", "item-2")
 
     # the track's request arrives while the clip's body is still streaming
-    track_request = asyncio.create_task(_drain(_request(audio, track, CrossfadeMode.DISABLED)))
+    track_request = asyncio.create_task(
+        drain_flow_stream(open_item_stream(audio, track, CrossfadeMode.DISABLED))
+    )
     await asyncio.sleep(0)
-    clip_output = first_chunk + await _drain(clip_stream)
+    clip_output = first_chunk + await drain_flow_stream(clip_stream)
     track_output = await track_request
 
     assert len(clip_output) == CLIP_SECONDS * SAMPLE_SIZE
@@ -430,12 +459,14 @@ async def test_a_clip_torn_down_before_its_boundary_releases_the_early_claim(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A clip whose stream ends early leaves nothing for the track's request to wait on."""
-    clip = _clip()
-    track = _declared_track()
-    audio, _mass = _item_audio(monkeypatch, next_item=track, load_next=[track, QueueEmpty])
-    _install_item_streams(monkeypatch, audio)
+    clip = voice_over_clip()
+    track = overlap_planned_track()
+    audio, _mass = voice_over_item_audio(
+        monkeypatch, next_item=track, load_next=[track, QueueEmpty]
+    )
+    install_item_streams(monkeypatch, audio)
 
-    clip_stream = _request(audio, clip, CrossfadeMode.VOICE_OVER)
+    clip_stream = open_item_stream(audio, clip, CrossfadeMode.VOICE_OVER)
     await anext(clip_stream)
     assert audio.fade_into_pending("queue-1", "item-2")
 
@@ -449,17 +480,19 @@ async def test_a_failed_next_item_load_releases_the_early_claim(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A load that blows up after the clip's body leaves nothing for the track's request to wait on."""
-    clip = _clip()
-    track = _declared_track()
-    audio, _mass = _item_audio(monkeypatch, next_item=track, load_next=[RuntimeError("boom")])
-    _install_item_streams(monkeypatch, audio)
+    clip = voice_over_clip()
+    track = overlap_planned_track()
+    audio, _mass = voice_over_item_audio(
+        monkeypatch, next_item=track, load_next=[RuntimeError("boom")]
+    )
+    install_item_streams(monkeypatch, audio)
 
-    clip_stream = _request(audio, clip, CrossfadeMode.VOICE_OVER)
+    clip_stream = open_item_stream(audio, clip, CrossfadeMode.VOICE_OVER)
     await anext(clip_stream)
     assert audio.fade_into_pending("queue-1", "item-2")
 
     with pytest.raises(RuntimeError):
-        await _drain(clip_stream)
+        await drain_flow_stream(clip_stream)
 
     assert not audio.fade_into_pending("queue-1", "item-2")
     assert "queue-1" not in audio._crossfade_pending

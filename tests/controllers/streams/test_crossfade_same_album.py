@@ -13,7 +13,7 @@ from music_assistant.controllers.streams.audio import StreamsAudio
 from tests.controllers.streams.transition_rig import (
     OTHER_PROVIDER_ALBUM,
     PROVIDER_ALBUM,
-    _queue_item,
+    album_queue_item,
 )
 
 LIBRARY_ALBUM = Album(
@@ -64,7 +64,7 @@ def _crossfade_allowed(current: QueueItem, next_item: QueueItem, **kwargs: Any) 
 def test_same_album_from_one_provider_is_not_crossfaded() -> None:
     """Two tracks that both still carry the provider album are recognised as one album."""
     assert not _crossfade_allowed(
-        _queue_item("track-1", PROVIDER_ALBUM), _queue_item("track-2", PROVIDER_ALBUM)
+        album_queue_item("track-1", PROVIDER_ALBUM), album_queue_item("track-2", PROVIDER_ALBUM)
     )
 
 
@@ -75,22 +75,23 @@ def test_library_album_matches_the_provider_album_of_an_unloaded_next_item() -> 
     Both describe the same album, so the boundary must stay gapless.
     """
     assert not _crossfade_allowed(
-        _queue_item("track-1", LIBRARY_ALBUM), _queue_item("track-2", PROVIDER_ALBUM)
+        album_queue_item("track-1", LIBRARY_ALBUM), album_queue_item("track-2", PROVIDER_ALBUM)
     )
 
 
 def test_different_albums_are_crossfaded() -> None:
     """A boundary between two genuinely different albums still gets its crossfade."""
     assert _crossfade_allowed(
-        _queue_item("track-1", LIBRARY_ALBUM), _queue_item("track-2", OTHER_PROVIDER_ALBUM)
+        album_queue_item("track-1", LIBRARY_ALBUM),
+        album_queue_item("track-2", OTHER_PROVIDER_ALBUM),
     )
 
 
 def test_same_album_is_crossfaded_when_the_user_allows_it() -> None:
     """The same-album guard stays overridable by the streams config option."""
     assert _crossfade_allowed(
-        _queue_item("track-1", LIBRARY_ALBUM),
-        _queue_item("track-2", PROVIDER_ALBUM),
+        album_queue_item("track-1", LIBRARY_ALBUM),
+        album_queue_item("track-2", PROVIDER_ALBUM),
         allow_same_album=True,
     )
 
@@ -98,55 +99,55 @@ def test_same_album_is_crossfaded_when_the_user_allows_it() -> None:
 def test_tracks_played_from_one_album_are_not_crossfaded() -> None:
     """Tracks played from one album, or its folder, stay gapless whatever album they carry."""
     assert not _crossfade_allowed(
-        _queue_item("track-1", PROVIDER_ALBUM, origin=ALBUM_ORIGIN),
-        _queue_item("track-2", None, origin=ALBUM_ORIGIN),
+        album_queue_item("track-1", PROVIDER_ALBUM, origin=ALBUM_ORIGIN),
+        album_queue_item("track-2", None, origin=ALBUM_ORIGIN),
     )
 
 
 def test_tracks_played_from_different_albums_are_crossfaded() -> None:
     """The boundary between two album plays still gets its crossfade."""
     assert _crossfade_allowed(
-        _queue_item("track-1", None, origin=ALBUM_ORIGIN),
-        _queue_item("track-2", None, origin=OTHER_ALBUM_ORIGIN),
+        album_queue_item("track-1", None, origin=ALBUM_ORIGIN),
+        album_queue_item("track-2", None, origin=OTHER_ALBUM_ORIGIN),
     )
 
 
 def test_album_and_playlist_sharing_a_library_id_are_crossfaded() -> None:
     """An album play followed by a playlist play is crossfaded, even when their ids match."""
     assert _crossfade_allowed(
-        _queue_item("track-1", None, origin=ALBUM_ORIGIN),
-        _queue_item("track-2", None, origin=PLAYLIST_ORIGIN),
+        album_queue_item("track-1", None, origin=ALBUM_ORIGIN),
+        album_queue_item("track-2", None, origin=PLAYLIST_ORIGIN),
     )
 
 
 def test_tracks_of_one_album_in_a_playlist_are_not_crossfaded() -> None:
     """A playlist that plays an album's tracks in a row keeps them gapless."""
     assert not _crossfade_allowed(
-        _queue_item("track-1", LIBRARY_ALBUM, origin=PLAYLIST_ORIGIN),
-        _queue_item("track-2", PROVIDER_ALBUM, origin=PLAYLIST_ORIGIN),
+        album_queue_item("track-1", LIBRARY_ALBUM, origin=PLAYLIST_ORIGIN),
+        album_queue_item("track-2", PROVIDER_ALBUM, origin=PLAYLIST_ORIGIN),
     )
 
 
 def test_playlist_moving_on_to_another_album_is_crossfaded() -> None:
     """Only an album play keeps its tracks gapless, not any container that holds them."""
     assert _crossfade_allowed(
-        _queue_item("track-1", LIBRARY_ALBUM, origin=PLAYLIST_ORIGIN),
-        _queue_item("track-2", OTHER_PROVIDER_ALBUM, origin=PLAYLIST_ORIGIN),
+        album_queue_item("track-1", LIBRARY_ALBUM, origin=PLAYLIST_ORIGIN),
+        album_queue_item("track-2", OTHER_PROVIDER_ALBUM, origin=PLAYLIST_ORIGIN),
     )
 
 
 def test_item_without_an_origin_is_compared_on_its_album() -> None:
     """A track played on its own after the album it belongs to stays gapless."""
     assert not _crossfade_allowed(
-        _queue_item("track-1", LIBRARY_ALBUM, origin=ALBUM_ORIGIN),
-        _queue_item("track-2", PROVIDER_ALBUM),
+        album_queue_item("track-1", LIBRARY_ALBUM, origin=ALBUM_ORIGIN),
+        album_queue_item("track-2", PROVIDER_ALBUM),
     )
 
 
 def test_album_play_is_crossfaded_when_the_user_allows_it() -> None:
     """The streams config option also overrides the guard for tracks played from one album."""
     assert _crossfade_allowed(
-        _queue_item("track-1", None, origin=ALBUM_ORIGIN),
-        _queue_item("track-2", None, origin=ALBUM_ORIGIN),
+        album_queue_item("track-1", None, origin=ALBUM_ORIGIN),
+        album_queue_item("track-2", None, origin=ALBUM_ORIGIN),
         allow_same_album=True,
     )
