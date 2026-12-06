@@ -566,7 +566,7 @@
     "source_selection": "Source selection",
     "items_to_select": "Tracks to play",
     "default_enqueue_option": "Default play action",
-    "click_actions": "Click actions",
+    "click_actions": "Album and playlist tracks",
     "autoplay": "Autoplay",
     "crossfade": "Crossfade",
     "volume_normalization": "Volume normalization",

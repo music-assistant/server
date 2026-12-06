@@ -40,16 +40,7 @@ from music_assistant.controllers.player_queues.config import (
     queue_config_entries,
 )
 from music_assistant.controllers.player_queues.constants import (
-    CLICK_ACTION_BROWSE,
-    CLICK_ACTION_PLAY,
     CONF_AUTOPLAY_MODE,
-    CONF_DEFAULT_CLICK_ACTION_ALBUM,
-    CONF_DEFAULT_CLICK_ACTION_ARTIST,
-    CONF_DEFAULT_CLICK_ACTION_GENRE,
-    CONF_DEFAULT_CLICK_ACTION_PLAYLIST,
-    CONF_DEFAULT_CLICK_ACTION_PODCAST_EPISODE,
-    CONF_DEFAULT_CLICK_ACTION_RADIO,
-    CONF_DEFAULT_CLICK_ACTION_TRACK,
     CONF_DEFAULT_ENQUEUE_OPTION_ALBUM,
     CONF_DEFAULT_ENQUEUE_OPTION_ARTIST,
     CONF_DEFAULT_ENQUEUE_OPTION_GENRE,
@@ -132,41 +123,21 @@ def test_core_config_entries_artist_order() -> None:
     assert entry.category == CATEGORY_ITEMS_TO_SELECT
 
 
-def test_core_config_entries_click_actions() -> None:
+def test_core_config_entries_play_actions() -> None:
     """
-    The click actions clients read: tracks, radio and podcast episodes play, the rest open.
+    The play actions clients read: a track from an album or playlist plays on from there.
 
     This is a cross-client contract rather than something the server itself reads, so the keys,
     their option values and their defaults are pinned here: a client resolving a value that is no
     longer offered would silently fall back to its own behaviour.
     """
     by_key = _by_key(core_config_entries(_mass(similar_tracks=True, smart_fades=True)))
-    click_defaults = {
-        CONF_DEFAULT_CLICK_ACTION_ARTIST: CLICK_ACTION_BROWSE,
-        CONF_DEFAULT_CLICK_ACTION_ALBUM: CLICK_ACTION_BROWSE,
-        CONF_DEFAULT_CLICK_ACTION_TRACK: CLICK_ACTION_PLAY,
-        CONF_DEFAULT_CLICK_ACTION_GENRE: CLICK_ACTION_BROWSE,
-        CONF_DEFAULT_CLICK_ACTION_RADIO: CLICK_ACTION_PLAY,
-        CONF_DEFAULT_CLICK_ACTION_PODCAST_EPISODE: CLICK_ACTION_PLAY,
-        CONF_DEFAULT_CLICK_ACTION_PLAYLIST: CLICK_ACTION_BROWSE,
-    }
-    for key, default in click_defaults.items():
-        assert by_key[key].default_value == default
-        assert {opt.value for opt in by_key[key].options} == {
-            CLICK_ACTION_BROWSE,
-            CLICK_ACTION_PLAY,
-        }
     for key in (CONF_DEFAULT_PLAY_ACTION_ALBUM_TRACK, CONF_DEFAULT_PLAY_ACTION_PLAYLIST_TRACK):
         assert by_key[key].default_value == PLAY_ACTION_PLAY_FROM_HERE
         assert {opt.value for opt in by_key[key].options} == {
             PLAY_ACTION_PLAY_FROM_HERE,
             PLAY_ACTION_PLAY_TRACK,
         }
-    for key in (
-        *click_defaults,
-        CONF_DEFAULT_PLAY_ACTION_ALBUM_TRACK,
-        CONF_DEFAULT_PLAY_ACTION_PLAYLIST_TRACK,
-    ):
         assert by_key[key].category == CATEGORY_CLICK_ACTIONS
         # a hidden entry would never reach the settings UI these are configured from
         assert by_key[key].hidden is False
@@ -192,7 +163,7 @@ def test_core_config_entries_global_feature_defaults() -> None:
 
 
 def test_core_config_entries_section_order() -> None:
-    """The sections come in the order clients show them, with what a click does first."""
+    """The sections come in the order clients show them, with the play actions first."""
     entries = core_config_entries(_mass(similar_tracks=True, smart_fades=True))
     assert list(dict.fromkeys(entry.category for entry in entries)) == [
         CATEGORY_CLICK_ACTIONS,
