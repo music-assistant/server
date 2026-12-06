@@ -33,7 +33,7 @@ from music_assistant.helpers.config_entries import (
 )
 from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.json import SerializableType
-from music_assistant.helpers.player import get_active_queue_or_source, get_playback_owner
+from music_assistant.helpers.player import get_active_queue_or_source
 from music_assistant.helpers.process import AsyncProcess
 from music_assistant.helpers.util import (
     get_ip_addresses,
@@ -277,7 +277,7 @@ class AirPlayProvider(PlayerProvider):
         if target is None:
             return supported_remote_commands(None, None)
         # the media of the owner: that of a group member follows it only after a moment
-        playback_owner = get_playback_owner(self.mass, target)
+        playback_owner = self.mass.players.get_playback_owner(target)
         return supported_remote_commands(
             get_active_queue_or_source(self.mass, playback_owner), playback_owner.current_media
         )
