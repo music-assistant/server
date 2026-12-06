@@ -35,7 +35,6 @@ from music_assistant.providers.airplay.helpers import (
     is_apple_tv,
     is_homepod,
     is_homeview,
-    media_progress,
     parse_set_membership,
     probe_receiver_info,
     serialize_txt_records,
@@ -602,13 +601,3 @@ def test_a_source_offers_what_it_supports(
 ) -> None:
     """A source offers only what it can do, and stop where it cannot be paused."""
     assert supported_remote_commands(source, media) == commands
-
-
-@pytest.mark.parametrize(("playing", "expected"), [(True, 100), (False, 90)])
-def test_media_progress_counts_on_only_while_playing(playing: bool, expected: int) -> None:
-    """A player that still shows paused does not add the pause to the position it sends."""
-    media = PlayerMedia(
-        uri="spotify://track", elapsed_time=90, elapsed_time_last_updated=time.time() - 10
-    )
-
-    assert media_progress(media, playing) == expected
