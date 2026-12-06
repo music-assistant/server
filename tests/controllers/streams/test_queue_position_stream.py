@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -12,6 +12,7 @@ from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.controllers.streams.controller import StreamsController
+from tests.controllers.streams.route_rig import real_streams_controller
 
 QUEUE_ID = "q1"
 SESSION_ID = "sess1"
@@ -33,16 +34,13 @@ def _make_request(method: str = "GET", **address: str) -> MagicMock:
     return request
 
 
-def _make_controller() -> MagicMock:
+def _make_controller() -> Any:
     """Build a bare streams controller wired up to just past the request validation."""
-    ctrl = MagicMock()
+    ctrl = real_streams_controller(MagicMock(), MagicMock(), {})
     ctrl.logger = Mock()
     ctrl._log_request = Mock()
     ctrl._open_item_streams = {}
     ctrl._ended_item_streams = {}
-    for helper in ("_requested_item_ids", "_ended_item_ids", "_release_abandoned_item_sources"):
-        setattr(ctrl, helper, MethodType(getattr(StreamsController, helper), ctrl))
-    ctrl.mass = MagicMock()
 
     queue = MagicMock()
     queue.queue_id = QUEUE_ID

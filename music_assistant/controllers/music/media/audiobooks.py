@@ -779,6 +779,7 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
             item_id=db_row["item_id"],
             date_added=datetime.fromtimestamp(db_row["timestamp_added"], tz=UTC),
             provider_mappings=self._parse_sync_details_mappings(db_row),
+            images=self._parse_sync_details_images(db_row),
             artist_links=frozenset(
                 (int(artist_id), artist_type, inst, item_id)
                 for artist_id, artist_type, inst, item_id in json_loads(db_row["artist_links"])

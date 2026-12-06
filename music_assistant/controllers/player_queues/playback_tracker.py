@@ -60,6 +60,7 @@ from music_assistant.controllers.player_queues.helpers import (
     origin_for,
     played_from_album,
 )
+from music_assistant.controllers.streams.inband_titles import apply_heard_inband_title
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     set_current_user,
     set_impersonated_user,
@@ -302,6 +303,14 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             self.signal_update(queue_id)
 
         # handle updating stream_metadata if needed
+        if (
+            queue.current_item
+            and (streamdetails := queue.current_item.streamdetails)
+            and streamdetails.stream_metadata_update_callback
+            and apply_heard_inband_title(streamdetails, queue.corrected_elapsed_time)
+        ):
+            # the listener reached a new song, the provider shows it now
+            streamdetails.stream_metadata_last_updated = None
         if (
             queue.current_item
             and (streamdetails := queue.current_item.streamdetails)

@@ -16,6 +16,7 @@ CONF_DISPLAY = "display"
 CONF_VISUALIZATION = "visualization"
 CONF_STORED_VOLUME = "stored_volume"
 CONF_STORED_POWER = "stored_power"
+CONF_STORED_MUTED = "stored_muted"
 # category for caching previous player state (bumped to invalidate old format)
 CACHE_CATEGORY_PREV_STATE = 1
 

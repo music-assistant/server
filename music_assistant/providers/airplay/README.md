@@ -506,7 +506,7 @@ A volume is still sent when the AirPlay output itself is the resolved volume con
 
 Devices can report their own volume changes back over DACP; Music Assistant applies them unless `ignore_volume` is set, and sets that level on the device over AirPlay whichever control owns the volume: a Sonos holds a change made with its own controls (app, buttons, its API) until the sender sets it. The level goes back exactly as reported (`VOLUME_DB`), because a level rounded to a whole percent can move a device a step on its own scale. The DACP volume reports of Apple devices are always ignored: a HomePod holds its reports back for 5 seconds for every connected sender whose DACP service it can not find, such as the control connection, so an old level can arrive long after a newer one.
 
-The volume of a HomePod is followed over its control connection (MRP) instead, idle and while it plays from Music Assistant. That is the volume the stream plays at, and its reports arrive in order. They are only taken over, never sent back to the device, and a 0 never mutes the player. A home theater set is followed, and set while it is idle, through the control connection to one of its HomePods (see [Home Theater Sets](#home-theater-sets)). On an Apple TV outside a set the native volume is separate from the one of the stream, and is ignored while it plays from Music Assistant.
+The volume of a HomePod or HomeView is followed over its control connection (MRP) instead, idle and while it plays from Music Assistant. That is the volume the stream plays at, and its reports arrive in order. They are only taken over, never sent back to the device, and a 0 never mutes the player. A home theater set is followed, and set while it is idle, through the control connection to one of its HomePods (see [Home Theater Sets](#home-theater-sets)). On an Apple TV outside a set the native volume is separate from the one of the stream, and is ignored while it plays from Music Assistant.
 
 A receiver also echoes back every level it is handed, and an echo that arrives after the next level was sent would be read as the user reaching for the volume and written straight back to the device. Reports are therefore ignored for a short window after Music Assistant sends a volume itself, and for the whole span of an announcement.
 
@@ -716,9 +716,14 @@ and control connections:
 Apple TV models generally expose pairable Companion and an AirPlay MRP tunnel.
 Current HomePod firmware advertises Companion without a PIN-pairing path, so
 Companion power/wake control is not available; HomePods instead use AirPlay's
-transient MRP tunnel with no PIN or persisted credentials. Third-party receivers
-remain audio protocols regardless of advertised control capabilities, which
-keeps the way they are combined with the other protocols of the device stable.
+transient MRP tunnel with no PIN or persisted credentials. A HomeView refuses the
+transient tunnel and shows no PIN for an MRP pairing, so its tunnel reuses the HAP
+keys of the streaming pairing (converted to pyatv's format, with the `psi` TXT value
+as the accessory identifier, or `pi` when there is no `psi`); without a streaming
+pairing it is not monitored.
+Third-party receivers remain audio protocols regardless of advertised control
+capabilities, which keeps the way they are combined with the other protocols of
+the device stable.
 
 **For more details on output protocols and protocol linking**, see the [Player Controller README](../../controllers/players/README.md), which explains:
 - How the protocols of one physical device are attached to one player

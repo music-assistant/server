@@ -36,6 +36,7 @@ from music_assistant.models.player_protocol import PlayableFormat
 from music_assistant.providers.squeezelite.constants import (
     CONF_ENTRY_DISPLAY,
     CONF_ENTRY_VISUALIZATION,
+    CONF_STORED_MUTED,
     CONF_STORED_POWER,
     CONF_STORED_VOLUME,
     DEFAULT_PLAYER_VOLUME,
@@ -531,6 +532,83 @@ async def test_volume_changed_on_the_player_is_stored() -> None:
 
         player.handle_slim_event(event)
         mass.config.set_protocol_value.assert_called_once()
+
+
+def test_the_player_offers_its_mute_to_music_assistant() -> None:
+    """The library mutes with zero gain, so the mute is safe to offer and shows in Music Assistant."""
+    player, _ = _connected_player()
+
+    assert PlayerFeature.VOLUME_MUTE in player.supported_features
+
+
+@pytest.mark.parametrize("muted", [True, False])
+async def test_the_mute_goes_to_the_client(muted: bool) -> None:
+    """The library mutes and unmutes the player; the level it returns to stays in its model."""
+    player, _ = _player_for_volume_restore({}, None)
+
+    await player.volume_mute(muted)
+
+    cast("MagicMock", player.client).mute.assert_awaited_once_with(muted)
+
+
+async def test_a_saved_mute_is_restored_when_the_player_connects() -> None:
+    """A player that was muted when it went away comes back muted, until it is unmuted."""
+    stored: dict[str, object] = {CONF_STORED_VOLUME: 20, CONF_STORED_MUTED: True}
+    player, mass = _player_for_volume_restore(stored, None)
+
+    with patch.object(player, "update_attributes"):
+        await player.setup()
+
+    cast("MagicMock", player.client).mute.assert_awaited_once_with(True)
+    mass.players.register.assert_awaited_once_with(player)
+
+
+@pytest.mark.parametrize("stored_muted", [None, False])
+async def test_a_player_that_was_not_muted_is_not_muted_when_it_connects(
+    stored_muted: bool | None,
+) -> None:
+    """Nothing saved, or a saved unmuted state, leaves the player as it connected."""
+    stored: dict[str, object] = {CONF_STORED_VOLUME: 20}
+    if stored_muted is not None:
+        stored[CONF_STORED_MUTED] = stored_muted
+    player, _ = _player_for_volume_restore(stored, None)
+
+    with patch.object(player, "update_attributes"):
+        await player.setup()
+
+    cast("MagicMock", player.client).mute.assert_not_awaited()
+
+
+async def test_the_unmuted_state_a_player_connects_with_is_not_saved_over_a_saved_mute() -> None:
+    """The client starts unmuted: an update before the saved mute is restored must not save that."""
+    stored: dict[str, object] = {CONF_STORED_VOLUME: 20, CONF_STORED_MUTED: True}
+    player, _ = _player_for_volume_restore(stored, None)
+
+    with patch.object(player, "update_attributes"), patch.object(player, "update_state"):
+        player.handle_slim_event(SlimEvent(type=SlimEventType.PLAYER_UPDATED, player_id="p1"))
+
+    assert stored[CONF_STORED_MUTED] is True
+
+
+async def test_a_change_of_the_mute_after_connecting_is_saved_once() -> None:
+    """A mute or an unmute, from the device or from Music Assistant, is kept for the next connect."""
+    stored: dict[str, object] = {}
+    player, mass = _player_for_volume_restore(stored, None)
+    client = cast("MagicMock", player.client)
+    with patch.object(player, "update_attributes"), patch.object(player, "update_state"):
+        await player.setup()
+        mass.config.set_protocol_value.reset_mock()
+        event = SlimEvent(type=SlimEventType.PLAYER_UPDATED, player_id="p1")
+
+        client.muted = True
+        player.handle_slim_event(event)
+        player.handle_slim_event(event)
+        assert stored[CONF_STORED_MUTED] is True
+        mass.config.set_protocol_value.assert_called_once()
+
+        client.muted = False
+        player.handle_slim_event(event)
+        assert stored[CONF_STORED_MUTED] is False
 
 
 def _connecting_player(

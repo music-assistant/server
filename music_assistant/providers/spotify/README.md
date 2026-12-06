@@ -6,12 +6,12 @@ flow, stored per instance):
 
 - **`backends/librespot.py`** — the bundled community librespot fork. One
   `librespot --single-track` process per item, yielding the original Ogg Vorbis stream
-  (passthrough). Simple, but relies on reverse-engineered internals: accounts created
-  since December 2024 cannot use it.
+  (passthrough). Simple, but relies on reverse-engineered internals that Spotify is
+  phasing out: only accounts that used such an engine in the past year can still play on it.
 - **`backends/soloist.py`** — Spotify Soloist, Spotify's official headless client. One
-  `soloist` run per playback session, playing a queue's items one after another into a
-  private PulseAudio capture sink (`music_assistant/helpers/pulse_capture.py`) whose FIFO is read back slightly above realtime pace
-  as s32le/44.1kHz PCM. Driven over the daemon's local WebSocket API.
+  `soloist --single-track` run per item, rendering into a private PulseAudio capture
+  sink (`music_assistant/helpers/pulse_capture.py`) whose FIFO is read back slightly
+  above realtime pace as s32le/44.1kHz PCM. Driven over the daemon's local WebSocket API.
 
 Source capacity is **3** on librespot (two playing queues plus a prebuffer) and **1**
 on Soloist: the account's single stream. The queue's prefetch takes the freed slot the
@@ -81,49 +81,55 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   is the capture sink's PCM, declared as `decoded_audio_format`; that is the format the
   streams core hands ffmpeg, while `audio_format` is for display. Note MA classifies
   24-bit/44.1kHz as hi-res rather than lossless.
+- **Catalogue format.** Tracks and albums are listed (`catalog_audio_format`, on their
+  provider mappings) as FLAC 16-bit/44.1kHz only on soloist at the lossless tier, and as
+  Ogg 320 otherwise; audiobooks and episodes keep their Ogg format. It is CD quality
+  rather than the stream's 24-bit claim because the real bit depth is never reported, and
+  source selection would otherwise rank every Spotify track above a local lossless copy.
+  A one-time library migration stores it on the mappings of existing library items.
 - **One daemon per data directory**: the engine refuses to start while another
   run still holds it, so `_run_lock` covers the teardown as well as the
   bookkeeping — a replacement run is never spawned before the previous daemon
   has been reaped.
-- **One engine run per playback session**: a run is one ordinary-mode daemon, started
-  with shuffle, repeat-context and repeat-track off, that plays a queue's items one after
-  another. While an item streams, the track that follows it is fed into the engine's own
-  queue (`add_to_queue`) in the item's last seconds (see crossfade below). When the
-  engine moves on to it, the capture is cut at the engine's exact track length counted
-  from the item's first sample, and the rest goes to the next item, which the queue then
-  claims from the running engine. Every item has its
-  own cushion and its own stream, so the outgoing one drains while the next one renders.
-  Seeks, skips and jumps to an item that was not fed (an episode, which the engine will
-  not take into its queue) move the same engine: sink suspended, FIFO drained, command confirmed, sink resumed. A fed
-  item nobody claims within 10 s, or a run left serving nobody for 2 s, stops the
-  daemon. So does a stream letting go of an item the engine owed audio for 5 s
-  (`_STUCK_ENGINE_S`): that engine may never send any again, and the next request
-  would fail on it too. A request the running engine cannot serve (the player's
-  normalization switch changed, the engine died, a move that did not land) gets a
-  fresh run.
+- **One engine run per item**: a run is one `--single-track` daemon. It plays its one
+  URI with shuffle and repeat off, reports `idle` when the item ends and exits. The
+  next item, a skip and a jump each get a fresh run, which costs a spawn and a sign-in:
+  about 0.7 s from the spawn to the first audio. Nothing is queued on the engine, so the
+  account's crossfade setting and its own Spotify queue have nothing to act on.
+- **A seek keeps the engine**: a stream that lets go of its run before the item ended
+  (a seek, a restart, a skip, a stop) leaves the daemon running for 2 s
+  (`_SEEK_GRACE_S`), its audio read and dropped. A new request for the same item within
+  that time seeks the running engine over the WebSocket: sink suspended, FIFO drained,
+  seek confirmed by a position report, sink resumed. Any other request, or none, stops
+  the daemon, and an engine that owed audio for 5 s (`_STUCK_ENGINE_S`) is not kept at
+  all. A request that finds the engine gone (a resume after a pause, a seek the engine
+  would not take, a normalization switch that changed) gets a fresh run, which seeks the
+  same way before any audio is released.
 - **One stream slot**: a Spotify account supports a single active stream, and the run
-  is it. A request for another item while a run is live is reported as
+  is it. A request for another item while a stream holds the run is reported as
   `ProviderStreamLimitError` capacity: a speculative prepare gives up softly (or waits
   its slot budget out), and the real request gets the slot once the stream holding it
   is released. A start on *another player* while a run plays is refused at once with
   `ProviderStreamHeldError`, naming the player that holds Spotify: the run delivers at
   playback pace, so nothing would free the slot within the wait budget anyway. The slot
-  frees the moment an item's audio has *fully arrived* — the
-  buffer's fill closes the provider stream at EOF and the fill-complete hook starts
+  frees the moment an item's audio has *fully arrived* — the buffer's fill closes the
+  provider stream at EOF, which tears the run down, and the fill-complete hook starts
   fetching the next queue item right away, so the engine's ~1.1x delivery surplus
-  carries over from one item to the next, up to the lead limit (see Pacing). A new
-  request for the very item being delivered is a seek of it: the running engine seeks
-  to the target. A continuation the seek
-  replaced (an audiobook's next chapter) ends with `StreamSupersededError` instead of
-  taking the run back.
-- **The Spotify app can see the run.** While a queue plays, the engine shows up in the
-  Spotify apps as the Spotify Connect device "Music Assistant Playback". Shuffle or
-  repeat switched on from the app is switched off again, and the engine's volume is held
-  at 100. Playing on the account from another device, or moving playback away from it,
-  takes the device over: that fails the item being streamed and the queue moves on. A
-  pause from the app or Web API stalls the stream, so the run stops the queue on it. Play
-  in Music Assistant resumes at the same position; play in the Spotify app does not.
-- **A fresh run asks before it takes the account from another device.** With no run up,
+  carries over from one item to the next. The queue only chains that fetch from the item
+  the player is reading, so the fills cannot run ahead of the player on their own. A
+  continuation that a seek replaced (an audiobook's next chapter) ends with
+  `StreamSupersededError` instead of taking the run back.
+- **The Spotify app can see the run.** While an item plays, the engine shows up in the
+  Spotify apps as the device "Music Assistant Playback", and the app can pause, play,
+  seek, skip and change its volume. The engine's volume is put back at 100 whenever it
+  reports another one, so the volume control in Music Assistant stays in charge. "Next"
+  in the app ends the run cleanly, which ends the item early and lets the queue move on.
+  Playing on the account from another device takes the device over (the engine reports
+  itself no longer active): that fails the item being streamed and stops the queue. A
+  pause from the app or Web API stalls the stream, so the run stops the queue once the
+  pause has lasted 2 s. Play in Music Assistant resumes at the same position; play in
+  the Spotify app does not.
+- **A queue asks before it takes the account from another device.** Before a run starts,
   `playing_elsewhere` asks Spotify where the account plays (`GET me/player`, within 2 s)
   and names the device when it plays right now and is not "Music Assistant Playback". The
   streams core then plays the item from another account or source the user may use. The
@@ -131,57 +137,54 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   (the default), or leave it playing and refuse the item, naming that device. Taking over
   with nothing else left needs no answer, so a home with one account and no other music
   service sends no request. No answer, a rate limit or nothing playing (204) lets the run
-  start. While a run is up Music Assistant itself is the device, so nothing is asked.
-  Librespot never takes the account over and is never asked about it.
+  start. While a run is up, and for 10 s (`_ACCOUNT_HELD_GRACE_S`) after one that played
+  and did not lose the account, Music Assistant itself is the device, so nothing is asked:
+  that covers the moment between two items of a queue. Librespot never takes the account
+  over and is never asked about it.
 - **The engine must not crossfade**: Music Assistant mixes the boundary itself from the
   tail it holds back, which is what keeps waveforms, beat grids and light sync aligned
   with what is heard — a fade baked into the bytes would shift every track's start
   against its analysis. It also means smart fades work on Spotify audio. Crossfade is
-  written off in the prefs before every spawn, but the engine follows the crossfade in
-  the account's Spotify playback settings on queued boundaries once those settings hold
-  one, and the user keeps that setting for their own Spotify apps. It only crossfades
-  into an item queued earlier than about that crossfade length plus 9 s before the end,
-  so the run holds the next item back and queues it in the current one's last 8 s
-  (`_FEED_LEAD_S`): the two then play back to back. A seek back out of that window
-  skips onto the queued item to take it off the engine and plays the track afresh.
+  written off in the prefs before every spawn, and a single-track run has no next track
+  to fade into, whatever the account's own Spotify playback settings say.
 - **Pacing**: the capture FIFO is reader-clocked — how fast it is read *is* how fast
   the engine plays, because the pipe sink applies no rate limit of its own (read
   unpaced, PulseAudio renders silence rather than pushing back, and the run runs
   off the end of its content). It is read at **1.1x** with a small (1s) initial burst,
-  both ear-tested: the surplus is the lead a boundary's crossfade is built from, while
-  a large burst window is unpaced and audibly destabilizes track starts. Do not add
-  ffmpeg-side pacing on top of this. The pacing clock restarts after any gap instead
-  of making it up, since catching up would mean exactly that unpaced burst. While the
-  buffers of the item and of the one before it hold 60 s (`_MAX_LEAD_S`) or more beyond
-  the furthest their readers asked for, the capture is read at realtime. A lead past
-  90 s (`_EXCESS_LEAD_S`) comes from a reader that stalled or started over (a regroup,
-  an announcement): the capture is then read at 0.5x until the lead is back at 60 s.
-  It is not stopped for that, unlike for a full cushion: the streams core gives up on a
-  source that sends no audio for 20 s. The item before only counts while a stream still
-  reads it, since a skip leaves the rest of it unread for good. Without these limits an
-  item's audio can fully arrive before the speaker asks for it, nothing takes up the
-  item after it from the running engine, and that item starts on a fresh run.
+  both ear-tested: the surplus is the lead a boundary's crossfade is built from and what
+  covers the start of the next run, while a large burst window is unpaced and audibly
+  destabilizes track starts. Do not add ffmpeg-side pacing on top of this. The pacing
+  clock restarts after any gap instead of making it up, since catching up would mean
+  exactly that unpaced burst. What is read and dropped (see below) is paced too, without
+  the burst, which is left to the audio after it.
 - **Backpressure is the cushion's**: the FIFO holds well under a second, so the reader
   drains it continuously into a small bounded cushion the item stream consumes. A full
   cushion — the item's buffer is at its memory-tiered capacity — suspends the capture
-  sink, which pauses the engine; space resumes it. The engine's pause silence is kept
-  out of the delivered PCM the same way, and leading infrastructure silence and the
-  sink's tail padding are trimmed per run.
-- **A buffering engine keeps the sink**: Soloist 2 only goes from `buffering` to
-  `playing` once the sink takes its audio, and it reports `buffering` after a track
-  change, on a start and about 2 s before the end of the last item it was given.
-  Suspending the sink on that report leaves the two waiting on each other, so the sink
-  stays running while a stream waits for the item. The zeros it renders meanwhile are
-  dropped in whole frames and count towards the stall timeout, so an engine that never
-  recovers still fails the item.
-- **Delimiting**: an item ends at its cut, when the engine stops at the end of the last
-  item it was given, or when it wanders on to something it was not given. A daemon exit
-  fails the item it was on; whatever the sink renders after it is padding and is dropped. The
-  delivered length is validated against the item's duration, so an engine that refuses
-  an item (unavailable to the account or region) surfaces as an incomplete delivery
-  instead of a silently 'completed' track. A cold seek is confirmed against the
-  engine's position reports before any PCM is released, with the sink held down until
-  then. Exit code 10 (expired build) triggers a forced binary refresh.
+  sink, which pauses the engine; space resumes it.
+- **The sink runs from the spawn**: Soloist 2 opens its audio stream corked and only goes
+  from `buffering` to `playing` once the sink asks for audio. Holding the sink back
+  until the engine plays leaves the two waiting on each other, so the sink is never
+  suspended for the engine's sake, only for a full cushion and around a seek. The capture
+  is read from the spawn on, and what the sink renders while there is no audio for the
+  stream is dropped: everything before the engine reports its item, and the zeros it
+  pads with while the engine reports `buffering` or `paused`. Padding is dropped in whole
+  frames, so the item keeps its frame grid, and padding of a loading engine counts
+  towards the stall timeout, so an engine that never recovers still fails the item. A
+  short bounded trim (`_MAX_LEAD_TRIM_S`) takes the silence left before the first sample.
+- **Delimiting**: the item ends when the engine is done with it — it reports `idle`,
+  exits, or wanders on to another item — and the capture then reads only silence: that
+  is the sink padding. About 2 s before its end the engine reports `buffering` while the
+  rest of the item still renders, so in an item's last seconds (`_TAIL_ZONE_S`) silence
+  is the item's own. The exact length the engine gives in its `playing` report (to the
+  millisecond; other reports may round it to whole seconds) settles the rest: silence
+  past it is padding and is dropped, and a silent ending that the exit cut short is filled
+  up to it (at most `_MAX_END_PAD_S`). Audio is never cut by that length, and an ending
+  that sounds gets no silence added, so the tracks of a gapless album meet sample to
+  sample. The same length is reported to the streams core as the length of the stream.
+  The delivery is validated: a non-zero exit fails the item whatever it played, a clean
+  exit with no audio is Spotify refusing the item (unavailable to the account or region),
+  and a clean exit part-way is the Spotify app skipping it, which is no error. Exit code
+  10 (expired build) triggers a forced binary refresh.
 - **Normalization**: exactly one of the two normalizes, and a provider option decides
   which. On (the default) the engine's own normalizer is enabled and the provider
   declares `delivers_normalized_audio(streamdetails)` for the item its run is serving,

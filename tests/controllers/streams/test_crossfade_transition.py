@@ -821,3 +821,54 @@ async def test_disable_crossfade_mid_session_applies_at_next_transition(
         ("item-2", CrossfadeMode.DISABLED),
     ]
     assert emitted == TEST_PCM_FORMAT.pcm_sample_size * 60
+
+
+@pytest.mark.parametrize(
+    "chunk_size",
+    [
+        pytest.param(TEST_PCM_FORMAT.pcm_sample_size, id="one-second"),
+        pytest.param(CHUNK_SIZE, id="third-of-a-second"),
+        pytest.param(65536, id="pipe-read"),
+        pytest.param(4 * 1001, id="small-odd"),
+    ],
+)
+async def test_flow_fades_out_over_exactly_the_window(
+    monkeypatch: pytest.MonkeyPatch, chunk_size: int
+) -> None:
+    """A track that is not a whole number of seconds still fades out over the full window."""
+    first_item = _queue_item("item-1", "First", duration=20)
+    second_item = _queue_item("item-2", "Second", duration=20)
+    audio, queue, _mass = _flow_audio(
+        monkeypatch, next_item=second_item, load_next=[second_item, QueueEmpty]
+    )
+    frame_size = TEST_PCM_FORMAT.bit_depth // 8 * TEST_PCM_FORMAT.channels
+    # every byte position differs within a track, so a lost or repeated slice shows
+    pattern = bytes(range(1, 252))
+    first_size = round(20.37 * TEST_PCM_FORMAT.sample_rate) * frame_size
+    first_audio = (pattern * (first_size // len(pattern) + 1))[:first_size]
+    second_size = 20 * TEST_PCM_FORMAT.pcm_sample_size
+    second_audio = (pattern[::-1] * (second_size // len(pattern) + 1))[:second_size]
+
+    async def _item_stream(
+        queue_item: SimpleNamespace, *_args: object, **_kwargs: object
+    ) -> AsyncGenerator[bytes]:
+        audio_data = first_audio if queue_item is first_item else second_audio
+        for start in range(0, len(audio_data), chunk_size):
+            yield audio_data[start : start + chunk_size]
+            await asyncio.sleep(0)
+
+    monkeypatch.setattr(audio, "get_queue_item_stream", _item_stream)
+    stream = audio.get_queue_flow_stream(
+        cast("Any", queue), cast("Any", first_item), TEST_PCM_FORMAT, session_id="session-1"
+    )
+    output = bytearray()
+    async for chunk in stream:
+        output.extend(chunk)
+
+    build = cast("AsyncMock", audio.smart_fades_mixer.build)
+    build.assert_awaited_once()
+    assert build.await_args is not None
+    window = STANDARD_CROSSFADE_DURATION * TEST_PCM_FORMAT.pcm_sample_size
+    assert len(build.await_args.kwargs["fade_out_data"]) == window
+    assert build.await_args.kwargs["fade_out_data"] == first_audio[-window:]
+    assert bytes(output) == first_audio + second_audio
