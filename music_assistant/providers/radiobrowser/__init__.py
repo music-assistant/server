@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import inspect
+from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Final
 
+from aiohttp import ClientResponseError, hdrs
 from music_assistant_models.enums import (
     ContentType,
     ImageType,
@@ -13,7 +15,12 @@ from music_assistant_models.enums import (
     ProviderFeature,
     StreamType,
 )
-from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
+from music_assistant_models.errors import (
+    MediaNotFoundError,
+    ProviderUnavailableError,
+    RateLimited,
+    ResourceTemporarilyUnavailable,
+)
 from music_assistant_models.media_items import (
     AudioFormat,
     BrowseFolder,
@@ -26,10 +33,22 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 from music_assistant_models.streamdetails import StreamDetails
-from radios import FilterBy, Order, RadioBrowser, RadioBrowserError, Station
+from radios import (
+    FilterBy,
+    Order,
+    RadioBrowser,
+    RadioBrowserConnectionError,
+    RadioBrowserError,
+    Station,
+)
 
 from music_assistant.constants import MASS_USER_AGENT
 from music_assistant.controllers.cache import use_cache
+from music_assistant.helpers.throttle_retry import (
+    ThrottlerManager,
+    parse_retry_after,
+    throttle_with_retries,
+)
 from music_assistant.models.music_provider import MusicProvider
 
 SUPPORTED_FEATURES = {
@@ -72,7 +91,11 @@ class RadioBrowserProvider(MusicProvider):
 
     async def handle_async_init(self) -> None:
         """Handle async initialization of the provider."""
-        self.radios = RadioBrowser(
+        # radio-browser.info names no rate limit, so keep to a polite pace of our own
+        self.throttler = ThrottlerManager(
+            rate_limit=10, period=5, retry_attempts=3, initial_backoff=2
+        )
+        self.radios = _RadioBrowserClient(
             session=self.mass.http_session,
             user_agent=MASS_USER_AGENT,
             request_timeout=(
@@ -80,7 +103,7 @@ class RadioBrowserProvider(MusicProvider):
             ),
         )
         try:
-            await self.radios.stats()
+            await self._call_api(self.radios.stats)
         except RadioBrowserError as err:
             raise ProviderUnavailableError(f"RadioBrowser API unavailable: {err}") from err
 
@@ -94,7 +117,9 @@ class RadioBrowserProvider(MusicProvider):
             return result
 
         try:
-            searchresult = await self.radios.search(name=search_query, limit=limit)
+            searchresult = await self._call_api(
+                lambda: self.radios.search(name=search_query, limit=limit)
+            )
             result.radio = [await self._parse_radio(item) for item in searchresult]
         except RadioBrowserError as err:
             self.logger.warning("RadioBrowser search failed for query '%s': %s", search_query, err)
@@ -199,11 +224,13 @@ class RadioBrowserProvider(MusicProvider):
     async def get_by_popularity(self) -> Sequence[Radio]:
         """Get radio stations by popularity."""
         try:
-            stations = await self.radios.stations(
-                hide_broken=True,
-                limit=1000,
-                order=Order.CLICK_COUNT,
-                reverse=True,
+            stations = await self._call_api(
+                lambda: self.radios.stations(
+                    hide_broken=True,
+                    limit=1000,
+                    order=Order.CLICK_COUNT,
+                    reverse=True,
+                )
             )
             return [await self._parse_radio(station) for station in stations]
         except RadioBrowserError as err:
@@ -213,11 +240,13 @@ class RadioBrowserProvider(MusicProvider):
     async def get_by_votes(self) -> Sequence[Radio]:
         """Get radio stations by votes."""
         try:
-            stations = await self.radios.stations(
-                hide_broken=True,
-                limit=1000,
-                order=Order.VOTES,
-                reverse=True,
+            stations = await self._call_api(
+                lambda: self.radios.stations(
+                    hide_broken=True,
+                    limit=1000,
+                    order=Order.VOTES,
+                    reverse=True,
+                )
             )
             return [await self._parse_radio(station) for station in stations]
         except RadioBrowserError as err:
@@ -227,7 +256,9 @@ class RadioBrowserProvider(MusicProvider):
     async def get_country_folders(self, base_path: str) -> list[BrowseFolder]:
         """Get a list of country names as BrowseFolder."""
         try:
-            countries = await self.radios.countries(order=Order.NAME, hide_broken=True, limit=1000)
+            countries = await self._call_api(
+                lambda: self.radios.countries(order=Order.NAME, hide_broken=True, limit=1000)
+            )
         except RadioBrowserError as err:
             raise ProviderUnavailableError(f"Failed to fetch countries: {err}") from err
 
@@ -253,8 +284,10 @@ class RadioBrowserProvider(MusicProvider):
     async def get_language_folders(self, base_path: str) -> list[BrowseFolder]:
         """Get a list of language names as BrowseFolder."""
         try:
-            languages = await self.radios.languages(
-                order=Order.STATION_COUNT, reverse=True, hide_broken=True, limit=1000
+            languages = await self._call_api(
+                lambda: self.radios.languages(
+                    order=Order.STATION_COUNT, reverse=True, hide_broken=True, limit=1000
+                )
             )
         except RadioBrowserError as err:
             raise ProviderUnavailableError(f"Failed to fetch languages: {err}") from err
@@ -273,11 +306,13 @@ class RadioBrowserProvider(MusicProvider):
     async def get_tag_folders(self, base_path: str) -> list[BrowseFolder]:
         """Get a list of tag names as BrowseFolder."""
         try:
-            tags = await self.radios.tags(
-                hide_broken=True,
-                order=Order.STATION_COUNT,
-                reverse=True,
-                limit=100,
+            tags = await self._call_api(
+                lambda: self.radios.tags(
+                    hide_broken=True,
+                    order=Order.STATION_COUNT,
+                    reverse=True,
+                    limit=100,
+                )
             )
         except RadioBrowserError as err:
             raise ProviderUnavailableError(f"Failed to fetch tags: {err}") from err
@@ -297,13 +332,15 @@ class RadioBrowserProvider(MusicProvider):
     async def get_by_country(self, country_code: str) -> list[Radio]:
         """Get radio stations by country."""
         try:
-            stations = await self.radios.stations(
-                filter_by=FilterBy.COUNTRY_CODE_EXACT,
-                filter_term=country_code,
-                hide_broken=True,
-                limit=1000,
-                order=Order.CLICK_COUNT,
-                reverse=True,
+            stations = await self._call_api(
+                lambda: self.radios.stations(
+                    filter_by=FilterBy.COUNTRY_CODE_EXACT,
+                    filter_term=country_code,
+                    hide_broken=True,
+                    limit=1000,
+                    order=Order.CLICK_COUNT,
+                    reverse=True,
+                )
             )
             return [await self._parse_radio(station) for station in stations]
         except RadioBrowserError as err:
@@ -315,13 +352,15 @@ class RadioBrowserProvider(MusicProvider):
     async def get_by_language(self, language: str) -> list[Radio]:
         """Get radio stations by language."""
         try:
-            stations = await self.radios.stations(
-                filter_by=FilterBy.LANGUAGE_EXACT,
-                filter_term=language,
-                hide_broken=True,
-                limit=1000,
-                order=Order.CLICK_COUNT,
-                reverse=True,
+            stations = await self._call_api(
+                lambda: self.radios.stations(
+                    filter_by=FilterBy.LANGUAGE_EXACT,
+                    filter_term=language,
+                    hide_broken=True,
+                    limit=1000,
+                    order=Order.CLICK_COUNT,
+                    reverse=True,
+                )
             )
             return [await self._parse_radio(station) for station in stations]
         except RadioBrowserError as err:
@@ -333,13 +372,15 @@ class RadioBrowserProvider(MusicProvider):
     async def get_by_tag(self, tag: str) -> list[Radio]:
         """Get radio stations by tag."""
         try:
-            stations = await self.radios.stations(
-                filter_by=FilterBy.TAG_EXACT,
-                filter_term=tag,
-                hide_broken=True,
-                limit=1000,
-                order=Order.CLICK_COUNT,
-                reverse=True,
+            stations = await self._call_api(
+                lambda: self.radios.stations(
+                    filter_by=FilterBy.TAG_EXACT,
+                    filter_term=tag,
+                    hide_broken=True,
+                    limit=1000,
+                    order=Order.CLICK_COUNT,
+                    reverse=True,
+                )
             )
             return [await self._parse_radio(station) for station in stations]
         except RadioBrowserError as err:
@@ -351,7 +392,7 @@ class RadioBrowserProvider(MusicProvider):
     async def get_radio(self, prov_radio_id: str) -> Radio:
         """Get radio station details."""
         try:
-            radio = await self.radios.station(uuid=prov_radio_id)
+            radio = await self._call_api(lambda: self.radios.station(uuid=prov_radio_id))
             if not radio:
                 raise MediaNotFoundError(f"Radio station {prov_radio_id} not found")
             return await self._parse_radio(radio)
@@ -363,11 +404,11 @@ class RadioBrowserProvider(MusicProvider):
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Get streamdetails for a radio station."""
         try:
-            stream = await self.radios.station(uuid=item_id)
+            stream = await self._call_api(lambda: self.radios.station(uuid=item_id))
             if not stream:
                 raise MediaNotFoundError(f"Radio station {item_id} not found")
 
-            await self.radios.station_click(uuid=item_id)
+            await self._call_api(lambda: self.radios.station_click(uuid=item_id))
 
             stream_url = stream.url_resolved or stream.url
             if not stream_url:
@@ -390,6 +431,30 @@ class RadioBrowserProvider(MusicProvider):
             raise ProviderUnavailableError(
                 f"Failed to get stream details for {item_id}: {err}"
             ) from err
+
+    @throttle_with_retries
+    async def _call_api[T](self, request: Callable[[], Awaitable[T]]) -> T:
+        """
+        Send a request to radio-browser.info through the radios library, at the provider's pace.
+
+        :param request: The library call that sends the request.
+        :raises RetriesExhausted: When radio-browser.info keeps failing the request, or asks
+            to wait.
+        """
+        try:
+            return await request()
+        except RadioBrowserConnectionError as err:
+            # the library wraps every failure, an error status included, in its own error
+            cause = err.__cause__
+            if isinstance(cause, ClientResponseError) and cause.status == 429:
+                retry_after = cause.headers.get(hdrs.RETRY_AFTER) if cause.headers else None
+                raise RateLimited(
+                    "RadioBrowser rate limit", backoff_time=parse_retry_after(retry_after)
+                ) from err
+            if isinstance(cause, ClientResponseError) and cause.status < 500:
+                # any other refusal, which a retry would only repeat
+                raise
+            raise ResourceTemporarilyUnavailable(f"RadioBrowser unavailable: {err}") from err
 
     async def _parse_radio(self, radio_obj: Station) -> Radio:
         """Parse Radio object from json obj returned from api."""
@@ -420,3 +485,10 @@ class RadioBrowserProvider(MusicProvider):
                 ]
             )
         return radio
+
+
+class _RadioBrowserClient(RadioBrowser):
+    """Client of radio-browser.info that leaves retrying a request to the provider's throttler."""
+
+    # the library's own retry resends a request within one throttler slot, also after a 429
+    _request = inspect.unwrap(RadioBrowser._request)
