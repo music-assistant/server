@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from io import BytesIO
 from typing import TYPE_CHECKING, Any, cast
 
@@ -790,6 +791,35 @@ async def test_get_podcastparser_dict_releases_the_response() -> None:
     assert session.calls == 2
     assert session.released == 1
     assert session.headers[0] == {"User-Agent": "Mozilla/5.0"}
+
+
+async def test_get_podcastparser_dict_parses_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The feed is parsed in a worker thread, so a large feed does not hold the event loop."""
+    parse_threads: list[threading.Thread] = []
+    parse = podcastparser.parse
+
+    def recording_parse(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        parse_threads.append(threading.current_thread())
+        return cast("dict[str, Any]", parse(*args, **kwargs))
+
+    monkeypatch.setattr(podcastparser, "parse", recording_parse)
+    parsed_feed = await get_podcastparser_dict(
+        session=cast("aiohttp.ClientSession", _FakeFeedSession()), feed_url=FEED_URL
+    )
+    assert parsed_feed["title"] == "Feed One"
+    assert parse_threads
+    assert parse_threads[0] is not threading.main_thread()
+
+
+async def test_get_podcastparser_dict_invalid_feed_is_not_found() -> None:
+    """A feed that is not valid RSS reports the feed as not found."""
+    session = _FakeFeedSession(body=b"<html><body>not a feed</body></html>")
+    with pytest.raises(MediaNotFoundError):
+        await get_podcastparser_dict(
+            session=cast("aiohttp.ClientSession", session), feed_url=FEED_URL
+        )
 
 
 def _status_error(status: int) -> ClientResponseError:
