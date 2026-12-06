@@ -5114,8 +5114,7 @@ class StreamsAudio:
         # PCM it delivers here, and providers that advertise a codec instead rely
         # on the ffmpeg path below to notice their source ending
         if streamdetails.audio_format == pcm_format:
-            source_gen = self._open_audio_source_generator(streamdetails)
-            async with aclosing(realtime_pcm_pacer(source_gen, pcm_format)) as paced:
+            async with aclosing(self._open_audio_source_generator(streamdetails)) as paced:
                 async for chunk in paced:
                     yield chunk
             return
@@ -5137,23 +5136,29 @@ class StreamsAudio:
         seek_position: int = 0,
     ) -> AsyncGenerator[bytes]:
         """
-        Open the raw PCM generator for an AudioSource.
+        Open the raw PCM generator for an AudioSource, paced at its own sample rate.
 
         :param streamdetails: Details of the AudioSource to stream.
         :param seek_position: Requested seek offset in seconds.
         """
+        arriving_format = arriving_audio_format(streamdetails)
         if streamdetails.stream_type == StreamType.CUSTOM:
             stream_prov = self._issuing_stream_provider(streamdetails)
-            audio_source = stream_prov.get_audio_stream(
-                streamdetails, seek_position=seek_position if streamdetails.can_seek else 0
+            audio_source = audio_source_silence_keepalive(
+                stream_prov.get_audio_stream(
+                    streamdetails, seek_position=seek_position if streamdetails.can_seek else 0
+                ),
+                arriving_format,
             )
-            return audio_source_silence_keepalive(
-                audio_source, arriving_audio_format(streamdetails)
-            )
-        if streamdetails.stream_type == StreamType.NAMED_PIPE:
+        elif streamdetails.stream_type == StreamType.NAMED_PIPE:
             assert isinstance(streamdetails.path, str)  # for type checking
-            return read_named_pipe(streamdetails.path)
-        raise AudioError(f"Unsupported stream_type {streamdetails.stream_type} for AudioSource")
+            audio_source = read_named_pipe(streamdetails.path)
+        else:
+            raise AudioError(f"Unsupported stream_type {streamdetails.stream_type} for AudioSource")
+        # -readrate limits how fast ffmpeg reads, not how fast the pipe in front of it
+        # fills: unpaced, a producer that writes faster than realtime (librespot's pipe
+        # backend) fills every buffer behind it with audio that a skip has to play out.
+        return realtime_pcm_pacer(audio_source, arriving_format)
 
     def _issuing_stream_provider(self, streamdetails: StreamDetails) -> AudioStreamMixin:
         """

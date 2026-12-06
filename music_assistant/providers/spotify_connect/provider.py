@@ -418,9 +418,9 @@ class SpotifyConnectProvider(PluginProvider):
         read_chunk = daemon.backend.get_audio_reader()
         if read_chunk is None:
             raise AudioError("Spotify Connect daemon is not running")
-        # No pacing here: the streams controller's realtime pacer (ffmpeg readrate
-        # with a small initial burst) is the single pacing authority for live
-        # sources. Backpressure through the audio pipe bounds how far the backend
+        # No pacing here: the streams controller's realtime pacer (playback speed
+        # after a small initial burst) is the single pacing authority for live
+        # sources. It reads this generator no faster, which bounds how far the backend
         # (whose pipe backend is not realtime-paced) runs ahead, while the burst
         # headroom absorbs scheduling jitter that would otherwise underrun the
         # player. Pacing a second time here would pin the feed to exactly realtime
