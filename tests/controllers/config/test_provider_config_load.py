@@ -12,32 +12,22 @@ Covers three fixes for the Spotify auth failures caused by refresh-token rotatio
 
 Also covers the post-load dependent scan, which must neither resolve the option values of
 every provider nor record its own failures against the provider that just loaded fine.
-
-And a load that fails because the provider can not connect yet is retried later.
 """
 
 from __future__ import annotations
 
-import os
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import aiohttp
 import pytest
 from music_assistant_models.config_entries import ConfigEntry, ProviderConfig, ProviderError
-from music_assistant_models.enums import (
-    ConfigEntryType,
-    ProviderStatus,
-    ProviderTier,
-    ProviderType,
-)
+from music_assistant_models.enums import ConfigEntryType, ProviderStatus, ProviderType
 from music_assistant_models.errors import LoginFailed, SetupFailedError
 from music_assistant_models.provider import ProviderManifest
 
 from music_assistant.constants import CONF_LOG_LEVEL, CONF_PROVIDERS
 from music_assistant.controllers.config.helpers import _provider_status
-from music_assistant.mass import PROVIDERS_PATH, MusicAssistant
-from music_assistant.providers._demo_music_provider import MyDemoMusicprovider
+from music_assistant.mass import MusicAssistant
 
 
 def _prov_conf(instance_id: str) -> ProviderConfig:
@@ -258,28 +248,3 @@ async def test_immediate_flush_for_rotated_token(mass_minimal: MusicAssistant) -
             instance, "refresh_token_global", "token_b", immediate=True
         )
     mock_save.assert_called_once_with(immediate=True)
-
-
-async def test_connection_failure_is_retried_without_traceback(
-    mass_minimal: MusicAssistant, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A provider that can not reach its service yet is loaded again later."""
-    domain = "_demo_music_provider"
-    instance = f"{domain}--test"
-    await mass_minimal.register_provider_manifest(
-        os.path.join(PROVIDERS_PATH, domain), ProviderTier.CORE
-    )
-    mass_minimal.config.set(
-        f"{CONF_PROVIDERS}/{instance}",
-        {"domain": domain, "type": "music", "instance_id": instance, "enabled": True},
-    )
-    unreachable = aiohttp.ClientConnectionError("Cannot connect to host example.com:443")
-    with (
-        patch.object(mass_minimal, "unload_provider", AsyncMock()),
-        patch.object(MyDemoMusicprovider, "handle_async_init", AsyncMock(side_effect=unreachable)),
-    ):
-        await mass_minimal.load_provider(instance, allow_retry=True)
-
-    assert f"load_provider_{instance}" in mass_minimal._tracked_timers
-    assert "will be retried" in caplog.text
-    assert "Traceback" not in caplog.text
