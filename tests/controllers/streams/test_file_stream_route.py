@@ -794,6 +794,22 @@ async def test_a_file_of_an_item_that_starts_at_a_position() -> None:
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_repeat_from_the_start_after_a_play_from_a_position_is_the_whole_track() -> None:
+    """A track that repeats in the same session gets a file of its own for each start position."""
+    rig = SingleItemRig(make_tone(12), duration=12, seek_position=5)
+    set_repeat(rig, RepeatMode.ONE, crossfade=False)
+    await rig.decode()
+    await rig.fetch()
+    # the repeat loads the item again, from its start
+    rig.queue_item.streamdetails.seek_position = 0  # type: ignore[union-attr]
+
+    resp, body = await rig.fetch()
+
+    assert resp.content_length == HEADER_SIZE + len(rig.pcm)
+    assert body[HEADER_SIZE:] == rig.pcm
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
 async def test_a_file_from_a_position_of_a_track_that_is_longer_than_its_item_lists() -> None:
     """After a seek by Music Assistant the file is what the source has left of the track."""
     rig = SingleItemRig(make_tone(12.4), duration=8, seek_position=5)
