@@ -2624,7 +2624,7 @@ class StreamsController(CoreController):
 
         audio_bytes = self._item_stream_audio(request, queue, queue_item, player, plan)
         first_chunk_received, stream_completed, stream_failure = await self._write_item_stream(
-            request, resp, queue, queue_item, player, pq_data, plan, audio_bytes
+            request, resp, queue_item, player, pq_data, plan, audio_bytes
         )
         hold_until_played_out = False
         if (
@@ -2720,7 +2720,6 @@ class StreamsController(CoreController):
         self,
         request: web.Request,
         resp: web.StreamResponse,
-        queue: PlayerQueue,
         queue_item: QueueItem,
         player: PlayerProtocol,
         pq_data: PlayerQueueData,
@@ -2732,7 +2731,6 @@ class StreamsController(CoreController):
 
         :param request: The request of the player.
         :param resp: The prepared response to write to.
-        :param queue: The queue the item plays on.
         :param queue_item: The queue item, with its stream details resolved.
         :param player: The protocol that renders the stream for the player that fetches it.
         :param pq_data: The record of the queue, which tells whether its session still plays.
@@ -2797,7 +2795,7 @@ class StreamsController(CoreController):
                             self.logger.warning(
                                 "Player %s disconnected prematurely from stream for %s (%s) - "
                                 "error: %s, sent %d bytes, content_length=%s",
-                                queue.display_name,
+                                player.display_name,
                                 queue_item.name,
                                 queue_item.uri,
                                 err.__class__.__name__,

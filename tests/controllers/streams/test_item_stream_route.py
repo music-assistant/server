@@ -269,7 +269,7 @@ async def test_a_player_that_drops_a_track_before_its_end_is_noted(
     if noted:
         [warning] = warnings
         assert warning.args[1:] == (
-            "Queue",
+            rig.player.display_name,
             ITEM_ID,
             rig.queue_item.uri,
             "ConnectionResetError",
