@@ -404,6 +404,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
     _bridge_static_delay_defaults: dict[str, int]
     _client_event_versions: dict[str, int]
     _client_event_task_counts: dict[str, int]
+    _clients_to_add_after_event: set[str]
     _manual_ip_config: tuple[str, ...]
     _virtual_players: dict[str, str]
     _held_elsewhere: set[str]
@@ -442,6 +443,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         self._bridge_player_types: dict[str, PlayerType] = {}
         self._client_event_versions = {}
         self._client_event_task_counts = {}
+        self._clients_to_add_after_event = set()
         self._virtual_players = {}
         # speaker client id -> the protocol id of the multi-channel player it belongs to
         self._multi_channel_speakers: dict[str, str] = {}
@@ -1717,6 +1719,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         self._report_listeners.clear()
         self._client_event_task_counts.clear()
         self._client_event_versions.clear()
+        self._clients_to_add_after_event.clear()
         self._virtual_players.clear()
         self._multi_channel_speakers.clear()
         self._released_speakers.clear()
@@ -1837,13 +1840,13 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
 
     def _add_client_without_protocol(self, client_id: str) -> None:
         """Add a client that has no protocol, unless its player does not want one."""
-        # a client whose add, update or removal is being handled is left to that, and a
-        # speaker of a multi-channel player to that player
-        if (
-            self.get_protocol(client_id) is not None
-            or client_id in self._client_event_versions
-            or client_id in self._multi_channel_speakers
-        ):
+        # a speaker of a multi-channel player is left to that player
+        if self.get_protocol(client_id) is not None or client_id in self._multi_channel_speakers:
+            return
+        if client_id in self._client_event_versions:
+            # its add, update or removal that is being handled may be past its checks already,
+            # so the client is looked at again once that is done
+            self._clients_to_add_after_event.add(client_id)
             return
         if not self.mass.players.wants_protocol(client_id):
             return
@@ -1865,6 +1868,13 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         if task_count <= 1:
             self._client_event_task_counts.pop(client_id, None)
             self._client_event_versions.pop(client_id, None)
+            if client_id in self._clients_to_add_after_event:
+                self._clients_to_add_after_event.discard(client_id)
+                client = self.server_api.get_client(client_id)
+                if client is not None and (
+                    client.is_connected or self.server_api.is_external_player(client_id)
+                ):
+                    self._add_client_without_protocol(client_id)
             return
         self._client_event_task_counts[client_id] = task_count - 1
 
