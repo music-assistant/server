@@ -234,38 +234,6 @@ def test_resolve_own_stream_wins_over_the_vendor() -> None:
     )
 
 
-def test_resolve_a_handover_in_flight_ignores_the_leftover_vendor() -> None:
-    """The vendor of the last poll names the session before the stream we just handed over."""
-    assert (
-        resolve_active_source(
-            play_mode="Network",
-            vendor="Tidal",
-            uri="",
-            own_hosts=OWN_HOSTS,
-            ma_stream_pending=True,
-            queue_id=QUEUE_ID,
-            queue_has_item=True,
-        )
-        == QUEUE_ID
-    )
-
-
-def test_resolve_a_handover_in_flight_without_a_queue_item_reports_unknown() -> None:
-    """A pending handover without a queue item must not fall back to a stale service either."""
-    assert (
-        resolve_active_source(
-            play_mode="Network",
-            vendor="Tidal",
-            uri="",
-            own_hosts=OWN_HOSTS,
-            ma_stream_pending=True,
-            queue_id=QUEUE_ID,
-            queue_has_item=False,
-        )
-        == SOURCE_UNKNOWN
-    )
-
-
 def test_resolve_an_unrecognised_vendor_reports_the_external_source() -> None:
     """An app we do not map (Amazon Music) still plays its own thing, not our queue."""
     assert (
@@ -289,7 +257,6 @@ def test_resolve_a_loaded_uri_still_beats_a_leftover_vendor() -> None:
             vendor="Tidal",
             uri=MA_STREAM_URI,
             own_hosts=OWN_HOSTS,
-            ma_stream_pending=True,
             queue_id=QUEUE_ID,
             queue_has_item=True,
         )

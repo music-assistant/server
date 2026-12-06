@@ -103,7 +103,6 @@ def resolve_active_source(
     uri: str | None,
     own_hosts: frozenset[str] | set[str],
     own_stream_uri: bool = False,
-    ma_stream_pending: bool = False,
     queue_id: str | None = None,
     queue_has_item: bool = False,
 ) -> str | None:
@@ -114,12 +113,10 @@ def resolve_active_source(
     the SDK keeps reporting the previous network mode until something is played again.
 
     :param play_mode: The SDK play mode (an ``InputMode`` display name).
-    :param vendor: The ``vendor`` value of the player status the SDK polls, if any.
+    :param vendor: The vendor the device names for a session another app runs on it, if any.
     :param uri: The media URL currently loaded on the device.
     :param own_hosts: Host names/IPs that resolve to the Music Assistant server.
     :param own_stream_uri: Whether the loaded URI is the stream Music Assistant started itself.
-    :param ma_stream_pending: Whether Music Assistant handed the device a stream it has not
-        reported playing yet, so the polled status still describes the session it played before.
     :param queue_id: The MA queue id of this player, if it has one.
     :param queue_has_item: Whether that queue currently holds a playing item.
     """
@@ -137,15 +134,11 @@ def resolve_active_source(
     # Nothing loaded: the device either runs a session itself, which names its app through the
     # vendor, or it is idle and about to play the queue Music Assistant handed it.
     if not device_uri:
-        if ma_stream_pending:
-            # We handed over a stream the device has not reported yet, so the vendor of the last
-            # poll names the session it played before: the queue is starting, not being taken over.
-            return queue_id if (queue_has_item and queue_id) else SOURCE_UNKNOWN
         if isinstance(vendor, str) and vendor.strip():
             # The device runs a session itself and names the app behind it. The app does not have
             # to be a service we know: it is playing its own thing either way.
             return external_source_for(vendor, None) or SOURCE_EXTERNAL
-        # Nothing loaded and no session named: an MA queue item is only ours while it starts up.
+        # Nothing loaded and no other app named: the device starts or still plays our queue.
         return queue_id if (queue_has_item and queue_id) else SOURCE_UNKNOWN
     # A URI that is not ours: the device plays a stream another app gave it.
     if external_source := external_source_for(vendor, device_uri):

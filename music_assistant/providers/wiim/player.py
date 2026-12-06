@@ -43,7 +43,7 @@ from .constants import (
     SOURCE_UNKNOWN,
 )
 from .grouping import NativeGroupRole
-from .sources import resolve_active_source
+from .sources import is_own_stream, resolve_active_source
 
 if TYPE_CHECKING:
     from async_upnp_client.client import UpnpDevice, UpnpService, UpnpStateVariable
@@ -157,6 +157,8 @@ class WiimPlayer(PlayerProtocol):
         self._ma_stream_uri: str | None = None
         # the stream URL MA last handed the device and the monotonic time it did so
         self._ma_stream_sent: tuple[str, float] | None = None
+        # the vendor the device names while it plays a stream of ours, None while it plays none
+        self._ma_session_vendor: str | None = None
         self._logged_missing_player_status = False
         # the metadata of the file MA last handed the device, while its start is to be checked
         self._unchecked_file_metadata: str | None = None
@@ -696,14 +698,11 @@ class WiimPlayer(PlayerProtocol):
         media = self.device.current_media
         device_uri = media.uri if media and media.uri else ""
         play_mode = self.device.play_mode
-        # The polled status lags the device by a poll interval. While a stream we handed over is
-        # still loading, that status describes the session before it, not what plays now.
         polled_status = self._polled_player_status()
-        vendor = polled_status.get("vendor")
-        ma_stream_pending = self._ma_stream_uri is not None
+        session_vendor = self._external_session_vendor(device_uri, polled_status.get("vendor"))
 
         # Playback state
-        new_state = self._resolve_playback_state(device_uri, play_mode, vendor, ma_stream_pending)
+        new_state = self._resolve_playback_state(device_uri, play_mode, session_vendor)
         if new_state is not None:
             self._attr_playback_state = new_state
 
@@ -719,11 +718,10 @@ class WiimPlayer(PlayerProtocol):
         else:
             self._attr_active_source = resolve_active_source(
                 play_mode=play_mode,
-                vendor=vendor,
+                vendor=session_vendor,
                 uri=device_uri,
                 own_hosts=self._own_stream_hosts,
                 own_stream_uri=bool(device_uri and device_uri == self._ma_stream_uri),
-                ma_stream_pending=ma_stream_pending,
                 queue_id=queue_id,
                 queue_has_item=bool(ma_queue and ma_queue.current_item),
             )
@@ -787,7 +785,7 @@ class WiimPlayer(PlayerProtocol):
         )
 
     def _resolve_playback_state(
-        self, device_uri: str, play_mode: str | None, vendor: str | None, ma_stream_pending: bool
+        self, device_uri: str, play_mode: str | None, session_vendor: str | None
     ) -> PlaybackState | None:
         """
         Map the SDK playing status to a MA playback state.
@@ -797,8 +795,7 @@ class WiimPlayer(PlayerProtocol):
 
         :param device_uri: The media URI currently loaded on the device ("" if none).
         :param play_mode: The device's current play mode (input source).
-        :param vendor: The vendor of the polled player status, naming a session the device runs.
-        :param ma_stream_pending: Whether Music Assistant handed over a stream not reported yet.
+        :param session_vendor: The vendor of a session another app runs on the device, if any.
         """
         # widened annotation: the SDK types playing_status as non-optional, but
         # we stay tolerant of a None from mocks/edge paths (as the code always has)
@@ -816,12 +813,11 @@ class WiimPlayer(PlayerProtocol):
         # device runs itself (Tidal Connect reports no URI but names its vendor):
         # suppressing that one leaves the player idle, where core ignores the
         # source it reports.
-        session_named = bool(vendor and not ma_stream_pending)
         if (
             new_state == PlaybackState.PLAYING
             and play_mode == SOURCE_NETWORK
             and not device_uri
-            and not session_named
+            and not session_vendor
         ):
             return None
         return new_state
@@ -1125,6 +1121,24 @@ class WiimPlayer(PlayerProtocol):
                 )
             return {}
         return {str(key): value for key, value in status.items() if isinstance(value, str)}
+
+    def _external_session_vendor(self, device_uri: str, vendor: str | None) -> str | None:
+        """Return the polled vendor if it names a session of another app, following our own."""
+        vendor = (vendor or "").strip()
+        if self.device.playing_status == PlayingStatus.STOPPED:
+            self._ma_session_vendor = None
+        elif device_uri:
+            plays_ours = device_uri == self._ma_stream_uri or is_own_stream(
+                device_uri, self._own_stream_hosts
+            )
+            self._ma_session_vendor = vendor if plays_ours else None
+        # The polled status lags the device by a poll interval, so while a stream we handed over
+        # still loads, its vendor names the session before it. Our session ends when the device
+        # stops or plays another stream; until then the vendor it named for our stream is ours
+        # (Music Assistant playing Tidal reports vendor Tidal), and only a new vendor is another app.
+        if not vendor or self._ma_stream_uri is not None or vendor == self._ma_session_vendor:
+            return None
+        return vendor
 
     @staticmethod
     def _decode_polled_text(value: str | None) -> str | None:

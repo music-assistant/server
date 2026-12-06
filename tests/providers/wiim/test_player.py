@@ -2182,6 +2182,70 @@ class TestExternalSessionFromThePolledStatus:
 
         assert player._attr_playback_state == PlaybackState.IDLE
 
+    def _play_our_later_track(
+        self, provider: MagicMock, device: MagicMock, vendor: str
+    ) -> tuple[WiimPlayer, Player]:
+        """Return a player that plays a later track of its queue, past the handover."""
+        provider.mass.player_queues.get = MagicMock(
+            return_value=MagicMock(current_item=MagicMock())
+        )
+        provider.mass.streams.publish_ip = "192.168.1.80"
+        device.play_mode = SOURCE_NETWORK
+        device.current_media = MagicMock(
+            uri="http://192.168.1.80:8097/single/abc/queue/item/uuid:track2.flac"
+        )
+        device.playing_status = PlayingStatus.PLAYING
+        device._player_properties = {"mode": "10", "vendor": vendor}
+        player = self._make_player(provider, device)
+        owner = _attach(player)
+        player._update_ma_state_from_sdk_cache()
+        assert player._attr_active_source == owner.player_id
+        assert player._attr_playback_state == PlaybackState.PLAYING
+        return player, owner
+
+    @pytest.mark.asyncio
+    async def test_a_play_report_without_a_uri_during_our_playback_is_no_takeover(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """The vendor the device names for our own stream does not turn a lost URI into Tidal."""
+        player, owner = self._play_our_later_track(mock_provider, mock_wiim_device, "Tidal")
+
+        mock_wiim_device.current_media = MagicMock(uri="")
+        player._update_ma_state_from_sdk_cache()
+
+        assert player._attr_active_source == owner.player_id
+        assert player._attr_playback_state == PlaybackState.PLAYING
+
+    @pytest.mark.asyncio
+    async def test_a_new_vendor_during_our_playback_is_a_takeover(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """Tidal Connect started in the app on a device that plays our queue is reported."""
+        player, _ = self._play_our_later_track(mock_provider, mock_wiim_device, "")
+
+        mock_wiim_device.current_media = MagicMock(uri="")
+        mock_wiim_device._player_properties = {"mode": "10", "vendor": "Tidal"}
+        player._update_ma_state_from_sdk_cache()
+
+        assert player._attr_active_source == "tidal"
+        assert player._attr_playback_state == PlaybackState.PLAYING
+
+    @pytest.mark.asyncio
+    async def test_a_session_after_ours_stopped_is_a_takeover(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """Once our session stopped, the same vendor names the session that follows it."""
+        player, _ = self._play_our_later_track(mock_provider, mock_wiim_device, "Tidal")
+
+        mock_wiim_device.playing_status = PlayingStatus.STOPPED
+        player._update_ma_state_from_sdk_cache()
+        mock_wiim_device.current_media = MagicMock(uri="")
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+        player._update_ma_state_from_sdk_cache()
+
+        assert player._attr_active_source == "tidal"
+        assert player._attr_playback_state == PlaybackState.PLAYING
+
     @pytest.mark.asyncio
     async def test_the_missing_player_status_is_logged_once(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock

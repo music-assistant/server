@@ -132,9 +132,17 @@ of the app behind a session the device runs itself:
 `sources.py` holds that resolution as a pure function. The play mode and the URI come from the SDK;
 the vendor and the track of an external session come from the player status the SDK polls
 (`getPlayerStatusEx`), which the library maps only in part, so the provider reads them from the
-status the SDK keeps and logs once when that is gone. A polled status lags the device by up to a
-poll interval, so while a stream Music Assistant handed over has not been reported playing yet, the
-vendor still names the session the device played before and is ignored.
+status the SDK keeps and logs once when that is gone.
+
+The vendor only names a session of another app while the session on the device is not ours. Ours
+starts with the handover and ends when the device reports stopped or loads a stream that is not
+ours. Until then the vendor is ignored:
+- while the stream Music Assistant handed over has not been reported playing (`_ma_stream_uri`):
+  a polled status lags the device by up to a poll interval, so its vendor still names the session
+  the device played before;
+- while it equals the vendor the device named while it played our stream (`_ma_session_vendor`):
+  the device keeps naming a vendor for our stream too (Music Assistant playing Tidal reports Tidal),
+  so a moment without a URI is not a takeover. A different vendor is: an app took the device over.
 
 The source list holds the inputs the device supports plus the external services, AirPlay, Spotify
 and Unknown, but never Network, the input Music Assistant's own stream arrives on. The current media
@@ -213,9 +221,9 @@ would take it apart.
 
 - **False start.** The device can report `PLAYING` in Network mode before any URI is loaded. That
   report is ignored, so the state does not flicker. An input plays without a URI and is not
-  affected, and neither is a session the device runs itself: when the polled status names a vendor
-  and no handover of Music Assistant is pending, the report is taken, because core ignores the
-  source of an idle player.
+  affected, and neither is a session the device runs itself: when the polled status names the
+  vendor of another app (see Active Source), the report is taken, because core ignores the source
+  of an idle player.
 - **Stale position on a new stream.** Right after a handover the device can report the new stream at
   its end, or at the position the previous content was at. A position is only taken once it fits
   the time since the handover, with 2 seconds of slack, for at most 10 seconds.
