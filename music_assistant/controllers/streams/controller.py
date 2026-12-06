@@ -5368,7 +5368,9 @@ async def _chunks_with_idle_ticks(
     """
     Yield the chunks of a stream, and None for every interval in which no chunk arrived.
 
-    Close this generator before the stream: closing it cancels a read still pending.
+    Close this generator before the stream: closing it cancels a read still pending. Every
+    chunk is read in a task of its own, so the stream must not hold a timeout or a context
+    variable from one chunk to the next.
 
     :param chunks: The stream to read.
     :param interval: Seconds without a chunk after which None is yielded.
