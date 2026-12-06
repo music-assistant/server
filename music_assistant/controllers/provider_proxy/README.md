@@ -45,9 +45,12 @@ The routing table `ROUTES` in `routes.py` names these:
 | --- | --- | --- |
 | `lrclib` | Lyrics lookups at `lrclib.net/api/get` | A lookup at a custom LRCLIB address, which is another host |
 | `fanarttv` | Artist and album artwork at `webservice.fanart.tv/v3/music/`, without the app's `api-key`, which the proxy replaces by its own | A lookup with the user's own fanart.tv key (`client_key`) |
+| `applemusic` | Apple Music catalog requests at `api.music.apple.com/v1/catalog/`, without the app's developer token in `Authorization`, which the proxy replaces by its own | A request with the user's `Music-User-Token`, and everything outside the catalog: the account's library and stations under `/v1/me/`, stream assets, playback, licenses and the check of the developer token |
 | `spotify` | Catalog requests of the shared client, Music Assistant's own Spotify app, at `api.spotify.com`: search, artists with their albums and top tracks, albums with their tracks, and tracks, without the user's login | Requests of a custom Client ID; the account's own data (`/v1/me`), playlists (the proxy's copy would hide a change to the user's own playlist), shows, episodes, audiobooks, browse and recommendations |
 
-LRCLIB takes no key, so while the budget is used up a user's lyrics lookup goes directly. A fanart.tv lookup waits, as its direct call spends the app's key, and so does a Spotify request: its direct call carries the user's login, but spends the quota of Music Assistant's own app.
+LRCLIB takes no key, so while the budget is used up a user's lyrics lookup goes directly. A fanart.tv or Apple Music lookup waits, as its direct call spends the app's key, and so does a Spotify request: its direct call carries the user's login, but spends the quota of Music Assistant's own app.
+
+Apple Music sends a user's own developer token, entered during setup when the app's token is rejected, in the same header as the app's. The route cannot tell them apart, so the proxy replaces that token too, and while the budget is used up such a request waits as well.
 
 ## Answers of the proxy
 

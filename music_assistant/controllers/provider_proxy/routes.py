@@ -61,6 +61,13 @@ ROUTES: Final[tuple[Route, ...]] = (
         user_credential_headers=frozenset({"client_key"}),
     ),
     Route(
+        key="applemusic",
+        hosts=frozenset({"api.music.apple.com"}),
+        path_prefixes=("/v1/catalog/",),
+        app_key_headers=frozenset({"Authorization"}),
+        user_credential_headers=frozenset({"Music-User-Token"}),
+    ),
+    Route(
         key="spotify",
         hosts=frozenset({"api.spotify.com"}),
         # the catalog, the same for every user of MA's own app; playlists stay direct, as the
