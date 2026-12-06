@@ -21,7 +21,7 @@ from music_assistant_models.enums import ConfigEntryType, ContentType, ExternalI
 from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.media_items import Album, Artist, AudioFormat, Track
 from music_assistant_models.queue_item import QueueItem
-from music_assistant_models.streamdetails import StreamDetails
+from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.controllers.streams.audio_analysis import AudioAnalysisController
@@ -194,6 +194,60 @@ async def test_queue_fallback_does_not_use_a_different_track() -> None:
     provider.mass.player_queues.items.side_effect = [[other], []]
     assert await provider.start_analysis("session", stream, stream.audio_format)
     assert provider._data["session"].metadata == {"duration": 5}
+
+
+@pytest.mark.parametrize(
+    ("track_album", "stream_album", "expected_album"),
+    [
+        (None, "Single", "Single"),
+        (" ", "Compilation", "Compilation"),
+        ("Existing album", "Other album", "Existing album"),
+        (None, None, None),
+        (None, " ", None),
+    ],
+)
+async def test_missing_track_album_uses_stream_metadata(
+    track_album: str | None, stream_album: str | None, expected_album: str | None
+) -> None:
+    """Use a stream album only when the resolved track has no album name."""
+    provider = await _provider(upload=True)
+    assert isinstance(provider.mass, MagicMock)
+    track = _repair_track()
+    track.album = (
+        Album(item_id="album", provider="library", name=track_album, provider_mappings=set())
+        if track_album is not None
+        else None
+    )
+    provider.mass.streams.audio_analysis.get_analysis_track = AsyncMock(return_value=track)
+    availability = AsyncMock(return_value=["unknown"])
+    provider._availability = availability  # type: ignore[method-assign]
+    stream = _stream()
+    if stream_album is not None:
+        stream.stream_metadata = StreamMetadata(title=track.name, album=stream_album)
+
+    assert await provider.start_analysis("session", stream, stream.audio_format)
+    metadata = provider._data["session"].metadata
+    assert metadata["album"] == expected_album
+    assert metadata["title"] == track.name
+    assert metadata["artists"] == ["Artist"]
+    availability.assert_awaited_once_with(provider._configured_destination(), [metadata])
+
+
+async def test_stream_album_does_not_use_unconfirmed_release_hints() -> None:
+    """A stream album is not paired with release IDs from an unnamed track album."""
+    provider = await _provider(upload=True)
+    assert isinstance(provider.mass, MagicMock)
+    track = _repair_track()
+    assert track.album is not None
+    track.album.name = " "
+    track.album.add_external_id(ExternalID.MB_ALBUM, "f2148a15-2589-4aa3-8db5-528950f44d20")
+    provider.mass.streams.audio_analysis.get_analysis_track = AsyncMock(return_value=track)
+    stream = _stream()
+    stream.stream_metadata = StreamMetadata(title=track.name, album="Single")
+
+    assert await provider.start_analysis("session", stream, stream.audio_format)
+    assert provider._data["session"].metadata["album"] == "Single"
+    assert provider._data["session"].release_hints == {}
 
 
 def _repair_track() -> Track:

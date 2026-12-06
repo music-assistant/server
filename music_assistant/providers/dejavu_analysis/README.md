@@ -61,6 +61,8 @@ The ingestion worker, recognition API and microphone test page live in the separ
 
 For shared analysis, metadata is read from the existing library entry or the matching resolved queue item when the track is not in the library. This does not fetch the provider item again. Queue metadata is accepted only for the same stream URI, never from another playing/preloaded track.
 
+When that track has no album name, a nonblank album name already present in the stream metadata is used. Release IDs from an unnamed track album are not attached to this fallback because they may describe a different release.
+
 The shared library's 0.2.2 update reduces temporary FFT/filter allocations without changing the v2 fingerprints or coverage. FFTs run in batches and peak filtering uses overlapping halos, retaining float64 precision and the same neighborhoods. The full spectrogram is never retained; batches are discarded after their peaks have been extracted. Existing analysis and receiver data remain compatible; no version-triggered reanalysis or database migration is required for this optimization.
 
 ## Compact storage upgrade (library 0.3.0)

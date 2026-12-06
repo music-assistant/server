@@ -179,7 +179,18 @@ class DejavuAnalysisProvider(AudioAnalysisProvider):
             track = await self.mass.streams.audio_analysis.get_analysis_track(streamdetails)
             if track is not None:
                 metadata.update(self._track_metadata(track))
-                if track.album:
+                track_album = metadata["album"]
+                stream_album = (
+                    streamdetails.stream_metadata.album if streamdetails.stream_metadata else None
+                )
+                used_stream_album = (
+                    (not isinstance(track_album, str) or not track_album.strip())
+                    and isinstance(stream_album, str)
+                    and bool(stream_album.strip())
+                )
+                if used_stream_album:
+                    metadata["album"] = stream_album
+                if track.album and not used_stream_album:
                     if release := track.album.mbid:
                         release_hints["release_mbid"] = release
                     if group := track.album.get_external_id(ExternalID.MB_RELEASEGROUP):
