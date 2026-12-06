@@ -42,13 +42,13 @@ def _network() -> Mock:
     return network
 
 
-def _report(is_playing: bool = False) -> MediaItemPlaybackProgressReport:
+def _report(is_playing: bool = False, duration: float = 180) -> MediaItemPlaybackProgressReport:
     """Build a playback progress report for a fully played track."""
     return MediaItemPlaybackProgressReport(
         uri="library://track/1",
         media_type=MediaType.TRACK,
         name="track",
-        duration=180,
+        duration=duration,
         seconds_played=180,
         fully_played=True,
         is_playing=is_playing,
@@ -123,3 +123,21 @@ async def test_a_transient_error_keeps_scrobbling(status: str | int) -> None:
     assert network.update_now_playing.call_count == 2
     assert provider._handler is not None
     unload_with_error.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("call", "is_playing"), [("update_now_playing", True), ("scrobble", False)]
+)
+@pytest.mark.parametrize(("duration", "submitted"), [(180, 180), (180.0, 180), (180.6, 181)])
+async def test_the_duration_is_submitted_in_whole_seconds(
+    duration: float, submitted: int, call: str, is_playing: bool
+) -> None:
+    """Last.fm gets a whole duration as it is, one with a fraction as the nearest second."""
+    network = _network()
+    provider = await _authenticated_provider(network)
+
+    await provider.on_media_item_played(_report(is_playing=is_playing, duration=duration))
+
+    sent = getattr(network, call).call_args.kwargs["duration"]
+    assert sent == submitted
+    assert type(sent) is int

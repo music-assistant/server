@@ -11,7 +11,7 @@ import asyncio
 import functools
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import ExitStack
-from typing import TYPE_CHECKING, Any, Concatenate, TypedDict, overload
+from typing import TYPE_CHECKING, Any, Concatenate, NotRequired, TypedDict, overload
 
 from music_assistant_models.enums import PlaybackState, PlayerType
 from music_assistant_models.errors import (
@@ -21,6 +21,7 @@ from music_assistant_models.errors import (
     PlayerUnavailableError,
 )
 
+from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS
 from music_assistant.controllers.players.constants import (
     POWER_ON_REPORT_TIMEOUT,
     PlayerLockPurpose,
@@ -50,6 +51,8 @@ class AnnounceData(TypedDict):
     # protocol that fetches the announcement stream when it is not the
     # own protocol of the player (e.g. one of its audio protocols)
     announce_player_id: str | None
+    # the group player that announces, for a member that plays the announcement of its group
+    group_player_id: NotRequired[str]
 
 
 @overload
@@ -67,6 +70,7 @@ def handle_player_command[PlayerControllerT: "_PlayerControllerBase", **P, R](
     accept_unavailable: bool = False,
     to_playback_owner: bool = False,
     ignored_while_playing: bool = False,
+    ignored_while_announcing: bool = False,
 ) -> Callable[
     [Callable[Concatenate[PlayerControllerT, P], Awaitable[R]]],
     Callable[Concatenate[PlayerControllerT, P], Coroutine[Any, Any, R | None]],
@@ -81,6 +85,7 @@ def handle_player_command[PlayerControllerT: "_PlayerControllerBase", **P, R](  
     accept_unavailable: bool = False,
     to_playback_owner: bool = False,
     ignored_while_playing: bool = False,
+    ignored_while_announcing: bool = False,
 ) -> (
     Callable[Concatenate[PlayerControllerT, P], Coroutine[Any, Any, R | None]]
     | Callable[
@@ -115,6 +120,9 @@ def handle_player_command[PlayerControllerT: "_PlayerControllerBase", **P, R](  
     :param ignored_while_playing: The command does nothing on a player that plays already
         (play), so it does not wait for the switched-off members of a group player that
         plays.
+    :param ignored_while_announcing: Discard the command during an announcement on the
+        player or its playback owner, unless called by the task holding that player's
+        playback lock to restore playback.
     """  # noqa: D401
 
     def decorator(  # noqa: PLR0915
@@ -158,6 +166,20 @@ def handle_player_command[PlayerControllerT: "_PlayerControllerBase", **P, R](  
                 player.name,
                 f"by user {current_user.username}" if current_user else "unauthenticated",
             )
+
+            if ignored_while_announcing:
+                target = self._resolve_playback_owner(player) if to_playback_owner else player
+                if any(
+                    item.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS)
+                    and not self.holds_player_lock(item.player_id)
+                    for item in (player, target)
+                ):
+                    self.logger.debug(
+                        "Ignoring command %s for player %s: an announcement is in progress",
+                        fn.__name__,
+                        player.name,
+                    )
+                    return
 
             is_switched_off = player.offline_by_power_control
             if is_switched_off and switched_off == SwitchedOffAction.REFUSE:

@@ -92,7 +92,8 @@ def use_cache(
     :param allow_expired_cache: If True, enable stale-while-revalidate. When the cached
         entry has expired, return it immediately and trigger a background refresh that
         re-runs the wrapped function and updates the cache. Expired entries also
-        survive the cache auto-cleanup task so they remain available as fallback data.
+        survive the cache auto-cleanup task for 90 days, so they remain available as
+        fallback data.
     :param cache_none: Whether a None result is cached and served like any other value
         (a negative hit, e.g. "no lyrics exist for this track"). Set to False for
         methods where None signals a (transient) failure, so the call is retried on

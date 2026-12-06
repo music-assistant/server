@@ -25,26 +25,32 @@ from music_assistant_models.errors import MusicAssistantError
 from music_assistant_models.media_items import MediaItemImage
 
 from music_assistant.constants import (
-    CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
     CONF_ENTRY_SYNC_ADJUST,
+    CONF_SYNC_ADJUST,
     VERBOSE_LOG_LEVEL,
+    PlaybackMethod,
     PlaybackQuality,
 )
 from music_assistant.helpers.audio import get_mime_type
 from music_assistant.helpers.images import player_image_url
 from music_assistant.models.player import DeviceInfo, PlayerMedia
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 from music_assistant.models.player_state import POSITION_JUMP_THRESHOLD
+from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 from music_assistant.providers.sendspin.bridge_manager import evaluate_bridge_of
 
 from .constants import (
     CONF_ENTRY_DISPLAY,
     CONF_ENTRY_VISUALIZATION,
+    CONF_STORED_MUTED,
     CONF_STORED_POWER,
     CONF_STORED_VOLUME,
+    LOGITECH_FIRMWARE_DEVICE_TYPES,
+    LOW_SAMPLE_RATES,
     PLAYER_ARTWORK_SIZE,
     REPEATMODE_BY_LMS_VALUE,
     REPEATMODE_MAP,
+    SAMPLE_RATES,
     STATE_MAP,
 )
 
@@ -91,6 +97,9 @@ class SqueezelitePlayer(PlayerProtocol):
     sendspin_bridge: SendspinSqueezeliteBridge | None = None
     # set once the player is set up: a state reported before that is not saved
     _power_tracking: bool = False
+    # set once the saved mute has been restored: the mute a player starts with is not a choice made
+    # by the user, so it is not saved
+    _mute_tracking: bool = False
 
     def __init__(
         self,
@@ -107,6 +116,7 @@ class SqueezelitePlayer(PlayerProtocol):
             PlayerFeature.PLAY_MEDIA,
             PlayerFeature.MULTI_DEVICE_DSP,
             PlayerFeature.VOLUME_SET,
+            PlayerFeature.VOLUME_MUTE,
             PlayerFeature.PAUSE,
             PlayerFeature.ENQUEUE,
             PlayerFeature.GAPLESS_PLAYBACK,
@@ -119,16 +129,53 @@ class SqueezelitePlayer(PlayerProtocol):
         else:
             self._attr_supported_features.add(PlayerFeature.POWER)
         max_sr = int(self.client.max_sample_rate)
-        self._attr_supported_sample_rates = [
-            (sr, bd)
-            for sr in (44100, 48000, 88200, 96000, 176400, 192000)
-            if sr <= max_sr
-            for bd in (16, 24)
-        ]
+        # the lower rates only for a player that cannot play 44.1 kHz: every other player
+        # keeps getting lower rate sources resampled to 44.1 kHz and up
+        sample_rates = SAMPLE_RATES if max_sr >= 44100 else LOW_SAMPLE_RATES
+        self._sample_rates = tuple(sr for sr in sample_rates if sr <= max_sr)
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
-        """Return the playback quality level to use when the user picked none."""
+        """
+        Return the playback quality level to use when the user picked none.
+
+        Compressed (MP3) for a player on Logitech firmware, uncompressed (WAV) for any other.
+        """
+        if self.client.device_type in LOGITECH_FIRMWARE_DEVICE_TYPES:
+            return PlaybackQuality.COMPRESSED
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """
+        Return WAV, FLAC and MP3 in 16 and 24 bit, up to the highest sample rate of the player.
+
+        A player on Logitech firmware is offered only the codecs it reports, and WAV only in
+        16 bit at 44.1 kHz: the one PCM format it is told to play when a stream starts.
+        """
+        if self.client.device_type not in LOGITECH_FIRMWARE_DEVICE_TYPES:
+            return [
+                PlayableFormat(codec, self._sample_rates, (16, 24))
+                for codec in (ContentType.WAV, ContentType.FLAC, ContentType.MP3)
+            ]
+        reported_codecs = self.client.supported_codecs
+        playable_formats = []
+        if "pcm" in reported_codecs:
+            playable_formats.append(PlayableFormat(ContentType.WAV, (44100,), (16,)))
+        if "flc" in reported_codecs:
+            playable_formats.append(PlayableFormat(ContentType.FLAC, self._sample_rates, (16, 24)))
+        if "mp3" in reported_codecs:
+            playable_formats.append(PlayableFormat(ContentType.MP3, self._sample_rates, (16, 24)))
+        return playable_formats
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True: the playable formats hold the sample rates the player plays."""
+        return True
+
+    @property
+    def default_live_source_quality(self) -> PlaybackQuality:
+        """Return the uncompressed level, which plays a live source with the shortest delay."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
     async def on_config_updated(self) -> None:
@@ -194,15 +241,23 @@ class SqueezelitePlayer(PlayerProtocol):
     async def setup(self) -> None:
         """Set up the player and register it."""
         protocol_id = self.client.player_id
+        self._mute_tracking = False
         self.logger.info("Player %s connected", self.client.name or protocol_id)
         # update all dynamic attributes
         self.update_attributes()
         # its volume was restored on connect, by the provider's _get_initial_volume
         await self.client.stop()
+        # its mute is restored here (the library has no hook for it): a muted player stays muted
+        # after a restart or a power loss, until it is unmuted
+        if self.mass.config.get_protocol_value(protocol_id, CONF_STORED_MUTED, False) is True:
+            await self.client.mute(True)
+            self.update_attributes()
         await self.mass.players.register(self)
         # carries a volume from the legacy cache over before that entry expires; only after the
         # attach, which creates the record of a new protocol
         self._store_volume()
+        # from here on a change of the mute is kept for the next connect
+        self._mute_tracking = True
         # its power state was restored on connect, by the provider's _get_initial_power; from
         # here on a change is kept for the next connect
         self._power_tracking = PlayerFeature.POWER in self.supported_features
@@ -235,8 +290,11 @@ class SqueezelitePlayer(PlayerProtocol):
             CONF_ENTRY_SYNC_ADJUST,
             CONF_ENTRY_DISPLAY,
             CONF_ENTRY_VISUALIZATION,
-            CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
         ]
+
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """Return the problems the troubleshooter offers for a player playing through Squeezelite."""
+        return [TroubleshootProblem(PROBLEM_OUT_OF_SYNC, settings={CONF_SYNC_ADJUST: None})]
 
     async def volume_set(self, volume_level: int) -> None:
         """Handle VOLUME_SET command on the player."""
@@ -292,6 +350,8 @@ class SqueezelitePlayer(PlayerProtocol):
             auto_play=False,
         )
         self._sync_elapsed_after_flush()
+        # the client's event for the new stream comes after the queue reads this media
+        self._update_current_media()
 
     async def enqueue_next_media(self, media: PlayerMedia) -> None:
         """Handle enqueuing next media item."""
@@ -340,6 +400,8 @@ class SqueezelitePlayer(PlayerProtocol):
         self.update_attributes()
         self.update_state()
         self._store_volume()
+        if self._mute_tracking:
+            self._store_muted()
         self._report_delivered_format()
 
     def update_attributes(self) -> None:
@@ -374,23 +436,7 @@ class SqueezelitePlayer(PlayerProtocol):
             # Invalidate elapsed time interpolation to avoid jumps when resuming from pause/stop
             # We need this because some players (e.g. WiiM) keep sending increasing elapsed time
             self._attr_elapsed_time_last_updated = time.time()
-        # Update current media if available
-        if self.client.current_media and (metadata := self.client.current_media.metadata):
-            self._attr_current_media = PlayerMedia(
-                uri=metadata.get("item_id"),
-                title=metadata.get("title"),
-                album=metadata.get("album"),
-                artist=metadata.get("artist"),
-                image_url=metadata.get("image_url"),
-                duration=metadata.get("duration"),
-                source_id=cast("str | None", metadata.get("source_id")),
-                queue_item_id=cast("str | None", metadata.get("queue_item_id")),
-            )
-        else:
-            self._attr_current_media = None
-        if self._plays_for_bridge:
-            # the stream of the Sendspin bridge is no media of this protocol
-            self._attr_current_media = None
+        self._update_current_media()
 
     def _sync_live_stream_metadata(self) -> None:
         """
@@ -440,6 +486,8 @@ class SqueezelitePlayer(PlayerProtocol):
     ) -> None:
         """Handle playback of an url on the slimproto player."""
         mime_type = get_mime_type(url.rsplit(".", maxsplit=1)[-1].split("?", maxsplit=1)[0])
+        # the whole track, to match the position in the track that is reported
+        duration = media.duration or media.stream_duration
         # MediaMetadata has no source and queue item ids; they ride along so
         # current_media can be restored from the client
         metadata = cast(
@@ -450,8 +498,7 @@ class SqueezelitePlayer(PlayerProtocol):
                 "album": media.album,
                 "artist": media.artist,
                 "image_url": media.image_url,
-                # the whole track, to match the position in the track that is reported
-                "duration": media.duration or media.stream_duration,
+                "duration": None if duration is None else round(duration),
                 "source_id": media.source_id,
                 "queue_item_id": media.queue_item_id,
             },
@@ -485,7 +532,12 @@ class SqueezelitePlayer(PlayerProtocol):
         # immediately set this track as the next
         # this prevents race conditions with super short audio clips (on single repeat)
         # https://github.com/music-assistant/hass-music-assistant/issues/2059
-        if queue and queue.repeat_mode == RepeatMode.ONE:
+        # Track by track the queue starts each next track itself, also the repeat.
+        if (
+            queue
+            and queue.repeat_mode == RepeatMode.ONE
+            and self.playback_method is not PlaybackMethod.TRACK_BY_TRACK
+        ):
             self.mass.call_later(
                 0.2,
                 self.client.play_url(
@@ -524,7 +576,9 @@ class SqueezelitePlayer(PlayerProtocol):
         # event data is str, not dict
         # TODO: fix this in the aioslimproto lib
         event_data = cast("str", event.data)
-        if not (queue := self._active_queue()):
+        if not (player_id := self._transport_command_player_id()) or not (
+            queue := self.mass.player_queues.get_active_queue(player_id)
+        ):
             return
         if event_data.startswith("button preset_") and event_data.endswith(".single"):
             preset_id = event_data.split("preset_")[1].split(".")[0]
@@ -560,9 +614,9 @@ class SqueezelitePlayer(PlayerProtocol):
             self.client.extra_data["playlist shuffle"] = int(shuffle_enabled)
             self.client.signal_update()
         elif event_data in ("button jump_fwd", "button fwd"):
-            await self.mass.player_queues.next(queue.queue_id)
+            await self.mass.players.cmd_next_track(player_id)
         elif event_data in ("button jump_rew", "button rew"):
-            await self.mass.player_queues.previous(queue.queue_id)
+            await self.mass.players.cmd_previous_track(player_id)
         elif event_data.startswith("time "):
             # seek request
             _, param = event_data.split(" ", 1)
@@ -593,10 +647,8 @@ class SqueezelitePlayer(PlayerProtocol):
                 command = self.mass.players.cmd_play_pause
             case _:
                 return
-        if self.player is None:
+        if not (player_id := self._transport_command_player_id()):
             return
-        bridge = self.sendspin_bridge
-        player_id = (bridge.transport_command_target() if bridge else None) or self.player.player_id
         try:
             await command(player_id)
         except MusicAssistantError as err:
@@ -606,13 +658,18 @@ class SqueezelitePlayer(PlayerProtocol):
 
     def _active_queue(self) -> PlayerQueue | None:
         """Return the queue the player plays and its buttons act on."""
+        if not (player_id := self._transport_command_player_id()):
+            return None
+        return self.mass.player_queues.get_active_queue(player_id)
+
+    def _transport_command_player_id(self) -> str | None:
+        """Return the id of the player the buttons of the device act on."""
         if self.player is None:
             return None
-        # while the player plays for its Sendspin bridge, that is the queue of the player
-        # that leads its Sendspin group
+        # while the player plays for its Sendspin bridge, that is the player that leads
+        # its Sendspin group
         bridge = self.sendspin_bridge
-        player_id = (bridge.transport_command_target() if bridge else None) or self.player.player_id
-        return self.mass.player_queues.get_active_queue(player_id)
+        return (bridge.transport_command_target() if bridge else None) or self.player.player_id
 
     def _report_repeat_shuffle(self, queue: PlayerQueue) -> None:
         """Report repeat and shuffle of a queue in the status the client polls or is pushed."""
@@ -683,6 +740,25 @@ class SqueezelitePlayer(PlayerProtocol):
             visualisation=SlimVisualisationType(visualization), disabled=not display_enabled
         )
 
+    def _update_current_media(self) -> None:
+        """Take the current media from the slim client."""
+        if self.client.current_media and (metadata := self.client.current_media.metadata):
+            self._attr_current_media = PlayerMedia(
+                uri=metadata.get("item_id"),
+                title=metadata.get("title"),
+                album=metadata.get("album"),
+                artist=metadata.get("artist"),
+                image_url=metadata.get("image_url"),
+                duration=metadata.get("duration"),
+                source_id=cast("str | None", metadata.get("source_id")),
+                queue_item_id=cast("str | None", metadata.get("queue_item_id")),
+            )
+        else:
+            self._attr_current_media = None
+        if self._plays_for_bridge:
+            # the stream of the Sendspin bridge is no media of this protocol
+            self._attr_current_media = None
+
     def _sync_elapsed_after_flush(self) -> None:
         """Drop an old-stream heartbeat that landed before the flush."""
         self._attr_elapsed_time = self.client.elapsed_seconds
@@ -693,6 +769,13 @@ class SqueezelitePlayer(PlayerProtocol):
         volume = self.client.volume_level
         if volume != self.mass.config.get_protocol_value(self.protocol_id, CONF_STORED_VOLUME):
             self.mass.config.set_protocol_value(self.protocol_id, CONF_STORED_VOLUME, volume)
+
+    def _store_muted(self) -> None:
+        """Keep the mute in the protocol config so it survives a reconnect."""
+        muted = self.client.muted
+        stored = self.mass.config.get_protocol_value(self.protocol_id, CONF_STORED_MUTED, False)
+        if muted != (stored is True):
+            self.mass.config.set_protocol_value(self.protocol_id, CONF_STORED_MUTED, muted)
 
     def _report_delivered_format(self) -> None:
         """Add the format Music Assistant streams to the player to the metadata of its stream."""

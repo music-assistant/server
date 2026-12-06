@@ -33,11 +33,16 @@ from music_assistant.providers.spotify_connect.base import (
 from music_assistant.providers.spotify_connect.go_librespot.backend import (
     API_PORT_RANGE_END,
     API_PORT_RANGE_START,
+    SPOTIFY_REFUSAL_WARNINGS,
     GoLibrespotBackend,
 )
 from music_assistant.providers.spotify_connect.go_librespot.client import GoLibrespotClient
 from music_assistant.providers.spotify_connect.helpers import generate_device_id
-from music_assistant.providers.spotify_connect.models import BackendEvent, BackendEventType
+from music_assistant.providers.spotify_connect.models import (
+    BackendEvent,
+    BackendEventType,
+    BackendTrackMetadata,
+)
 from music_assistant.providers.spotify_connect.provider import (
     CONF_AUDIO_QUALITY,
     CONF_LOUDNESS_NORMALIZATION,
@@ -51,6 +56,17 @@ from tests.common import MockProvider, attach_mock, mock_player_mass
 
 # the connected player the tested daemon is bound to; doubles as the source item_id
 _PLAYER_ID = "player1"
+
+# go-librespot log lines of Spotify refusing the login and a track's audio key
+_LOGIN_REFUSED_LINE = (
+    'level=error msg="failed creating new session from iPhone" error="failed authenticating '
+    'with login5: failed authenticating with login5: INVALID_CREDENTIALS"'
+)
+_AUDIO_KEY_REFUSED_LINE = (
+    'level=warning msg="failed handling dealer request" error="failed loading current track '
+    "(transfer): failed creating stream for spotify:track:abc: failed retrieving audio key: "
+    'failed retrieving aes key with code 1"'
+)
 
 
 def _make_daemon(publish_name: str = "Test Speaker") -> _PlayerDaemon:
@@ -211,6 +227,86 @@ async def test_daemon_runner_reselects_api_port_when_taken(tmp_path: Path) -> No
     assert backend._client.base_url == "http://127.0.0.1:38801"
     # the daemon config pins the advertisement to the player-facing interface
     write_config.assert_called_once_with("192.168.1.5")
+
+
+@pytest.mark.parametrize(
+    ("stderr_lines", "expected_markers"),
+    [
+        pytest.param(
+            [_LOGIN_REFUSED_LINE, _LOGIN_REFUSED_LINE],
+            ["INVALID_CREDENTIALS"],
+            id="login_refused",
+        ),
+        pytest.param(
+            [_AUDIO_KEY_REFUSED_LINE, _AUDIO_KEY_REFUSED_LINE],
+            ["failed retrieving aes key"],
+            id="audio_key_refused",
+        ),
+        pytest.param(
+            [_AUDIO_KEY_REFUSED_LINE, _LOGIN_REFUSED_LINE, _AUDIO_KEY_REFUSED_LINE],
+            ["failed retrieving aes key", "INVALID_CREDENTIALS"],
+            id="both_refused",
+        ),
+        pytest.param(
+            [
+                'level=info msg="authenticated Login5" username="user"',
+                'level=warning msg="failed loading track" error="track is not available"',
+            ],
+            [],
+            id="unrelated",
+        ),
+    ],
+)
+async def test_daemon_runner_warns_once_per_spotify_refusal(
+    tmp_path: Path, stderr_lines: list[str], expected_markers: list[str]
+) -> None:
+    """Spotify refusing the daemon logs one warning per kind, also across daemon restarts."""
+    mass = MagicMock()
+    mass.cache_path = str(tmp_path)
+    mass.streams.get_source_ip = AsyncMock(return_value=None)
+    logger = MagicMock()
+    backend = GoLibrespotBackend(
+        mass,
+        identity_key="identity",
+        publish_name="Test Speaker",
+        name="Spotify Test",
+        logger=logger,
+        event_callback=AsyncMock(),
+    )
+    backend._binary = "/usr/bin/go-librespot"
+    backend._client = GoLibrespotClient(mass, "http://127.0.0.1:38800", logger)
+    # exit the supervisor loop after a single daemon run
+    backend._stop_called = True
+
+    def _daemon_process(*_args: Any, **_kwargs: Any) -> MagicMock:
+        async def _stderr() -> AsyncGenerator[str]:
+            for line in stderr_lines:
+                yield line
+
+        proc = MagicMock()
+        proc.start = AsyncMock()
+        proc.close = AsyncMock()
+        proc.iter_stderr = _stderr
+        return proc
+
+    with (
+        patch(
+            "music_assistant.providers.spotify_connect.go_librespot.backend.is_port_in_use",
+            new=AsyncMock(return_value=False),
+        ),
+        patch(
+            "music_assistant.providers.spotify_connect.go_librespot.backend.AsyncProcess",
+            side_effect=_daemon_process,
+        ),
+        patch.object(GoLibrespotBackend, "_write_config"),
+    ):
+        # a restarted daemon logs the same refusals again
+        await backend._daemon_runner()
+        await backend._daemon_runner()
+
+    assert [call.args for call in logger.warning.call_args_list] == [
+        (SPOTIFY_REFUSAL_WARNINGS[marker], "Test Speaker") for marker in expected_markers
+    ]
 
 
 async def test_deactivate_keeps_reading_until_the_daemon_stopped() -> None:
@@ -589,7 +685,10 @@ async def test_a_prompt_stop_after_pause_is_not_reported() -> None:
 
 
 async def _play_state_event(
-    provider: SpotifyConnectProvider, daemon: _PlayerDaemon, event_type: BackendEventType, now: int
+    provider: SpotifyConnectProvider,
+    daemon: _PlayerDaemon,
+    event_type: BackendEventType,
+    now: float,
 ) -> None:
     """Deliver a play state event from the backend at a given wall clock time."""
     with patch("music_assistant.providers.spotify_connect.provider.time.time", return_value=now):
@@ -608,6 +707,49 @@ async def test_a_resume_does_not_count_the_pause_as_play_time() -> None:
 
     assert daemon.stream_metadata.elapsed_time == 90
     assert daemon.stream_metadata.elapsed_time_last_updated == 1360
+
+
+def _at(now: float) -> Any:
+    """Patch the provider's wall clock to a fixed time."""
+    return patch("music_assistant.providers.spotify_connect.provider.time.time", return_value=now)
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        BackendEvent(type=BackendEventType.POSITION, position=32.9),
+        BackendEvent(type=BackendEventType.METADATA, metadata=BackendTrackMetadata(position=32.9)),
+    ],
+    ids=["position", "metadata"],
+)
+async def test_a_reported_position_keeps_its_fraction_of_a_second(event: BackendEvent) -> None:
+    """32.9 s reported is 32.9 s shown, extrapolated from the exact moment it arrived."""
+    provider, daemon, _ = _tethered_provider()
+    daemon.playing = True
+
+    with _at(1000.25):
+        await provider._handle_backend_event(daemon, event)
+
+    assert daemon.stream_metadata.elapsed_time == 32.9
+    with _at(1001.25):
+        assert daemon.stream_metadata.corrected_elapsed_time == pytest.approx(33.9)
+
+
+async def test_a_pause_and_resume_keep_the_fraction_of_a_second() -> None:
+    """Pausing 5.4 s after 10.6 s holds 16.0 s, and resuming continues from there."""
+    provider, daemon, _ = _tethered_provider()
+    daemon.playing = True
+    with _at(100.0):
+        await provider._handle_backend_event(
+            daemon, BackendEvent(type=BackendEventType.POSITION, position=10.6)
+        )
+
+    await _play_state_event(provider, daemon, BackendEventType.PAUSED, now=105.4)
+    assert daemon.stream_metadata.elapsed_time == pytest.approx(16.0)
+    await _play_state_event(provider, daemon, BackendEventType.PLAYING, now=200.5)
+
+    with _at(201.5):
+        assert daemon.stream_metadata.corrected_elapsed_time == pytest.approx(17.0)
 
 
 async def test_a_repeated_pause_event_keeps_the_paused_position() -> None:

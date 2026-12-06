@@ -466,13 +466,13 @@ def test_a_set_plays_24_bit_only_when_its_speakers_do() -> None:
     )
 
     assert apple_tv.hires_playback_enabled is False
-    assert apple_tv.supported_sample_rates == [(44100, 16)]
+    assert apple_tv.get_supported_sample_rates() == [(44100, 16)]
 
     # a speaker that plays 24-bit makes the set a 24-bit player
     speaker.advertised_audio_formats = 1 << 21
     with patch("music_assistant.providers.airplay.player.default_hires_enabled", return_value=True):
         assert (speaker.hires_playback_enabled, apple_tv.hires_playback_enabled) == (True, True)
-        assert (48000, 24) in apple_tv.supported_sample_rates
+        assert (48000, 24) in apple_tv.get_supported_sample_rates()
         assert speaker.get_stream_pcm_format(session_format).bit_depth == 24
         assert apple_tv.get_stream_pcm_format(session_format) == AIRPLAY_PCM_FORMAT
 

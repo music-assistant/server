@@ -32,8 +32,14 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.helpers.throttle_retry import (
+    RequestPriority,
+    current_priority,
+    request_priority,
+)
 from music_assistant.models.music_provider import (
     MusicProvider,
+    ProviderPlayingElsewhereError,
     ProviderStreamHeldError,
     ProviderStreamLimitError,
 )
@@ -126,6 +132,7 @@ def _music_provider(instance: str, has_slot: bool) -> MagicMock:
     provider.is_streaming_provider = True
     provider.has_available_stream_slot = has_slot
     provider.get_stream_details = AsyncMock(return_value=_streamdetails(instance))
+    provider.playing_elsewhere = AsyncMock(return_value=None)
     return provider
 
 
@@ -416,6 +423,178 @@ async def test_the_owner_takes_the_account_back_rather_than_play_from_a_stand_in
     assert waits[0] == 0
     assert waits[1] > 0
     stand_in.get_stream_details.assert_not_awaited()
+
+
+def _stand_in_audio(own: MagicMock, stand_in: MagicMock) -> StreamsAudio:
+    """Build a playback of an item on the listener's own account, with an account to step in."""
+    return StreamsAudio(
+        _mass(
+            {BUSY_INSTANCE: own, FALLBACK_INSTANCE: stand_in},
+            access={
+                BUSY_INSTANCE: ProviderAccess(owner=USER_ID, sharing=ProviderSharing.PRIVATE),
+                FALLBACK_INSTANCE: ProviderAccess(
+                    owner=OTHER_USER_ID,
+                    sharing=ProviderSharing.EVERYONE,
+                    shared_playback=SharedPlayback.WHEN_BUSY,
+                ),
+            },
+        )
+    )
+
+
+def _plays_on(device_name: str, *, taken_over: bool = False) -> AsyncMock:
+    """
+    Build the playing_elsewhere answer of an account that plays on a device outside MA.
+
+    :param device_name: The device the account plays on.
+    :param taken_over: Whether the provider lets a stream take the account over once no
+        other source can play the item.
+    """
+    return AsyncMock(
+        side_effect=lambda alternative_available: (
+            device_name if alternative_available or not taken_over else None
+        )
+    )
+
+
+async def test_an_account_playing_elsewhere_hands_the_play_to_an_account_set_to_step_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The own account is left to the phone it plays on while an account to step in is free."""
+    queue_item = _queue_item(_mapping(BUSY_INSTANCE, ContentType.FLAC))
+    own = _music_provider(BUSY_INSTANCE, has_slot=True)
+    priorities: list[RequestPriority] = []
+
+    def _on_phone(_alternative_available: bool) -> str:
+        priorities.append(current_priority())
+        return "Phone"
+
+    own.playing_elsewhere = AsyncMock(side_effect=_on_phone)
+    stand_in = _music_provider(FALLBACK_INSTANCE, has_slot=True)
+    audio = _stand_in_audio(own, stand_in)
+    expected_buffer = MagicMock(spec=AudioBuffer)
+    get_buffer = AsyncMock(return_value=expected_buffer)
+    monkeypatch.setattr(AudioBuffer, "get_buffer", get_buffer)
+
+    with request_priority(RequestPriority.HIGH):
+        result = await audio.get_audio_buffer(
+            queue_item, reason="streaming", capacity_wait_timeout=AMPLE_BUDGET
+        )
+
+    assert result is expected_buffer
+    assert queue_item.streamdetails is not None
+    assert queue_item.streamdetails.provider == FALLBACK_INSTANCE
+    # asked below playback priority, so a Spotify cooldown is waited out rather than sent
+    # into, and told that the account to step in can play the item
+    own.playing_elsewhere.assert_awaited_once_with(True)
+    assert priorities == [RequestPriority.NORMAL]
+    # the own account opened no source
+    probed = [call.kwargs["streamdetails"].provider for call in get_buffer.await_args_list]
+    assert probed == [FALLBACK_INSTANCE]
+
+
+async def test_an_account_playing_elsewhere_is_taken_over_when_no_other_source_can_play(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the account to step in busy as well, the own account takes the phone over."""
+    queue_item = _queue_item(_mapping(BUSY_INSTANCE, ContentType.FLAC))
+    own = _music_provider(BUSY_INSTANCE, has_slot=True)
+    own.playing_elsewhere = _plays_on("Phone", taken_over=True)
+    stand_in = _music_provider(FALLBACK_INSTANCE, has_slot=False)
+    audio = _stand_in_audio(own, stand_in)
+    expected_buffer = MagicMock(spec=AudioBuffer)
+    get_buffer = AsyncMock(side_effect=[_limit_error(FALLBACK_INSTANCE), expected_buffer])
+    monkeypatch.setattr(AudioBuffer, "get_buffer", get_buffer)
+
+    result = await audio.get_audio_buffer(
+        queue_item, reason="streaming", capacity_wait_timeout=AMPLE_BUDGET
+    )
+
+    assert result is expected_buffer
+    assert queue_item.streamdetails is not None
+    assert queue_item.streamdetails.provider == BUSY_INSTANCE
+    assert [call.args for call in own.playing_elsewhere.await_args_list] == [(True,), (False,)]
+    probed = [
+        (call.kwargs["streamdetails"].provider, call.kwargs["source_wait_timeout"] > 0)
+        for call in get_buffer.await_args_list
+    ]
+    assert probed == [(FALLBACK_INSTANCE, False), (BUSY_INSTANCE, True)]
+
+
+async def test_the_last_try_goes_to_an_account_playing_elsewhere_before_a_busy_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An account on a phone can start at once, where the busy own account only waits."""
+    queue_item = _queue_item(_mapping(BUSY_INSTANCE, ContentType.FLAC))
+    own = _music_provider(BUSY_INSTANCE, has_slot=False)
+    stand_in = _music_provider(FALLBACK_INSTANCE, has_slot=True)
+    stand_in.playing_elsewhere = _plays_on("Phone", taken_over=True)
+    audio = _stand_in_audio(own, stand_in)
+    expected_buffer = MagicMock(spec=AudioBuffer)
+    get_buffer = AsyncMock(side_effect=[_limit_error(BUSY_INSTANCE), expected_buffer])
+    monkeypatch.setattr(AudioBuffer, "get_buffer", get_buffer)
+
+    result = await audio.get_audio_buffer(
+        queue_item, reason="streaming", capacity_wait_timeout=AMPLE_BUDGET
+    )
+
+    assert result is expected_buffer
+    assert queue_item.streamdetails is not None
+    assert queue_item.streamdetails.provider == FALLBACK_INSTANCE
+    assert [call.args for call in stand_in.playing_elsewhere.await_args_list] == [
+        (True,),
+        (False,),
+    ]
+    probed = [call.kwargs["streamdetails"].provider for call in get_buffer.await_args_list]
+    assert probed == [BUSY_INSTANCE, FALLBACK_INSTANCE]
+
+
+async def test_an_account_left_playing_elsewhere_is_refused_naming_the_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no other source for the item, the refusal names the device the account plays on."""
+    queue_item = _queue_item(_mapping(BUSY_INSTANCE, ContentType.FLAC))
+    own = _music_provider(BUSY_INSTANCE, has_slot=True)
+    own.name = "Spotify"
+    own.playing_elsewhere = _plays_on("Phone")
+    audio = StreamsAudio(_mass({BUSY_INSTANCE: own}))
+    get_buffer = AsyncMock()
+    monkeypatch.setattr(AudioBuffer, "get_buffer", get_buffer)
+
+    with pytest.raises(ProviderPlayingElsewhereError) as exc_info:
+        await audio.get_audio_buffer(
+            queue_item, reason="streaming", capacity_wait_timeout=AMPLE_BUDGET
+        )
+
+    assert str(exc_info.value) == "Spotify is already playing on Phone"
+    assert exc_info.value.provider_instance == BUSY_INSTANCE
+    # told at once that nothing else can play the item, so it is asked only once
+    own.playing_elsewhere.assert_awaited_once_with(False)
+    get_buffer.assert_not_awaited()
+    assert queue_item.available
+
+
+async def test_a_resumed_buffer_never_asks_where_the_account_plays(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An item that goes on from its own audio opens no source, so it takes no account over."""
+    queue_item = _queue_item(_mapping(BUSY_INSTANCE, ContentType.FLAC))
+    queue_item.streamdetails = _streamdetails(BUSY_INSTANCE)
+    own_buffer = MagicMock(spec=AudioBuffer)
+    own_buffer.has_error = False
+    own_buffer.is_valid.return_value = True
+    queue_item.streamdetails.buffer = own_buffer
+    own = _music_provider(BUSY_INSTANCE, has_slot=True)
+    own.playing_elsewhere = _plays_on("Phone")
+    audio = StreamsAudio(_mass({BUSY_INSTANCE: own}))
+    monkeypatch.setattr(AudioBuffer, "get_buffer", AsyncMock(return_value=own_buffer))
+
+    result = await audio.get_audio_buffer(
+        queue_item, reason="streaming", capacity_wait_timeout=AMPLE_BUDGET
+    )
+
+    assert result is own_buffer
+    own.playing_elsewhere.assert_not_awaited()
 
 
 def _single_source_audio() -> tuple[StreamsAudio, MagicMock, QueueItem]:

@@ -105,7 +105,7 @@ class ProviderLoader:
         installed = self._store.state.installed.get(manifest.domain)
         if installed is not None and not manifest.support_url:
             # help with a community provider is asked of its maintainer
-            manifest.support_url = f"https://github.com/{installed.repository}"
+            manifest.support_url = f"https://github.com/{installed.repository}/issues"
 
     async def load_instances(self, domains: set[str]) -> None:
         """

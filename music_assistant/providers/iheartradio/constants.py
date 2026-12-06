@@ -63,6 +63,9 @@ PATH_PLAYBACK_REPORTING: Final[str] = "/api/v3/playback/reporting"
 PATH_ARTIST_PROFILE: Final[str] = "/api/v3/artists/profiles/{artist_id}"
 PATH_CATALOG_TRACK: Final[str] = "/api/v3/catalog/tracks/{track_id}"
 PATH_CATALOG_ALBUM: Final[str] = "/api/v3/catalog/album/{album_id}"
+# the account's own playlists and the ones iHeartRadio makes for it each week
+PATH_COLLECTIONS: Final[str] = "/api/v3/collection/user/{profile_id}/collection"
+PATH_COLLECTION: Final[str] = "/api/v3/collection/user/{owner_id}/collection/{collection_id}"
 
 PATH_LIVE_STATIONS: Final[str] = "/api/v2/content/liveStations"
 PATH_LIVE_STATION: Final[str] = "/api/v2/content/liveStations/{station_id}"
@@ -149,6 +152,9 @@ MARKET_PAGE_LIMIT: Final[int] = 500
 EPISODE_PAGE_LIMIT: Final[int] = 500
 # The follow lists cap their page size at 25.
 FOLLOWS_PAGE_LIMIT: Final[int] = 25
+COLLECTIONS_PAGE_LIMIT: Final[int] = 50
+# the catalog answers for this many tracks in one request
+CATALOG_TRACKS_BATCH: Final[int] = 50
 PODCAST_FOLLOWS_PAGE_LIMIT: Final[int] = 20
 # Podcasts with a decade of episodes exist; cap the walk (at 2500 episodes) so listing one
 # cannot fire an unbounded number of requests. The newest episodes are listed first, so a
@@ -162,6 +168,7 @@ CACHE_CATEGORY_PODCASTS: Final[int] = 1
 CACHE_CATEGORY_CATALOG: Final[int] = 2
 CACHE_CATEGORY_SEARCH: Final[int] = 3
 CACHE_CATEGORY_RECS: Final[int] = 4
+CACHE_CATEGORY_PLAYLISTS: Final[int] = 5
 
 CACHE_TTL_STATION: Final[int] = 3600 * 6
 # Markets, genres and podcast categories change a few times a year at most.
@@ -173,6 +180,8 @@ CACHE_TTL_SEARCH: Final[int] = 3600
 PROGRESS_CACHE_TTL: Final[int] = 30
 # The Discover page asks for these on every visit; iHeart's own site refreshes them half hourly.
 CACHE_TTL_RECS: Final[int] = 3600
+# the weekly playlists are rebuilt every Monday and the account's own change when edited
+CACHE_TTL_PLAYLIST: Final[int] = 3600
 
 # -- Recommendation rows --
 

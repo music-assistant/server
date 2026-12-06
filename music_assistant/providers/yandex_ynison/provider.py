@@ -1312,7 +1312,7 @@ class YandexYnisonProvider(PluginProvider):
         # Only update elapsed from Ynison when NOT actively streaming —
         # during streaming, _sync_progress provides byte-accurate progress.
         if state.progress_ms is not None and not self._in_use_by_player:
-            meta.elapsed_time = state.progress_ms // 1000
+            meta.elapsed_time = state.progress_ms / 1000
             meta.elapsed_time_last_updated = time.time()
 
         # Extract track info from player state if available
@@ -1339,7 +1339,7 @@ class YandexYnisonProvider(PluginProvider):
         meta = self._stream_metadata
         if stream_details.duration:
             meta.duration = stream_details.duration
-            self._actual_duration_ms = stream_details.duration * 1000
+            self._actual_duration_ms = round(stream_details.duration * 1000)
             # Push the real duration to Ynison so the YM app shows
             # the correct value (we send duration_ms=0 on advance to
             # prevent stale propagation, so this corrects it).
@@ -1349,7 +1349,7 @@ class YandexYnisonProvider(PluginProvider):
                     duration_ms=self._actual_duration_ms,
                     paused=self._ynison.state.is_paused,
                 )
-        meta.elapsed_time = seek_ms // 1000 if seek_ms else 0
+        meta.elapsed_time = seek_ms / 1000 if seek_ms else 0
         meta.elapsed_time_last_updated = time.time()
         # Use `_active_player_id`, the physical player wrapping our stream (a
         # group member when the owner is a group), rather than the source-session owner.
@@ -1416,7 +1416,7 @@ class YandexYnisonProvider(PluginProvider):
         # Update MA metadata
         meta = self._stream_metadata
         if meta:
-            meta.elapsed_time = elapsed_ms // 1000
+            meta.elapsed_time = elapsed_ms / 1000
             meta.elapsed_time_last_updated = time.time()
         if player_id:
             self.mass.players.trigger_player_update(player_id)

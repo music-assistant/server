@@ -311,6 +311,7 @@ class TracksController(MediaControllerBase[Track]):
                     'media_type', 'album',
                     'year', albums.year,
                     'disc_number', album_tracks.disc_number,
+                    'disc_subtitle', album_tracks.disc_subtitle,
                     'track_number', album_tracks.track_number,
                     'images', json_extract(albums.metadata, '$.images')
                 ) FROM album_tracks
@@ -343,6 +344,7 @@ class TracksController(MediaControllerBase[Track]):
                     'sort_name', albums.sort_name,
                     'year', albums.year,
                     'disc_number', album_tracks.disc_number,
+                    'disc_subtitle', album_tracks.disc_subtitle,
                     'track_number', album_tracks.track_number,
                     'images', json_extract(albums.metadata, '$.images')
                 ) FROM album_tracks
@@ -1132,6 +1134,7 @@ class TracksController(MediaControllerBase[Track]):
         evidence_provider_instances: set[str] | None = None,
         known_dead_mappings: frozenset[tuple[str, str]] | None = None,
         search_non_streaming_without_mapping: bool = False,
+        skip_streaming_after_local_match: bool = False,
     ) -> TrackProviderEnrichment:
         """
         Resolve missing provider mappings without updating the library.
@@ -1148,6 +1151,8 @@ class TracksController(MediaControllerBase[Track]):
             confirmed unresolvable.
         :param search_non_streaming_without_mapping: Search non-streaming targets even
             without an existing mapping. Only use with an explicit target set.
+        :param skip_streaming_after_local_match: Leave streaming providers out when the
+            track already has, or gets, a match on a non-streaming provider.
         """
         library_track = await self.get_library_match(track)
         enriched_track = deepcopy(track)
@@ -1190,6 +1195,7 @@ class TracksController(MediaControllerBase[Track]):
             failed_providers=failed_providers,
             known_dead_mappings=known_dead_mappings,
             search_non_streaming_without_mapping=search_non_streaming_without_mapping,
+            skip_streaming_after_local_match=skip_streaming_after_local_match,
         )
         (
             provider_matches,
@@ -1728,6 +1734,7 @@ class TracksController(MediaControllerBase[Track]):
         failed_providers: list[str],
         known_dead_mappings: frozenset[tuple[str, str]] | None = None,
         search_non_streaming_without_mapping: bool = False,
+        skip_streaming_after_local_match: bool = False,
     ) -> tuple[
         list[tuple[MusicProvider, TrackProviderMatch]],
         list[str],
@@ -1746,11 +1753,28 @@ class TracksController(MediaControllerBase[Track]):
         ambiguous_providers: list[str] = []
         ambiguous_confidence: TrackMatchConfidence | None = None
         rate_limited_providers: list[str] = []
+        has_local_copy = False
+        if skip_streaming_after_local_match:
+            # non-streaming providers first, so their matches are known before streaming ones
+            providers = sorted(providers, key=lambda provider: provider.is_streaming_provider)
+            has_local_copy = any(
+                not provider.is_streaming_provider and provider.domain in existing_domains
+                for provider in providers
+            )
         for provider in providers:
             if provider_failures.blocked(provider.instance_id):
                 continue
             if provider.domain in existing_domains:
                 continue
+            if (
+                skip_streaming_after_local_match
+                and provider.is_streaming_provider
+                and (
+                    has_local_copy
+                    or any(not prov.is_streaming_provider for prov, _ in provider_matches)
+                )
+            ):
+                break
             if (
                 not provider.is_streaming_provider
                 and not search_non_streaming_without_mapping
@@ -1896,6 +1920,7 @@ class TracksController(MediaControllerBase[Track]):
                 db_id=db_id,
                 album=item.album,
                 disc_number=getattr(item, "disc_number", 0),
+                disc_subtitle=item.disc_subtitle,
                 track_number=getattr(item, "track_number", 0),
             )
         self.logger.debug("added %s to database (id: %s)", item.name, db_id)
@@ -1953,6 +1978,7 @@ class TracksController(MediaControllerBase[Track]):
                 db_id=db_id,
                 album=update.album,
                 disc_number=update.disc_number or cur_item.disc_number,
+                disc_subtitle=update.disc_subtitle,
                 track_number=update.track_number or cur_item.track_number,
                 overwrite=overwrite,
             )
@@ -2073,6 +2099,7 @@ class TracksController(MediaControllerBase[Track]):
         disc_number: int,
         track_number: int,
         overwrite: bool = False,
+        disc_subtitle: str | None = None,
     ) -> None:
         """
         Store Track Album info.
@@ -2100,6 +2127,11 @@ class TracksController(MediaControllerBase[Track]):
                     album,
                     overwrite_existing=overwrite,
                 )
+        if not overwrite and not disc_subtitle:
+            if existing_relation := await self.mass.music.database.get_row(
+                DB_TABLE_ALBUM_TRACKS, {"track_id": db_id, "album_id": int(db_album.item_id)}
+            ):
+                disc_subtitle = existing_relation["disc_subtitle"]
         # write (or update) record in album_tracks table
         await self.mass.music.database.insert_or_replace(
             DB_TABLE_ALBUM_TRACKS,
@@ -2107,6 +2139,7 @@ class TracksController(MediaControllerBase[Track]):
                 "track_id": db_id,
                 "album_id": int(db_album.item_id),
                 "disc_number": disc_number,
+                "disc_subtitle": disc_subtitle,
                 "track_number": track_number,
             },
         )
@@ -2180,6 +2213,7 @@ class TracksController(MediaControllerBase[Track]):
             item_id=db_row["item_id"],
             date_added=datetime.fromtimestamp(db_row["timestamp_added"], tz=UTC),
             provider_mappings=self._parse_sync_details_mappings(db_row),
+            images=self._parse_sync_details_images(db_row),
             has_album=bool(db_row["has_album"]),
             has_artists=bool(db_row["has_artists"]),
         )
@@ -2208,6 +2242,7 @@ class TracksController(MediaControllerBase[Track]):
                 image=album_thumb,
             )
             item.disc_number = album["disc_number"] or 0
+            item.disc_subtitle = album.get("disc_subtitle")
             item.track_number = album["track_number"] or 0
         return item
 

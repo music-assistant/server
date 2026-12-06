@@ -1,0 +1,23 @@
+name: PR review comment
+
+# Carries no data and has no permissions. bot-relay.yml listens for it through workflow_run, because
+# a run on an inline comment gets no secrets on a fork's pull request. A pull request controls its own copy of this
+# file, so a listener never trusts anything in it.
+
+on:  # yamllint disable-line rule:truthy
+  pull_request_review_comment:
+    types:
+      - created
+
+permissions: {}
+
+jobs:
+  notify:
+    name: Notify
+    # People only. 344840164 is Bot-MArley, a regular account.
+    if: github.event.comment.user.type == 'User' && github.event.comment.user.id != 344840164
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Nothing to do
+        run: "true"

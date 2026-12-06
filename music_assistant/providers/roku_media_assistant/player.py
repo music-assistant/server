@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from typing import TYPE_CHECKING, Any, cast
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 from music_assistant_models.enums import MediaType, PlaybackState, PlayerFeature
 
@@ -190,7 +190,7 @@ class MediaAssistantPlayer(PlayerProtocol):
                     else ("Flow Mode" if self.flow_mode else "Music Assistant")
                 ),
                 "albumArt": ("" if self.flow_mode else media.image_url or ""),
-                "songFormat": "flac",
+                "songFormat": _stream_format(stream_url),
                 "duration": served_duration(media, stream_url) or "",
                 "isLive": (
                     "true"
@@ -269,7 +269,7 @@ class MediaAssistantPlayer(PlayerProtocol):
                         "songName": media.title,
                         "artistName": media.artist,
                         "albumArt": media.image_url,
-                        "songFormat": "flac",
+                        "songFormat": _stream_format(stream_url),
                         "duration": served_duration(media, stream_url),
                         "enqueue": "true",
                     },
@@ -455,3 +455,12 @@ class MediaAssistantPlayer(PlayerProtocol):
         # only the app list: a full update would fetch the device state again too
         installed = {app.get("@id") for app in await self.roku._get_apps()}
         return next((app_id for app_id in app_ids if app_id in installed), None)
+
+
+def _stream_format(stream_url: str) -> str:
+    """
+    Return the stream format to tell the app for a stream of Music Assistant.
+
+    :param stream_url: The URL of the stream, which ends in the extension of its codec.
+    """
+    return urlparse(stream_url).path.rsplit(".", 1)[-1]

@@ -15,9 +15,7 @@ from aiosendspin.models.core import (
     PairMethodDescriptor,
     SupportedPairMethods,
 )
-from aiosendspin.models.management import ManagementResultData, PairingMethodConfig
 from aiosendspin.models.types import (
-    ManagementResult,
     PairAbortReason,
     PairingCodeFormat,
     PairMethod,
@@ -43,7 +41,6 @@ if TYPE_CHECKING:
     from aiosendspin.noise.pairing import PairingAttempt
     from aiosendspin.server import SendspinServer
     from aiosendspin.server.client import SendspinClient
-    from aiosendspin.server.connection import SendspinConnection
 
     from music_assistant.mass import MusicAssistant
 
@@ -136,27 +133,6 @@ def _timers(provider: SendspinProvider) -> dict[str, asyncio.TimerHandle]:
     return cast("_FakeMass", provider.mass).timers
 
 
-class _FakeConnection:
-    """Connection stand-in serving management requests, recording what the provider asked for."""
-
-    def __init__(self, calls: list[str]) -> None:
-        self._calls = calls
-        self.management_active = False
-        self.window_result = ManagementResult.OK
-        self.window_error: BaseException | None = None
-        self.window_calls = 0
-
-    async def open_pairing_window(self) -> ManagementResult:
-        self._calls.append("window")
-        self.window_calls += 1
-        if self.window_error is not None:
-            raise self.window_error
-        return self.window_result
-
-    def disable_management(self) -> None:
-        self.management_active = False
-
-
 class _FakeServerApi:
     """Scripts pairing outcomes and records end_pairing calls, mirroring the real wiring."""
 
@@ -166,22 +142,15 @@ class _FakeServerApi:
         *,
         await_pin: bool = True,
         gesture: asyncio.Event | None = None,
-        management_capable: bool = False,
-        legacy_wire: bool = False,
         connected: bool = True,
         rejected_rounds: int = 0,
     ) -> None:
         self.calls: list[str] = []
-        self.connection = _FakeConnection(self.calls)
+        self.connection = object()
         self._client = cast(
             "SendspinClient",
             SimpleNamespace(
-                info_or_none=SimpleNamespace(
-                    supported_pair_methods=methods,
-                    # a pre-1.0 hello is what still admits the management activity
-                    legacy_support_keys_used=["player_support"] if legacy_wire else None,
-                    legacy_pair_methods_list_used=None,
-                ),
+                info_or_none=SimpleNamespace(supported_pair_methods=methods),
                 connection=self.connection,
                 is_connected=connected,
             ),
@@ -191,7 +160,6 @@ class _FakeServerApi:
         self._connected = connected
         self._rejected_rounds = rejected_rounds
         self.entered_pins: list[str] = []
-        self.management_capable = management_capable
         self._active_cancel: asyncio.Event | None = None
         self._cancel_requested = False
         self.outcomes: deque[BaseException | None] = deque()
@@ -201,16 +169,6 @@ class _FakeServerApi:
 
     def get_client(self, client_id: str) -> SendspinClient | None:
         return self._client
-
-    def enable_management(self, client_id: str) -> _FakeConnection:
-        if not self._connected:
-            # Mirrors aiosendspin, which resolves the connection before enabling management.
-            raise ValueError(f"client {client_id} is not connected")
-        if not self.management_capable:
-            msg = "management requires a paired (long-term Sendspin PSK) connection"
-            raise RuntimeError(msg)
-        self.connection.management_active = True
-        return self.connection
 
     async def initiate_pairing(self, client_id: str, attempt: PairingAttempt) -> None:
         self.calls.append("pair")
@@ -260,8 +218,6 @@ def _make_provider(
     provider.mass = cast("MusicAssistant", _FakeMass(asyncio.get_running_loop()))
     provider.server_api = cast("SendspinServer", server_api)
     provider._pin_sessions = {}
-    provider._management_sessions = {}
-    provider._pairing_config_snapshots = {}
     provider._held_elsewhere = set()
     provider.logger = logging.getLogger("test.sendspin.pin")
     refreshed: list[str] = []
@@ -271,17 +227,6 @@ def _make_provider(
 
     monkeypatch.setattr(provider, "_refresh_player", _record_refresh)
     return provider, refreshed
-
-
-def _enable_both_pin_methods(provider: SendspinProvider, server_api: _FakeServerApi) -> None:
-    """Enable both PIN methods over management, the only way a device offers both."""
-    provider._pairing_config_snapshots["c"] = (
-        cast("SendspinConnection", server_api.connection),
-        ManagementResultData(
-            static_pairing_code=PairingMethodConfig(enabled=True),
-            dynamic_pairing_code=PairingMethodConfig(enabled=True),
-        ),
-    )
 
 
 async def test_session_running_states() -> None:
@@ -403,38 +348,6 @@ async def test_pin_submitted_before_gesture(monkeypatch: pytest.MonkeyPatch) -> 
     assert refreshed == ["c"]
 
 
-async def test_default_prefers_dynamic_pin(monkeypatch: pytest.MonkeyPatch) -> None:
-    """When both PIN methods are offered, the default pick is dynamic."""
-    api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE))
-    provider, _refreshed = _make_provider(api, monkeypatch)
-    _enable_both_pin_methods(provider, api)
-    session = await provider.start_pin_pairing("c")
-    assert session.method is PairMethod.DYNAMIC_PAIRING_CODE
-    await provider.cancel_pin_pairing("c")
-
-
-async def test_static_override_picks_static_pin(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The static override pairs with the static PIN even when dynamic is offered."""
-    api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE))
-    provider, refreshed = _make_provider(api, monkeypatch)
-    _enable_both_pin_methods(provider, api)
-    session = await provider.start_pin_pairing("c", static=True)
-    assert session.method is PairMethod.STATIC_PAIRING_CODE
-    await _submit_and_settle(provider, "12345678")
-    assert session.finished
-    assert session.error is None
-    assert refreshed == ["c"]
-
-
-async def test_static_override_requires_static_offer(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The static override fails when the device does not offer a static PIN."""
-    api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE))
-    provider, _refreshed = _make_provider(api, monkeypatch)
-    with pytest.raises(SecurityActionError) as excinfo:
-        await provider.start_pin_pairing("c", static=True)
-    assert excinfo.value.alert_key == "pairing_error_no_pin_method"
-
-
 async def test_pin_mismatch_is_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
     """A PIN mismatch leaves the session retryable, parked, with an idle deadline armed."""
     api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE))
@@ -473,40 +386,6 @@ async def test_retry_resumes_in_place(monkeypatch: pytest.MonkeyPatch) -> None:
     assert session.finished
     assert api.initiate_calls == 2
     assert refreshed == ["c"]
-
-
-async def test_parked_static_session_not_resumed_by_default_mode(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A parked static-PIN session is not resumed by a later dynamic-first request."""
-    api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE))
-    api.outcomes.append(RemotePairingAbortError(PairAbortReason.PAIRING_CODE_MISMATCH))
-    provider, _refreshed = _make_provider(api, monkeypatch)
-    _enable_both_pin_methods(provider, api)
-    session = await provider.start_pin_pairing("c", static=True)
-    assert session.method is PairMethod.STATIC_PAIRING_CODE
-    await _submit_and_settle(provider, "00000000")
-    assert session.can_retry
-
-    fresh = await provider.start_pin_pairing("c")
-    assert fresh is not session
-    assert fresh.method is PairMethod.DYNAMIC_PAIRING_CODE
-    assert api.end_pairing_calls == 1
-
-
-async def test_running_mode_mismatch_raises_concurrent(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An attempt in flight with a different mode cannot be co-opted."""
-    api = _FakeServerApi(_offer(PairMethod.DYNAMIC_PAIRING_CODE))
-    provider, _refreshed = _make_provider(api, monkeypatch)
-    _enable_both_pin_methods(provider, api)
-    session = await provider.start_pin_pairing("c")
-    assert session.attempt_running
-
-    with pytest.raises(SecurityActionError) as excinfo:
-        await provider.start_pin_pairing("c", static=True)
-    assert excinfo.value.alert_key == "pairing_error_concurrent"
-    assert provider.get_pin_session("c") is session
-    await provider.cancel_pin_pairing("c")
 
 
 async def test_retry_awaits_gesture_again(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -594,7 +473,7 @@ async def test_static_pin_attempt_carries_no_format(monkeypatch: pytest.MonkeyPa
     """The emission format is dynamic-PIN only."""
     api = _FakeServerApi(_offer(PairMethod.STATIC_PAIRING_CODE))
     provider, _refreshed = _make_provider(api, monkeypatch)
-    await provider.start_pin_pairing("c", static=True)
+    await provider.start_pin_pairing("c")
     assert api.attempts[0].pairing_format is None
     await _submit_and_settle(provider, "12345678")
 
@@ -615,30 +494,13 @@ async def test_dynamic_pin_offered_only_as_qr_code_is_not_usable(
     assert api.initiate_calls == 0
 
 
-async def test_config_enabled_dynamic_pin_is_offered_without_a_hello_descriptor(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A dynamic PIN enabled over management is usable before the hello advertises it."""
-    api = _FakeServerApi(_offer(PairMethod.STATIC_PAIRING_CODE))
-    provider, _refreshed = _make_provider(api, monkeypatch)
-    provider._pairing_config_snapshots["c"] = (
-        cast("SendspinConnection", api.connection),
-        ManagementResultData(dynamic_pairing_code=PairingMethodConfig(enabled=True)),
-    )
-
-    session = await provider.start_pin_pairing("c")
-    assert session.method is PairMethod.DYNAMIC_PAIRING_CODE
-    assert api.attempts[0].pairing_format is PairingCodeFormat.DIGITS
-    await _submit_and_settle(provider, "123456")
-
-
 async def test_gesture_signal_tracks_the_window_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     """pair-pending moves the session from the first-message wait to the gesture wait."""
     gesture = asyncio.Event()
     api = _FakeServerApi(_offer(PairMethod.STATIC_PAIRING_CODE), gesture=gesture)
     provider, _refreshed = _make_provider(api, monkeypatch)
     monkeypatch.setattr(provider_module, "PIN_REQUEST_FEEDBACK_TIMEOUT", 0)
-    session = await provider.start_pin_pairing("c", static=True)
+    session = await provider.start_pin_pairing("c")
     await asyncio.sleep(0)
     assert session.awaiting_gesture
     assert not session.awaiting_first_message
@@ -648,147 +510,18 @@ async def test_gesture_signal_tracks_the_window_wait(monkeypatch: pytest.MonkeyP
     assert session.finished
 
 
-async def test_unpaired_device_gets_no_pairing_window(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Management needs a paired connection, so a first-time pairing still needs the gesture."""
-    api = _FakeServerApi(_offer(PairMethod.STATIC_PAIRING_CODE), await_pin=False)
-    provider, _refreshed = _make_provider(api, monkeypatch)
-    session = await provider.start_pin_pairing("c", static=True)
-    assert api.connection.window_calls == 0
-    assert not session.opened_management
-    assert provider.get_management_session("c") is None
-
-
-async def test_disconnected_device_is_refused_before_management(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A device that only left its hello behind is refused instead of reaching management."""
+async def test_disconnected_device_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A device that only left its hello behind is refused."""
     api = _FakeServerApi(
         _offer(PairMethod.STATIC_PAIRING_CODE),
         await_pin=False,
-        management_capable=True,
-        legacy_wire=True,
         connected=False,
     )
     provider, _refreshed = _make_provider(api, monkeypatch)
     with pytest.raises(SecurityActionError) as excinfo:
-        await provider.start_pin_pairing("c", static=True)
+        await provider.start_pin_pairing("c")
     assert excinfo.value.alert_key == "pairing_error_not_connected"
     assert api.calls == []
-
-
-async def test_compliant_device_is_never_asked_for_a_window(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    A 1.0 device gets the gesture, not a management request.
-
-    It would never answer one, and the request timeout drops the connection to resync
-    the reply channel - so asking would cost the operator the device mid-pairing.
-    """
-    api = _FakeServerApi(
-        _offer(PairMethod.STATIC_PAIRING_CODE),
-        await_pin=False,
-        management_capable=True,
-    )
-    provider, _refreshed = _make_provider(api, monkeypatch)
-    session = await provider.start_pin_pairing("c", static=True)
-    assert api.connection.window_calls == 0
-    assert api.calls == ["pair"]
-    assert not session.opened_management
-
-
-async def test_paired_device_opens_the_window_before_the_attempt(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A paired device's window is requested over management before pairing starts."""
-    api = _FakeServerApi(
-        _offer(PairMethod.STATIC_PAIRING_CODE),
-        await_pin=False,
-        management_capable=True,
-        legacy_wire=True,
-    )
-    provider, _refreshed = _make_provider(api, monkeypatch)
-    session = await provider.start_pin_pairing("c", static=True)
-    # The pairing activate takes management off the connection, so the order matters.
-    assert api.calls == ["window", "pair"]
-    assert session.opened_management
-    assert session.task is not None
-    await session.task
-    provider.clear_pin_session("c")
-    # The session opened here is ours to close, so the device does not stay in management.
-    assert provider.get_management_session("c") is None
-    assert not api.connection.management_active
-
-
-async def test_cancel_closes_a_management_session_we_opened(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Cancelling the pairing session also gives back the management session it opened."""
-    api = _FakeServerApi(
-        _offer(PairMethod.STATIC_PAIRING_CODE), management_capable=True, legacy_wire=True
-    )
-    provider, _refreshed = _make_provider(api, monkeypatch)
-    session = await provider.start_pin_pairing("c", static=True)
-    assert session.opened_management
-    await provider.cancel_pin_pairing("c")
-    assert provider.get_management_session("c") is None
-
-
-async def test_cancelled_window_request_closes_the_management_session(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Abandoning the flow mid-request still gives back the management session it opened."""
-    api = _FakeServerApi(
-        _offer(PairMethod.STATIC_PAIRING_CODE),
-        await_pin=False,
-        management_capable=True,
-        legacy_wire=True,
-    )
-    api.connection.window_error = asyncio.CancelledError()
-    provider, _refreshed = _make_provider(api, monkeypatch)
-    with pytest.raises(asyncio.CancelledError):
-        await provider.start_pin_pairing("c", static=True)
-    assert provider.get_management_session("c") is None
-    assert not api.connection.management_active
-
-
-async def test_existing_management_session_is_reused_and_kept(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A session the operator already opened is used for the window and left running."""
-    api = _FakeServerApi(
-        _offer(PairMethod.STATIC_PAIRING_CODE),
-        await_pin=False,
-        management_capable=True,
-        legacy_wire=True,
-    )
-    provider, _refreshed = _make_provider(api, monkeypatch)
-    provider.enter_management("c")
-    session = await provider.start_pin_pairing("c", static=True)
-    assert api.connection.window_calls == 1
-    assert not session.opened_management
-    assert session.task is not None
-    await session.task
-    provider.clear_pin_session("c")
-    assert provider.get_management_session("c") is not None
-
-
-async def test_rejected_window_falls_back_to_the_gesture(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A refused window request drops the management session and leaves the gesture wait."""
-    api = _FakeServerApi(
-        _offer(PairMethod.STATIC_PAIRING_CODE),
-        await_pin=False,
-        management_capable=True,
-        legacy_wire=True,
-    )
-    api.connection.window_result = ManagementResult.INVALID
-    provider, _refreshed = _make_provider(api, monkeypatch)
-    session = await provider.start_pin_pairing("c", static=True)
-    assert api.connection.window_calls == 1
-    assert not session.opened_management
-    assert provider.get_management_session("c") is None
 
 
 async def test_local_user_cancel_records_no_error(monkeypatch: pytest.MonkeyPatch) -> None:

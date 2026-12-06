@@ -1083,7 +1083,7 @@ class WebserverController(CoreController):
         resolver (to localize human-readable fields) for the given locale during dict
         serialization, then resets them.
         """
-        token = IMAGE_PROXY_ID_RESOLVER.set(self.mass.metadata.compute_image_id)
+        token = IMAGE_PROXY_ID_RESOLVER.set(self.mass.metadata.get_image_proxy_id)
         token_loc = TRANSLATION_RESOLVER.set(
             partial(self.mass.translations.get_translation, locale=locale)
         )
