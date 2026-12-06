@@ -247,11 +247,41 @@ async def test_tracks_sharing_an_id_and_a_title_or_artist_merge(
     assert await music.database.get_count(music.tracks.db_table) == 1
 
 
-async def test_files_a_lookup_found_to_be_one_recording_merge(music: MusicController) -> None:
-    """Two files that a lookup identified as one recording merge, whatever their names."""
+@pytest.mark.parametrize("second_instance", ["filesystem_1", "spotify_1"])
+async def test_library_tracks_sharing_only_a_recording_id_stay_apart(
+    music: MusicController, second_instance: str
+) -> None:
+    """A file and another library track that share only a recording id are not merged later."""
+    _register_provider(music, "filesystem_1", streaming=False)
+    _register_provider(music, "spotify_1", streaming=True)
+    recording_id = (ExternalID.MB_RECORDING, MBID)
+    await music.tracks.add_item_to_library(
+        _track_with_id("filesystem_1", "slade.mp3", "Merry Xmas Everybody", "Slade", recording_id)
+    )
+    await music.tracks.add_item_to_library(
+        _track_with_id(
+            second_instance, "mozart", "Requiem", "Wolfgang Amadeus Mozart", recording_id
+        )
+    )
+
+    for track in await music.tracks.get_library_items_by_query(limit=0):
+        assert await music.tracks.merge_recording_duplicates(track) == set()
+
+    assert await _library_artist_names(music) == [["Slade"], ["Wolfgang Amadeus Mozart"]]
+
+
+@pytest.mark.parametrize(
+    ("untagged_name", "expected_tracks"),
+    [("Merry Xmas Everybody", 1), ("track01", 2)],
+    ids=["same title", "no shared name"],
+)
+async def test_files_a_lookup_found_to_be_one_recording(
+    music: MusicController, untagged_name: str, expected_tracks: int
+) -> None:
+    """Two files that a lookup identified as one recording merge when their title agrees."""
     _register_provider(music, "filesystem_1", streaming=False)
     await music.tracks.add_item_to_library(
-        _track_with_id("filesystem_1", "track01.mp3", "track01", "[unknown]")
+        _track_with_id("filesystem_1", "track01.mp3", untagged_name, "[unknown]")
     )
     await music.tracks.add_item_to_library(
         _track_with_id(
@@ -263,7 +293,7 @@ async def test_files_a_lookup_found_to_be_one_recording_merge(music: MusicContro
     await music.tracks.set_identifiers("track01.mp3", "filesystem_1", mbid=MBID)
     await music.tracks.set_identifiers("slade.mp3", "filesystem_1", mbid=MBID)
 
-    assert await music.database.get_count(music.tracks.db_table) == 1
+    assert await music.database.get_count(music.tracks.db_table) == expected_tracks
 
 
 async def test_streaming_tracks_sharing_only_an_id_merge(music: MusicController) -> None:

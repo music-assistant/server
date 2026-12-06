@@ -2085,15 +2085,17 @@ class TracksController(MediaControllerBase[Track]):
         return track
 
     async def _confirm_library_candidate(self, db_item: Track, item: Track | ItemMapping) -> bool:
-        """Return True if a library track is the same track as the one being added."""
+        """Return True if a library track is the same track as the given one."""
         if not await super()._confirm_library_candidate(db_item, item):
             return False
-        # two library tracks are only compared on a recording id that a lookup found for them
-        if not isinstance(item, Track) or item.provider == "library":
+        if not isinstance(item, Track):
             return True
         # an id in the tags of a user's own file may be wrong or reused, so a match that
         # involves such a file also needs the title or an artist to agree
-        instances = {item.provider, *(m.provider_instance for m in db_item.provider_mappings)}
+        instances = {
+            mapping.provider_instance
+            for mapping in (*db_item.provider_mappings, *item.provider_mappings)
+        }
         if not any(self._serves_own_files(instance) for instance in instances):
             return True
         return tracks_share_title_or_artist(db_item, item)
