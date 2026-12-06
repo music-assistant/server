@@ -80,9 +80,6 @@ class StreamFeederMixin(_PlayerQueuesBase):
         if next_item is None or next_item.queue_item_id == queue_item_id:
             return None
         queue_data = self._queue_data[queue_id]
-        # AudioSource items are realtime/live and bypass the AudioBuffer
-        if next_item.media_type == MediaType.AUDIO_SOURCE:
-            return None
         # check if buffer already exists and is valid
         if (
             next_item.streamdetails
