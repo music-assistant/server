@@ -56,7 +56,7 @@ def test_callback_without_opt_in_keeps_legacy_icy_metadata() -> None:
 
     audio._radio._parse_icy_metadata(_META, sd)
 
-    assert sd.data is None
+    assert STREAMDETAILS_INBAND_TITLE_KEY not in (sd.data or {})
     assert sd.stream_metadata is not None
     assert sd.stream_metadata.title == "Some Song"
     assert sd.stream_metadata.artist == "Some Artist"

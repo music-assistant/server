@@ -7,10 +7,12 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock
 
+import pytest
 from music_assistant_models.enums import ContentType, MediaType, StreamType
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
+from music_assistant.controllers.metadata.radio import RadioArtworkMixin
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.constants import (
     STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY,
@@ -224,6 +226,31 @@ def test_ogg_metadata_decodes_html_entities() -> None:
     assert details.stream_metadata is not None
     assert details.stream_metadata.title == "I'm Losing You"
     assert details.stream_metadata.album == "Milk & Honey"
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"title": "Rock Me Tonite", "artist": "Squier, Billy"},
+        {"title": "Bohemian Rhapsody (Official Video)", "artist": "Queen"},
+    ],
+)
+def test_ogg_metadata_repeated_title_is_applied_once(metadata: dict[str, str]) -> None:
+    """A title the stream repeats applies once, also when it is shown tidied."""
+    audio = StreamsAudio(MagicMock())
+    audio_mass = cast("Any", audio.mass)
+    audio_mass.metadata.normalize_radio_artist_name.side_effect = (
+        RadioArtworkMixin.normalize_radio_artist_name
+    )
+    audio_mass.metadata.get_radio_stream_station_image.return_value = None
+    details = _stream_details(opt_in=False)
+    details.queue_id = "queue1"
+
+    for fields in [metadata] * 3 + [{"title": "One More Time", "artist": "Daft Punk"}]:
+        audio._radio.handle_inband_metadata(details, fields)
+
+    assert audio_mass.player_queues.signal_update.call_count == 2
+    assert audio_mass.call_later.call_count == 2
 
 
 async def test_vorbis_comment_page_emits_metadata() -> None:

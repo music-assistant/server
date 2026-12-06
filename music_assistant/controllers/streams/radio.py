@@ -81,6 +81,9 @@ RADIO_MIRROR_FAILOVER_ERRORS = (
 
 HLS_RADIO_PLAYLIST_TIMEOUT = 10
 _EXTINF_DURATION = re.compile(r"^#EXTINF:\s*(\d+(?:\.\d+)?)", re.MULTILINE)
+# StreamDetails.data key with the cleaned title the station sent last; the stream metadata
+# shows a tidied form of it, so that form cannot tell a repeated title from a new one
+STREAMDETAILS_STATION_TITLE_KEY = "station_stream_title"
 
 
 class RadioStreams:
@@ -575,7 +578,7 @@ class RadioStreams:
             return
         if self._record_inband_stream_title(streamdetails, cleaned_title):
             return
-        if cleaned_title != streamdetails.stream_title:
+        if not _is_repeated_station_title(streamdetails, cleaned_title):
             self.logger.log(VERBOSE_LOG_LEVEL, "In-band metadata: %s", cleaned_title)
             streamdetails.stream_title = cleaned_title
             self._update_radio_stream_metadata(
@@ -783,7 +786,7 @@ class RadioStreams:
         if self._record_inband_stream_title(streamdetails, cleaned_stream_title):
             return
 
-        if cleaned_stream_title == streamdetails.stream_title:
+        if _is_repeated_station_title(streamdetails, cleaned_stream_title):
             return
 
         self.logger.log(VERBOSE_LOG_LEVEL, "ICY Radio streamtitle original: %s", stream_title)
@@ -1003,7 +1006,7 @@ class RadioStreams:
                 cleaned_title = clean_stream_title(stream_title)
 
                 # Only update if changed
-                if cleaned_title != streamdetails.stream_title and cleaned_title:
+                if cleaned_title and not _is_repeated_station_title(streamdetails, cleaned_title):
                     self.logger.log(
                         VERBOSE_LOG_LEVEL, "HLS Radio metadata updated: %s", cleaned_title
                     )
@@ -1042,3 +1045,18 @@ def _segments_for_seconds(durations: list[float], seconds: float) -> int:
         if covered >= seconds:
             return count
     return len(durations)
+
+
+def _is_repeated_station_title(streamdetails: StreamDetails, title: str) -> bool:
+    """
+    Return whether a station repeats the title it sent last, and remember a new one.
+
+    :param streamdetails: The stream details of the radio stream.
+    :param title: The cleaned title the station sent.
+    """
+    if streamdetails.data is None:
+        streamdetails.data = {}
+    if streamdetails.data.get(STREAMDETAILS_STATION_TITLE_KEY) == title:
+        return True
+    streamdetails.data[STREAMDETAILS_STATION_TITLE_KEY] = title
+    return False
