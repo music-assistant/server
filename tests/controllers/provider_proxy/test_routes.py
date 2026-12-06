@@ -24,6 +24,7 @@ from music_assistant.controllers.provider_proxy.routes import (
 from music_assistant.helpers.throttle_retry import ThrottlerManager
 from music_assistant.providers.apple_music.api_client import AppleMusicAPIClient
 from music_assistant.providers.apple_music.live_radio import LIVE_RADIO_FILTER
+from music_assistant.providers.lastfm_recommendations.api_client import LastFMAPIClient
 from music_assistant.providers.lrclib import DEFAULT_API_URL as LRCLIB_API_URL
 from music_assistant.providers.spotify.session import API_URL as SPOTIFY_API_URL
 from music_assistant.providers.theaudiodb import API_BASE_URL as THEAUDIODB_API_URL
@@ -84,6 +85,59 @@ async def test_lrclib_lookup_is_routed() -> None:
 async def test_custom_lrclib_address_stays_direct() -> None:
     """A lyrics lookup at a custom LRCLIB address stays direct."""
     assert await _route_of("https://lyrics.example.org/api/get", params=LYRICS_QUERY) is None
+
+
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [
+        ("get_chart_top_artists", ()),
+        ("get_chart_top_tracks", ()),
+        ("get_tag_top_artists", ("rock",)),
+        ("get_tag_top_albums", ("rock",)),
+        ("get_tag_top_tracks", ("rock",)),
+        ("get_geo_top_artists", ("Netherlands",)),
+        ("get_geo_top_tracks", ("Netherlands",)),
+        ("get_similar_artists", ("Daft Punk", ARTIST_MBID)),
+        ("get_similar_tracks", ("Daft Punk", "Get Lucky")),
+        ("get_artist_top_tracks", ("Daft Punk",)),
+        ("get_artist_top_tags", ("Daft Punk",)),
+    ],
+)
+@pytest.mark.parametrize("api_key", [None, "own-key"], ids=["app_key", "own_key"])
+async def test_lastfm_shared_lookup_is_routed(
+    method: str, args: tuple[str, ...], api_key: str | None
+) -> None:
+    """A Last.fm lookup that every install shares goes through the proxy, also with an own key."""
+    route = await _lastfm_route_of(method, *args, api_key=api_key)
+    assert route is not None
+    assert route.key == "lastfm"
+
+
+async def test_lastfm_user_lookup_stays_direct() -> None:
+    """A lookup of a user's own listening data stays direct, unlike a shared one."""
+    assert await _lastfm_route_of("get_chart_top_artists") is not None
+    assert await _lastfm_route_of("get_user_top_artists", "someone") is None
+
+
+@pytest.mark.parametrize(
+    ("method", "params"),
+    [
+        (hdrs.METH_POST, {"method": "track.scrobble", "api_key": "k", "sk": "s", "api_sig": "x"}),
+        (
+            hdrs.METH_GET,
+            {"method": "auth.getSession", "api_key": "k", "token": "t", "api_sig": "x"},
+        ),
+    ],
+    ids=["scrobble", "signed_get"],
+)
+async def test_lastfm_scrobbler_stays_direct(method: str, params: dict[str, str]) -> None:
+    """A signed request, as the scrobbler sends them, stays direct, unlike a shared lookup."""
+    url = "https://ws.audioscrobbler.com/2.0/"
+    assert await _route_of(url, params={"method": "chart.getTopArtists", "api_key": "k"})
+    if method == hdrs.METH_POST:
+        assert await _route_of(url, method=method, data=params) is None
+    else:
+        assert await _route_of(url, method=method, params=params) is None
 
 
 @pytest.mark.parametrize("path", [ARTIST_MBID, f"albums/{RELEASE_GROUP_MBID}"])
@@ -326,6 +380,20 @@ async def _apple_route_of(method: str, endpoint: str, **params: Any) -> Route | 
         send = client.post_data if method == hdrs.METH_POST else client.get_data
         with pytest.raises(_Matched) as matched:
             await send(endpoint, **params)
+    return matched.value.route
+
+
+async def _lastfm_route_of(method: str, *args: str, api_key: str | None = None) -> Route | None:
+    """Return the route of a Last.fm lookup as the recommendations provider's client builds it."""
+    provider = MagicMock()
+    provider.config.get_value.return_value = api_key
+    async with aiohttp.ClientSession(middlewares=(_raise_matched,)) as session:
+        provider.mass.http_session = session
+        client = LastFMAPIClient(provider)
+        # its own throttler, so a cooldown another test left on the shared one does not wait
+        client.throttler = ThrottlerManager(rate_limit=100, period=1)
+        with pytest.raises(_Matched) as matched:
+            await getattr(client, method)(*args)
     return matched.value.route
 
 
