@@ -9,27 +9,36 @@ import pytest
 from aiohttp import ClientResponseError
 from multidict import CIMultiDict
 from music_assistant_models.enums import MediaType
-from music_assistant_models.errors import RetriesExhausted
-from radios import RadioBrowser, RadioBrowserConnectionError
+from music_assistant_models.errors import ProviderUnavailableError, RetriesExhausted
+from radios import RadioBrowser, radio_browser
 
 from music_assistant.helpers.throttle_retry import is_rate_limit_error
 from music_assistant.providers.radiobrowser import SUPPORTED_FEATURES, RadioBrowserProvider
 from tests.common import use_real_create_task
 
+MIRROR = "de1.api.radio-browser.info"
 STATION_UUID = "960e57c5-0601-11e8-ae97-52543be04c81"
 
 
-async def test_rate_limit_holds_back_the_next_lookup() -> None:
-    """A 429 gives up with the rate limit, and holds back the next lookup for its Retry-After."""
-    provider, radios = await _make_provider()
-    radios.station.side_effect = _rate_limit_error("120")
+@pytest.fixture(autouse=True)
+def _mirror_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Answer the radios library's lookup of a mirror without DNS."""
+    resolver = MagicMock()
+    resolver.query = AsyncMock(return_value=[MagicMock(host=MIRROR)])
+    monkeypatch.setattr(radio_browser, "DNSResolver", MagicMock(return_value=resolver))
+
+
+async def test_rate_limit_stops_the_requests() -> None:
+    """A 429 sends no further request, and holds back the next lookup for its Retry-After."""
+    provider, request = await _make_provider()
+    request.side_effect = _error_status(429, retry_after="120")
     with pytest.raises(RetriesExhausted) as raised:
         await provider.get_radio(STATION_UUID)
     assert is_rate_limit_error(raised.value)
     assert provider.throttler.cooldown_remaining == pytest.approx(120, abs=1)
     with pytest.raises(RetriesExhausted):
         await provider.get_stream_details(STATION_UUID, MediaType.RADIO)
-    radios.station.assert_awaited_once()
+    request.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
@@ -54,30 +63,47 @@ async def test_no_lookup_reaches_radio_browser_during_a_cooldown(
     lookup: Callable[[RadioBrowserProvider], Awaitable[object]],
 ) -> None:
     """While radio-browser.info asked us to wait, no lookup is sent to it."""
-    provider, radios = await _make_provider()
+    provider, request = await _make_provider()
     provider.throttler.set_cooldown(120)
     with pytest.raises(RetriesExhausted) as raised:
         await lookup(provider)
     assert is_rate_limit_error(raised.value)
-    assert radios.mock_calls == []
+    request.assert_not_awaited()
 
 
-def _rate_limit_error(retry_after: str) -> RadioBrowserConnectionError:
-    """Return the error the radios library raises for a 429 answer."""
-    cause = ClientResponseError(
-        MagicMock(), (), status=429, headers=CIMultiDict({"Retry-After": retry_after})
-    )
-    error = RadioBrowserConnectionError(
-        "Error occurred while communicating with the Radio Browser API"
-    )
-    error.__cause__ = cause
-    return error
+@pytest.mark.parametrize(
+    ("failure", "expected_error", "expected_requests"),
+    [
+        pytest.param(TimeoutError, RetriesExhausted, 3, id="timeout"),
+        pytest.param(lambda: _error_status(503), RetriesExhausted, 3, id="server_error"),
+        pytest.param(lambda: _error_status(404), ProviderUnavailableError, 1, id="refused"),
+    ],
+)
+async def test_only_the_throttler_retries_a_failed_request(
+    failure: Callable[[], Exception],
+    expected_error: type[Exception],
+    expected_requests: int,
+) -> None:
+    """A timeout or server error is retried, each try a request of its own; a refusal is not."""
+    provider, request = await _make_provider()
+    provider.throttler.initial_backoff = 0
+    request.side_effect = failure()
+    with pytest.raises(expected_error):
+        await provider.get_radio(STATION_UUID)
+    assert request.await_count == expected_requests
 
 
-async def _make_provider() -> tuple[RadioBrowserProvider, MagicMock]:
-    """Return a RadioBrowser provider and the stand-in for its radios library."""
+def _error_status(status: int, retry_after: str | None = None) -> ClientResponseError:
+    """Return the error aiohttp raises for an error status, as the radios library asks it to."""
+    headers = CIMultiDict({"Retry-After": retry_after} if retry_after else {})
+    return ClientResponseError(MagicMock(), (), status=status, headers=headers)
+
+
+async def _make_provider() -> tuple[RadioBrowserProvider, AsyncMock]:
+    """Return a RadioBrowser provider and the stand-in for the request its library sends."""
     mass = MagicMock()
     mass.provider_proxy.active = False
+    mass.http_session.request = AsyncMock()
     mass.cache.get_with_freshness = AsyncMock(return_value=(None, False, False))
     mass.cache.set = AsyncMock()
     use_real_create_task(mass)
@@ -91,6 +117,4 @@ async def _make_provider() -> tuple[RadioBrowserProvider, MagicMock]:
     provider = RadioBrowserProvider(mass, manifest, config, SUPPORTED_FEATURES)
     with patch.object(RadioBrowser, "stats", new_callable=AsyncMock):
         await provider.handle_async_init()
-    radios = MagicMock(spec=RadioBrowser)
-    provider.radios = radios
-    return provider, radios
+    return provider, mass.http_session.request

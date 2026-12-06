@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Final
 
@@ -14,7 +15,12 @@ from music_assistant_models.enums import (
     ProviderFeature,
     StreamType,
 )
-from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError, RateLimited
+from music_assistant_models.errors import (
+    MediaNotFoundError,
+    ProviderUnavailableError,
+    RateLimited,
+    ResourceTemporarilyUnavailable,
+)
 from music_assistant_models.media_items import (
     AudioFormat,
     BrowseFolder,
@@ -85,10 +91,11 @@ class RadioBrowserProvider(MusicProvider):
 
     async def handle_async_init(self) -> None:
         """Handle async initialization of the provider."""
-        # radio-browser.info names no rate limit, so keep to a polite pace of our own; the radios
-        # library already retries a failed request, on another mirror
-        self.throttler = ThrottlerManager(rate_limit=10, period=5, retry_attempts=1)
-        self.radios = RadioBrowser(
+        # radio-browser.info names no rate limit, so keep to a polite pace of our own
+        self.throttler = ThrottlerManager(
+            rate_limit=10, period=5, retry_attempts=3, initial_backoff=2
+        )
+        self.radios = _RadioBrowserClient(
             session=self.mass.http_session,
             user_agent=MASS_USER_AGENT,
             request_timeout=(
@@ -431,18 +438,23 @@ class RadioBrowserProvider(MusicProvider):
         Send a request to radio-browser.info through the radios library, at the provider's pace.
 
         :param request: The library call that sends the request.
+        :raises RetriesExhausted: When radio-browser.info keeps failing the request, or asks
+            to wait.
         """
         try:
             return await request()
         except RadioBrowserConnectionError as err:
-            # the library wraps every error status, a rate limit included, in its own error
+            # the library wraps every failure, an error status included, in its own error
             cause = err.__cause__
             if isinstance(cause, ClientResponseError) and cause.status == 429:
                 retry_after = cause.headers.get(hdrs.RETRY_AFTER) if cause.headers else None
                 raise RateLimited(
                     "RadioBrowser rate limit", backoff_time=parse_retry_after(retry_after)
                 ) from err
-            raise
+            if isinstance(cause, ClientResponseError) and cause.status < 500:
+                # any other refusal, which a retry would only repeat
+                raise
+            raise ResourceTemporarilyUnavailable(f"RadioBrowser unavailable: {err}") from err
 
     async def _parse_radio(self, radio_obj: Station) -> Radio:
         """Parse Radio object from json obj returned from api."""
@@ -473,3 +485,10 @@ class RadioBrowserProvider(MusicProvider):
                 ]
             )
         return radio
+
+
+class _RadioBrowserClient(RadioBrowser):
+    """Client of radio-browser.info that leaves retrying a request to the provider's throttler."""
+
+    # the library's own retry resends a request within one throttler slot, also after a 429
+    _request = inspect.unwrap(RadioBrowser._request)
