@@ -15,7 +15,6 @@ import logging
 import re
 import time
 from contextlib import asynccontextmanager
-from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urljoin, urlparse
 
@@ -107,8 +106,7 @@ class RadioStreams:
 
         :param url: Radio stream URL to resolve
         """
-        mass = self.mass
-        if cache := await mass.cache.get(
+        if cache := await self.mass.cache.get(
             key=url, provider=CACHE_PROVIDER, category=CACHE_CATEGORY_RESOLVED_RADIO_URL
         ):
             if TYPE_CHECKING:
@@ -212,7 +210,7 @@ class RadioStreams:
         :param streamdetails: StreamDetails to update with metadata
         """
         self.logger.debug("Start streaming radio with ICY metadata from url %s", url)
-        timeout = ClientTimeout(total=0, connect=30, sock_read=RADIO_STREAM_READ_TIMEOUT)
+        timeout = ClientTimeout(total=None, connect=30, sock_read=RADIO_STREAM_READ_TIMEOUT)
         # Budget for *consecutive* reconnects that delivered no audio. A connection
         # that actually streamed data resets it, so a healthy long-running stream can
         # reconnect indefinitely while a dead/looping one bails out instead of spinning.
@@ -269,7 +267,6 @@ class RadioStreams:
                 asyncio.IncompleteReadError,
                 aiohttp.ClientConnectionError,
                 aiohttp.ClientPayloadError,
-                aiohttp.ServerDisconnectedError,
             ) as err:
                 if streamed_data:
                     # a healthy session that dropped - reconnect without spending budget
@@ -379,7 +376,6 @@ class RadioStreams:
             except (
                 aiohttp.ClientConnectionError,
                 aiohttp.ClientPayloadError,
-                aiohttp.ServerDisconnectedError,
             ) as err:
                 # Transient network errors - retry
                 self.logger.warning("Radio stream error (reconnect #%d): %s", reconnect_count, err)
@@ -405,11 +401,10 @@ class RadioStreams:
 
     async def get_hls_substream(self, url: str) -> PlaylistItem:
         """Select the (highest quality) HLS substream for given HLS playlist/URL."""
-        mass = self.mass
         timeout = ClientTimeout(total=None, connect=30, sock_read=5 * 60)
         # fetch master playlist and select (best) child playlist
         # https://datatracker.ietf.org/doc/html/draft-pantos-http-live-streaming-19#section-10
-        async with mass.http_session_no_ssl.get(
+        async with self.mass.http_session_no_ssl.get(
             encoded_request_url(url), allow_redirects=True, headers=HTTP_HEADERS, timeout=timeout
         ) as resp:
             resp.raise_for_status()
@@ -557,7 +552,7 @@ class RadioStreams:
         streamdetails.stream_type = stream_type
         # Set up metadata monitoring callback for HLS radio streams, if not already set
         if stream_type == StreamType.HLS and not streamdetails.stream_metadata_update_callback:
-            streamdetails.stream_metadata_update_callback = partial(self._update_hls_radio_metadata)
+            streamdetails.stream_metadata_update_callback = self._update_hls_radio_metadata
             streamdetails.stream_metadata_update_interval = 5
 
     def handle_inband_metadata(
@@ -938,7 +933,6 @@ class RadioStreams:
         :param streamdetails: StreamDetails object to update with metadata
         :param elapsed_time: Current playback position in seconds (unused for live radio)
         """
-        mass = self.mass
         try:
             # Get the actual media playlist URL from cache or resolve it
             # We cache the media_playlist_url in streamdetails.data to avoid re-resolving
@@ -958,9 +952,9 @@ class RadioStreams:
                     return
 
             # Fetch the media playlist
-            timeout = ClientTimeout(total=0, connect=10, sock_read=30)
+            timeout = ClientTimeout(total=None, connect=10, sock_read=30)
             try:
-                async with mass.http_session_no_ssl.get(
+                async with self.mass.http_session_no_ssl.get(
                     encoded_request_url(media_playlist_url), timeout=timeout
                 ) as resp:
                     resp.raise_for_status()
