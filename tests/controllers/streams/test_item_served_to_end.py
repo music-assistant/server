@@ -76,7 +76,6 @@ def _controller(queue_item: QueueItem) -> Any:
     player.requires_content_length = False
 
     ctrl = real_streams_controller(MagicMock(), MagicMock(), ROUTE_STUBS)
-    # a spy: tests check what the route logs
     ctrl.logger = MagicMock()
     ctrl._open_item_streams = {}
     ctrl._ended_item_streams = {}
@@ -209,7 +208,6 @@ def test_the_record_holds_the_items_of_the_latest_session() -> None:
 def _direct_controller() -> Any:
     """Return a streams controller that hands the stream of an item to a player provider."""
     ctrl = real_streams_controller(MagicMock(), MagicMock(), DIRECT_STUBS)
-    # a spy: tests check what the controller logs
     ctrl.logger = MagicMock()
     ctrl.mass.player_queues.queue_data_or_none.return_value.session_id = SESSION_ID
     return ctrl
