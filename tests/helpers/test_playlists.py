@@ -426,6 +426,49 @@ def test_generate_m3u_no_extinf_without_title() -> None:
     assert "spotify://track/abc123\n" in result
 
 
+@pytest.mark.parametrize(
+    ("album_line", "year"),
+    [
+        ("#EXTALBUM:Kid A||spotify||alb1||spotify--1||", None),
+        ("#EXTALBUM:Kid A||spotify||alb1||spotify--1||||2000", 2000),
+        ("#EXTALBUM:Kid A||spotify||alb1||spotify--1||||", None),
+        ("#EXTALBUM:Kid A||spotify||alb1||spotify--1||||unknown", None),
+    ],
+)
+def test_parse_m3u_album_year(album_line: str, year: int | None) -> None:
+    """The album year is an optional sixth #EXTALBUM field."""
+    parsed = parse_m3u(f"#EXTM3U\n{album_line}\nspotify://track/abc123\n")
+
+    assert parsed[0].album == AlbumInfo(
+        name="Kid A",
+        provider_domain="spotify",
+        item_id="alb1",
+        provider_instance="spotify--1",
+        year=year,
+    )
+
+
+@pytest.mark.parametrize(
+    ("year", "album_line"),
+    [
+        (2000, "#EXTALBUM:Kid A||spotify||alb1||spotify--1||||2000\n"),
+        (None, "#EXTALBUM:Kid A||spotify||alb1||spotify--1||\n"),
+    ],
+)
+def test_generate_m3u_album_year(year: int | None, album_line: str) -> None:
+    """The album year is written as the sixth #EXTALBUM field when known."""
+    album = AlbumInfo(
+        name="Kid A",
+        provider_domain="spotify",
+        item_id="alb1",
+        provider_instance="spotify--1",
+        year=year,
+    )
+    items = [PlaylistItem(path="spotify://track/abc123", album=album)]
+
+    assert album_line in generate_m3u("Test", items)
+
+
 # --------------------------------------------------------------------------- #
 #  Round-trip: generate -> parse                                               #
 # --------------------------------------------------------------------------- #
@@ -796,6 +839,41 @@ def test_media_item_to_playlist_item_track_round_trip_preserves_album_instance()
     assert reconstructed.album is not None
     # The album stays pinned to the captured sibling instance.
     assert reconstructed.album.provider == "spotify--2"
+
+
+def test_media_item_to_playlist_item_track_round_trip_preserves_album_year() -> None:
+    """A round-tripped track keeps the year of its album."""
+    mass = MagicMock()
+    mass.get_provider.return_value = None
+    album = Album(
+        item_id="alb1",
+        provider="spotify--1",
+        name="Kid A",
+        year=2000,
+        provider_mappings={
+            ProviderMapping(
+                item_id="alb1", provider_domain="spotify", provider_instance="spotify--1"
+            )
+        },
+    )
+    track = Track(
+        item_id="abc123",
+        provider="spotify--1",
+        name="Everything In Its Right Place",
+        provider_mappings={
+            ProviderMapping(
+                item_id="abc123", provider_domain="spotify", provider_instance="spotify--1"
+            ),
+        },
+        album=album,
+    )
+
+    parsed = parse_m3u(generate_m3u("Kid A", [media_item_to_playlist_item(track)]))
+    reconstructed = construct_media_item_from_playlist_item(parsed[0], mass)
+
+    assert isinstance(reconstructed, Track)
+    assert reconstructed.album is not None
+    assert reconstructed.album.year == 2000
 
 
 def test_media_item_to_playlist_item_track_round_trip_falls_back_to_album_domain() -> None:
