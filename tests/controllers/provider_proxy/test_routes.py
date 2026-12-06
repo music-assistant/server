@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
+from urllib.parse import quote
 
 import aiohttp
 import pytest
@@ -25,6 +26,7 @@ from music_assistant.providers.apple_music.api_client import AppleMusicAPIClient
 from music_assistant.providers.apple_music.live_radio import LIVE_RADIO_FILTER
 from music_assistant.providers.lrclib import DEFAULT_API_URL as LRCLIB_API_URL
 from music_assistant.providers.spotify.session import API_URL as SPOTIFY_API_URL
+from music_assistant.providers.theaudiodb import API_BASE_URL as THEAUDIODB_API_URL
 
 if TYPE_CHECKING:
     from aiohttp import ClientHandlerType, ClientRequest, ClientResponse
@@ -46,6 +48,8 @@ LYRICS_QUERY = {
 FANART_URL = "https://webservice.fanart.tv/v3/music"
 ARTIST_MBID = "056e4f3e-d505-4dad-8ec1-d04f521cbb56"
 RELEASE_GROUP_MBID = "aa997ea0-2936-40bd-884d-3af8a0e064dc"
+RECORDING_MBID = "e0f2fd52-c48d-4e2d-a8e0-c2bf5c2c6e8a"
+THEAUDIODB_KEY = {"X-API-KEY": "app-key"}
 APPLE_CATALOG_URL = "https://api.music.apple.com/v1/catalog/us"
 # a Spotify request as the provider sends it, with the user's login
 SPOTIFY_LOGIN = {"Authorization": "Bearer user-token"}
@@ -94,6 +98,49 @@ async def test_fanarttv_lookup_with_personal_key_stays_direct() -> None:
     """An artwork lookup with the user's personal key stays direct."""
     headers = {"api-key": "app-key", "client_key": "personal-key"}
     assert await _route_of(f"{FANART_URL}/{ARTIST_MBID}", headers=headers) is None
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        f"lookup/artist_mb/{ARTIST_MBID}",
+        f"lookup/album_mb/{RELEASE_GROUP_MBID}",
+        f"lookup/track_mb/{RECORDING_MBID}",
+        "lookup/album/2115888",
+        "lookup/track/32793500",
+        f"search/album/{quote('Random Access Memories', safe='')}",
+        f"search/track/{quote('Get Lucky (Radio Edit)', safe='')}",
+    ],
+)
+async def test_theaudiodb_lookup_is_routed(endpoint: str) -> None:
+    """A lookup or a name search with the app's key goes through the proxy."""
+    route = await _route_of(f"{THEAUDIODB_API_URL}/{endpoint}", headers=THEAUDIODB_KEY)
+    assert route is not None
+    assert route.key == "theaudiodb"
+
+
+@pytest.mark.parametrize("kind", ["album", "track"])
+@pytest.mark.parametrize("name", ["AC/DC Live", "100% Hits", "Back\\Slash"])
+async def test_theaudiodb_name_search_with_an_encoded_character_stays_direct(
+    kind: str, name: str
+) -> None:
+    """A name search for a name with a "%", "/" or backslash stays direct: the proxy changes it."""
+    url = f"{THEAUDIODB_API_URL}/search/{kind}/{quote(name, safe='')}"
+    assert await _route_of(url, headers=THEAUDIODB_KEY) is None
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # the apex host, which redirects to www
+        f"https://theaudiodb.com/api/v2/json/lookup/artist_mb/{ARTIST_MBID}",
+        "https://www.theaudiodb.com/api/v1/json/123/search.php?s=coldplay",
+        "https://r2.theaudiodb.com/images/media/artist/thumb/coldplay.jpg",
+    ],
+)
+async def test_theaudiodb_request_beyond_the_v2_api_stays_direct(url: str) -> None:
+    """A request outside TheAudioDB's v2 API at its www host stays direct."""
+    assert await _route_of(url, headers=THEAUDIODB_KEY) is None
 
 
 @pytest.mark.parametrize(
