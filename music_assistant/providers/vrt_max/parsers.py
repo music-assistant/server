@@ -193,6 +193,18 @@ def _first_node_type(paginated_items: Any) -> str | None:
     return None
 
 
+def sized_image_url(url: str) -> str:
+    """
+    Return the url of a rendition of a VRT image rather than its original.
+
+    :param url: The image url to rewrite, from the API or from the station table.
+    """
+    # "orig" is the full-resolution original, several times the size of anything the
+    # interface renders, and a browse list asks for them by the screenful. Every url
+    # that becomes artwork goes through here, so no source can bypass the rendition.
+    return _ORIG_RENDITION_RE.sub(r"\1" + IMAGE_RENDITION, url, count=1)
+
+
 def _image_url(image: Any) -> str | None:
     """Extract a usable image URL from an Image object."""
     if not isinstance(image, dict):
@@ -202,11 +214,7 @@ def _image_url(image: Any) -> str | None:
         return None
     # Observed template urls are already fully-qualified 'orig' urls; drop any
     # leftover sizing placeholders defensively.
-    url = re.sub(r"\{[^}]*\}", "", url)
-    # 'orig' is the full-resolution original, several times the size of anything the
-    # interface renders. Asking VRT's image CDN for a rendition instead keeps a browse
-    # list from pulling megabytes of artwork it will only ever show as a thumbnail.
-    return _ORIG_RENDITION_RE.sub(r"\1" + IMAGE_RENDITION, url, count=1)
+    return sized_image_url(re.sub(r"\{[^}]*\}", "", url))
 
 
 def _link(node: dict[str, Any]) -> str | None:
