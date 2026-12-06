@@ -14,6 +14,7 @@ While inactive, the shared http sessions get no middleware, no key is made, noth
 
 - `controller.py`: `ProviderProxyController`, reachable as `mass.provider_proxy`. Holds the middleware of the shared sessions and the proxy-only middlewares, decides per answer of the proxy what happens, and keeps the circuit breakers, the budget wait, the counters and the diagnostics.
 - `routes.py`: the routing table, the match of a request against it, and the rewrite of a request to the proxy.
+- `aggregate.py`: the aggregate's evidence, the query built from it, and the answer read from the proxy.
 - `client.py`: the install's account with the proxy: the stored key, its registration and the tokens.
 - `identity.py`: the key itself and the assertions signed with it.
 - `breaker.py`: the circuit breaker.
@@ -95,6 +96,27 @@ The pacing cannot move into the middleware of the shared sessions. aiohttp start
 
 While the proxy is active, Spotify's shared client makes the try for user actions and playback. Its background work keeps its slot, so it never spends the budget faster than its pace, and a used-up budget never holds back the user's requests because of it.
 
+## The aggregate of an item
+
+Besides relaying single requests, the proxy answers `GET /v1/aggregate/{artist|album|track}` with the MusicBrainz mirror's answers for one item: the proxy runs MA's own lookup order against the mirror, through its cache, and returns each answer unchanged under the request MA would have made. `ProviderProxyController.aggregate` asks for it; the MusicBrainz provider uses it.
+
+- The query holds the item's evidence (`AggregateEvidence`): its MusicBrainz id, up to three service URLs, and the barcodes and release group of an album or the ISRCs of a track, in the order MA's own lookup uses them, plus the domains of the install's streaming providers. A value the proxy would refuse is left out, so a bad tag never has the whole query refused. Background work adds `priority=low`, a forced refresh `refresh=1`.
+- An album also gets the first page of its release group's releases, which MA's "single official digital edition" rule reads.
+- The MusicBrainz client asks for the aggregate lazily, on the first request within a lookup that MA's own cache does not answer and that the aggregate is built from: a lookup of the item's evidence (a URL, an album's barcode or release group, a track's ISRC) or the details of its own MusicBrainz id. MA's other requests, such as a name search, never ask for it. The client serves every request the aggregate holds from it, through `@use_cache` and without a throttler slot (`MusicBrainzAPIClient.aggregate_scope`). A request it lacks goes to the mirror as before, except in the two playback fallbacks: they only take what the aggregate and MA's own cache hold, so a user's wait never gains a mirror request. MA's checks decide every mapping as they did; the aggregate only spares requests. Its summary per service is only logged.
+- While the proxy is inactive, no aggregate is asked for and every lookup runs as before.
+
+| Answer | What happens |
+| --- | --- |
+| 200, a version 1 aggregate of the kind asked | Used; a `retry_after` in it starts or extends the budget wait as a 429 does |
+| 200 that can not be read | MA looks the item up itself (`fallback_invalid`), with one warning until a restart |
+| 400 | MA looks items up itself until a restart (one warning): a bug on one side |
+| 401, or a 400 naming the `authorization` header | A new token and one more try; refused again: MA looks the item up itself, and it counts towards the aggregate's breaker |
+| 404 | The proxy does not serve aggregates: MA looks items up itself for an hour |
+| 429 | As for any request above; MA looks the item up itself |
+| 5xx, no connection, a timeout | MA looks the item up itself; counts towards the aggregate's breaker |
+
+The aggregate keeps its state under the route key `aggregate`, a route of its own that no provider request matches: refused, not served, its breaker and its counters. Its failures count only towards its own breaker, never towards the proxy's: an aggregate that times out says nothing of the provider routes. Its timeout (`AGGREGATE_TIMEOUT`, 8 seconds) is the proxy's five second deadline plus the trip and a body of a few hundred KB.
+
 ## Identity
 
 The install's Ed25519 key is made when the first routed request needs a token, never while inactive or while no request is routed. It is stored in `settings.json` at `core/provider_proxy/identity`, next to the (empty) config values of the controller, with the key encrypted like other secrets in the settings:
@@ -113,4 +135,4 @@ The controller logs neither the key, the token nor the proxy's address, and the 
 
 ## Diagnostics
 
-The `core.provider_proxy` section of the diagnostics report shows whether the proxy is active, whether the default address is used, whether the key is registered or revoked, whether a token is held, the breakers and the budget wait, and per route whether it is refused or not served and its counters: the `X-Cache` answers (`hit`, `miss`, `stale`), `budget_limited`, and `fallback_<reason>` for each request that went directly. The counters start over at each restart.
+The `core.provider_proxy` section of the diagnostics report shows whether the proxy is active, whether the default address is used, whether the key is registered or revoked, whether a token is held, the breakers and the budget wait, and per route whether it is refused or not served and its counters: the `X-Cache` answers (`hit`, `miss`, `stale`), `budget_limited`, and `fallback_<reason>` for each request that went directly. The `aggregate` section shows the same for the aggregate, counting `complete` and `incomplete` answers instead of `X-Cache` answers. The counters start over at each restart.

@@ -27,6 +27,9 @@ NOT_SERVED_MARKER: Final = b"Not served; retry"
 
 # the proxy gives up on a provider after 10 seconds
 PROXY_TIMEOUT: Final = ClientTimeout(total=15, connect=5)
+# the proxy answers an aggregate with what it has after 5 seconds; the rest is for the
+# connection and a body of a few hundred KB
+AGGREGATE_TIMEOUT: Final = ClientTimeout(total=8, connect=3)
 # a token is renewed when less than this many seconds of it are left
 TOKEN_RENEW_MARGIN: Final = 60
 # lifetime of a signed request for a token, the proxy accepts at most 300 seconds
