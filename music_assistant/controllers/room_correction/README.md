@@ -68,6 +68,7 @@ A session measures one player with a microphone, usually the one in a phone. A c
 - `mode`: `seat` or `room`.
 - `replace`: a player that has a session refuses the start with `session_exists` and the session's `session_id` in the error data. With `replace` the start ends that session instead, which reports `replaced`.
 - `volume`: the volume the test signals play at. It starts at `QUIET_START_VOLUME`, so the first signal never plays loud, and a volume given at the start is capped at `TEST_VOLUME_CAP`. `session/set_volume` can raise it to any volume. A player without volume control fails with `no_volume_control`.
+- `keep_recordings`: keep the recordings of the measurement, see [Kept recordings](#kept-recordings).
 
 ### Clients that drive a session
 
@@ -403,6 +404,18 @@ A measurement microphone usually comes with a calibration file. `room_correction
 
 The microphone calibration of a session can change until the first spot is recorded and not refused. A stored calibration lives in `calibrations/<calibration id>.json` with its curve.
 
+## Kept recordings
+
+A session started with `keep_recordings` writes what it records into its folder, as 24 bit FLAC, which then lives under `room_correction/sessions/<session id>/` in the Music Assistant storage folder. Without it no recording of the room is written to disk at all. The folder goes with every session that ends without a saved profile: one that is discarded, cancelled, replaced or closed as idle, one whose player is removed or merged into another, one that is still open when the server stops, and a failed one with its idle close at the latest. An unsaved result keeps its folder until it is saved or discarded. Once the result is saved, the folder stays until the last profile saved from it is deleted or the player of those profiles is removed, and those profiles tell so with `recordings_kept`. At start the server deletes every kept session folder that does not belong to a profile.
+
+**Downloading recordings.** `GET /room_correction/sessions/<session id>.zip` on the webserver returns every file of a kept session folder as a zip (`Content-Disposition: attachment; filename="room-correction-<session id>.zip"`), written while it is sent, so without a `Content-Length`. It needs a bearer token or a Home Assistant Ingress login (401 without) of a user with the `config.players.write` scope (403 without), and answers 404 for any session whose folder is not kept.
+
+| Path | Content |
+|---|---|
+| `sessions/<session id>/result.json` | The result as first computed, as sent to clients. |
+| `sessions/<session id>/schedule.flac`, `schedule.json` | The seat's test signal and its description. |
+| `sessions/<session id>/check_quiet.*`, `check_level.*`, `live_level.*` | Recording (`.flac`) and analysis (`.json`) of the quiet check, level step and live level step. |
+| `sessions/<session id>/pos<N>.flac`, `pos<N>.json` | Recording and analysis of spot N. An earlier attempt is kept as `pos<N>_try<K>`. |
 ## Limits
 
 - **Dips.** Boosts stay small (+3 dB in the bass, +2 dB above, +6 dB for a broad dip with `dip_lift`) while cuts may go deep (-12 dB in the bass), so a dip is only partly filled.
