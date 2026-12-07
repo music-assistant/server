@@ -629,9 +629,14 @@ class AudioTags:
         return split_items(self.tags.get("albumartistsort"), False)
 
     @property
+    def is_compilation(self) -> bool:
+        """Return whether the file is flagged as part of a compilation."""
+        return bool(self.tags.get("compilation", "") == "1")
+
+    @property
     def album_type(self) -> AlbumType:
         """Return albumtype tag if present."""
-        if self.tags.get("compilation", "") == "1":
+        if self.is_compilation:
             return AlbumType.COMPILATION
 
         tag = (

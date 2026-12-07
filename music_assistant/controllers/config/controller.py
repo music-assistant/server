@@ -21,6 +21,7 @@ from music_assistant.constants import (
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED,
     CONF_ENCRYPTION_KEY,
     CONF_ENCRYPTION_KEY_MIGRATED,
+    CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_ONBOARD_DONE,
     CONF_SENDSPIN_ONE_OUTPUT_MIGRATED,
     CONF_SERVER_ID,
@@ -344,6 +345,8 @@ class ConfigController(
         self._data[CONF_SENDSPIN_ONE_OUTPUT_MIGRATED] = True
         # and only sets Smart Fades up automatically on its recommended hardware
         self._data[CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED] = True
+        # and has no Local files albums built by an earlier album artist rule
+        self._data[CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED] = True
 
     async def _backup_before_player_split(self, loaded_filename: str) -> None:
         """

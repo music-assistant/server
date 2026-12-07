@@ -8,7 +8,6 @@ from typing import Final
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType, ImageType
 
-CONF_MISSING_ALBUM_ARTIST_ACTION = "missing_album_artist_action"
 CONF_CONTENT_TYPE = "content_type"
 CONF_REREAD_ALL_FILES = "reread_all_files"
 
@@ -24,24 +23,13 @@ CONF_STALE_REFS_PRUNE_DONE = "stale_refs_prune_done"
 # Hidden conf: Read every file again in the next sync, instead of only the new and changed ones?
 CONF_REREAD_ALL_FILES_DUE = "reread_all_files_due"
 
+# Hidden conf: Read the files of the Various Artists albums again in the next sync, so they get
+# the album artist their tracks agree on?
+CONF_VARIOUS_ARTISTS_REREAD_DUE = "various_artists_reread_due"
+
 # Use a prefix: Authors/ narrators cannot be distinguished by their file path, like music artists.
 AUTHOR_ID_PREFIX: Final[str] = "author:"
 NARRATOR_ID_PREFIX: Final[str] = "narrator:"
-
-CONF_ENTRY_MISSING_ALBUM_ARTIST = ConfigEntry(
-    key=CONF_MISSING_ALBUM_ARTIST_ACTION,
-    type=ConfigEntryType.STRING,
-    default_value="various_artists",
-    help_link="https://music-assistant.io/music-providers/local-files/#tagging-files",
-    required=False,
-    options=[
-        ConfigValueOption("track_artist"),
-        ConfigValueOption("various_artists"),
-        ConfigValueOption("folder_name"),
-    ],
-    depends_on=CONF_CONTENT_TYPE,
-    depends_on_value="music",
-)
 
 
 # the folder a new source is offered by default, where the caller may use it
@@ -217,6 +205,8 @@ CACHE_CATEGORY_PODCAST_EPISODES: Final[int] = 8
 # tracks the current change token + representative track of a local metadata file (NFO or
 # folder image); derivative and non-authoritative, so a cache miss is simply ignored
 CACHE_CATEGORY_METADATA_FILE: Final[int] = 9
+# what the tags of the audio files of a folder say about their album, per file and checksum
+CACHE_CATEGORY_TRACK_SUMMARIES: Final[int] = 10
 
 # a registration is only ever refreshed by actually reading the file again, never on a timer,
 # so it must not expire under normal operation: an infrequently-touched item (an unchanged NFO

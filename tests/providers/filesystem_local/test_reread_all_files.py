@@ -16,8 +16,6 @@ from music_assistant.helpers.tags import AudioTags
 from music_assistant.mass import MusicAssistant
 from music_assistant.providers.filesystem_local import LocalFileSystemProvider
 from music_assistant.providers.filesystem_local.constants import (
-    CONF_ENTRY_PROPAGATE_GENRES,
-    CONF_MISSING_ALBUM_ARTIST_ACTION,
     CONF_REREAD_ALL_FILES,
     CONF_REREAD_ALL_FILES_DUE,
 )
@@ -104,51 +102,24 @@ def _reread_due(mass: MusicAssistant) -> bool:
     return mass.config.get_raw_provider_config_value(INSTANCE_ID, CONF_REREAD_ALL_FILES_DUE, False)
 
 
-async def test_reading_all_files_again_applies_a_new_album_artist_choice(
+async def test_reading_all_files_again_reads_unchanged_files_once(
     mass: MusicAssistant, tmp_path: Path
 ) -> None:
-    """An album in the library follows a changed album artist choice once all files are read."""
+    """A sync that is due to read all files reads the unchanged ones too, and only that once."""
     album_folder = tmp_path / "Mix" / "Summer Hits"
     album_folder.mkdir(parents=True)
     (album_folder / "Artist A.mp3").write_bytes(b"dummy audio")
     (album_folder / "Artist B.mp3").write_bytes(b"dummy audio")
-    provider = await _load_provider(
-        mass, tmp_path, {CONF_MISSING_ALBUM_ARTIST_ACTION: "track_artist"}
-    )
+    provider = await _load_provider(mass, tmp_path)
     await _sync(provider)
-    # the album takes the artist of whichever of its tracks was read first
-    assert await _album_artists(mass) in ([["Artist A"]], [["Artist B"]])
-    mass.config.set_raw_provider_config_value(
-        INSTANCE_ID, CONF_MISSING_ALBUM_ARTIST_ACTION, "various_artists"
-    )
     mass.config.set_raw_provider_config_value(INSTANCE_ID, CONF_REREAD_ALL_FILES_DUE, True)
 
     parse_tags = await _sync(provider)
     assert parse_tags.await_count == 2
-    assert await _album_artists(mass) == [["Various Artists"]]
     assert _reread_due(mass) is False
 
     parse_tags = await _sync(provider)
     parse_tags.assert_not_awaited()
-
-
-@pytest.mark.parametrize(
-    ("changed_key", "due"),
-    [(CONF_MISSING_ALBUM_ARTIST_ACTION, True), (CONF_ENTRY_PROPAGATE_GENRES.key, False)],
-)
-async def test_a_new_album_artist_choice_reads_all_files_again(
-    mass: MusicAssistant, tmp_path: Path, changed_key: str, due: bool
-) -> None:
-    """Saving another album artist choice makes the sync after the reload read all files again."""
-    provider = await _load_provider(mass, tmp_path)
-    config = await mass.config.get_provider_config(INSTANCE_ID)
-
-    with patch.object(mass, "call_later") as call_later:
-        await provider.update_config(config, {f"values/{changed_key}"})
-
-    assert _reread_due(mass) is due
-    # the source still reloads to apply the saved value
-    call_later.assert_called_once()
 
 
 async def test_the_button_reads_all_files_of_this_source_again(

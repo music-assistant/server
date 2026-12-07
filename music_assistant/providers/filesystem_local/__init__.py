@@ -117,7 +117,6 @@ from music_assistant.helpers.util import (
     try_parse_int,
 )
 from music_assistant.models.music_provider import MusicProvider
-from music_assistant.models.troubleshoot import TroubleshootProblem
 
 from .constants import (
     AUDIOBOOK_EXTENSIONS,
@@ -140,13 +139,12 @@ from .constants import (
     CONF_ENTRY_LIBRARY_SYNC_PLAYLISTS,
     CONF_ENTRY_LIBRARY_SYNC_PODCASTS,
     CONF_ENTRY_LIBRARY_SYNC_TRACKS,
-    CONF_ENTRY_MISSING_ALBUM_ARTIST,
     CONF_ENTRY_PROPAGATE_GENRES,
     CONF_ENTRY_REREAD_ALL_FILES,
-    CONF_MISSING_ALBUM_ARTIST_ACTION,
     CONF_REREAD_ALL_FILES,
     CONF_REREAD_ALL_FILES_DUE,
     CONF_STALE_REFS_PRUNE_DONE,
+    CONF_VARIOUS_ARTISTS_REREAD_DUE,
     CUE_EXTENSIONS,
     IMAGE_EXTENSIONS,
     METADATA_FILE_CACHE_EXPIRATION,
@@ -186,6 +184,7 @@ from .helpers import (
     recursive_iter,
     sorted_scandir,
 )
+from .missing_tags import AlbumTracks
 from .parsers import nfo_album_artist, parse_album_nfo
 
 if TYPE_CHECKING:
@@ -275,6 +274,8 @@ class LocalFileSystemProvider(MusicProvider):
     _force_full_reparse: bool = False
     # set for a sync that reads every file again instead of only the new and changed ones
     _reread_all_files: bool = False
+    # files the sync reads again although they did not change
+    _reread_paths: frozenset[str] = frozenset()
     # set for the single sync that has to reparse the multi-file audiobooks that were
     # indexed before they stored the signature of their folder
     _reparse_chapter_folders: bool = False
@@ -323,7 +324,6 @@ class LocalFileSystemProvider(MusicProvider):
         )
         return (
             content_type_config_entry(content_type),
-            CONF_ENTRY_MISSING_ALBUM_ARTIST,
             CONF_ENTRY_IGNORE_ALBUM_PLAYLISTS,
             CONF_ENTRY_LIBRARY_SYNC_TRACKS,
             CONF_ENTRY_LIBRARY_SYNC_PLAYLISTS,
@@ -332,25 +332,6 @@ class LocalFileSystemProvider(MusicProvider):
             CONF_ENTRY_PROPAGATE_GENRES,
             CONF_ENTRY_REREAD_ALL_FILES,
         )
-
-    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
-        """Return the problems the troubleshooter of this provider offers right now."""
-        # the album artist of a track without that tag only matters for a music folder
-        if (
-            self.media_content_type != "music"
-            or CONF_MISSING_ALBUM_ARTIST_ACTION not in self.config.values
-        ):
-            return []
-        return [
-            TroubleshootProblem("album_split", settings={CONF_MISSING_ALBUM_ARTIST_ACTION: None})
-        ]
-
-    async def update_config(self, config: ProviderConfig, changed_keys: set[str]) -> None:
-        """Handle logic when the config is updated."""
-        # the album artist of a track without that tag is only decided when its file is read
-        if f"values/{CONF_MISSING_ALBUM_ARTIST_ACTION}" in changed_keys:
-            self._update_config_value(CONF_REREAD_ALL_FILES_DUE, True, immediate=True)
-        await super().update_config(config, changed_keys)
 
     async def loaded_in_mass(self) -> None:
         """Call after the provider has been loaded."""
@@ -674,6 +655,18 @@ class LocalFileSystemProvider(MusicProvider):
                 self.instance_id, CONF_REREAD_ALL_FILES_DUE, False
             )
         )
+        various_artists_reread_due = bool(
+            self.mass.config.get_raw_provider_config_value(
+                self.instance_id, CONF_VARIOUS_ARTISTS_REREAD_DUE, False
+            )
+        )
+        self._reread_paths = (
+            await self._various_artists_album_files()
+            if various_artists_reread_due
+            and self.media_content_type == "music"
+            and not self._reread_all_files
+            else frozenset()
+        )
         file_checksums: dict[str, str] = {}
         # NOTE: we always run a scan of the entire library, as we need to detect changes
         # we ignore any given mediatype(s) and just scan all supported files
@@ -750,7 +743,7 @@ class LocalFileSystemProvider(MusicProvider):
                     items_to_process,
                     force_refresh_tracks,
                 )
-            if force_refresh_tracks or self._reread_all_files:
+            if force_refresh_tracks or self._reread_all_files or self._reread_paths:
                 await self._drop_stale_album_artist_caches()
             if self.media_content_type == "music":
                 await self._update_cue_stems(
@@ -832,12 +825,38 @@ class LocalFileSystemProvider(MusicProvider):
                         f"Processed {processed_count}/{total_items} files",
                     )
 
+            if self.media_content_type == "music":
+                self._album_tracks.start_sync(
+                    {
+                        item.relative_path
+                        for item, _ in items_to_process
+                        if item.ext in TRACK_EXTENSIONS
+                    }
+                )
             with self._ondemand_listing_scope():
                 async with TaskManager(self.mass, concurrency) as tm:
                     for item, prev_checksum in items_to_process:
                         await tm.create_task_with_limit(_process(item, prev_checksum))
+                # an album without album artist tags follows the files it has now: its other
+                # files are read again as changed (a first sync has none to read again)
+                if (
+                    self.media_content_type == "music"
+                    and prev_filenames
+                    and not self._reread_all_files
+                    and (
+                        files_to_read_again := await self._album_tracks.files_to_read_again(
+                            set() if scan_errors.incomplete else prev_filenames - cur_filenames
+                        )
+                    )
+                ):
+                    await self._drop_stale_album_artist_caches()
+                    total_items += len(files_to_read_again)
+                    async with TaskManager(self.mass, concurrency) as tm:
+                        for item in files_to_read_again:
+                            await tm.create_task_with_limit(_process(item, item.checksum))
             await self._refresh_changed_artists()
         finally:
+            self._album_tracks.end_sync()
             self.sync_running = False
             self._sync_nfo_by_dir = {}
             self._sync_nfo_index_ready = False
@@ -886,6 +905,9 @@ class LocalFileSystemProvider(MusicProvider):
         if self._reread_all_files:
             self._reread_all_files = False
             self._update_config_value(CONF_REREAD_ALL_FILES_DUE, False, immediate=True)
+        if various_artists_reread_due:
+            self._reread_paths = frozenset()
+            self._update_config_value(CONF_VARIOUS_ARTISTS_REREAD_DUE, False, immediate=True)
 
         # flag provider as available again if an earlier sync had marked it down
         self._set_available(True)
@@ -1690,7 +1712,11 @@ class LocalFileSystemProvider(MusicProvider):
         else:
             prev_checksum = file_checksums.get(item.relative_path)
             checksum_matches = item_checksum == prev_checksum
-        if checksum_matches and not self._reread_all_files:
+        if (
+            checksum_matches
+            and not self._reread_all_files
+            and item.relative_path not in self._reread_paths
+        ):
             # unchanged, just record it as still present
             cur_filenames.add(item.relative_path)
             if is_cue:
@@ -1927,13 +1953,13 @@ class LocalFileSystemProvider(MusicProvider):
         """
         Drop this provider's own short-lived album/artist/folder-image caches.
 
-        Called once, before this sync's batch starts processing, when the sync reads all files
-        again or at least one metadata-file change queued a representative for reparsing. A
-        reparse must see the files as they are now, not a stale object left by a read within the
-        last 120 seconds; without this, a concurrent parse of the same folder (whether the queued
-        representative itself or an unrelated sibling track reprocessed for another reason in
-        this same batch) could read - or worse, write back to the database - the pre-change
-        data, silently undoing the refresh.
+        Called before a batch of this sync starts processing, when it reads files again that
+        did not change or at least one metadata-file change queued a representative for
+        reparsing. A reparse must see the files as they are now, not a stale object left by a
+        read within the last 120 seconds; without this, a concurrent parse of the same folder
+        (whether the queued representative itself or an unrelated sibling track reprocessed for
+        another reason in this same batch) could read - or worse, write back to the database -
+        the pre-change data, silently undoing the refresh.
         """
         for stale_category in (
             CACHE_CATEGORY_ALBUM_INFO,
@@ -2750,18 +2776,7 @@ class LocalFileSystemProvider(MusicProvider):
             if item.ext in CUE_EXTENSIONS and self.media_content_type == "music":
                 tracks = await self._cue.parse_tracks(item)
                 for track in tracks:
-                    prior = (
-                        await self.mass.music.tracks.get_library_item_by_prov_id(
-                            track.item_id, self.instance_id
-                        )
-                        if prev_checksum is not None
-                        else None
-                    )
-                    await self.mass.music.tracks.add_item_to_library(
-                        track, overwrite_existing=prev_checksum is not None
-                    )
-                    if prior is not None:
-                        await self._unlink_stale_albums(track, prior)
+                    await self._add_track_to_library(track, changed=prev_checksum is not None)
                     if cur_filenames is not None:
                         cur_filenames.add(track.item_id)
                 return True
@@ -2772,21 +2787,13 @@ class LocalFileSystemProvider(MusicProvider):
                 # skip audio files that have a companion CUE sheet
                 if cue_stems is not None and item.absolute_path.rsplit(".", 1)[0] in cue_stems:
                     return False
-                tags = await self._parse_tags(item)
-                track = await self._parse_track(item, tags)
-                prior = (
-                    await self.mass.music.tracks.get_library_item_by_prov_id(
-                        track.item_id, self.instance_id
-                    )
-                    if prev_checksum is not None
-                    else None
-                )
+                try:
+                    tags = await self._album_tracks.read_tags(item)
+                    track = await self._parse_track(item, tags)
+                finally:
+                    self._album_tracks.processed(item.relative_path)
                 # TODO: implement favorite status based on rating ?
-                await self.mass.music.tracks.add_item_to_library(
-                    track, overwrite_existing=prev_checksum is not None
-                )
-                if prior is not None:
-                    await self._unlink_stale_albums(track, prior)
+                await self._add_track_to_library(track, changed=prev_checksum is not None)
                 return True
 
             if item.ext in AUDIOBOOK_EXTENSIONS and self.media_content_type == "audiobooks":
@@ -2861,6 +2868,21 @@ class LocalFileSystemProvider(MusicProvider):
             if (parsed := parse_cue_track_id(item_id)) and parsed[0] == item.relative_path
         )
 
+    async def _add_track_to_library(self, track: Track, changed: bool) -> None:
+        """Add a track parsed from a file to the library, replacing it for a changed file."""
+        if not changed:
+            await self.mass.music.tracks.add_item_to_library(track, overwrite_existing=False)
+            return
+        # replacing a track rewrites the mappings of its album, which briefly hides the album
+        # another track of it checks to know which album to keep
+        async with self._changed_tracks_lock:
+            prior = await self.mass.music.tracks.get_library_item_by_prov_id(
+                track.item_id, self.instance_id
+            )
+            await self.mass.music.tracks.add_item_to_library(track, overwrite_existing=True)
+            if prior is not None:
+                await self._unlink_stale_albums(track, prior)
+
     async def _unlink_stale_albums(self, track: Track, prior: Track) -> None:
         """
         Unlink a changed file's library track from albums of this source its tags no longer name.
@@ -2934,6 +2956,32 @@ class LocalFileSystemProvider(MusicProvider):
             limit=100000,
         ):
             await self.mass.music.artists.remove_item_from_library(db_row["item_id"])
+
+    async def _various_artists_album_files(self) -> frozenset[str]:
+        """Return the files of this source whose library album has Various Artists as album artist."""
+        assert self.mass.music.database
+        query = (
+            f"SELECT DISTINCT pm.provider_item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} pm "
+            f"JOIN {DB_TABLE_ALBUM_TRACKS} album_tracks ON album_tracks.track_id = pm.item_id "
+            f"JOIN {DB_TABLE_ALBUM_ARTISTS} album_artists "
+            "ON album_artists.album_id = album_tracks.album_id "
+            f"JOIN {DB_TABLE_ARTISTS} artists ON artists.item_id = album_artists.artist_id "
+            "WHERE pm.media_type = 'track' AND pm.provider_instance = :instance_id "
+            "AND artists.name = :various_artists AND album_tracks.album_id IN ("
+            f"SELECT item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+            "WHERE media_type = 'album' AND provider_instance = :instance_id)"
+        )
+        paths: set[str] = set()
+        for db_row in await self.mass.music.database.get_rows_from_query(
+            query,
+            {"instance_id": self.instance_id, "various_artists": VARIOUS_ARTISTS_NAME},
+            limit=0,
+        ):
+            await asyncio.sleep(0)
+            # a CUE sheet's tracks are read again through the CUE sheet itself
+            item_id = db_row["provider_item_id"]
+            paths.add(parsed[0] if (parsed := parse_cue_track_id(item_id)) else item_id)
+        return frozenset(paths)
 
     async def _prune_all_missing_local_refs(self) -> bool:
         """Drop the links and images of this source's albums and artists to missing files, once."""
@@ -4074,10 +4122,8 @@ class LocalFileSystemProvider(MusicProvider):
                 )
                 album_artists.append(artist)
         else:
-            # album artist tag is missing, determine fallback
-            fallback_action = self.config.get_value(CONF_ENTRY_MISSING_ALBUM_ARTIST.key)
-            # the same fallback applies to every track in the folder, so warn for the first
-            # track only and leave the rest to debug, instead of repeating the same line for
+            # the same rule applies to every track of the album, so warn for the first track of
+            # a folder only and leave the rest to debug, instead of repeating the same line for
             # every track of an untagged album
             warn_key = album_dir or track_dir
             log_missing_tag = (
@@ -4096,7 +4142,7 @@ class LocalFileSystemProvider(MusicProvider):
                 and (nfo_artist_name := nfo_album_artist(album_nfo[1]))
             ):
                 # a single album artist named in the album folder's own album.nfo beats the
-                # configured fallback, a disc subfolder's album.nfo is never consulted here
+                # tracks of the album, a disc subfolder's album.nfo is never consulted here
                 log_missing_tag(
                     "%s is missing ID3 tag [albumartist], using %s from %s as fallback",
                     track_path,
@@ -4112,60 +4158,29 @@ class LocalFileSystemProvider(MusicProvider):
                         )
                     ]
                 )
-            elif (
-                fallback_action == "folder_name"
-                and album_dir
-                and (possible_artist_folder := os.path.dirname(album_dir))
-            ):
-                log_missing_tag(
-                    "%s is missing ID3 tag [albumartist], using foldername %s as fallback",
-                    track_path,
-                    possible_artist_folder,
-                )
-                album_artist_str = Path(possible_artist_folder).name
-                album_artists = UniqueList(
-                    [
-                        await self._parse_artist(
-                            name=album_artist_str,
-                            album_dir=album_dir,
-                            representative_track=representative_track,
-                        )
-                    ]
-                )
-            # fallback to track artists (if defined by user, or for an album folder at share root)
-            elif fallback_action == "track_artist" or (
-                fallback_action == "folder_name" and album_dir
-            ):
-                log_missing_tag(
-                    "%s is missing ID3 tag [albumartist], using track artist(s) as fallback",
-                    track_path,
-                )
-                album_artists = UniqueList(
-                    [
-                        await self._parse_artist(
-                            name=track_artist_str,
-                            album_dir=artist_lookup_dir,
-                            representative_track=representative_track,
-                        )
-                        for track_artist_str in track_tags.artists
-                    ]
-                )
-            # all other: fallback to various artists
             else:
+                choice = await self._album_tracks.album_artist_for(
+                    track_path, track_tags, artist_lookup_dir, include_subfolders=bool(album_dir)
+                )
                 log_missing_tag(
-                    "%s is missing ID3 tag [albumartist], using %s as fallback",
+                    "%s is missing ID3 tag [albumartist], using %s as fallback: %s",
                     track_path,
-                    VARIOUS_ARTISTS_NAME,
+                    choice.name,
+                    choice.reason,
                 )
                 album_artists = UniqueList(
                     [
                         await self._parse_artist(
-                            name=VARIOUS_ARTISTS_NAME,
-                            mbid=VARIOUS_ARTISTS_MBID,
+                            name=choice.name,
+                            album_dir=None if choice.various_artists else artist_lookup_dir,
+                            mbid=VARIOUS_ARTISTS_MBID if choice.various_artists else None,
                             representative_track=representative_track,
                         )
                     ]
                 )
+                if choice.per_artist:
+                    # the folder is not the album of this file alone
+                    album_dir = None
 
         if album_dir:  # noqa: SIM108
             # prefer the path as id
@@ -4669,6 +4684,16 @@ class LocalFileSystemProvider(MusicProvider):
         Not async friendly on first use.
         """
         return os.path.realpath(self.base_path)
+
+    @cached_property
+    def _changed_tracks_lock(self) -> asyncio.Lock:
+        """Return the lock that adds the tracks of changed files to the library one at a time."""
+        return asyncio.Lock()
+
+    @cached_property
+    def _album_tracks(self) -> AlbumTracks:
+        """Return what the audio files of this source say about their albums."""
+        return AlbumTracks(self)
 
     async def _has_path(self, file_path: str) -> bool:
         """

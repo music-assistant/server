@@ -35,6 +35,7 @@ from music_assistant.constants import (
     CONF_ENABLED,
     CONF_ICON,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
+    CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_MUTE_CONTROL,
     CONF_OUTPUT_CHANNELS,
     CONF_PLAYBACK_METHOD,
@@ -75,6 +76,10 @@ from music_assistant.controllers.player_queues.constants import CONF_DEFAULT_ENQ
 from music_assistant.controllers.tasks.constants import TASK_STATE_CONFIG_KEY
 from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS
 from music_assistant.helpers.util import system_meets_requirements
+from music_assistant.providers.filesystem_local.constants import (
+    CONF_REREAD_ALL_FILES_DUE,
+    CONF_VARIOUS_ARTISTS_REREAD_DUE,
+)
 from music_assistant.providers.smart_fades import RECOMMENDED_CPU_CORES, RECOMMENDED_RAM_GB
 
 if TYPE_CHECKING:
@@ -149,6 +154,24 @@ LEGACY_CLICK_ACTION_KEYS = (
     "default_click_action_track",
     "default_click_action_radio",
     "default_click_action_podcast_episode",
+)
+
+# removed setting of the Local files sources for a track without an album artist tag and the
+# values that built albums another way than the rule that took its place, only referenced by
+# its migration
+LEGACY_MISSING_ALBUM_ARTIST_KEY = "missing_album_artist_action"
+LEGACY_MISSING_ALBUM_ARTIST_REREAD_VALUES = ("track_artist", "folder_name")
+
+# domains of the sources built on the Local files provider, including the SMB and NFS sources
+# that are converted into Local files sources after the migrations
+FILESYSTEM_PROVIDER_DOMAINS = (
+    "filesystem_local",
+    "filesystem_smb",
+    "filesystem_nfs",
+    "filesystem_google_drive",
+    "filesystem_onedrive",
+    "filesystem_yandex_disk",
+    "webdav",
 )
 
 # domains of the removed builtin providers, whose stored configs nothing can load anymore
@@ -853,6 +876,14 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # an item does in their own preferences.
     # TODO: remove after 2.13 release
     if _migrate_drop_click_actions(data):
+        changed = True
+
+    # Drop the stored value of the removed album artist setting from every Local files source,
+    # and let each source read the files of its Various Artists albums again: the tracks of an
+    # album decide the album artist of a file without that tag. A source that built its albums
+    # another way reads all its files again.
+    # TODO: remove after 2.13 release
+    if _migrate_local_files_album_artist(data):
         changed = True
 
     return changed
@@ -2110,6 +2141,41 @@ def _migrate_drop_click_actions(data: dict[str, Any]) -> bool:
     if dropped:
         LOGGER.info("Dropped the removed click action settings from the queue configuration")
     return bool(dropped)
+
+
+def _migrate_local_files_album_artist(data: dict[str, Any]) -> bool:
+    """
+    Move every Local files source to the album artist rule of the tracks of an album, once.
+
+    Guarded by CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED, which a new installation starts with and
+    which is claimed even when no source exists, so a source added afterwards reads nothing
+    again. Returns True when the settings were modified, including the first run's marker.
+    """
+    if data.get(CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED):
+        return False
+    all_provider_configs = data.get(CONF_PROVIDERS)
+    sources = 0
+    for provider_cfg in (
+        all_provider_configs.values() if isinstance(all_provider_configs, dict) else ()
+    ):
+        if (
+            not isinstance(provider_cfg, dict)
+            or provider_cfg.get("domain") not in FILESYSTEM_PROVIDER_DOMAINS
+        ):
+            continue
+        values = provider_cfg.setdefault("values", {})
+        if not isinstance(values, dict):
+            continue
+        if values.pop(LEGACY_MISSING_ALBUM_ARTIST_KEY, None) in (
+            LEGACY_MISSING_ALBUM_ARTIST_REREAD_VALUES
+        ):
+            values[CONF_REREAD_ALL_FILES_DUE] = True
+        values[CONF_VARIOUS_ARTISTS_REREAD_DUE] = True
+        sources += 1
+    if sources:
+        LOGGER.info("Moved %d Local files source(s) to the album artist of their tracks", sources)
+    data[CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED] = True
+    return True
 
 
 def _migrate_dynamic_volume_normalization_to_automatic(data: dict[str, Any]) -> bool:

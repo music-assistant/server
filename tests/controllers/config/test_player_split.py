@@ -15,6 +15,7 @@ from music_assistant_models.enums import IdentifierType
 
 from music_assistant.constants import (
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED,
+    CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_PLAYER_DSP,
     CONF_PLAYER_PROTOCOLS,
     CONF_PLAYER_QUEUES,
@@ -1362,6 +1363,7 @@ async def test_new_installation_gets_no_backup(tmp_path: Path) -> None:
         CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED: True,
         CONF_SENDSPIN_ONE_OUTPUT_MIGRATED: True,
         CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED: True,
+        CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED: True,
     }
     assert list(tmp_path.iterdir()) == []
 
