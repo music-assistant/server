@@ -36,8 +36,9 @@ A track without an album artist tag gets its album artist in this order:
 3. the main artist of all tracks: the first track artist, or an artist every main artist starts
    with ("Queen" for "Queen" and "Queen & David Bowie"); a duet keeps its own track artist;
 4. with several main artists, Various Artists when no two artists share a disc and track
-   number (without a disc tag, the folder of the file is its disc); when they do, the folder holds a same-named album for each artist, and each artist's
-   tracks become an album of their own.
+   number (without a disc tag, the folder of the file is its disc); when they do, the folder
+   holds a same-named album for each artist, and each artist's tracks become an album of their
+   own.
 
 An album follows its files. When a sync finds a file added, changed or removed, it reads again
 the other files in that folder without an album artist tag that name the album the file named

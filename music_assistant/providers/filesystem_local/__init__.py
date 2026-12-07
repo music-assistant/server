@@ -1953,13 +1953,13 @@ class LocalFileSystemProvider(MusicProvider):
         """
         Drop this provider's own short-lived album/artist/folder-image caches.
 
-        Called once, before this sync's batch starts processing, when the sync reads all files
-        again or at least one metadata-file change queued a representative for reparsing. A
-        reparse must see the files as they are now, not a stale object left by a read within the
-        last 120 seconds; without this, a concurrent parse of the same folder (whether the queued
-        representative itself or an unrelated sibling track reprocessed for another reason in
-        this same batch) could read - or worse, write back to the database - the pre-change
-        data, silently undoing the refresh.
+        Called before a batch of this sync starts processing, when it reads files again that
+        did not change or at least one metadata-file change queued a representative for
+        reparsing. A reparse must see the files as they are now, not a stale object left by a
+        read within the last 120 seconds; without this, a concurrent parse of the same folder
+        (whether the queued representative itself or an unrelated sibling track reprocessed for
+        another reason in this same batch) could read - or worse, write back to the database -
+        the pre-change data, silently undoing the refresh.
         """
         for stale_category in (
             CACHE_CATEGORY_ALBUM_INFO,

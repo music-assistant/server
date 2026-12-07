@@ -249,9 +249,8 @@ class AlbumTracks:
                 stored = self._before[folder]
             else:
                 stored = await self._cached_entry(folder)
-            prefix = f"{folder}/" if folder else ""
             summaries = {
-                prefix + filename: summary
+                os.path.join(folder, filename): summary
                 for filename, entry in stored.items()
                 if (summary := _from_cache(entry, folder)) is not None
             }
