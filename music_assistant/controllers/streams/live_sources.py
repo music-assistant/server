@@ -710,7 +710,8 @@ class LiveSources:
             if live is not None:
                 live.close()
             try:
-                # the owner for both, as the stream route does
+                # the plugin is told the owner as the player, as on the stream route, and a
+                # refusal is logged with it (the stream route logs the consuming protocol)
                 source_stream = await self._open_audio_source_stream(session, session.player_id)
             except (AudioSourceRefusedError, AudioSourceSupersededError) as err:
                 # logged where the source refused; a superseded session is no error, as on
