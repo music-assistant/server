@@ -112,6 +112,26 @@ async def test_a_plain_request_gets_the_whole_file(rig: SingleItemRig) -> None:
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_file_counts_as_an_output_stream_while_it_is_encoded(rig: SingleItemRig) -> None:
+    """Audio analysis gives way to playback while the file is encoded, and no longer."""
+    await rig.decode()
+    counted: list[int] = []
+    read_source = rig.ctrl.audio.get_queue_item_stream.side_effect
+
+    async def _counted_source(**kwargs: Any) -> AsyncGenerator[bytes]:
+        counted.append(rig.ctrl._active_output_streams)
+        async for chunk in read_source(**kwargs):
+            yield chunk
+
+    rig.ctrl.audio.get_queue_item_stream.side_effect = _counted_source
+
+    await rig.fetch()
+
+    assert counted == [1]
+    assert rig.ctrl._active_output_streams == 0
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
 async def test_no_part_of_a_resumed_track_fades_in(rig: SingleItemRig) -> None:
     """A resumed track is a file without its fade-in, from the request that settles it."""
     streamdetails = rig.queue_item.streamdetails
