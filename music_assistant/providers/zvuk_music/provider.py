@@ -39,6 +39,7 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.constants import CONF_ENTRY_UNOFFICIAL_PROVIDER
 from music_assistant.controllers.cache import use_cache
+from music_assistant.helpers.playlists import move_playlist_block
 from music_assistant.models.music_provider import MusicProvider
 
 from .api_client import ZvukMusicClient
@@ -54,7 +55,7 @@ from .constants import (
 from .parsers import parse_album, parse_artist, parse_playlist, parse_track
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Sequence
 
 
 class ZvukMusicProvider(MusicProvider):
@@ -689,6 +690,46 @@ class ZvukMusicProvider(MusicProvider):
             if position not in remove_positions
         ]
         await self.client.update_playlist(prov_playlist_id, remaining_ids)
+
+    async def move_playlist_track(
+        self, prov_playlist_id: str, from_position: int, to_position: int
+    ) -> None:
+        """
+        Move one track of a playlist to another position.
+
+        :param prov_playlist_id: The provider playlist ID.
+        :param from_position: The current 1-based position of the track.
+        :param to_position: The target 1-based position of the track.
+        :raises InvalidDataError: If either position is outside the playlist.
+        """
+        all_ids = await self._get_playlist_track_ids(prov_playlist_id)
+        if not (1 <= from_position <= len(all_ids) and 1 <= to_position <= len(all_ids)):
+            raise InvalidDataError(
+                f"Position out of range for a playlist of {len(all_ids)} track(s)"
+            )
+        if from_position == to_position:
+            return
+        reordered = list(all_ids)
+        reordered.insert(to_position - 1, reordered.pop(from_position - 1))
+        await self.client.update_playlist(prov_playlist_id, reordered)
+
+    async def move_playlist_tracks(
+        self, prov_playlist_id: str, positions: Sequence[int], to_position: int | None = None
+    ) -> None:
+        """
+        Move tracks of a playlist as one block to another position.
+
+        :param prov_playlist_id: The provider playlist ID.
+        :param positions: The current 1-based positions of the tracks to move.
+        :param to_position: The 1-based position the block starts at, or None for the end.
+        :raises InvalidDataError: If a position is outside the playlist or the block does not fit.
+        """
+        all_ids = await self._get_playlist_track_ids(prov_playlist_id)
+        target = len(all_ids) - len(positions) + 1 if to_position is None else to_position
+        reordered = move_playlist_block(all_ids, positions, target)
+        if reordered == all_ids:
+            return
+        await self.client.update_playlist(prov_playlist_id, reordered)
 
     # Streaming
 
