@@ -249,10 +249,9 @@ def parse_track(
     return mass_track
 
 
-def _station_square_images(
-    channel: Channel, instance_id: str
-) -> UniqueList[MediaItemImage]:
-    """Build thumb and logo images from a channel's official artwork.
+def _station_square_images(channel: Channel, instance_id: str) -> UniqueList[MediaItemImage]:
+    """
+    Build thumb and logo images from a channel's official artwork.
 
     The 1x1 tile is the designed station square and is used as the thumbnail.
     dark_logo is a color wordmark on a transparent background, so it is used
