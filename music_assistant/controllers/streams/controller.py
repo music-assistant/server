@@ -210,7 +210,7 @@ _HLS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
 }
 
-# the parts of the HLS stream of an item: its playlist, its init segment and its segments
+# the parts of an HLS stream: its playlist, its init segment and its segments
 _HLS_PART_PATTERN = (
     f"{re.escape(PLAYLIST_NAME)}|{re.escape(INIT_SEGMENT_NAME)}|\\d+{re.escape(SEGMENT_SUFFIX)}"
 )
@@ -431,9 +431,10 @@ class StreamsController(CoreController):
         self._item_delivery = ItemDelivery(self)
         self._queue_stream_requests = QueueStreamRequests(self)
         # Number of queue streams (single item or flow) actively serving a player right now,
-        # counted for both entry points: the http routes and the raw-PCM get_stream helper.
-        # Audio analysis reads this (via audio_analysis.playback_active) to yield CPU while a
-        # queue stream is live. Announcements are a separate path that never runs analysis.
+        # and of live source streams, counted for the http routes and the raw-PCM get_stream
+        # helper alike. Audio analysis reads this (via audio_analysis.playback_active) to yield
+        # CPU while such a stream is live. Announcements are a separate path that never runs
+        # analysis.
         self._active_output_streams = 0
         # owners (e.g. a plugin) that require the item boundaries of a queue mixed, by queue id
         self._boundary_mix_owners: dict[str, set[str]] = {}
@@ -444,7 +445,7 @@ class StreamsController(CoreController):
         return self._audio_analysis
 
     def output_stream_active(self) -> bool:
-        """Return whether a queue stream (single item or flow) is actively serving a player."""
+        """Return whether a stream of a queue or of a live source is actively serving a player."""
         return self._active_output_streams > 0
 
     async def get_diagnostics(self) -> dict[str, SerializableType]:
@@ -1264,9 +1265,9 @@ class StreamsController(CoreController):
                     session,
                     prov,
                     stream_session_id,
-                    # deliberately the owner, not the url's player: providers store this id
-                    # to stop or re-target the player later, and the url's player can be an
-                    # ephemeral protocol bridge whose id is invalid by then
+                    # deliberately the owner, as on_source_selected documents for a live source
+                    # on its own route: the url's player can be an ephemeral protocol bridge
+                    # whose id is invalid by then
                     player_id=source_player_id,
                     consumer_id=player.protocol_id,
                 )
@@ -1610,6 +1611,8 @@ class StreamsController(CoreController):
         :param consumer_player_id: The id of the output protocol that will consume the stream.
         :return: None when ``media`` is not a live source playing on a player.
         :raises AudioSourceRefusedError: When the plugin of the source refuses this consumer.
+        :raises AudioError: When the session is unknown or was superseded, or its provider is
+            not available.
         """
         if not (session := self._get_live_audio_source_session(media)):
             return None
@@ -2076,13 +2079,14 @@ class StreamsController(CoreController):
 
     async def _count_as_output_stream(self, inner: AsyncGenerator[bytes]) -> AsyncGenerator[bytes]:
         """
-        Forward a queue stream while it counts towards the active-output-stream gauge.
+        Forward a stream while it counts towards the active-output-stream gauge.
 
-        Direct-PCM consumers (AirPlay, Snapcast, Sendspin, Squeezelite, UGP, ...) call
-        ``get_stream`` instead of going through the HTTP route, so without this they never
-        register as playing and audio analysis keeps its idle CPU budget while they stream.
+        For a stream that no route counts itself, such as the raw PCM that direct-PCM
+        consumers (AirPlay, Snapcast, Sendspin, Squeezelite, UGP, ...) get from ``get_stream``:
+        without this they never register as playing and audio analysis keeps its idle CPU
+        budget while they stream.
 
-        :param inner: The queue (flow or single item) stream to forward.
+        :param inner: The stream to forward.
         """
         self._active_output_streams += 1
         try:
@@ -4041,6 +4045,9 @@ class StreamsController(CoreController):
         Announcement urls are registered under the id of the player, but the stream
         may be fetched by one of its protocols; the protocol that performs the fetch
         tells whether it needs one.
+
+        :param player_id: The id the announcement url is registered under.
+        :param announce_data: The data of the announcement.
         """
         announce_player = None
         if announce_player_id := announce_data.get("announce_player_id"):

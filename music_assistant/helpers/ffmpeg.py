@@ -46,7 +46,8 @@ _MASKED_OPTION_PLACEHOLDERS: Final[dict[str, str]] = {
 _DECRYPTION_KEY_ECHO_PATTERN: Final = re.compile(
     r"(Reading option '-decryption_key' .* with argument ')[^'\n]*"
 )
-# The value of a credential header in the headers that ffmpeg logs at its debug level
+# The value of a credential header in the headers that ffmpeg logs at its debug level. A
+# provider that sends another credential header adds its name here.
 _CREDENTIAL_HEADER_PATTERN: Final = re.compile(r"\b(authorization|cookie):[^\n]*", re.IGNORECASE)
 
 # FFmpeg's mono->stereo rematrix spreads a source at 1/sqrt(2) per channel; this factor
@@ -511,7 +512,10 @@ def parse_ffmpeg_duration(line: str) -> float | None:
 
 def mask_ffmpeg_log(text: str) -> str:
     """
-    Return ffmpeg log output with every url, file path, data uri and secret in it masked.
+    Return ffmpeg log output with its sources and the secrets it echoes masked.
+
+    Masked are urls, file paths, data uris, the decryption key and the values of Cookie and
+    Authorization headers.
 
     :param text: One or more lines that ffmpeg logged.
     """
