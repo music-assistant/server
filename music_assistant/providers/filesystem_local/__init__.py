@@ -837,6 +837,23 @@ class LocalFileSystemProvider(MusicProvider):
                 async with TaskManager(self.mass, concurrency) as tm:
                     for item, prev_checksum in items_to_process:
                         await tm.create_task_with_limit(_process(item, prev_checksum))
+                # an album without album artist tags follows the files it has now: its other
+                # files are read again as changed (a first sync has none to read again)
+                if (
+                    self.media_content_type == "music"
+                    and prev_filenames
+                    and not self._reread_all_files
+                    and (
+                        files_to_read_again := await self._album_tracks.files_to_read_again(
+                            set() if scan_errors.incomplete else prev_filenames - cur_filenames
+                        )
+                    )
+                ):
+                    await self._drop_stale_album_artist_caches()
+                    total_items += len(files_to_read_again)
+                    async with TaskManager(self.mass, concurrency) as tm:
+                        for item in files_to_read_again:
+                            await tm.create_task_with_limit(_process(item, item.checksum))
             await self._refresh_changed_artists()
         finally:
             self._album_tracks.end_sync()

@@ -8,6 +8,7 @@ what the tags say always wins, a gap is only filled when the album's own files a
 from __future__ import annotations
 
 import asyncio
+import os
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final
@@ -45,13 +46,17 @@ class TrackSummary:
     disc: int | None
     track: int | None
     compilation: bool
+    has_album_artist: bool
+    # the folder of the file, which tells the discs of an album apart without disc tags
+    folder: str
 
     @classmethod
-    def from_tags(cls, tags: AudioTags) -> TrackSummary:
+    def from_tags(cls, tags: AudioTags, folder: str) -> TrackSummary:
         """
         Return the summary of the given tags.
 
         :param tags: The tags of the file.
+        :param folder: The relative path of the folder of the file.
         """
         artists = tags.artists
         return cls(
@@ -61,6 +66,8 @@ class TrackSummary:
             disc=tags.disc,
             track=tags.track,
             compilation=tags.is_compilation,
+            has_album_artist=bool(tags.album_artists),
+            folder=folder,
         )
 
     @property
@@ -141,11 +148,16 @@ class AlbumTracks:
         self._provider = provider
         # a folder is read within the number of files the source reads at once
         self._read_limit = asyncio.Semaphore(provider._SYNC_CONCURRENCY)
-        # sync only: the files the sync still processes, the reads shared with their
-        # processing and the folders already read
+        # sync only: the files the sync processes and those it still processes, the reads
+        # shared with their processing and the folders already read
+        self._synced: frozenset[str] = frozenset()
         self._pending: set[str] = set()
         self._reads: dict[str, asyncio.Task[AudioTags]] | None = None
         self._folders: OrderedDict[str, asyncio.Task[_Folder]] = OrderedDict()
+        # sync only: the albums the processed files of a folder name now, and the cache entry
+        # of a folder as it was before the sync read the folder
+        self._albums_now: dict[str, set[str]] = {}
+        self._before: dict[str, dict[str, object]] = {}
 
     def start_sync(self, pending: set[str]) -> None:
         """
@@ -153,6 +165,7 @@ class AlbumTracks:
 
         :param pending: The relative paths of the audio files the sync processes.
         """
+        self._synced = frozenset(pending)
         self._pending = pending
         self._reads = {}
         self._folders.clear()
@@ -161,9 +174,12 @@ class AlbumTracks:
         """Drop what the sync kept in memory."""
         for task in (*(self._reads or {}).values(), *self._folders.values()):
             task.cancel()
+        self._synced = frozenset()
         self._pending = set()
         self._reads = None
         self._folders.clear()
+        self._albums_now.clear()
+        self._before.clear()
 
     async def read_tags(self, item: FileSystemItem) -> AudioTags:
         """
@@ -173,12 +189,16 @@ class AlbumTracks:
         """
         if self._reads is None:
             return await self._provider._parse_tags(item)
-        if task := self._reads.get(item.relative_path):
-            return await task
-        task = asyncio.create_task(self._provider._parse_tags(item))
-        if item.relative_path in self._pending and len(self._reads) < MAX_TAGS_READ_AHEAD:
-            self._reads[item.relative_path] = task
-        return await task
+        if not (task := self._reads.get(item.relative_path)):
+            task = asyncio.create_task(self._provider._parse_tags(item))
+            if item.relative_path in self._pending and len(self._reads) < MAX_TAGS_READ_AHEAD:
+                self._reads[item.relative_path] = task
+        tags = await task
+        if item.relative_path in self._synced:
+            albums = self._albums_now.setdefault(item.relative_parent_path, set())
+            if tags.album:
+                albums.add(album_key(tags.album))
+        return tags
 
     def processed(self, path: str) -> None:
         """
@@ -201,7 +221,7 @@ class AlbumTracks:
         :param folder: The album folder, or the folder of the file when no album folder is known.
         :param include_subfolders: Count the files in the subfolders (discs) of the folder too.
         """
-        track = TrackSummary.from_tags(tags)
+        track = TrackSummary.from_tags(tags, os.path.dirname(track_path))
         key = track.album_key
         album_tracks = {
             path: summary
@@ -210,6 +230,45 @@ class AlbumTracks:
         }
         album_tracks[track_path] = track
         return choose_album_artist(track, album_tracks.values())
+
+    async def files_to_read_again(self, removed: set[str]) -> list[FileSystemItem]:
+        """
+        Return the files whose album artist may change with the files this sync processed.
+
+        These are the files without an album artist tag in the folder of an added, changed or
+        removed file, that name the album that file named before or names now. Only a folder
+        read for its album before holds such files.
+
+        :param removed: The relative paths of the audio files this sync found removed.
+        """
+        files: list[FileSystemItem] = []
+        folders = self._albums_now.keys() | {os.path.dirname(path) for path in removed}
+        for folder in folders:
+            await asyncio.sleep(0)
+            if folder in self._before:
+                stored = self._before[folder]
+            else:
+                stored = await self._cached_entry(folder)
+            prefix = f"{folder}/" if folder else ""
+            summaries = {
+                prefix + filename: summary
+                for filename, entry in stored.items()
+                if (summary := _from_cache(entry, folder)) is not None
+            }
+            touched = {path for path in summaries if path in self._synced or path in removed}
+            albums = self._albums_now.get(folder, set()) | {
+                key for path in touched if (key := summaries[path].album_key)
+            }
+            if paths := {
+                path
+                for path, summary in summaries.items()
+                if not summary.has_album_artist
+                and summary.album_key in albums
+                and path not in touched
+            }:
+                read_folder = await self._folder(folder)
+                files.extend(read_folder.files[path] for path in paths if path in read_folder.files)
+        return files
 
     async def _summaries(self, folder: str, include_subfolders: bool) -> dict[str, TrackSummary]:
         """Return the summaries of the audio files of a folder, and of its subfolders if asked."""
@@ -237,17 +296,10 @@ class AlbumTracks:
     async def _read_folder(self, folder: str) -> _Folder:
         """Read the summaries of the audio files of a folder, from the cache where it can."""
         provider = self._provider
-        # the checksum per file keeps the entry valid, also for a forced refresh
-        stored = await provider.cache.get(
-            folder,
-            provider=provider.instance_id,
-            category=CACHE_CATEGORY_TRACK_SUMMARIES,
-            allow_bypass=False,
-        )
-        if not isinstance(stored, dict):
-            stored = {}
+        stored = await self._cached_entry(folder)
         result = _Folder()
         to_read: list[FileSystemItem] = []
+        has_unsynced_files = False
         for item in await provider._scandir(folder):
             await asyncio.sleep(0)
             if item.is_dir:
@@ -255,16 +307,25 @@ class AlbumTracks:
                 continue
             if item.ext not in TRACK_EXTENSIONS:
                 continue
+            has_unsynced_files = has_unsynced_files or item.relative_path not in self._synced
             entry = stored.get(item.filename)
-            if (summary := _from_cache(entry, item.checksum)) is not None:
+            # an entry starts with the checksum of the file it was read from
+            if (
+                isinstance(entry, list)
+                and entry[:1] == [item.checksum]
+                and (summary := _from_cache(entry, folder)) is not None
+            ):
                 result.add(item, summary)
             else:
                 to_read.append(item)
+        if self._reads is not None:
+            # only a folder with files this sync does not process can have files to read again
+            self._before.setdefault(folder, stored if has_unsynced_files else {})
         if to_read:
             await asyncio.gather(*(self._read_into(item, result) for item in to_read))
         if to_read or len(result.entries) != len(stored):
             await provider.cache.set(
-                folder,
+                _cache_key(folder),
                 result.entries,
                 expiration=TRACK_SUMMARIES_CACHE_EXPIRATION,
                 provider=provider.instance_id,
@@ -283,15 +344,28 @@ class AlbumTracks:
                     "Skipping %s for its album: %s", item.relative_path, err
                 )
                 return
-        result.add(item, TrackSummary.from_tags(tags))
+        result.add(item, TrackSummary.from_tags(tags, item.relative_parent_path))
+
+    async def _cached_entry(self, folder: str) -> dict[str, object]:
+        """Return the cache entry of a folder, empty when there is none."""
+        provider = self._provider
+        # the checksum per file keeps the entry valid, also for a forced refresh
+        stored = await provider.cache.get(
+            _cache_key(folder),
+            provider=provider.instance_id,
+            category=CACHE_CATEGORY_TRACK_SUMMARIES,
+            allow_bypass=False,
+        )
+        return stored if isinstance(stored, dict) else {}
 
 
 @dataclass(slots=True)
 class _Folder:
     """The audio files of a folder that were read, and its subfolders."""
 
-    # summary per relative path
+    # summary and file per relative path
     tracks: dict[str, TrackSummary] = field(default_factory=dict)
+    files: dict[str, FileSystemItem] = field(default_factory=dict)
     # cache entry per filename
     entries: dict[str, list[object]] = field(default_factory=dict)
     subfolders: list[str] = field(default_factory=list)
@@ -299,6 +373,7 @@ class _Folder:
     def add(self, item: FileSystemItem, summary: TrackSummary) -> None:
         """Add the summary of an audio file of the folder."""
         self.tracks[item.relative_path] = summary
+        self.files[item.relative_path] = item
         self.entries[item.filename] = [
             item.checksum,
             summary.album,
@@ -306,21 +381,29 @@ class _Folder:
             summary.disc,
             summary.track,
             summary.compilation,
+            summary.has_album_artist,
         ]
 
 
-def _from_cache(entry: object, checksum: str | None) -> TrackSummary | None:
-    """Return the summary of a cache entry, or None when it is missing, outdated or unreadable."""
-    if not isinstance(entry, list) or len(entry) != 6 or entry[0] != checksum:
+def _from_cache(entry: object, folder: str) -> TrackSummary | None:
+    """Return the summary of a cache entry of a file in a folder, or None when unreadable."""
+    if not isinstance(entry, list) or len(entry) != 7:
         return None
-    _, album, main_artist, disc, track, compilation = entry
+    _, album, main_artist, disc, track, compilation, has_album_artist = entry
     return TrackSummary(
         album=album if isinstance(album, str) else None,
         main_artist=main_artist if isinstance(main_artist, str) else None,
         disc=disc if isinstance(disc, int) else None,
         track=track if isinstance(track, int) else None,
         compilation=compilation is True,
+        has_album_artist=has_album_artist is True,
+        folder=folder,
     )
+
+
+def _cache_key(folder: str) -> str:
+    """Return the cache key of a folder, which for the root folder is not empty."""
+    return folder or "."
 
 
 def _various_artists(reason: str) -> AlbumArtistChoice:
@@ -330,11 +413,13 @@ def _various_artists(reason: str) -> AlbumArtistChoice:
 
 def _artists_share_a_position(album_tracks: list[TrackSummary]) -> bool:
     """Return whether tracks of different artists hold the same disc and track number."""
-    artist_at: dict[tuple[int, int], str] = {}
+    artist_at: dict[tuple[int | str, int], str] = {}
     for item in album_tracks:
         if not item.track or not item.main_artist:
             continue
-        other = artist_at.setdefault((item.disc or 1, item.track), item.main_artist)
+        # without a disc tag, a disc is told apart by its own folder
+        disc = item.disc if item.disc is not None else item.folder
+        other = artist_at.setdefault((disc, item.track), item.main_artist)
         # two files of one artist at a position are copies of one track
         if not (_names_artist(item.main_artist, other) or _names_artist(other, item.main_artist)):
             return True

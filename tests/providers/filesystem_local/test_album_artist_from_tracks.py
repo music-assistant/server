@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, patch
@@ -45,6 +46,29 @@ class Library:
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_bytes(b"dummy audio")
         self.tags[str(file)] = tags
+
+    def change(self, path: str, **tags: str) -> None:
+        """
+        Give a file other tags, as a change on disk.
+
+        :param path: The path of the file in the folder of the source.
+        :param tags: The new tags of the file.
+        """
+        file = self.root / path
+        self.tags[str(file)] = tags
+        # the checksum of a file is its modification time in seconds
+        modified = file.stat().st_mtime + 10
+        os.utime(file, (modified, modified))
+
+    def remove(self, path: str) -> None:
+        """
+        Remove a file.
+
+        :param path: The path of the file in the folder of the source.
+        """
+        file = self.root / path
+        file.unlink()
+        del self.tags[str(file)]
 
     async def parse(self, path: str, _size: int | None = None, **_kwargs: Any) -> AudioTags:
         """
@@ -121,7 +145,7 @@ async def _albums(mass: MusicAssistant) -> dict[str, list[str]]:
     """
     return {
         f"{album.name} / {', '.join(artist.name for artist in album.artists)}": sorted(
-            track.name for track in await mass.music.albums.tracks(album.item_id, "library")
+            track.name for track in await mass.music.albums.get_library_album_tracks(album.item_id)
         )
         for album in await mass.music.albums.library_items()
     }
@@ -230,6 +254,35 @@ async def test_disc_folders_count_as_one_album(mass: MusicAssistant, library: Li
     assert await _albums(mass) == {"Hits / Various Artists": ["1-1", "1-2", "2-1", "2-2"]}
 
 
+async def test_disc_folders_without_disc_tags_count_as_one_album(
+    mass: MusicAssistant, library: Library
+) -> None:
+    """Without disc tags, the disc folders of a compilation still make one album."""
+    for disc, artist in ((1, "ABBA"), (2, "Queen")):
+        for number in (1, 2):
+            library.add(
+                f"Hits/CD{disc}/{disc}-{number}.mp3", artist=artist, album="Hits", track=str(number)
+            )
+    provider = await _load_provider(mass, library)
+
+    await _sync(provider, library)
+
+    assert await _albums(mass) == {"Hits / Various Artists": ["1-1", "1-2", "2-1", "2-2"]}
+
+
+async def test_files_in_the_root_folder_get_their_artist(
+    mass: MusicAssistant, library: Library
+) -> None:
+    """Files directly in the folder of the source are an album like any other."""
+    for number in (1, 2):
+        library.add(f"{number}.mp3", artist="Queen", album="Hits", track=str(number))
+    provider = await _load_provider(mass, library)
+
+    await _sync(provider, library)
+
+    assert await _albums(mass) == {"Hits / Queen": ["1", "2"]}
+
+
 async def test_each_file_is_read_once(mass: MusicAssistant, library: Library) -> None:
     """A sync reads the tags of every file once, also when they decide another file's album."""
     for number in range(1, 41):
@@ -239,8 +292,9 @@ async def test_each_file_is_read_once(mass: MusicAssistant, library: Library) ->
     read = await _sync(provider, library)
     assert read == sorted(f"{number:02}.mp3" for number in range(1, 41))
 
+    # the added file and the files of its album, each once
     library.add("Downloads/41.mp3", artist="Artist 1", album="Mix")
-    assert await _sync(provider, library) == ["41.mp3"]
+    assert await _sync(provider, library) == sorted(f"{number:02}.mp3" for number in range(1, 42))
     assert list(await _albums(mass)) == ["Mix / Various Artists"]
 
 
@@ -300,3 +354,131 @@ async def test_a_source_that_built_albums_another_way_reads_all_files_again(
     assert await _sync(provider, library) == ["1.mp3", "1.mp3"]
 
     assert await _sync(provider, library) == []
+
+
+async def _flat_album(mass: MusicAssistant, library: Library) -> LocalFileSystemProvider:
+    """
+    Sync a flat folder with an album of Queen and a stray track of ABBA in it.
+
+    :param mass: The server to load the source on.
+    :param library: The folder of the source.
+    """
+    for number in (1, 2, 3):
+        library.add(f"Downloads/{number}.mp3", artist="Queen", album="Hits", track=str(number))
+    library.add("Downloads/stray.mp3", artist="ABBA", album="Hits", track="4")
+    provider = await _load_provider(mass, library)
+    await _sync(provider, library)
+    assert await _albums(mass) == {"Hits / Various Artists": ["1", "2", "3", "stray"]}
+    return provider
+
+
+async def test_an_added_track_of_another_artist_takes_the_album_along(
+    mass: MusicAssistant, library: Library
+) -> None:
+    """A track of another artist added to an album makes the whole album a compilation."""
+    for number in (1, 2, 3):
+        library.add(f"Downloads/{number}.mp3", artist="Queen", album="Hits", track=str(number))
+    provider = await _load_provider(mass, library)
+    await _sync(provider, library)
+    assert await _albums(mass) == {"Hits / Queen": ["1", "2", "3"]}
+
+    library.add("Downloads/4.mp3", artist="ABBA", album="Hits", track="4")
+    assert await _sync(provider, library) == ["1.mp3", "2.mp3", "3.mp3", "4.mp3"]
+
+    assert await _albums(mass) == {"Hits / Various Artists": ["1", "2", "3", "4"]}
+
+
+async def test_a_compilation_that_arrives_file_by_file_ends_up_whole(
+    mass: MusicAssistant, library: Library
+) -> None:
+    """The first file of a compilation does not keep the album under its own artist."""
+    library.add("Downloads/1.mp3", artist="ABBA", album="Hits", track="1")
+    provider = await _load_provider(mass, library)
+    await _sync(provider, library)
+    assert await _albums(mass) == {"Hits / ABBA": ["1"]}
+
+    library.add("Downloads/2.mp3", artist="Queen", album="Hits", track="2")
+    library.add("Downloads/3.mp3", artist="Slade", album="Hits", track="3")
+    await _sync(provider, library)
+
+    assert await _albums(mass) == {"Hits / Various Artists": ["1", "2", "3"]}
+
+
+async def test_removing_a_stray_track_gives_the_album_its_artist(
+    mass: MusicAssistant, library: Library
+) -> None:
+    """Without the one track of another artist, the album goes to its own artist."""
+    provider = await _flat_album(mass, library)
+
+    library.remove("Downloads/stray.mp3")
+    await _sync(provider, library)
+
+    assert await _albums(mass) == {"Hits / Queen": ["1", "2", "3"]}
+    assert not await mass.music.artists.library_items(search="Various Artists")
+
+
+async def test_correcting_a_stray_track_gives_the_album_its_artist(
+    mass: MusicAssistant, library: Library
+) -> None:
+    """A track whose artist is corrected to that of the album gives the album its artist."""
+    provider = await _flat_album(mass, library)
+
+    library.change("Downloads/stray.mp3", artist="Queen", album="Hits", track="4")
+    await _sync(provider, library)
+
+    assert await _albums(mass) == {"Hits / Queen": ["1", "2", "3", "stray"]}
+    assert not await mass.music.artists.library_items(search="Various Artists")
+
+
+async def test_an_album_folder_becomes_a_compilation_with_a_track_of_another_artist(
+    mass: MusicAssistant, library: Library
+) -> None:
+    """The one album of an album folder gets Various Artists when a track of another is added."""
+    for number in (1, 2):
+        library.add(f"Hits/{number}.mp3", artist="Queen", album="Hits", track=str(number))
+    provider = await _load_provider(mass, library)
+    await _sync(provider, library)
+    assert await _albums(mass) == {"Hits / Queen": ["1", "2"]}
+
+    library.add("Hits/3.mp3", artist="ABBA", album="Hits", track="3")
+    await _sync(provider, library)
+
+    assert await _albums(mass) == {"Hits / Various Artists": ["1", "2", "3"]}
+
+
+async def test_an_added_file_of_a_tagged_folder_is_read_alone(
+    mass: MusicAssistant, library: Library
+) -> None:
+    """A folder whose files all have an album artist tag reads only the added file."""
+    for number in (1, 2):
+        library.add(f"Hits/{number}.mp3", artist="Queen", album="Hits", albumartist="Queen")
+    provider = await _load_provider(mass, library)
+    await _sync(provider, library)
+
+    library.add("Hits/3.mp3", artist="ABBA", album="Hits", albumartist="Queen")
+
+    assert await _sync(provider, library) == ["3.mp3"]
+
+
+async def test_an_added_file_reads_only_the_files_of_its_own_album_again(
+    mass: MusicAssistant, library: Library
+) -> None:
+    """In a folder of several albums, only the untagged files of the changed album are read."""
+    for album in range(1, 6):
+        for number in (1, 2, 3):
+            library.add(
+                f"Downloads/{album}-{number}.mp3",
+                artist=f"Artist {album}",
+                album=f"Album {album}",
+                track=str(number),
+            )
+    library.add(
+        "Downloads/2-tagged.mp3", artist="Artist 2", album="Album 2", albumartist="Artist 2"
+    )
+    provider = await _load_provider(mass, library)
+    await _sync(provider, library)
+
+    library.add("Downloads/2-4.mp3", artist="Stray", album="Album 2", track="4")
+
+    assert await _sync(provider, library) == ["2-1.mp3", "2-2.mp3", "2-3.mp3", "2-4.mp3"]
+    assert "Album 2 / Various Artists" in await _albums(mass)
