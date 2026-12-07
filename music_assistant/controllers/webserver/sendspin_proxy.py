@@ -107,7 +107,9 @@ class SendspinProxyHandler:
         try:
             internal_ws = None
             for attempt in range(5):
-                if (sendspin_url := self.webserver.internal_sendspin_url) is not None:
+                if (
+                    sendspin_url := self.webserver.internal_sendspin_url_for_user(user)
+                ) is not None:
                     try:
                         internal_ws = await self.mass.http_session.ws_connect(sendspin_url)
                         break
