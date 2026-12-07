@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+from functools import partial
 from typing import TYPE_CHECKING
 
 from music_assistant_models.enums import PlaybackState
@@ -332,12 +333,12 @@ class QueueStreamRequests:
                 queue_id,
                 FLOW_STREAM_MAX_LEAD_OUT_SECONDS,
             )
-            for _ in range(FLOW_STREAM_MAX_LEAD_OUT_SECONDS):
-                if request.transport is None or self.mass.player_queues.flow_stream_played_out(
-                    queue_id, session_id, protocol
-                ):
-                    break
-                await asyncio.sleep(1)
+            await self._hold_until_played_out(
+                request,
+                partial(
+                    self.mass.player_queues.flow_stream_played_out, queue_id, session_id, protocol
+                ),
+            )
         # aiohttp derives keep-alive from the request, so the 'Connection: close' we
         # advertise is relayed to the player but never applied to the response itself.
         # Without this the player is left waiting on a stream that already ended.
@@ -362,13 +363,26 @@ class QueueStreamRequests:
         :param session_id: Stream session this response was opened for.
         :param protocol: The output protocol that requested the stream.
         """
+        await self._hold_until_played_out(
+            request, partial(self._item_played_out, queue_data, queue_item, session_id, protocol)
+        )
+        resp.force_close()
+
+    async def _hold_until_played_out(
+        self, request: web.Request, played_out: Callable[[], bool]
+    ) -> None:
+        """
+        Wait until the player played out the audio of a fully written stream, or hung up.
+
+        Gives up after `FLOW_STREAM_MAX_LEAD_OUT_SECONDS`.
+
+        :param request: The request of the player.
+        :param played_out: Returns whether the player is done with the audio of the stream.
+        """
         for _ in range(FLOW_STREAM_MAX_LEAD_OUT_SECONDS):
-            if request.transport is None or self._item_played_out(
-                queue_data, queue_item, session_id, protocol
-            ):
+            if request.transport is None or played_out():
                 break
             await asyncio.sleep(1)
-        resp.force_close()
 
     def _item_played_out(
         self,
