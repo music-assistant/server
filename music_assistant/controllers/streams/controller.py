@@ -212,36 +212,6 @@ _HLS_PART_PATTERN = (
 )
 
 
-def _volume_normalization_preference_options() -> list[ConfigValueOption]:
-    """Return the normalization modes that can be picked as a preference."""
-    return [
-        ConfigValueOption(mode.value)
-        for mode in VolumeNormalizationMode
-        if mode not in OUTCOME_ONLY_NORMALIZATION_MODES
-    ]
-
-
-def _get_publish_addresses(
-    bind_ip: str, configured_publish_ip: str | None, publish_candidates: tuple[str, ...]
-) -> list[str]:
-    """
-    Return the addresses this host publishes on, best candidate first.
-
-    :param bind_ip: The configured bind IP (a wildcard means all interfaces).
-    :param configured_publish_ip: The explicitly configured publish IP, or None when auto.
-    :param publish_candidates: Host addresses reachable from the local network, ranked.
-    """
-    if configured_publish_ip:
-        # an explicitly configured address is the authoritative answer
-        return [configured_publish_ip]
-    if bind_ip and bind_ip not in WILDCARD_BIND_IPS:
-        # only one interface is served, so no other address can be reached
-        return [bind_ip]
-    # auto-detected: keep the whole ranked list - publish_ip takes the best of them and
-    # the network fingerprint watches all of them to spot an interface change
-    return list(publish_candidates)
-
-
 def _log_not_found(
     handler: Callable[[StreamsController, web.Request], Coroutine[Any, Any, web.StreamResponse]],
 ) -> Callable[[StreamsController, web.Request], Coroutine[Any, Any, web.StreamResponse]]:
@@ -3635,6 +3605,36 @@ def _icy_metadata_block(
     while len(metadata) % 16 != 0:
         metadata += b"\x00"
     return chr(len(metadata) // 16).encode() + metadata
+
+
+def _volume_normalization_preference_options() -> list[ConfigValueOption]:
+    """Return the normalization modes that can be picked as a preference."""
+    return [
+        ConfigValueOption(mode.value)
+        for mode in VolumeNormalizationMode
+        if mode not in OUTCOME_ONLY_NORMALIZATION_MODES
+    ]
+
+
+def _get_publish_addresses(
+    bind_ip: str, configured_publish_ip: str | None, publish_candidates: tuple[str, ...]
+) -> list[str]:
+    """
+    Return the addresses this host publishes on, best candidate first.
+
+    :param bind_ip: The configured bind IP (a wildcard means all interfaces).
+    :param configured_publish_ip: The explicitly configured publish IP, or None when auto.
+    :param publish_candidates: Host addresses reachable from the local network, ranked.
+    """
+    if configured_publish_ip:
+        # an explicitly configured address is the authoritative answer
+        return [configured_publish_ip]
+    if bind_ip and bind_ip not in WILDCARD_BIND_IPS:
+        # only one interface is served, so no other address can be reached
+        return [bind_ip]
+    # auto-detected: keep the whole ranked list - publish_ip takes the best of them and
+    # the network fingerprint watches all of them to spot an interface change
+    return list(publish_candidates)
 
 
 def _same_ip_family(ip: str, other_ip: str) -> bool:
