@@ -400,7 +400,9 @@ async def test_a_track_without_a_length_to_declare_goes_out_as_an_event_stream(
     assert _segments_listed(last) == [f"{index}.m4s" for index in range(8)]
     assert last.endswith("#EXTINF:2.000000,\n7.m4s\n#EXT-X-ENDLIST\n")
     assert rig.pacing == [(PacingProfile.BUFFERED, 12)]
-    rig.ctrl._mark_served_to_end.assert_called_once_with(QUEUE_ID, SESSION_ID, ITEM_ID)
+    rig.ctrl._queue_stream_requests.mark_served_to_end.assert_called_once_with(
+        QUEUE_ID, SESSION_ID, ITEM_ID
+    )
     assert rig.ctrl._item_delivery.delivery_choice(QUEUE_ID, ITEM_ID) == Delivery.STREAM
     # the player got the end: a request for the playlist after it is another play
     answered_body(await _fetch_item(rig, "index.m3u8"))

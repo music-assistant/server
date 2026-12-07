@@ -1021,9 +1021,7 @@ class SonosPlayer(PlayerProtocol):
             # current stream connection is still open, and a response blocked in a
             # write never notices on its own that its session is gone
             if media.source_id and media.queue_session_id:
-                self.mass.streams.close_superseded_item_streams(
-                    media.source_id, media.queue_session_id
-                )
+                self.mass.streams.close_superseded_streams(media.source_id, media.queue_session_id)
             if woken:
                 await self._ensure_playing_after_wake()
             return
@@ -3061,11 +3059,11 @@ class SonosPlayer(PlayerProtocol):
         if media.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE):
             self._stream_url_offset, self._stream_url_last_position = 0.0, None
         self._bind_loaded_stream(media)
-        # same post-success sweep as the cloud-queue branch: a forced-flow queue
-        # (overlay) streams through here and its replaced session's response must
+        # same post-success sweep as the cloud-queue branch: a queue in flow mode
+        # streams through here and its replaced session's response must
         # die now that the speaker accepted the new stream
         if media.source_id and media.queue_session_id:
-            self.mass.streams.close_superseded_item_streams(media.source_id, media.queue_session_id)
+            self.mass.streams.close_superseded_streams(media.source_id, media.queue_session_id)
 
     async def _player_media_for_speaker(
         self, queue_item: QueueItem, queue_index: int

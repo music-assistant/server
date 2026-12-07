@@ -17,6 +17,7 @@ from aiohttp import web
 from music_assistant_models.errors import AudioError
 
 from music_assistant.controllers.streams import controller as controller_mod
+from music_assistant.controllers.streams.queue_stream_requests import QueueStreamRequests
 from tests.controllers.streams.route_rig import (
     FakeStreamResponse,
     OutputPlanRequested,
@@ -46,7 +47,7 @@ def _reconnect(
     :param method: HTTP method of the request.
     """
     controller, request, _ = native_handler_stopping_at_output_plan(monkeypatch)
-    controller._flow_bytes_sent = {"protocol-1": sent}
+    controller._queue_stream_requests._flow_bytes_sent = {"protocol-1": sent}
     request.method = method
     request.path = path
     if range_start is not None:
@@ -114,7 +115,7 @@ async def test_a_flow_stream_the_player_never_got_is_served(
 ) -> None:
     """A player without a flow stream before gets a new one, whatever it asks for."""
     controller, request = _reconnect(monkeypatch, range_start=1000)
-    controller._flow_bytes_sent = {}
+    controller._queue_stream_requests._flow_bytes_sent = {}
 
     with pytest.raises(OutputPlanRequested):
         await controller.serve_queue_flow_stream(request)
@@ -172,7 +173,7 @@ async def test_a_flow_stream_records_every_byte_it_sends_its_player(
 
     total = sum(len(chunk) for chunk in written)
     assert total > 300_000
-    assert controller._flow_bytes_sent == {"player-1": (request.path, total)}
+    assert controller._queue_stream_requests._flow_bytes_sent == {"player-1": (request.path, total)}
 
 
 @pytest.mark.parametrize(
@@ -192,6 +193,7 @@ def test_a_lost_stream_url_restarts_the_queue_of_its_flow_session(
     """A player's report of a lost flow stream URL restarts the session in that URL."""
     controller = MagicMock()
     controller.base_url = "http://192.168.1.10:8097"
+    controller._queue_stream_requests = QueueStreamRequests(controller)
     restart = controller.mass.player_queues.restart_lost_flow_stream
     restart.return_value = True
 

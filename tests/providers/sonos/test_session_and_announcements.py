@@ -178,7 +178,7 @@ async def test_a_session_evicted_while_our_queue_loads_releases_it() -> None:
     assert player.cloud_queue_id is None
     assert player._evicted_cloud_queue is not None
     assert player._evicted_cloud_queue[0] == "new_queue"
-    close_stale = cast("MagicMock", player.mass).streams.close_superseded_item_streams
+    close_stale = cast("MagicMock", player.mass).streams.close_superseded_streams
     close_stale.assert_not_called()
 
 

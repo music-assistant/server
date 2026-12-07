@@ -88,4 +88,4 @@ async def test_a_url_that_names_what_is_gone_is_refused_with_why(
         "Refusing %s request to %s: %s", "GET", path, REASONS[named]
     )
     assert rig.ctrl.audio.method_calls == []
-    assert rig.ctrl._open_item_streams == {}
+    assert rig.ctrl._queue_stream_requests._open_streams == {}
