@@ -1363,6 +1363,18 @@ class StreamsController(CoreController):
                             await resp.write(chunk)
                         except BrokenPipeError, ConnectionResetError, ConnectionError:
                             break
+            except AudioError as err:
+                # the response is already being written: raising answers one that is
+                # long gone, which aiohttp logs as an unhandled traceback
+                self.logger.error(
+                    "Error streaming %s to %s: %s",
+                    session.source.name,
+                    player.display_name,
+                    _root_cause(err),
+                )
+                # aiohttp relays the 'Connection: close' we advertise without applying it -
+                # so the player waits out a stream that already ended
+                resp.force_close()
             finally:
                 self._active_output_streams -= 1
             return resp
@@ -2766,13 +2778,13 @@ class StreamsController(CoreController):
             # with ICY framing the write loop counts bytes towards the metadata interval
             chunk_size=ICY_WRITE_SIZE if icy else None,
         )
-        client_disconnected = await self._write_flow_stream(
+        cut_off = await self._write_flow_stream(
             request, resp, queue, player, queue_data, icy, audio_bytes
         )
 
         if not self.mass.player_queues.flow_stream_finished(queue_id):
             self._watch_lost_stream(request, queue_data, session_id, player)
-        return resp, not client_disconnected and player.requires_content_length
+        return resp, not cut_off and player.requires_content_length
 
     async def _write_flow_stream(
         self,
@@ -2794,7 +2806,8 @@ class StreamsController(CoreController):
         :param queue_data: The record of the queue, which tells whether its session still plays.
         :param icy: Frames the titles into the stream, if the player asked for them.
         :param audio_bytes: The audio to write.
-        :return: Whether the stream was cut off: the player went away, or the session moved on.
+        :return: Whether the stream was cut off: the player went away, the session moved on,
+            or the audio failed.
         """
         queue_id = request.match_info["queue_id"]
         player_id = request.match_info["player_id"]
@@ -2811,7 +2824,7 @@ class StreamsController(CoreController):
             self._flow_bytes_sent[player_id] = (request.path, bytes_sent)
             await resp.write(data)
 
-        client_disconnected = False
+        cut_off = False
         # same registry as the single-item route: a forced-flow player (overlay)
         # seeks through the same session rotation and its stale response must be
         # abortable the same way
@@ -2821,7 +2834,7 @@ class StreamsController(CoreController):
             if queue_data.session_id != session_id:
                 # rotated during the setup of the stream: the sweep could not see this
                 # response yet, so it must end itself instead of streaming stale
-                client_disconnected = True
+                cut_off = True
                 await audio_bytes.aclose()
             else:
                 # aclosing guarantees the flow stream (and thus the ffmpeg process chain
@@ -2836,7 +2849,7 @@ class StreamsController(CoreController):
                         except (BrokenPipeError, ConnectionResetError, ConnectionError) as err:
                             # a superseded response is aborted under us and this is
                             # its normal end
-                            client_disconnected = True
+                            cut_off = True
                             if queue_data.session_id == session_id and not (
                                 player.player and player.player.stop_called
                             ):
@@ -2849,10 +2862,23 @@ class StreamsController(CoreController):
                                     bytes_sent,
                                 )
                             break
+        except AudioError as err:
+            # the response is already being written: raising answers one that is
+            # long gone, which aiohttp logs as an unhandled traceback
+            cut_off = True
+            self.logger.error(
+                "Error streaming the flow stream of %s to %s: %s",
+                queue.display_name,
+                player.display_name,
+                _root_cause(err),
+            )
+            # aiohttp relays the 'Connection: close' we advertise without applying it -
+            # so the player waits out a stream that already ended
+            resp.force_close()
         finally:
             self._active_output_streams -= 1
             self._unregister_open_stream(queue_id, stream_entry)
-        return client_disconnected
+        return cut_off
 
     async def _serve_file(
         self,

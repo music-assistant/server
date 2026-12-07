@@ -886,3 +886,40 @@ async def test_a_stream_without_audio_ends_once_a_newer_request_takes_the_source
         "Ending stream for %s: a newer request took the source over", session.source.name
     )
     assert teardown == ["read cancelled", "source closed", "source released"]
+
+
+async def test_a_stream_whose_encode_fails_is_closed_and_releases_the_source() -> None:
+    """The failure is logged once and the connection closed, before the source is released."""
+    session = _session()
+    session.streamdetails = MagicMock()
+    ctrl, provider, player, _store = _controller(session)
+    player.display_name = "Kitchen"
+    teardown: list[str] = []
+    response = MagicMock(write=AsyncMock())
+    response.force_close = MagicMock(side_effect=lambda: teardown.append("response closed"))
+
+    async def failing_encode() -> AsyncGenerator[bytes]:
+        try:
+            yield b"audio"
+            raise AudioError("Error while feeding audio to FFmpeg") from AudioError(
+                "encoder exited"
+            )
+        finally:
+            teardown.append("encode closed")
+
+    ctrl._prepare_audio_source_stream = AsyncMock(
+        side_effect=lambda **_kwargs: (response, failing_encode())
+    )
+    provider.on_source_unselected = AsyncMock(
+        side_effect=lambda *_args: teardown.append("source released")
+    )
+
+    resp = await ctrl.serve_audio_source_stream(_request(session_id=session.playback_session_id))
+
+    assert resp is response
+    response.write.assert_awaited_once_with(b"audio")
+    ctrl.logger.error.assert_called_once()
+    assert ctrl.logger.error.call_args.args[1:3] == (session.source.name, "Kitchen")
+    assert str(ctrl.logger.error.call_args.args[3]) == "encoder exited"
+    assert teardown == ["encode closed", "response closed", "source released"]
+    assert ctrl._active_output_streams == 0

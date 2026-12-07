@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp import web
+from music_assistant_models.errors import AudioError
 
 from music_assistant.controllers.streams import controller as controller_mod
 from tests.controllers.streams.route_rig import (
@@ -219,6 +220,42 @@ async def test_a_lost_flow_stream_is_found_again_after_its_response_ended(
         yield b"a" * 50_000
 
     monkeypatch.setattr(controller_mod, "get_ffmpeg_stream", _encoded_audio)
+    monkeypatch.setattr(
+        controller_mod,
+        "web",
+        SimpleNamespace(
+            StreamResponse=FakeStreamResponse,
+            HTTPNotFound=web.HTTPNotFound,
+            HTTPRequestRangeNotSatisfiable=web.HTTPRequestRangeNotSatisfiable,
+        ),
+    )
+    await controller.serve_queue_flow_stream(request)
+    controller.mass.player_queues.restart_lost_flow_stream.return_value = True
+    request.headers = {"Range": "bytes=50000-"}
+    request.http_range = slice(50_000, None)
+    controller.audio.select_flow_pcm_format = AsyncMock()
+
+    with pytest.raises(web.HTTPRequestRangeNotSatisfiable):
+        await controller.serve_queue_flow_stream(request)
+
+    controller.mass.player_queues.restart_lost_flow_stream.assert_called_once_with(
+        "queue-1", "session-1"
+    )
+    controller.audio.select_flow_pcm_format.assert_not_awaited()
+
+
+async def test_a_continuation_of_a_flow_stream_whose_encode_failed_restarts_the_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player that asks to continue the stream that failed under it gets the restart."""
+    controller, request, _ = flow_handler_stopping_at_encode(monkeypatch, is_realtime=False)
+    request.path = "/flow/session-1/queue-1/item-1/player-1.flac"
+
+    async def _failing_encode(**_kwargs: Any) -> Any:
+        yield b"a" * 50_000
+        raise AudioError("Error while feeding audio to FFmpeg")
+
+    monkeypatch.setattr(controller_mod, "get_ffmpeg_stream", _failing_encode)
     monkeypatch.setattr(
         controller_mod,
         "web",
