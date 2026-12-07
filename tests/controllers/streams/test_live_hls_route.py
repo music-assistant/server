@@ -10,6 +10,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType, PlayerFeature
+from music_assistant_models.errors import AudioError
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.controllers.streams import live_hls_stream
@@ -809,6 +810,36 @@ async def test_a_live_source_that_fails_to_open_is_logged(
 
     # a refusal is logged where the source refuses
     assert rig.ctrl.logger.error.called is not refused
+
+
+async def test_a_live_stream_of_an_item_whose_audio_fails_is_logged(live_rig: _LiveRig) -> None:
+    """The log names the item and the player, and the reason at the bottom of the chain."""
+    rig = live_rig
+    streamdetails = rig.rig.queue_item.streamdetails
+    assert streamdetails is not None
+    streamdetails.allow_seek = False
+    cause = AudioError("Spotify would not play spotify:track:aaa")
+
+    async def _failing_source(**_kwargs: Any) -> AsyncGenerator[bytes]:
+        yield b"\x00" * PCM_16.pcm_sample_size
+        raise AudioError("Error while reading the source") from cause
+
+    rig.ctrl.audio.get_queue_item_stream = MagicMock(side_effect=_failing_source)
+
+    answered_body(await _fetch_item(rig, "index.m3u8"))
+    live = rig.live(KeptStreamKey(SESSION_ID, QUEUE_ID, ITEM_ID, 0))
+    async with asyncio.timeout(10):
+        while not live.ended:
+            await asyncio.sleep(0.02)
+
+    logged = rig.ctrl.logger.error.call_args.args
+    assert logged == (
+        "Error streaming QueueItem %s (%s) to %s: %s",
+        rig.rig.queue_item.name,
+        rig.rig.queue_item.uri,
+        rig.rig.player.display_name,
+        cause,
+    )
 
 
 async def test_a_player_that_takes_flac_as_a_stream_too_gets_no_live_hls() -> None:
