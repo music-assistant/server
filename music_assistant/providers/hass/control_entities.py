@@ -233,7 +233,7 @@ class ControlEntitySearch:
                         entity_id=entity_id,
                         name=name,
                         power=capabilities.power,
-                        volume=capabilities.volume,
+                        volume=capabilities.volume or capabilities.volume_step,
                         mute=capabilities.mute,
                     ),
                     search_text="\n".join(

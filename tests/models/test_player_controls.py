@@ -5,10 +5,10 @@ Covers the power_control, volume_control, and mute_control properties
 on the Player model, including:
 - Explicit config values (native, fake, none)
 - Explicit config pointing to a protocol or player control
-- Auto-select without a selection: native -> the active output protocol -> any audio
-  protocol -> none
-- Auto-select with "auto" selected: the active output protocol while it plays -> native ->
-  the idle active output protocol -> any audio protocol -> none
+- Auto-select without selection: native -> active output -> any audio protocol -> none;
+  a native step-only volume control does not fall back to an absolute protocol
+- Auto-select with "auto" selected: active output while it plays -> native ->
+  idle active output -> any audio protocol -> none; native step-only volume is authoritative
 """
 
 from __future__ import annotations
@@ -520,6 +520,19 @@ class TestVolumeControlAutoSelect:
         player = _create_player(mock_mass)
         _link_protocols(player, [_make_protocol_link("proto_vol")])
         assert player._volume_control == "proto_vol"
+
+    def test_auto_prefers_native_step_over_absolute_protocol(self, mock_mass: MagicMock) -> None:
+        """Native step-only volume does not inherit absolute volume from a linked protocol."""
+        _create_protocol(mock_mass, "proto_vol", {PlayerFeature.VOLUME_SET})
+        player = _create_player(mock_mass, features={PlayerFeature.VOLUME_STEP})
+        _link_protocols(player, [_make_protocol_link("proto_vol")], active_protocol_id="proto_vol")
+
+        assert player._volume_control == PLAYER_CONTROL_NONE
+
+        player.set_initialized()
+        player.update_state(signal_event=False)
+        assert PlayerFeature.VOLUME_STEP in player.supported_features
+        assert PlayerFeature.VOLUME_SET not in player.supported_features
 
     def test_auto_returns_none_when_nothing_available(self, mock_mass: MagicMock) -> None:
         """Auto-select returns NONE when nothing supports volume."""

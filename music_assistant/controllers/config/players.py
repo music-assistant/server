@@ -1427,7 +1427,7 @@ class PlayerConfigMixin:
         is_group = player.type == PlayerType.GROUP
         all_controls = self.mass.players.player_controls()
         power_controls = [x for x in all_controls if x.supports_power]
-        volume_controls = [x for x in all_controls if x.supports_volume]
+        volume_controls = [x for x in all_controls if x.supports_volume or x.supports_volume_step]
         mute_controls = [x for x in all_controls if x.supports_mute]
         auto_option = ConfigValueOption(PLAYER_CONTROL_PROTOCOL)
         own_features = player.own_protocol.supported_features if player.own_protocol else set()

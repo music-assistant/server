@@ -1048,6 +1048,7 @@ PROTOCOL_FEATURES: Final[set[PlayerFeature]] = {
     # Player features that may be copied from (inactive) protocol implementations
     PlayerFeature.PLAY_ANNOUNCEMENT,
     PlayerFeature.SET_MEMBERS,
+    PlayerFeature.VOLUME_STEP,
 }
 
 ACTIVE_PROTOCOL_FEATURES: Final[set[PlayerFeature]] = {

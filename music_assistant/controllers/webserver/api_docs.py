@@ -185,7 +185,9 @@ def _get_type_schema(  # noqa: C901, PLR0911, PLR0912, PLR0915
                         "oneOf": [_get_type_schema(arg, definitions) for arg in mit_args],
                     }
                 else:
-                    definitions["MediaItemType"] = _get_type_schema(media_item_type, definitions)
+                    definitions["MediaItemType"] = _get_type_schema(  # type: ignore[unreachable]
+                        media_item_type, definitions
+                    )
             return {"$ref": "#/components/schemas/MediaItemType"}
 
         # Check if it looks like a simple class name (no special chars, starts with uppercase)

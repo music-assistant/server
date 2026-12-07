@@ -21,6 +21,7 @@ class ControlCapabilities(NamedTuple):
 
     power: bool = False
     volume: bool = False
+    volume_step: bool = False
     mute: bool = False
 
 
@@ -65,6 +66,7 @@ def get_control_capabilities(state: State, logger: logging.Logger) -> ControlCap
             and MediaPlayerEntityFeature.TURN_OFF in supported_features
         ),
         volume=MediaPlayerEntityFeature.VOLUME_SET in supported_features,
+        volume_step=MediaPlayerEntityFeature.VOLUME_STEP in supported_features,
         mute=MediaPlayerEntityFeature.VOLUME_MUTE in supported_features,
     )
 

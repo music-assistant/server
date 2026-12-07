@@ -327,6 +327,7 @@ class StateInputs:
     standing_sources: tuple[AudioSource, ...]
     input_sources: tuple[AudioSource, ...]
     source_owner_ids: Mapping[str, str]
+    volume_control_features: set[PlayerFeature] | None = None
 
 
 @dataclass(slots=True, kw_only=True)
@@ -1044,10 +1045,20 @@ def _supported_features(
     # Group providers derive volume and mute capabilities from their members;
     # the group itself intentionally has no native control to resolve here.
     if inputs.player_type != PlayerType.GROUP:
-        if inputs.volume_control != PLAYER_CONTROL_NONE:
-            features.add(PlayerFeature.VOLUME_SET)
+        if inputs.volume_control_features is None:
+            # Until control capabilities are supplied, preserve the legacy absolute-volume
+            # behavior for a resolved control.
+            if inputs.volume_control != PLAYER_CONTROL_NONE:
+                features.add(PlayerFeature.VOLUME_SET)
+            else:
+                features.discard(PlayerFeature.VOLUME_SET)
         else:
-            features.discard(PlayerFeature.VOLUME_SET)
+            if PlayerFeature.VOLUME_SET in inputs.volume_control_features:
+                features.add(PlayerFeature.VOLUME_SET)
+            else:
+                features.discard(PlayerFeature.VOLUME_SET)
+            if PlayerFeature.VOLUME_STEP in inputs.volume_control_features:
+                features.add(PlayerFeature.VOLUME_STEP)
         if inputs.mute_control != PLAYER_CONTROL_NONE:
             features.add(PlayerFeature.VOLUME_MUTE)
         else:

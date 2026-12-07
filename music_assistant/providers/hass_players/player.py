@@ -235,6 +235,22 @@ class HomeAssistantPlayer(PlayerProtocol):
             service_data={"volume_level": volume_level / 100},
         )
 
+    async def volume_up(self) -> None:
+        """Increase the player volume by one supported step."""
+        await self.hass.call_service(
+            domain="media_player",
+            service="volume_up",
+            target={"entity_id": self.protocol_id},
+        )
+
+    async def volume_down(self) -> None:
+        """Decrease the player volume by one supported step."""
+        await self.hass.call_service(
+            domain="media_player",
+            service="volume_down",
+            target={"entity_id": self.protocol_id},
+        )
+
     async def volume_mute(self, muted: bool) -> None:
         """Handle VOLUME MUTE command on the player."""
         await self.hass.call_service(
@@ -392,6 +408,11 @@ class HomeAssistantPlayer(PlayerProtocol):
 
     def _update_hass_features(self, hass_supported_features: MediaPlayerEntityFeature) -> None:
         """Update player and External source features based on HA supported features."""
+        if MediaPlayerEntityFeature.VOLUME_STEP in hass_supported_features:
+            self._attr_supported_features.add(PlayerFeature.VOLUME_STEP)
+        else:
+            self._attr_supported_features.discard(PlayerFeature.VOLUME_STEP)
+
         # Update player supported features for PAUSE and NEXT_PREVIOUS
         if MediaPlayerEntityFeature.PAUSE in hass_supported_features:
             self._attr_supported_features.add(PlayerFeature.PAUSE)

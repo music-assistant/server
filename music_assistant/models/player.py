@@ -1935,6 +1935,25 @@ class Player:
         return self._resolve_control(PlayerFeature.VOLUME_SET, CONF_VOLUME_CONTROL)
 
     @cached_property
+    def _volume_control_features(self) -> set[PlayerFeature]:
+        """Return the volume features of the selected volume control."""
+        if self._volume_control == PLAYER_CONTROL_FAKE:
+            return {PlayerFeature.VOLUME_SET}
+        if protocol := self.get_control_protocol(self._volume_control):
+            return protocol.supported_features & {
+                PlayerFeature.VOLUME_SET,
+                PlayerFeature.VOLUME_STEP,
+            }
+        if control := self.mass.players.get_player_control(self._volume_control):
+            features: set[PlayerFeature] = set()
+            if control.supports_volume:
+                features.add(PlayerFeature.VOLUME_SET)
+            if control.supports_volume_step:
+                features.add(PlayerFeature.VOLUME_STEP)
+            return features
+        return set()
+
+    @cached_property
     def _mute_control(self) -> str:
         """Return the mute control type."""
         # this resolves independently from volume_control, so a device whose interfaces
@@ -2282,6 +2301,16 @@ class Player:
                 return protocol.protocol_id
             if _control := self.mass.players.get_player_control(str(conf)):
                 return _control.id
+        if (
+            feature == PlayerFeature.VOLUME_SET
+            and self._own_supports(PlayerFeature.VOLUME_STEP)
+            and not self._own_supports(PlayerFeature.VOLUME_SET)
+        ):
+            # A native relative-only control is authoritative by default. Do not
+            # invent absolute volume support from an unrelated linked protocol.
+            # Explicit concrete control selections were already handled above.
+            return PLAYER_CONTROL_NONE
+
         if not conf and self._own_controls(feature):
             # without a selection the own protocol keeps the control, also while another
             # output renders
@@ -2545,6 +2574,7 @@ class Player:
             unavailable_since=self._unavailable_since,
             power_control=self._power_control,
             volume_control=self._volume_control,
+            volume_control_features=self._volume_control_features,
             mute_control=self._mute_control,
             powered=self._power_control_state(),
             volume_level=self._volume_control_level(),

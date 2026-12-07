@@ -1126,6 +1126,22 @@ class PlayerProtocol(ABC):
             "volume_set needs to be implemented when PlayerFeature.VOLUME_SET is set"
         )
 
+    async def volume_up(self) -> None:
+        """
+        Increase the volume by one step.
+
+        Will only be called if the PlayerFeature.VOLUME_STEP is supported.
+        """
+        raise NotImplementedError("volume_up needs to be implemented when VOLUME_STEP is set")
+
+    async def volume_down(self) -> None:
+        """
+        Decrease the volume by one step.
+
+        Will only be called if the PlayerFeature.VOLUME_STEP is supported.
+        """
+        raise NotImplementedError("volume_down needs to be implemented when VOLUME_STEP is set")
+
     async def volume_mute(self, muted: bool) -> None:
         """
         Handle VOLUME MUTE command on the player.

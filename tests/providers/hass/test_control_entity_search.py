@@ -429,6 +429,30 @@ async def test_control_type_reports_every_supported_role() -> None:
     assert (entity["power"], entity["volume"], entity["mute"]) == (True, False, True)
 
 
+async def test_volume_search_includes_relative_only_media_players(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A media player with only VOLUME_STEP is selectable as a volume control."""
+    entity_id = "media_player.step_only"
+    monkeypatch.setitem(
+        ENTITIES,
+        entity_id,
+        (
+            None,
+            None,
+            "Step-only Player",
+            {"supported_features": int(MediaPlayerEntityFeature.VOLUME_STEP)},
+        ),
+    )
+
+    async with _start_provider() as (provider, _):
+        result = await provider.search_control_entities(control_type=CONF_VOLUME_CONTROLS)
+
+    entities = [entity for group in result["groups"] for entity in group["entities"]]
+    step_control = next(entity for entity in entities if entity["entity_id"] == entity_id)
+    assert step_control["volume"] is True
+
+
 async def test_unknown_control_type_is_rejected() -> None:
     """Reject a control type that does not exist instead of returning everything."""
     async with _start_provider() as (provider, _):

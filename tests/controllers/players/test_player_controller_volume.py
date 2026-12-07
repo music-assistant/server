@@ -339,6 +339,32 @@ class TestVolumeScalingOnRedirect:
 
         volume_set.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    async def test_selected_step_control_overrides_native_absolute_volume(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """Use the selected external step control instead of the player's absolute control."""
+        volume_up = AsyncMock()
+        control = PlayerControl(
+            id="media_player.cxnv2",
+            provider="hass",
+            name="CXNv2",
+            supports_volume_step=True,
+            volume_up=volume_up,
+        )
+        controller, player, audio = self._player(mock_mass, control.id)
+        _own(player)._attr_supported_features = {PlayerFeature.VOLUME_SET}
+        controller._controls = {control.id: control}
+        _refresh(player)
+
+        assert PlayerFeature.VOLUME_STEP in player.supported_features
+        assert PlayerFeature.VOLUME_SET not in player.supported_features
+
+        await controller.cmd_volume_up(player.player_id)
+
+        volume_up.assert_awaited_once_with()
+        cast("AsyncMock", audio.volume_set).assert_not_awaited()
+
 
 class TestEnforceVolumeLimits:
     """External volume changes outside the min/max range must be corrected."""
@@ -684,6 +710,27 @@ class TestVolumeStep:
         assert entry.type == ConfigEntryType.INTEGER
         assert entry.default_value == 0
         assert entry.range == (0, 10)
+
+
+@pytest.mark.parametrize(
+    ("command", "step_method"),
+    [("cmd_volume_up", "volume_up"), ("cmd_volume_down", "volume_down")],
+)
+async def test_relative_volume_commands_reach_step_only_protocol(
+    mock_mass: MagicMock, command: str, step_method: str
+) -> None:
+    """A player that supports only relative volume receives the matching native command."""
+    controller = _controller(mock_mass)
+    provider = MockProvider("test_provider", instance_id="test", mass=mock_mass)
+    player, protocol = _attach(provider, "player_1")
+    protocol._attr_supported_features = {PlayerFeature.VOLUME_STEP}
+    _refresh(player)
+
+    with patch.object(protocol, step_method, new_callable=AsyncMock) as native_step:
+        await getattr(controller, command)("player_1")
+
+    native_step.assert_awaited_once_with()
+    assert PlayerFeature.VOLUME_SET not in player.supported_features
 
 
 class SlowDevice(NamedTuple):
