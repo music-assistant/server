@@ -49,3 +49,23 @@ def test_tracks_without_a_number_never_collide() -> None:
 
     assert choice.various_artists
     assert not choice.per_artist
+
+
+def test_two_artists_at_one_position_each_get_their_own_album() -> None:
+    """Two artists holding the same track number have a same-named album each."""
+    tracks = [_track("ABBA", 1), _track("ABBA", 2), _track("Queen", 1), _track("Queen", 2)]
+
+    choice = choose_album_artist(tracks[2], tracks)
+
+    assert choice.name == "Queen"
+    assert choice.per_artist
+
+
+def test_a_copy_of_a_track_does_not_split_a_compilation() -> None:
+    """Two files of one artist at the same track number leave a compilation whole."""
+    tracks = [_track("ABBA", 1), _track("Queen", 2), _track("Queen", 2), _track("Slade", 3)]
+
+    choice = choose_album_artist(tracks[0], tracks)
+
+    assert choice.various_artists
+    assert not choice.per_artist

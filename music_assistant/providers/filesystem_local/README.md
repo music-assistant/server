@@ -35,9 +35,9 @@ A track without an album artist tag gets its album artist in this order:
 2. Various Artists, when every track of the album is flagged as a compilation;
 3. the main artist of all tracks: the first track artist, or an artist every main artist starts
    with ("Queen" for "Queen" and "Queen & David Bowie"); a duet keeps its own track artist;
-4. with several main artists, Various Artists when no two tracks share a disc and track number;
-   when they do, the folder holds a same-named album for each artist, and each artist's tracks
-   become an album of their own.
+4. with several main artists, Various Artists when no two artists share a disc and track
+   number; when they do, the folder holds a same-named album for each artist, and each artist's
+   tracks become an album of their own.
 
 What each file says about its album is cached per folder with the file's checksum, so a folder is
 read in full once and afterwards only for its new and changed files. During a sync the tags of a

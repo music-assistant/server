@@ -34,7 +34,6 @@ TRACK_SUMMARIES_CACHE_EXPIRATION: Final[int] = 86400 * 365
 MAX_TAGS_READ_AHEAD: Final[int] = 2000
 # folders a sync keeps the summaries of in memory, the rest is read back from the cache
 MAX_FOLDERS_IN_MEMORY: Final[int] = 64
-MAX_CONCURRENT_READS: Final[int] = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,8 +110,7 @@ def choose_album_artist(
         return AlbumArtistChoice(
             common_artist, f"the main artist of all {len(album_tracks)} tracks of the album"
         )
-    positions = [(item.disc or 1, item.track) for item in album_tracks if item.track]
-    if len(positions) != len(set(positions)) and (
+    if _artists_share_a_position(album_tracks) and (
         own_artist := _common_artist(
             [name for name in main_artists if _names_artist(track.main_artist, name)]
         )
@@ -141,7 +139,8 @@ class AlbumTracks:
         :param provider: The source the files belong to.
         """
         self._provider = provider
-        self._read_limit = asyncio.Semaphore(MAX_CONCURRENT_READS)
+        # a folder is read within the number of files the source reads at once
+        self._read_limit = asyncio.Semaphore(provider._SYNC_CONCURRENCY)
         # sync only: the files the sync still processes, the reads shared with their
         # processing and the folders already read
         self._pending: set[str] = set()
@@ -327,6 +326,19 @@ def _from_cache(entry: object, checksum: str | None) -> TrackSummary | None:
 def _various_artists(reason: str) -> AlbumArtistChoice:
     """Return Various Artists as the album artist, for the given reason."""
     return AlbumArtistChoice(VARIOUS_ARTISTS_NAME, reason, various_artists=True)
+
+
+def _artists_share_a_position(album_tracks: list[TrackSummary]) -> bool:
+    """Return whether tracks of different artists hold the same disc and track number."""
+    artist_at: dict[tuple[int, int], str] = {}
+    for item in album_tracks:
+        if not item.track or not item.main_artist:
+            continue
+        other = artist_at.setdefault((item.disc or 1, item.track), item.main_artist)
+        # two files of one artist at a position are copies of one track
+        if not (_names_artist(item.main_artist, other) or _names_artist(other, item.main_artist)):
+            return True
+    return False
 
 
 def _common_artist(names: list[str]) -> str | None:
