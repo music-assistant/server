@@ -11,6 +11,7 @@ import asyncio
 import logging
 from collections.abc import AsyncGenerator, Callable
 from contextlib import suppress
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -810,6 +811,30 @@ async def test_get_media_stream_keeps_duration_when_multi_file_seek_is_delegated
     assert patch_two_minute_ffmpeg.last_instance is not None
     assert "-ss" not in (patch_two_minute_ffmpeg.last_instance.extra_input_args or [])
     assert streamdetails.duration == 3600
+
+
+@pytest.mark.asyncio
+async def test_get_multi_file_stream_starts_in_the_part_that_holds_the_position(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A book of several parts is read from the part that holds the position, at its offset."""
+    concat_inputs: list[tuple[str, list[str]]] = []
+
+    async def _ffmpeg_stream(
+        *, audio_input: str, extra_input_args: list[str], **_kwargs: Any
+    ) -> AsyncGenerator[bytes]:
+        # the list of the parts to read is removed once the stream ends
+        concat_inputs.append((Path(audio_input).read_text(), extra_input_args))
+        yield b""
+
+    monkeypatch.setattr(audio_mod, "get_ffmpeg_stream", _ffmpeg_stream)
+
+    await _drain(_make_audio_controller().get_multi_file_stream(_multi_part_streamdetails(), 2000))
+
+    # 2000 s into a book of two parts of 1800 s is 200 s into the second part
+    [(parts, input_args)] = concat_inputs
+    assert parts == "file 'http://test.invalid/part-2.mp3'\n"
+    assert input_args[-2:] == ["-ss", "200"]
 
 
 @pytest.mark.asyncio
