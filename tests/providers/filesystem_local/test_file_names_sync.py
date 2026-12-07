@@ -170,20 +170,40 @@ async def test_an_added_file_changes_what_the_names_of_its_folder_say(
 ) -> None:
     """The files of a folder are read again when an added file changes what their names say."""
     # with album artist tags, so only the names decide which files are read again
-    library.add("Live/01 - Song A - Live.mp3", title="", album="Live", albumartist="Queen")
-    library.add("Live/Other.mp3", artist="Queen", album="Live", albumartist="Queen", track="9")
+    library.add("Hits/01 - Queen - Song A.mp3", title="", album="Hits", albumartist="Various")
+    library.add("Hits/Other.mp3", artist="Slade", album="Hits", albumartist="Various", track="9")
     provider = await _load_provider(mass, library)
     await _sync(provider, library)
-    assert (await _tracks(mass))["Live/01 - Song A - Live.mp3"] == ("Live", ["Song A"], 1)
+    # one name alone has no other name that confirms it holds an artist
+    assert (await _tracks(mass))["Hits/01 - Queen - Song A.mp3"] == (
+        "Queen - Song A",
+        ["[unknown]"],
+        1,
+    )
 
-    library.add("Live/02 - Song B - Live.mp3", title="", album="Live", albumartist="Queen")
+    library.add("Hits/02 - ABBA - Song B.mp3", title="", album="Hits", albumartist="Various")
 
-    assert await _sync(provider, library) == ["01 - Song A - Live.mp3", "02 - Song B - Live.mp3"]
+    assert await _sync(provider, library) == ["01 - Queen - Song A.mp3", "02 - ABBA - Song B.mp3"]
+    tracks = await _tracks(mass)
+    assert tracks["Hits/01 - Queen - Song A.mp3"] == ("Song A", ["Queen"], 1)
+    assert tracks["Hits/02 - ABBA - Song B.mp3"] == ("Song B", ["ABBA"], 2)
+
+
+async def test_names_that_all_end_the_same_hold_no_artist(
+    mass: MusicAssistant, library: Library
+) -> None:
+    """A part that all names of a folder end with belongs to each title."""
+    for name in ("01 - Song A - Live", "02 - Song B - Live"):
+        library.add(f"Live/{name}.mp3", title="", album="Live", albumartist="Queen")
+    provider = await _load_provider(mass, library)
+
+    await _sync(provider, library)
+
     tracks = await _tracks(mass)
     # the title is "Song A - Live", of which "Live" is the version
     assert tracks["Live/01 - Song A - Live.mp3"] == ("Song A", ["[unknown]"], 1)
     assert tracks["Live/02 - Song B - Live.mp3"] == ("Song B", ["[unknown]"], 2)
-    assert "Song A" not in await _artist_names(mass)
+    assert not {"Song A", "Song B"} & await _artist_names(mass)
 
 
 async def _named_as_before(

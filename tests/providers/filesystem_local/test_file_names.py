@@ -108,6 +108,10 @@ FOLDERS: list[tuple[str, dict[str, tuple[str, str | None, int | None, int | None
         },
     ),
     (
+        "one numbered name that holds the separator",
+        {"01 - Queen - Bohemian Rhapsody": ("Queen - Bohemian Rhapsody", None, None, 1)},
+    ),
+    (
         "one title that holds the separator",
         {
             "01 - Title": ("Title", None, None, 1),

@@ -101,8 +101,8 @@ def read_file_names(names: Mapping[str, str]) -> dict[str, NameFields]:
     A number at the start of the names (or else at their end) is a track number when all names
     carry one there and no number occurs twice on a disc. A number of three digits or with only
     a space behind it must also fit the number of files. After a leading track number,
-    "Artist - Title" is only split when all names hold the separator and their titles differ.
-    Without one, each "Artist - Title" name is split on its own.
+    "Artist - Title" is only split when several names hold the separator and their titles
+    differ. Without one, each "Artist - Title" name is split on its own.
 
     :param names: The name of each file with gaps in its tags, without its extension, by its path.
     """
@@ -200,8 +200,9 @@ def _track_numbers(names: Mapping[str, str], pattern: re.Pattern[str]) -> dict[s
 def _artists_and_titles(names: Mapping[str, str]) -> dict[str, NameFields]:
     """Return the artist and title of names that follow a track number, judged together."""
     titles = [name.partition(_ARTIST_SEPARATOR)[2].strip().casefold() for name in names.values()]
-    # a part all names end with, such as "Live", is part of each title and no title of its own
-    if all(titles) and (len(titles) == 1 or len(set(titles)) > 1):
+    # a part all names end with, such as "Live", is part of each title and no title of its own,
+    # and one name alone has no other name that confirms it holds an artist
+    if all(titles) and len(set(titles)) > 1:
         return {path: _artist_and_title(name) for path, name in names.items()}
     return {path: NameFields(title=name.strip()) for path, name in names.items()}
 

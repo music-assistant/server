@@ -53,8 +53,8 @@ one of these tags. Each name only fills the fields its tags leave out:
   `311 - …` and `3 Doors Down - …` keep their number in the name, and the tracks `02 - …` and
   `14 - …` kept from an album keep their track numbers;
 - after a track number, `Artist - Title` gives the artist and title only when all names hold the
-  ` - ` and their titles differ (not when every name ends in ` - Live`); otherwise the rest is the
-  title;
+  ` - ` and their titles differ (not when every name ends in ` - Live`, and not for one name
+  alone); otherwise the rest is the title;
 - without a track number, each `Artist - Title` name is split on its first ` - `. A bare number is
   never an artist, and a name without ` - ` is only a title;
 - underscores count as spaces in a name without spaces.
