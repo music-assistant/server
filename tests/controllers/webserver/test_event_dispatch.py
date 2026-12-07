@@ -137,18 +137,28 @@ def _stub_protocols(
     monkeypatch.setattr(mass, "players", SimpleNamespace(get_protocol=registry.get), raising=False)
 
 
+@pytest.mark.parametrize(
+    ("event", "data"),
+    [
+        (EventType.PLAYER_UPDATED, {"name": "A player"}),
+        (EventType.PLAYER_DSP_CONFIG_UPDATED, {"enabled": True}),
+        (EventType.PLAYER_DSP_APPLIED, 0.0),
+    ],
+)
 async def test_player_events_honor_the_user_player_filter(
     mass_minimal: MusicAssistant,
     webserver: WebserverController,
+    event: EventType,
+    data: object,
 ) -> None:
     """A restricted user only receives events for players in their filter."""
     client = _restricted_client(webserver, player_filter=["kitchen"])
 
-    mass_minimal.signal_event(EventType.PLAYER_UPDATED, "kitchen", {"name": "Kitchen"})
+    mass_minimal.signal_event(event, "kitchen", data)
     await drain_event_callbacks()
     assert "kitchen" in get_written_message(client)
 
-    mass_minimal.signal_event(EventType.PLAYER_UPDATED, "living_room", {"name": "Living room"})
+    mass_minimal.signal_event(event, "living_room", data)
     await drain_event_callbacks()
     assert client._to_write.empty()
 
