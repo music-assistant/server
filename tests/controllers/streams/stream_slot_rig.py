@@ -39,8 +39,10 @@ from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.item_claims import ItemClaim
+from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
+from tests.controllers.streams.transition_rig import install_lossless_mixer
 
 if TYPE_CHECKING:
     import pytest
@@ -510,29 +512,12 @@ def install_mixer(
     """
     rig.mass.streams.get_crossfade_mode.return_value = CrossfadeMode.STANDARD_CROSSFADE
     rig.audio.setup()
-
-    async def _build(**_kwargs: Any) -> SimpleNamespace:
-        if while_building is not None:
-            await while_building()
-        return SimpleNamespace(
-            timing_info=SimpleNamespace(
-                fadein_trimmed_duration=0.0,
-                crossfade_duration=crossfade_duration,
-                pre_crossfade_duration=0.0,
-                post_crossfade_duration=0.0,
-            )
-        )
-
-    async def _concat_mix(
-        _smart_fade: object, *, fade_in_part: AsyncGenerator[bytes], fade_out_part: bytes, **_: Any
-    ) -> AsyncGenerator[bytes]:
-        # every byte of both tracks stays countable
-        yield fade_out_part
-        async for chunk in fade_in_part:
-            yield chunk
-
-    monkeypatch.setattr(rig.audio.smart_fades_mixer, "build", AsyncMock(side_effect=_build))
-    monkeypatch.setattr(rig.audio.smart_fades_mixer, "mix", _concat_mix)
+    install_lossless_mixer(
+        monkeypatch,
+        rig.audio,
+        CrossfadeTimingInfo(crossfade_duration=crossfade_duration),
+        while_building,
+    )
 
 
 async def given_up(buffer: AudioBuffer) -> bool:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock
 
@@ -30,9 +29,9 @@ from tests.controllers.streams.transition_rig import (
     album_queue_item,
     drain_flow_stream,
     flow_queue_item,
-    install_counting_mix,
     install_flow_item_streams,
     install_item_streams,
+    install_lossless_mixer,
     open_item_stream,
     overlap_planned_track,
     track_without_overlap,
@@ -140,15 +139,6 @@ async def _stream_into_next_track(
     protocol = _player_holds_next_item(mass, received)
     install_item_streams(monkeypatch, audio)
     build = cast("MagicMock", audio.smart_fades_mixer.build)
-    build.side_effect = None
-    build.return_value = SimpleNamespace(
-        timing_info=SimpleNamespace(
-            fadein_trimmed_duration=0.0,
-            crossfade_duration=float(STANDARD_CROSSFADE_DURATION),
-            pre_crossfade_duration=0.0,
-            post_crossfade_duration=0.0,
-        )
-    )
     output = await drain_flow_stream(
         open_item_stream(audio, first, CrossfadeMode.STANDARD_CROSSFADE)
     )
@@ -193,15 +183,6 @@ async def test_the_boundary_asks_the_player_that_renders_the_stream_by_then(
     )
     install_item_streams(monkeypatch, audio)
     build = cast("MagicMock", audio.smart_fades_mixer.build)
-    build.side_effect = None
-    build.return_value = SimpleNamespace(
-        timing_info=SimpleNamespace(
-            fadein_trimmed_duration=0.0,
-            crossfade_duration=float(STANDARD_CROSSFADE_DURATION),
-            pre_crossfade_duration=0.0,
-            post_crossfade_duration=0.0,
-        )
-    )
     # the leader that left holds nothing of the queue anymore, or still everything
     old_leader = MagicMock(protocol_id="old-leader")
     old_leader.name = "Old leader"
@@ -278,7 +259,7 @@ async def test_a_flow_stream_mixes_the_boundary_while_the_player_lacks_the_next_
     del audio.crossfade_allowed
     protocol = _player_holds_next_item(mass, received=False)
     install_flow_item_streams(monkeypatch, audio, {"item-1": 40, "item-2": 20})
-    mix_calls = install_counting_mix(monkeypatch, audio)
+    mix_calls = install_lossless_mixer(monkeypatch, audio).mixes
 
     await drain_flow_stream(
         audio.get_queue_flow_stream(
