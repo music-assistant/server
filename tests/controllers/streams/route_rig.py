@@ -2,8 +2,8 @@
 The rigs for tests of the stream routes, and the helpers and constants they share.
 
 Each rig is a real streams controller, built without its set-up, with a mock on the few methods
-`ROUTE_STUBS` names, so a request runs the route code for real against a player and audio the
-test controls.
+`ROUTE_STUBS` names and on the release of the sources a player gave up on, so a request runs the
+route code for real against a player and audio the test controls.
 """
 
 from __future__ import annotations
@@ -78,7 +78,8 @@ JOIN_SECONDS = 16
 DITHER = 3
 
 # The methods the route rigs leave a mock on their real streams controller, and why. Every other
-# method of the controller is the real one.
+# method of the controller is the real one, except _release_abandoned_item_sources: the rigs
+# stub it themselves, as test_dropped_item_source.py runs it for real on this same list.
 ROUTE_STUBS = {
     "get_crossfade_mode": "the rig sets the crossfade of the queue",
     "_queue_stream_requests._requested_item_ids": "the rig lets no other request hold the item",
@@ -795,7 +796,7 @@ def make_buffer_stream_details(
     volume_normalization_mode: VolumeNormalizationMode | None = None,
     queue_id: str | None = None,
 ) -> StreamDetails:
-    """Build minimal stream details for AudioBuffer.get_buffer tests."""
+    """Build minimal stream details of an item, for a buffer or a handler to work with."""
     return StreamDetails(
         provider="builtin",
         item_id="item-1",

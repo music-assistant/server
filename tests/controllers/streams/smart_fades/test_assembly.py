@@ -33,8 +33,7 @@ from music_assistant.controllers.streams.smart_fades.planner.context import (
 )
 from music_assistant.controllers.streams.smart_fades.vocal import COLLISION_SECONDS_LIMIT
 from music_assistant.models.audio_analysis import AudioAnalysisData
-
-from .conftest import _analysis_with_bands
+from tests.controllers.streams.smart_fades.planner_rig import analysis_with_bands
 
 LOGGER = logging.getLogger(__name__)
 
@@ -82,8 +81,8 @@ def _bands_pair(
         rest = ((1.0 - f_low) / (3.0 * f_low)) ** 0.5 * low
         return low, rest, rest, rest
 
-    out = _analysis_with_bands(*_levels(f_low_out), duration=240.0)
-    inc = _analysis_with_bands(*_levels(f_low_in), duration=240.0, bpm=bpm_in)
+    out = analysis_with_bands(*_levels(f_low_out), duration=240.0)
+    inc = analysis_with_bands(*_levels(f_low_in), duration=240.0, bpm=bpm_in)
     return out, inc
 
 
@@ -92,23 +91,23 @@ def _mastered_fade_pair(bpm_in: float = 120.0) -> tuple[AudioAnalysisData, Audio
     t = np.linspace(0.0, 240.0, 1800)
     gain_db = np.where(t < 210.0, 0.0, -(t - 210.0) / 30.0 * 14.0)
     band = (0.3 * 10.0 ** (gain_db / 20.0)).astype(np.float32)
-    out = _analysis_with_bands(band, band, band, band, duration=240.0)
+    out = analysis_with_bands(band, band, band, band, duration=240.0)
     inc = _analysis(bpm_in, duration=240.0)
     return out, inc
 
 
 def _rich_pair() -> tuple[AudioAnalysisData, AudioAnalysisData]:
     """Mirrors test_planner.py's ``_rich_pair``: bass-rich AND mid-heavy on both sides."""
-    out = _analysis_with_bands(1.0, 0.3, 1.0, 0.3, duration=240.0)
-    inc = _analysis_with_bands(1.0, 0.3, 1.0, 0.3, duration=240.0)
+    out = analysis_with_bands(1.0, 0.3, 1.0, 0.3, duration=240.0)
+    inc = analysis_with_bands(1.0, 0.3, 1.0, 0.3, duration=240.0)
     return out, inc
 
 
 def _wash_mid_stack_pair() -> tuple[AudioAnalysisData, AudioAnalysisData]:
     """Mirrors test_planner.py's ``_wash_mid_stack_pair``: triggers mid-depth dip-guard remediation."""
     amps = (0.065**0.5, 0.065**0.5, 0.42**0.5, 0.45**0.5)
-    out = _analysis_with_bands(*amps, duration=240.0)
-    inc = _analysis_with_bands(*amps, duration=240.0)
+    out = analysis_with_bands(*amps, duration=240.0)
+    inc = analysis_with_bands(*amps, duration=240.0)
     t = np.linspace(0, 240.0, 1800)
     inc.rms_energy = np.where(t < 14.0, 0.05, 0.5).astype(np.float32).tolist()
     return out, inc

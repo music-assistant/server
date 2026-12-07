@@ -2862,9 +2862,7 @@ class StreamsAudio:
                         queue_track,
                         pcm_format=pcm_format,
                         seek_position=int(raw_seek_position),
-                        playback_speed=cast(
-                            "float", queue_track.extra_attributes.get("playback_speed", 1.0)
-                        ),
+                        playback_speed=track_playback_speed,
                         raise_on_error=False,
                         session_id=flow_session_id,
                         prepared_buffer=incoming_audio_buffer,
@@ -4077,7 +4075,7 @@ class StreamsAudio:
                 queue_item.media_item.provider_mappings if queue_item.media_item else ()
             )
             if mapping.available
-            for provider in self.get_stream_providers(mapping, sources.usable)
+            for provider in self._source_selection.get_stream_providers(mapping, sources.usable)
         }
         if initial_streamdetails is not None:
             all_candidate_instances.add(initial_streamdetails.provider)
@@ -4086,7 +4084,9 @@ class StreamsAudio:
         match_pending = (
             allow_provider_match
             and isinstance(queue_item.media_item, Track)
-            and self.has_alternative_match_providers(queue_item.media_item, allowed)
+            and self._source_selection.has_alternative_match_providers(
+                queue_item.media_item, allowed
+            )
         )
 
         deadline = loop.time() + capacity_wait_timeout

@@ -386,11 +386,14 @@ async def test_a_track_without_a_length_to_declare_goes_out_as_an_event_stream(
     streamdetails.allow_seek = False
 
     first = answered_body(await _fetch_item(rig, "index.m3u8")).decode()
+    live = rig.live(KeptStreamKey(SESSION_ID, QUEUE_ID, ITEM_ID, 0))
     # the encode waits for the player, and holds its claim on the item meanwhile
     [end_claim] = rig.live_claims
     end_claim.assert_not_called()
     audio = await decode_fmp4(await _played(rig, _fetch_item, 8))
-    await asyncio.sleep(0.2)
+    async with asyncio.timeout(10):
+        while not live.ended:
+            await asyncio.sleep(0.02)
     last = answered_body(await _fetch_item(rig, "index.m3u8")).decode()
     end_claim.assert_called_once_with()
 

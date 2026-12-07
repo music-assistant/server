@@ -45,8 +45,8 @@ from music_assistant.controllers.streams.smart_fades.vocal import (
     WEIGHTED_COLLISION_LIMIT,
 )
 from music_assistant.models.audio_analysis import AudioAnalysisData
-from tests.controllers.streams.smart_fades.conftest import (
-    _analysis_with_bands,
+from tests.controllers.streams.smart_fades.planner_rig import (
+    analysis_with_bands,
     disable_dressed_transitions,
 )
 
@@ -359,14 +359,14 @@ class TestEnergyMixOut:
         t = np.linspace(0, 240.0, 1800)
         low = env(1.0)
         low[t >= 218.0] = 0.05  # the kick drops out ~22s before the buffer end
-        out = _analysis_with_bands(low, env(0.5), env(0.5), env(0.3))
+        out = analysis_with_bands(low, env(0.5), env(0.5), env(0.3))
         # the shared helper's overall rms_energy is flat forever; give this track a
         # real (silent) ending shortly after the kick dies, so the stranded-audible
         # gap stays under the trim-closing gate and the kick anchor wins on its own
         rms = np.full(1800, 0.5, dtype=np.float32)
         rms[t >= 222.0] = 0.0
         out.rms_energy = rms.tolist()
-        inc = _analysis_with_bands(env(1.0), env(0.5), env(0.5), env(0.3))
+        inc = analysis_with_bands(env(1.0), env(0.5), env(0.5), env(0.3))
         ctx = build_transition_context(out, inc, 45.0, LOGGER)
         plan = SmartCrossFadePlanner(LOGGER).plan(out, inc, 45.0)
         # the low anchor lands just after the last kick bar, never past the RMS boundary,
@@ -380,7 +380,7 @@ class TestEnergyMixOut:
         t = np.linspace(0, 240.0, 1800)
         low = np.where(t < 60.0, 0.01, 1.0).astype(np.float32)
         other = np.full(1800, 0.2, dtype=np.float32)
-        incoming = _analysis_with_bands(low, other, other, other)
+        incoming = analysis_with_bands(low, other, other, other)
 
         ctx = build_transition_context(_analysis(120.0), incoming, 45.0, LOGGER)
 
@@ -425,11 +425,11 @@ class TestCandidateBuildGuards:
 
         t = np.linspace(0, 240.0, 1800)
         low = np.where(t < 60.0, 0.02, 1.0).astype(np.float32)
-        inc = _analysis_with_bands(low, env(0.6), env(0.6), env(0.3))
+        inc = analysis_with_bands(low, env(0.6), env(0.6), env(0.3))
         rms = np.full(1800, 0.2, dtype=np.float32)
         rms[t >= 35.0] = 1.0
         inc.rms_energy = rms.tolist()
-        out = _analysis_with_bands(env(1.0), env(0.5), env(0.5), env(0.3))
+        out = analysis_with_bands(env(1.0), env(0.5), env(0.5), env(0.3))
 
         plan = SmartCrossFadePlanner(LOGGER).plan(out, inc, 45.0)
 
@@ -688,8 +688,8 @@ def _bands_pair(f_low_out: float, f_low_in: float) -> tuple[AudioAnalysisData, A
         rest = ((1.0 - f_low) / (3.0 * f_low)) ** 0.5 * low
         return low, rest, rest, rest
 
-    out = _analysis_with_bands(*_levels(f_low_out), duration=240.0)
-    inc = _analysis_with_bands(*_levels(f_low_in), duration=240.0)
+    out = analysis_with_bands(*_levels(f_low_out), duration=240.0)
+    inc = analysis_with_bands(*_levels(f_low_in), duration=240.0)
     return out, inc
 
 
@@ -708,8 +708,8 @@ def _mid_pair(f_mid_out: float, f_mid_in: float) -> tuple[AudioAnalysisData, Aud
         rest = (((1.0 - 0.05 - f_mid) / 2.0) / f_mid) ** 0.5 * mid
         return low, rest, mid, rest
 
-    out = _analysis_with_bands(*_levels(f_mid_out), duration=240.0)
-    inc = _analysis_with_bands(*_levels(f_mid_in), duration=240.0)
+    out = analysis_with_bands(*_levels(f_mid_out), duration=240.0)
+    inc = analysis_with_bands(*_levels(f_mid_in), duration=240.0)
     return out, inc
 
 
@@ -721,8 +721,8 @@ def _rich_pair() -> tuple[AudioAnalysisData, AudioAnalysisData]:
     exempts (the intentional handover gesture), so its schedules are never
     remediated.
     """
-    out = _analysis_with_bands(1.0, 0.3, 1.0, 0.3, duration=240.0)
-    inc = _analysis_with_bands(1.0, 0.3, 1.0, 0.3, duration=240.0)
+    out = analysis_with_bands(1.0, 0.3, 1.0, 0.3, duration=240.0)
+    inc = analysis_with_bands(1.0, 0.3, 1.0, 0.3, duration=240.0)
     return out, inc
 
 
@@ -860,8 +860,8 @@ def _high_pair(f_high_out: float, f_high_in: float) -> tuple[AudioAnalysisData, 
         rest = ((1.0 - f_high) / (3.0 * f_high)) ** 0.5 * high
         return rest, rest, rest, high
 
-    out = _analysis_with_bands(*_levels(f_high_out), duration=240.0)
-    inc = _analysis_with_bands(*_levels(f_high_in), duration=240.0)
+    out = analysis_with_bands(*_levels(f_high_out), duration=240.0)
+    inc = analysis_with_bands(*_levels(f_high_in), duration=240.0)
     return out, inc
 
 
@@ -870,7 +870,7 @@ def _dark_own_side_pair() -> tuple[AudioAnalysisData, AudioAnalysisData]:
     duration = 240.0
     t = np.linspace(0, duration, 1800)
     high_out_env = np.where(t < 220.0, 1.0, 0.05).astype(np.float32)
-    out = _analysis_with_bands(0.577, 0.577, 0.577, high_out_env, duration=duration)
+    out = analysis_with_bands(0.577, 0.577, 0.577, high_out_env, duration=duration)
     _, inc = _high_pair(0.5, 0.5)
     return out, inc
 
@@ -893,7 +893,7 @@ def _wash_pair(*, level_gap: bool = False) -> tuple[AudioAnalysisData, AudioAnal
     t = np.linspace(0, duration, 1800)
     low_mid = np.where(t >= 150.0, 3.0, 0.577).astype(np.float32)
     mid = np.where(t >= 150.0, 3.0, 0.577).astype(np.float32)
-    inc = _analysis_with_bands(0.577, low_mid, mid, 1.0, duration=duration)
+    inc = analysis_with_bands(0.577, low_mid, mid, 1.0, duration=duration)
     return out, inc
 
 
@@ -1101,8 +1101,8 @@ def _wash_mid_stack_pair() -> tuple[AudioAnalysisData, AudioAnalysisData]:
     >3dB combined dip outside the notch, recoverable by shrinking the mid.
     """
     amps = (0.065**0.5, 0.065**0.5, 0.42**0.5, 0.45**0.5)
-    out = _analysis_with_bands(*amps, duration=240.0)
-    inc = _analysis_with_bands(*amps, duration=240.0)
+    out = analysis_with_bands(*amps, duration=240.0)
+    inc = analysis_with_bands(*amps, duration=240.0)
     t = np.linspace(0, 240.0, 1800)
     inc.rms_energy = np.where(t < 14.0, 0.05, 0.5).astype(np.float32).tolist()
     return out, inc
@@ -1118,8 +1118,8 @@ def _wash_low_stack_pair() -> tuple[AudioAnalysisData, AudioAnalysisData]:
     F_low 0.15 sits in the reciprocal gate's corridor (partial-depth kill).
     """
     amps = (0.15**0.5, 0.05**0.5, 0.25**0.5, 0.55**0.5)
-    out = _analysis_with_bands(*amps, duration=240.0)
-    inc = _analysis_with_bands(*amps, duration=240.0)
+    out = analysis_with_bands(*amps, duration=240.0)
+    inc = analysis_with_bands(*amps, duration=240.0)
     t = np.linspace(0, 240.0, 1800)
     inc.rms_energy = np.where(t < 14.0, 0.05, 0.5).astype(np.float32).tolist()
     return out, inc
@@ -1134,8 +1134,8 @@ def _wash_no_low_stack_pair() -> tuple[AudioAnalysisData, AudioAnalysisData]:
     "step 2 must not fabricate an in-overlap notch exemption" regression.
     """
     amps = (0.05**0.5, 0.05**0.5, 0.25**0.5, 0.55**0.5)
-    out = _analysis_with_bands(*amps, duration=240.0)
-    inc = _analysis_with_bands(*amps, duration=240.0)
+    out = analysis_with_bands(*amps, duration=240.0)
+    inc = analysis_with_bands(*amps, duration=240.0)
     t = np.linspace(0, 240.0, 1800)
     inc.rms_energy = np.where(t < 14.0, 0.05, 0.5).astype(np.float32).tolist()
     return out, inc

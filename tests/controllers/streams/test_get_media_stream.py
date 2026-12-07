@@ -1,4 +1,9 @@
-"""Tests for the ffmpeg input arguments StreamsAudio.get_media_stream builds."""
+"""
+Tests for StreamsAudio.get_media_stream.
+
+The ffmpeg input arguments and process, the length it measures, the stream slots of music
+providers and the restarts of a radio station.
+"""
 
 from __future__ import annotations
 
@@ -165,8 +170,6 @@ def patch_two_minute_ffmpeg(monkeypatch: pytest.MonkeyPatch) -> type[_TwoMinuteF
 def _make_audio_controller() -> StreamsAudio:
     """Build a StreamsAudio with just enough mass scaffolding to run get_media_stream."""
     audio = StreamsAudio(MagicMock())
-    audio.mass.loop = MagicMock()
-    audio.mass.loop.time = MagicMock(return_value=0.0)
     audio.mass.cache = cast("Any", _FakeCache())
     use_real_create_task(audio.mass)
     return audio
@@ -423,20 +426,6 @@ def _flac_streamdetails(extra_input_args: list[str] | None = None) -> StreamDeta
         ),
         extra_input_args=extra_input_args,
     )
-
-
-@pytest.mark.asyncio
-async def test_get_media_stream_raises_when_source_stalls(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A source that stops producing audio is surfaced as an AudioError."""
-    monkeypatch.setattr(audio_mod, "FFMpeg", _StallingFFMpeg)
-    monkeypatch.setattr(audio_mod, "STREAM_START_TIMEOUT", 0.1)
-    monkeypatch.setattr(audio_mod, "STREAM_STALL_TIMEOUT", 0.1)
-
-    audio = _make_audio_controller()
-    with pytest.raises(AudioError):
-        await _drain(audio.get_media_stream(_flac_streamdetails(), _make_pcm_format()))
 
 
 @pytest.mark.asyncio

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import gc
-import shutil
 from collections.abc import AsyncGenerator, Callable
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -584,7 +583,6 @@ def test_the_methods_on_offer() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
 async def test_the_limiter_leaves_audio_under_its_ceiling_untouched() -> None:
     """An item on an estimate always plays through the limiter, which changes no sample there."""
     rng = np.random.default_rng(3)

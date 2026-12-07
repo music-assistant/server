@@ -20,7 +20,7 @@ from scripts.smart_fades_replay import (
     tag_bucket,
     vocal_class,
 )
-from tests.controllers.streams.smart_fades.conftest import _analysis_with_bands
+from tests.controllers.streams.smart_fades.planner_rig import analysis_with_bands
 
 
 @pytest.mark.parametrize(
@@ -190,7 +190,7 @@ def test_replayer_stops_on_an_unexpected_planner_error(monkeypatch: pytest.Monke
 
     monkeypatch.setattr(SmartCrossFadePlanner, "plan", _broken_plan)
     out_key, in_key = ("out", "filesystem--x"), ("in", "filesystem--x")
-    analyses = {key: _analysis_with_bands(1.0, 0.5, 0.5, 0.3) for key in (out_key, in_key)}
+    analyses = {key: analysis_with_bands(1.0, 0.5, 0.5, 0.3) for key in (out_key, in_key)}
     tracks = {key: TrackInfo(name=key[0]) for key in analyses}
 
     with pytest.raises(RuntimeError, match="planner regression") as exc_info:
@@ -205,7 +205,7 @@ def test_replayer_plans_a_pair_and_reports_its_facts(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(CandidateSelector, "select", CandidateSelector.select)
     monkeypatch.setattr(CandidateSelector, "_score", CandidateSelector._score)
     out_key, in_key = ("out", "filesystem--x"), ("in", "filesystem--x")
-    analyses = {key: _analysis_with_bands(1.0, 0.5, 0.5, 0.3) for key in (out_key, in_key)}
+    analyses = {key: analysis_with_bands(1.0, 0.5, 0.5, 0.3) for key in (out_key, in_key)}
     tracks = {key: TrackInfo(name=key[0]) for key in analyses}
 
     row = Replayer(analyses, tracks, ceiling=45.0).replay(out_key, in_key)
@@ -237,10 +237,10 @@ def test_replayer_reports_a_segue_and_its_cause(
     monkeypatch.setattr(CandidateSelector, "select", CandidateSelector.select)
     monkeypatch.setattr(CandidateSelector, "_score", CandidateSelector._score)
     out_key, in_key = ("out", "filesystem--x"), ("in", "filesystem--x")
-    fade_out = _analysis_with_bands(1.0, 0.5, 0.5, 0.3)
+    fade_out = analysis_with_bands(1.0, 0.5, 0.5, 0.3)
     fade_out.rms_energy = [0.5] * 1765 + [0.1] * 35
     low_in = [1.0] * 1800 if kick_in_head else [0.01] * 90 + [1.0] * 1710
-    fade_in = _analysis_with_bands(low_in, 0.5, 0.5, 0.3, bpm=150.0)
+    fade_in = analysis_with_bands(low_in, 0.5, 0.5, 0.3, bpm=150.0)
     analyses = {out_key: fade_out, in_key: fade_in}
     tracks = {key: TrackInfo(name=key[0]) for key in analyses}
 
@@ -264,8 +264,8 @@ def test_replayer_reports_a_filter_out(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(CandidateSelector, "_score", CandidateSelector._score)
     out_key, in_key = ("out", "filesystem--x"), ("in", "filesystem--x")
     analyses = {
-        out_key: _analysis_with_bands(1.0, 0.5, 0.5, 0.3),
-        in_key: _analysis_with_bands(1.0, 0.5, 0.5, 0.3, bpm=134.0),
+        out_key: analysis_with_bands(1.0, 0.5, 0.5, 0.3),
+        in_key: analysis_with_bands(1.0, 0.5, 0.5, 0.3, bpm=134.0),
     }
     tracks = {key: TrackInfo(name=key[0]) for key in analyses}
 

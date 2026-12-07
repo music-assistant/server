@@ -17,7 +17,7 @@ from music_assistant.controllers.streams.smart_fades.bands import (
 from music_assistant.controllers.streams.smart_fades.models import BandProfile
 from music_assistant.controllers.streams.smart_fades.vocal import VocalMask
 from music_assistant.models.audio_analysis import AudioAnalysisData
-from tests.controllers.streams.smart_fades.conftest import _analysis_with_bands
+from tests.controllers.streams.smart_fades.planner_rig import analysis_with_bands
 
 
 class TestBandProfile:
@@ -25,15 +25,15 @@ class TestBandProfile:
 
     def test_fractions_are_power_not_amplitude(self) -> None:
         """Equal amplitudes in two bands give 0.5 power fraction each."""
-        a = _analysis_with_bands(0.3, 0.3, 0.0, 0.0)
+        a = analysis_with_bands(0.3, 0.3, 0.0, 0.0)
         p = build_band_profile(a)
         assert p is not None
         assert window_fraction(p, "low", 0.0, 60.0) == pytest.approx(0.5, abs=1e-6)
 
     def test_normalization_cancels(self) -> None:
         """Scaling all envelopes by a constant leaves fractions unchanged."""
-        a1 = _analysis_with_bands(0.4, 0.1, 0.2, 0.05)
-        a2 = _analysis_with_bands(0.2, 0.05, 0.1, 0.025)
+        a1 = analysis_with_bands(0.4, 0.1, 0.2, 0.05)
+        a2 = analysis_with_bands(0.2, 0.05, 0.1, 0.025)
         p1, p2 = build_band_profile(a1), build_band_profile(a2)
         assert p1 is not None
         assert p2 is not None
@@ -43,7 +43,7 @@ class TestBandProfile:
 
     def test_missing_band_rms_returns_none(self) -> None:
         """v1 rows (no band envelopes) yield None so policies bypass."""
-        a = _analysis_with_bands(0.3, 0.1, 0.1, 0.05)
+        a = analysis_with_bands(0.3, 0.1, 0.1, 0.05)
         a.band_rms_low = None
         a.band_rms_low_mid = None
         a.band_rms_mid = None
@@ -52,31 +52,31 @@ class TestBandProfile:
 
     def test_all_silent_track_returns_none(self) -> None:
         """All-zero envelopes have no active bars, so the profile is None."""
-        assert build_band_profile(_analysis_with_bands(0.0, 0.0, 0.0, 0.0)) is None
+        assert build_band_profile(analysis_with_bands(0.0, 0.0, 0.0, 0.0)) is None
 
     def test_too_few_downbeats_returns_none(self) -> None:
         """Fewer than 8 downbeats leaves no usable bar grid, so the profile is None."""
-        a = _analysis_with_bands(0.3, 0.1, 0.1, 0.05)
+        a = analysis_with_bands(0.3, 0.1, 0.1, 0.05)
         assert a.downbeats is not None
         a.downbeats = a.downbeats[:7]
         assert build_band_profile(a) is None
 
     def test_falsy_duration_returns_none(self) -> None:
         """A zero/missing duration leaves no bin-to-second mapping, so the profile is None."""
-        a = _analysis_with_bands(0.3, 0.1, 0.1, 0.05)
+        a = analysis_with_bands(0.3, 0.1, 0.1, 0.05)
         a.duration = 0.0
         assert build_band_profile(a) is None
 
     def test_empty_window_is_zero(self) -> None:
         """A window past the track end returns 0.0, never NaN."""
-        p = build_band_profile(_analysis_with_bands(0.3, 0.1, 0.1, 0.05))
+        p = build_band_profile(analysis_with_bands(0.3, 0.1, 0.1, 0.05))
         assert p is not None
         assert window_fraction(p, "low", 500.0, 600.0) == 0.0
         assert window_duty(p, "low", 500.0, 600.0) == 0.0
 
     def test_duty_counts_bars_above_reference_fraction(self) -> None:
         """Duty = share of window bars at >= k x the track's sustained band power."""
-        a = _analysis_with_bands(0.3, 0.1, 0.1, 0.05)
+        a = analysis_with_bands(0.3, 0.1, 0.1, 0.05)
         a.band_rms_mid = ([0.0] * 900) + ([0.4] * 900)  # mid silent first half
         p = build_band_profile(a)
         assert p is not None
@@ -85,7 +85,7 @@ class TestBandProfile:
 
     def test_legacy_extra_data_row_lifts_into_the_same_profile(self) -> None:
         """A pre-typed-field row shaped as extra_data["band_rms"] lifts to the same profile."""
-        modern = _analysis_with_bands(0.3, 0.1, 0.1, 0.05)
+        modern = analysis_with_bands(0.3, 0.1, 0.1, 0.05)
         legacy = AudioAnalysisData.from_dict(
             {
                 "duration": modern.duration,
@@ -123,7 +123,7 @@ class TestKickRuns:
         low = np.full(1800, 0.5, dtype=np.float32)
         t = np.arange(1800) * (240.0 / 1800)
         low[((t >= 10.0) & (t < 20.0)) | ((t >= 30.0) & (t < 40.0))] = 0.01
-        profile = build_band_profile(_analysis_with_bands(low, 0.1, 0.1, 0.1))
+        profile = build_band_profile(analysis_with_bands(low, 0.1, 0.1, 0.1))
         assert profile is not None
 
         runs = kick_runs(profile, 0.5, 5.0, 45.0)
@@ -138,7 +138,7 @@ class TestKickRuns:
         """A window without a kick bar yields no run."""
         low = np.full(1800, 0.5, dtype=np.float32)
         low[np.arange(1800) * (240.0 / 1800) >= 200.0] = 0.01
-        profile = build_band_profile(_analysis_with_bands(low, 0.1, 0.1, 0.1))
+        profile = build_band_profile(analysis_with_bands(low, 0.1, 0.1, 0.1))
         assert profile is not None
 
         assert kick_runs(profile, 0.5, 200.0, 240.0) == []
@@ -159,8 +159,8 @@ class TestLoudnessReferencedLevel:
 
     def test_normalization_cancels(self) -> None:
         """Scaling all envelopes by a constant leaves the referenced level unchanged."""
-        a1 = _analysis_with_bands(0.4, 0.1, 0.2, 0.05)
-        a2 = _analysis_with_bands(0.2, 0.05, 0.1, 0.025)
+        a1 = analysis_with_bands(0.4, 0.1, 0.2, 0.05)
+        a2 = analysis_with_bands(0.2, 0.05, 0.1, 0.025)
         p1, p2 = build_band_profile(a1), build_band_profile(a2)
         assert p1 is not None
         assert p2 is not None
@@ -170,7 +170,7 @@ class TestLoudnessReferencedLevel:
 
     def test_louder_window_scores_higher(self) -> None:
         """A window with more low-band power than the track average scores > 1."""
-        a = _analysis_with_bands(0.1, 0.1, 0.1, 0.1)
+        a = analysis_with_bands(0.1, 0.1, 0.1, 0.1)
         a.band_rms_low = ([0.1] * 900) + ([0.5] * 900)  # louder low band, second half
         p = build_band_profile(a)
         assert p is not None
@@ -189,7 +189,7 @@ class TestInstrumentalClaimConfirmed:
         if elevated_spike:
             mid[(t >= 140.0) & (t < 142.0)] = 0.5
         low = np.full(1800, 0.05, dtype=np.float32)
-        profile = build_band_profile(_analysis_with_bands(low, low, mid, low, duration=240.0))
+        profile = build_band_profile(analysis_with_bands(low, low, mid, low, duration=240.0))
         assert profile is not None
         return profile
 

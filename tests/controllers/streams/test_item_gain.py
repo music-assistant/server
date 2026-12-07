@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import shutil
 import subprocess
 import sys
 from typing import TYPE_CHECKING
@@ -147,7 +146,6 @@ def test_what_calls_for_a_correction(
     assert corrected_gain(gain, TARGET, measured, running, spoken) == expected
 
 
-@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
 @pytest.mark.parametrize(
     "pcm_format",
     [
