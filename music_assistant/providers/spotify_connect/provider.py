@@ -546,11 +546,11 @@ class SpotifyConnectProvider(PluginProvider):
                     # Still the active Spotify device (just paused) → resume.
                     await daemon.backend.resume()
                 elif daemon.last_context_uri:
-                    # The user moved the active device away in the Spotify app.
-                    # Take playback back by (re)starting the last context on us,
-                    # which makes this device the active one again. The track
-                    # restarts from its beginning (there is no resume-at-position
-                    # play call).
+                    # The session is on another device: moved away in the Spotify
+                    # app, or on the Connect device of another player. Take playback
+                    # back by playing the last context on us, which makes this device
+                    # the active one again; the backend decides whether the track
+                    # continues at its position.
                     self.logger.info("Taking Spotify playback back to Music Assistant")
                     await daemon.backend.play(
                         daemon.last_context_uri, skip_to_uri=daemon.last_track_uri

@@ -110,6 +110,23 @@ acknowledged FIFO per command type. `play()` claims active device status first
 (`activate`) — a bare play would start local playback without a Connect transfer, leaving
 the Spotify apps unaware.
 
+Every daemon reports the account's session, also while another device plays it: its
+`playback_state` snapshot then says `is_active: false`, and the `playback_changed` deltas
+say nothing about activity. The backend follows its own device's activity (`auth_state`,
+`device_changed`, snapshots) and passes another device's session on only as its context,
+which taking playback back needs; as its own state, a second player would believe it
+already plays and never claim the session. `activate` moves the account's session to this
+device at its track, at the position Spotify holds for it (after quick moves that can lag
+behind, back to the track's start; a pick in the Spotify app moves it the same way), so
+`play()` continues it when it plays the requested context and starts that context from its
+beginning otherwise. A session that moves over from
+another device, through `activate` or a pick in the Spotify app, keeps playing and is announced
+only by `device_changed` (after an `activate`, about a second after its acknowledgement), so
+the backend asks for a fresh snapshot whenever its device becomes active. The position updates
+of such a move arrive while the device still mirrors another device's session, so the first
+snapshot after the device became active passes the session's position on, as it is at that
+moment (`position_ms` at `timestamp_ms`, advancing at `speed`).
+
 An `auth_state` reporting `logged_in: false` is always a `SESSION_INACTIVE`, never an
 error: the daemon keeps advertising itself for Connect while logged out, so awaiting a
 first pairing, the user signing out and another account taking the device over all leave
