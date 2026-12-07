@@ -4794,8 +4794,7 @@ class StreamsAudio:
         :param queue_id: Queue the item is streamed from.
         :param queue_item: Queue item the fade touches.
         :param pcm_format: Shared PCM format leaving queue processing.
-        :param crossfade_mode: Mode of the applied fade, SOURCE when the item's own
-            source applies it, or DISABLED when none is applied.
+        :param crossfade_mode: Mode of the applied fade, or DISABLED when none is applied.
         :param session_id: Queue session that owns processing-detail updates.
         :param overlay_enabled: Whether an overlay is mixed into this stream.
         """
