@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from music_assistant_models.config_entries import PlayerConfig
 from music_assistant_models.enums import PlaybackState, PlayerFeature, PlayerType, ProtocolRole
+from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.constants import (
@@ -551,4 +552,22 @@ class TestCmdStopEndsLiveSourceStreams:
         with pytest.raises(TimeoutError):
             await controller._handle_cmd_stop(player.player_id)
 
+        mock_mass.streams.release_live_source_streams.assert_called_once_with(player.player_id)
+
+    async def test_stop_of_a_player_that_can_not_be_reached_ends_them(
+        self, mock_mass: MagicMock, controller: PlayerController
+    ) -> None:
+        """A stop of a player that dropped off the network ends the streams, and raises."""
+        player, native, audio = _make_player_with_protocol(
+            mock_mass, controller, PlaybackState.PLAYING
+        )
+        native._attr_available = False
+        audio._attr_available = False
+        player.refresh_state(signal_event=False)
+        audio.stop = AsyncMock()  # type: ignore[method-assign]
+
+        with pytest.raises(PlayerUnavailableError):
+            await controller._handle_cmd_stop(player.player_id)
+
+        audio.stop.assert_not_awaited()
         mock_mass.streams.release_live_source_streams.assert_called_once_with(player.player_id)

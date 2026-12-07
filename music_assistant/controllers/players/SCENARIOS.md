@@ -1890,6 +1890,18 @@ also when the clip fails. Downstairs plays all along.
   - `test_announcements.py::test_an_announcement_to_a_member_of_a_fixed_group_leaves_the_group_playing`
   - `test_announcements.py::test_a_member_of_a_fixed_group_returns_to_it_after_an_announcement_that_failed`
 
+### GROUP-76 · A universal group stops for an announcement to the only member that plays it
+
+Downstairs, a universal group of Kitchen and Office with a fixed member list, plays, but Kitchen was
+stopped on the speaker itself, so only Office plays it. Downstairs can not play on without Office:
+an announcement to Office stops Downstairs for the clip, and Downstairs plays again afterwards, on
+Kitchen and Office.
+
+- End-to-end: **possible with** two speakers that do not announce natively, one of them stopped in
+  its own app, and a client that sends an announcement.
+- Proven by:
+  `test_announcements.py::test_a_universal_group_stops_for_an_announcement_to_its_only_member_that_plays`
+
 ### GROUP-35 · A play, a next, a previous or a seek on a group that plays already switches no member on
 
 Downstairs plays on Kitchen and Office: Den's plug refused to switch on when it started, and
