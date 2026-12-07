@@ -39,11 +39,13 @@ def _make_bridge() -> tuple[WledBridge, Mock, Mock]:
     return bridge, call_later, server.remove_client
 
 
-def _frame(timestamp_us: int, loudness: int = 40000, peak: int | None = None) -> ExtractedFrame:
+def _frame(
+    timestamp_us: int, loudness: int = 40000, peak: int | None = None, spectrum: int = 1000
+) -> ExtractedFrame:
     return ExtractedFrame(
         timestamp_us=timestamp_us,
         loudness=loudness,
-        spectrum=np.array([1000] * SPECTRUM_BINS),
+        spectrum=np.array([spectrum] * SPECTRUM_BINS),
         f_peak_freq=440,
         f_peak_amp=5000,
         peak=peak,
@@ -127,16 +129,41 @@ def test_render_only_promotes_due_frames_and_sends_packet() -> None:
     assert call_later.call_count >= 2
 
 
+def test_spectrum_is_smoothed_after_the_first_frame() -> None:
+    """The first frame is taken as is, later frames only move the spectrum part way."""
+    bridge, _, _ = _make_bridge()
+    bridge._on_stream_start()
+    bridge._on_frame(_frame(100_000, spectrum=30000))
+    bridge._on_frame(_frame(200_000, spectrum=0))
+    bridge._drain_pending(100_000)
+    assert bridge._latest_spectrum == [30000] * SPECTRUM_BINS
+    bridge._drain_pending(200_000)
+    assert bridge._latest_spectrum is not None
+    assert 0 < bridge._latest_spectrum[0] < 30000
+
+
+def test_smoothed_spectrum_returns_to_silence() -> None:
+    """Silent frames after loud ones bring every band back to exactly zero."""
+    bridge, _, _ = _make_bridge()
+    bridge._on_stream_start()
+    bridge._on_frame(_frame(0, spectrum=65535))
+    for i in range(1, 60):
+        bridge._on_frame(_frame(i * 25_000, spectrum=0))
+    bridge._drain_pending(60 * 25_000)
+    assert bridge._latest_spectrum == [0] * SPECTRUM_BINS
+
+
 def test_seek_and_stream_end_reset_state() -> None:
     """Seeking drops queued features; ending the stream stops the loop."""
     bridge, _, _ = _make_bridge()
     bridge._transport = Mock()
     bridge._on_stream_start()
+    bridge._on_frame(_frame(1_000_000))
     bridge._on_frame(_frame(2_000_000))
-    bridge._latest_loudness = 123
+    bridge._drain_pending(1_000_000)
     bridge._on_stream_clear()
     assert not bridge._pending_frames
-    assert bridge._latest_loudness == 0
+    assert bridge._latest_loudness is None
     bridge._on_stream_end()
     assert not bridge._is_streaming
     assert bridge._render_handle is None

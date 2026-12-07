@@ -90,7 +90,7 @@ FOLLOWING_THE_SETTING: list[Any] = [
     pytest.param(MusicCastPlayer, {}, DEFAULT_LEVELS, UNCOMPRESSED, id="musiccast"),
     # a room that leads no group
     pytest.param(
-        RaumfeldPlayer, {"_attr_group_members": []}, DEFAULT_LEVELS, UNCOMPRESSED, id="raumfeld"
+        RaumfeldPlayer, {"_attr_group_members": []}, DEFAULT_LEVELS, LOSSLESS, id="raumfeld"
     ),
     pytest.param(MediaAssistantPlayer, {}, DEFAULT_LEVELS, UNCOMPRESSED, id="roku"),
     pytest.param(WiimPlayer, {}, DEFAULT_LEVELS, UNCOMPRESSED, id="wiim"),
@@ -450,7 +450,7 @@ def test_formats_of_a_raumfeld_room_that_leads_a_group(
 
     assert offered_formats(leader) == {
         "levels": DEFAULT_LEVELS,
-        "default": UNCOMPRESSED,
+        "default": LOSSLESS,
         "declares_rates": True,
         "pairs": pairs_of_every_codec(pairs),
     }
