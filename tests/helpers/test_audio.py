@@ -254,18 +254,19 @@ async def test_a_source_slower_than_real_time_is_kept_ahead_with_silence() -> No
             yield _audio(0.05)
 
     loop = asyncio.get_running_loop()
-    started = loop.time()
     handed_over = 0
     leads: list[float] = []
     silence_s = 0.0
-    async for chunk in audio_source_head_start(_source(), _HEAD_START_FORMAT, 0.2):
-        handed_over += len(chunk)
-        leads.append(handed_over / _BYTES_PER_SECOND - (loop.time() - started))
-        if not any(chunk):
-            silence_s += len(chunk) / _BYTES_PER_SECOND
+    with virtual_loop_clock():
+        started = loop.time()
+        async for chunk in audio_source_head_start(_source(), _HEAD_START_FORMAT, 0.2):
+            handed_over += len(chunk)
+            leads.append(handed_over / _BYTES_PER_SECOND - (loop.time() - started))
+            if not any(chunk):
+                silence_s += len(chunk) / _BYTES_PER_SECOND
 
-    # loose bounds for a loaded test runner: the lead never runs out, silence made up for it
-    assert min(leads) > 0.05
+    # the lead never falls under half the head start
+    assert min(leads) >= 0.2 / 2
     assert silence_s >= 0.2 + 0.2
 
 
