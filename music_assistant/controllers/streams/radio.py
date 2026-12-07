@@ -2,7 +2,9 @@
 Reading a radio station: the stream its url points to, its audio and the titles it sends.
 
 Resolves the url of a station to the stream it plays and its stream type, and reads the ICY,
-legacy Shoutcast, HLS and plain streams of a station, with the titles they carry along.
+legacy Shoutcast and chained Ogg streams of a station with the titles they carry. For an HLS
+station it picks the variant and where it starts, and polls the titles. ffmpeg reads an HLS
+and a plain HTTP station itself.
 """
 
 from __future__ import annotations

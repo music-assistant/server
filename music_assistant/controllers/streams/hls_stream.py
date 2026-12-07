@@ -262,7 +262,8 @@ class HlsStream:
         :param pcm_format: PCM format the audio is read in.
         :param output_format: The FLAC format of the stream.
         :param frames: Length of the audio the stream declares, in frames.
-        :param head_start: Seconds of audio the stream may send ahead of playback.
+        :param head_start: Seconds of audio the stream may send ahead at the first request for
+            a segment, the start of its allowance (see `ALLOWANCE_RATE`).
         :param source_read_out: Reports whether the source of the item was read to its end.
         :param realtime: Whether the source of the item hands its audio over at playback
             pace. The stream then has short segments, a request never waits for an encode to

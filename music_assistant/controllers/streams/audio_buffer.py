@@ -607,8 +607,8 @@ class AudioBuffer:
             made and before its source is probed. Not asked when an existing buffer is reused.
         :raises AudioNotWanted: If the audio is no longer wanted before a buffer is made, or
             the buffer gave its audio up while this call waited for it.
-        :raises AudioError: If the buffer does not become ready, wrapping the typed
-            producer error (e.g. ProviderStreamLimitError) when there is one.
+        :raises AudioError: If the buffer does not become ready: the producer's own AudioError
+            (such as ProviderStreamLimitError) as it is, any other failure wrapped in one.
         :raises ProviderStreamLimitError: If a source in an unknown format can not get a
             source-stream slot to detect that format within the timeout.
         """

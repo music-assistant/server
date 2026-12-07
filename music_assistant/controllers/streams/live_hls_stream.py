@@ -91,8 +91,8 @@ class LiveHlsStream:
 
         :param sample_rate: Sample rate of the stream.
         :param head_start: Seconds of audio the encode of the stream hands over at once when it
-            starts, and runs ahead of the newest segment a player asked for. It is rounded up
-            to whole segments.
+            starts and, in a stream without a window, runs ahead of the newest segment a player
+            asked for. It is rounded up to whole segments.
         :param still_wanted: Reports whether the stream is still wanted, as when the playback
             session it belongs to still plays.
         :param logger: Logger for an encode that fails.

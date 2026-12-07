@@ -113,7 +113,14 @@ class OggPage:
 
 
 def parse_ogg_page(data: bytes | bytearray, offset: int = 0) -> tuple[OggPage, int] | None:
-    """Parse a single OGG page from buffer. Returns (OggPage, consumed) or None if incomplete."""
+    """
+    Parse a single OGG page from a buffer.
+
+    :param data: The buffer to read the page from.
+    :param offset: Where in the buffer the page starts.
+    :return: The page and the offset right after it, or None when the buffer does not hold a
+        whole page at the offset.
+    """
     if len(data) < offset + OGG_HEADER_SIZE:
         return None
 
