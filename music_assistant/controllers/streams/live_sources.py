@@ -207,9 +207,9 @@ class LiveSources:
                     session,
                     prov,
                     stream_session_id,
-                    # deliberately the owner, not the url's player: providers store this id
-                    # to stop or re-target the player later, and the url's player can be an
-                    # ephemeral protocol bridge whose id is invalid by then
+                    # deliberately the owner, as on_source_selected documents for a live source
+                    # on its own route: the url's player can be an ephemeral protocol bridge
+                    # whose id is invalid by then
                     player_id=source_player_id,
                     consumer_id=player.protocol_id,
                 )
@@ -305,6 +305,8 @@ class LiveSources:
         :param consumer_player_id: The id of the output protocol that will consume the stream.
         :return: None when ``media`` is not a live source playing on a player.
         :raises AudioSourceRefusedError: When the plugin of the source refuses this consumer.
+        :raises AudioError: When the session is unknown or was superseded, or its provider is
+            not available.
         """
         if not (session := self.get_live_audio_source_session(media)):
             return None

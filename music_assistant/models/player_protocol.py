@@ -140,7 +140,12 @@ class NativeAnnouncementUnavailable(Exception):
 
 
 class Delivery(StrEnum):
-    """How a player can be handed a stream."""
+    """
+    How a player can be handed a stream.
+
+    A file is WAV or MP3, an HLS stream FLAC; a way that a playable format names for another
+    codec is not used.
+    """
 
     # one response without a length
     STREAM = "stream"
@@ -383,20 +388,20 @@ class PlayerProtocol(ABC):
         Return if the player needs a Content-Length on a stream whose length is not known.
 
         Set this only for a player that stops or loops the audio without one. Every stream
-        that is not a file (see `fetches_files`) then declares a length it never reaches, and
-        is held open after its audio ends until the player played out what it received. A file
-        and an announcement are sent with their real length.
+        without a length then declares one it never reaches, and is held open after its audio
+        ends until the player played out what it received. A file (see `fetches_files`), the
+        parts of an HLS stream and an announcement are sent with their real length.
         """
         return False
 
     @property
     def shows_stream_titles(self) -> bool:
         """
-        Return if the player shows the titles sent inside the stream of a radio or live item.
+        Return if the player shows the titles sent inside the stream of a radio station.
 
-        Such a player gets them (as ICY metadata) in the stream of a radio station or live
-        source whenever it asks for them. The ICY metadata setting plays no part in that:
-        it only applies to a queue in flow mode.
+        Such a player gets them (as ICY metadata) in the stream of a radio station whenever it
+        asks for them. The ICY metadata setting plays no part in that: it only applies to a
+        queue in flow mode.
         """
         return False
 

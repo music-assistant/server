@@ -210,7 +210,7 @@ _HLS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
 }
 
-# the parts of the HLS stream of an item: its playlist, its init segment and its segments
+# the parts of an HLS stream: its playlist, its init segment and its segments
 _HLS_PART_PATTERN = (
     f"{re.escape(PLAYLIST_NAME)}|{re.escape(INIT_SEGMENT_NAME)}|\\d+{re.escape(SEGMENT_SUFFIX)}"
 )
@@ -313,9 +313,9 @@ class StreamsController(CoreController):
         self.audio = StreamsAudio(mass)
         self.audio_processing = AudioProcessingManager(mass)
         self._audio_analysis = AudioAnalysisController(self)
-        # Open per-item responses by queue, so a session rotation can abort the
-        # stale ones: some players (Sonos) sit out their old stream before they
-        # load the new session, and a response blocked in a write never notices
+        # Open responses by queue, of single items and flow streams alike, so a session
+        # rotation can abort the stale ones: some players (Sonos) sit out their old stream
+        # before they load the new session, and a response blocked in a write never notices
         # on its own that its session is gone
         self._open_item_streams: dict[str, list[tuple[str, web.Request]]] = {}
         # The tracks that players fetch as a file, and as an HLS stream
@@ -335,9 +335,10 @@ class StreamsController(CoreController):
         # player that lost the connection asks to continue after
         self._flow_bytes_sent: dict[str, tuple[str, int]] = {}
         # Number of queue streams (single item or flow) actively serving a player right now,
-        # counted for both entry points: the http routes and the raw-PCM get_stream helper.
-        # Audio analysis reads this (via audio_analysis.playback_active) to yield CPU while a
-        # queue stream is live. Announcements are a separate path that never runs analysis.
+        # and of live source streams, counted for the http routes and the raw-PCM get_stream
+        # helper alike. Audio analysis reads this (via audio_analysis.playback_active) to yield
+        # CPU while such a stream is live. Announcements are a separate path that never runs
+        # analysis.
         self._active_output_streams = 0
         # owners (e.g. a plugin) that require the item boundaries of a queue mixed, by queue id
         self._boundary_mix_owners: dict[str, set[str]] = {}
@@ -348,7 +349,7 @@ class StreamsController(CoreController):
         return self._audio_analysis
 
     def output_stream_active(self) -> bool:
-        """Return whether a queue stream (single item or flow) is actively serving a player."""
+        """Return whether a stream of a queue or of a live source is actively serving a player."""
         return self._active_output_streams > 0
 
     async def get_diagnostics(self) -> dict[str, SerializableType]:
@@ -880,7 +881,7 @@ class StreamsController(CoreController):
 
     def close_superseded_item_streams(self, queue_id: str, current_session_id: str | None) -> None:
         """
-        Abort open per-item responses of sessions the queue has moved past.
+        Abort the open responses of sessions the queue has moved past, flow streams included.
 
         :param queue_id: The queue whose open responses to check.
         :param current_session_id: The session that owns playback now; every open
@@ -1415,6 +1416,8 @@ class StreamsController(CoreController):
         :param consumer_player_id: The id of the output protocol that will consume the stream.
         :return: None when ``media`` is not a live source playing on a player.
         :raises AudioSourceRefusedError: When the plugin of the source refuses this consumer.
+        :raises AudioError: When the session is unknown or was superseded, or its provider is
+            not available.
         """
         return await self._live_sources.open_audio_source_stream(media, consumer_player_id)
 
@@ -1512,13 +1515,14 @@ class StreamsController(CoreController):
 
     async def _count_as_output_stream(self, inner: AsyncGenerator[bytes]) -> AsyncGenerator[bytes]:
         """
-        Forward a queue stream while it counts towards the active-output-stream gauge.
+        Forward a stream while it counts towards the active-output-stream gauge.
 
-        Direct-PCM consumers (AirPlay, Snapcast, Sendspin, Squeezelite, UGP, ...) call
-        ``get_stream`` instead of going through the HTTP route, so without this they never
-        register as playing and audio analysis keeps its idle CPU budget while they stream.
+        For a stream that no route counts itself, such as the raw PCM that direct-PCM
+        consumers (AirPlay, Snapcast, Sendspin, Squeezelite, UGP, ...) get from ``get_stream``:
+        without this they never register as playing and audio analysis keeps its idle CPU
+        budget while they stream.
 
-        :param inner: The queue (flow or single item) stream to forward.
+        :param inner: The stream to forward.
         """
         self._active_output_streams += 1
         try:
@@ -2214,9 +2218,8 @@ class StreamsController(CoreController):
             await resp.write(data)
 
         cut_off = False
-        # same registry as the single-item route: a forced-flow player (overlay)
-        # seeks through the same session rotation and its stale response must be
-        # abortable the same way
+        # same registry as the single-item route: a seek moves a flow stream to a new
+        # session as well, and its stale response must be abortable the same way
         stream_entry = (session_id, request)
         self._open_item_streams.setdefault(queue_id, []).append(stream_entry)
         try:
@@ -3382,6 +3385,9 @@ class StreamsController(CoreController):
         Announcement urls are registered under the id of the player, but the stream
         may be fetched by one of its protocols; the protocol that performs the fetch
         tells whether it needs one.
+
+        :param player_id: The id the announcement url is registered under.
+        :param announce_data: The data of the announcement.
         """
         announce_player = None
         if announce_player_id := announce_data.get("announce_player_id"):
