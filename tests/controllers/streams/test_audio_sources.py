@@ -34,7 +34,7 @@ from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 from music_assistant.constants import CONF_VOLUME_NORMALIZATION_TARGET
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.streams.audio import StreamsAudio
-from music_assistant.controllers.streams.controller import AudioSourceStream
+from music_assistant.controllers.streams.live_sources import AudioSourceStream
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player
 from music_assistant.models.plugin import PluginProvider
@@ -1154,7 +1154,7 @@ class TestAudioSourceStreamClose:
             streams.audio, streamdetails = live_source
         streams.mass.players.get_audio_source_session.return_value = session
         streams._count_as_output_stream = lambda chunks: chunks
-        streams._close_audio_source = AsyncMock(
+        streams._live_sources._close_audio_source = AsyncMock(
             side_effect=lambda *_args, **_kwargs: events.append("released")
         )
         source_stream = AudioSourceStream(

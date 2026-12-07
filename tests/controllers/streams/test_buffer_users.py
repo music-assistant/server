@@ -32,6 +32,7 @@ from music_assistant_models.player import PlayerMedia
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer, BufferUser
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.item_claims import ItemClaim
+from music_assistant.controllers.streams.live_sources import LiveSources
 from music_assistant.controllers.streams.queue_stream_requests import QueueStreamRequests
 from music_assistant.models.music_provider import ProviderStreamLimitError
 from tests.controllers.streams.route_rig import real_streams_controller
@@ -859,7 +860,8 @@ def _direct_pcm_stream(rig: SlotRig, queue_item: QueueItem) -> AsyncGenerator[by
     ctrl._active_output_streams = 0
     ctrl._queue_stream_requests = QueueStreamRequests(ctrl)
     ctrl._boundary_mix_owners = {}
-    ctrl._get_live_audio_source_session = Mock(return_value=None)
+    ctrl._live_sources = LiveSources(ctrl)
+    ctrl._live_sources.get_live_audio_source_session = Mock(return_value=None)
     ctrl._update_audio_processing_context = Mock()
     media = PlayerMedia(
         uri=queue_item.uri,

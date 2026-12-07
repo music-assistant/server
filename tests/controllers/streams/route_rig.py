@@ -39,6 +39,7 @@ from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.delivery import ItemDelivery
 from music_assistant.controllers.streams.file_stream import FileStream
 from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
+from music_assistant.controllers.streams.live_sources import LiveSources
 from music_assistant.controllers.streams.queue_stream_requests import QueueStreamRequests
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version, get_ffmpeg_stream
 from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
@@ -86,7 +87,6 @@ ROUTE_STUBS = {
     ),
     "_get_flow_start_item": "the live HLS tests set the item a flow starts at",
     "flow_stream_blends_items": "the live HLS tests set whether a flow blends its items",
-    "_resolve_audio_source_request": "the live HLS tests set the source a request names",
 }
 
 
@@ -100,8 +100,8 @@ def real_streams_controller(mass: Any, audio: Any, stubs: Mapping[str, str]) -> 
     """
     Return a real streams controller, built without its set-up, that leaves some methods a mock.
 
-    Every other method is the real one, and so are its item delivery and its queue stream
-    requests. An attribute the caller does not set raises AttributeError.
+    Every other method is the real one, and so are its item delivery, its queue stream requests
+    and its live sources. An attribute the caller does not set raises AttributeError.
 
     :param mass: The Music Assistant instance of the controller.
     :param audio: The audio side of the controller.
@@ -113,6 +113,7 @@ def real_streams_controller(mass: Any, audio: Any, stubs: Mapping[str, str]) -> 
     ctrl.audio = audio
     ctrl._item_delivery = ItemDelivery(ctrl)
     ctrl._queue_stream_requests = QueueStreamRequests(ctrl)
+    ctrl._live_sources = LiveSources(ctrl)
     for name in stubs:
         owner_name, _, method = name.rpartition(".")
         owner = getattr(ctrl, owner_name) if owner_name else ctrl
