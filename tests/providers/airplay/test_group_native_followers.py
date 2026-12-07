@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import pytest
 from music_assistant_models.constants import PLAYER_CONTROL_FAKE
 from music_assistant_models.enums import IdentifierType, PlaybackState
+from zeroconf import ServiceStateChange
 
 from music_assistant.constants import CONF_POWER_CONTROL
 from music_assistant.providers.sync_group.player import SyncGroupPlayer
@@ -279,6 +280,73 @@ async def test_a_follower_that_can_play_along_joins_the_session_that_plays_on(
     assert set(session.sync_clients) == {group.r, b}
     assert scenario.timeline == [("RINCON_A", ("set_members", None, ["RINCON_B"]))]
     assert _tracked(group) == [_player_of(group.r).player_id, follower.player_id]
+    await _stop(scenario, group.player)
+
+
+@pytest.mark.parametrize("comes_back", [True, False])
+async def test_a_follower_gets_a_moment_to_offer_airplay_again_once_it_is_free(
+    scenario: Scenario,
+    provider: AirPlayProvider,
+    caplog: pytest.LogCaptureFixture,
+    comes_back: bool,
+) -> None:
+    """
+    A follower that stopped offering AirPlay while it followed natively can still play along.
+
+    A LinkPlay speaker does so: it advertises its AirPlay receiver again about a second after
+    its native leader let it go.
+
+    :param comes_back: Whether its AirPlay receiver is back a second after it was let go of.
+    """
+    group = await _play_group(scenario, provider)
+    service = _service("Player B", f"00:11:22:33:44:{ord('B')}", f"192.168.1.{ord('B')}")
+    await _airplay(scenario, provider, "B")
+    await _announce(scenario, provider, service, ServiceStateChange.Removed)
+    follower = _player(scenario, "B")
+    output = follower.get_output_protocol_by_domain("airplay")
+    assert output is not None
+    assert not output.available
+    process, session = _cli(group.r), group.r.session
+    assert session is not None
+    released: list[bool] = []
+
+    async def _back_a_second_after_release(carry_out: Callable[[], Awaitable[None]]) -> None:
+        await carry_out()
+        if comes_back and not released:
+            scenario.mass.call_later(
+                1,
+                provider.on_mdns_service_state_change,
+                service.name,
+                ServiceStateChange.Added,
+                service,
+            )
+        released.append(True)
+
+    _on_group_command(scenario.protocol("RINCON_A"), _back_a_second_after_release)
+    if not comes_back:
+        scenario.expect_log("can not be grouped with")
+
+    task = await scenario.command(scenario.mass.players.cmd_ungroup(_player_of(group.a).player_id))
+    await scenario.advance(AFTER_IDLE_GRACE)
+
+    await task
+    assert released
+    if comes_back:
+        b = provider.get_player(f"ap0011223344{ord('B')}")
+        assert b is not None
+        assert follower.synced_to == _player_of(group.r).player_id
+        assert follower.playback_state == PlaybackState.PLAYING
+        assert follower.active_output_protocol == b.protocol_id
+        _assert_plays_on(scenario, group, process, "BR")
+        assert set(session.sync_clients) == {group.r, b}
+        assert _tracked(group) == [_player_of(group.r).player_id, follower.player_id]
+    else:
+        _assert_plays_on(scenario, group, process, "R")
+        assert follower.synced_to is None
+        assert _tracked(group) == [_player_of(group.r).player_id]
+        assert "Removing Player B from group Group Z: it can not be grouped with Player R" in (
+            caplog.text
+        )
     await _stop(scenario, group.player)
 
 

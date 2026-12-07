@@ -178,7 +178,7 @@ class LinkPlayPlayer(PlayerProtocol):
 
     @property
     def prefer_native_grouping(self) -> bool:
-        """Group compatible LinkPlay speakers natively, not via an audio protocol."""
+        """Prefer native LinkPlay grouping while the LinkPlay API is reachable."""
         return self._linkplay_available
 
     @property

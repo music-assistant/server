@@ -1081,8 +1081,9 @@ class PlayerProtocol(ABC):
         AirPlay/DLNA protocol that merely happens to be its preferred playback output. When
         this is set, grouping selection tries native grouping first; the usual compatibility
         checks still decide whether native grouping is actually possible, and every other
-        player keeps the default protocol-first ordering. Playback output selection is
-        unaffected.
+        player keeps the default protocol-first ordering. A group that is on an audio protocol
+        that can group members already, and that the player can play on, takes the player on
+        that protocol instead. Playback output selection is unaffected.
         """
         return False
 
