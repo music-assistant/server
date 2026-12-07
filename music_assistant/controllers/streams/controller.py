@@ -31,7 +31,6 @@ from music_assistant_models.enums import (
     ContentType,
     CrossfadeMode,
     MediaType,
-    PlaybackState,
     PlayerFeature,
     ProviderType,
     VolumeNormalizationMode,
@@ -40,7 +39,6 @@ from music_assistant_models.errors import (
     AudioError,
     InvalidDataError,
     MediaNotFoundError,
-    PlayerUnavailableError,
     ProviderUnavailableError,
     ResourceTemporarilyUnavailable,
     RetriesExhausted,
@@ -73,7 +71,6 @@ from music_assistant.constants import (
     VERBOSE_LOG_LEVEL,
     WILDCARD_BIND_IPS,
 )
-from music_assistant.controllers.player_queues.constants import FLOW_PLAYED_OUT_MARGIN
 from music_assistant.controllers.players.helpers import AnnounceData
 from music_assistant.controllers.streams.announcements import (
     DEFAULT_RENDER_TIMEOUT,
@@ -99,10 +96,7 @@ from music_assistant.controllers.streams.constants import (
     DEFAULT_PORT,
     DEFAULT_VOLUME_NORMALIZATION_MODE,
     FILE_HEAD_START,
-    FLOW_STREAM_MAX_LEAD_OUT_SECONDS,
     ICY_WRITE_SIZE,
-    LOST_STREAM_GRACE,
-    LOST_STREAM_POLL_SETTLE,
     OUTCOME_ONLY_NORMALIZATION_MODES,
     STREAM_HEAD_START,
     BufferSize,
@@ -147,6 +141,10 @@ from music_assistant.controllers.streams.live_hls_stream import (
     LiveHlsStream,
 )
 from music_assistant.controllers.streams.mixed_track import SMART_FADE_STRETCH, MixedTrack
+from music_assistant.controllers.streams.queue_stream_requests import (
+    REQUEST_QUEUE_ITEM_ID,
+    QueueStreamRequests,
+)
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
 from music_assistant.controllers.streams.source_length import (
     source_length_is_known,
@@ -203,9 +201,6 @@ if TYPE_CHECKING:
 
 
 isfile = wrap(os.path.isfile)
-
-# request-scoped key under which a per-item stream request records the queue item it resolved to
-_REQUEST_QUEUE_ITEM_ID = "queue_item_id"
 
 # the headers of every part of an HLS stream, which has a length of its own. A Cast receiver
 # fetches the parts from the web page of its app, which only reads what allows its origin
@@ -426,11 +421,6 @@ class StreamsController(CoreController):
         self.audio = StreamsAudio(mass)
         self.audio_processing = AudioProcessingManager(mass)
         self._audio_analysis = AudioAnalysisController(self)
-        # Open responses by queue, of single items and flow streams alike, so a session
-        # rotation can abort the stale ones: some players (Sonos) sit out their old stream
-        # before they load the new session, and a response blocked in a write never notices
-        # on its own that its session is gone
-        self._open_item_streams: dict[str, list[tuple[str, web.Request]]] = {}
         # The tracks that players fetch as a file, and as an HLS stream
         self._file_streams: KeptStreams[FileStream] = KeptStreams()
         self._hls_streams: KeptStreams[HlsStream] = KeptStreams()
@@ -439,14 +429,7 @@ class StreamsController(CoreController):
         self._live_hls_streams: KeptStreams[LiveHlsStream] = KeptStreams()
         self._live_source_streams: KeptStreams[LiveHlsStream] = KeptStreams()
         self._item_delivery = ItemDelivery(self)
-        # Per queue, the session and the items whose GET requests ended in it since the
-        # player last asked for another item, which that next request checks
-        self._ended_item_streams: dict[str, tuple[str, set[str]]] = {}
-        # Per queue, the session and the items whose audio went out to a player in full in it
-        self._items_served_to_end: dict[str, tuple[str, set[str]]] = {}
-        # Per player, the path of the flow stream it got last and the bytes sent of it, which a
-        # player that lost the connection asks to continue after
-        self._flow_bytes_sent: dict[str, tuple[str, int]] = {}
+        self._queue_stream_requests = QueueStreamRequests(self)
         # Number of queue streams (single item or flow) actively serving a player right now,
         # and of live source streams, counted for the http routes and the raw-PCM get_stream
         # helper alike. Audio analysis reads this (via audio_analysis.playback_active) to yield
@@ -992,21 +975,15 @@ class StreamsController(CoreController):
             stream_url += f"/{PLAYLIST_NAME}"
         return stream_url
 
-    def close_superseded_item_streams(self, queue_id: str, current_session_id: str | None) -> None:
+    def close_superseded_streams(self, queue_id: str, current_session_id: str | None) -> None:
         """
-        Abort the open responses of sessions the queue has moved past, flow streams included.
+        Abort the open responses of the streams of a queue in sessions it has moved past.
 
         :param queue_id: The queue whose open responses to check.
         :param current_session_id: The session that owns playback now; every open
             response of another session is aborted.
         """
-        for session_id, request in list(self._open_item_streams.get(queue_id) or []):
-            if session_id == current_session_id:
-                continue
-            # aborted rather than closed: a graceful close waits for the very send
-            # buffer the player stopped reading, which is what kept this alive
-            if (transport := request.transport) is not None:
-                transport.abort()
+        self._queue_stream_requests.close_superseded_streams(queue_id, current_session_id)
 
     def requested_item_ids(self, queue_id: str, session_id: str) -> set[str]:
         """
@@ -1017,7 +994,7 @@ class StreamsController(CoreController):
         :param queue_id: The queue whose stream requests to look at.
         :param session_id: The playback session the requests must belong to.
         """
-        return self._requested_item_ids(queue_id, session_id)
+        return self._queue_stream_requests.requested_item_ids(queue_id, session_id)
 
     def served_to_end(self, queue_id: str, session_id: str, queue_item_id: str) -> bool:
         """
@@ -1027,8 +1004,7 @@ class StreamsController(CoreController):
         :param session_id: The playback session the item was streamed in.
         :param queue_item_id: The queue item.
         """
-        record = self._items_served_to_end.get(queue_id)
-        return record is not None and record[0] == session_id and queue_item_id in record[1]
+        return self._queue_stream_requests.served_to_end(queue_id, session_id, queue_item_id)
 
     def restart_lost_stream(self, stream_url: str) -> bool:
         """
@@ -1040,18 +1016,7 @@ class StreamsController(CoreController):
         :param stream_url: The URL of the stream the player gave up on.
         :return: Whether the queue restarts.
         """
-        flow_url_prefix = f"{self.base_url}/flow/"
-        if not stream_url.startswith(flow_url_prefix):
-            return False
-        # <session_id>/<queue_id>/<queue_item_id>/<player_id>.<fmt>, with the playlist of an
-        # HLS stream under it
-        url_parts = (
-            stream_url.removeprefix(flow_url_prefix).removesuffix(f"/{PLAYLIST_NAME}").split("/")
-        )
-        if len(url_parts) != 4:
-            return False
-        session_id, queue_id = url_parts[:2]
-        return self.mass.player_queues.restart_lost_flow_stream(queue_id, session_id)
+        return self._queue_stream_requests.restart_lost_stream(stream_url)
 
     def item_delivery(
         self,
@@ -1209,14 +1174,14 @@ class StreamsController(CoreController):
         queue_item = _resolve_queue_item(self.mass, request, queue_id, player)
         queue_item_id = queue_item.queue_item_id
         # the sweeps over open requests read the item from here, however the URL named it
-        request[_REQUEST_QUEUE_ITEM_ID] = queue_item_id
+        request[REQUEST_QUEUE_ITEM_ID] = queue_item_id
         hls_part = request.match_info.get("hls_part")
 
         # registered before any await below: a session rotation mid-setup must be
         # able to abort this response too, or a stale request keeps its connection
         # open (gating some players' cutover) until the player times it out
         stream_entry = (session_id, request)
-        self._open_item_streams.setdefault(queue_id, []).append(stream_entry)
+        self._queue_stream_requests.register_open_stream(queue_id, stream_entry)
         # the player decided to play this item, so its queue keeps the item's audio from
         # here on, also when a queue change during the setup below makes another item next
         end_item_claim = (
@@ -1236,7 +1201,9 @@ class StreamsController(CoreController):
                 # a track the player gave up on may still fill a source that holds the stream
                 # slot this request needs; this request counts as open, so asking for a track
                 # again keeps its source
-                await self._release_abandoned_item_sources(queue_id, session_id, queue_data)
+                await self._queue_stream_requests.release_abandoned_item_sources(
+                    queue_id, session_id, queue_data
+                )
             await self._ensure_item_streamdetails(request, queue_item)
             if request.method == "GET" and queue_item.media_type == MediaType.PODCAST_EPISODE:
                 await self._wait_for_source_length(request, player, queue_item)
@@ -1260,9 +1227,11 @@ class StreamsController(CoreController):
             )
             return resp
         finally:
-            self._end_item_request(request, queue_data, queue_item_id, stream_entry, end_item_claim)
+            self._queue_stream_requests.end_item_request(
+                request, queue_data, queue_item_id, stream_entry, end_item_claim
+            )
             if hold_until_played_out:
-                await self._finish_item_stream(
+                await self._queue_stream_requests.finish_item_stream(
                     request, resp, queue_data, queue_item, session_id, player
                 )
 
@@ -1416,7 +1385,9 @@ class StreamsController(CoreController):
             request, queue, start_queue_item, player, queue_data, plan
         )
         if hold_lead_out:
-            await self._finish_flow_stream(request, resp, queue_id, session_id, player)
+            await self._queue_stream_requests.finish_flow_stream(
+                request, resp, queue_id, session_id, player
+            )
 
         return resp
 
@@ -2182,7 +2153,7 @@ class StreamsController(CoreController):
                     and session_id is not None
                     and not (queue_item.streamdetails and queue_item.streamdetails.stream_error)
                 ):
-                    self._mark_served_to_end(
+                    self._queue_stream_requests.mark_served_to_end(
                         queue_item.queue_id, session_id, queue_item.queue_item_id
                     )
 
@@ -2307,47 +2278,6 @@ class StreamsController(CoreController):
             icy=icy,
         )
 
-    def _end_item_request(
-        self,
-        request: web.Request,
-        queue_data: PlayerQueueData,
-        queue_item_id: str,
-        stream_entry: tuple[str, web.Request],
-        end_item_claim: Callable[[], None] | None,
-    ) -> None:
-        """
-        Let go of what an ended request for a queue item held, and record that it ended.
-
-        :param request: The request of the player.
-        :param queue_data: The record of the queue, which tells whether its session still plays.
-        :param queue_item_id: The queue item the request asked for.
-        :param stream_entry: The registration of the request among the open ones.
-        :param end_item_claim: Ends the claim of the request on the item, if it holds one.
-        """
-        queue_id = request.match_info["queue_id"]
-        session_id = request.match_info["session_id"]
-        if end_item_claim is not None:
-            end_item_claim()
-        # read while this request is still registered: only what the player asked for
-        # after it tells whether the player moved on from this track
-        newer_item_ids = self._requested_item_ids(queue_id, session_id, after=stream_entry)
-        self._unregister_open_stream(queue_id, stream_entry)
-        if request.method == "GET" and queue_data.session_id == session_id:
-            # a request for another track that only comes in later is not open yet to
-            # count as newer here, so it finds this one in the record instead
-            self._ended_item_ids(queue_id, session_id).add(queue_item_id)
-            if newer_item_ids and queue_item_id not in self._requested_item_ids(
-                queue_id, session_id
-            ):
-                # the player asked for another track after this one and nothing streams
-                # this one any more: if its source still fills, the player gave up on it
-                # and the newer request may wait for its stream slot. Released in the
-                # background, so a failing release cannot skip the source teardown after it
-                self.mass.create_task(
-                    self.mass.player_queues.release_failed_item_source(queue_id, queue_item_id),
-                    task_name=f"release_dropped_item_source_{queue_id}",
-                )
-
     async def _stream_item(
         self,
         request: web.Request,
@@ -2396,11 +2326,11 @@ class StreamsController(CoreController):
             and queue_item.media_type == MediaType.RADIO
         ):
             # a radio item never ends by itself
-            self._watch_lost_stream(
+            self._queue_stream_requests.watch_lost_stream(
                 request, queue_data, session_id, player, queue_item.queue_item_id
             )
         if stream_completed and first_chunk_received and not queue_item.streamdetails.stream_error:
-            self._mark_served_to_end(queue_id, session_id, queue_item_id)
+            self._queue_stream_requests.mark_served_to_end(queue_id, session_id, queue_item_id)
         if stream_failure is not None or queue_item.streamdetails.stream_error:
             # every stage in between replaces the message with one of its own, so
             # the reason worth reporting is the one at the bottom of the chain
@@ -2612,7 +2542,7 @@ class StreamsController(CoreController):
             request.method == "GET"
             and request.headers.get("Range")
             and (range_start := request.http_range.start)
-            and (flow_sent := self._flow_bytes_sent.get(player_id))
+            and (flow_sent := self._queue_stream_requests.flow_bytes_sent(player_id))
             and flow_sent[0] == request.path
             and range_start <= flow_sent[1]
             and self.mass.player_queues.restart_lost_flow_stream(queue_id, session_id)
@@ -2685,7 +2615,7 @@ class StreamsController(CoreController):
         :param queue_data: The record of the queue, which tells whether its session still plays.
         :param plan: The formats and the mixing the flow stream is made with.
         :return: The response, and whether the stream ran to its end on a player that needs a
-            content length, which `_finish_flow_stream` then closes.
+            content length, which `QueueStreamRequests.finish_flow_stream` then closes.
         """
         queue_id = request.match_info["queue_id"]
         player_id = request.match_info["player_id"]
@@ -2769,7 +2699,7 @@ class StreamsController(CoreController):
         )
 
         if not self.mass.player_queues.flow_stream_finished(queue_id):
-            self._watch_lost_stream(request, queue_data, session_id, player)
+            self._queue_stream_requests.watch_lost_stream(request, queue_data, session_id, player)
         return resp, not cut_off and player.requires_content_length
 
     async def _write_flow_stream(
@@ -2807,14 +2737,14 @@ class StreamsController(CoreController):
             nonlocal bytes_sent
             # counted before the write, so a player never holds more than recorded
             bytes_sent += len(data)
-            self._flow_bytes_sent[player_id] = (request.path, bytes_sent)
+            self._queue_stream_requests.record_flow_bytes_sent(player_id, request.path, bytes_sent)
             await resp.write(data)
 
         cut_off = False
         # same registry as the single-item route: a seek moves a flow stream to a new
-        # session as well, and its stale response must be abortable the same way
+        # session too, and its stale response must be abortable the same way
         stream_entry = (session_id, request)
-        self._open_item_streams.setdefault(queue_id, []).append(stream_entry)
+        self._queue_stream_requests.register_open_stream(queue_id, stream_entry)
         try:
             if queue_data.session_id != session_id:
                 # rotated during the setup of the stream: the sweep could not see this
@@ -2862,7 +2792,7 @@ class StreamsController(CoreController):
             resp.force_close()
         finally:
             self._active_output_streams -= 1
-            self._unregister_open_stream(queue_id, stream_entry)
+            self._queue_stream_requests.unregister_open_stream(queue_id, stream_entry)
         return cut_off
 
     async def _serve_file(
@@ -3061,7 +2991,9 @@ class StreamsController(CoreController):
             )
         elif offset >= file.size:
             # the audio ran up to the end of the file, its real size once it ended short
-            self._mark_served_to_end(queue_item.queue_id, session_id, queue_item.queue_item_id)
+            self._queue_stream_requests.mark_served_to_end(
+                queue_item.queue_id, session_id, queue_item.queue_item_id
+            )
             self._log_cut_off(queue_item, file)
         return offset
 
@@ -3355,7 +3287,9 @@ class StreamsController(CoreController):
         if segment is None:
             raise web.HTTPNotFound(reason=f"The audio broke off before segment {index}")
         if index == hls.segment_count - 1 and not queue_item.streamdetails.stream_error:
-            self._mark_served_to_end(queue.queue_id, session_id, queue_item.queue_item_id)
+            self._queue_stream_requests.mark_served_to_end(
+                queue.queue_id, session_id, queue_item.queue_item_id
+            )
         return segment
 
     async def _encode_hls(
@@ -4156,310 +4090,6 @@ class StreamsController(CoreController):
             queue_item_id = queue.current_item.queue_item_id
         return self.mass.player_queues.get_item(queue.queue_id, queue_item_id)
 
-    async def _finish_flow_stream(
-        self,
-        request: web.Request,
-        resp: web.StreamResponse,
-        queue_id: str,
-        session_id: str,
-        protocol: PlayerProtocol,
-    ) -> None:
-        """
-        Close a fully served flow stream, giving the player time to drain when it ends the queue.
-
-        :param request: The flow stream request.
-        :param resp: The flow stream response, already fully written.
-        :param queue_id: Id of the queue the flow stream belongs to.
-        :param session_id: Stream session this response was opened for.
-        :param protocol: The output protocol that requested the flow stream.
-        """
-        if self.mass.player_queues.flow_queue_exhausted(queue_id, session_id):
-            # the player is still holding audio it has not rendered yet and drops that as
-            # soon as the stream ends, so let it play out first.
-            # a flow that ends to be restarted right away gets no such grace: there the
-            # player should go idle as soon as possible so the next stream can start.
-            self.logger.debug(
-                "Flow stream for queue %s reached the end of the queue - holding the "
-                "connection open (at most %ss) until the player played out its buffer",
-                queue_id,
-                FLOW_STREAM_MAX_LEAD_OUT_SECONDS,
-            )
-            for _ in range(FLOW_STREAM_MAX_LEAD_OUT_SECONDS):
-                if request.transport is None or self.mass.player_queues.flow_stream_played_out(
-                    queue_id, session_id, protocol
-                ):
-                    break
-                await asyncio.sleep(1)
-        # aiohttp derives keep-alive from the request, so the 'Connection: close' we
-        # advertise is relayed to the player but never applied to the response itself.
-        # Without this the player is left waiting on a stream that already ended.
-        resp.force_close()
-
-    async def _finish_item_stream(
-        self,
-        request: web.Request,
-        resp: web.StreamResponse,
-        queue_data: PlayerQueueData,
-        queue_item: QueueItem,
-        session_id: str,
-        protocol: PlayerProtocol,
-    ) -> None:
-        """
-        Close a fully served single item stream once the player played its audio out.
-
-        :param request: The request of the player.
-        :param resp: The response, already fully written.
-        :param queue_data: The data of the queue the item belongs to.
-        :param queue_item: The queue item the stream carried.
-        :param session_id: Stream session this response was opened for.
-        :param protocol: The output protocol that requested the stream.
-        """
-        for _ in range(FLOW_STREAM_MAX_LEAD_OUT_SECONDS):
-            if request.transport is None or self._item_played_out(
-                queue_data, queue_item, session_id, protocol
-            ):
-                break
-            await asyncio.sleep(1)
-        resp.force_close()
-
-    def _item_played_out(
-        self,
-        queue_data: PlayerQueueData,
-        queue_item: QueueItem,
-        session_id: str,
-        protocol: PlayerProtocol,
-    ) -> bool:
-        """
-        Return whether a player is done with the audio of the single item stream of a queue item.
-
-        True once the protocol has played everything the stream sent, and as soon as the queue
-        moved on: to another item, a newer session, a pause or a stop.
-
-        :param queue_data: The data of the queue the item belongs to.
-        :param queue_item: The queue item the stream carried.
-        :param session_id: Stream session the stream was opened for.
-        :param protocol: The output protocol that requested the stream.
-        """
-        queue = queue_data.queue
-        if (
-            queue_data.session_id != session_id
-            or queue.state != PlaybackState.PLAYING
-            or queue.current_item is None
-            or queue.current_item.queue_item_id != queue_item.queue_item_id
-        ):
-            return True
-        streamed = queue_item.streamdetails.seconds_streamed if queue_item.streamdetails else None
-        # both are in the time of the stream (after any speed change), which starts at a seek
-        # position
-        played = protocol.corrected_elapsed_time or 0
-        return played >= (streamed or 0) - FLOW_PLAYED_OUT_MARGIN
-
-    def _watch_lost_stream(
-        self,
-        request: web.Request,
-        queue_data: PlayerQueueData,
-        session_id: str,
-        protocol: PlayerProtocol,
-        queue_item_id: str | None = None,
-    ) -> None:
-        """
-        Restart the queue of a stream its player closed, unless the player asks for it again.
-
-        For a stream that does not end by itself. The queue restarts where it plays now when
-        the player has no stream of the session open again after LOST_STREAM_GRACE seconds.
-        A player that is still connected or was stopped, or a session the queue moved past,
-        restarts nothing.
-
-        :param request: The stream request whose response ended.
-        :param queue_data: The server-side record of the queue the stream belongs to.
-        :param session_id: Stream session the response was opened for.
-        :param protocol: The output protocol that requested the stream.
-        :param queue_item_id: The item of a single item stream, which only restarts while it
-            is still the current item of the queue; None for a flow stream.
-        """
-        if (
-            request.transport is not None
-            or queue_data.session_id != session_id
-            or (protocol.player and protocol.player.stop_called)
-        ):
-            return
-        queue = queue_data.queue
-        player_id = request.match_info["player_id"]
-        self.logger.debug(
-            "Player %s closed its stream of %s: restarting playback unless it asks for the "
-            "stream again within %s seconds",
-            protocol.display_name,
-            queue.display_name,
-            LOST_STREAM_GRACE,
-        )
-        self.mass.call_later(
-            LOST_STREAM_GRACE,
-            self._restart_lost_stream_unless_reopened,
-            queue.queue_id,
-            session_id,
-            player_id,
-            queue_item_id,
-            task_id=f"lost_stream_{queue.queue_id}_{player_id}",
-        )
-
-    async def _restart_lost_stream_unless_reopened(
-        self, queue_id: str, session_id: str, player_id: str, queue_item_id: str | None = None
-    ) -> None:
-        """
-        Restart a queue whose player lost its stream, unless the player has one open again.
-
-        :param queue_id: The queue the lost stream belongs to.
-        :param session_id: Stream session of the lost stream.
-        :param player_id: The id the player requested the lost stream under.
-        :param queue_item_id: The item of a lost single item stream; None for a flow stream.
-        """
-        if self._stream_reopened(queue_id, session_id, player_id):
-            return
-        protocol = self.mass.players.get_output_protocol(player_id)
-        if protocol is not None and protocol.needs_poll:
-            # a player without state events may have been stopped at the device since its
-            # last poll
-            try:
-                await protocol.poll()
-            except PlayerUnavailableError:
-                self.logger.debug(
-                    "Not restarting the lost stream of %s: it is unavailable",
-                    protocol.display_name,
-                )
-                return
-            except Exception as err:
-                self.logger.warning(
-                    "Not restarting the lost stream of %s: polling it failed: %s",
-                    protocol.display_name,
-                    err,
-                    exc_info=err if self.logger.isEnabledFor(10) else None,
-                )
-                return
-            await asyncio.sleep(LOST_STREAM_POLL_SETTLE)
-            if self._stream_reopened(queue_id, session_id, player_id):
-                return
-        self.mass.player_queues.restart_lost_flow_stream(
-            queue_id, session_id, only_while_playing=True, queue_item_id=queue_item_id
-        )
-
-    def _stream_reopened(self, queue_id: str, session_id: str, player_id: str) -> bool:
-        """
-        Return whether a player has a stream of a session open again.
-
-        :param queue_id: The queue the stream belongs to.
-        :param session_id: Stream session of the stream.
-        :param player_id: The id the player requested the stream under.
-        """
-        return any(
-            entry_session_id == session_id
-            and request.method == "GET"
-            and request.match_info.get("player_id") == player_id
-            and request.transport is not None
-            for entry_session_id, request in self._open_item_streams.get(queue_id) or []
-        )
-
-    def _requested_item_ids(
-        self,
-        queue_id: str,
-        session_id: str,
-        after: tuple[str, web.Request] | None = None,
-    ) -> set[str]:
-        """
-        Return the ids of the queue items that players still have an open GET request for.
-
-        :param queue_id: The queue whose stream requests to look at.
-        :param session_id: The playback session the requests must belong to.
-        :param after: Only count the requests that came in after this registered one.
-        """
-        entries = self._open_item_streams.get(queue_id) or []
-        if after is not None:
-            entries = entries[entries.index(after) + 1 :] if after in entries else []
-        # a request whose player closed the connection no longer counts, even while its
-        # handler has yet to notice that on its next write
-        return {
-            _request_queue_item_id(request)
-            for entry_session_id, request in entries
-            if entry_session_id == session_id
-            and request.method == "GET"
-            and request.transport is not None
-        }
-
-    def _unregister_open_stream(self, queue_id: str, stream_entry: tuple[str, web.Request]) -> None:
-        """
-        Take an ended request out of the open stream requests of its queue.
-
-        :param queue_id: The queue the request streams.
-        :param stream_entry: The registration of the request among the open ones.
-        """
-        if entries := self._open_item_streams.get(queue_id):
-            with suppress(ValueError):
-                entries.remove(stream_entry)
-            if not entries:
-                del self._open_item_streams[queue_id]
-
-    def _ended_item_ids(self, queue_id: str, session_id: str) -> set[str]:
-        """
-        Return the items whose GET requests ended since the player last asked for another one.
-
-        :param queue_id: The queue the requests belong to.
-        :param session_id: The playback session the requests belong to; what an earlier
-            session recorded is dropped.
-        """
-        record = self._ended_item_streams.get(queue_id)
-        if record is None or record[0] != session_id:
-            record = self._ended_item_streams[queue_id] = (session_id, set())
-        return record[1]
-
-    def _mark_served_to_end(self, queue_id: str, session_id: str, queue_item_id: str) -> None:
-        """
-        Record that all of the audio of a queue item went out to a player.
-
-        :param queue_id: The queue the item belongs to.
-        :param session_id: The playback session the item was streamed in; what an earlier
-            session recorded is dropped.
-        :param queue_item_id: The queue item.
-        """
-        record = self._items_served_to_end.get(queue_id)
-        if record is None or record[0] != session_id:
-            record = self._items_served_to_end[queue_id] = (session_id, set())
-        record[1].add(queue_item_id)
-
-    async def _release_abandoned_item_sources(
-        self, queue_id: str, session_id: str, queue_data: PlayerQueueData
-    ) -> None:
-        """
-        Release the sources of the tracks a player moved away from to ask for another one.
-
-        These are the track it fetched last, the tracks whose requests ended since it last
-        asked for another one and the tracks it hung up on, unless an open request still
-        streams them.
-
-        :param queue_id: The queue the player streams.
-        :param session_id: The playback session the player streams in.
-        :param queue_data: The queue's server-side record.
-        """
-        candidate_ids = set(self._ended_item_ids(queue_id, session_id))
-        if queue_data.last_served_item_id is not None:
-            candidate_ids.add(queue_data.last_served_item_id)
-        # a player that hung up before its first audio left a request that has not ended
-        # yet, while its source may already hold the slot
-        candidate_ids.update(
-            _request_queue_item_id(request)
-            for entry_session_id, request in self._open_item_streams.get(queue_id) or []
-            if entry_session_id == session_id
-            and request.method == "GET"
-            and request.transport is None
-        )
-        for item_id in candidate_ids:
-            # checked anew for every track, as each release suspends while the source stops
-            if queue_data.session_id != session_id:
-                return
-            if item_id in self._requested_item_ids(queue_id, session_id):
-                # still, or again, streamed: it keeps its source and stays recorded
-                continue
-            self._ended_item_ids(queue_id, session_id).discard(item_id)
-            await self.mass.player_queues.release_failed_item_source(queue_id, item_id)
-
     def _log_request(self, request: web.Request) -> None:
         """Log request."""
         if self.logger.isEnabledFor(VERBOSE_LOG_LEVEL):
@@ -4893,13 +4523,6 @@ def _source_read_out(queue_item: QueueItem, mix: MixedTrack | None) -> bool:
     assert queue_item.streamdetails is not None
     buffer = queue_item.streamdetails.buffer
     return buffer is not None and buffer.eof and not buffer.has_error
-
-
-def _request_queue_item_id(request: web.Request) -> str:
-    """Return the queue item a registered stream request plays, however its URL named it."""
-    # a request addressed by queue position resolved its item on the way in; the id and
-    # flow routes name it in the URL
-    return request.get(_REQUEST_QUEUE_ITEM_ID) or request.match_info["queue_item_id"]
 
 
 def _root_cause(err: BaseException) -> BaseException:

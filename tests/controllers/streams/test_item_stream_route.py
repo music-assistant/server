@@ -86,7 +86,9 @@ async def test_a_stream_runs_to_the_end_of_its_audio(rig: SingleItemRig) -> None
 
     assert body == CHUNK * 3
     rig.ctrl.mass.player_queues.track_loaded_in_buffer.assert_called_once_with(QUEUE_ID, ITEM_ID)
-    rig.ctrl._mark_served_to_end.assert_called_once_with(QUEUE_ID, SESSION_ID, ITEM_ID)
+    rig.ctrl._queue_stream_requests.mark_served_to_end.assert_called_once_with(
+        QUEUE_ID, SESSION_ID, ITEM_ID
+    )
 
 
 async def test_a_stream_ends_when_playback_moves_on_while_it_plays(rig: SingleItemRig) -> None:
@@ -103,7 +105,7 @@ async def test_a_stream_ends_when_playback_moves_on_while_it_plays(rig: SingleIt
     rig.ctrl.logger.debug.assert_any_call(
         "Ending stream for %s: session %s is no longer current", ITEM_ID, SESSION_ID
     )
-    rig.ctrl._mark_served_to_end.assert_not_called()
+    rig.ctrl._queue_stream_requests.mark_served_to_end.assert_not_called()
 
 
 async def test_a_stream_without_any_audio_was_not_served_to_its_end(rig: SingleItemRig) -> None:
@@ -114,7 +116,7 @@ async def test_a_stream_without_any_audio_was_not_served_to_its_end(rig: SingleI
 
     assert body == b""
     rig.ctrl.mass.player_queues.track_loaded_in_buffer.assert_not_called()
-    rig.ctrl._mark_served_to_end.assert_not_called()
+    rig.ctrl._queue_stream_requests.mark_served_to_end.assert_not_called()
 
 
 async def test_a_stream_counts_as_an_output_stream_while_it_plays(rig: SingleItemRig) -> None:
@@ -138,7 +140,7 @@ async def test_a_failed_stream_to_a_player_that_needs_a_length_is_closed_at_once
 ) -> None:
     """The player is not left waiting for the rest of a length the stream will never reach."""
     rig.player.requires_content_length = True
-    rig.ctrl._finish_item_stream = AsyncMock()
+    rig.ctrl._queue_stream_requests.finish_item_stream = AsyncMock()
 
     async def _broken_off(**_kwargs: Any) -> AsyncGenerator[bytes]:
         yield CHUNK
@@ -150,17 +152,17 @@ async def test_a_failed_stream_to_a_player_that_needs_a_length_is_closed_at_once
 
     assert body == CHUNK
     assert not resp.keep_alive
-    rig.ctrl._finish_item_stream.assert_not_awaited()
+    rig.ctrl._queue_stream_requests.finish_item_stream.assert_not_awaited()
     assert rig.ctrl.logger.error.call_args.args[0] == "Error streaming QueueItem %s (%s) to %s: %s"
 
 
 async def test_a_probe_does_not_count_as_the_end_of_the_item(rig: SingleItemRig) -> None:
     """Only a request for the audio tells that the player is done with the item when it ends."""
     await rig.fetch(method="HEAD")
-    rig.ctrl._ended_item_ids.assert_not_called()
+    rig.ctrl._queue_stream_requests._ended_item_ids.assert_not_called()
 
     await rig.fetch()
-    rig.ctrl._ended_item_ids.assert_called_once_with(QUEUE_ID, SESSION_ID)
+    rig.ctrl._queue_stream_requests._ended_item_ids.assert_called_once_with(QUEUE_ID, SESSION_ID)
 
 
 async def test_the_processing_details_of_the_item_name_its_format(rig: SingleItemRig) -> None:

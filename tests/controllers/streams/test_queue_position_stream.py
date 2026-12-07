@@ -40,8 +40,6 @@ def _make_controller() -> Any:
     ctrl = real_streams_controller(MagicMock(), MagicMock(), {})
     ctrl.logger = Mock()
     ctrl._log_request = Mock()
-    ctrl._open_item_streams = {}
-    ctrl._ended_item_streams = {}
 
     queue = MagicMock()
     queue.queue_id = QUEUE_ID
@@ -199,6 +197,6 @@ def test_the_sweeps_read_a_flow_request_by_the_item_its_url_names() -> None:
     request.get.return_value = None
     request.method = "GET"
     request.match_info = {"queue_item_id": ITEM_ID}
-    ctrl._open_item_streams[QUEUE_ID] = [(SESSION_ID, request)]
+    ctrl._queue_stream_requests._open_streams[QUEUE_ID] = [(SESSION_ID, request)]
 
-    assert ctrl._requested_item_ids(QUEUE_ID, SESSION_ID) == {ITEM_ID}
+    assert ctrl._queue_stream_requests._requested_item_ids(QUEUE_ID, SESSION_ID) == {ITEM_ID}

@@ -36,7 +36,9 @@ async def test_a_flow_response_counts_as_open_while_it_is_written(
 
     async def _encoded_audio(**_kwargs: Any) -> AsyncGenerator[bytes]:
         for _ in range(2):
-            open_streams = list(controller._open_item_streams.get("queue-1") or [])
+            open_streams = list(
+                controller._queue_stream_requests._open_streams.get("queue-1") or []
+            )
             seen.append((open_streams, controller._active_output_streams))
             yield b"a" * 1000
 
@@ -45,7 +47,7 @@ async def test_a_flow_response_counts_as_open_while_it_is_written(
     await controller.serve_queue_flow_stream(request)
 
     assert seen == [([("session-1", request)], 1)] * 2
-    assert controller._open_item_streams == {}
+    assert controller._queue_stream_requests._open_streams == {}
     assert controller._active_output_streams == 0
 
 
@@ -55,7 +57,7 @@ async def test_a_flow_request_whose_session_moved_on_during_its_setup_streams_no
     """Its response ends without audio and without a lead-out, and leaves no open stream."""
     controller, request, _ = flow_handler_stopping_at_encode(monkeypatch, is_realtime=False)
     controller.mass.players.get_output_protocol.return_value.requires_content_length = True
-    controller._finish_flow_stream = AsyncMock()
+    controller._queue_stream_requests.finish_flow_stream = AsyncMock()
     queue_data = controller.mass.player_queues.queue_data.return_value
     written: list[bytes] = []
 
@@ -75,10 +77,10 @@ async def test_a_flow_request_whose_session_moved_on_during_its_setup_streams_no
     await controller.serve_queue_flow_stream(request)
 
     assert written == []
-    assert controller._flow_bytes_sent == {}
-    assert controller._open_item_streams == {}
+    assert controller._queue_stream_requests._flow_bytes_sent == {}
+    assert controller._queue_stream_requests._open_streams == {}
     assert controller._active_output_streams == 0
-    controller._finish_flow_stream.assert_not_awaited()
+    controller._queue_stream_requests.finish_flow_stream.assert_not_awaited()
 
 
 async def test_a_flow_stream_whose_encode_fails_ends_its_response(
@@ -91,7 +93,7 @@ async def test_a_flow_stream_whose_encode_fails_ends_its_response(
     """
     controller, request, _ = flow_handler_stopping_at_encode(monkeypatch, is_realtime=False)
     controller.mass.players.get_output_protocol.return_value.requires_content_length = True
-    controller._finish_flow_stream = AsyncMock()
+    controller._queue_stream_requests.finish_flow_stream = AsyncMock()
     request.transport = MagicMock()
 
     async def _failing_encode(**_kwargs: Any) -> AsyncGenerator[bytes]:
@@ -105,9 +107,9 @@ async def test_a_flow_stream_whose_encode_fails_ends_its_response(
     assert resp.force_closed
     controller.logger.error.assert_called_once()
     assert str(controller.logger.error.call_args.args[-1]) == "mix failed"
-    controller._finish_flow_stream.assert_not_awaited()
+    controller._queue_stream_requests.finish_flow_stream.assert_not_awaited()
     controller.mass.call_later.assert_not_called()
-    assert controller._open_item_streams == {}
+    assert controller._queue_stream_requests._open_streams == {}
     assert controller._active_output_streams == 0
 
 
