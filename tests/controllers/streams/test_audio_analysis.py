@@ -1,4 +1,9 @@
-"""Tests for the AudioAnalysisController."""
+"""
+Tests for the AudioAnalysisController.
+
+The chunk fan-out to providers, the background scan, the stored analysis and the radio
+sessions; test_audio_analysis_controller.py holds the lifecycle of an analysis session.
+"""
 
 from __future__ import annotations
 
@@ -112,7 +117,7 @@ def test_playback_active_delegates_to_streams() -> None:
 
 @pytest.mark.parametrize(
     ("cpu_count", "expected_permits"),
-    [(2, 1), (4, 2), (8, 4), (16, 8)],
+    [(1, 1), (2, 1), (4, 2), (8, 4), (16, 8)],
 )
 @pytest.mark.asyncio
 async def test_analysis_concurrency_capped_at_half_cores(
@@ -566,10 +571,10 @@ def _make_aa_provider(
 
 
 @pytest.mark.asyncio
-async def test_run_background_scan_uses_union_candidate_query(
+async def test_run_background_scan_streams_each_candidate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The new scan loop drives _run_background_streaming_for_track per candidate."""
+    """The background scan streams each candidate it finds."""
     controller = _make_controller()
     p1 = _make_aa_provider("prov-1")
     p1.domain = "p1"
@@ -622,8 +627,7 @@ async def test_find_candidates_handles_sqlite_row_without_get(
     """
     _find_candidates_missing_analysis must use __getitem__ not .get() on rows.
 
-    sqlite3.Row supports only __getitem__, not .get(). This regression test
-    uses a row class that lacks .get() to ensure we never reintroduce the bug.
+    sqlite3.Row supports only __getitem__, not .get(), so the rows here lack .get() too.
     """
     controller = _make_controller()
     p1 = _make_aa_provider("prov-1")
@@ -832,7 +836,6 @@ async def test_run_background_scan_bounds_worker_task_count(
 
     await controller._run_background_scan()
 
-    # The old per-candidate implementation would spawn one task per candidate here.
     assert peak_worker_tasks == concurrency
     assert music_prov.get_stream_details.await_count == candidate_count
 
@@ -1016,7 +1019,7 @@ def _stub_controller(
     return c, db
 
 
-# --- provider-scoped merge (loudness regression fix) ---
+# --- provider-scoped merge ---
 
 _ALL_AA_DOMAINS = {LOUDNESS_ANALYSIS_DOMAIN, SMART_FADES_ANALYSIS_DOMAIN, SONIC_ANALYSIS_DOMAIN}
 
@@ -1049,7 +1052,7 @@ def test_merged_from_rows_skips_non_object_headers(header: str) -> None:
 
 
 def test_merged_from_rows_priority_none_is_last_write_wins() -> None:
-    """Without priority, the newest (last) row wins each non-None field (legacy behaviour)."""
+    """Without priority, the newest (last) row wins each non-None field."""
     rows = [
         _aa_row(LOUDNESS_ANALYSIS_DOMAIN, 1, loudness_integrated=-7.5),
         _aa_row(SONIC_ANALYSIS_DOMAIN, 2, loudness_integrated=-12.0),

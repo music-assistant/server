@@ -463,7 +463,7 @@ async def test_a_seek_on_the_player_in_a_book_of_several_parts() -> None:
     ],
     ids=["no-length", "a-length-ffmpeg-read", "a-length-of-its-own"],
 )
-async def test_an_episode_whose_source_tells_no_length_stays_a_stream(
+async def test_an_episode_is_a_file_once_its_source_tells_its_length(
     tells: Any, served_as_file: bool
 ) -> None:
     """An episode is a file once its source told how long its audio is, in whatever way."""

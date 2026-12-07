@@ -1,4 +1,9 @@
-"""Tests for the ffmpeg input arguments StreamsAudio.get_media_stream builds."""
+"""
+Tests for StreamsAudio.get_media_stream.
+
+The ffmpeg input arguments and process, the length it measures, the stream slots of music
+providers and the restarts of a radio station.
+"""
 
 from __future__ import annotations
 

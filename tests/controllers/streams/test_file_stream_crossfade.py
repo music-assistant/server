@@ -1144,6 +1144,8 @@ async def test_a_read_from_the_buffer_has_the_audio_of_the_pass(rig: CrossfadeQu
     _, part = await asyncio.wait_for(rig.fetch("b", f"bytes={rig.offset(3.0)}-"), WAIT)
 
     assert part == body[rig.offset(3.0) :]
+    # what the pass kept serves the part, without a pass of its own
+    assert rig.passes == [None]
 
 
 @bounded
