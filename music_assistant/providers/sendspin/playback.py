@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.controllers.streams.audio_processing import AudioOutputPlan
-    from music_assistant.controllers.streams.controller import AudioSourceStream
+    from music_assistant.controllers.streams.live_sources import AudioSourceStream
     from music_assistant.helpers.dsp import ComplexFilter
 
     from .announce_overlay import AnnouncementOverlay

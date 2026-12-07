@@ -28,7 +28,7 @@ from music_assistant.controllers.streams.audio_analysis import (
 )
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.constants import BufferMode
-from music_assistant.controllers.streams.controller import AudioSourceStream
+from music_assistant.controllers.streams.live_sources import AudioSourceStream
 from music_assistant.models.audio_analysis import AudioAnalysisData
 from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
 from music_assistant.providers.acoustid_lookup.provider import AcoustidLookupProvider
@@ -922,7 +922,7 @@ async def test_a_raw_stream_is_analysed_only_for_its_own_claim(
     streams.mass.players = players
     streams.audio = _audio(controller)
     streams._count_as_output_stream = lambda chunks: chunks
-    streams._close_audio_source = AsyncMock()
+    streams._live_sources._close_audio_source = AsyncMock()
 
     async def _source_pcm(*_args: Any) -> AsyncGenerator[bytes]:
         for _ in range(3):

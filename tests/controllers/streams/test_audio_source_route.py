@@ -28,6 +28,7 @@ from music_assistant.controllers.players.audio_sources import (
 from music_assistant.controllers.players.state_updates import PLAYER_UPDATE_DEBOUNCE
 from music_assistant.controllers.streams import StreamsController
 from music_assistant.controllers.streams.constants import PacingProfile, output_pacing_args
+from music_assistant.controllers.streams.live_sources import LiveSources
 from music_assistant.helpers.audio import calculate_content_length
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.models.player import PlayerMedia
@@ -114,6 +115,7 @@ def _controller(
     ctrl.mass.players.get_player = MagicMock(return_value=owner)
     ctrl.mass.players.deselect_source = AsyncMock()
     ctrl.audio_processing = MagicMock()
+    ctrl._live_sources = LiveSources(ctrl)
     return ctrl, provider, player, store
 
 
@@ -162,7 +164,7 @@ def test_the_url_resolves_to_the_session_it_names() -> None:
     session = _session()
     ctrl, provider, player, _store = _controller(session)
 
-    resolved, resolved_player, resolved_prov = ctrl._resolve_audio_source_request(
+    resolved, resolved_player, resolved_prov = ctrl._live_sources._resolve_audio_source_request(
         _request(session_id=session.playback_session_id)
     )
 
@@ -181,7 +183,7 @@ def test_a_url_from_a_superseded_session_is_turned_away() -> None:
     ctrl, _provider, _player, _store = _controller(_session())
 
     with pytest.raises(web.HTTPNotFound):
-        ctrl._resolve_audio_source_request(_request(session_id="a-token-from-before"))
+        ctrl._live_sources._resolve_audio_source_request(_request(session_id="a-token-from-before"))
 
 
 def test_a_url_for_a_player_playing_nothing_is_turned_away() -> None:
@@ -189,7 +191,7 @@ def test_a_url_for_a_player_playing_nothing_is_turned_away() -> None:
     ctrl, _provider, _player, _store = _controller(None)
 
     with pytest.raises(web.HTTPNotFound):
-        ctrl._resolve_audio_source_request(_request(session_id="anything"))
+        ctrl._live_sources._resolve_audio_source_request(_request(session_id="anything"))
 
 
 def test_an_unknown_consuming_player_is_turned_away() -> None:
@@ -199,7 +201,9 @@ def test_an_unknown_consuming_player_is_turned_away() -> None:
     ctrl.mass.players.get_output_protocol = MagicMock(return_value=None)
 
     with pytest.raises(web.HTTPNotFound):
-        ctrl._resolve_audio_source_request(_request(session_id=session.playback_session_id))
+        ctrl._live_sources._resolve_audio_source_request(
+            _request(session_id=session.playback_session_id)
+        )
 
 
 async def test_a_head_probe_does_not_trigger_the_plugin() -> None:
@@ -211,7 +215,7 @@ async def test_a_head_probe_does_not_trigger_the_plugin() -> None:
     """
     session = _session()
     ctrl, provider, _player, _store = _controller(session)
-    ctrl._serve_audio_source_head = AsyncMock(return_value="head-response")
+    ctrl._live_sources._serve_audio_source_head = AsyncMock(return_value="head-response")
     request = _request(session_id=session.playback_session_id)
     request.method = "HEAD"
 
@@ -241,7 +245,7 @@ async def test_the_stream_names_the_source_for_the_player_fetching_it(
     stream_response = MagicMock(return_value=response)
     monkeypatch.setattr(web, "StreamResponse", stream_response)
 
-    await ctrl._serve_audio_source_head(
+    await ctrl._live_sources._serve_audio_source_head(
         SimpleNamespace(match_info={"fmt": "flac"}), session, player
     )
 
@@ -278,12 +282,12 @@ async def test_http_output_is_registered_to_the_source_session(
     response.prepare = AsyncMock()
     monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))
     monkeypatch.setattr(
-        "music_assistant.controllers.streams.controller.get_ffmpeg_stream",
+        "music_assistant.controllers.streams.live_sources.get_ffmpeg_stream",
         MagicMock(return_value="encoded-audio"),
     )
     request = SimpleNamespace(match_info={"fmt": "flac"})
 
-    result = await ctrl._prepare_audio_source_stream(
+    result = await ctrl._live_sources._prepare_audio_source_stream(
         request,
         player,
         session,
@@ -324,11 +328,11 @@ async def test_a_player_that_needs_a_head_start_gets_the_live_source_with_one(
     monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))
     with_head_start = MagicMock(return_value="head-started")
     passthrough = MagicMock(return_value="wav")
-    module = "music_assistant.controllers.streams.controller"
+    module = "music_assistant.controllers.streams.live_sources"
     monkeypatch.setattr(f"{module}.audio_source_head_start", with_head_start)
     monkeypatch.setattr(f"{module}._wav_passthrough_stream", passthrough)
 
-    await ctrl._prepare_audio_source_stream(
+    await ctrl._live_sources._prepare_audio_source_stream(
         SimpleNamespace(match_info={"fmt": "wav"}), player, session, MagicMock(), provider, "tok-1"
     )
 
@@ -357,11 +361,11 @@ async def test_a_live_source_declares_a_length_to_a_player_that_needs_one(
     response = SimpleNamespace(prepare=AsyncMock(), content_type=None, content_length=None)
     monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))
     monkeypatch.setattr(
-        "music_assistant.controllers.streams.controller.get_ffmpeg_stream",
+        "music_assistant.controllers.streams.live_sources.get_ffmpeg_stream",
         MagicMock(return_value="encoded-audio"),
     )
 
-    await ctrl._prepare_audio_source_stream(
+    await ctrl._live_sources._prepare_audio_source_stream(
         SimpleNamespace(match_info={"fmt": "flac"}), player, session, MagicMock(), provider, "tok-1"
     )
 
@@ -384,9 +388,11 @@ async def test_the_encode_of_a_live_source_is_paced_for_low_latency(
     response = SimpleNamespace(prepare=AsyncMock(), content_type=None, content_length=None)
     monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))
     encode = MagicMock(return_value="encoded-audio")
-    monkeypatch.setattr("music_assistant.controllers.streams.controller.get_ffmpeg_stream", encode)
+    monkeypatch.setattr(
+        "music_assistant.controllers.streams.live_sources.get_ffmpeg_stream", encode
+    )
 
-    await ctrl._prepare_audio_source_stream(
+    await ctrl._live_sources._prepare_audio_source_stream(
         SimpleNamespace(match_info={"fmt": "flac"}), player, session, MagicMock(), provider, "tok-1"
     )
 
@@ -426,7 +432,7 @@ async def test_a_direct_pcm_request_carrying_the_live_token_is_served() -> None:
     async def _session_stream() -> AsyncGenerator[bytes]:
         yield b"pcm-stream"
 
-    ctrl._get_audio_source_session_stream = MagicMock(return_value=_session_stream())
+    ctrl._live_sources.get_audio_source_session_stream = MagicMock(return_value=_session_stream())
 
     result = ctrl.get_stream(
         PlayerMedia(
@@ -440,7 +446,7 @@ async def test_a_direct_pcm_request_carrying_the_live_token_is_served() -> None:
     )
 
     assert [chunk async for chunk in result] == [b"pcm-stream"]
-    ctrl._get_audio_source_session_stream.assert_called_once_with(
+    ctrl._live_sources.get_audio_source_session_stream.assert_called_once_with(
         session, AudioFormat(), CONSUMER_ID
     )
 
@@ -658,12 +664,12 @@ async def test_http_setup_stops_when_the_session_is_reselected() -> None:
         session.playback_session_id = "replacement-session"
 
     provider.on_source_selected = AsyncMock(side_effect=supersede_session)
-    ctrl._prepare_audio_source_stream = AsyncMock()
+    ctrl._live_sources._prepare_audio_source_stream = AsyncMock()
 
     with pytest.raises(web.HTTPNotFound, match="superseded"):
         await ctrl.serve_audio_source_stream(_request(session_id=request_session_id))
 
-    ctrl._prepare_audio_source_stream.assert_not_awaited()
+    ctrl._live_sources._prepare_audio_source_stream.assert_not_awaited()
     ctrl.mass.players.deselect_source.assert_not_awaited()
 
 
@@ -676,7 +682,7 @@ async def test_direct_pcm_setup_stops_when_the_session_is_reselected() -> None:
         session.playback_session_id = "replacement-session"
 
     provider.on_source_selected = AsyncMock(side_effect=supersede_session)
-    stream = ctrl._get_audio_source_session_stream(session, AudioFormat(), CONSUMER_ID)
+    stream = ctrl._live_sources.get_audio_source_session_stream(session, AudioFormat(), CONSUMER_ID)
 
     with pytest.raises(AudioError, match="superseded"):
         await anext(stream)
@@ -697,7 +703,7 @@ async def test_direct_pcm_stream_stops_when_the_session_is_reselected() -> None:
 
     ctrl.audio.get_audio_source_stream = MagicMock(return_value=chunks())
     pcm_format = AudioFormat()
-    stream = ctrl._get_audio_source_session_stream(session, pcm_format, CONSUMER_ID)
+    stream = ctrl._live_sources.get_audio_source_session_stream(session, pcm_format, CONSUMER_ID)
 
     assert await anext(stream) == b"first"
     ctrl.audio_processing.update_source_context.assert_called_once_with(
@@ -729,7 +735,7 @@ async def test_the_pcm_claim_evicts_the_other_player() -> None:
         yield b"first"
 
     ctrl.audio.get_audio_source_stream = MagicMock(return_value=chunks())
-    stream = ctrl._get_audio_source_session_stream(session, AudioFormat(), CONSUMER_ID)
+    stream = ctrl._live_sources.get_audio_source_session_stream(session, AudioFormat(), CONSUMER_ID)
 
     assert await anext(stream) == b"first"
     assert store.get_audio_source_session("old_player") is None
@@ -780,7 +786,7 @@ async def test_every_http_request_selects_the_source_for_its_owner_with_a_new_to
     async def audio() -> AsyncGenerator[bytes]:
         yield b"audio"
 
-    ctrl._prepare_audio_source_stream = AsyncMock(
+    ctrl._live_sources._prepare_audio_source_stream = AsyncMock(
         side_effect=lambda **_kwargs: (MagicMock(write=AsyncMock()), audio())
     )
 
@@ -839,7 +845,7 @@ def _serve_silent_source(
         finally:
             teardown.append("source closed")
 
-    ctrl._prepare_audio_source_stream = AsyncMock(
+    ctrl._live_sources._prepare_audio_source_stream = AsyncMock(
         side_effect=lambda **_kwargs: (MagicMock(write=AsyncMock()), silent_source())
     )
     provider.on_source_unselected = AsyncMock(
@@ -907,7 +913,7 @@ async def test_a_stream_whose_encode_fails_is_closed_and_releases_the_source() -
         finally:
             teardown.append("encode closed")
 
-    ctrl._prepare_audio_source_stream = AsyncMock(
+    ctrl._live_sources._prepare_audio_source_stream = AsyncMock(
         side_effect=lambda **_kwargs: (response, failing_encode())
     )
     provider.on_source_unselected = AsyncMock(

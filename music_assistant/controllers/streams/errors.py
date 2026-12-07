@@ -21,3 +21,14 @@ class RadioStreamRefusedError(AudioError):
             f"Radio station refused the connection ({reason}): {url}",
             translation_args=[reason],
         )
+
+
+def root_cause(err: BaseException) -> BaseException:
+    """Return the deepest error in a chain of re-raises that still says something."""
+    # a bare TimeoutError() ends plenty of chains: taking it would report nothing
+    deepest = err
+    while (cause := err.__cause__) is not None:
+        err = cause
+        if str(err):
+            deepest = err
+    return deepest

@@ -75,6 +75,7 @@ controllers/streams/
   file_stream.py       - FileStream: a track as a WAV or MP3 file with a declared length, for players that fetch files
   hls_stream.py        - HlsStream: a track as an HLS stream with its length, FLAC segments in fragmented MP4
   live_hls_stream.py   - LiveHlsStream: a stream without a length as a live HLS stream
+  live_sources.py      - LiveSources: a live source that plays on a player, as the stream (or live HLS stream) a player fetches and as raw PCM (AudioSourceStream), selected on its plugin for every stream of it
   mixed_track.py       - MixedTrack: the stream of a track with the mixes it starts and ends with, kept so a file can be cut from it
   kept_streams.py      - KeptStreams: the files, HLS and live HLS streams players fetch in parts, a few per player between their requests
   item_claims.py       - ItemClaims: the queue items streams decided to play, held for the playback session of the stream that claims them
@@ -85,7 +86,7 @@ controllers/streams/
   announcements.py     - AnnouncementRenderer: renders an announcement (chime + clip) once in memory for all its readers
   live_announcements.py - LiveAnnouncementManager: inbound WebSocket for spoken audio, played as an announcement
   constants.py         - Shared constants (buffer sizes, config keys)
-  errors.py            - Error types raised while acquiring a stream (RadioStreamRefusedError)
+  errors.py            - Error types raised while acquiring a stream (RadioStreamRefusedError), and the cause of an error that a log line reports (root_cause)
   radio.py             - RadioStreams: the stream a radio url points to, and reading its ICY, Shoutcast, HLS and plain streams with the titles they carry
   ogg_handler.py       - Chained OGG stream stitching for radio
   inband_titles.py     - Hands the title in a radio stream to its provider once it is heard

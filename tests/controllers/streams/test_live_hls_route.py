@@ -14,12 +14,13 @@ from music_assistant_models.player import PlayerMedia
 
 from music_assistant.controllers.streams import live_hls_stream
 from music_assistant.controllers.streams.constants import PacingProfile
-from music_assistant.controllers.streams.controller import AudioSourceStream, StreamsController
-from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
+from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.controllers.streams.kept_streams import KeptStreamKey
 from music_assistant.controllers.streams.live_hls_stream import (
     LIVE_SOURCE_IDLE_TIMEOUT,
     LiveHlsStream,
 )
+from music_assistant.controllers.streams.live_sources import AudioSourceStream
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.models.player_protocol import Delivery, PlayableFormat
 from music_assistant.providers.bluesound.player import BluesoundPlayer
@@ -65,7 +66,8 @@ class _LiveRig:
         # the pacing every live encode was started with
         self.pacing: list[tuple[PacingProfile, float | None]] = []
         serve_flac_as_hls(rig.ctrl, rig.player)
-        rig.ctrl._live_source_streams = KeptStreams()
+        # the tests set the source a request names
+        rig.ctrl._live_sources._resolve_audio_source_request = MagicMock()
         rig.ctrl.mass.player_queues.queue_data_or_none.return_value = rig.queue_data
         rig.ctrl.mass.player_queues.flow_stream_finished.return_value = False
         rig.queue_data.queue.overlay_enabled = False
@@ -107,7 +109,10 @@ class _LiveRig:
         """Release the streams of the queue, and wait until their encodes have ended."""
         streams = [
             live
-            for registry in (self.ctrl._live_hls_streams, self.ctrl._live_source_streams)
+            for registry in (
+                self.ctrl._live_hls_streams,
+                self.ctrl._live_sources._live_source_streams,
+            )
             for files in registry._streams.values()
             for live in files.values()
         ]
@@ -237,15 +242,15 @@ class _ClockedLiveSource:
             source_id="line_in",
         )
         rig.ctrl.mass.players.get_audio_source_session.return_value = session
-        rig.ctrl._resolve_audio_source_request.return_value = (
+        rig.ctrl._live_sources._resolve_audio_source_request.return_value = (
             session,
             rig.rig.player,
             MagicMock(),
         )
-        rig.ctrl._audio_source_formats = AsyncMock(return_value=(PCM_16, FLAC_16))
+        rig.ctrl._live_sources._audio_source_formats = AsyncMock(return_value=(PCM_16, FLAC_16))
         rig.rig.player.live_stream_head_start.return_value = 0
         rig.ctrl.audio.get_audio_source_stream = MagicMock(side_effect=self._source)
-        rig.ctrl._open_audio_source_stream = AsyncMock(side_effect=self._open)
+        rig.ctrl._live_sources._open_audio_source_stream = AsyncMock(side_effect=self._open)
 
     async def fetch(self, part: str, method: str = "GET") -> web.StreamResponse:
         """
@@ -265,7 +270,7 @@ class _ClockedLiveSource:
 
     def live(self) -> LiveHlsStream:
         """Return the live HLS stream the player fetches the source as."""
-        live = self.rig.ctrl._live_source_streams.get(
+        live = self.rig.ctrl._live_sources._live_source_streams.get(
             PLAYER_ID, KeptStreamKey(SOURCE_SESSION_ID, SOURCE_PLAYER_ID, "line_in", 0)
         )
         assert isinstance(live, LiveHlsStream)
@@ -472,15 +477,19 @@ async def test_a_live_source_goes_out_as_a_live_stream_with_a_window(
         playback_session_id=SOURCE_SESSION_ID, player_id=SOURCE_PLAYER_ID, source_id="line_in"
     )
     rig.ctrl.mass.players.get_audio_source_session.return_value = session
-    rig.ctrl._resolve_audio_source_request.return_value = (session, rig.rig.player, MagicMock())
-    rig.ctrl._audio_source_formats = AsyncMock(return_value=(PCM_16, FLAC_16))
+    rig.ctrl._live_sources._resolve_audio_source_request.return_value = (
+        session,
+        rig.rig.player,
+        MagicMock(),
+    )
+    rig.ctrl._live_sources._audio_source_formats = AsyncMock(return_value=(PCM_16, FLAC_16))
     rig.rig.player.live_stream_head_start.return_value = 0
     source_stream = MagicMock()
     source_stream.stream.side_effect = lambda pcm_format: rig.rig.buffer.get_stream(
         output_format=pcm_format, seek_position_ms=0, exact_seek=True
     )
     source_stream.aclose = AsyncMock()
-    rig.ctrl._open_audio_source_stream = AsyncMock(return_value=source_stream)
+    rig.ctrl._live_sources._open_audio_source_stream = AsyncMock(return_value=source_stream)
     media = PlayerMedia(
         uri="line_in",
         media_type=MediaType.AUDIO_SOURCE,
@@ -502,7 +511,9 @@ async def test_a_live_source_goes_out_as_a_live_stream_with_a_window(
 
     assert "#EXT-X-TARGETDURATION:3" in playlist
     assert audio == rig.rig.pcm[: 2 * 3 * PCM_16.pcm_sample_size]
-    rig.ctrl._open_audio_source_stream.assert_awaited_once_with(session, SOURCE_PLAYER_ID)
+    rig.ctrl._live_sources._open_audio_source_stream.assert_awaited_once_with(
+        session, SOURCE_PLAYER_ID
+    )
     assert rig.pacing == [(PacingProfile.LOW_LATENCY, 3)]
 
     # the source ended: a player that got the end and loads the source again gets a new stream
@@ -516,7 +527,7 @@ async def test_a_live_source_goes_out_as_a_live_stream_with_a_window(
         await asyncio.sleep(0.02)
     again = answered_body(await _fetch_source(rig, "index.m3u8")).decode()
     assert again.startswith("#EXTM3U")
-    assert rig.ctrl._open_audio_source_stream.await_count == 2
+    assert rig.ctrl._live_sources._open_audio_source_stream.await_count == 2
     await rig.release()
     source_stream.aclose.assert_awaited()
 
@@ -532,9 +543,13 @@ async def test_a_live_source_counts_once_as_an_output_stream(live_rig: _LiveRig)
         source_id="line_in",
     )
     rig.ctrl.mass.players.get_audio_source_session.return_value = session
-    rig.ctrl._resolve_audio_source_request.return_value = (session, rig.rig.player, MagicMock())
-    rig.ctrl._audio_source_formats = AsyncMock(return_value=(PCM_16, FLAC_16))
-    rig.ctrl._close_audio_source = AsyncMock()
+    rig.ctrl._live_sources._resolve_audio_source_request.return_value = (
+        session,
+        rig.rig.player,
+        MagicMock(),
+    )
+    rig.ctrl._live_sources._audio_source_formats = AsyncMock(return_value=(PCM_16, FLAC_16))
+    rig.ctrl._live_sources._close_audio_source = AsyncMock()
     rig.rig.player.live_stream_head_start.return_value = 0
     source_ended = asyncio.Event()
 
@@ -547,7 +562,7 @@ async def test_a_live_source_counts_once_as_an_output_stream(live_rig: _LiveRig)
         await source_ended.wait()
 
     rig.ctrl.audio.get_audio_source_stream = MagicMock(side_effect=_source)
-    rig.ctrl._open_audio_source_stream = AsyncMock(
+    rig.ctrl._live_sources._open_audio_source_stream = AsyncMock(
         return_value=AudioSourceStream(
             rig.ctrl, session, MagicMock(), MagicMock(), SOURCE_SESSION_ID, stream_session_id
         )
@@ -577,8 +592,12 @@ async def test_releasing_the_live_source_streams_of_a_player_releases_its_source
         source_id="line_in",
     )
     rig.ctrl.mass.players.get_audio_source_session.return_value = session
-    rig.ctrl._resolve_audio_source_request.return_value = (session, rig.rig.player, MagicMock())
-    rig.ctrl._audio_source_formats = AsyncMock(return_value=(PCM_16, FLAC_16))
+    rig.ctrl._live_sources._resolve_audio_source_request.return_value = (
+        session,
+        rig.rig.player,
+        MagicMock(),
+    )
+    rig.ctrl._live_sources._audio_source_formats = AsyncMock(return_value=(PCM_16, FLAC_16))
     rig.rig.player.live_stream_head_start.return_value = 0
     provider = MagicMock(on_source_unselected=AsyncMock())
 
@@ -591,7 +610,7 @@ async def test_releasing_the_live_source_streams_of_a_player_releases_its_source
         await asyncio.Event().wait()
 
     rig.ctrl.audio.get_audio_source_stream = MagicMock(side_effect=_source)
-    rig.ctrl._open_audio_source_stream = AsyncMock(
+    rig.ctrl._live_sources._open_audio_source_stream = AsyncMock(
         return_value=AudioSourceStream(
             rig.ctrl, session, provider, MagicMock(), SOURCE_SESSION_ID, stream_session_id
         )
@@ -606,7 +625,7 @@ async def test_releasing_the_live_source_streams_of_a_player_releases_its_source
     await _fetch_source(rig, "index.m3u8")
     await _played(rig, _fetch_source, 2)
     key = KeptStreamKey(SOURCE_SESSION_ID, SOURCE_PLAYER_ID, "line_in", 0)
-    live = rig.ctrl._live_source_streams.get(PLAYER_ID, key)
+    live = rig.ctrl._live_sources._live_source_streams.get(PLAYER_ID, key)
     assert live is not None
     assert live._task is not None
 
@@ -614,7 +633,7 @@ async def test_releasing_the_live_source_streams_of_a_player_releases_its_source
     rig.ctrl.release_live_source_streams("other_player")
     await asyncio.wait({live._task}, timeout=0.2)
     assert not live._task.done()
-    assert rig.ctrl._live_source_streams.get(PLAYER_ID, key) is live
+    assert rig.ctrl._live_sources._live_source_streams.get(PLAYER_ID, key) is live
     provider.on_source_unselected.assert_not_awaited()
 
     rig.ctrl.release_live_source_streams(SOURCE_PLAYER_ID)
@@ -623,7 +642,7 @@ async def test_releasing_the_live_source_streams_of_a_player_releases_its_source
     provider.on_source_unselected.assert_awaited_once_with(
         "line_in", SOURCE_PLAYER_ID, stream_session_id
     )
-    assert rig.ctrl._live_source_streams.get(PLAYER_ID, key) is None
+    assert rig.ctrl._live_sources._live_source_streams.get(PLAYER_ID, key) is None
     with pytest.raises(web.HTTPNotFound):
         await _fetch_source(rig, "2.m4s")
 
@@ -768,9 +787,13 @@ async def test_a_live_source_that_fails_to_open_is_logged(
         playback_session_id=SOURCE_SESSION_ID, player_id=SOURCE_PLAYER_ID, source_id="line_in"
     )
     rig.ctrl.mass.players.get_audio_source_session.return_value = session
-    rig.ctrl._resolve_audio_source_request.return_value = (session, rig.rig.player, MagicMock())
+    rig.ctrl._live_sources._resolve_audio_source_request.return_value = (
+        session,
+        rig.rig.player,
+        MagicMock(),
+    )
     error = AudioSourceRefusedError("redirected") if refused else RuntimeError("plugin broke")
-    rig.ctrl._open_audio_source_stream = AsyncMock(side_effect=error)
+    rig.ctrl._live_sources._open_audio_source_stream = AsyncMock(side_effect=error)
     request = _part_request(
         "source", "index.m3u8", session_id=SOURCE_SESSION_ID, source_player_id=SOURCE_PLAYER_ID
     )

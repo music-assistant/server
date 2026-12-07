@@ -43,6 +43,7 @@ from music_assistant.controllers.streams.constants import (
     PacingProfile,
     output_pacing_args,
 )
+from music_assistant.controllers.streams.errors import root_cause
 from music_assistant.controllers.streams.smart_fades.fades import StandardCrossFade
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
 from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
@@ -2209,7 +2210,7 @@ def test_the_reported_cause_skips_an_empty_link_in_the_chain() -> None:
     """A bare TimeoutError ends plenty of chains; reporting it would say nothing."""
     err = AudioError("Timeout connecting to Shoutcast stream")
     err.__cause__ = TimeoutError()
-    assert str(controller_mod._root_cause(err)) == "Timeout connecting to Shoutcast stream"
+    assert str(root_cause(err)) == "Timeout connecting to Shoutcast stream"
 
 
 async def test_single_item_handler_ends_a_failed_stream_instead_of_raising(
