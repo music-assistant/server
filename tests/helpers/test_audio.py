@@ -163,7 +163,7 @@ async def test_realtime_pcm_pacer_grants_bounded_initial_burst() -> None:
     loop = asyncio.get_running_loop()
     with virtual_loop_clock():
         start = loop.time()
-        async for _ in realtime_pcm_pacer(_instant_producer(), pcm_format):
+        async for _ in realtime_pcm_pacer(_instant_producer(), pcm_format, initial_burst_s=0.5):
             pass
         elapsed = loop.time() - start
 
@@ -188,7 +188,7 @@ async def test_realtime_pcm_pacer_closes_its_source_when_it_is_closed(
             closed.append(True)
 
     pcm_format = AudioFormat(content_type=content_type, sample_rate=8000, bit_depth=16, channels=1)
-    pacer = realtime_pcm_pacer(_source(), pcm_format)
+    pacer = realtime_pcm_pacer(_source(), pcm_format, initial_burst_s=0.5)
 
     assert await anext(pacer)
     await pacer.aclose()

@@ -109,6 +109,7 @@ from music_assistant.controllers.streams.constants import (
     DEFAULT_VOLUME_NORMALIZATION_MODE,
     HLS_RADIO_INPUT_BURST,
     HLS_RADIO_SEGMENT_RETRIES,
+    LIVE_SOURCE_INPUT_BURST,
     LOUDNESS_ESTIMATE_WAIT_SECONDS,
     MIN_VOICE_OVER_DURATION,
     NEXT_ITEM_LEAD_SECONDS,
@@ -4503,7 +4504,12 @@ class StreamsAudio:
             and "-re" not in extra_input_args
             and "-readrate" not in extra_input_args
         ):
-            extra_input_args += ["-readrate", "1", "-readrate_initial_burst", "0.5"]
+            extra_input_args += [
+                "-readrate",
+                "1",
+                "-readrate_initial_burst",
+                str(LIVE_SOURCE_INPUT_BURST),
+            ]
 
         # skip a remote MP3's ID3 tag on every launch and handle seek support
         ffmpeg_seek_position = 0
@@ -5253,7 +5259,9 @@ class StreamsAudio:
         # -readrate limits how fast ffmpeg reads, not how fast the pipe in front of it
         # fills: unpaced, a producer that writes faster than realtime (librespot's pipe
         # backend) fills every buffer behind it with audio that a skip has to play out.
-        return realtime_pcm_pacer(audio_source, arriving_format)
+        return realtime_pcm_pacer(
+            audio_source, arriving_format, initial_burst_s=LIVE_SOURCE_INPUT_BURST
+        )
 
     def _issuing_stream_provider(self, streamdetails: StreamDetails) -> AudioStreamMixin:
         """

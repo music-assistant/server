@@ -2838,7 +2838,6 @@ class StreamsController(CoreController):
                     player,
                     pcm_format,
                     output_format,
-                    pacing_profile(queue_item.media_type, queue_item.streamdetails.is_realtime),
                     queue_id=queue.queue_id,
                     session_id=session_id,
                     queue_item_id=queue_item.queue_item_id,
@@ -2879,7 +2878,6 @@ class StreamsController(CoreController):
             player,
             plan.pcm_format,
             plan.output_format,
-            PacingProfile.BUFFERED,
             queue_id=queue.queue_id,
             session_id=session_id,
         )
@@ -2902,7 +2900,6 @@ class StreamsController(CoreController):
         player: PlayerProtocol,
         pcm_format: AudioFormat,
         output_format: AudioFormat,
-        profile: PacingProfile,
         *,
         queue_id: str,
         session_id: str,
@@ -2919,7 +2916,6 @@ class StreamsController(CoreController):
         :param player: The protocol that renders the stream for the player that fetches it.
         :param pcm_format: PCM format of the audio.
         :param output_format: Format of the stream.
-        :param profile: The kind of source the stream carries.
         :param queue_id: The queue, or player of a live source, the stream plays on.
         :param session_id: The playback session the stream belongs to.
         :param queue_item_id: The queue item, for the stream of a single item.
@@ -2932,7 +2928,7 @@ class StreamsController(CoreController):
             queue_id=queue_id,
             session_id=session_id,
             queue_item_id=queue_item_id,
-            pacing_args=output_pacing_args(profile, burst=live.head_start_seconds),
+            pacing_args=output_pacing_args(burst=live.head_start_seconds),
             encode_format=encode_format_of(output_format),
             encoder_args=encoder_args(output_format.sample_rate, LIVE_SEGMENT_SECONDS),
         )
