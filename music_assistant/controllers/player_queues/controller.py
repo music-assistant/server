@@ -4139,6 +4139,10 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                 await self._end_failed_start(queue_data)
                 raise MediaNotFoundError("No playable item found to start playback")
             queue_item = loaded_item
+            # from its start the item plays anew; a start further in is a seek or a resume of
+            # the playback it was in
+            if index != requested_index or not seek_position:
+                self.mass.streams.audio.mark_new_playback(queue_item)
             # the track that starts has its audio, so a stream slot that is still kept for
             # the queue was for where it came from: free to everyone again
             self._end_stream_slot_reservations(queue_id)
