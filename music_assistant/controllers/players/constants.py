@@ -5,7 +5,7 @@ from typing import Final
 
 from music_assistant_models.enums import PlayerType
 
-from music_assistant.constants import POWER_ON_STARTUP_TIME_RANGE
+from music_assistant.constants import POWER_ON_STARTUP_TIME_RANGE, STREAM_START_TIMEOUT
 
 # Waiting for a player lock (see PlayerController.get_player_lock): a debug line once the
 # wait exceeds the slow threshold; at the timeout the command fails as the player is busy.
@@ -31,6 +31,11 @@ MAX_POWER_ON_WAIT: Final = POWER_ON_STARTUP_TIME_RANGE[1] + POWER_RESTORE_TIMEOU
 # How long a power on waits for the power control of a player, or its own protocol, to report
 # on before the command goes on: an amplifier or receiver can take a while to report.
 POWER_ON_REPORT_TIMEOUT: Final = 15
+# DSP changes during this long after a DSP restart wait for the stream it starts
+DSP_RESTART_SETTLE_SECONDS: Final = 3.0
+# How many more of those waits such a change gets while the restarted player does not report
+# playing, which covers the time a stream gets to deliver its first audio.
+DSP_RESTART_FOLLOW_UP_RETRIES: Final = int(STREAM_START_TIMEOUT / DSP_RESTART_SETTLE_SECONDS)
 
 
 class PlayerLockPurpose(StrEnum):

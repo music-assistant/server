@@ -41,14 +41,21 @@ class _DSPConfigStore(DSPConfigMixin):
         self.update_player_dsp_preset = MagicMock()
         self.signal_event = MagicMock()
         self.on_player_dsp_change = AsyncMock()
+        self.known_players: dict[str, Any] = {}
         self.mass = cast(
             "MusicAssistant",
             SimpleNamespace(
-                players=SimpleNamespace(on_player_dsp_change=self.on_player_dsp_change),
+                players=SimpleNamespace(
+                    on_player_dsp_change=self.on_player_dsp_change,
+                    get_player=self.known_players.get,
+                ),
                 streams=SimpleNamespace(
+                    audio=SimpleNamespace(
+                        resolve_player_dsp_config_id=lambda protocol: protocol.dsp_config_id,
+                    ),
                     audio_processing=SimpleNamespace(
                         update_player_dsp_preset=self.update_player_dsp_preset
-                    )
+                    ),
                 ),
                 signal_event=self.signal_event,
             ),
@@ -157,6 +164,18 @@ async def test_apply_preset_enables_dsp() -> None:
 
     assert applied.enabled is True
     assert config.get_player_dsp_config("player-1").enabled is True
+
+
+def test_the_dsp_config_id_of_a_player_is_that_of_the_protocol_that_renders_it() -> None:
+    """A player streams with the DSP config its rendering protocol resolves to, else its own."""
+    config = _DSPConfigStore()
+    rendering = SimpleNamespace(dsp_config_id="member-1")
+    config.known_players["group-1"] = SimpleNamespace(resolve_output_protocol=lambda: rendering)
+    config.known_players["player-2"] = SimpleNamespace(resolve_output_protocol=lambda: None)
+
+    assert config.get_player_dsp_config_id("group-1") == "member-1"
+    assert config.get_player_dsp_config_id("player-2") == "player-2"
+    assert config.get_player_dsp_config_id("unknown") == "unknown"
 
 
 async def test_apply_missing_preset_fails() -> None:
