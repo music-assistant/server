@@ -124,6 +124,7 @@ from music_assistant.controllers.streams.constants import (
     get_standard_crossfade_duration,
 )
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
+from music_assistant.controllers.streams.inband_titles import keep_title_state
 from music_assistant.controllers.streams.item_claims import ItemClaim, ItemClaims
 from music_assistant.controllers.streams.item_gain import (
     GainStage,
@@ -4705,7 +4706,7 @@ class StreamsAudio:
         streamdetails.path = fresh.path
         streamdetails.stream_type = fresh.stream_type
         streamdetails.audio_format = fresh.audio_format
-        streamdetails.data = fresh.data
+        streamdetails.data = keep_title_state(streamdetails.data, fresh.data)
 
     def _report_crossfade_mode(
         self,

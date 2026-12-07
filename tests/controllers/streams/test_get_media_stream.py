@@ -24,10 +24,16 @@ from music_assistant.controllers.streams.constants import (
     HLS_RADIO_INPUT_BURST,
     HLS_RADIO_SEGMENT_RETRIES,
     RADIO_BUFFER_SIZE,
+    STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY,
+    STREAMDETAILS_INBAND_TITLE_KEY,
 )
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 from music_assistant.controllers.streams.file_stream import PRECISE_LENGTH_MARGIN, declared_frames
+from music_assistant.controllers.streams.inband_titles import (
+    apply_heard_inband_title,
+    record_inband_title,
+)
 from music_assistant.controllers.streams.source_length import (
     apply_measured_duration,
     delivered_media_covers_item,
@@ -2054,6 +2060,56 @@ async def test_radio_stream_keeps_restarting_after_long_runs(
 
     assert chunks == [long_run] * len(runs)
     assert get_stream_details.await_count == len(runs) - 1
+
+
+@pytest.mark.asyncio
+async def test_radio_stream_keeps_its_inband_titles_over_a_restart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A station restarted on fresh stream details keeps the titles of the buffer it fills."""
+    audio, streamdetails, get_stream_details, _ = _radio_refresh_setup(
+        monkeypatch, (b"first",), (b"second",)
+    )
+    # the provider takes the in-band title, also in its fresh stream details
+    streamdetails.data = {STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY: True}
+    get_stream_details.return_value.data = {STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY: True}
+    buffer = MagicMock(spec=AudioBuffer, first_buffered_chunk=0, seconds_available=20)
+    streamdetails.buffer = buffer
+    record_inband_title(streamdetails, "Artist - Now")
+    apply_heard_inband_title(streamdetails, 20)
+    # the next title, read ahead of the listener
+    buffer.seconds_available = 50
+    record_inband_title(streamdetails, "Artist - Next")
+    stream = audio.get_media_stream(streamdetails, _make_pcm_format())
+
+    chunks = [await anext(stream), await anext(stream)]
+    await stream.aclose()
+
+    assert chunks == [b"first", b"second"]
+    assert streamdetails.data.get(STREAMDETAILS_INBAND_TITLE_KEY) == "Artist - Now"
+    assert not apply_heard_inband_title(streamdetails, 45)
+    assert apply_heard_inband_title(streamdetails, 50)
+    assert streamdetails.data.get(STREAMDETAILS_INBAND_TITLE_KEY) == "Artist - Next"
+
+
+@pytest.mark.asyncio
+async def test_radio_stream_keeps_its_station_title_over_a_restart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A title a station sends again after a restart on fresh stream details is not new."""
+    audio, streamdetails, _, _ = _radio_refresh_setup(monkeypatch, (b"first",), (b"second",))
+    mass = cast("MagicMock", audio.mass)
+    streamdetails.queue_id = "queue1"
+    metadata_block = b"StreamTitle='Artist - Now';"
+    audio._radio._parse_icy_metadata(metadata_block, streamdetails)
+    stream = audio.get_media_stream(streamdetails, _make_pcm_format())
+
+    chunks = [await anext(stream), await anext(stream)]
+    await stream.aclose()
+    audio._radio._parse_icy_metadata(metadata_block, streamdetails)
+
+    assert chunks == [b"first", b"second"]
+    assert mass.player_queues.signal_update.call_count == 1
 
 
 @pytest.mark.asyncio
