@@ -1841,16 +1841,13 @@ class StreamsController(CoreController):
         bytes_sent = 0
         stream_completed = False
         stream_failure: AudioError | None = None
-        # Mark this player as actively streaming so audio analysis yields CPU to playback
-        # for the duration of the transfer (see audio_analysis.playback_active).
-        self._active_output_streams += 1
         try:
             # aclosing guarantees the generator (and thus the ffmpeg process chain
             # behind it) is torn down immediately when the player disconnects
             # mid-stream, instead of lingering until garbage collection finalizes
             # the abandoned generator.
-            async with aclosing(audio_bytes):
-                async for chunk in audio_bytes:
+            async with aclosing(self._count_as_output_stream(audio_bytes)) as counted_audio:
+                async for chunk in counted_audio:
                     if queue_data.session_id != session_id:
                         # playback moved on (or stopped) while this response was open;
                         # the flow path checks the same thing per chunk
@@ -1907,8 +1904,6 @@ class StreamsController(CoreController):
             # failure it is stays with the layer that knows, which has already
             # flagged the item when the audio was this item's own.
             stream_failure = err
-        finally:
-            self._active_output_streams -= 1
         return first_chunk_received, stream_completed, stream_failure
 
     def _refuse_ended_flow(self, request: web.Request, player: PlayerProtocol) -> None:
@@ -2130,9 +2125,6 @@ class StreamsController(CoreController):
         queue_id = request.match_info["queue_id"]
         player_id = request.match_info["player_id"]
         session_id = request.match_info["session_id"]
-        # Mark this player as actively streaming so audio analysis yields CPU to playback
-        # for the duration of the flow stream (see audio_analysis.playback_active).
-        self._active_output_streams += 1
         bytes_sent = 0
 
         async def write(data: bytes) -> None:
@@ -2158,8 +2150,8 @@ class StreamsController(CoreController):
                 # behind it) is torn down immediately when the player disconnects
                 # mid-stream, instead of lingering until garbage collection finalizes
                 # the abandoned generator.
-                async with aclosing(audio_bytes):
-                    async for chunk in audio_bytes:
+                async with aclosing(self._count_as_output_stream(audio_bytes)) as counted_audio:
+                    async for chunk in counted_audio:
                         try:
                             for part in icy.frame(chunk) if icy else (chunk,):
                                 await write(part)
@@ -2193,7 +2185,6 @@ class StreamsController(CoreController):
             # so the player waits out a stream that already ended
             resp.force_close()
         finally:
-            self._active_output_streams -= 1
             self._queue_stream_requests.unregister_open_stream(queue_id, stream_entry)
         return cut_off
 
@@ -2341,10 +2332,11 @@ class StreamsController(CoreController):
         )
         stream_failure: AudioError | None = None
         loaded = False
-        self._active_output_streams += 1
         try:
             async with aclosing(
-                self._encode_file(request, file, queue_item, player, offset)
+                self._count_as_output_stream(
+                    self._encode_file(request, file, queue_item, player, offset)
+                )
             ) as audio_bytes:
                 async for chunk in audio_bytes:
                     if queue_data.session_id != session_id:
@@ -2381,7 +2373,6 @@ class StreamsController(CoreController):
         except AudioError as err:
             stream_failure = err
         finally:
-            self._active_output_streams -= 1
             file.remove_reader(request)
         if stream_failure is not None or queue_item.streamdetails.stream_error:
             self._log_item_stream_error(queue_item, player, stream_failure)
