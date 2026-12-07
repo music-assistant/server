@@ -28,6 +28,7 @@ from music_assistant_models.dsp import (
     ConvolutionFilter,
     DSPConfig,
     DSPState,
+    GainFilter,
     ToneControlFilter,
 )
 from music_assistant_models.enums import (
@@ -931,9 +932,10 @@ def test_player_output_plan_matches_ffmpeg_filters() -> None:
     mass.players.get_output_protocol.return_value = None
     mass.config.get_player_dsp_config.return_value = DSPConfig(
         enabled=True,
-        input_gain=-1.0,
-        filters=[ToneControlFilter(enabled=True, bass_level=2.0)],
-        output_gain=-0.5,
+        filters=[
+            GainFilter(enabled=True, gain=-1.0),
+            ToneControlFilter(enabled=True, bass_level=2.0),
+        ],
         preset_id="night",
     )
     mass.config.get_protocol_value.return_value = "left"
@@ -954,9 +956,10 @@ def test_player_output_plan_matches_ffmpeg_filters() -> None:
     assert plan.filter_params[-1] == "pan=mono|c0=FL"
     assert plan.output_details.dsp == AudioDSPDetails(
         state=DSPState.ENABLED,
-        input_gain=-1.0,
-        filters=[ToneControlFilter(enabled=True, bass_level=2.0)],
-        output_gain=-0.5,
+        filters=[
+            GainFilter(enabled=True, gain=-1.0),
+            ToneControlFilter(enabled=True, bass_level=2.0),
+        ],
         preset_id="night",
     )
     assert plan.dsp_config_id == "player-1"
@@ -1035,7 +1038,9 @@ def test_player_output_plan_plays_the_channel_of_a_speaker(
     """
     mass = MagicMock()
     mass.players.get_output_protocol.return_value = None
-    mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=True, input_gain=-2.0)
+    mass.config.get_player_dsp_config.return_value = DSPConfig(
+        enabled=True, filters=[GainFilter(enabled=True, gain=-2.0)]
+    )
     mass.config.get_protocol_value.return_value = "mono"
     audio = StreamsAudio(cast("Any", mass))
     audio_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
@@ -1053,17 +1058,17 @@ LOW_PASS_80 = "low-pass 80 Hz Q 0.707"
 HIGH_PASS_80 = "high-pass 80 Hz Q 0.707"
 
 
-def _set_mass(values: dict[str, Any], *, input_gain: float = 0.0) -> MagicMock:
+def _set_mass(values: dict[str, Any], *, gain: float = 0.0) -> MagicMock:
     """
     Return a mocked server whose multi-channel player stores these settings.
 
     :param values: The stored values of the protocol of the player, by key.
-    :param input_gain: The input gain of the DSP of the player, which is off without one.
+    :param gain: The gain of the Gain filter in the DSP of the player, which is off without one.
     """
     mass = MagicMock()
     mass.players.get_output_protocol.return_value = None
     mass.config.get_player_dsp_config.return_value = DSPConfig(
-        enabled=bool(input_gain), input_gain=input_gain
+        enabled=bool(gain), filters=[GainFilter(enabled=True, gain=gain)] if gain else []
     )
     mass.config.get_protocol_value.side_effect = lambda _id, key, default=None: values.get(
         key, default
@@ -1230,7 +1235,7 @@ def test_player_output_plan_splits_the_bass_between_a_subwoofer_and_the_main_spe
     alters the audio of the player: every speaker reports that, also one it leaves as it is.
     The mono sum is reported as one.
     """
-    audio = StreamsAudio(cast("Any", _set_mass(values, input_gain=-2.0)))
+    audio = StreamsAudio(cast("Any", _set_mass(values, gain=-2.0)))
     audio_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
 
     plan = audio.get_player_output_plan(
@@ -1238,7 +1243,7 @@ def test_player_output_plan_splits_the_bass_between_a_subwoofer_and_the_main_spe
     )
 
     assert _describe(plan.filter_params, 48000) == ["volume=-2.0dB", *filters]
-    assert plan.output_details.dsp.filters == []
+    assert plan.output_details.dsp.filters == [GainFilter(enabled=True, gain=-2.0)]
     assert plan.output_details.source_channel == (AudioChannel.ALL if MONO_SUM in filters else None)
     splits_bass = (channel == SpeakerChannel.LFE or with_subwoofer) and (
         values.get(CONF_HIGH_PASS_MAIN_SPEAKERS, True)
