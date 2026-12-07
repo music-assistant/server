@@ -1,4 +1,4 @@
-"""Errors raised by the streams controller."""
+"""Errors raised by the streams controller, and the cause of an error for its log lines."""
 
 from __future__ import annotations
 
