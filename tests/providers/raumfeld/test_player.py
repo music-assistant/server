@@ -191,9 +191,9 @@ def test_a_room_fetches_files() -> None:
     assert _flow_player().fetches_files is True
 
 
-def test_a_room_plays_wav_by_default() -> None:
-    """A room starts on the lossless uncompressed level, which is a file when it plays per track."""
-    assert _flow_player().output_codec is ContentType.WAV
+def test_a_room_plays_flac_by_default() -> None:
+    """A room starts on lossless compressed (FLAC), so a room joining the relay locks on cleanly."""
+    assert _flow_player().output_codec is ContentType.FLAC
 
 
 def test_near_track_end() -> None:
