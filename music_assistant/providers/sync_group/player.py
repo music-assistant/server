@@ -303,7 +303,19 @@ class SyncGroupPlayer(PlayerProtocol):
     def stops_on_pause(self) -> bool:
         """Return whether a pause would stop the leader, which can not resume what it plays."""
         session = self._active_session_protocol()
-        return session is not None and session.stops_on_pause
+        if session is None:
+            return False
+        if session.stops_on_pause:
+            return True
+        # The group takes PAUSE from its leader, which can have it on another of its
+        # protocols than the one the session plays on (an AirPlay speaker that leads a
+        # Sendspin session through its bridge). The leader can not pause that session, so
+        # its pause would end in a stop of the leader, which dissolves the group. The group
+        # then pauses as one that can not pause: it holds its output and shows as paused.
+        return (
+            PlayerFeature.PAUSE in self.supported_features
+            and PlayerFeature.PAUSE not in session.supported_features
+        )
 
     @property
     def active_source(self) -> str | None:
