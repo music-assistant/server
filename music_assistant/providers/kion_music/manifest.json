@@ -13,7 +13,7 @@
   ],
   "documentation": "https://music-assistant.io/music-providers/kion-music/",
   "requirements": [
-    "yandex-music[async]==3.2.1"
+    "yandex-music[async]==3.2.3"
   ],
   "multi_instance": true
 }
