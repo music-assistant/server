@@ -18,7 +18,7 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Final, cast
 from uuid import uuid4
 
-from music_assistant_models.enums import MediaType, PlaybackState
+from music_assistant_models.enums import MediaType, PlaybackState, RepeatMode
 from music_assistant_models.errors import PlayerCommandFailed
 
 from music_assistant.constants import APPLICATION_NAME, VERBOSE_LOG_LEVEL
@@ -232,12 +232,13 @@ class AirPlayStream:
         # device keeps its own level, see AirPlayPlayer.native_start_volume).
         self._native_start_volume: int | None = None
         # Receiver storm guard state: last-honored monotonic time per remote
-        # transport command, with the position of a seek, plus a counter of
-        # suppressed repeats.
-        self._remote_command_last: dict[str, tuple[float, int | None]] = {}
+        # command, with its arguments (the position of a seek, the state a
+        # shuffle or repeat asks for), plus a counter of suppressed repeats.
+        self._remote_command_last: dict[str, tuple[float, str]] = {}
         self._remote_commands_suppressed: int = 0
-        # The transport commands the binary was last told to offer (CONTROLS).
-        self._remote_controls: str | None = None
+        # What the binary was last told of the controls to offer and the state
+        # of shuffle and repeat, by command key (CONTROLS, SHUFFLE, REPEAT).
+        self._remote_controls: dict[str, str] = {}
         # Set when the binary reports the first audio bytes of the current
         # start cycle arriving on its stdin ([STATUS] audio). Together with
         # `connected` this makes readiness fully event-driven, so START can
@@ -461,7 +462,7 @@ class AirPlayStream:
             self._metadata_item_identity = ""
             self._pending_metadata_checksum = ""
             self._metadata_generation += 1
-            self._remote_controls = None
+            self._remote_controls.clear()
         # ahead of the metadata, so the receiver offers the right commands from the start
         await self.send_remote_controls()
         # Push track metadata before START. Some receivers (notably Sonos) hold
@@ -1009,12 +1010,12 @@ class AirPlayStream:
                         artwork_file, artwork_render = await self._render_artwork_bounded(
                             artwork_url, metadata_generation
                         )
-                    # The commands to offer ride along when they changed: the
-                    # receiver takes them with the now-playing item, and an
-                    # Apple TV keeps those of the first one for the session,
-                    # whichever push gets to the binary first.
+                    # The controls to offer and their state ride along when
+                    # they changed: the receiver takes them with the now-playing
+                    # item, and an Apple TV keeps those of the first one for the
+                    # session, whichever push gets to the binary first.
                     controls = self._take_remote_controls()
-                    cmd = f"CONTROLS={controls}\n" if controls is not None else ""
+                    cmd = "".join(f"{key}={value}\n" for key, value in controls.items())
                     # ITEMID gives the binary a stable per-track identity, so
                     # a later tag refinement for the same queue item (library
                     # enrichment can settle after playback starts) updates the
@@ -1026,8 +1027,7 @@ class AirPlayStream:
                         cmd += f"ARTWORKFILE={artwork_file}\n"
                     cmd += "ACTION=SENDMETA\n"
                     if not await self.send_cli_command(cmd):
-                        if controls is not None:
-                            self._forget_remote_controls(controls)
+                        self._forget_remote_controls(controls)
                         if artwork_render is not None:
                             # the identity push never went out, so drop the
                             # render and let the next update retry from scratch
@@ -1086,10 +1086,12 @@ class AirPlayStream:
                 )
 
     async def send_remote_controls(self) -> None:
-        """Tell the receiver which transport commands to offer for what plays, when they changed."""
-        if (controls := self._take_remote_controls()) is None:
+        """Tell the receiver which controls to offer for what plays, and their state, on a change."""
+        if not (controls := self._take_remote_controls()):
             return
-        if not await self.send_cli_command(f"CONTROLS={controls}"):
+        if not await self.send_cli_command(
+            "\n".join(f"{key}={value}" for key, value in controls.items())
+        ):
             self._forget_remote_controls(controls)
 
     def handle_stream_loss(self, *, rejoin: bool = True) -> bool:
@@ -1475,6 +1477,8 @@ class AirPlayStream:
           [EVENT] remote command=<play|pause|play_pause|stop|next|previous>
           [EVENT] remote command=seek position_ms=<int>
           [EVENT] remote command=skip interval_ms=<signed int>
+          [EVENT] remote command=shuffle enabled=<0|1>
+          [EVENT] remote command=repeat mode=<off|one|all>
         """
         if not self._cli_proc:
             return
@@ -1514,22 +1518,34 @@ class AirPlayStream:
                 "Ignoring unknown cliairplay remote command: %s", command_value
             )
             return
+        fields = dict(argument.partition("=")[::2] for argument in arguments.split())
         position_ms: int | None = None
         if command == AirPlayRemoteCommand.SEEK:
-            fields = dict(argument.partition("=")[::2] for argument in arguments.split())
             try:
                 position_ms = int(fields.get("position_ms", ""))
             except ValueError:
                 self.player.logger.warning("Ignoring a remote seek without a position")
                 return
+        elif command == AirPlayRemoteCommand.SHUFFLE and fields.get("enabled") not in ("0", "1"):
+            self.player.logger.warning("Ignoring a remote shuffle without a state")
+            return
+        elif command == AirPlayRemoteCommand.REPEAT and fields.get("mode") not in (
+            RepeatMode.OFF,
+            RepeatMode.ONE,
+            RepeatMode.ALL,
+        ):
+            self.player.logger.warning("Ignoring a remote repeat without a mode")
+            return
         # Receiver storm guard: MediaRemote re-sends an unfulfilled transport
         # command at ~10 Hz (measured on tvOS: a next-track storm at end of
         # item drowned the whole server in seeks until playback collapsed).
         # No human intends repeats that fast, so only one command per window
         # is honored; the suppressed repeats are counted and reported loudly
-        # as the support signal. A seek to another position is not a repeat.
-        # Next/previous and stop take a while to take effect, and a receiver
-        # repeats a stop (about every 200 ms) for as long as playback goes on.
+        # as the support signal. A seek to another position, or a shuffle or
+        # repeat asking another state, is not a repeat. Next/previous and stop
+        # take a while to take effect, and a receiver repeats a stop (about
+        # every 200 ms) for as long as playback goes on. An Apple TV sends one
+        # press of repeat as four of the same command, about 105 ms apart.
         slow_commands = (
             AirPlayRemoteCommand.NEXT,
             AirPlayRemoteCommand.PREVIOUS,
@@ -1537,12 +1553,18 @@ class AirPlayStream:
         )
         window = 2.0 if command in slow_commands else 0.5
         now = time.monotonic()
-        last, last_position_ms = self._remote_command_last.get(command_value, (0.0, None))
-        if now - last < window and position_ms == last_position_ms:
+        last, last_arguments = self._remote_command_last.get(command_value, (0.0, ""))
+        if now - last < window and arguments == last_arguments:
             self._remote_commands_suppressed += 1
             suppressed = self._remote_commands_suppressed
-            # the repeats of a stop until playback has ended are no storm yet
-            first_reported = 10 if command == AirPlayRemoteCommand.STOP else 1
+            # routine repeats are no storm yet: a stop until playback has ended, the burst
+            # of one repeat press, a second tap before the state of the first came back
+            expected_repeats = (
+                AirPlayRemoteCommand.STOP,
+                AirPlayRemoteCommand.SHUFFLE,
+                AirPlayRemoteCommand.REPEAT,
+            )
+            first_reported = 10 if command in expected_repeats else 1
             if suppressed in (first_reported, 10) or suppressed % 100 == 0:
                 self.player.logger.warning(
                     "Storm guard: suppressed %d repeated remote '%s' "
@@ -1553,11 +1575,17 @@ class AirPlayStream:
                     window,
                 )
             return
-        self._remote_command_last[command_value] = (now, position_ms)
+        self._remote_command_last[command_value] = (now, arguments)
         self._remote_commands_suppressed = 0
         prov = cast("AirPlayProvider", self.prov)
         if command == AirPlayRemoteCommand.SEEK:
             prov.handle_remote_command(self.player, command, position_ms=position_ms)
+        elif command == AirPlayRemoteCommand.SHUFFLE:
+            prov.handle_remote_command(
+                self.player, command, shuffle_enabled=fields["enabled"] == "1"
+            )
+        elif command == AirPlayRemoteCommand.REPEAT:
+            prov.handle_remote_command(self.player, command, repeat_mode=RepeatMode(fields["mode"]))
         else:
             prov.handle_remote_command(self.player, command)
 
@@ -2065,27 +2093,36 @@ class AirPlayStream:
             return state_media
         return metadata
 
-    def _take_remote_controls(self) -> str | None:
+    def _take_remote_controls(self) -> dict[str, str]:
         """
-        Return the transport commands to tell the binary, None when it was told these already.
+        Return what the binary was not told yet of the controls to offer, by command key.
 
         They count as told from here on, so a push that starts meanwhile leaves them out.
         """
-        controls = ",".join(cast("AirPlayProvider", self.prov).get_remote_controls(self.player))
-        if controls == self._remote_controls:
-            return None
-        self._remote_controls = controls
-        return controls
+        controls = cast("AirPlayProvider", self.prov).get_remote_controls(self.player)
+        # the state goes ahead of the list, so a button that is newly offered shows it at once
+        current: dict[str, str] = {}
+        if AirPlayRemoteCommand.SHUFFLE in controls.commands:
+            current["SHUFFLE"] = "1" if controls.shuffle_enabled else "0"
+        if AirPlayRemoteCommand.REPEAT in controls.commands:
+            current["REPEAT"] = controls.repeat_mode
+        current["CONTROLS"] = ",".join(controls.commands)
+        changed = {
+            key: value for key, value in current.items() if self._remote_controls.get(key) != value
+        }
+        self._remote_controls.update(changed)
+        return changed
 
-    def _forget_remote_controls(self, controls: str) -> None:
+    def _forget_remote_controls(self, controls: dict[str, str]) -> None:
         """
-        Have the next push tell the binary the transport commands again.
+        Have the next push tell the binary these controls again.
 
-        :param controls: The commands that did not arrive.
+        :param controls: What did not arrive, by command key.
         """
-        # a list taken meanwhile replaced these
-        if self._remote_controls == controls:
-            self._remote_controls = None
+        for key, value in controls.items():
+            # a value taken meanwhile replaced this one
+            if self._remote_controls.get(key) == value:
+                del self._remote_controls[key]
 
     async def _send_start_progress_anchor(self, audible_unix_ms: int, generation: int) -> None:
         """
