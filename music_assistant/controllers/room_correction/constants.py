@@ -28,6 +28,8 @@ CORRECTION_MAX_S: Final = 20.0
 ROOM_FILENAME: Final = "room.json"
 ROOM_FORMAT_VERSION: Final = 1
 PROFILE_FORMAT_VERSION: Final = 1
+# edit sessions design and preview in a folder of their own under the cache
+EDITS_DIRNAME: Final = "edits"
 
 # the client pushes microphone audio here, on the authenticated webserver
 CAPTURE_ROUTE: Final = "/room_correction/capture"
@@ -185,6 +187,8 @@ ERROR_MESSAGES: Final[dict[ErrorCode, str]] = {
     ErrorCode.TOO_FEW_SPOTS: "Measure at least one spot first.",
     ErrorCode.SESSION_EXISTS: "This player already has a room correction measurement.",
     ErrorCode.NO_PAIR_CANCEL: "The speaker pair has no bass mode it can cancel.",
+    ErrorCode.NOT_ADJUSTABLE: "This room correction profile cannot be changed.",
+    ErrorCode.UNSAVED_RESULT: "Save or discard the unsaved measurement of this player first.",
 }
 
 

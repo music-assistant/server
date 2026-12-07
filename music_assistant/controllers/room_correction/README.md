@@ -387,6 +387,15 @@ Every preview, design change or option override reaches playback as a change of 
 ### Saving a version
 
 `room_correction/profiles/save(session_id, variant, name, options)` stores a version of a session's result, with the result's sound setting and options (and option overrides like a preview), as a profile of the session's player under a name, and turns the player's room correction on with it. It returns the profile as a `RoomCorrectionProfile` model. Saving closes the session: it is sent once more with state `applied`, and every later command on it fails with `unknown_session`. When playback fails to follow the new profile, the profile is stored and chosen all the same and its session closes, and the command returns the error of the playback. Without a name, or with a blank one, the profile is named after its mode and day in the server's time zone, such as `Seat, 5 Mar`, with the time added (`Seat, 5 Mar, 14:30`) when the player has a profile of that name. There is no limit on the number of profiles. A profile saved from a result also holds the `sound` setting and the design `options` that were chosen.
+## Changing a profile
+
+**Changing a profile.** Next to the taps, `room.json` holds what the versions are designed from: the combined room with its IRs, the modes, the pair cancel designs and the all-passes designed so far (the engine's part, with its own `format_version`), the result without its designs, the measured speakers and the loudness reference. `room_correction/profiles/edit(profile_id)` opens it as a new session in state `result`, with the profile's sound, options and version, its mode and speakers, its `profile_id` and no recordings. The session offers the same design and preview commands, its previews play on the profile's player. `profiles/save` on it changes the profile in place, keeping its name unless a new one is given, and keeps room correction on or off as it was, then the session closes with state `applied` as after any save. That also holds when playback fails to follow the change: the profile keeps it and the command returns the error of the playback. While an edit opens, which waits for its first design, only commands that start a session on the same player wait for it. Changed taps are stored under a new file name, so a stream that plays the profile takes them at once. Saving without changes writes the same taps at the same level. A `room.json` that does not read back in full refuses the edit with `not_adjustable`, as does a profile without `room.json`.
+
+An edit session keeps its previews under `room_correction/edits/<session id>/` in the cache folder, removed when the session ends and on every start. The taps of each change are stored with the profile:
+
+| Path | Content |
+|---|---|
+| `profiles/<profile id>/correction_<N>.wav` | The profile's taps after the N-th change through `profiles/edit` (N is `correction.revision` in `profile.json`). The file before it stays until the next change. |
 ## Limits
 
 - **Dips.** Boosts stay small (+3 dB in the bass, +2 dB above, +6 dB for a broad dip with `dip_lift`) while cuts may go deep (-12 dB in the bass), so a dip is only partly filled.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 from collections import Counter
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -76,7 +77,7 @@ if TYPE_CHECKING:
     from music_assistant.helpers.room_correction.target import TargetCurve
 
     from .engine import RoomResult, VersionDesign
-    from .models import ResultData
+    from .models import ResultData, StoredProfile
 
 
 @dataclass(frozen=True)
@@ -112,6 +113,8 @@ class Result(Measuring):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         """Initialize the result of the session, with nothing computed yet."""
         super().__init__(*args, **kwargs)
+        # the profile an edit session changes
+        self.profile_id: str | None = None
         self.sound = Sound()
         self.options = DesignOptions()
         # the version a change of the sound or the options designs first
@@ -121,6 +124,8 @@ class Result(Measuring):
         self._auto_preview = False
         # whether the player played at its last update while the result shows
         self._was_playing = False
+        # the profile an edit session changes
+        self._edited: StoredProfile | None = None
         # the stages of a computation with the seconds each is expected to take, and the one
         # running since when
         self._plan: list[tuple[RoomCorrectionProgressStage, float]] = []
@@ -160,7 +165,7 @@ class Result(Measuring):
     @property
     def unsaved(self) -> bool:
         """Return True for the result of a measurement that is not saved as a profile."""
-        return self.state == SessionState.RESULT
+        return self.state == SessionState.RESULT and self.profile_id is None
 
     @property
     def can_finish(self) -> bool:
@@ -216,6 +221,7 @@ class Result(Measuring):
             super().snapshot(),
             can_finish=self.can_finish,
             result=self.result,
+            profile_id=self.profile_id,
             preview=self.preview,
             preview_switching=self._switching,
         )
@@ -350,9 +356,11 @@ class Result(Measuring):
             0,
         )
         wav = await asyncio.to_thread(audio_utils.wav_bytes, taps.astype(np.float32), sample_rate)
+        # an edit keeps the measurement of the profile it changes
+        edited = self._edited
         details = ProfileDetails(
-            session_id=self.session_id,
-            test_volume=self.volume or None,
+            session_id=edited.session_id if edited else self.session_id,
+            test_volume=edited.test_volume if edited else self.volume or None,
             variant=variant,
             sound=key[1].to_model(),
             options=key[2].by_option(),
@@ -371,6 +379,19 @@ class Result(Measuring):
             ),
         )
         return details, wav, await self._room(key[2])
+
+    async def edit(self, profile: StoredProfile, room: StoredRoom) -> None:
+        """
+        Open the room of a saved profile with what the profile plays, to change it.
+
+        :param profile: The profile to change.
+        :param room: What its room.json holds.
+        :raises ValueError: When the room cannot be designed from.
+        """
+        self.profile_id = profile.profile_id
+        self._edited = profile
+        await self._open_room(room, profile.sound, profile.options, profile.variant)
+        self._auto_preview = True
 
     def level_match_gain(self, key: DesignKey) -> float:
         """Return the gain that plays a designed version as loud as the result's reference."""
@@ -491,6 +512,45 @@ class Result(Measuring):
         self._loudness_db = min(
             self._levels[(variant, Sound(), DesignOptions())] for variant in room.designs
         )
+
+    async def _open_room(
+        self,
+        room: StoredRoom,
+        sound: RoomCorrectionSound,
+        options: dict[RoomCorrectionOption, bool],
+        variant: RoomCorrectionVariant,
+    ) -> None:
+        """
+        Open a stored room with the sound, design options and version it was left at.
+
+        :param room: What a room.json holds.
+        :param sound: The sound setting, unchecked.
+        :param options: The design options, unchecked.
+        :param variant: The selected version, unchecked.
+        :raises ValueError: When the room cannot be designed from.
+        """
+        state = await asyncio.to_thread(self.engine.load_room, room.engine)
+        self._loudness_db = room.loudness_reference_db
+        self._open_result(room.result, state)
+        with suppress(InvalidDataError):
+            self.sound = _checked_sound(sound)
+        with suppress(InvalidDataError):
+            self.options = replace(DesignOptions(), **_option_overrides(options))
+        if self.options.pair_cancel and self._pair_cancel_refusal() == ErrorCode.NO_PAIR_CANCEL:
+            self.options = replace(self.options, pair_cancel=False)
+        self.sound = self._offered_sound(self.sound, self.options)
+        if (
+            variant in VARIANTS
+            and variant != RoomCorrectionVariant.OFF
+            and self._refusal(variant) is None
+        ):
+            self.selected = variant
+        self._target = (self.sound, self.options)
+        versions = list(dict.fromkeys((RoomCorrectionVariant.OFF, self.selected)))
+        for version in versions:
+            await self._design(self._key(version))
+        self._show_result()
+        self._design_ahead()
 
     async def _preview_resumed_music(self) -> None:
         """Play the selected version on the music that measuring resumed, while it still plays."""
@@ -644,6 +704,7 @@ class Result(Measuring):
             self._add_design(key, designs[variant])
         finally:
             self._design_tasks.pop(key, None)
+        # an edit session tells about its result once the selected version is designed
         if (sound, options) == (self.sound, self.options) and self.state in RESULT_STATES:
             self._notify()
         return designs[variant]
