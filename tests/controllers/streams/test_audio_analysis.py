@@ -21,7 +21,6 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import numpy as np
 import pytest
-from music_assistant_models.audio_analysis import AudioAnalysisCoverage
 from music_assistant_models.enums import ContentType, MediaType, StreamType
 from music_assistant_models.errors import AudioError, ProviderUnavailableError
 from music_assistant_models.media_items import AudioFormat, ProviderMapping, Track
@@ -29,7 +28,6 @@ from music_assistant_models.media_items import AudioFormat, ProviderMapping, Tra
 import music_assistant.controllers.streams.audio_analysis as audio_analysis_mod
 from music_assistant.constants import (
     DEFAULT_BACKGROUND_SCAN_CONCURRENCY,
-    FILESYSTEM_PROVIDER_DOMAINS,
     _default_background_scan_concurrency,
 )
 from music_assistant.controllers.streams.audio_analysis import (
@@ -676,50 +674,6 @@ async def test_find_candidates_handles_sqlite_row_without_get(
 
 
 @pytest.mark.asyncio
-async def test_find_candidates_query_gates_on_current_version(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    The candidate query must treat stale-version rows as needing re-analysis.
-
-    The NOT EXISTS gate may only count a stored analysis row as up-to-date when
-    its analysis_version is non-NULL and >= the provider's current version, so a
-    provider bumping analysis_version re-surfaces previously analyzed tracks.
-    """
-    controller = _make_controller()
-    p1 = _make_aa_provider("prov-1")
-    p1.domain = "sonic_analysis"
-    monkeypatch.setattr(
-        controller.__class__,
-        "providers",
-        property(lambda _self: [p1]),
-    )
-
-    fs_prov = MagicMock()
-    fs_prov.domain = "filesystem_local"
-    fs_prov.available = True
-    controller.mass.providers = [fs_prov]  # type: ignore[misc]
-
-    captured: dict[str, Any] = {}
-
-    async def _capture(query: str, params: dict[str, Any], limit: int) -> list[Any]:  # noqa: ARG001
-        captured["query"] = query
-        captured["params"] = params
-        return []
-
-    controller.database.get_rows_from_query = AsyncMock(side_effect=_capture)  # type: ignore[method-assign]
-    _skip_track_key_load(controller)
-
-    await controller._find_candidates_missing_analysis({"sonic_analysis": 3}, 0)
-
-    sql = captured["query"]
-    assert "an.analysis_version IS NOT NULL" in sql
-    assert "an.analysis_version >= possible.current_version" in sql
-    assert captured["params"]["ver_0"] == 3
-    assert captured["params"]["aa_0"] == "sonic_analysis"
-
-
-@pytest.mark.asyncio
 async def test_run_background_scan_caps_in_flight_tracks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -895,6 +849,12 @@ async def test_run_background_scan_defers_past_run_budget(
     monkeypatch.setattr(
         controller, "_find_candidates_missing_analysis", AsyncMock(return_value=candidates)
     )
+    # tracks that are streamed for analysis when the budget allows it
+    streamdetails = _make_streamdetails(path="/music/track.flac")
+    streamdetails.stream_type = StreamType.LOCAL_FILE
+    music_prov = MagicMock(available=True)
+    music_prov.get_stream_details = AsyncMock(return_value=streamdetails)
+    controller.mass.get_provider = MagicMock(return_value=music_prov)  # type: ignore[method-assign]
 
     # Force budget to negative so every candidate is past deadline.
     monkeypatch.setattr(audio_analysis_mod, "BACKGROUND_SCAN_RUN_BUDGET_SECONDS", -1)
@@ -1186,24 +1146,6 @@ def test_merged_from_rows_hydration_priority_prefers_provider_loudness() -> None
 
 
 @pytest.mark.asyncio
-async def test_get_audio_analysis_count_returns_helper_result() -> None:
-    """The controller forwards whatever get_count_from_query returns."""
-    c, _ = _stub_controller(count_result=42)
-    assert await c.get_audio_analysis_count("sonic_analysis") == 42
-
-
-@pytest.mark.asyncio
-async def test_get_audio_analysis_count_filters_by_domain_and_track_media_type() -> None:
-    """Default count filters on aa_provider_domain AND media_type=track."""
-    c, db = _stub_controller(count_result=0)
-    await c.get_audio_analysis_count("sonic_analysis")
-    sql, params = db.get_count_from_query.await_args.args
-    assert "aa_provider_domain = :aa_provider_domain" in sql
-    assert "media_type = :media_type" in sql
-    assert params == {"aa_provider_domain": "sonic_analysis", "media_type": MediaType.TRACK.value}
-
-
-@pytest.mark.asyncio
 async def test_get_audio_analysis_count_respects_media_type_override() -> None:
     """Caller can count rows for a non-track media type."""
     c, db = _stub_controller(count_result=7)
@@ -1213,32 +1155,6 @@ async def test_get_audio_analysis_count_respects_media_type_override() -> None:
     assert result == 7
     params = db.get_count_from_query.await_args.args[1]
     assert params["media_type"] == MediaType.PODCAST_EPISODE.value
-
-
-@pytest.mark.asyncio
-async def test_iter_audio_analysis_rows_yields_all_rows() -> None:
-    """iter_audio_analysis_rows yields each DB row in order; no filtering or parsing."""
-    rows: list[dict[str, Any]] = [
-        {"item_id": "a", "provider": "filesystem_local", "header": "{}", "payload": b""},
-        {"item_id": "b", "provider": "filesystem_local", "header": "{}", "payload": b""},
-    ]
-    c, _ = _stub_controller(iter_rows=rows)
-    result = [r async for r in c.iter_audio_analysis_rows("sonic_analysis")]
-    assert result == rows
-
-
-@pytest.mark.asyncio
-async def test_iter_audio_analysis_rows_filters_by_domain_and_track_media_type() -> None:
-    """Default query filters on aa_provider_domain + media_type=track."""
-    c, db = _stub_controller(iter_rows=[])
-    [r async for r in c.iter_audio_analysis_rows("sonic_analysis")]
-    sql, params = db.iter_rows_from_query.call_args.args
-    assert "aa_provider_domain = :aa_provider_domain" in sql
-    assert "media_type = :media_type" in sql
-    assert params == {
-        "aa_provider_domain": "sonic_analysis",
-        "media_type": MediaType.TRACK.value,
-    }
 
 
 @pytest.mark.asyncio
@@ -1699,43 +1615,6 @@ async def test_iter_merged_audio_analysis_rows_warns_when_primary_domain_offline
     )
 
 
-def _make_aa_provider_with_domain(
-    domain: str,
-    *,
-    available: bool = True,
-    analysis_version: int = 1,
-) -> MagicMock:
-    """AA provider mock with domain and analysis_version set."""
-    provider = MagicMock(spec=AudioAnalysisProvider)
-    provider.domain = domain
-    provider.available = available
-    provider.analysis_version = analysis_version
-    provider.media_types = AudioAnalysisProvider.media_types
-    return provider
-
-
-@pytest.mark.asyncio
-async def test_coverage_returns_three_counts_and_version() -> None:
-    """get_coverage() reports analyzed, pending, stale_version, analysis_version."""
-    c, _ = _stub_controller()
-    p = _make_aa_provider_with_domain("sonic_analysis", analysis_version=3)
-    c.mass.get_provider = MagicMock(return_value=p)  # type: ignore[method-assign]
-    c.get_audio_analysis_count = AsyncMock(return_value=100)  # type: ignore[method-assign]
-    c._count_candidates_missing_analysis = AsyncMock(return_value=20)  # type: ignore[method-assign]
-    c.database.get_count_from_query = AsyncMock(  # type: ignore[method-assign]
-        return_value=5
-    )
-
-    result = await c.get_coverage(aa_domain="sonic_analysis")
-
-    assert result == AudioAnalysisCoverage(
-        analyzed=100,
-        pending=20,
-        stale_version=5,
-        analysis_version=3,
-    )
-
-
 @pytest.mark.asyncio
 async def test_coverage_raises_for_unknown_aa_domain() -> None:
     """Unloaded AA provider raises ProviderUnavailableError."""
@@ -1747,61 +1626,12 @@ async def test_coverage_raises_for_unknown_aa_domain() -> None:
 
 
 @pytest.mark.asyncio
-async def test_coverage_stale_query_counts_null_analysis_version_as_stale() -> None:
-    """Rows with NULL analysis_version must be counted as stale (SQLite `NULL < N` is NULL)."""
-    c, db = _stub_controller(count_result=0)
-    p = _make_aa_provider_with_domain("sonic_analysis", analysis_version=3)
-    c.mass.get_provider = MagicMock(return_value=p)  # type: ignore[method-assign]
-    c.get_audio_analysis_count = AsyncMock(return_value=0)  # type: ignore[method-assign]
-    c._count_candidates_missing_analysis = AsyncMock(return_value=0)  # type: ignore[method-assign]
-
-    await c.get_coverage(aa_domain="sonic_analysis")
-
-    sql, params = db.get_count_from_query.await_args.args
-    assert "analysis_version IS NULL" in sql
-    assert "analysis_version < :current_version" in sql
-    assert params == {
-        "aa_domain": "sonic_analysis",
-        "media_type": MediaType.TRACK.value,
-        "current_version": 3,
-    }
-
-
-@pytest.mark.asyncio
 async def test_count_candidates_missing_analysis_zero_without_filesystem() -> None:
     """No available filesystem music providers -> 0 pending (no DB query)."""
     c, _ = _stub_controller()
     c.mass.providers = []  # type: ignore[misc]
 
     assert await c._count_candidates_missing_analysis("sonic_analysis", 1) == 0
-
-
-@pytest.mark.asyncio
-async def test_count_candidates_missing_analysis_queries_with_available_filesystem() -> None:
-    """With an available filesystem provider, the NOT EXISTS count query runs with bound params."""
-    c, db = _stub_controller(count_result=7)
-    domain = next(iter(FILESYSTEM_PROVIDER_DOMAINS))
-    fs_prov = MagicMock()
-    fs_prov.domain = domain
-    fs_prov.available = True
-    c.mass.providers = [fs_prov]  # type: ignore[misc]
-    loaded_domains = _skip_track_key_load(c)
-
-    result = await c._count_candidates_missing_analysis("sonic_analysis", 2)
-
-    assert result == 7
-    db.get_count_from_query.assert_awaited_once()
-    sql, params = db.get_count_from_query.await_args.args
-    assert "NOT EXISTS" in sql
-    assert "an.analysis_version IS NOT NULL" in sql
-    assert "an.analysis_version >= :current_version" in sql
-    assert loaded_domains == [domain]
-    assert params["media_type"] == MediaType.TRACK.value
-    assert params["aa_domain"] == "sonic_analysis"
-    assert params["current_version"] == 2
-    assert "now" in params
-    assert "an.analysis_version IS NOT NULL" in sql
-    assert "an.analysis_version >= :current_version" in sql
 
 
 def test_controller_has_no_provider_specific_extra_data_keys() -> None:
@@ -1922,6 +1752,13 @@ async def test_get_audio_analysis_deletes_unparsable_rows(
 async def test_set_audio_analysis_rejects_non_finite_values() -> None:
     """A payload holding non-finite floats is refused before anything reaches the database."""
     c, db = _stub_controller()
+    # a loaded provider, so a valid payload would be stored
+    c.mass.get_provider = MagicMock(  # type: ignore[method-assign]
+        return_value=MagicMock(
+            spec=MusicProvider, is_streaming_provider=False, instance_id="test-provider"
+        )
+    )
+    db.insert_or_replace = AsyncMock()
     list_case = AudioAnalysisData(spectral_centroid=[100.0, float("nan"), 200.0])
     with pytest.raises(ValueError, match="spectral_centroid"):
         await c.set_audio_analysis(

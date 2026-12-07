@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from music_assistant_models.audio_analysis import AudioAnalysisCoverage
 from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.errors import ProviderUnavailableError
 from music_assistant_models.media_items import AudioFormat, ProviderMapping, Track
@@ -414,6 +415,102 @@ async def test_coverage_reads_analysis_rows_through_covering_indexes(
     ]
     assert len(analysis_reads) == 3
     assert all("COVERING INDEX" in step for step in analysis_reads), analysis_reads
+
+
+@pytest.mark.asyncio
+async def test_analysis_count_and_rows_hold_the_tracks_of_one_domain(
+    ctrl: AudioAnalysisController,
+) -> None:
+    """The analysis count and rows of a domain hold only that domain's track rows."""
+    await ctrl.setup_database()
+    for media_type, item_id, domain in (
+        ("track", "t1", SONIC_ANALYSIS_DOMAIN),
+        ("track", "t2", SONIC_ANALYSIS_DOMAIN),
+        ("track", "t3", SMART_FADES_ANALYSIS_DOMAIN),
+        ("podcast_episode", "e1", SONIC_ANALYSIS_DOMAIN),
+    ):
+        await ctrl.database.insert(
+            AA_TABLE_ANALYSIS,
+            {
+                "media_type": media_type,
+                "item_id": item_id,
+                "provider": "fs--a",
+                "aa_provider_domain": domain,
+                "header": "{}",
+                "payload": b"",
+            },
+        )
+    await ctrl.database.commit()
+
+    count = await ctrl.get_audio_analysis_count(SONIC_ANALYSIS_DOMAIN)
+    rows = [row async for row in ctrl.iter_audio_analysis_rows(SONIC_ANALYSIS_DOMAIN)]
+
+    assert count == 2
+    assert sorted(row["item_id"] for row in rows) == ["t1", "t2"]
+
+
+@pytest.mark.asyncio
+async def test_coverage_counts_analyzed_pending_and_stale_tracks(
+    ctrl: AudioAnalysisController, library_db: DatabaseConnection
+) -> None:
+    """Coverage counts rows of an older version or none as stale and their tracks as pending."""
+    await ctrl.setup_database()
+    ctrl.mass.providers = [MagicMock(domain="filesystem_local", available=True)]  # type: ignore[misc]
+    ctrl.mass.get_provider = MagicMock(  # type: ignore[method-assign]
+        return_value=MagicMock(analysis_version=5, media_types=frozenset({MediaType.TRACK}))
+    )
+    for item_id in ("t1", "t2", "t3", "t4", "t5", "t6"):
+        await library_db.insert(
+            DB_TABLE_PROVIDER_MAPPINGS,
+            {
+                "provider_item_id": item_id,
+                "provider_instance": "fs--a",
+                "provider_domain": "filesystem_local",
+                "media_type": "track",
+            },
+        )
+    await library_db.commit()
+    # t1 is analyzed at the current version, t2 at an older one, t3 at none and t5 and t6
+    # not at all; the rows of another domain and of an episode count for nothing
+    for media_type, item_id, domain, version in (
+        ("track", "t1", SONIC_ANALYSIS_DOMAIN, 5),
+        ("track", "t2", SONIC_ANALYSIS_DOMAIN, 4),
+        ("track", "t3", SONIC_ANALYSIS_DOMAIN, None),
+        ("track", "t1", SMART_FADES_ANALYSIS_DOMAIN, 1),
+        ("podcast_episode", "e1", SONIC_ANALYSIS_DOMAIN, None),
+    ):
+        await ctrl.database.insert(
+            AA_TABLE_ANALYSIS,
+            {
+                "media_type": media_type,
+                "item_id": item_id,
+                "provider": "fs--a",
+                "aa_provider_domain": domain,
+                "header": "{}",
+                "payload": b"",
+                "analysis_version": version,
+            },
+        )
+    # t4 failed at the current version and is not retried
+    await ctrl.database.insert(
+        AA_TABLE_FAILURES,
+        {
+            "media_type": "track",
+            "item_id": "t4",
+            "provider": "fs--a",
+            "aa_provider_domain": SONIC_ANALYSIS_DOMAIN,
+            "reason": "never retry",
+            "analysis_version": 5,
+            "next_retry": None,
+        },
+    )
+    await ctrl.database.commit()
+
+    coverage = await ctrl.get_coverage(SONIC_ANALYSIS_DOMAIN)
+
+    assert coverage == AudioAnalysisCoverage(
+        analyzed=3, pending=4, stale_version=2, analysis_version=5
+    )
 
 
 @pytest.mark.asyncio
