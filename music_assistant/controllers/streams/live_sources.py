@@ -268,7 +268,7 @@ class LiveSources:
                             continue
                         try:
                             await resp.write(chunk)
-                        except BrokenPipeError, ConnectionResetError, ConnectionError:
+                        except ConnectionError:
                             break
             except AudioError as err:
                 # the response is already being written: raising answers one that is

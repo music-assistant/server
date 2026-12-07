@@ -1232,7 +1232,7 @@ class StreamsController(CoreController):
             async for chunk in announcement_stream:
                 try:
                     await resp.write(chunk)
-                except BrokenPipeError, ConnectionResetError:
+                except ConnectionError:
                     break
 
         self.logger.debug(
@@ -1868,7 +1868,7 @@ class StreamsController(CoreController):
                             self.mass.player_queues.track_loaded_in_buffer(
                                 queue_item.queue_id, queue_item.queue_item_id
                             )
-                    except (BrokenPipeError, ConnectionResetError, ConnectionError) as err:
+                    except ConnectionError as err:
                         if queue_data.session_id != session_id:
                             # deliberately aborted: playback moved on and the stale
                             # response was closed under the player
@@ -2155,7 +2155,7 @@ class StreamsController(CoreController):
                         try:
                             for part in icy.frame(chunk) if icy else (chunk,):
                                 await write(part)
-                        except (BrokenPipeError, ConnectionResetError, ConnectionError) as err:
+                        except ConnectionError as err:
                             # a superseded response is aborted under us and this is
                             # its normal end
                             cut_off = True
