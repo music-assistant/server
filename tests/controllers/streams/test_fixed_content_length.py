@@ -23,6 +23,7 @@ from music_assistant_models.streamdetails import StreamDetails
 from music_assistant.constants import PlaybackMethod
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.controllers.streams.queue_stream_requests import QueueStreamRequests
 from music_assistant.helpers.audio import calculate_content_length
 from tests.common import MockProtocol, MockProvider
 from tests.controllers.streams.route_rig import real_streams_controller
@@ -40,14 +41,14 @@ PLACEHOLDER_LENGTH = calculate_content_length(OUTPUT_FORMAT, 12 * 3600)
 CONTROLLER_STUBS = {
     "get_crossfade_mode": "the queue has no crossfade",
     "serves_as_file": "the player gets a stream, not a file",
-    "_requested_item_ids": "no other request holds the item",
+    "_queue_stream_requests._requested_item_ids": "no other request holds the item",
     "_get_flow_start_item": "the flow starts at the item of the test",
     "_select_item_crossfade_mode": (
         "not exercised by these tests yet: the PCM format is asked for as if crossfading"
     ),
     "_item_audio_input": "not exercised by these tests yet",
-    "_ended_item_ids": "not exercised by these tests yet",
-    "_mark_served_to_end": "not exercised by these tests yet",
+    "_queue_stream_requests._ended_item_ids": "not exercised by these tests yet",
+    "_queue_stream_requests.mark_served_to_end": "not exercised by these tests yet",
     "_update_audio_processing_context": "not exercised by these tests yet",
     "_log_request": "not exercised by these tests yet",
     "_icy_framing": "not exercised by these tests yet",
@@ -120,11 +121,9 @@ def _controller(queue_item: QueueItem, fixed_content_length: bool) -> Any:
         if fixed_content_length
         else MagicMock(requires_content_length=False)
     )
-    ctrl._open_item_streams = {}
-    ctrl._ended_item_streams = {}
     ctrl._active_output_streams = 0
-    ctrl._requested_item_ids.return_value = set()
-    ctrl._release_abandoned_item_sources = AsyncMock()
+    ctrl._queue_stream_requests._requested_item_ids.return_value = set()
+    ctrl._queue_stream_requests.release_abandoned_item_sources = AsyncMock()
     ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
     ctrl._get_flow_start_item.return_value = queue_item
     ctrl.mass.player_queues.get.return_value = queue_data.queue
@@ -227,13 +226,17 @@ async def test_the_connection_closes_when_the_audio_ends_short_of_the_length(
         queue = ctrl.mass.player_queues.queue_data.return_value.queue
         queue.state = PlaybackState.PLAYING
         queue.current_item = queue_item
-        ctrl._item_played_out = partial(StreamsController._item_played_out, ctrl)
+        ctrl._queue_stream_requests._item_played_out = partial(
+            QueueStreamRequests._item_played_out, ctrl._queue_stream_requests
+        )
 
         async def _finish_item_stream(*args: Any) -> None:
-            cleaned_up_before_close.append(ctrl._ended_item_ids.return_value.add.called)
-            await StreamsController._finish_item_stream(ctrl, *args)
+            cleaned_up_before_close.append(
+                ctrl._queue_stream_requests._ended_item_ids.return_value.add.called
+            )
+            await QueueStreamRequests.finish_item_stream(ctrl._queue_stream_requests, *args)
 
-        ctrl._finish_item_stream = _finish_item_stream
+        ctrl._queue_stream_requests.finish_item_stream = _finish_item_stream
 
     resp = await _stream_item(ctrl)
 

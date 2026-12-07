@@ -330,7 +330,9 @@ async def test_a_player_fetches_the_playlist_the_init_segment_and_the_segments()
     assert audio == rig.pcm
     assert rig.encodes == 1
     rig.ctrl.mass.player_queues.track_loaded_in_buffer.assert_called_once_with(QUEUE_ID, ITEM_ID)
-    rig.ctrl._mark_served_to_end.assert_called_once_with(QUEUE_ID, SESSION_ID, ITEM_ID)
+    rig.ctrl._queue_stream_requests.mark_served_to_end.assert_called_once_with(
+        QUEUE_ID, SESSION_ID, ITEM_ID
+    )
     assert rig.ctrl._item_delivery.delivery_choice(QUEUE_ID, ITEM_ID) == Delivery.HLS
     # a seek by the queue goes to the player's own seek, as in a file
     assert rig.ctrl.sent_in_parts(QUEUE_ID, ITEM_ID)

@@ -66,6 +66,7 @@ controllers/streams/
   __init__.py          - Package init, exports StreamsController
   controller.py        - StreamsController: HTTP endpoints, public streaming API
   delivery.py          - ItemDelivery: how a queue item goes out to a player (a file, an HLS stream with its length, or a stream without one) and in which codec, settled once per playback session
+  queue_stream_requests.py - QueueStreamRequests: the open requests for the streams of a queue and what they ended or served to their end, the restart of a stream a player lost, and the hold on a finished stream until the player played it out
   audio.py             - StreamsAudio: audio processing, stream acquisition, DSP/filters
   source_length.py     - The length an item's audio goes by, and whether a finished stream delivered all of it
   audio_processing.py  - AudioProcessingManager: processing details (normalization, DSP, output quality) reported to clients

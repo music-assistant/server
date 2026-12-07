@@ -39,6 +39,7 @@ from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.delivery import ItemDelivery
 from music_assistant.controllers.streams.file_stream import FileStream
 from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
+from music_assistant.controllers.streams.queue_stream_requests import QueueStreamRequests
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version, get_ffmpeg_stream
 from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
 
@@ -79,8 +80,10 @@ DITHER = 3
 # method of the controller is the real one.
 ROUTE_STUBS = {
     "get_crossfade_mode": "the rig sets the crossfade of the queue",
-    "_requested_item_ids": "the rig lets no other request hold the item",
-    "_mark_served_to_end": "a spy on purpose: tests check which items were served to their end",
+    "_queue_stream_requests._requested_item_ids": "the rig lets no other request hold the item",
+    "_queue_stream_requests.mark_served_to_end": (
+        "a spy on purpose: tests check which items were served to their end"
+    ),
     "_get_flow_start_item": "the live HLS tests set the item a flow starts at",
     "flow_stream_blends_items": "the live HLS tests set whether a flow blends its items",
     "_resolve_audio_source_request": "the live HLS tests set the source a request names",
@@ -97,21 +100,25 @@ def real_streams_controller(mass: Any, audio: Any, stubs: Mapping[str, str]) -> 
     """
     Return a real streams controller, built without its set-up, that leaves some methods a mock.
 
-    Every other method is the real one, and so is its item delivery. An attribute the caller
-    does not set raises AttributeError.
+    Every other method is the real one, and so are its item delivery and its queue stream
+    requests. An attribute the caller does not set raises AttributeError.
 
     :param mass: The Music Assistant instance of the controller.
     :param audio: The audio side of the controller.
-    :param stubs: The methods that are a mock, with the reason for each.
+    :param stubs: The methods that are a mock, with the reason for each. A method of the queue
+        stream requests is named `_queue_stream_requests.<method>`.
     """
     ctrl: Any = object.__new__(StreamsController)
     ctrl.mass = mass
     ctrl.audio = audio
     ctrl._item_delivery = ItemDelivery(ctrl)
+    ctrl._queue_stream_requests = QueueStreamRequests(ctrl)
     for name in stubs:
+        owner_name, _, method = name.rpartition(".")
+        owner = getattr(ctrl, owner_name) if owner_name else ctrl
         # the stub of a method that was renamed would leave the renamed one real, unnoticed
-        assert hasattr(StreamsController, name), f"StreamsController has no {name}"
-        setattr(ctrl, name, MagicMock())
+        assert hasattr(type(owner), method), f"{type(owner).__name__} has no {method}"
+        setattr(owner, method, MagicMock())
     return ctrl
 
 
@@ -320,10 +327,10 @@ class SingleItemRig:
         # a spy: tests check what the route logs
         ctrl.logger = MagicMock()
         ctrl._base_url = BASE_URL
-        ctrl._open_item_streams = {}
-        ctrl._ended_item_streams = {}
         # a spy on the real method: tests check which requests record that their item ended
-        ctrl._ended_item_ids = MagicMock(wraps=ctrl._ended_item_ids)
+        ctrl._queue_stream_requests._ended_item_ids = MagicMock(
+            wraps=ctrl._queue_stream_requests._ended_item_ids
+        )
         # a spy on the real method: tests check the processing details the route stores
         ctrl._update_audio_processing_context = MagicMock(
             wraps=ctrl._update_audio_processing_context
@@ -331,8 +338,8 @@ class SingleItemRig:
         ctrl.audio_processing = MagicMock()
         ctrl._audio_analysis = MagicMock()
         ctrl._active_output_streams = 0
-        ctrl._requested_item_ids.return_value = set()
-        ctrl._release_abandoned_item_sources = AsyncMock()
+        ctrl._queue_stream_requests._requested_item_ids.return_value = set()
+        ctrl._queue_stream_requests.release_abandoned_item_sources = AsyncMock()
         ctrl._file_streams = KeptStreams()
         ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
         ctrl.mass.player_queues.get.return_value = self.queue_data.queue
@@ -593,11 +600,9 @@ class CrossfadeQueueRig:
 
         ctrl = self.ctrl = real_streams_controller(mass, audio, ROUTE_STUBS)
         ctrl.logger = MagicMock()
-        ctrl._open_item_streams = {}
-        ctrl._ended_item_streams = {}
         ctrl._active_output_streams = 0
-        ctrl._requested_item_ids.return_value = set()
-        ctrl._release_abandoned_item_sources = AsyncMock()
+        ctrl._queue_stream_requests._requested_item_ids.return_value = set()
+        ctrl._queue_stream_requests.release_abandoned_item_sources = AsyncMock()
         ctrl._file_streams = KeptStreams()
         ctrl.audio_processing = MagicMock()
         ctrl.get_crossfade_mode.return_value = crossfade_mode
@@ -893,9 +898,6 @@ def single_item_handler_stopping_early(
     audio.select_pcm_format = _select_pcm_format
     audio.fade_into_pending = MagicMock(return_value=False)
     controller = real_streams_controller(mass, audio, {})
-    controller._open_item_streams = {}
-    controller._ended_item_streams = {}
-    controller._items_served_to_end = {}
     controller.logger = MagicMock()
     controller._log_request = MagicMock()
     controller.get_crossfade_mode = MagicMock(return_value=CrossfadeMode.SMART_CROSSFADE)
@@ -979,8 +981,6 @@ def flow_handler_stopping_at_encode(
     controller.logger = MagicMock()
     controller._log_request = MagicMock()
     controller._update_audio_processing_context = MagicMock()
-    controller._open_item_streams = {}
-    controller._flow_bytes_sent = {}
     controller._active_output_streams = 0
     controller._boundary_mix_owners = {}
     controller.get_crossfade_mode = MagicMock(return_value=CrossfadeMode.DISABLED)
@@ -1099,9 +1099,6 @@ def native_handler_stopping_at_output_plan(
     audio.get_player_output_plan.side_effect = OutputPlanRequested
 
     controller = real_streams_controller(mass, audio, {})
-    controller._open_item_streams = {}
-    controller._ended_item_streams = {}
-    controller._flow_bytes_sent = {}
     controller.logger = MagicMock()
     controller._log_request = MagicMock()
     controller._update_audio_processing_context = MagicMock()
