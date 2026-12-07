@@ -1101,6 +1101,7 @@ async def test_session_pcm_format_selects_processing_depth(
     cast("MagicMock", airplay_player.mass.config.get_player_dsp_config).return_value = MagicMock(
         enabled=False
     )
+    cast("MagicMock", airplay_player.mass.room_correction.playing_profile).return_value = None
     cast(
         "MagicMock", airplay_player.mass.streams.get_crossfade_mode
     ).return_value = CrossfadeMode.DISABLED

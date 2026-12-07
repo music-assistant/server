@@ -290,6 +290,17 @@ async def test_player_dsp_decides_limiter(
 
 
 @pytest.mark.asyncio
+async def test_room_correction_alone_leaves_limiting_to_normalization(harness: _Harness) -> None:
+    """A player that plays only its room correction has its DSP off, so normalization keeps its limiter."""
+    harness.add_player(QUEUE_ID)
+    harness.mass.room_correction.playing_profile.return_value = SimpleNamespace(
+        profile_id="profile-1", name="Sofa"
+    )
+
+    assert LIMITER in await harness.stream_filters()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("position", ["current_item", "next_item"])
 async def test_switching_off_the_dsp_of_a_raised_track_restarts_it(
     harness: _Harness, position: str

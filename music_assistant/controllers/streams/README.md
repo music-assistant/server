@@ -664,13 +664,24 @@ audio stream:
 
 A stream can run the player's DSP filters in a filter process of its own, the live stage, ahead
 of the process that encodes the stream. A stream with the stage plays a DSP change without a
-restart. Any other stream runs in one process as before, and a DSP change restarts it.
+restart. Any other stream runs in one process as before, and a DSP change restarts it. The
+player's room correction runs in that process too, ahead of the filters, and a change of what
+it plays counts as a DSP change.
+
+A correction can push audio at full scale over full scale, measured up to +1.5 dBFS for a level
+only version, +2.8 dBFS with the bass timing and +4.4 dBFS with the full timing corrected. So
+the output plan puts a limiter right after the correction while the player's DSP is off, built
+as a Safety Limiter filter at its defaults and listed as one in the DSP details. With the DSP
+on it adds none, the chain after the correction is the user's own. The limiter of volume
+normalization sits ahead of the correction and follows its own rule: it stays while the
+player's DSP is off, so such a stream has both.
 
 Which stream gets the stage:
 
 - A stream that starts within 5 minutes of the last time a user saved the player's DSP
-  (`config/players/dsp/save` or `config/players/dsp/apply_preset`). So the first save restarts
-  playback once, the stream that replaces it gets the stage, and later saves are seamless.
+  (`config/players/dsp/save` or `config/players/dsp/apply_preset`) or set its room correction
+  (`room_correction/set`). So the first save restarts playback once, the stream that replaces it
+  gets the stage, and later saves are seamless.
 - It keeps the stage until it ends, also when the 5 minutes are over. A stream that starts
   after them runs in one process again.
 - A DSP change that is no save, as after a group change or a removed impulse response, starts
@@ -734,8 +745,9 @@ How restarts for a DSP change behave:
 When a changed DSP config is heard:
 
 - The newest stored DSP config of a player is followed by one `PLAYER_DSP_APPLIED` for that
-  player: after a save, and after a removed preset or impulse response changed the config of
-  the player. Its data is the seconds (float) from the event until the listener hears the
+  player: after a save, after a removed preset or impulse response changed the config of the
+  player, and after a change of the room correction it plays, which publishes the unchanged
+  config again. Its data is the seconds (float) from the event until the listener hears the
   stored config. A config that a newer one replaced before its event was sent gets none, and
   so does the config of a player that was removed.
 - A client shows a change as pending from its own save, or from the

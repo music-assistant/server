@@ -115,7 +115,8 @@ class DSPConfigMixin:
         """
         Apply a persisted DSP preset to a player.
 
-        Loudness without a reference volume plays the player's own.
+        Loudness without a reference volume plays the player's own. The player's room correction
+        stays as it is.
 
         :param player_id: Player that should use the preset.
         :param preset_id: Preset identifier to apply.
@@ -125,6 +126,28 @@ class DSPConfigMixin:
             raise KeyError(msg)
         config = self._preset_config(player_id, preset, self.get_player_dsp_config(player_id))
         return await self._save_dsp_config(player_id, config)
+
+    async def follow_dsp_change(self, player_id: str, *, plays_changed: bool = True) -> None:
+        """
+        Let playback follow a change of what a player's DSP plays outside its stored config.
+
+        The clients are told as after a save, and the streams of the player that start from now
+        on follow later changes for a while.
+
+        :param player_id: The player whose DSP config the change belongs to.
+        :param plays_changed: False when the change leaves what the player plays as it is, the
+            clients are then told at once that it is heard, unless they still wait to be told
+            of an earlier change, which then answers this one too.
+        """
+        config = self.get_player_dsp_config(player_id)
+        owed = player_id in self._dsp_applied_owed
+        if plays_changed or not owed:
+            self._publish_dsp_config(player_id, config)
+        self.mass.streams.audio.mark_dsp_live(self.get_player_dsp_config_id(player_id))
+        if plays_changed:
+            await self._apply_dsp_config(player_id, config)
+        elif not owed:
+            self._signal_dsp_applied(player_id, config)
 
     def remove_player_dsp_config(self, player_id: str) -> None:
         """Remove the stored DSP config of a player, and what the clients are owed for it."""
@@ -208,6 +231,15 @@ class DSPConfigMixin:
             raw = base64.b64decode(data, validate=True)
         except binascii.Error as err:
             raise InvalidDataError("Impulse response data is not valid base64") from err
+        return await self.store_dsp_ir(name, raw)
+
+    async def store_dsp_ir(self, name: str, raw: bytes) -> dict[str, Any]:
+        """
+        Store a convolution impulse response and return its metadata record.
+
+        :param name: Display name for the impulse response.
+        :param raw: Contents of the audio file to store.
+        """
         if len(raw) > MAX_IR_BYTES:
             raise InvalidDataError("Impulse response file exceeds the size limit")
 
