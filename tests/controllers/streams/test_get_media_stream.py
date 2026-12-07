@@ -1171,7 +1171,7 @@ async def test_get_media_stream_gives_its_buffer_the_length_an_earlier_stream_me
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("patch_track_ffmpeg")
+@pytest.mark.usefixtures("patch_track_ffmpeg", "virtual_clock")
 async def test_get_media_stream_does_not_wait_for_the_length_an_earlier_stream_measured(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

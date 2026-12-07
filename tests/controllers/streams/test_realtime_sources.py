@@ -1202,6 +1202,7 @@ async def test_the_incoming_item_waits_for_a_fade_still_being_mixed(
     assert asyncio.get_event_loop().time() - started == pytest.approx(0.2)
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_realtime_item_waits_for_its_fade_within_the_speakers_patience(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1224,7 +1225,7 @@ async def test_a_realtime_item_waits_for_its_fade_within_the_speakers_patience(
 
     started = asyncio.get_event_loop().time()
     assert await audio._await_pending_crossfade(queue, item, "session-1") is None
-    assert asyncio.get_event_loop().time() - started < 2.0
+    assert asyncio.get_event_loop().time() - started == pytest.approx(0.1)
     # given up: a fade landing later must not play an intro the item plays itself
     assert "queue-1" not in audio._crossfade_pending
 
