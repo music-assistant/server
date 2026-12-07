@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp.test_utils import unused_port
@@ -83,6 +83,8 @@ async def streams_controller(mass_minimal: MusicAssistant) -> AsyncGenerator[Str
     """
     mass_minimal.tasks = TasksController(mass_minimal)
     await mass_minimal.tasks.setup(await mass_minimal.config.get_core_config("tasks"))
+    # the streams controller follows the volume of the players from its setup on
+    mass_minimal.players = MagicMock()
     streams = StreamsController(mass_minimal)
     mass_minimal.streams = streams
     # setup() and a log level change overwrite the level of these process-global loggers,

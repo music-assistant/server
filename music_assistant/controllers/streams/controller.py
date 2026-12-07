@@ -747,6 +747,7 @@ class StreamsController(CoreController):
 
     async def close(self) -> None:
         """Cleanup on exit."""
+        self.audio.close()
         await self._audio_analysis.close()
         await self.live_announcements.close()
         await self._server.close()
