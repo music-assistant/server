@@ -360,8 +360,8 @@ An HTTP stream declares no `Content-Length`: it ends when its audio does. Two tr
   - When it takes the codec only as HLS, everything without a length in that codec goes out as a live HLS stream: the flow stream, a radio station, a live source, and an item that can not declare its length, see below.
   - A Bluesound player takes FLAC as a stream too and gets those as a plain stream: BluOS hands a live HLS playlist to an ffmpeg that can not play it.
 - A player that stops or loops the audio without a length (`PlayerProtocol.requires_content_length`, see [Players by Trait](#players-by-trait)) gets one on every stream that has none of its own.
-  - The flow stream, a live source and a single item declare 12 hours of audio, and the stream of a universal group 4 GiB: a length they never reach.
-  - Such a player drops the audio it still holds when its stream closes, so a stream stays open until the player has played out what it received (at most `FLOW_STREAM_MAX_LEAD_OUT_SECONDS`) and is then closed: a single item once its audio is sent, after the route released the item, and the flow stream at the end of the queue. A single item is played out once the player's position reaches what the stream sent, or the queue no longer plays it: it moved on to another item or another session, or it paused or stopped.
+  - The flow stream, a live source and a single item declare 12 hours of audio (`DECLARED_STREAM_LENGTH_SECONDS`), and the stream of a universal group 4 GiB: a length they never reach.
+  - Such a player drops the audio it still holds when its stream closes, so a stream stays open until the player has played out what it received (at most `STREAM_MAX_LEAD_OUT_SECONDS`) and is then closed: a single item once its audio is sent, after the route released the item, and the flow stream at the end of the queue. A single item is played out once the player's position reaches what the stream sent, or the queue no longer plays it: it moved on to another item or another session, or it paused or stopped.
   - An announcement is rendered in full and sent with its real length, as is every part of an HLS stream.
 
 #### Players by Trait

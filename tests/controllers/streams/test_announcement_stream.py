@@ -23,6 +23,7 @@ from music_assistant.controllers.streams.announcements import (
     AnnouncementRenderer,
 )
 from music_assistant.controllers.streams.controller import StreamsController
+from tests.controllers.streams.route_rig import Download
 
 PCM_FORMAT = AudioFormat(
     content_type=ContentType.PCM_S16LE,
@@ -418,6 +419,28 @@ async def test_announcement_served_to_player_without_queue(
     render_mock.assert_called_once()
     # the player is logged by name, not by its playback state
     assert "Player A" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_player_that_hangs_up_ends_the_announcement_stream(render_mock: MagicMock) -> None:
+    """A player that drops the connection ends its stream without an error."""
+    controller, _ = _announcement_controller(False)
+    download = Download()
+    request = make_mocked_request(
+        "GET",
+        "/announcement/player1.mp3",
+        match_info={"player_id": "player1", "fmt": "mp3"},
+        writer=download.writer,
+        protocol=download.protocol,
+        transport=download.transport,
+    )
+    download.hang_up()
+
+    resp = await controller.serve_announcement_stream(request)
+
+    assert resp.status == 200
+    assert download.body == b""
+    render_mock.assert_called_once()
 
 
 @pytest.mark.asyncio

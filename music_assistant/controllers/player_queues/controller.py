@@ -84,13 +84,13 @@ from music_assistant.controllers.player_queues.constants import (
     DEFAULT_AUTOPLAY_ENABLED,
     DEFAULT_CROSSFADE_ENABLED,
     DEFAULT_PAUSE_TIMEOUT,
-    FLOW_PLAYED_OUT_MARGIN,
     FLOW_PLAYOUT_IDLE_TIMEOUT,
     LOST_FLOW_RESTART_LIMIT,
     LOST_FLOW_RESTART_WINDOW,
     NEXT_ITEM_REPLACE_MARGIN,
     PAUSE_TIMEOUT_RANGE,
     PLAYBACK_START_TIMEOUT,
+    PLAYED_OUT_MARGIN,
     QUEUE_CACHE_SAVE_DELAY,
     QUEUE_SHUTDOWN_STOP_TIMEOUT,
     SKIP_END_MARGIN,
@@ -2393,7 +2393,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             return True
         streamed = sum(entry.seconds_streamed or 0 for entry in queue_data.flow_mode_stream_log)
         played = protocol.corrected_elapsed_time or 0
-        return played >= streamed - FLOW_PLAYED_OUT_MARGIN
+        return played >= streamed - PLAYED_OUT_MARGIN
 
     def restart_lost_flow_stream(
         self,

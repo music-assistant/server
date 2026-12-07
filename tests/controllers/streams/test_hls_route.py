@@ -10,6 +10,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType
+from music_assistant_models.errors import AudioError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 
@@ -408,6 +409,29 @@ async def test_a_player_that_left_while_its_segment_was_held_gets_nothing() -> N
         await _fetch(rig.ctrl, "1.m4s", connected=False)
 
     assert rig.encodes == 0
+
+
+async def test_a_segment_whose_audio_fails_is_refused_and_logged() -> None:
+    """The log names the item and the player, and the reason at the bottom of the chain."""
+    rig = await _hls_rig()
+    error = AudioError("Error while feeding audio to FFmpeg")
+    error.__cause__ = AudioError("Spotify would not play spotify:track:aaa")
+
+    with (
+        patch.object(HlsStream, "segment", AsyncMock(side_effect=error)),
+        pytest.raises(web.HTTPNotFound, match="No audio for segment 0"),
+    ):
+        await _fetch(rig.ctrl, "0.m4s")
+
+    logged = rig.ctrl.logger.error.call_args.args
+    assert logged == (
+        "Error streaming QueueItem %s (%s) to %s: %s",
+        rig.queue_item.name,
+        rig.queue_item.uri,
+        rig.player.display_name,
+        error.__cause__,
+    )
+    await _release(rig.ctrl)
 
 
 async def test_the_hls_streams_of_a_session_go_when_the_queue_moves_past_it() -> None:

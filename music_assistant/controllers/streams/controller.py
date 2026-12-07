@@ -92,6 +92,7 @@ from music_assistant.controllers.streams.constants import (
     CONF_SMART_FADES_LOG_LEVEL,
     CONF_STREAM_SOURCE_MODE,
     CONF_UPGRADE_BELOW_QUALITY,
+    DECLARED_STREAM_LENGTH_SECONDS,
     DEFAULT_PORT,
     DEFAULT_VOLUME_NORMALIZATION_MODE,
     FILE_HEAD_START,
@@ -209,36 +210,6 @@ _HLS_HEADERS = {
 _HLS_PART_PATTERN = (
     f"{re.escape(PLAYLIST_NAME)}|{re.escape(INIT_SEGMENT_NAME)}|\\d+{re.escape(SEGMENT_SUFFIX)}"
 )
-
-
-def _volume_normalization_preference_options() -> list[ConfigValueOption]:
-    """Return the normalization modes that can be picked as a preference."""
-    return [
-        ConfigValueOption(mode.value)
-        for mode in VolumeNormalizationMode
-        if mode not in OUTCOME_ONLY_NORMALIZATION_MODES
-    ]
-
-
-def _get_publish_addresses(
-    bind_ip: str, configured_publish_ip: str | None, publish_candidates: tuple[str, ...]
-) -> list[str]:
-    """
-    Return the addresses this host publishes on, best candidate first.
-
-    :param bind_ip: The configured bind IP (a wildcard means all interfaces).
-    :param configured_publish_ip: The explicitly configured publish IP, or None when auto.
-    :param publish_candidates: Host addresses reachable from the local network, ranked.
-    """
-    if configured_publish_ip:
-        # an explicitly configured address is the authoritative answer
-        return [configured_publish_ip]
-    if bind_ip and bind_ip not in WILDCARD_BIND_IPS:
-        # only one interface is served, so no other address can be reached
-        return [bind_ip]
-    # auto-detected: keep the whole ranked list - publish_ip takes the best of them and
-    # the network fingerprint watches all of them to spot an interface change
-    return list(publish_candidates)
 
 
 def _log_not_found(
@@ -1231,7 +1202,7 @@ class StreamsController(CoreController):
             async for chunk in announcement_stream:
                 try:
                     await resp.write(chunk)
-                except BrokenPipeError, ConnectionResetError:
+                except ConnectionError:
                     break
 
         self.logger.debug(
@@ -1437,10 +1408,9 @@ class StreamsController(CoreController):
         """
         Forward a stream while it counts towards the active-output-stream gauge.
 
-        For a stream that no route counts itself, such as the raw PCM that direct-PCM
-        consumers (AirPlay, Snapcast, Sendspin, Squeezelite, UGP, ...) get from ``get_stream``:
-        without this they never register as playing and audio analysis keeps its idle CPU
-        budget while they stream.
+        Audio analysis reads the gauge to leave the CPU to playback. The routes count what
+        they write to a player this way, and so does the raw PCM that direct-PCM consumers
+        (AirPlay, Snapcast, Sendspin, Squeezelite, UGP, ...) get from ``get_stream``.
 
         :param inner: The stream to forward.
         """
@@ -1659,8 +1629,9 @@ class StreamsController(CoreController):
         resp = web.StreamResponse(status=200, reason="OK", headers=plan.headers)
         resp.content_type = get_mime_type(plan.output_format.output_format_str)
         if player.requires_content_length:
-            # just set an insane high content length to make sure the player keeps playing
-            resp.content_length = calculate_content_length(plan.output_format, 12 * 3600)
+            resp.content_length = calculate_content_length(
+                plan.output_format, DECLARED_STREAM_LENGTH_SECONDS
+            )
 
         await resp.prepare(request)
 
@@ -1685,15 +1656,7 @@ class StreamsController(CoreController):
         if stream_completed and first_chunk_received and not queue_item.streamdetails.stream_error:
             self._queue_stream_requests.mark_served_to_end(queue_id, session_id, queue_item_id)
         if stream_failure is not None or queue_item.streamdetails.stream_error:
-            # every stage in between replaces the message with one of its own, so
-            # the reason worth reporting is the one at the bottom of the chain
-            self.logger.error(
-                "Error streaming QueueItem %s (%s) to %s: %s",
-                queue_item.name,
-                queue_item.uri,
-                player.display_name,
-                root_cause(stream_failure) if stream_failure else "see the preceding log",
-            )
+            self._log_item_stream_error(queue_item, player, stream_failure)
             # the body stops short of an announced content length, and aiohttp
             # relays the 'Connection: close' we advertise without applying it -
             # so the player waits out a stream that already ended (as the flow route)
@@ -1793,16 +1756,13 @@ class StreamsController(CoreController):
         bytes_sent = 0
         stream_completed = False
         stream_failure: AudioError | None = None
-        # Mark this player as actively streaming so audio analysis yields CPU to playback
-        # for the duration of the transfer (see audio_analysis.playback_active).
-        self._active_output_streams += 1
         try:
             # aclosing guarantees the generator (and thus the ffmpeg process chain
             # behind it) is torn down immediately when the player disconnects
             # mid-stream, instead of lingering until garbage collection finalizes
             # the abandoned generator.
-            async with aclosing(audio_bytes):
-                async for chunk in audio_bytes:
+            async with aclosing(self._count_as_output_stream(audio_bytes)) as counted_audio:
+                async for chunk in counted_audio:
                     if queue_data.session_id != session_id:
                         # playback moved on (or stopped) while this response was open;
                         # the flow path checks the same thing per chunk
@@ -1823,7 +1783,7 @@ class StreamsController(CoreController):
                             self.mass.player_queues.track_loaded_in_buffer(
                                 queue_item.queue_id, queue_item.queue_item_id
                             )
-                    except (BrokenPipeError, ConnectionResetError, ConnectionError) as err:
+                    except ConnectionError as err:
                         if queue_data.session_id != session_id:
                             # deliberately aborted: playback moved on and the stale
                             # response was closed under the player
@@ -1859,8 +1819,6 @@ class StreamsController(CoreController):
             # failure it is stays with the layer that knows, which has already
             # flagged the item when the audio was this item's own.
             stream_failure = err
-        finally:
-            self._active_output_streams -= 1
         return first_chunk_received, stream_completed, stream_failure
 
     def _refuse_ended_flow(self, request: web.Request, player: PlayerProtocol) -> None:
@@ -2001,8 +1959,9 @@ class StreamsController(CoreController):
 
         resp = web.StreamResponse(status=200, reason="OK", headers=headers)
         if player.requires_content_length:
-            # just set an insane high content length to make sure the player keeps playing
-            resp.content_length = calculate_content_length(plan.output_format, 12 * 3600)
+            resp.content_length = calculate_content_length(
+                plan.output_format, DECLARED_STREAM_LENGTH_SECONDS
+            )
 
         await resp.prepare(request)
 
@@ -2081,9 +2040,6 @@ class StreamsController(CoreController):
         queue_id = request.match_info["queue_id"]
         player_id = request.match_info["player_id"]
         session_id = request.match_info["session_id"]
-        # Mark this player as actively streaming so audio analysis yields CPU to playback
-        # for the duration of the flow stream (see audio_analysis.playback_active).
-        self._active_output_streams += 1
         bytes_sent = 0
 
         async def write(data: bytes) -> None:
@@ -2109,12 +2065,12 @@ class StreamsController(CoreController):
                 # behind it) is torn down immediately when the player disconnects
                 # mid-stream, instead of lingering until garbage collection finalizes
                 # the abandoned generator.
-                async with aclosing(audio_bytes):
-                    async for chunk in audio_bytes:
+                async with aclosing(self._count_as_output_stream(audio_bytes)) as counted_audio:
+                    async for chunk in counted_audio:
                         try:
                             for part in icy.frame(chunk) if icy else (chunk,):
                                 await write(part)
-                        except (BrokenPipeError, ConnectionResetError, ConnectionError) as err:
+                        except ConnectionError as err:
                             # a superseded response is aborted under us and this is
                             # its normal end
                             cut_off = True
@@ -2144,7 +2100,6 @@ class StreamsController(CoreController):
             # so the player waits out a stream that already ended
             resp.force_close()
         finally:
-            self._active_output_streams -= 1
             self._queue_stream_requests.unregister_open_stream(queue_id, stream_entry)
         return cut_off
 
@@ -2292,10 +2247,11 @@ class StreamsController(CoreController):
         )
         stream_failure: AudioError | None = None
         loaded = False
-        self._active_output_streams += 1
         try:
             async with aclosing(
-                self._encode_file(request, file, queue_item, player, offset)
+                self._count_as_output_stream(
+                    self._encode_file(request, file, queue_item, player, offset)
+                )
             ) as audio_bytes:
                 async for chunk in audio_bytes:
                     if queue_data.session_id != session_id:
@@ -2332,16 +2288,9 @@ class StreamsController(CoreController):
         except AudioError as err:
             stream_failure = err
         finally:
-            self._active_output_streams -= 1
             file.remove_reader(request)
         if stream_failure is not None or queue_item.streamdetails.stream_error:
-            self.logger.error(
-                "Error streaming QueueItem %s (%s) to %s: %s",
-                queue_item.name,
-                queue_item.uri,
-                player.display_name,
-                root_cause(stream_failure) if stream_failure else "see the preceding log",
-            )
+            self._log_item_stream_error(queue_item, player, stream_failure)
         elif offset >= file.size:
             # the audio ran up to the end of the file, its real size once it ended short
             self._queue_stream_requests.mark_served_to_end(
@@ -2629,13 +2578,7 @@ class StreamsController(CoreController):
                 lambda: is_connected(request),
             )
         except AudioError as err:
-            self.logger.error(
-                "Error streaming QueueItem %s (%s) to %s: %s",
-                queue_item.name,
-                queue_item.uri,
-                player.display_name,
-                root_cause(err),
-            )
+            self._log_item_stream_error(queue_item, player, err)
             raise web.HTTPNotFound(reason=f"No audio for segment {index}") from err
         if segment is None:
             raise web.HTTPNotFound(reason=f"The audio broke off before segment {index}")
@@ -2904,13 +2847,7 @@ class StreamsController(CoreController):
                 async for chunk in encoded:
                     yield chunk
         except AudioError as err:
-            self.logger.error(
-                "Error streaming QueueItem %s (%s) to %s: %s",
-                queue_item.name,
-                queue_item.uri,
-                player.display_name,
-                root_cause(err),
-            )
+            self._log_item_stream_error(queue_item, player, err)
         finally:
             end_claim()
 
@@ -3423,6 +3360,26 @@ class StreamsController(CoreController):
             queue_item_id = queue.current_item.queue_item_id
         return self.mass.player_queues.get_item(queue.queue_id, queue_item_id)
 
+    def _log_item_stream_error(
+        self, queue_item: QueueItem, player: PlayerProtocol, failure: AudioError | None
+    ) -> None:
+        """
+        Log that the stream of a queue item to a player failed.
+
+        :param queue_item: The queue item that was streamed.
+        :param player: The player it was streamed to.
+        :param failure: The error the audio failed with; None when an earlier log line tells.
+        """
+        self.logger.error(
+            "Error streaming QueueItem %s (%s) to %s: %s",
+            queue_item.name,
+            queue_item.uri,
+            player.display_name,
+            # every stage in between replaces the message with one of its own, so
+            # the reason worth reporting is the one at the bottom of the chain
+            root_cause(failure) if failure else "see the preceding log",
+        )
+
     def _log_request(self, request: web.Request) -> None:
         """Log request."""
         if self.logger.isEnabledFor(VERBOSE_LOG_LEVEL):
@@ -3706,6 +3663,36 @@ def _icy_metadata_block(
     while len(metadata) % 16 != 0:
         metadata += b"\x00"
     return chr(len(metadata) // 16).encode() + metadata
+
+
+def _volume_normalization_preference_options() -> list[ConfigValueOption]:
+    """Return the normalization modes that can be picked as a preference."""
+    return [
+        ConfigValueOption(mode.value)
+        for mode in VolumeNormalizationMode
+        if mode not in OUTCOME_ONLY_NORMALIZATION_MODES
+    ]
+
+
+def _get_publish_addresses(
+    bind_ip: str, configured_publish_ip: str | None, publish_candidates: tuple[str, ...]
+) -> list[str]:
+    """
+    Return the addresses this host publishes on, best candidate first.
+
+    :param bind_ip: The configured bind IP (a wildcard means all interfaces).
+    :param configured_publish_ip: The explicitly configured publish IP, or None when auto.
+    :param publish_candidates: Host addresses reachable from the local network, ranked.
+    """
+    if configured_publish_ip:
+        # an explicitly configured address is the authoritative answer
+        return [configured_publish_ip]
+    if bind_ip and bind_ip not in WILDCARD_BIND_IPS:
+        # only one interface is served, so no other address can be reached
+        return [bind_ip]
+    # auto-detected: keep the whole ranked list - publish_ip takes the best of them and
+    # the network fingerprint watches all of them to spot an interface change
+    return list(publish_candidates)
 
 
 def _same_ip_family(ip: str, other_ip: str) -> bool:

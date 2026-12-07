@@ -11,16 +11,17 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+from functools import partial
 from typing import TYPE_CHECKING
 
 from music_assistant_models.enums import PlaybackState
 from music_assistant_models.errors import PlayerUnavailableError
 
-from music_assistant.controllers.player_queues.constants import FLOW_PLAYED_OUT_MARGIN
+from music_assistant.controllers.player_queues.constants import PLAYED_OUT_MARGIN
 from music_assistant.controllers.streams.constants import (
-    FLOW_STREAM_MAX_LEAD_OUT_SECONDS,
     LOST_STREAM_GRACE,
     LOST_STREAM_POLL_SETTLE,
+    STREAM_MAX_LEAD_OUT_SECONDS,
 )
 from music_assistant.controllers.streams.hls_stream import PLAYLIST_NAME
 
@@ -330,14 +331,14 @@ class QueueStreamRequests:
                 "Flow stream for queue %s reached the end of the queue - holding the "
                 "connection open (at most %ss) until the player played out its buffer",
                 queue_id,
-                FLOW_STREAM_MAX_LEAD_OUT_SECONDS,
+                STREAM_MAX_LEAD_OUT_SECONDS,
             )
-            for _ in range(FLOW_STREAM_MAX_LEAD_OUT_SECONDS):
-                if request.transport is None or self.mass.player_queues.flow_stream_played_out(
-                    queue_id, session_id, protocol
-                ):
-                    break
-                await asyncio.sleep(1)
+            await self._hold_until_played_out(
+                request,
+                partial(
+                    self.mass.player_queues.flow_stream_played_out, queue_id, session_id, protocol
+                ),
+            )
         # aiohttp derives keep-alive from the request, so the 'Connection: close' we
         # advertise is relayed to the player but never applied to the response itself.
         # Without this the player is left waiting on a stream that already ended.
@@ -362,13 +363,26 @@ class QueueStreamRequests:
         :param session_id: Stream session this response was opened for.
         :param protocol: The output protocol that requested the stream.
         """
-        for _ in range(FLOW_STREAM_MAX_LEAD_OUT_SECONDS):
-            if request.transport is None or self._item_played_out(
-                queue_data, queue_item, session_id, protocol
-            ):
+        await self._hold_until_played_out(
+            request, partial(self._item_played_out, queue_data, queue_item, session_id, protocol)
+        )
+        resp.force_close()
+
+    async def _hold_until_played_out(
+        self, request: web.Request, played_out: Callable[[], bool]
+    ) -> None:
+        """
+        Wait until the player played out the audio of a fully written stream, or hung up.
+
+        Gives up after `STREAM_MAX_LEAD_OUT_SECONDS`.
+
+        :param request: The request of the player.
+        :param played_out: Returns whether the player is done with the audio of the stream.
+        """
+        for _ in range(STREAM_MAX_LEAD_OUT_SECONDS):
+            if request.transport is None or played_out():
                 break
             await asyncio.sleep(1)
-        resp.force_close()
 
     def _item_played_out(
         self,
@@ -400,7 +414,7 @@ class QueueStreamRequests:
         # both are in the time of the stream (after any speed change), which starts at a seek
         # position
         played = protocol.corrected_elapsed_time or 0
-        return played >= (streamed or 0) - FLOW_PLAYED_OUT_MARGIN
+        return played >= (streamed or 0) - PLAYED_OUT_MARGIN
 
     async def _restart_lost_stream_unless_reopened(
         self, queue_id: str, session_id: str, player_id: str, queue_item_id: str | None = None

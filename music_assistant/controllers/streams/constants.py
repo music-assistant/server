@@ -252,13 +252,17 @@ def output_pacing_args(
     ]
 
 
+# Seconds of audio a stream of unknown size declares as its length to a player that requires
+# one: a length it never reaches, so the player keeps playing until the stream ends.
+DECLARED_STREAM_LENGTH_SECONDS: Final[int] = 12 * 3600
+
 # Longest time to keep a stream response open after its last audio byte: the flow stream
 # at the end of a queue, and a single item stream to a player that requires a length.
 # Players buffer ahead of what they actually render; some of them drop that buffer the
 # moment the connection is closed, cutting off the end of the audio. Holding the (idle)
 # connection open until they played it out avoids that. What a player holds is about its
 # head start, as the stream goes out at playback speed after it.
-FLOW_STREAM_MAX_LEAD_OUT_SECONDS: Final[int] = 300
+STREAM_MAX_LEAD_OUT_SECONDS: Final[int] = 300
 
 # Write size for ICY-framed flow streams. Writes are sized independently of the
 # metadata interval, so the player buffer grows with the encoder's output instead

@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 import pytest
 
 from music_assistant.controllers.streams import controller as controller_mod
-from music_assistant.controllers.streams.constants import FLOW_STREAM_MAX_LEAD_OUT_SECONDS
+from music_assistant.controllers.streams.constants import STREAM_MAX_LEAD_OUT_SECONDS
 from music_assistant.controllers.streams.controller import StreamsController
 from tests.controllers.streams.route_rig import FakeStreamResponse, flow_handler_stopping_at_encode
 
@@ -135,7 +135,7 @@ async def test_stops_holding_at_the_lead_out_cap() -> None:
     """A player that never plays out its buffer is cut off after the maximum lead-out."""
     sleep, resp = await _finish(_controller(exhausted=True))
 
-    assert sleep.await_count == FLOW_STREAM_MAX_LEAD_OUT_SECONDS
+    assert sleep.await_count == STREAM_MAX_LEAD_OUT_SECONDS
     resp.force_close.assert_called_once()
 
 
