@@ -36,25 +36,11 @@ _LOG_STEEPNESS: float = 99.0
 # Amplitudes below this are zeroed before the curve, so silence stays at exactly 0 (as in WLED).
 NOISE_GATE: float = 0.02
 
-# Cancels the A-weighting the Sendspin extractor applies per band, since WLED's GEQ is unweighted.
-_A_WEIGHT_COMPENSATION_DB: tuple[float, ...] = (
-    30.0,
-    24.2,
-    19.2,
-    14.9,
-    11.1,
-    7.9,
-    5.1,
-    2.8,
-    1.1,
-    -0.1,
-    -0.9,
-    -1.2,
-    -1.2,
-    -1.0,
-    -0.3,
-    1.0,
-)
+# Per-feature level offsets on top of the user's gain, tuned on real music so the default gain
+# fills WLED's range. K-weighted loudness reads hotter than the unweighted spectrum bands.
+_LOUDNESS_OFFSET_DB: float = -4.0
+_SPECTRUM_OFFSET_DB: float = 3.0
+_F_PEAK_OFFSET_DB: float = 1.0
 
 # WLED's pink noise compensation (fftResultPink) in dB, applied before the curve.
 _PINK_NOISE_COMPENSATION_DB: tuple[float, ...] = (
@@ -84,7 +70,7 @@ def fft_magnitude_from_amplitude(f_peak_amp: int, gain_db: float = 0.0) -> float
     :param f_peak_amp: Dominant-bin amplitude in [0, 65535] as reported by the visualizer.
     :param gain_db: Gain to apply before scaling, in dB.
     """
-    amplitude = _amplitude_from_dbu16(f_peak_amp, gain_db)
+    amplitude = _amplitude_from_dbu16(f_peak_amp, gain_db + _F_PEAK_OFFSET_DB)
     if amplitude < NOISE_GATE:
         return 0.0
     return amplitude * FFT_MAGNITUDE_SCALE
@@ -100,7 +86,7 @@ def loudness_to_sample(
     :param gain_db: Gain to apply before scaling, in dB.
     :param scaling_mode: Which perceptual curve to apply.
     """
-    amplitude = _amplitude_from_dbu16(loudness, gain_db)
+    amplitude = _amplitude_from_dbu16(loudness, gain_db + _LOUDNESS_OFFSET_DB)
     if amplitude < NOISE_GATE:
         return 0.0
     return _apply_curve(amplitude, scaling_mode) * 255.0
@@ -118,7 +104,7 @@ def spectrum_to_fft_result(
     """
     result = bytearray(_FFT_BINS)
     for i, bin_value in enumerate(bins[:_FFT_BINS]):
-        band_gain_db = gain_db + _A_WEIGHT_COMPENSATION_DB[i] + _PINK_NOISE_COMPENSATION_DB[i]
+        band_gain_db = gain_db + _SPECTRUM_OFFSET_DB + _PINK_NOISE_COMPENSATION_DB[i]
         amplitude = _amplitude_from_dbu16(bin_value, band_gain_db)
         if amplitude >= NOISE_GATE:
             curved = _apply_curve(amplitude, scaling_mode) * _band_multiplier(i, scaling_mode)

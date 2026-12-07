@@ -11,12 +11,14 @@ from aiosendspin.models.visualizer import VisualizerSpectrum, VisualizerStatePay
 from music_assistant.providers.sendspin_lights.base import SendspinLightBridge
 
 from .constants import (
+    LOUDNESS_SMOOTHING,
     PEAK_MIN_STRENGTH,
     SEND_RATE_HZ,
     SPECTRUM_BINS,
     SPECTRUM_F_MAX,
     SPECTRUM_F_MIN,
     SPECTRUM_SCALE,
+    SPECTRUM_SMOOTHING,
     WLED_MULTICAST_GROUP,
 )
 from .packet import (
@@ -84,8 +86,8 @@ class WledBridge(SendspinLightBridge):
         self._gain_db = gain_db
         self._scaling_mode = scaling_mode
         self._pending_frames: deque[ExtractedFrame] = deque()
-        self._latest_loudness = 0
-        self._latest_spectrum = [0] * SPECTRUM_BINS
+        self._latest_loudness: int | None = None
+        self._latest_spectrum: list[int] | None = None
         self._latest_f_peak_freq = 0
         self._latest_f_peak_amp = 0
         self._peak_pending = False
@@ -154,13 +156,13 @@ class WledBridge(SendspinLightBridge):
 
     def _send_current_state(self) -> None:
         """Send one Audio Sync packet built from the latest cached features."""
-        sample = loudness_to_sample(self._latest_loudness, self._gain_db, self._scaling_mode)
+        sample = loudness_to_sample(self._latest_loudness or 0, self._gain_db, self._scaling_mode)
         packet = pack_audio_sync_packet(
             sample_raw=sample,
             sample_smth=sample,
             sample_peak=self._peak_pending,
             fft_result=spectrum_to_fft_result(
-                self._latest_spectrum, self._gain_db, self._scaling_mode
+                self._latest_spectrum or [], self._gain_db, self._scaling_mode
             ),
             fft_magnitude=fft_magnitude_from_amplitude(self._latest_f_peak_amp, self._gain_db),
             fft_major_peak=float(self._latest_f_peak_freq),
@@ -170,8 +172,8 @@ class WledBridge(SendspinLightBridge):
     def _reset_features(self) -> None:
         """Clear queued and cached features."""
         self._pending_frames.clear()
-        self._latest_loudness = 0
-        self._latest_spectrum = [0] * SPECTRUM_BINS
+        self._latest_loudness = None
+        self._latest_spectrum = None
         self._latest_f_peak_freq = 0
         self._latest_f_peak_amp = 0
         self._peak_pending = False
@@ -181,11 +183,23 @@ class WledBridge(SendspinLightBridge):
         while self._pending_frames and self._pending_frames[0].timestamp_us <= now_us:
             frame = self._pending_frames.popleft()
             if frame.loudness is not None:
-                self._latest_loudness = frame.loudness
+                previous = self._latest_loudness
+                if previous is None:
+                    previous = frame.loudness
+                self._latest_loudness = _smoothed(previous, frame.loudness, LOUDNESS_SMOOTHING)
             if frame.spectrum is not None:
-                self._latest_spectrum = frame.spectrum.tolist()
+                bins = frame.spectrum.tolist()
+                self._latest_spectrum = [
+                    _smoothed(latest, value, SPECTRUM_SMOOTHING)
+                    for latest, value in zip(self._latest_spectrum or bins, bins, strict=True)
+                ]
             if frame.f_peak_freq is not None and frame.f_peak_amp is not None:
                 self._latest_f_peak_freq = frame.f_peak_freq
                 self._latest_f_peak_amp = frame.f_peak_amp
             if frame.peak is not None and frame.peak >= PEAK_MIN_STRENGTH:
                 self._peak_pending = True
+
+
+def _smoothed(previous: int, value: int, weight: float) -> int:
+    """Return one EMA step, truncated so a falling value reaches exactly 0."""
+    return int(previous + (value - previous) * weight)
