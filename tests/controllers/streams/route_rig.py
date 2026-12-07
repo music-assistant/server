@@ -1,18 +1,21 @@
 """
 The rigs for tests of the stream routes, and the helpers and constants they share.
 
-Each rig is a mocked streams controller with the real controller methods of a route bound onto
-it, so a request runs the route code for real against a player and audio the test controls.
+Each rig is a real streams controller, built without its set-up, with a mock on the few methods
+`ROUTE_STUBS` names, so a request runs the route code for real against a player and audio the
+test controls.
 """
 
 from __future__ import annotations
 
 import asyncio
-from types import MethodType
+from contextlib import aclosing, contextmanager
+from types import MethodType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import numpy as np
+from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.enums import (
     ContentType,
@@ -21,6 +24,7 @@ from music_assistant_models.enums import (
     PlayerFeature,
     RepeatMode,
     StreamType,
+    VolumeNormalizationMode,
 )
 from music_assistant_models.errors import QueueEmpty
 from music_assistant_models.media_items import AudioFormat
@@ -28,17 +32,21 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from music_assistant.controllers.streams import controller as controller_mod
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.controllers.streams.delivery import ItemDelivery
 from music_assistant.controllers.streams.file_stream import FileStream
 from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.helpers.ffmpeg import check_ffmpeg_version, get_ffmpeg_stream
+from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Mapping
+    from collections.abc import AsyncGenerator, Iterator, Mapping
 
-    from aiohttp import web
+    import pytest
+
 
 QUEUE_ID = "q1"
 SESSION_ID = "sess1"
@@ -73,24 +81,24 @@ ROUTE_STUBS = {
     "get_crossfade_mode": "the rig sets the crossfade of the queue",
     "_requested_item_ids": "the rig lets no other request hold the item",
     "_mark_served_to_end": "a spy on purpose: tests check which items were served to their end",
-    "_ended_item_ids": "not exercised by these tests yet",
-    "_update_audio_processing_context": "not exercised by these tests yet",
-    "_log_request": "not exercised by these tests yet",
-    "_watch_lost_stream": "not exercised by these tests yet",
-    "_icy_framing": "not exercised by these tests yet",
     "_get_flow_start_item": "the live HLS tests set the item a flow starts at",
     "flow_stream_blends_items": "the live HLS tests set whether a flow blends its items",
     "_resolve_audio_source_request": "the live HLS tests set the source a request names",
 }
-CROSSFADE_STUBS = {**ROUTE_STUBS, "_log_cut_off": "not exercised by these tests yet"}
+
+
+FLAC_16 = AudioFormat(content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16)
+
+# what a Sonos S2 speaker declares for FLAC
+FLAC_AS_HLS = PlayableFormat(ContentType.FLAC, (44100, 48000), (16, 24), (Delivery.HLS,))
 
 
 def real_streams_controller(mass: Any, audio: Any, stubs: Mapping[str, str]) -> Any:
     """
     Return a real streams controller, built without its set-up, that leaves some methods a mock.
 
-    Every other method is the real one, and an attribute the caller does not set raises
-    AttributeError.
+    Every other method is the real one, and so is its item delivery. An attribute the caller
+    does not set raises AttributeError.
 
     :param mass: The Music Assistant instance of the controller.
     :param audio: The audio side of the controller.
@@ -99,6 +107,7 @@ def real_streams_controller(mass: Any, audio: Any, stubs: Mapping[str, str]) -> 
     ctrl: Any = object.__new__(StreamsController)
     ctrl.mass = mass
     ctrl.audio = audio
+    ctrl._item_delivery = ItemDelivery(ctrl)
     for name in stubs:
         # the stub of a method that was renamed would leave the renamed one real, unnoticed
         assert hasattr(StreamsController, name), f"StreamsController has no {name}"
@@ -161,6 +170,22 @@ def make_seeded_tone(seconds: float, seed: int, pcm_format: AudioFormat = PCM_F3
         return (stereo * 32767).astype("<i2").tobytes()
     samples = (stereo * 8388607).astype("<i4")
     return samples.view(np.uint8).reshape(-1, 4)[:, :3].tobytes()
+
+
+def make_simple_tone(seconds: float) -> bytes:
+    """
+    Make 16 bit stereo audio at 44.1 kHz that differs from one moment to the next.
+
+    :param seconds: Length of the audio.
+    """
+    time = np.arange(round(seconds * 44100)) / 44100
+    signal = 0.3 * np.sin(2 * np.pi * 440 * time) + 0.1 * np.sin(2 * np.pi * 3001 * time)
+    return (np.stack([signal, signal[::-1]], axis=1) * 32767).astype("<i2").tobytes()
+
+
+def always_connected() -> bool:
+    """Report a player that stays."""
+    return True
 
 
 async def no_audio() -> AsyncGenerator[bytes]:
@@ -297,15 +322,22 @@ class SingleItemRig:
         ctrl._base_url = BASE_URL
         ctrl._open_item_streams = {}
         ctrl._ended_item_streams = {}
+        # a spy on the real method: tests check which requests record that their item ended
+        ctrl._ended_item_ids = MagicMock(wraps=ctrl._ended_item_ids)
+        # a spy on the real method: tests check the processing details the route stores
+        ctrl._update_audio_processing_context = MagicMock(
+            wraps=ctrl._update_audio_processing_context
+        )
+        ctrl.audio_processing = MagicMock()
+        ctrl._audio_analysis = MagicMock()
         ctrl._active_output_streams = 0
         ctrl._requested_item_ids.return_value = set()
         ctrl._release_abandoned_item_sources = AsyncMock()
         ctrl._file_streams = KeptStreams()
-        ctrl._delivery_choices = {}
-        ctrl._lossy_sources = {}
         ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
         ctrl.mass.player_queues.get.return_value = self.queue_data.queue
         ctrl.mass.player_queues.queue_data.return_value = self.queue_data
+        ctrl.mass.player_queues.queue_data_or_none.return_value = self.queue_data
         ctrl.mass.player_queues.get_item.return_value = self.queue_item
         ctrl.mass.players.get_output_protocol.return_value = self.player
         ctrl.mass.config.get_raw_core_config_value.return_value = 8
@@ -353,6 +385,7 @@ class SingleItemRig:
         wanted: int | None = None,
         stall_at: int | None = None,
         address: str = PLAYER_ADDRESS,
+        headers: Mapping[str, str] | None = None,
     ) -> tuple[web.Request, Download]:
         """
         Build a request of the player for the track.
@@ -362,12 +395,14 @@ class SingleItemRig:
         :param wanted: The bytes after which the player hangs up, None for all it gets.
         :param stall_at: The bytes after which the player stops reading for a while.
         :param address: The address the request comes from.
+        :param headers: Other headers of the request.
         """
         download = Download(wanted, stall_at, address)
+        headers = {**(headers or {}), **({"Range": byte_range} if byte_range else {})}
         request = make_mocked_request(
             method,
             f"/single/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.{self.fmt}",
-            headers={"Range": byte_range} if byte_range else None,
+            headers=headers or None,
             match_info={
                 "session_id": SESSION_ID,
                 "queue_id": QUEUE_ID,
@@ -531,6 +566,7 @@ class CrossfadeQueueRig:
         mass = self.mass = MagicMock()
         mass.player_queues.get.return_value = self.queue_data.queue
         mass.player_queues.queue_data.return_value = self.queue_data
+        mass.player_queues.queue_data_or_none.return_value = self.queue_data
         mass.player_queues.get_item.side_effect = lambda _queue_id, item_id: self.items.get(item_id)
         mass.player_queues.load_next_queue_item = AsyncMock(side_effect=self._load_next)
         mass.player_queues.prepare_next_audio_buffer.return_value = None
@@ -555,7 +591,7 @@ class CrossfadeQueueRig:
         self.mixes = AsyncMock(wraps=audio.smart_fades_mixer.build)
         audio.smart_fades_mixer.build = self.mixes  # type: ignore[method-assign]
 
-        ctrl = self.ctrl = real_streams_controller(mass, audio, CROSSFADE_STUBS)
+        ctrl = self.ctrl = real_streams_controller(mass, audio, ROUTE_STUBS)
         ctrl.logger = MagicMock()
         ctrl._open_item_streams = {}
         ctrl._ended_item_streams = {}
@@ -563,7 +599,7 @@ class CrossfadeQueueRig:
         ctrl._requested_item_ids.return_value = set()
         ctrl._release_abandoned_item_sources = AsyncMock()
         ctrl._file_streams = KeptStreams()
-        ctrl._delivery_choices = {}
+        ctrl.audio_processing = MagicMock()
         ctrl.get_crossfade_mode.return_value = crossfade_mode
 
     @property
@@ -711,6 +747,444 @@ def make_mixed_pair(
         "a": make_seeded_tone(seconds, 1, pcm_format),
         "b": make_seeded_tone(seconds, 2, pcm_format),
     }
+
+
+async def decoded_crossfade_pair_rig() -> CrossfadeQueueRig:
+    """Return a rig with two decoded tracks, whose streams reach the player as they are made."""
+    await check_ffmpeg_version()
+    rig = CrossfadeQueueRig(make_mixed_pair(PCM_16), output_format=WAV_16, pcm_format=PCM_16)
+    await rig.decode()
+    return rig
+
+
+@contextmanager
+def passthrough_encoding(pacing: list[list[str]]) -> Iterator[list[list[str]]]:
+    """
+    Hand the audio to the player as it comes, without an encoder in between.
+
+    Yields the list of the pacing arguments of every encode that was started.
+
+    :param pacing: The list to add the pacing arguments of every encode to.
+    """
+
+    async def _passthrough(
+        audio_input: AsyncGenerator[bytes], extra_input_args: list[str], **_kwargs: Any
+    ) -> AsyncGenerator[bytes]:
+        pacing.append(extra_input_args)
+        async with aclosing(audio_input):
+            async for chunk in audio_input:
+                yield chunk
+
+    with (
+        patch("music_assistant.controllers.streams.controller.get_ffmpeg_stream", _passthrough),
+        patch("music_assistant.controllers.streams.file_stream.PROBE_GRACE", 0.05),
+    ):
+        yield pacing
+
+
+def make_buffer_stream_details(
+    media_type: MediaType,
+    *,
+    is_realtime: bool = False,
+    volume_normalization_mode: VolumeNormalizationMode | None = None,
+    queue_id: str | None = None,
+) -> StreamDetails:
+    """Build minimal stream details for AudioBuffer.get_buffer tests."""
+    return StreamDetails(
+        provider="builtin",
+        item_id="item-1",
+        audio_format=PCM_16,
+        media_type=media_type,
+        stream_type=StreamType.HTTP,
+        path="http://example.com/audio.mp3",
+        duration=180,
+        can_seek=True,
+        allow_seek=True,
+        queue_id=queue_id,
+        is_realtime=is_realtime,
+        volume_normalization_mode=volume_normalization_mode,
+    )
+
+
+class PcmFormatRequested(Exception):
+    """Raised to stop the handler once it has decided on crossfading."""
+
+
+class FfmpegArgsCaptured(Exception):
+    """Raised to stop the handler once the encode ffmpeg would start."""
+
+
+class FakeStreamResponse:
+    """Accept the handler's response plumbing without a real HTTP transport."""
+
+    def __init__(self, **_kwargs: Any) -> None:
+        """Initialize the response with no type, no length and an open connection."""
+        self.content_type: str | None = None
+        self.content_length: int | None = None
+        self.force_closed = False
+
+    def force_close(self) -> None:
+        """Record that the connection was ended."""
+        self.force_closed = True
+
+    async def prepare(self, request: Any) -> None:
+        """Accept the response start."""
+
+    async def write(self, chunk: bytes) -> None:
+        """Accept a written chunk."""
+
+
+def single_item_handler_stopping_early(
+    *,
+    is_realtime: bool,
+    capture_ffmpeg: pytest.MonkeyPatch | None = None,
+    player_provider_domain: str = "test",
+    media_type: MediaType = MediaType.TRACK,
+) -> tuple[Any, MagicMock, dict[str, Any]]:
+    """
+    Return a single-item stream handler rigged to stop early.
+
+    Without ``capture_ffmpeg`` it stops once the PCM format is picked; with it, the
+    handler runs on to the encode ffmpeg call and records its keyword arguments.
+    """
+    streamdetails = make_buffer_stream_details(media_type, is_realtime=is_realtime)
+    queue_item = SimpleNamespace(
+        queue_id="queue-1",
+        queue_item_id="item-1",
+        name="Track",
+        uri="library://track/1",
+        duration=180,
+        streamdetails=streamdetails,
+        media_item=None,
+        media_type=media_type,
+        available=True,
+        extra_attributes={},
+        image=None,
+    )
+    queue = SimpleNamespace(
+        queue_id="queue-1",
+        display_name="Queue",
+        current_item=queue_item,
+        crossfade_enabled=True,
+        overlay_enabled=False,
+        overlay_source=None,
+    )
+    mass = MagicMock()
+    mass.player_queues.get.return_value = queue
+    mass.player_queues.queue_data.return_value = SimpleNamespace(
+        session_id="session-1", last_served_item_id=None
+    )
+    mass.player_queues.get_item.return_value = queue_item
+    mass.config.get_raw_core_config_value.return_value = 8
+    protocol = MagicMock(protocol_id="player-1", display_name="Player")
+    protocol.provider.domain = player_provider_domain
+    protocol.supported_features = {PlayerFeature.GAPLESS_PLAYBACK}
+    mass.players.get_output_protocol.return_value = protocol
+
+    seen: dict[str, Any] = {}
+
+    async def _select_pcm_format(**kwargs: Any) -> Any:
+        seen["crossfade_enabled"] = kwargs["crossfade_enabled"]
+        if capture_ffmpeg is None:
+            raise PcmFormatRequested
+        return PCM_16
+
+    audio = MagicMock()
+    audio.select_pcm_format = _select_pcm_format
+    audio.fade_into_pending = MagicMock(return_value=False)
+    controller = real_streams_controller(mass, audio, {})
+    controller._open_item_streams = {}
+    controller._ended_item_streams = {}
+    controller._items_served_to_end = {}
+    controller.logger = MagicMock()
+    controller._log_request = MagicMock()
+    controller.get_crossfade_mode = MagicMock(return_value=CrossfadeMode.SMART_CROSSFADE)
+    request = MagicMock()
+    request.method = "GET"
+    request.match_info = {
+        "queue_id": "queue-1",
+        "player_id": "player-1",
+        "session_id": "session-1",
+        "queue_item_id": "item-1",
+        "fmt": "flac",
+    }
+    if capture_ffmpeg is not None:
+        audio.get_output_format = AsyncMock(
+            return_value=AudioFormat(
+                content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16, channels=2
+            )
+        )
+        protocol.requires_content_length = False
+        controller._update_audio_processing_context = MagicMock()
+
+        def _capture_ffmpeg_args(**kwargs: Any) -> None:
+            seen["extra_input_args"] = kwargs["extra_input_args"]
+            raise FfmpegArgsCaptured
+
+        capture_ffmpeg.setattr(controller_mod, "get_ffmpeg_stream", _capture_ffmpeg_args)
+        capture_ffmpeg.setattr(
+            controller_mod,
+            "web",
+            SimpleNamespace(StreamResponse=FakeStreamResponse, HTTPNotFound=web.HTTPNotFound),
+        )
+    return controller, request, seen
+
+
+def flow_handler_stopping_at_encode(
+    monkeypatch: pytest.MonkeyPatch, *, is_realtime: bool
+) -> tuple[Any, MagicMock, dict[str, Any]]:
+    """Return a flow stream handler rigged to stop at the encode ffmpeg call."""
+    start_queue_item = SimpleNamespace(
+        queue_id="queue-1",
+        queue_item_id="item-1",
+        name="Track",
+        uri="library://track/1",
+        duration=180,
+        streamdetails=make_buffer_stream_details(MediaType.TRACK, is_realtime=is_realtime),
+        media_item=None,
+        media_type=MediaType.TRACK,
+        extra_attributes={},
+        image=None,
+    )
+    queue = SimpleNamespace(
+        queue_id="queue-1",
+        display_name="Queue",
+        current_item=start_queue_item,
+        crossfade_enabled=False,
+        overlay_enabled=False,
+        overlay_source=None,
+    )
+    mass = MagicMock()
+    mass.player_queues.get.return_value = queue
+    mass.player_queues.queue_data.return_value = SimpleNamespace(
+        session_id="session-1", flow_mode_stream_log=[]
+    )
+    mass.player_queues.flow_stream_finished.return_value = False
+    mass.player_queues.get_item.return_value = start_queue_item
+    mass.config.get_protocol_value.return_value = "disabled"
+    protocol = MagicMock(protocol_id="player-1", display_name="Player", group_members=[])
+    protocol.requires_content_length = False
+    mass.players.get_output_protocol.return_value = protocol
+
+    audio = MagicMock()
+    audio.select_flow_pcm_format = AsyncMock(return_value=PCM_16)
+    audio.get_output_format = AsyncMock(
+        return_value=AudioFormat(
+            content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16, channels=2
+        )
+    )
+    audio.get_player_output_plan = MagicMock(return_value=SimpleNamespace(filter_params=[]))
+
+    controller = real_streams_controller(mass, audio, {})
+    controller.logger = MagicMock()
+    controller._log_request = MagicMock()
+    controller._update_audio_processing_context = MagicMock()
+    controller._open_item_streams = {}
+    controller._flow_bytes_sent = {}
+    controller._active_output_streams = 0
+    controller._boundary_mix_owners = {}
+    controller.get_crossfade_mode = MagicMock(return_value=CrossfadeMode.DISABLED)
+
+    seen: dict[str, Any] = {}
+
+    def _capture_ffmpeg_args(**kwargs: Any) -> None:
+        seen["extra_input_args"] = kwargs["extra_input_args"]
+        raise FfmpegArgsCaptured
+
+    monkeypatch.setattr(controller_mod, "get_ffmpeg_stream", _capture_ffmpeg_args)
+    monkeypatch.setattr(
+        controller_mod,
+        "web",
+        SimpleNamespace(StreamResponse=FakeStreamResponse, HTTPNotFound=web.HTTPNotFound),
+    )
+
+    request = MagicMock()
+    request.method = "GET"
+    request.headers = {}
+    request.match_info = {
+        "queue_id": "queue-1",
+        "player_id": "player-1",
+        "session_id": "session-1",
+        "queue_item_id": "item-1",
+        "fmt": "flac",
+    }
+    return controller, request, seen
+
+
+def codec_audio_format(
+    content_type: ContentType,
+    sample_rate: int = 44100,
+    bit_depth: int = 16,
+    *,
+    channels: int = 2,
+    bit_rate: int | None = None,
+) -> AudioFormat:
+    """Return an AudioFormat with matching container and codec."""
+    return AudioFormat(
+        content_type=content_type,
+        codec_type=content_type,
+        sample_rate=sample_rate,
+        bit_depth=bit_depth,
+        channels=channels,
+        bit_rate=bit_rate,
+    )
+
+
+def hi_res_stream_details(item_id: str = "item-1") -> StreamDetails:
+    """Return hi-res lossless stream details."""
+    return StreamDetails(
+        provider="provider",
+        item_id=item_id,
+        audio_format=codec_audio_format(ContentType.FLAC, 96000, 24, bit_rate=3200),
+        media_type=MediaType.TRACK,
+    )
+
+
+class OutputPlanRequested(Exception):
+    """Signal that a stream handler reached output planning."""
+
+
+def native_handler_stopping_at_output_plan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Any, MagicMock, list[str]]:
+    """Return a native HTTP stream handler prepared to stop at output planning."""
+    mass = MagicMock()
+    streamdetails = hi_res_stream_details()
+    queue_item = SimpleNamespace(
+        queue_id="queue-1",
+        queue_item_id="item-1",
+        name="Track",
+        duration=180,
+        streamdetails=streamdetails,
+        media_item=None,
+        media_type=MediaType.TRACK,
+        extra_attributes={},
+        image=None,
+    )
+    queue = SimpleNamespace(
+        queue_id="queue-1",
+        display_name="Queue",
+        current_item=queue_item,
+        crossfade_enabled=False,
+        overlay_enabled=False,
+        overlay_source=None,
+    )
+    queue_data = SimpleNamespace(
+        session_id="session-1",
+        flow_mode_stream_log=[],
+        last_served_item_id=None,
+    )
+    mass.player_queues.get.return_value = queue
+    mass.player_queues.queue_data.return_value = queue_data
+    mass.player_queues.flow_stream_finished.return_value = False
+    mass.player_queues.get_item.return_value = queue_item
+    mass.config.get_raw_core_config_value.return_value = 8
+    mass.config.get_protocol_value.return_value = "disabled"
+
+    group_members = ["protocol-1", "protocol-2"]
+    protocol = MagicMock(protocol_id="protocol-1", display_name="Player")
+    protocol.group_members = group_members
+    protocol.supported_features = set()
+    protocol.requires_content_length = False
+    mass.players.get_output_protocol.return_value = protocol
+    # the queue's player is no group that shares one stream with its members
+    mass.players.get_player.return_value.own_protocol.get_shared_stream.return_value = None
+
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+    output_format = codec_audio_format(ContentType.FLAC, 48000, 24)
+    audio = MagicMock()
+    audio.select_pcm_format = AsyncMock(return_value=pcm_format)
+    audio.select_flow_pcm_format = AsyncMock(return_value=pcm_format)
+    audio.get_output_format = AsyncMock(return_value=output_format)
+    audio.get_player_output_plan.side_effect = OutputPlanRequested
+
+    controller = real_streams_controller(mass, audio, {})
+    controller._open_item_streams = {}
+    controller._ended_item_streams = {}
+    controller._flow_bytes_sent = {}
+    controller.logger = MagicMock()
+    controller._log_request = MagicMock()
+    controller._update_audio_processing_context = MagicMock()
+    controller._active_output_streams = 0
+    controller._boundary_mix_owners = {}
+
+    response = MagicMock()
+    response.prepare = AsyncMock()
+    monkeypatch.setattr(
+        "music_assistant.controllers.streams.controller.web.StreamResponse",
+        MagicMock(return_value=response),
+    )
+    request = MagicMock()
+    request.method = "GET"
+    request.headers = {}
+    request.match_info = {
+        "queue_id": "queue-1",
+        "session_id": "session-1",
+        "queue_item_id": "item-1",
+        "player_id": "protocol-1",
+        "fmt": "flac",
+    }
+    return controller, request, group_members
+
+
+def serve_flac_as_hls(ctrl: Any, player: MagicMock) -> None:
+    """
+    Let a rig of a streams controller serve HLS to a player that takes FLAC as HLS.
+
+    :param ctrl: The streams controller of the rig.
+    :param player: The protocol of the player.
+    """
+    player.playable_formats = [FLAC_AS_HLS]
+    player.output_codec_for.return_value = ContentType.FLAC
+    player.flow_mode = False
+    player.requires_content_length = False
+    ctrl._hls_streams = KeptStreams()
+    ctrl._live_hls_streams = KeptStreams()
+
+
+def answered_body(resp: web.StreamResponse) -> bytes:
+    """
+    Return the body of a response that was answered in full.
+
+    :param resp: The response.
+    """
+    assert isinstance(resp, web.Response)
+    assert isinstance(resp.body, bytes)
+    return resp.body
+
+
+async def decode_fmp4(mp4: bytes) -> bytes:
+    """
+    Decode fragmented MP4 to 16 bit PCM.
+
+    :param mp4: An init segment followed by fragments.
+    """
+
+    async def _mp4() -> AsyncGenerator[bytes]:
+        yield mp4
+
+    return b"".join(
+        [
+            chunk
+            async for chunk in get_ffmpeg_stream(
+                audio_input=_mp4(),
+                input_format=AudioFormat(content_type=ContentType.MP4),
+                output_format=PCM_16,
+            )
+        ]
+    )
+
+
+class ManualMonotonicTime:
+    """The clock of the streams of a test, which moves only when the test moves it."""
+
+    def __init__(self) -> None:
+        """Initialize the clock."""
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        """Return the time."""
+        return self.now
 
 
 def _run_as_task(target: Any, **_kwargs: Any) -> Any:

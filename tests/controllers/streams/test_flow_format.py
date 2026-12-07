@@ -403,13 +403,6 @@ def test_needs_restart_radio_always_breaks() -> None:
     assert audio._flow_stream_needs_restart(track) is True
 
 
-def test_needs_restart_audio_source_breaks() -> None:
-    """Live AUDIO_SOURCE items break out so the controller can use single-item streaming."""
-    audio = _make_streams_audio()
-    track = _make_queue_track(rate=44100, media_type=MediaType.AUDIO_SOURCE)
-    assert audio._flow_stream_needs_restart(track) is True
-
-
 def test_needs_restart_not_for_a_track_of_another_format() -> None:
     """A track at another sample rate or bit depth does not end the flow."""
     audio = _make_streams_audio()
@@ -439,10 +432,10 @@ async def test_flow_stream_plays_later_tracks_in_its_own_format(
     assert formats == [pcm_format] * 3
 
 
-@pytest.mark.parametrize("media_type", [MediaType.RADIO, MediaType.AUDIO_SOURCE])
+@pytest.mark.parametrize("media_type", [MediaType.RADIO])
 @pytest.mark.asyncio
 async def test_flow_stream_ends_before_a_live_item(media_type: MediaType) -> None:
-    """A flow stream ends before a radio station or a live source in the queue."""
+    """A flow stream ends before a radio station."""
     pcm_format = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16)
     items = [
         _flow_item("0", 44100, 16),

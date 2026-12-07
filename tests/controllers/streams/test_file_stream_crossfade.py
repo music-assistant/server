@@ -28,7 +28,6 @@ from music_assistant.controllers.streams.file_stream import (
 )
 from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
 from music_assistant.controllers.streams.mixed_track import SMART_FADE_STRETCH, MixedTrack
-from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version
 from tests.controllers.streams.route_rig import (
     DITHER,
@@ -49,17 +48,19 @@ from tests.controllers.streams.route_rig import (
     WINDOW,
     CrossfadeQueueRig,
     Download,
+    decoded_crossfade_pair_rig,
     make_mixed_pair,
     make_seeded_tone,
+    passthrough_encoding,
     pcm_samples,
 )
-from tests.controllers.streams.test_crossfade_transition import (
+from tests.controllers.streams.transition_rig import (
     STANDARD_CROSSFADE_DURATION,
     TEST_PCM_FORMAT,
-    _queue_item,
-    _reported,
+    flow_queue_item,
+    reported_crossfade_modes,
+    voice_over_item_audio,
 )
-from tests.controllers.streams.test_item_voice_over import _item_audio
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Iterator
@@ -78,20 +79,7 @@ def passthrough_encoder() -> Iterator[list[list[str]]]:
 
     Yields the pacing arguments of every encode that was started.
     """
-    pacing: list[list[str]] = []
-
-    async def _passthrough(
-        audio_input: AsyncGenerator[bytes], extra_input_args: list[str], **_kwargs: Any
-    ) -> AsyncGenerator[bytes]:
-        pacing.append(extra_input_args)
-        async with aclosing(audio_input):
-            async for chunk in audio_input:
-                yield chunk
-
-    with (
-        patch("music_assistant.controllers.streams.controller.get_ffmpeg_stream", _passthrough),
-        patch("music_assistant.controllers.streams.file_stream.PROBE_GRACE", 0.05),
-    ):
+    with passthrough_encoding([]) as pacing:
         yield pacing
 
 
@@ -99,10 +87,7 @@ def passthrough_encoder() -> Iterator[list[list[str]]]:
 async def rig(request: pytest.FixtureRequest) -> CrossfadeQueueRig:
     """Return a rig with two decoded tracks, whose streams reach the player as they are made."""
     request.getfixturevalue("passthrough_encoder")
-    await check_ffmpeg_version()
-    rig = CrossfadeQueueRig(make_mixed_pair(PCM_16), output_format=WAV_16, pcm_format=PCM_16)
-    await rig.decode()
-    return rig
+    return await decoded_crossfade_pair_rig()
 
 
 class _JoinCase(NamedTuple):
@@ -1841,8 +1826,8 @@ async def test_a_pass_from_a_position_takes_no_fade_and_stores_no_duration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A stream that goes on mid-item leaves the fade into the item, and its length, alone."""
-    track = _queue_item("item-1", "Track", duration=40)
-    audio, mass = _item_audio(monkeypatch, next_item=track, load_next=[QueueEmpty])
+    track = flow_queue_item("item-1", "Track", duration=40)
+    audio, mass = voice_over_item_audio(monkeypatch, next_item=track, load_next=[QueueEmpty])
     opened: list[dict[str, Any]] = []
 
     async def _item_stream(*_args: object, **kwargs: Any) -> AsyncGenerator[bytes]:
@@ -1884,7 +1869,7 @@ async def test_a_pass_from_a_position_takes_no_fade_and_stores_no_duration(
     # all but a second of the item was streamed, which a stream from the start would
     # take for its length
     assert track.streamdetails.duration == track.duration == 40
-    assert _reported(mass) == []
+    assert reported_crossfade_modes(mass) == []
     marks.lead_in_ended.assert_not_called()
     # all but the held tail came before the end of the item
     marks.source_read_out.assert_called_once_with(
@@ -1898,9 +1883,9 @@ async def test_the_held_tail_is_cut_at_exactly_the_fade_window(
 ) -> None:
     """Where a fade starts does not depend on the pieces the audio of a track comes in."""
     second = TEST_PCM_FORMAT.pcm_sample_size
-    track = _queue_item("item-1", "Track", duration=20)
-    following = _queue_item("item-2", "Following")
-    audio, _mass = _item_audio(monkeypatch, next_item=following, load_next=[following])
+    track = flow_queue_item("item-1", "Track", duration=20)
+    following = flow_queue_item("item-2", "Following")
+    audio, _mass = voice_over_item_audio(monkeypatch, next_item=following, load_next=[following])
     # a track of 20.4 seconds
     audio_bytes = bytes(range(256)) * (round(20.4 * second) // 256)
 
@@ -1913,10 +1898,6 @@ async def test_the_held_tail_is_cut_at_exactly_the_fade_window(
 
     monkeypatch.setattr(audio, "get_queue_item_stream", _item_stream)
     build = cast("Any", audio.smart_fades_mixer.build)
-    build.side_effect = None
-    build.return_value = SimpleNamespace(
-        timing_info=CrossfadeTimingInfo(crossfade_duration=float(STANDARD_CROSSFADE_DURATION))
-    )
     marks = MagicMock()
 
     output = bytearray()

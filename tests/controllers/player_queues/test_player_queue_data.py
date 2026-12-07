@@ -8,6 +8,7 @@ import pytest
 from music_assistant_models.enums import AlbumType, RepeatMode
 from music_assistant_models.media_items import (
     Album,
+    AudioSource,
     ItemMapping,
     Playlist,
     ProviderMapping,
@@ -62,6 +63,22 @@ def _dynamic_playlist(item_id: str = "radio1") -> Playlist:
     )
     playlist.is_dynamic = True
     return playlist
+
+
+def _live_source() -> AudioSource:
+    """Build the live source of a plugin."""
+    return AudioSource(
+        item_id="main",
+        provider="spotify_connect--abc",
+        name="Spotify Connect",
+        provider_mappings={
+            ProviderMapping(
+                item_id="main",
+                provider_domain="spotify_connect",
+                provider_instance="spotify_connect--abc",
+            )
+        },
+    )
 
 
 def _queue(**kwargs: object) -> PlayerQueue:
@@ -320,6 +337,22 @@ def test_cache_restores_the_user_of_each_item(
     restored = PlayerQueueData.from_cache(data.to_cache(), items_data)
 
     assert restored.items[0].userid == expected_userid
+
+
+def test_a_live_source_in_a_stored_queue_is_restored_in_its_place_as_unavailable() -> None:
+    """A live source plays only when it is selected on a player, so the queue skips it."""
+    items = [
+        QueueItem.from_media_item("q1", _track("t1")),
+        QueueItem.from_media_item("q1", _live_source()),
+        QueueItem.from_media_item("q1", _track("t2")),
+    ]
+    data = PlayerQueueData(queue=_queue(current_index=2), items=items)
+
+    restored = PlayerQueueData.from_cache(data.to_cache(), data.items_to_cache())
+
+    assert [item.queue_item_id for item in restored.items] == [item.queue_item_id for item in items]
+    assert [item.available for item in restored.items] == [True, False, True]
+    assert restored.queue.current_index == 2
 
 
 def test_cache_significant_ignores_playback_progress() -> None:

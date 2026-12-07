@@ -329,6 +329,22 @@ async def test_start_at_the_player_area(mass: MusicAssistant) -> None:
     assert access.required_scope == Scope.CONFIG_PLAYERS_WRITE
 
 
+async def test_pick_a_player_offers_only_players_that_play_audio(mass: MusicAssistant) -> None:
+    """Screens, lights and audio inputs are not offered, as their problems are not playback."""
+    for protocol_id, player_type in (
+        ("speaker", PlayerType.PLAYER),
+        ("group", PlayerType.GROUP),
+        ("screen", PlayerType.VISUALIZER),
+        ("light", PlayerType.LIGHT),
+        ("input", PlayerType.SOURCE),
+    ):
+        attach_on_config(mass, "test_players", protocol_id, protocol_id, player_type=player_type)
+
+    step = await mass.config.troubleshoot(area="player")
+
+    assert _options(step, CONF_PLAYER) == ["pl_group", "pl_speaker", "not_listed"]
+
+
 async def test_member_may_not_start_at_the_player_area(mass: MusicAssistant) -> None:
     """A member may not start at the players, which it may not change."""
     _attach_player(mass)

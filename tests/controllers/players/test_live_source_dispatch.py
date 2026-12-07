@@ -3,8 +3,7 @@ Tests for routing player commands to whatever is producing the audio.
 
 A player command applies to what the player is actually playing: a live external
 source handles it in its own session, and Music Assistant's queue handles it for
-its own items. This replaces the queue-delegation tests, which covered the same
-forwarding while a live source was a queue item.
+its own items.
 """
 
 import time

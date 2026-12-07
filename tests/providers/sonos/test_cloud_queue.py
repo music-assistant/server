@@ -27,6 +27,7 @@ from music_assistant.constants import CONF_PLAYBACK_QUALITY
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams import StreamsController
+from music_assistant.controllers.streams.delivery import ItemDelivery
 from music_assistant.models.player import DeviceInfo, Player
 from music_assistant.providers.sonos.cloud_queue import SonosCloudQueue, _requested_max
 from music_assistant.providers.sonos.const import PLAYBACK_STATE_MAP
@@ -114,8 +115,7 @@ def _make_player(items: list[QueueItem], current_index: int = 0) -> tuple[SonosP
     mass.streams.mass = mass
     mass.streams.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
     mass.streams.audio.fade_into_pending.return_value = False
-    mass.streams._delivery_choices = {}
-    mass.streams._lossy_sources = {}
+    mass.streams._item_delivery = ItemDelivery(mass.streams)
     mass.streams.audio.item_output_format.return_value = AudioFormat(
         content_type=ContentType.WAV, sample_rate=44100, bit_depth=16
     )
@@ -124,17 +124,6 @@ def _make_player(items: list[QueueItem], current_index: int = 0) -> tuple[SonosP
         "serves_in_parts",
         "pauses_in_place",
         "item_delivery",
-        "_item_codec",
-        "_streams_as_hls",
-        "_goes_out_as_hls",
-        "_can_deliver",
-        "_can_be_served_in_parts",
-        "_fades_into_next_item",
-        "_plays_again_with_its_mixes",
-        "_fits_in_file",
-        "_delivery_choice",
-        "_settle_delivery",
-        "_source_is_lossy",
     ):
         setattr(mass.streams, name, MethodType(getattr(StreamsController, name), mass.streams))
     player = SonosPlayer.__new__(SonosPlayer)
@@ -162,6 +151,7 @@ def _make_player(items: list[QueueItem], current_index: int = 0) -> tuple[SonosP
     player._woken_from_sleep = False
     player._flow_queue_id = None
     player._flow_media = None
+    player._stream_url_offset = None
     player._stream_media = None
     player._stream_restart_times = []
     player._stream_restarted_generation = None

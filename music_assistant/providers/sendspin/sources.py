@@ -234,7 +234,7 @@ class SendspinSources:
 
         Side-effect-free: streaming is requested from the client in
         on_source_selected, which the streams controller fires before this
-        method on the actual stream request (never on queue preload). Waits
+        method on every stream request. Waits
         for the selected source's first audio to declare its own format.
         """
         client = self._get_client(item_id)

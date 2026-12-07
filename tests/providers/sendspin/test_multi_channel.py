@@ -874,6 +874,13 @@ async def test_combining_that_fails_gives_the_speakers_players_of_their_own(
         _player_id(sendspin, RIGHT): SpeakerChannel.FRONT_RIGHT,
     }
     wait_for_player = sendspin._wait_for_virtual_player
+    handle_client_added = sendspin._handle_client_added
+    registrations: list[asyncio.Task[None]] = []
+
+    async def note_registration(client_id: str, event_version: int) -> None:
+        if client_id.startswith(MULTI_CHANNEL_ID_PREFIX):
+            registrations.append(cast("asyncio.Task[None]", asyncio.current_task()))
+        await handle_client_added(client_id, event_version)
 
     async def fail_on_the_way(protocol_id: str) -> Player:
         if failing_step == "wait":
@@ -892,12 +899,13 @@ async def test_combining_that_fails_gives_the_speakers_players_of_their_own(
         monkeypatch.setattr(set_protocol, "take_speakers", take_then_fail)
         return player
 
+    monkeypatch.setattr(sendspin, "_handle_client_added", note_registration)
     monkeypatch.setattr(sendspin, "_wait_for_virtual_player", fail_on_the_way)
 
     with pytest.raises(error):
         await mass.players.create_multi_channel_player("sendspin", "Kitchen", speakers)
     # a registration of the set that is still under way ends first
-    await asyncio.sleep(0.3)
+    await asyncio.gather(*registrations)
 
     assert not [
         protocol_id
@@ -1763,6 +1771,35 @@ async def test_a_speaker_combined_while_its_client_is_handled_stays_in_its_set(
 
     assert sendspin.get_protocol(LEFT) is None
     assert mass.config.get_protocol_record(LEFT) is None
+
+
+async def test_a_speaker_let_go_while_its_client_is_handled_gets_a_player_of_its_own(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A speaker removed from a set while its own player is still being set up gets one again."""
+    sendspin = _sendspin(mass)
+    player, _, _ = await _compose(mass, sendspin)
+    entered, release = asyncio.Event(), asyncio.Event()
+    on_player_register = mass.player_queues.on_player_register
+
+    # the saved queue is restored after the player is published, as the last step of its setup
+    async def _slow_queue_restore(registered: Player) -> None:
+        if SUB in registered.attached_protocols:
+            entered.set()
+            await release.wait()
+        await on_player_register(registered)
+
+    monkeypatch.setattr(mass.player_queues, "on_player_register", _slow_queue_restore)
+    await _add_speaker(sendspin, SUB, "Kitchen sub")
+    await asyncio.wait_for(entered.wait(), 5)
+    await mass.players.add_multi_channel_speaker(
+        player.player_id, _player_id(sendspin, SUB), SpeakerChannel.LFE
+    )
+    await mass.players.remove_multi_channel_speaker(player.player_id, 3)
+
+    release.set()
+
+    await _wait_for_own_players(sendspin, SUB)
 
 
 async def test_a_set_that_leaves_its_group_while_playing_hands_the_playback_to_the_other_player(

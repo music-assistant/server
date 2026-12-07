@@ -34,13 +34,11 @@ from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 from music_assistant.constants import CONF_VOLUME_NORMALIZATION_TARGET
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.streams.audio import StreamsAudio
-from music_assistant.controllers.streams.controller import AudioSourceStream, StreamsController
+from music_assistant.controllers.streams.controller import AudioSourceStream
 from music_assistant.mass import MusicAssistant
-from music_assistant.models.media_capabilities import AudioSourceMixin
 from music_assistant.models.player import Player
 from music_assistant.models.plugin import PluginProvider
 from tests.common import MockProtocol, MockProvider, attach_mock, virtual_loop_clock
-from tests.controllers.streams.route_rig import real_streams_controller
 
 # -------------------------------------------------------------------- fixtures
 
@@ -245,17 +243,17 @@ class TestAudioSourceContract:
     @pytest.mark.asyncio
     async def test_get_stream_details_is_side_effect_free(self) -> None:
         """get_stream_details must not claim the lock — that lives in on_source_selected."""
-        # This is the core invariant that lets queue preload fetch streamdetails
-        # without blocking a later cross-queue handoff at the actual stream
-        # request. See the PluginProvider.get_audio_sources docstring.
+        # MA fetches streamdetails once per session but selects the source for
+        # every stream request, so the claim belongs in on_source_selected.
+        # See the PluginProvider.get_audio_sources docstring.
         prov = _FakePluginProvider(_audio_source())
         sd = await prov.get_stream_details("main", MediaType.AUDIO_SOURCE)
         assert sd.media_type == MediaType.AUDIO_SOURCE
         assert sd.stream_type == StreamType.CUSTOM
         assert sd.stream_metadata is not None
         assert prov._in_use_by_player is None
-        # Calling it again from a different queue must also be side-effect-free
-        # — no busy raise, no claim — so preload from any queue is safe.
+        # Calling it again must also be side-effect-free — no busy raise, no
+        # claim.
         sd2 = await prov.get_stream_details("main", MediaType.AUDIO_SOURCE)
         assert sd2.media_type == MediaType.AUDIO_SOURCE
         assert prov._in_use_by_player is None
@@ -371,11 +369,11 @@ class TestAudioSourceContract:
     @pytest.mark.asyncio
     async def test_reconnect_with_cached_streamdetails_reclaims_lock(self) -> None:
         """A follow-up GET that reuses cached streamdetails must re-fire the claim."""
-        # The streams controller fires on_source_selected for every AudioSource
-        # GET, regardless of whether streamdetails are cached from a previous
-        # request. So a disconnect/reconnect for the same queue item re-claims
+        # The streams controller fires on_source_selected for every stream
+        # request of a live source, also when its session holds the
+        # streamdetails of an earlier request. So a disconnect/reconnect re-claims
         # the lock with a fresh session id, even though get_stream_details is
-        # skipped via the cache. Verify the provider-level invariant: a new
+        # not called again. Verify the provider-level invariant: a new
         # on_source_selected fully re-establishes ownership.
         prov = _FakePluginProvider(_audio_source())
         # Request 1 — full lifecycle
@@ -396,21 +394,17 @@ class TestAudioSourceContract:
 
     @pytest.mark.asyncio
     async def test_preload_get_stream_details_does_not_block_handoff(self) -> None:
-        """Queue preload must not claim the source and block a later handoff."""
-        # Reviewer-flagged scenario: player_queues._load_item calls
-        # audio.get_stream_details during queue preparation, BEFORE the HTTP
-        # stream request reaches serve_queue_item_stream. If get_stream_details
-        # claimed the lock, a cross-queue takeover would fail here with
-        # ResourceBusyError before the new queue's on_source_selected ever
-        # gets a chance to do the handoff. Pushing the claim into
-        # on_source_selected keeps preload side-effect-free.
+        """Fetching streamdetails must not claim the source and block a later handoff."""
+        # If get_stream_details claimed the lock, a fetch while another player
+        # holds the source would raise ResourceBusyError or take it over before
+        # the new player's on_source_selected gets a chance to do the handoff.
         prov = _FakePluginProvider(_audio_source())
         # Queue A is actively streaming
         await prov.on_source_selected("main", "player_a", "queue_a", "session_1")
         await prov.get_stream_details("main", MediaType.AUDIO_SOURCE)
         assert prov._in_use_by_player == "queue_a"
-        # Queue B's preload fetches streamdetails — must NOT raise busy, must
-        # NOT alter ownership.
+        # Queue B fetches streamdetails — must NOT raise busy, must NOT alter
+        # ownership.
         sd = await prov.get_stream_details("main", MediaType.AUDIO_SOURCE)
         assert sd.media_type == MediaType.AUDIO_SOURCE
         assert prov._in_use_by_player == "queue_a"
@@ -952,7 +946,7 @@ class TestAudioSourceSilenceKeepalive:
     async def test_custom_audio_source_path_applies_wrapper(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """CUSTOM AudioSources are wrapped using the format their bytes arrive in."""
+        """CUSTOM AudioSources are wrapped and paced using the format their bytes arrive in."""
         decoded_format = _audio_format()
         wrapped_formats: list[AudioFormat] = []
 
@@ -966,9 +960,22 @@ class TestAudioSourceSilenceKeepalive:
             async for chunk in inner:
                 yield chunk
 
+        paced_formats: list[AudioFormat] = []
+
+        async def _pacer(
+            inner: AsyncGenerator[bytes], pcm_format: AudioFormat
+        ) -> AsyncGenerator[bytes]:
+            paced_formats.append(pcm_format)
+            async for chunk in inner:
+                yield chunk
+
         monkeypatch.setattr(
             "music_assistant.controllers.streams.audio.audio_source_silence_keepalive",
             _keepalive,
+        )
+        monkeypatch.setattr(
+            "music_assistant.controllers.streams.audio.realtime_pcm_pacer",
+            _pacer,
         )
         provider = MagicMock()
         provider.available = True
@@ -992,62 +999,51 @@ class TestAudioSourceSilenceKeepalive:
         assert not isinstance(source, str)
         assert [chunk async for chunk in source] == [b"audio"]
         assert wrapped_formats == [decoded_format]
+        # -readrate does not stop the pipe into ffmpeg from filling, so the source is
+        # paced before it
+        assert paced_formats == [decoded_format]
         assert seek_position == 0
         assert extra_input_args == []
 
+    @pytest.mark.asyncio
+    async def test_source_read_without_ffmpeg_is_paced(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A source that delivers the format the stream reads is paced as well."""
+        pcm_format = _audio_format()
+        paced_formats: list[AudioFormat] = []
 
-class TestAudioSourceLifecycleWrapper:
-    """The stream a direct consumer gets of an AudioSource, with its lifecycle hooks."""
+        async def _pipe(_path: str) -> AsyncGenerator[bytes]:
+            yield b"audio"
 
-    @staticmethod
-    def _wrapped_stream(provider: MagicMock, events: list[str]) -> AsyncGenerator[bytes]:
-        """
-        Return the wrapped stream of an endless inner stream that records when it is closed.
+        async def _pacer(
+            inner: AsyncGenerator[bytes], pcm_format: AudioFormat
+        ) -> AsyncGenerator[bytes]:
+            paced_formats.append(pcm_format)
+            async for chunk in inner:
+                yield chunk
 
-        :param provider: The provider the AudioSource belongs to.
-        :param events: The list the inner stream records its close in.
-        """
-
-        async def _inner() -> AsyncGenerator[bytes]:
-            try:
-                while True:
-                    yield b"audio"
-            finally:
-                events.append("inner closed")
-
-        controller = real_streams_controller(MagicMock(), MagicMock(), {})
-        controller.mass.get_provider.return_value = provider
-        queue_item = MagicMock(queue_id="queue_a")
-        queue_item.media_item.item_id = "main"
-        return StreamsController._wrap_with_audio_source_lifecycle(
-            controller, _inner(), queue_item, "player_a"
+        monkeypatch.setattr("music_assistant.controllers.streams.audio.read_named_pipe", _pipe)
+        monkeypatch.setattr(
+            "music_assistant.controllers.streams.audio.realtime_pcm_pacer",
+            _pacer,
+        )
+        controller = StreamsAudio(MagicMock())
+        streamdetails = StreamDetails(
+            provider="fake_plugin",
+            item_id="main",
+            audio_format=pcm_format,
+            media_type=MediaType.AUDIO_SOURCE,
+            stream_type=StreamType.NAMED_PIPE,
+            path="/fake/fifo",
         )
 
-    @pytest.mark.asyncio
-    async def test_inner_stream_is_closed_before_the_source_is_unselected(self) -> None:
-        """A consumer that stops closes the source's stream before the provider hears of it."""
-        events: list[str] = []
-        provider = MagicMock(spec=AudioSourceMixin)
-        provider.on_source_unselected = AsyncMock(
-            side_effect=lambda *_args: events.append("unselected")
-        )
-        stream = self._wrapped_stream(provider, events)
+        chunks = [
+            chunk async for chunk in controller._iter_audio_source_pcm(streamdetails, pcm_format)
+        ]
 
-        assert await anext(stream) == b"audio"
-        await stream.aclose()
-
-        assert events == ["inner closed", "unselected"]
-
-    @pytest.mark.asyncio
-    async def test_inner_stream_without_lifecycle_hooks_is_closed_at_once(self) -> None:
-        """A consumer that stops closes the stream of a provider without lifecycle hooks."""
-        events: list[str] = []
-        stream = self._wrapped_stream(MagicMock(), events)
-
-        assert await anext(stream) == b"audio"
-        await stream.aclose()
-
-        assert events == ["inner closed"]
+        assert chunks == [b"audio"]
+        assert paced_formats == [pcm_format]
 
 
 def _live_source_audio(
@@ -1093,19 +1089,6 @@ class TestLiveSourceClose:
         stream = audio.get_audio_source_stream(
             streamdetails=streamdetails, pcm_format=_audio_format()
         )
-
-        assert await anext(stream)
-        await stream.aclose()
-
-        assert events == ["source closed"]
-
-    @pytest.mark.asyncio
-    async def test_a_live_source_queue_item_closes_its_source_at_once(self) -> None:
-        """A live source played as a queue item closes the provider's stream when it ends."""
-        events: list[str] = []
-        audio, streamdetails = _live_source_audio(events, _audio_format())
-        queue_item = MagicMock(media_type=MediaType.AUDIO_SOURCE, streamdetails=streamdetails)
-        stream = audio.get_queue_item_stream(queue_item, _audio_format())
 
         assert await anext(stream)
         await stream.aclose()

@@ -8,8 +8,12 @@ from unittest.mock import MagicMock
 
 import aiohttp
 import pytest
+from music_assistant_models.enums import ContentType, MediaType, StreamType
+from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.streamdetails import StreamDetails
 from yarl import URL
 
+from music_assistant.controllers.metadata.radio import RadioArtworkMixin
 from music_assistant.controllers.streams.audio import StreamsAudio
 
 MASTER_PLAYLIST = (
@@ -282,3 +286,37 @@ class TestHlsRadioTitle:
         assert details.stream_title == "John Lennon - I'm Losing You"
         assert update.call_args.kwargs["title"] == "I'm Losing You"
         assert update.call_args.kwargs["artist"] == "John Lennon"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("artist", "title"),
+        [("Squier, Billy", "Rock Me Tonite"), ("Queen", "Bohemian Rhapsody (Official Video)")],
+    )
+    async def test_a_repeated_title_is_applied_once(self, artist: str, title: str) -> None:
+        """Polls that find the title of the poll before apply it once, also when shown tidied."""
+        controller = StreamsAudio(MagicMock())
+        mass: Any = controller.mass
+        mass.metadata.normalize_radio_artist_name.side_effect = (
+            RadioArtworkMixin.normalize_radio_artist_name
+        )
+        mass.metadata.get_radio_stream_station_image.return_value = None
+        details = StreamDetails(
+            item_id="radio1",
+            provider="test",
+            audio_format=AudioFormat(content_type=ContentType.AAC),
+            media_type=MediaType.RADIO,
+            stream_type=StreamType.HLS,
+            path="https://a.example/master.m3u8",
+            data={"hls_media_playlist_url": "https://a.example"},
+            queue_id="queue1",
+        )
+
+        for poll_artist, poll_title in [(artist, title)] * 3 + [("Daft Punk", "One More Time")]:
+            playlist = f'#EXTM3U\n#EXTINF:4,title="{poll_title}",artist="{poll_artist}"\nseg.aac\n'
+            mass.http_session_no_ssl.get = MagicMock(
+                return_value=_FakeTextResponse(playlist.encode(), None, "https://a.example")
+            )
+            await controller._radio._update_hls_radio_metadata(details, 0)
+
+        assert mass.player_queues.signal_update.call_count == 2
+        assert mass.call_later.call_count == 2

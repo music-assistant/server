@@ -21,10 +21,11 @@ wiim/
 ├── __init__.py          Provider entry point, declares SYNC_PLAYERS
 ├── provider.py          Discovery, routing a device to its backend, address changes
 ├── player.py            WiimPlayer: an official WiiM / Audio Pro speaker over the SDK
+├── sources.py           Resolves the active source: inputs, our own stream, external sessions
 ├── linkplay_player.py   LinkPlayPlayer: control protocol of a generic LinkPlay device
 ├── grouping.py          NativeGroupCoordinator: native multiroom topology of both backends
 ├── helpers.py           Device classification, slave-list uuid mapping, set channels
-├── constants.py         Id prefix, backend markers, input and passive sources
+├── constants.py         Id prefix, backend markers, input, passive and external sources
 ├── manifest.json        mDNS type, requirements
 └── strings.json         Translated grouping error
 ```
@@ -114,24 +115,48 @@ drops the held level and reports the level it plays at.
 
 ## Active Source
 
-An official speaker reports one active source from its play mode and the URI it plays:
+An official speaker reports one active source from its play mode, the URI it plays and the vendor
+of the app behind a session the device runs itself:
 - a physical input (Line In, Optical In, TV, Phono In, Aux In) or Bluetooth: the id of that input
   (`INPUT_MODE_SOURCES`);
 - Network mode with URI `wiimu_airplay`: `airplay`;
 - Network mode with a `spotify:` URI: `spotify`;
-- Network mode while the Music Assistant queue has a current item: the queue id;
-- any other Network-mode playback: `unknown`.
+- the stream Music Assistant handed the device (`_ma_stream_uri`), or any URI on the Music
+  Assistant host: the queue id;
+- anything else the device plays: the service of its vendor (`tidal`, `qobuz`, `amazon`, `deezer`,
+  `youtube`, `soundcloud`), because a session started in the vendor app (Tidal Connect, Qobuz) or
+  pushed over DLNA reports no URI at all and only names its vendor;
+- any other playback: `external`, or the service whose host the stream URL is on;
+- nothing loaded and no vendor: the queue id while the queue has an item, else `unknown`.
 
-The source list holds the inputs the device supports plus AirPlay, Spotify and Unknown, but never
-Network, the input Music Assistant's own stream arrives on. The current media comes from the
-SDK's metadata, with the source name as title when it has none. For Music Assistant's own stream
-the metadata `play_media` set stays until the SDK reports its own.
+`sources.py` holds that resolution as a pure function. The play mode and the URI come from the SDK;
+the vendor and the track of an external session come from the player status the SDK polls
+(`getPlayerStatusEx`), which the library maps only in part, so the provider reads them from the
+status the SDK keeps and logs once when that is gone.
+
+The vendor only names a session of another app while the session on the device is not ours. Ours
+starts with the handover and ends when the device reports stopped or loads a stream that is not
+ours. Until then the vendor is ignored:
+- while the stream Music Assistant handed over has not been reported playing (`_ma_stream_uri`):
+  a polled status lags the device by up to a poll interval, so its vendor still names the session
+  the device played before;
+- while it equals the vendor the device named while it played our stream (`_ma_session_vendor`):
+  the device keeps naming a vendor for our stream too (Music Assistant playing Tidal reports Tidal),
+  so a moment without a URI is not a takeover. A different vendor is: an app took the device over.
+
+The source list holds the inputs the device supports plus the external services, AirPlay, Spotify
+and Unknown, but never Network, the input Music Assistant's own stream arrives on. The current media
+comes from the SDK's metadata, with the source name as title when it has none. For Music
+Assistant's own stream the metadata `play_media` set stays until the SDK reports its own; for an
+external session the title, artist and album come from the polled status, which reports them hex
+encoded.
 
 The player sets `_attr_trusts_reported_source`. The player state normally keeps the remembered
 Music Assistant source and only counts a reported source as a takeover when it is in
 `EXTERNAL_SOURCES`. With the flag set, any source on the player's own source list also counts as a
-takeover. That adds the ids `optical`, `hdmi`, `phono_in`, `aux_in` and `unknown`; `bluetooth`,
-`line_in`, `airplay` and `spotify` already count. So a switch to TV over HDMI ARC ends the Music
+takeover. That adds the inputs `optical`, `hdmi`, `phono_in` and `aux_in`, the services and
+`external`; `bluetooth`, `line_in`, `airplay`, `spotify` and `unknown` already count. So a switch
+to TV over HDMI ARC, or a Tidal Connect session started in the Tidal app, ends the Music
 Assistant source at once. A live audio source Music Assistant plays on the player, an app playing
 on one of its audio protocols, and a group or sync leader still decide the active source first.
 While an audio protocol is the active output, the device's own report is overruled.
@@ -175,8 +200,11 @@ that did not take effect raises.
 
 Native grouping and audio-protocol grouping can both be possible for one device. A generic device
 sets `prefer_native_grouping` while its API is reachable, so it groups natively before its DLNA or
-AirPlay output does. An official speaker does not set it, so the player controller picks the
-grouping method by its usual order (see the
+AirPlay output does. A group that already plays over an audio protocol that groups members, such as
+AirPlay, takes it on that protocol instead: a LinkPlay follower stops advertising its AirPlay
+receiver, so a native follower could not stay in that session once its leader leaves. A group on
+DLNA, which does not group, or on no protocol yet takes it natively. An official speaker does not
+set it, so the player controller picks the grouping method by its usual order (see the
 [Player Controller README](../../controllers/players/README.md)). `is_native_group_compatible`
 limits native grouping to the peers `can_group_with` offers.
 
@@ -196,7 +224,9 @@ would take it apart.
 
 - **False start.** The device can report `PLAYING` in Network mode before any URI is loaded. That
   report is ignored, so the state does not flicker. An input plays without a URI and is not
-  affected.
+  affected, and neither is a session the device runs itself: when the polled status names the
+  vendor of another app (see Active Source), the report is taken, because core ignores the source
+  of an idle player.
 - **Stale position on a new stream.** Right after a handover the device can report the new stream at
   its end, or at the position the previous content was at. A position is only taken once it fits
   the time since the handover, with 2 seconds of slack, for at most 10 seconds.

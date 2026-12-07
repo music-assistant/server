@@ -88,6 +88,7 @@ def _bind_player(mass: MusicAssistant | MagicMock) -> tuple[SonosPlayer, MagicMo
     player._evicted_cloud_queue = None
     player._flow_queue_id = None
     player._flow_media = None
+    player._stream_url_offset = None
     player._stream_media = None
     player._queue_session_id = None
     player._hand_over_tasks = set()
@@ -1151,6 +1152,28 @@ def test_a_speaker_that_keeps_running_out_of_audio_is_named_once(
         player.note_failure("ERROR_LSE", "a@4")
 
     assert caplog.text.count("Kantoor keeps running out of audio") == 1
+
+
+def test_a_speaker_reporting_an_item_again_is_not_named_again(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An item reported again at the third item, in its final report, adds no second warning."""
+    player = _make_named_player("Kantoor")
+    warning = "Kantoor keeps running out of audio"
+
+    with caplog.at_level(logging.WARNING, logger="test.sonos.player"):
+        player._loaded_session_id = "session-1"
+        for wire_item_id in ("stream@1", "stream@2", "stream@3"):
+            player.note_failure("ERROR_LSE", wire_item_id)
+        assert caplog.text.count(warning) == 1
+        player.note_failure("ERROR_LSE", "stream@3")
+        player.note_failure("ERROR_BUFFERING", "stream@4")
+        assert caplog.text.count(warning) == 1
+        player._loaded_session_id = "session-2"
+        for wire_item_id in ("stream@1", "stream@2", "stream@3"):
+            player.note_failure("ERROR_LSE", wire_item_id)
+
+    assert caplog.text.count(warning) == 2
 
 
 def test_a_track_refused_by_our_stream_server_has_no_source_to_release() -> None:

@@ -25,6 +25,7 @@ from music_assistant.providers.sendspin.playback import (
     _PipelineConfig,
 )
 from music_assistant.providers.sendspin.player import SendspinPlayer
+from tests.common import virtual_loop_clock
 from tests.providers.sendspin.test_dsp_channel_alignment import _FifoFFMpeg
 
 if TYPE_CHECKING:
@@ -799,20 +800,22 @@ async def test_an_edit_undone_during_a_cut_plays_the_item_it_restored(
     """The item sent ahead, handed over again while it is cut, follows after the cut."""
     player = _player()
     player.mass.streams.audio.fade_into_pending.return_value = False
-    session, push_stream, playback = await _send_ahead_and_stall(
-        monkeypatch, player, hold_commits_after=3
-    )
-    player.mass.player_queues.get_next_item.side_effect = _next_item_in(["item-1", "item-3"])
-    assert await asyncio.wait_for(session.replace_next_media(_media("item-3")), timeout=1)
+    with virtual_loop_clock():
+        session, push_stream, playback = await _send_ahead_and_stall(
+            monkeypatch, player, hold_commits_after=3
+        )
+        player.mass.player_queues.get_next_item.side_effect = _next_item_in(["item-1", "item-3"])
+        assert await asyncio.wait_for(session.replace_next_media(_media("item-3")), timeout=1)
 
-    player.mass.player_queues.get_next_item.side_effect = _next_item_in(["item-1", "item-2"])
-    assert session.set_next_media(_media("item-2"))
-    push_stream.commits_released.set()
-    async with asyncio.timeout(1):
-        while player.mass.streams.get_stream.call_count < 3:
-            await _real_sleep(0)
-    playback.cancel()
-    await asyncio.gather(playback, return_exceptions=True)
+        player.mass.player_queues.get_next_item.side_effect = _next_item_in(["item-1", "item-2"])
+        assert session.set_next_media(_media("item-2"))
+        push_stream.commits_released.set()
+        async with asyncio.timeout(1):
+            while player.mass.streams.get_stream.call_count < 3:
+                # the clock moves only once the loop is idle, so this bound still ends a hang
+                await _real_sleep(0.01)
+        playback.cancel()
+        await asyncio.gather(playback, return_exceptions=True)
 
     played = [call.args[0].queue_item_id for call in player.mass.streams.get_stream.call_args_list]
     assert played == ["item-1", "item-2", "item-2"]

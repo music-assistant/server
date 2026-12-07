@@ -133,7 +133,6 @@ def test_init_defaults() -> None:
     assert buf.pcm_format == TEST_PCM_FORMAT
     assert buf.mode == BufferMode.SEEKABLE
     assert buf.max_size_seconds == BUFFER_SIZE_MAP[BufferSize.BALANCED]
-    assert buf.size_seconds == 0
     assert buf.seconds_available == 0
     assert buf.duration_available == 0
     assert not buf.cancelled
@@ -156,7 +155,7 @@ async def test_dsd_buffer_retention_is_bounded_by_bytes(
     )
     buffer, _seek = _new_buffer(mass, details, 0, "test")
     try:
-        retained_bytes = buffer.max_size_seconds * buffer.chunk_size_bytes
+        retained_bytes = buffer.max_size_seconds * buffer.pcm_format.pcm_sample_size
         assert retained_bytes <= DSD_BUFFER_MAX_BYTES[preset]
         assert buffer.max_size_seconds <= (
             BUFFER_SIZE_MAP[preset] if allow_seek else RADIO_BUFFER_SIZE
@@ -200,12 +199,12 @@ async def test_dsd_byte_limit_allows_startup_seek_and_continued_playback(
         )
     try:
         assert buffer.max_size_seconds == 3
-        assert buffer._ready_threshold == 3
+        assert buffer._ready_at_chunk == seek_position_ms // 1000 + 3
 
         async def consume() -> bytes:
             chunks = []
             async for chunk in buffer.get_raw_stream(seek_position_ms):
-                assert buffer.size_seconds <= 3
+                assert buffer.seconds_available <= 3
                 chunks.append(chunk)
             return b"".join(chunks)
 
@@ -294,20 +293,6 @@ async def test_duration_available_uses_exact_resident_byte_count() -> None:
 
     assert audio_buffer.seconds_available == 2
     assert audio_buffer.duration_available == 1.5
-
-
-async def test_seconds_ahead_counts_from_the_furthest_read() -> None:
-    """Only audio beyond what a reader asked for counts as ahead, wherever the buffer starts."""
-    audio_buffer = AudioBuffer(TEST_PCM_FORMAT)
-    # a realtime source seeded at a seek numbers its chunks from there
-    audio_buffer._discarded_chunks = 30
-    for _ in range(5):
-        await audio_buffer._put(ONE_SECOND_CHUNK)
-    assert audio_buffer.seconds_ahead == 5
-    await audio_buffer._get(chunk_number=32)
-    assert audio_buffer.seconds_ahead == 3
-    await audio_buffer._get(chunk_number=31)
-    assert audio_buffer.seconds_ahead == 3
 
 
 def test_has_readers_counts_who_reads_but_not_who_only_waits() -> None:
@@ -819,7 +804,6 @@ async def test_realtime_session_start_banks_a_lead_for_a_short_first_item(
 
     buffer = await AudioBuffer.get_buffer(mass, streamdetails, seek_position_ms, reason=reason)
     try:
-        assert buffer._ready_threshold == expected
         assert buffer._ready_at_chunk == seek_position_ms // 1000 + expected
     finally:
         await asyncio.gather(*scheduled_tasks)
@@ -833,7 +817,7 @@ async def test_cold_start_bank_is_realtime_only() -> None:
 
     buffer = await AudioBuffer.get_buffer(mass, streamdetails, 264_000, reason="prepare")
     try:
-        assert buffer._ready_threshold == 2
+        assert buffer._ready_at_chunk == 264 + 2
     finally:
         await asyncio.gather(*scheduled_tasks)
         await buffer.clear()
@@ -1136,18 +1120,18 @@ async def test_rolling_buffer_fifo() -> None:
     for i in range(5):
         await buf._put(_make_chunk(i))
 
-    assert buf.size_seconds == 5
+    assert buf.seconds_available == 5
 
     # get pops the oldest chunk and frees space
     result = await buf._get(chunk_number=0)
     assert result == _make_chunk(0)
-    assert buf.size_seconds == 4
+    assert buf.seconds_available == 4
     assert buf._discarded_chunks == 1
 
     # next get returns the next chunk
     result = await buf._get(chunk_number=1)
     assert result == _make_chunk(1)
-    assert buf.size_seconds == 3
+    assert buf.seconds_available == 3
     assert buf._discarded_chunks == 2
 
 
@@ -1181,20 +1165,20 @@ async def test_seekable_buffer_backpressure() -> None:
     buf.fill(_make_source(max_size + 5), source_name="test")
     async with asyncio.timeout(5):
         async with buf._data_available:
-            await buf._data_available.wait_for(lambda: buf.size_seconds == max_size)
+            await buf._data_available.wait_for(lambda: buf.seconds_available == max_size)
 
     # reading within the retained seconds leaves the producer waiting
     assert await buf._get(chunk_number=retain) == _make_chunk(retain)
     await asyncio.sleep(0.05)
     assert buf._discarded_chunks == 0
-    assert buf.size_seconds == max_size
+    assert buf.seconds_available == max_size
 
     # one second further lets the producer evict the oldest chunk and add one
     assert await buf._get(chunk_number=retain + 1) == _make_chunk(retain + 1)
     async with asyncio.timeout(5):
         async with buf._data_available:
             await buf._data_available.wait_for(lambda: buf._discarded_chunks == 1)
-    assert buf.size_seconds == max_size
+    assert buf.seconds_available == max_size
 
 
 @pytest.mark.asyncio
@@ -1214,12 +1198,12 @@ async def test_seekable_buffer_keeps_played_audio_for_a_skip_back() -> None:
             )
     await asyncio.sleep(0.05)
 
-    assert buf.size_seconds == max_size
+    assert buf.seconds_available == max_size
     assert buf.first_buffered_chunk == position - PLAYED_AUDIO_RETENTION
     assert buf.is_valid((position - PLAYED_AUDIO_RETENTION) * 1000)
     assert not buf.is_valid((position - PLAYED_AUDIO_RETENTION - 1) * 1000)
     # the rest of the window is audio ahead of playback
-    ahead = buf.first_buffered_chunk + buf.size_seconds - position
+    ahead = buf.first_buffered_chunk + buf.seconds_available - position
     assert ahead == max_size - PLAYED_AUDIO_RETENTION
     await buf.clear()
 
@@ -1279,7 +1263,7 @@ async def test_seekable_retention_stays_within_the_window(
     async with asyncio.timeout(10):
         async for chunk in buf.get_raw_stream():
             assert chunk == bytes([chunk_number % 256])
-            assert buf.size_seconds <= max_size
+            assert buf.seconds_available <= max_size
             chunk_number += 1
     assert chunk_number == max_size * 3
 
@@ -1292,9 +1276,9 @@ async def test_seekable_reader_beyond_a_full_window_is_not_blocked() -> None:
     buf.fill(_make_source(max_size + 20), source_name="test")
     async with asyncio.timeout(5):
         async with buf._data_available:
-            await buf._data_available.wait_for(lambda: buf.size_seconds == max_size)
+            await buf._data_available.wait_for(lambda: buf.seconds_available == max_size)
         assert await buf._get(chunk_number=max_size + 10) == _make_chunk(max_size + 10)
-    assert buf.size_seconds <= max_size
+    assert buf.seconds_available <= max_size
     await buf.clear()
 
 
@@ -1327,7 +1311,7 @@ async def test_seekable_reader_far_ahead_of_playback_is_not_blocked() -> None:
     buf.fill(_make_source(max_size + 20), source_name="test")
     async with asyncio.timeout(5):
         assert await buf._get(chunk_number=max_size + 10) == _make_chunk(max_size + 10)
-    assert buf.size_seconds <= max_size
+    assert buf.seconds_available <= max_size
     await buf.clear()
 
 
@@ -1446,13 +1430,13 @@ async def test_seekable_no_eviction_after_eof() -> None:
     await asyncio.sleep(0.1)
 
     assert buf._eof_received
-    assert buf.size_seconds == max_size
+    assert buf.seconds_available == max_size
 
     # read should NOT evict since producer is done
     chunk = await buf._get(chunk_number=0)
     assert chunk == _make_chunk(0)
     assert buf._discarded_chunks == 0
-    assert buf.size_seconds == max_size
+    assert buf.seconds_available == max_size
 
 
 # -- get_stream passthrough --
@@ -1590,7 +1574,7 @@ async def test_inactivity_monitor_releases_drained_buffer() -> None:
     """
     buf = AudioBuffer(TEST_PCM_FORMAT, mode=BufferMode.ROLLING)
     # no chunks buffered and last access long ago -> the buffer is inactive
-    assert buf.size_seconds == 0
+    assert buf.seconds_available == 0
     buf._last_access_time = time.time() - 10_000
 
     await buf._monitor_inactivity(inactivity_timeout=0.01, check_interval=0.01)
@@ -1662,6 +1646,7 @@ async def _stream_until_prebuffer_window(
     next_item_media_type: MediaType,
     queue_id: str,
     is_realtime: bool = False,
+    next_item_id: str = "next",
 ) -> list[str]:
     """
     Drive get_queue_item_stream for a 90s current TRACK item past the pre-buffer trigger point.
@@ -1674,6 +1659,8 @@ async def _stream_until_prebuffer_window(
 
     :param is_realtime: Whether the current item's source hands over its audio
         just-in-time.
+    :param next_item_id: The id of the item that follows, "current" for the streamed item
+        itself.
     :return: The item ids the successor was looked up for.
     """
     streamdetails = _make_stream_details(MediaType.TRACK, duration=90, allow_seek=True)
@@ -1686,7 +1673,7 @@ async def _stream_until_prebuffer_window(
         duration=90,
         streamdetails=streamdetails,
     )
-    next_item = SimpleNamespace(queue_item_id="next", media_type=next_item_media_type)
+    next_item = SimpleNamespace(queue_item_id=next_item_id, media_type=next_item_media_type)
     queue = SimpleNamespace(next_item=current_item)
     mass.player_queues.get_active_queue = lambda _player_id: queue  # type: ignore[method-assign, assignment, return-value]
     looked_up: list[str] = []
@@ -1776,6 +1763,27 @@ async def test_prebuffer_trigger_follows_the_streamed_item(mass_minimal: MusicAs
 
 
 @pytest.mark.asyncio
+async def test_a_repeated_item_is_not_prepared_again_while_it_plays(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """With repeat one the item that follows is the streamed item, which is not prepared again."""
+    calls: list[tuple[str, str]] = []
+    mass_minimal.player_queues.prepare_next_audio_buffer = (  # type: ignore[method-assign]
+        lambda queue_id, queue_item_id, **_kwargs: calls.append((queue_id, queue_item_id))
+    )
+
+    looked_up = await _stream_until_prebuffer_window(
+        mass_minimal,
+        next_item_media_type=MediaType.TRACK,
+        queue_id="player_a",
+        next_item_id="current",
+    )
+
+    assert set(looked_up) == {"current"}
+    assert calls == []
+
+
+@pytest.mark.asyncio
 async def test_real_buffer_producer_error_reaches_queue_item_stream(
     mass_minimal: MusicAssistant,
 ) -> None:
@@ -1832,34 +1840,6 @@ async def test_stale_stream_error_reset_on_stream_start(mass_minimal: MusicAssis
         async for _chunk in controller.get_queue_item_stream(queue_item, TEST_PCM_FORMAT):
             pass
 
-    assert streamdetails.stream_error is False
-
-
-@pytest.mark.asyncio
-async def test_audio_source_stream_error_reset_on_retry(mass_minimal: MusicAssistant) -> None:
-    """A cached AudioSource stream clears a prior error before retrying."""
-    streamdetails = _make_stream_details(MediaType.AUDIO_SOURCE, duration=None, allow_seek=False)
-    streamdetails.stream_error = True
-    queue_item = QueueItem(
-        queue_id="player_a",
-        queue_item_id="source",
-        name="Source",
-        duration=0,
-        streamdetails=streamdetails,
-    )
-    controller = StreamsAudio(mass_minimal)
-
-    async def _source(
-        _streamdetails: StreamDetails, _pcm_format: AudioFormat
-    ) -> AsyncGenerator[bytes]:
-        yield ONE_SECOND_CHUNK
-
-    with patch.object(controller, "_iter_audio_source_pcm", _source):
-        chunks = [
-            chunk async for chunk in controller.get_queue_item_stream(queue_item, TEST_PCM_FORMAT)
-        ]
-
-    assert chunks == [ONE_SECOND_CHUNK]
     assert streamdetails.stream_error is False
 
 

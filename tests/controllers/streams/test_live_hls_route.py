@@ -4,41 +4,51 @@ from __future__ import annotations
 
 import asyncio
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
-from music_assistant_models.enums import ContentType, MediaType
+from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType, PlayerFeature
 from music_assistant_models.player import PlayerMedia
 
+from music_assistant.controllers.streams import live_hls_stream
 from music_assistant.controllers.streams.constants import PacingProfile
 from music_assistant.controllers.streams.controller import AudioSourceStream, StreamsController
 from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
-from music_assistant.controllers.streams.live_hls_stream import LiveHlsStream
-from music_assistant.helpers.ffmpeg import check_ffmpeg_version
-from music_assistant.models.media_capabilities import AudioSourceMixin, AudioSourceRefusedError
+from music_assistant.controllers.streams.live_hls_stream import (
+    LIVE_SOURCE_IDLE_TIMEOUT,
+    LiveHlsStream,
+)
+from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.models.player_protocol import Delivery, PlayableFormat
 from music_assistant.providers.bluesound.player import BluesoundPlayer
 from tests.controllers.streams.route_rig import (
     BASE_URL,
+    FLAC_16,
     ITEM_ID,
     PCM_16,
     PLAYER_ID,
     QUEUE_ID,
     SESSION_ID,
     Download,
+    ManualMonotonicTime,
     SingleItemRig,
+    answered_body,
+    decode_fmp4,
     make_tone,
+    serve_flac_as_hls,
 )
-from tests.controllers.streams.test_hls_route import FLAC_16, _bind_hls, _body, _decode
-from tests.models.test_player_offered_formats import EVERY_OPTION, _protocol
+from tests.models.offered_formats_rig import EVERY_OPTION, protocol_with_config
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
+pytestmark = pytest.mark.usefixtures("ffmpeg_version_checked")
+
 SOURCE_SESSION_ID = "source-session"
 SOURCE_PLAYER_ID = "line_in_player"
+_SOURCE_STREAM_SESSION_ID = "source-stream"
 
 
 class _LiveRig:
@@ -54,7 +64,7 @@ class _LiveRig:
         self.ctrl = rig.ctrl
         # the pacing every live encode was started with
         self.pacing: list[tuple[PacingProfile, float | None]] = []
-        _bind_hls(rig.ctrl, rig.player)
+        serve_flac_as_hls(rig.ctrl, rig.player)
         rig.ctrl._live_source_streams = KeptStreams()
         rig.ctrl.mass.player_queues.queue_data_or_none.return_value = rig.queue_data
         rig.ctrl.mass.player_queues.flow_stream_finished.return_value = False
@@ -101,7 +111,7 @@ class _LiveRig:
             for files in registry._streams.values()
             for live in files.values()
         ]
-        self.ctrl.release_file_streams(QUEUE_ID, None)
+        self.ctrl.release_queue_streams(QUEUE_ID, None)
         for live in streams:
             live.close()
             if live._task is not None:
@@ -180,9 +190,9 @@ async def _played(rig: _LiveRig, fetch: Any, count: int) -> bytes:
     :param fetch: Fetches a part of the stream.
     :param count: The number of segments.
     """
-    body = _body(await fetch(rig, "init.mp4"))
+    body = answered_body(await fetch(rig, "init.mp4"))
     for index in range(count):
-        body += _body(await fetch(rig, f"{index}.m4s"))
+        body += answered_body(await fetch(rig, f"{index}.m4s"))
     return body
 
 
@@ -195,6 +205,107 @@ def _segments_listed(playlist: str) -> list[str]:
     return [line for line in playlist.splitlines() if line.endswith(".m4s")]
 
 
+class _ClockedLiveSource:
+    """A live source a player fetches as a live HLS stream, on the clock of the test."""
+
+    def __init__(
+        self, rig: _LiveRig, monkeypatch: pytest.MonkeyPatch, endless: bool = True
+    ) -> None:
+        """
+        Initialize the source, and serve it through the rig.
+
+        :param rig: The rig that serves the stream.
+        :param monkeypatch: Moves the live HLS streams to the clock of the test.
+        :param endless: Run on until stopped, with the audio of the track each time the test
+            sets `more`, instead of ending with the audio of the track.
+        """
+        self.rig = rig
+        self.clock = ManualMonotonicTime()
+        monkeypatch.setattr(live_hls_stream, "time", self.clock)
+        # the selects and unselects of the source, in their order
+        self.events: list[str] = []
+        self.drained = asyncio.Event()
+        self.more = asyncio.Event()
+        self._endless = endless
+        self.provider = MagicMock(
+            on_source_unselected=AsyncMock(side_effect=lambda *_: self.events.append("unselect"))
+        )
+        session = MagicMock(
+            playback_session_id=SOURCE_SESSION_ID,
+            stream_session_id=_SOURCE_STREAM_SESSION_ID,
+            player_id=SOURCE_PLAYER_ID,
+            source_id="line_in",
+        )
+        rig.ctrl.mass.players.get_audio_source_session.return_value = session
+        rig.ctrl._resolve_audio_source_request.return_value = (
+            session,
+            rig.rig.player,
+            MagicMock(),
+        )
+        rig.ctrl._audio_source_formats = AsyncMock(return_value=(PCM_16, FLAC_16))
+        rig.rig.player.live_stream_head_start.return_value = 0
+        rig.ctrl.audio.get_audio_source_stream = MagicMock(side_effect=self._source)
+        rig.ctrl._open_audio_source_stream = AsyncMock(side_effect=self._open)
+
+    async def fetch(self, part: str, method: str = "GET") -> web.StreamResponse:
+        """
+        Let the player fetch a part of the live HLS stream of the source.
+
+        :param part: The playlist, the init segment or a segment.
+        :param method: The method of the request.
+        """
+        request = _part_request(
+            "source",
+            part,
+            method,
+            session_id=SOURCE_SESSION_ID,
+            source_player_id=SOURCE_PLAYER_ID,
+        )
+        return await StreamsController.serve_audio_source_stream(self.rig.ctrl, request)
+
+    def live(self) -> LiveHlsStream:
+        """Return the live HLS stream the player fetches the source as."""
+        live = self.rig.ctrl._live_source_streams.get(
+            PLAYER_ID, KeptStreamKey(SOURCE_SESSION_ID, SOURCE_PLAYER_ID, "line_in", 0)
+        )
+        assert isinstance(live, LiveHlsStream)
+        return live
+
+    async def idle_out(self, live: LiveHlsStream) -> None:
+        """
+        Let no request come for the idle timeout of a live source, then audio, and wait.
+
+        :param live: The stream that ends at that audio.
+        """
+        assert live._task is not None
+        self.clock.now += LIVE_SOURCE_IDLE_TIMEOUT
+        self.more.set()
+        await asyncio.wait({live._task}, timeout=2)
+
+    async def _open(self, session: Any, _consumer_player_id: str) -> AudioSourceStream:
+        self.events.append("select")
+        return AudioSourceStream(
+            self.rig.ctrl,
+            session,
+            self.provider,
+            MagicMock(),
+            SOURCE_SESSION_ID,
+            _SOURCE_STREAM_SESSION_ID,
+        )
+
+    async def _source(self, **kwargs: Any) -> AsyncGenerator[bytes]:
+        while True:
+            async for chunk in self.rig.rig.buffer.get_stream(
+                output_format=kwargs["pcm_format"], seek_position_ms=0, exact_seek=True
+            ):
+                yield chunk
+            if not self._endless:
+                return
+            self.drained.set()
+            await self.more.wait()
+            self.more.clear()
+
+
 async def _live_rig(seconds: float, duration: int) -> _LiveRig:
     """
     Return a rig with a track whose source was read to its end.
@@ -205,12 +316,6 @@ async def _live_rig(seconds: float, duration: int) -> _LiveRig:
     rig = SingleItemRig(make_tone(seconds), duration=duration, output_format=FLAC_16)
     await rig.decode()
     return _LiveRig(rig)
-
-
-@pytest.fixture(autouse=True)
-async def _ffmpeg() -> None:
-    """Check ffmpeg before an encode is started."""
-    await check_ffmpeg_version()
 
 
 @pytest.fixture
@@ -242,14 +347,14 @@ async def test_a_radio_station_goes_out_as_a_live_stream_with_a_window(
         f"{BASE_URL}/single/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.flac/index.m3u8"
     )
 
-    playlist = _body(await _fetch_item(rig, "index.m3u8")).decode()
+    playlist = answered_body(await _fetch_item(rig, "index.m3u8")).decode()
     # a station does not wait for its player, so it is cut to its end without more requests
     live = rig.live(KeptStreamKey(SESSION_ID, QUEUE_ID, ITEM_ID, 0))
     async with asyncio.timeout(10):
         while not live.ended:
             await asyncio.sleep(0.02)
-    playlist = _body(await _fetch_item(rig, "index.m3u8")).decode()
-    audio = await _decode(await _played(rig, _fetch_item, 7))
+    playlist = answered_body(await _fetch_item(rig, "index.m3u8")).decode()
+    audio = await decode_fmp4(await _played(rig, _fetch_item, 7))
 
     assert "#EXT-X-TARGETDURATION:3" in playlist
     assert "#EXT-X-PLAYLIST-TYPE:EVENT" not in playlist
@@ -275,13 +380,13 @@ async def test_a_track_without_a_length_to_declare_goes_out_as_an_event_stream(
     assert streamdetails is not None
     streamdetails.allow_seek = False
 
-    first = _body(await _fetch_item(rig, "index.m3u8")).decode()
+    first = answered_body(await _fetch_item(rig, "index.m3u8")).decode()
     # the encode waits for the player, and holds its claim on the item meanwhile
     [end_claim] = rig.live_claims
     end_claim.assert_not_called()
-    audio = await _decode(await _played(rig, _fetch_item, 8))
+    audio = await decode_fmp4(await _played(rig, _fetch_item, 8))
     await asyncio.sleep(0.2)
-    last = _body(await _fetch_item(rig, "index.m3u8")).decode()
+    last = answered_body(await _fetch_item(rig, "index.m3u8")).decode()
     end_claim.assert_called_once_with()
 
     assert "#EXT-X-PLAYLIST-TYPE:EVENT" in first
@@ -291,9 +396,9 @@ async def test_a_track_without_a_length_to_declare_goes_out_as_an_event_stream(
     assert last.endswith("#EXTINF:2.000000,\n7.m4s\n#EXT-X-ENDLIST\n")
     assert rig.pacing == [(PacingProfile.BUFFERED, 12)]
     rig.ctrl._mark_served_to_end.assert_called_once_with(QUEUE_ID, SESSION_ID, ITEM_ID)
-    assert rig.ctrl._delivery_choice(QUEUE_ID, ITEM_ID) == Delivery.STREAM
+    assert rig.ctrl._item_delivery.delivery_choice(QUEUE_ID, ITEM_ID) == Delivery.STREAM
     # the player got the end: a request for the playlist after it is another play
-    _body(await _fetch_item(rig, "index.m3u8"))
+    answered_body(await _fetch_item(rig, "index.m3u8"))
     assert rig.encodes == 2
 
 
@@ -323,28 +428,6 @@ async def test_a_live_stream_starts_with_its_playlist(live_rig: _LiveRig) -> Non
     assert rig.encodes == 0
 
 
-async def test_a_live_source_in_the_queue_is_selected_by_its_stream_alone(
-    live_rig: _LiveRig,
-) -> None:
-    """The requests for its parts come and go: the stream holds the source while it runs."""
-    rig = live_rig
-    provider = MagicMock(spec=AudioSourceMixin)
-    provider.on_source_selected = AsyncMock()
-    provider.on_source_unselected = AsyncMock()
-    rig.ctrl.mass.get_provider.return_value = provider
-    rig.rig.queue_item.media_item = MagicMock(
-        media_type=MediaType.AUDIO_SOURCE, item_id="spotify_connect", provider="spotify"
-    )
-
-    _body(await _fetch_item(rig, "index.m3u8"))
-    await _played(rig, _fetch_item, 2)
-
-    provider.on_source_selected.assert_awaited_once()
-    assert rig.pacing == [(PacingProfile.LOW_LATENCY, 3)]
-    await rig.release()
-    provider.on_source_unselected.assert_awaited_once()
-
-
 async def test_the_flow_stream_goes_out_as_an_event_stream(live_rig: _LiveRig) -> None:
     """Its segments are kept for the player that plays them out once the flow ended."""
     rig = live_rig
@@ -363,10 +446,10 @@ async def test_the_flow_stream_goes_out_as_an_event_stream(live_rig: _LiveRig) -
         f"{BASE_URL}/flow/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.flac/index.m3u8"
     )
 
-    first = _body(await _fetch_flow(rig, "index.m3u8")).decode()
-    audio = await _decode(await _played(rig, _fetch_flow, 8))
+    first = answered_body(await _fetch_flow(rig, "index.m3u8")).decode()
+    audio = await decode_fmp4(await _played(rig, _fetch_flow, 8))
     rig.ctrl.mass.player_queues.flow_stream_finished.return_value = True
-    last = _body(await _fetch_flow(rig, "index.m3u8")).decode()
+    last = answered_body(await _fetch_flow(rig, "index.m3u8")).decode()
 
     assert "#EXT-X-PLAYLIST-TYPE:EVENT" in first
     assert _segments_listed(first)[0] == "0.m4s"
@@ -414,8 +497,8 @@ async def test_a_live_source_goes_out_as_a_live_stream_with_a_window(
         )
         return await StreamsController.serve_audio_source_stream(rig.ctrl, request)
 
-    playlist = _body(await _fetch_source(rig, "index.m3u8")).decode()
-    audio = await _decode(await _played(rig, _fetch_source, 2))
+    playlist = answered_body(await _fetch_source(rig, "index.m3u8")).decode()
+    audio = await decode_fmp4(await _played(rig, _fetch_source, 2))
 
     assert "#EXT-X-TARGETDURATION:3" in playlist
     assert audio == rig.rig.pcm[: 2 * 3 * PCM_16.pcm_sample_size]
@@ -424,10 +507,14 @@ async def test_a_live_source_goes_out_as_a_live_stream_with_a_window(
 
     # the source ended: a player that got the end and loads the source again gets a new stream
     for _ in range(100):
-        if _body(await _fetch_source(rig, "index.m3u8")).decode().endswith("#EXT-X-ENDLIST\n"):
+        if (
+            answered_body(await _fetch_source(rig, "index.m3u8"))
+            .decode()
+            .endswith("#EXT-X-ENDLIST\n")
+        ):
             break
         await asyncio.sleep(0.02)
-    again = _body(await _fetch_source(rig, "index.m3u8")).decode()
+    again = answered_body(await _fetch_source(rig, "index.m3u8")).decode()
     assert again.startswith("#EXTM3U")
     assert rig.ctrl._open_audio_source_stream.await_count == 2
     await rig.release()
@@ -477,6 +564,174 @@ async def test_a_live_source_counts_once_as_an_output_stream(live_rig: _LiveRig)
     assert rig.ctrl._active_output_streams == 0
 
 
+async def test_releasing_the_live_source_streams_of_a_player_releases_its_source(
+    live_rig: _LiveRig,
+) -> None:
+    """Releasing the live source streams of a player ends its stream and unselects the source."""
+    rig = live_rig
+    stream_session_id = "source-stream"
+    session = MagicMock(
+        playback_session_id=SOURCE_SESSION_ID,
+        stream_session_id=stream_session_id,
+        player_id=SOURCE_PLAYER_ID,
+        source_id="line_in",
+    )
+    rig.ctrl.mass.players.get_audio_source_session.return_value = session
+    rig.ctrl._resolve_audio_source_request.return_value = (session, rig.rig.player, MagicMock())
+    rig.ctrl._audio_source_formats = AsyncMock(return_value=(PCM_16, FLAC_16))
+    rig.rig.player.live_stream_head_start.return_value = 0
+    provider = MagicMock(on_source_unselected=AsyncMock())
+
+    async def _source(**kwargs: Any) -> AsyncGenerator[bytes]:
+        async for chunk in rig.rig.buffer.get_stream(
+            output_format=kwargs["pcm_format"], seek_position_ms=0, exact_seek=True
+        ):
+            yield chunk
+        # a live source runs on until it is stopped
+        await asyncio.Event().wait()
+
+    rig.ctrl.audio.get_audio_source_stream = MagicMock(side_effect=_source)
+    rig.ctrl._open_audio_source_stream = AsyncMock(
+        return_value=AudioSourceStream(
+            rig.ctrl, session, provider, MagicMock(), SOURCE_SESSION_ID, stream_session_id
+        )
+    )
+
+    async def _fetch_source(rig: _LiveRig, part: str) -> web.StreamResponse:
+        request = _part_request(
+            "source", part, session_id=SOURCE_SESSION_ID, source_player_id=SOURCE_PLAYER_ID
+        )
+        return await StreamsController.serve_audio_source_stream(rig.ctrl, request)
+
+    await _fetch_source(rig, "index.m3u8")
+    await _played(rig, _fetch_source, 2)
+    key = KeptStreamKey(SOURCE_SESSION_ID, SOURCE_PLAYER_ID, "line_in", 0)
+    live = rig.ctrl._live_source_streams.get(PLAYER_ID, key)
+    assert live is not None
+    assert live._task is not None
+
+    # the stream of another player runs on
+    rig.ctrl.release_live_source_streams("other_player")
+    await asyncio.wait({live._task}, timeout=0.2)
+    assert not live._task.done()
+    assert rig.ctrl._live_source_streams.get(PLAYER_ID, key) is live
+    provider.on_source_unselected.assert_not_awaited()
+
+    rig.ctrl.release_live_source_streams(SOURCE_PLAYER_ID)
+    await asyncio.wait({live._task}, timeout=2)
+    assert live._task.done()
+    provider.on_source_unselected.assert_awaited_once_with(
+        "line_in", SOURCE_PLAYER_ID, stream_session_id
+    )
+    assert rig.ctrl._live_source_streams.get(PLAYER_ID, key) is None
+    with pytest.raises(web.HTTPNotFound):
+        await _fetch_source(rig, "2.m4s")
+
+
+async def test_a_live_source_nobody_asks_for_is_released_after_its_own_idle_timeout(
+    live_rig: _LiveRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A speaker stopped from its own app asks for nothing more, and lets the source go."""
+    source = _ClockedLiveSource(live_rig, monkeypatch)
+    await source.fetch("index.m3u8")
+    live = source.live()
+    async with asyncio.timeout(10):
+        await source.drained.wait()
+    assert live._task is not None
+    assert not live._task.done()
+
+    await source.idle_out(live)
+
+    assert live._task.done()
+    source.provider.on_source_unselected.assert_awaited_once_with(
+        "line_in", SOURCE_PLAYER_ID, _SOURCE_STREAM_SESSION_ID
+    )
+
+
+async def test_a_live_source_resumed_after_its_stream_gave_up_gets_a_new_stream(
+    live_rig: _LiveRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A speaker that resumes a long pause from its own app selects the source again."""
+    source = _ClockedLiveSource(live_rig, monkeypatch)
+    await source.fetch("index.m3u8")
+    given_up = source.live()
+    async with asyncio.timeout(10):
+        await source.drained.wait()
+    await source.idle_out(given_up)
+
+    playlist = answered_body(await source.fetch("index.m3u8")).decode()
+
+    assert source.live() is not given_up
+    assert source.events == ["select", "unselect", "select"]
+    assert _segments_listed(playlist)
+    assert "#EXT-X-ENDLIST" not in playlist
+
+
+async def test_only_a_playlist_request_starts_a_new_stream_after_one_gave_up(
+    live_rig: _LiveRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A request for a segment of the stream that gave up, or a probe, selects nothing."""
+    source = _ClockedLiveSource(live_rig, monkeypatch)
+    await source.fetch("index.m3u8")
+    given_up = source.live()
+    async with asyncio.timeout(10):
+        await source.drained.wait()
+    await source.idle_out(given_up)
+
+    with pytest.raises(web.HTTPNotFound):
+        await source.fetch("0.m4s")
+    await source.fetch("index.m3u8", "HEAD")
+
+    assert source.live() is given_up
+    assert source.events == ["select", "unselect"]
+
+
+async def test_a_live_source_that_ended_is_played_out_from_its_stream(
+    live_rig: _LiveRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A player still inside the idle timeout gets the end of the stream, not a new one."""
+    monkeypatch.setattr(live_hls_stream, "_CHECK_INTERVAL", 0.01)
+    source = _ClockedLiveSource(live_rig, monkeypatch, endless=False)
+    await source.fetch("index.m3u8")
+    live = source.live()
+    async with asyncio.timeout(10):
+        while not live.ended:
+            await asyncio.sleep(0.02)
+    source.clock.now += LIVE_SOURCE_IDLE_TIMEOUT - 1
+    await asyncio.sleep(0.05)
+
+    playlist = answered_body(await source.fetch("index.m3u8")).decode()
+
+    assert source.live() is live
+    assert playlist.endswith("#EXT-X-ENDLIST\n")
+    assert answered_body(await source.fetch("0.m4s"))
+    assert source.events == ["select", "unselect"]
+
+
+@pytest.mark.parametrize("media_type", [MediaType.RADIO, MediaType.TRACK])
+async def test_a_station_or_track_runs_on_without_a_request_past_the_live_source_timeout(
+    live_rig: _LiveRig, monkeypatch: pytest.MonkeyPatch, media_type: MediaType
+) -> None:
+    """A paused player asks for nothing: its queue stops it at its pause timeout."""
+    rig = live_rig
+    clock = ManualMonotonicTime()
+    monkeypatch.setattr(live_hls_stream, "time", clock)
+    monkeypatch.setattr(live_hls_stream, "_CHECK_INTERVAL", 0.01)
+    rig.rig.queue_item.media_item = MagicMock(media_type=media_type)
+    streamdetails = rig.rig.queue_item.streamdetails
+    assert streamdetails is not None
+    streamdetails.allow_seek = False
+
+    answered_body(await _fetch_item(rig, "index.m3u8"))
+    live = rig.live(KeptStreamKey(SESSION_ID, QUEUE_ID, ITEM_ID, 0))
+    assert live._task is not None
+    clock.now += LIVE_SOURCE_IDLE_TIMEOUT + 1
+    await asyncio.wait({live._task}, timeout=0.2)
+
+    assert not live._task.done()
+    assert live.wanted()
+
+
 async def test_the_first_request_settles_whether_an_item_goes_out_with_its_length(
     live_rig: _LiveRig,
 ) -> None:
@@ -497,7 +752,7 @@ async def test_the_first_request_settles_whether_an_item_goes_out_with_its_lengt
     # the source turns out to be one that can not seek
     streamdetails.allow_seek = False
 
-    playlist = _body(await _fetch_item(rig, "index.m3u8")).decode()
+    playlist = answered_body(await _fetch_item(rig, "index.m3u8")).decode()
 
     assert "#EXT-X-PLAYLIST-TYPE:EVENT" in playlist
     assert not rig.ctrl.serves_in_parts(rig.rig.player, queue_item)
@@ -552,7 +807,9 @@ async def test_a_bluesound_player_gets_a_track_as_hls_and_the_rest_as_a_stream()
     """BluOS plays a VOD playlist itself, but can not play a live one."""
     rig = await _live_rig(5, 5)
     player = rig.rig.player
-    player.playable_formats = _protocol(BluesoundPlayer, {}, EVERY_OPTION).playable_formats
+    player.playable_formats = protocol_with_config(
+        BluesoundPlayer, {}, EVERY_OPTION
+    ).playable_formats
     item_url = f"{BASE_URL}/single/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.flac"
     track = PlayerMedia(
         uri="library://track/1",
@@ -569,7 +826,7 @@ async def test_a_bluesound_player_gets_a_track_as_hls_and_the_rest_as_a_stream()
         source_id=QUEUE_ID,
     )
 
-    assert not rig.ctrl._streams_as_hls(player, ContentType.FLAC)
+    assert not rig.ctrl._item_delivery.streams_as_hls(player, ContentType.FLAC)
     assert rig.ctrl.item_delivery(player, rig.rig.queue_item, ContentType.FLAC) == Delivery.HLS
     assert await rig.ctrl.resolve_stream_url(PLAYER_ID, track) == f"{item_url}/index.m3u8"
     player.flow_mode = True
@@ -578,3 +835,51 @@ async def test_a_bluesound_player_gets_a_track_as_hls_and_the_rest_as_a_stream()
     )
     rig.rig.queue_item.media_item = MagicMock(media_type=MediaType.RADIO)
     assert await rig.ctrl.resolve_stream_url(PLAYER_ID, radio) == item_url
+
+
+@pytest.mark.parametrize(
+    ("crossfade", "fade_into_it_pending", "mode"),
+    [(False, True, CrossfadeMode.DISABLED), (True, False, CrossfadeMode.STANDARD_CROSSFADE)],
+    ids=["fade_into_it_pending", "crossfade"],
+)
+async def test_a_track_as_a_live_stream_is_mixed_as_its_queue_asks(
+    live_rig: _LiveRig, crossfade: bool, fade_into_it_pending: bool, mode: CrossfadeMode
+) -> None:
+    """The live stream of a track plays the fade into it, or mixes its end into the next track."""
+    rig = live_rig
+    streamdetails = rig.rig.queue_item.streamdetails
+    assert streamdetails is not None
+    streamdetails.allow_seek = False
+    if crossfade:
+        rig.rig.player.supported_features = {PlayerFeature.GAPLESS_PLAYBACK}
+        rig.ctrl.get_crossfade_mode.return_value = CrossfadeMode.STANDARD_CROSSFADE
+    rig.ctrl.audio.fade_into_pending.return_value = fade_into_it_pending
+    mixed_stream = rig.ctrl.audio.get_queue_item_stream_with_smartfade
+    mixed_stream.side_effect = rig._item_stream
+
+    answered_body(await _fetch_item(rig, "index.m3u8"))
+    await _played(rig, _fetch_item, 1)
+
+    assert mixed_stream.call_args.kwargs["crossfade_mode"] == mode
+    rig.ctrl.audio.get_queue_item_stream.assert_not_called()
+    rig.ctrl.mass.player_queues.track_loaded_in_buffer.assert_called_once_with(
+        QUEUE_ID, ITEM_ID, faded_in=fade_into_it_pending
+    )
+
+
+async def test_a_radio_station_as_a_live_stream_goes_out_mixed_with_the_overlay(
+    live_rig: _LiveRig,
+) -> None:
+    """The overlay of the queue rides on the live stream of a station, and its details say so."""
+    rig = live_rig
+    rig.rig.queue_item.media_item = MagicMock(media_type=MediaType.RADIO)
+    rig.rig.queue_data.queue.overlay_enabled = True
+    overlay_mix = rig.ctrl.audio.get_overlay_mixed_stream
+    overlay_mix.side_effect = lambda _queue, audio, _pcm_format: audio
+
+    answered_body(await _fetch_item(rig, "index.m3u8"))
+    await _played(rig, _fetch_item, 1)
+
+    overlay_mix.assert_called_once_with(rig.rig.queue_data.queue, ANY, PCM_16)
+    context = rig.ctrl._update_audio_processing_context.call_args.kwargs
+    assert context["overlay_enabled"] is True

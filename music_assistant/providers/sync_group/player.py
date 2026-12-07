@@ -52,6 +52,7 @@ from .constants import (
     IDLE_GRACE_SECONDS,
     PLAYBACK_START_TIMEOUT,
     REFORM_DEBOUNCE_SECONDS,
+    RELEASED_MEMBER_RETURN_TIMEOUT,
     STUCK_MEMBER_TIMEOUT,
     VOLUME_FEATURES_FROM_MEMBERS,
 )
@@ -644,7 +645,7 @@ class SyncGroupPlayer(PlayerProtocol):
         ):
             await self.mass.players._handle_select_source(sync_leader.player_id, source)
 
-    async def set_members(  # noqa: PLR0912, PLR0915
+    async def set_members(  # noqa: C901, PLR0912, PLR0915
         self,
         player_ids_to_add: list[str] | None = None,
         player_ids_to_remove: list[str] | None = None,
@@ -762,6 +763,8 @@ class SyncGroupPlayer(PlayerProtocol):
             members.remove(member_id)
             final_players_to_remove.append(member_id)
 
+        # the members a leader switch released, with the new leader and its session protocol
+        released: tuple[list[str], Player, PlayerProtocol] | None = None
         if (leader := self.sync_leader) is None:
             self._attr_group_members = members
             if self._reform_task is not None:
@@ -815,7 +818,9 @@ class SyncGroupPlayer(PlayerProtocol):
                         # _dynamic_leader_switch will fall back to dissolve+reform
                         # automatically if no remaining member is part of the live
                         # session (e.g. only freshly-added players are left).
-                        await self._dynamic_leader_switch(old_leader_id, final_players_to_remove)
+                        released = await self._dynamic_leader_switch(
+                            old_leader_id, final_players_to_remove
+                        )
                     else:
                         # protocol doesn't support dynamic leader switching or not playing
                         await self._dissolve_and_reform(old_leader_id, resume_playback=was_playing)
@@ -836,6 +841,9 @@ class SyncGroupPlayer(PlayerProtocol):
                         player_ids_to_add=final_players_to_add,
                         player_ids_to_remove=final_players_to_remove,
                     )
+        if released is not None:
+            # not under the old leader's lock, as a member may take a moment to be back
+            await self._join_released_members(*released)
         # NOTE: If we weren't playing before, we don't need to do anything else,
         # since the syncing will be done once playback starts
         self.mass.players.trigger_player_update(group_player_id)
@@ -1770,15 +1778,15 @@ class SyncGroupPlayer(PlayerProtocol):
 
     async def _dynamic_leader_switch(
         self, old_leader_id: str, leaving_ids: list[str] | None = None
-    ) -> None:
+    ) -> tuple[list[str], Player, PlayerProtocol] | None:
         """
         Switch the sync leader without tearing down the stream session.
 
         Used when the protocol of the live session can hand it over (see
         `PlayerProtocol.can_hand_over_session`). The old leader is removed from the live
         session and the remaining members keep playing uninterrupted on a newly selected leader.
-        Members it holds outside that session join the session if they can be
-        reached on its protocol, else they leave the group.
+        Members it holds outside that session are released, for the caller to let them join
+        the session (see `_join_released_members`).
 
         If no remaining member takes part in the live session (e.g. only
         freshly-added players are left), a seamless handoff isn't possible. In
@@ -1786,6 +1794,8 @@ class SyncGroupPlayer(PlayerProtocol):
 
         :param old_leader_id: The player_id of the leader being removed.
         :param leaving_ids: The player ids of other members that leave the group along with it.
+        :return: The ids of the released members, the new leader and its protocol in the
+            session; None when no member was released or the session was not handed over.
         """
         old_leader = self.sync_leader
         assert old_leader is not None
@@ -1857,7 +1867,7 @@ class SyncGroupPlayer(PlayerProtocol):
                 old_leader.name,
             )
             await self._stop_and_dissolve(old_leader)
-            return
+            return None
 
         # A seamless handoff requires the new leader to already be a sync_client of
         # the live session. Selection prefers such a member, so reaching this means
@@ -1877,7 +1887,7 @@ class SyncGroupPlayer(PlayerProtocol):
                 leader_to_stop=old_leader,
                 preferred_protocol_domain=preferred_domain,
             )
-            return
+            return None
 
         self._session_changes_hands = True
         try:
@@ -1890,9 +1900,10 @@ class SyncGroupPlayer(PlayerProtocol):
         self._update_attributes()
         self.update_state()
 
-        # 3. The members the old leader released join the session that plays on.
+        # 3. The members the old leader released join the session that plays on, by the caller.
         if outside_ids and new_target is not None:
-            await self._join_released_members(outside_ids, new_leader, new_target)
+            return outside_ids, new_leader, new_target
+        return None
 
     async def _move_session(
         self,
@@ -1995,13 +2006,20 @@ class SyncGroupPlayer(PlayerProtocol):
         """
         Let members that the previous leader released join the live session of the new one.
 
-        A member that can not play on the protocol of the session leaves the group.
+        A member that is not back on the protocol of the session within a few seconds leaves
+        the group.
 
         :param member_ids: The player ids of the members.
         :param leader: The new leader.
         :param target: The protocol of the new leader in the session.
         """
         domain = target.provider.domain
+        await asyncio.gather(
+            *(self._wait_for_session_protocol(member_id, domain) for member_id in member_ids)
+        )
+        if self.sync_leader is not leader:
+            # the session changed hands meanwhile; the members stay for the next formation
+            return
         joining: dict[str, Player] = {}
         for member_id in member_ids:
             member = self.mass.players.get_player(member_id)
@@ -2043,6 +2061,28 @@ class SyncGroupPlayer(PlayerProtocol):
                 self.display_name,
                 err,
             )
+
+    async def _wait_for_session_protocol(self, member_id: str, domain: str) -> None:
+        """Wait a few seconds for a released member to be back on the protocol of the session."""
+        deadline = time.monotonic() + RELEASED_MEMBER_RETURN_TIMEOUT
+        while (remaining := deadline - time.monotonic()) > 0:
+            member = self.mass.players.get_player(member_id)
+            # nothing to wait for once it plays on that protocol, never had it, or follows a leader
+            if (
+                member is None
+                or member_id not in self._attr_group_members
+                or member.synced_to is not None
+                or member.get_output_protocol_by_domain(domain) is None
+                or (
+                    self._resolve_session_target(member, domain) is not None
+                    and self._member_supports_protocol_domain(member, domain)
+                )
+            ):
+                return
+            async with self.mass.players.wait_for_player_update(
+                member_id, attribute_name="output_protocols", timeout=remaining
+            ):
+                pass
 
     async def _hand_over_lost_session(self, old_leader: Player, session: PlayerProtocol) -> bool:
         """
@@ -2282,6 +2322,10 @@ class SyncGroupPlayer(PlayerProtocol):
 
         :param leader: The group's live sync leader.
         """
+        # a leader that switched to an input of its own (e.g. a soundbar to its TV input) has
+        # left the group's playback, so the members its device let go stay out
+        if any(source.is_input and source.id == self.active_source for source in self.source_list):
+            return []
         grouped = set(leader.group_members)
         group_player_id = self._group_player.player_id
         session = self._active_session_protocol()

@@ -9,18 +9,23 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from music_assistant_models.enums import ContentType, CrossfadeMode
+from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType
 from music_assistant_models.media_items import AudioFormat
-from music_assistant_models.streamdetails import TailOverlap
+from music_assistant_models.queue_item import QueueItem
+from music_assistant_models.streamdetails import StreamDetails, TailOverlap
 
 from music_assistant.controllers.streams.audio import (
     MIN_CROSSFADE_DURATION,
     StreamsAudio,
     applied_crossfade_mode,
+    fade_in_share_seconds,
     fade_out_share_size,
+    fade_window_seconds,
     frame_aligned_pcm_size,
     held_tail_seconds,
     min_fade_out_size,
+    pcm_frame_size,
+    tail_crossfade_mode,
 )
 from music_assistant.controllers.streams.constants import MIN_VOICE_OVER_DURATION
 from music_assistant.controllers.streams.smart_fades.fades import (
@@ -40,6 +45,24 @@ PCM_24_STEREO = AudioFormat(
 
 
 @pytest.mark.parametrize(
+    ("pcm_format", "expected"),
+    [
+        (PCM_16_STEREO, 4),
+        (PCM_24_STEREO, 6),
+        (
+            AudioFormat(
+                content_type=ContentType.PCM_F32LE, sample_rate=48000, bit_depth=32, channels=1
+            ),
+            4,
+        ),
+    ],
+)
+def test_pcm_frame_size(pcm_format: AudioFormat, expected: int) -> None:
+    """A frame is one sample of every channel."""
+    assert pcm_frame_size(pcm_format) == expected
+
+
+@pytest.mark.parametrize(
     ("seconds", "pcm_format", "expected"),
     [
         (8, PCM_16_STEREO, 8 * 32000),
@@ -56,6 +79,20 @@ def test_frame_aligned_pcm_size(seconds: float, pcm_format: AudioFormat, expecte
 
     assert size == expected
     assert size % (pcm_format.bit_depth // 8 * pcm_format.channels) == 0
+
+
+@pytest.mark.parametrize(
+    ("crossfade_mode", "expected"),
+    [
+        (CrossfadeMode.SMART_CROSSFADE, SMART_CROSSFADE_DURATION),
+        (CrossfadeMode.STANDARD_CROSSFADE, 8),
+        # a mode without a window of its own takes the standard one
+        (CrossfadeMode.VOICE_OVER, 8),
+    ],
+)
+def test_fade_window_seconds(crossfade_mode: CrossfadeMode, expected: float) -> None:
+    """A smart fade has a window of its own; every other mode takes the standard one."""
+    assert fade_window_seconds(crossfade_mode, 8) == expected
 
 
 @pytest.mark.parametrize(
@@ -174,6 +211,74 @@ def test_fade_out_share_size(
 ) -> None:
     """The outgoing track's share of a mix is its pre-fade part and the overlap, in frames."""
     assert fade_out_share_size(timing, pcm_format) == expected
+
+
+@pytest.mark.parametrize(
+    ("timing", "expected"),
+    [
+        # the trimmed intro and the overlap; the pre-fade part is the outgoing track's
+        (
+            CrossfadeTimingInfo(
+                pre_crossfade_duration=1.5,
+                crossfade_duration=8.0,
+                fadein_trimmed_duration=2.0,
+                post_crossfade_duration=3.0,
+            ),
+            10.0,
+        ),
+        (CrossfadeTimingInfo(crossfade_duration=8.0), 8.0),
+        (CrossfadeTimingInfo(), 0.0),
+    ],
+)
+def test_fade_in_share_seconds(timing: CrossfadeTimingInfo, expected: float) -> None:
+    """The incoming track's share of a mix is its trimmed intro and the overlap."""
+    assert fade_in_share_seconds(timing) == expected
+
+
+def _queue_item(media_type: MediaType, tail_overlap: TailOverlap | None = None) -> QueueItem:
+    """
+    Return a queue item with its stream details resolved.
+
+    :param media_type: The type of the item.
+    :param tail_overlap: The overlap its tail declares into the next item, if any.
+    """
+    item = QueueItem(queue_id="queue-1", queue_item_id="item-1", name="Item", duration=180)
+    item.streamdetails = StreamDetails(
+        provider="local--1",
+        item_id="1",
+        audio_format=AudioFormat(content_type=ContentType.FLAC),
+        media_type=media_type,
+        tail_overlap=tail_overlap,
+    )
+    return item
+
+
+@pytest.mark.parametrize("queue_mode", list(CrossfadeMode))
+def test_tail_crossfade_mode_of_a_track(queue_mode: CrossfadeMode) -> None:
+    """The end of a track mixes into the next item as the queue is set."""
+    assert tail_crossfade_mode(queue_mode, _queue_item(MediaType.TRACK)) == queue_mode
+
+
+@pytest.mark.parametrize("media_type", [MediaType.RADIO, MediaType.PODCAST_EPISODE])
+@pytest.mark.parametrize("queue_mode", list(CrossfadeMode))
+def test_tail_crossfade_mode_of_an_item_that_is_not_a_track(
+    queue_mode: CrossfadeMode, media_type: MediaType
+) -> None:
+    """The end of an item that is not a track is not mixed, whatever the queue's setting."""
+    assert tail_crossfade_mode(queue_mode, _queue_item(media_type)) == CrossfadeMode.DISABLED
+
+
+@pytest.mark.parametrize("media_type", [MediaType.TRACK, MediaType.PODCAST_EPISODE])
+@pytest.mark.parametrize("queue_mode", list(CrossfadeMode))
+def test_tail_crossfade_mode_of_a_declared_overlap(
+    queue_mode: CrossfadeMode, media_type: MediaType
+) -> None:
+    """A declared overlap plays over the next item, whatever the item and the queue's setting."""
+    overlap = TailOverlap(duration=5, next_queue_item_id="item-2")
+
+    assert tail_crossfade_mode(queue_mode, _queue_item(media_type, overlap)) == (
+        CrossfadeMode.VOICE_OVER
+    )
 
 
 def _second(index: int) -> bytes:

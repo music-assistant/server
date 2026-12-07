@@ -6,10 +6,7 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING
 
-import numpy as np
 import pytest
-from music_assistant_models.enums import ContentType
-from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.controllers.streams import live_hls_stream
 from music_assistant.controllers.streams.hls_stream import (
@@ -21,27 +18,23 @@ from music_assistant.controllers.streams.live_hls_stream import (
     LIVE_SEGMENT_SECONDS,
     LiveHlsStream,
 )
-from music_assistant.helpers.ffmpeg import check_ffmpeg_version, get_ffmpeg_stream
+from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
+from tests.controllers.streams.route_rig import (
+    FLAC_16,
+    PCM_16,
+    ManualMonotonicTime,
+    always_connected,
+    make_simple_tone,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
-PCM_16 = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16)
-FLAC_16 = AudioFormat(content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16)
+pytestmark = pytest.mark.usefixtures("ffmpeg_version_checked")
+
 LOGGER = logging.getLogger("test.live_hls")
 # the encodes made for these tests, by their length
 _ENCODES: dict[float, bytes] = {}
-
-
-def _tone(seconds: float) -> bytes:
-    """
-    Make 16 bit stereo audio at 44.1 kHz that differs from one moment to the next.
-
-    :param seconds: Length of the audio.
-    """
-    time = np.arange(round(seconds * 44100)) / 44100
-    signal = 0.3 * np.sin(2 * np.pi * 440 * time) + 0.1 * np.sin(2 * np.pi * 3001 * time)
-    return (np.stack([signal, signal[::-1]], axis=1) * 32767).astype("<i2").tobytes()
 
 
 async def _encoded(seconds: float) -> bytes:
@@ -53,7 +46,7 @@ async def _encoded(seconds: float) -> bytes:
     if seconds not in _ENCODES:
 
         async def _pcm() -> AsyncGenerator[bytes]:
-            yield _tone(seconds)
+            yield make_simple_tone(seconds)
 
         _ENCODES[seconds] = b"".join(
             [
@@ -97,11 +90,6 @@ class _Encode:
                     await self.go_on.wait()
         finally:
             self.closed = True
-
-
-def _connected() -> bool:
-    """Report a player that stays."""
-    return True
 
 
 def _gone() -> bool:
@@ -148,12 +136,6 @@ def _reference_playlist(durations: list[float], window: bool, ended: bool) -> st
     return "\n".join(lines) + "\n"
 
 
-@pytest.fixture(autouse=True)
-async def _ffmpeg() -> None:
-    """Check ffmpeg before an encode is started."""
-    await check_ffmpeg_version()
-
-
 async def test_the_first_playlist_lists_the_first_segment_once_it_is_cut() -> None:
     """A player only ever gets a segment whose audio exists."""
     data = await _encoded(25)
@@ -161,7 +143,7 @@ async def test_the_first_playlist_lists_the_first_segment_once_it_is_cut() -> No
     live = LiveHlsStream(44100, 3, lambda: True, LOGGER)
     live.start(encode.run())
 
-    playlist = asyncio.create_task(live.playlist(_connected))
+    playlist = asyncio.create_task(live.playlist(always_connected))
     await _settle()
     assert not playlist.done()
     encode.go_on.set()
@@ -180,7 +162,7 @@ async def test_the_first_playlist_lists_the_first_segment_once_it_is_cut() -> No
     assert "#EXT-X-ENDLIST" not in lines
     splitter = Mp4Splitter()
     splitter.feed(data)
-    assert await live.init_segment(_connected) == bytes(splitter.init)
+    assert await live.init_segment(always_connected) == bytes(splitter.init)
     await _close(live)
 
 
@@ -193,10 +175,10 @@ async def test_the_encode_waits_for_its_player(head_start: float, cut_at_once: i
 
     await _settle()
     assert len(live._durations) == cut_at_once
-    assert await live.segment(0, _connected) is not None
+    assert await live.segment(0, always_connected) is not None
     await _settle()
     assert len(live._durations) == cut_at_once + 1
-    assert await live.segment(1, _connected) is not None
+    assert await live.segment(1, always_connected) is not None
     await _settle()
     assert len(live._durations) == cut_at_once + 2
     assert not live.ended
@@ -211,13 +193,13 @@ async def test_a_paused_player_resumes_in_the_segments_kept_for_it() -> None:
     await _settle()
 
     for index in range(13):
-        assert await live.segment(index, _connected) is not None
+        assert await live.segment(index, always_connected) is not None
         await _settle()
 
     # the segments of 30 seconds before the newest one asked for
-    assert await live.segment(1, _connected) is None
-    assert await live.segment(2, _connected) is not None
-    assert await live.segment(5, _connected) is not None
+    assert await live.segment(1, always_connected) is None
+    assert await live.segment(2, always_connected) is not None
+    assert await live.segment(5, always_connected) is not None
     await _close(live)
 
 
@@ -228,14 +210,14 @@ async def test_the_playlist_of_a_window_lists_its_last_minute() -> None:
     live.start(_Encode(await _encoded(75.5)).run())
     await _settle()
 
-    lines = (await live.playlist(_connected)).splitlines()
+    lines = (await live.playlist(always_connected)).splitlines()
 
     assert len(live._durations) == 26
     assert "#EXT-X-MEDIA-SEQUENCE:6" in lines
     assert "#EXT-X-PLAYLIST-TYPE:EVENT" not in lines
     assert [line for line in lines if line.endswith(".m4s")] == [f"{i}.m4s" for i in range(6, 26)]
-    assert await live.segment(5, _connected) is None
-    assert await live.segment(6, _connected) is not None
+    assert await live.segment(5, always_connected) is None
+    assert await live.segment(6, always_connected) is not None
     await _close(live)
 
 
@@ -244,18 +226,18 @@ async def test_the_end_of_the_encode_ends_the_playlist() -> None:
     live = LiveHlsStream(44100, 3, lambda: True, LOGGER)
     live.start(_Encode(await _encoded(5.37)).run())
     await _settle()
-    assert await live.segment(0, _connected) is not None
+    assert await live.segment(0, always_connected) is not None
     await _settle()
     # the encode reads on to its end once the player asked for its last segment
     ended_before_the_last_ask = live.ended
-    assert await live.segment(1, _connected) is not None
+    assert await live.segment(1, always_connected) is not None
     await _settle()
 
     assert not ended_before_the_last_ask
     assert live.ended
     assert not live.in_use
     played_out_before_the_end_was_listed = live.played_out
-    lines = (await live.playlist(_connected)).splitlines()
+    lines = (await live.playlist(always_connected)).splitlines()
     assert lines[-5:] == [
         "#EXTINF:3.000000,",
         "0.m4s",
@@ -266,7 +248,7 @@ async def test_the_end_of_the_encode_ends_the_playlist() -> None:
     assert not played_out_before_the_end_was_listed
     assert live.played_out
     # the player plays out what it holds
-    assert await live.segment(1, _connected) is not None
+    assert await live.segment(1, always_connected) is not None
     await _close(live)
 
 
@@ -297,8 +279,8 @@ async def test_a_segment_that_is_being_cut_is_waited_for() -> None:
     live.start(encode.run())
     await _settle()
 
-    assert await live.segment(3, _connected) is None
-    request = asyncio.create_task(live.segment(1, _connected))
+    assert await live.segment(3, always_connected) is None
+    request = asyncio.create_task(live.segment(1, always_connected))
     await _settle()
     assert not request.done()
     encode.go_on.set()
@@ -315,9 +297,9 @@ async def test_a_player_that_holds_every_listed_segment_waits_for_the_next_one()
     await _settle()
 
     # a player that did not ask for every listed segment yet gets the playlist at once
-    assert (await live.playlist(_connected)).endswith("\n0.m4s\n")
-    assert await live.segment(0, _connected) is not None
-    reload = asyncio.create_task(live.playlist(_connected))
+    assert (await live.playlist(always_connected)).endswith("\n0.m4s\n")
+    assert await live.segment(0, always_connected) is not None
+    reload = asyncio.create_task(live.playlist(always_connected))
     await _settle()
     assert not reload.done()
     encode.go_on.set()
@@ -335,7 +317,7 @@ async def test_a_stream_that_is_no_longer_wanted_ends() -> None:
     await _settle()
 
     wanted = False
-    assert await live.segment(0, _connected) is not None
+    assert await live.segment(0, always_connected) is not None
     await _settle()
 
     assert encode.closed
@@ -359,6 +341,27 @@ async def test_a_stream_nobody_asks_for_goes(monkeypatch: pytest.MonkeyPatch) ->
     assert live._segments == {}
 
 
+@pytest.mark.parametrize(("idle_seconds", "ends"), [(29, False), (30, True)])
+async def test_a_stream_ends_once_nobody_asked_for_it_for_its_own_idle_timeout(
+    monkeypatch: pytest.MonkeyPatch, idle_seconds: int, ends: bool
+) -> None:
+    """The stream of a live source runs with its source, and ends at its next audio once idle."""
+    clock = ManualMonotonicTime()
+    monkeypatch.setattr(live_hls_stream, "time", clock)
+    encode = _Encode(await _encoded(35), hold_after=1)
+    live = LiveHlsStream(44100, 3, lambda: True, LOGGER, window=True, idle_timeout=30)
+    live.start(encode.run())
+    await _settle()
+
+    clock.now += idle_seconds
+    encode.go_on.set()
+    await _settle()
+
+    assert live.wanted() is not ends
+    assert bool(live._segments) is not ends
+    await _close(live)
+
+
 async def test_closing_the_stream_ends_its_encode() -> None:
     """A stream that is released ends its encode at once, also one that waits for audio."""
     encode = _Encode(await _encoded(35), hold_after=1)
@@ -369,7 +372,7 @@ async def test_closing_the_stream_ends_its_encode() -> None:
     await _close(live)
 
     assert encode.closed
-    assert await live.segment(0, _connected) is None
+    assert await live.segment(0, always_connected) is None
 
 
 async def test_an_encode_that_fails_ends_the_stream(caplog: pytest.LogCaptureFixture) -> None:
@@ -387,6 +390,6 @@ async def test_an_encode_that_fails_ends_the_stream(caplog: pytest.LogCaptureFix
         await _settle()
 
     assert live.ended
-    assert (await live.playlist(_connected)).endswith("#EXT-X-ENDLIST\n")
+    assert (await live.playlist(always_connected)).endswith("#EXT-X-ENDLIST\n")
     assert "The encode of a live HLS stream failed" in caplog.text
     await _close(live)

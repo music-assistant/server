@@ -259,7 +259,8 @@ class FileStream:
         :param pcm_format: PCM format the audio is read in.
         :param output_format: Format of the file.
         :param frames: Length of the audio the file declares, in frames.
-        :param head_start: Seconds of audio the file may send ahead of playback.
+        :param head_start: Seconds of audio the file may send ahead at its first request, the
+            start of its allowance (see `ALLOWANCE_RATE`).
         """
         self.pcm_format = pcm_format
         self.output_format = output_format

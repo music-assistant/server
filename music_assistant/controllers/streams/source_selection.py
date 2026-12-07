@@ -15,6 +15,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 from weakref import WeakValueDictionary
 
+import aiohttp
 from music_assistant_models.enums import ContentType, MediaType, ProviderType
 from music_assistant_models.errors import (
     AudioError,
@@ -25,7 +26,10 @@ from music_assistant_models.errors import (
 )
 from music_assistant_models.media_items import Album, Track
 
-from music_assistant.controllers.music.helpers import copy_search_providers
+from music_assistant.controllers.music.helpers import (
+    copy_search_providers,
+    provider_mappings_from_urls,
+)
 from music_assistant.controllers.streams.constants import (
     CACHE_CATEGORY_NO_TRACK_MATCH,
     CACHE_PROVIDER,
@@ -39,8 +43,10 @@ from music_assistant.controllers.streams.stream_sources import (
     rank_provider_mappings,
     rank_stream_sources,
 )
+from music_assistant.helpers.compare import compare_track
 from music_assistant.helpers.throttle_retry import RequestPriority, request_priority
-from music_assistant.models.music_provider import MusicProvider
+from music_assistant.models.music_provider import PROVIDER_FETCH_ERRORS, MusicProvider
+from music_assistant.providers.musicbrainz.provider import relation_urls
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -58,6 +64,7 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.media_capabilities import AudioStreamMixin
     from music_assistant.models.provider import Provider
+    from music_assistant.providers.musicbrainz import MusicbrainzProvider
 
 
 class SourceSelection:
@@ -333,19 +340,30 @@ class SourceSelection:
         try:
             # one time budget for the whole search, whatever the number of providers
             async with asyncio.timeout(remaining):
+                # only a track without a playable copy can spare the time the aggregate takes,
+                # and at most half of the budget, so the search keeps time of its own
+                linked = (
+                    await self._musicbrainz_linked_tracks(media_item, remaining / 2)
+                    if no_playable_copy
+                    else {}
+                )
                 for provider in candidates:
-                    if await self._had_no_match(media_item, provider):
-                        continue
-                    # one failing provider must not end the search on the others
-                    try:
-                        found = await self.mass.music.tracks.match_provider(
-                            media_item, provider, strict=True, ref_albums=ref_albums
-                        )
-                    except Exception as err:  # noqa: BLE001 - one failing provider must not end the search
-                        self.logger.debug("Searching a match on %s failed: %s", provider.name, err)
-                        continue
+                    found = await self._linked_copy(media_item, provider, linked, ref_albums)
                     if not found:
-                        self._remember_no_match(media_item, provider)
+                        if await self._had_no_match(media_item, provider):
+                            continue
+                        # one failing provider must not end the search on the others
+                        try:
+                            found = await self.mass.music.tracks.match_provider(
+                                media_item, provider, strict=True, ref_albums=ref_albums
+                            )
+                        except Exception as err:  # noqa: BLE001 - one failing provider must not end the search
+                            self.logger.debug(
+                                "Searching a match on %s failed: %s", provider.name, err
+                            )
+                            continue
+                        if not found:
+                            self._remember_no_match(media_item, provider)
                     matches += found
                     if found and (
                         min_tier is None
@@ -582,6 +600,81 @@ class SourceSelection:
         return copy_search_providers(
             providers, MediaType.TRACK, track.provider_mappings, allowed, preferred
         )
+
+    async def _musicbrainz_linked_tracks(self, track: Track, timeout: float) -> dict[str, str]:
+        """
+        Return the tracks MusicBrainz links a track's recording to, from the aggregate only.
+
+        Only the provider proxy's aggregate and MA's own cache are read, so this adds no
+        MusicBrainz request to the wait for the playback.
+
+        :param track: The track to find copies of.
+        :param timeout: The longest the lookup may take, in seconds.
+        :return: The item id of the linked track per provider domain.
+        """
+        if (
+            not self.mass.provider_proxy.active
+            or not self.mass.metadata.link_providers_via_musicbrainz
+            or not (
+                musicbrainz := cast(
+                    "MusicbrainzProvider | None", self.mass.get_provider("musicbrainz")
+                )
+            )
+        ):
+            return {}
+        try:
+            async with asyncio.timeout(timeout):
+                recording = await musicbrainz.resolve_recording(track, aggregate_only=True)
+        except (MusicAssistantError, aiohttp.ClientError, TimeoutError) as err:
+            self.logger.debug("Track %s not linked through MusicBrainz: %s", track.name, err)
+            return {}
+        if recording is None:
+            return {}
+        mappings = await provider_mappings_from_urls(
+            self.mass, relation_urls(recording.relations), MediaType.TRACK, exclude_domains=set()
+        )
+        return {mapping.provider_domain: mapping.item_id for mapping in mappings}
+
+    async def _linked_copy(
+        self,
+        track: Track,
+        provider: MusicProvider,
+        linked: dict[str, str],
+        ref_albums: list[Album],
+    ) -> list[ProviderMapping]:
+        """
+        Return the copy on the provider MusicBrainz links the track to, when it is the track.
+
+        :param track: The track to find a copy of.
+        :param provider: The provider to fetch the copy from.
+        :param linked: The item id of the linked track per provider domain.
+        :param ref_albums: The track's albums, for the comparison.
+        :return: The copy's mappings, or none when it is not linked, not fetched or not the track.
+        """
+        if not (item_id := linked.get(provider.domain)):
+            return []
+        try:
+            provider_track = await self.mass.music.tracks.get_provider_item(
+                item_id, provider.instance_id, allow_fallback=False, strict_provider_instance=True
+            )
+        except PROVIDER_FETCH_ERRORS as err:
+            self.logger.debug(
+                "Linked track %s on %s not fetched: %s", track.name, provider.name, err
+            )
+            return []
+        if not provider_track.available or not compare_track(
+            track, provider_track, strict=True, track_albums=ref_albums
+        ):
+            self.logger.debug(
+                "Linked track %s on %s through MusicBrainz is not the track",
+                track.name,
+                provider.name,
+            )
+            return []
+        self.logger.debug(
+            "Linked track %s on %s through MusicBrainz is the track", track.name, provider.name
+        )
+        return list(provider_track.provider_mappings)
 
     async def _had_no_match(self, track: Track, provider: MusicProvider) -> bool:
         """

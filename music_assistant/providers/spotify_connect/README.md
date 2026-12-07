@@ -52,9 +52,12 @@ as `BackendEvent`s through a single async callback and answers `get_stream_sourc
   the daemon's own connected player). When that player is not available (and no power
   control wakes it), the Spotify session is released instead, so the app does not show
   playback on a silent speaker.
-- **Taking playback back**: when the user moved the active device away in the Spotify app
-  and presses play in MA, the last seen context is (re)started on this device — the
-  backend's `play()` contract includes claiming active device status.
+- **Taking playback back**: when the session is on another device (moved away in the
+  Spotify app, or on the Connect device of another player) and the user presses play or
+  selects this source in MA, the last seen context is played on this device — the
+  backend's `play()` contract includes claiming active device status. Whether the track
+  continues at its position is up to the backend (Soloist does, at the position Spotify holds
+  for the session).
 - **Stream teardown → release**: stopping the MA player or clearing the queue releases
   the Spotify session (`deactivate`), so the Spotify app drops the device as its
   playback target instead of staying tethered to it.
@@ -62,6 +65,14 @@ as `BackendEvent`s through a single async callback and answers `get_stream_sourc
   app, the active MA player is stopped (bounded, so a slow player cannot wedge it).
 - **Live metadata**: title/artist/album/artwork/position are pushed into the active queue
   item's `StreamDetails.stream_metadata` — the same channel ICY radio metadata uses.
+- **Seek re-sync**: a seek in the Spotify app (a reported position more than 2 s from
+  where the live metadata's position says playback is) asks the player to drop the audio
+  it already queued (`resync_live_source()`), so what is heard follows Spotify's
+  position; AirPlay supports it (for a sync group, its leader re-syncs), other players
+  ignore it. A seek made while paused needs none (the resume plays a new stream from
+  Spotify's position), and a start is never re-synced, so a track plays from its start. A
+  position reported right after one reported while buffering is no seek: Soloist reports
+  a new track at 0 while buffering, and with crossfade on it then plays seconds in.
 - **Volume dedupe/grace**: Spotify-side volume events are de-duplicated and ignored briefly
   after a session becomes active, so the player's own volume wins on (re)connect.
 

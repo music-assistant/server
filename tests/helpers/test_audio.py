@@ -26,7 +26,7 @@ from music_assistant.helpers.audio import (
     store_measured_duration,
 )
 from music_assistant.helpers.ffmpeg import DEFAULT_MP3_BIT_RATE
-from tests.common import MockProvider, attach_mock, mock_player_mass
+from tests.common import MockProvider, attach_mock, mock_player_mass, virtual_loop_clock
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -161,15 +161,15 @@ async def test_realtime_pcm_pacer_grants_bounded_initial_burst() -> None:
             yield b"\x00" * 1600  # 0.1s of audio per chunk, produced instantly
 
     loop = asyncio.get_running_loop()
-    start = loop.time()
-    async for _ in realtime_pcm_pacer(_instant_producer(), pcm_format):
-        pass
-    elapsed = loop.time() - start
+    with virtual_loop_clock():
+        start = loop.time()
+        async for _ in realtime_pcm_pacer(_instant_producer(), pcm_format):
+            pass
+        elapsed = loop.time() - start
 
-    # 1.0s of audio with a 0.5s burst allowance should take ~0.5s: clearly less
-    # than realtime (burst granted) but still paced (not instant). Bounds are
-    # deliberately wide to stay robust on loaded CI runners.
-    assert 0.3 < elapsed < 0.9
+    # 1.0s of audio with a 0.5s burst allowance takes 0.5s: less than realtime
+    # (burst granted) but still paced (not instant)
+    assert elapsed == pytest.approx(0.5)
 
 
 @pytest.mark.parametrize("content_type", [ContentType.PCM_S16LE, ContentType.MP3])

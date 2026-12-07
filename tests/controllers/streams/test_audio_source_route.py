@@ -9,15 +9,16 @@ same holds for the direct-PCM consumers, which never reach the route at all.
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncGenerator
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from aiohttp import web
 from music_assistant_models.enums import ContentType, MediaType
-from music_assistant_models.errors import AudioError
+from music_assistant_models.errors import AudioError, MediaNotFoundError
 from music_assistant_models.media_items import AudioFormat, AudioSource
 
 from music_assistant.controllers.players.audio_sources import (
@@ -130,6 +131,30 @@ def _request(*, session_id: str, source_player_id: str = OWNER_ID) -> Any:
         version=SimpleNamespace(major=1, minor=1),
         headers={},
     )
+
+
+def _assert_selected_and_released_per_request(
+    provider: MagicMock, session: AudioSourceSession, player_id: str, requests: int
+) -> None:
+    """
+    Assert that each request selected the source with a fresh token and released it with it.
+
+    :param provider: The plugin of the source.
+    :param session: The session of the source, playing on its owner.
+    :param player_id: The player id each selection tells the plugin.
+    :param requests: How many requests ran, one after the other.
+    """
+    tokens = [selected.args[3] for selected in provider.on_source_selected.await_args_list]
+    assert len(tokens) == len(set(tokens)) == requests
+    assert all(re.fullmatch("[0-9a-f]{32}", token) for token in tokens)
+    assert provider.on_source_selected.await_args_list == [
+        call(session.source_id, player_id, OWNER_ID, token) for token in tokens
+    ]
+    # the release names the owner and the token of its own selection, so the plugin can
+    # tell it from the release of a request that has superseded it
+    assert provider.on_source_unselected.await_args_list == [
+        call(session.source_id, OWNER_ID, token) for token in tokens
+    ]
 
 
 def test_the_url_resolves_to_the_session_it_names() -> None:
@@ -480,6 +505,52 @@ async def test_a_plugin_refusing_a_pcm_consumer_is_logged_once_as_a_refusal() ->
     [("pcm", AudioSourceRefusedError), ("http", web.HTTPNotFound)],
     ids=["pcm", "http"],
 )
+async def test_a_source_its_plugin_reports_gone_is_refused_and_released(
+    consumer: str, refusal: type[Exception]
+) -> None:
+    """
+    A source that is not there is refused, logged once, and taken off the player.
+
+    A renderer drops a 404, where it would retry a server error as transient.
+    """
+    session = _session()
+    ctrl, provider, _player, _store = _controller(session)
+    gone = MediaNotFoundError("source is not connected")
+    provider.on_source_selected = AsyncMock(side_effect=gone)
+
+    if consumer == "pcm":
+        media = PlayerMedia(
+            uri="x://audio_source/main",
+            media_type=MediaType.AUDIO_SOURCE,
+            source_id=OWNER_ID,
+            queue_session_id=session.playback_session_id,
+        )
+        refused = ctrl.open_audio_source_stream(media, CONSUMER_ID)
+    else:
+        refused = ctrl.serve_audio_source_stream(_request(session_id=session.playback_session_id))
+
+    with pytest.raises(refusal):
+        await refused
+
+    ctrl.logger.info.assert_called_once_with(
+        "AudioSource %s is not available for player %s: %s", session.source_id, CONSUMER_ID, gone
+    )
+    _assert_selected_and_released_per_request(
+        provider, session, OWNER_ID if consumer == "http" else CONSUMER_ID, 1
+    )
+    ctrl.mass.players.deselect_source.assert_awaited_once_with(
+        OWNER_ID,
+        provider_instance_id=session.provider_instance_id,
+        source_id=session.source_id,
+        playback_session_id=session.playback_session_id,
+    )
+
+
+@pytest.mark.parametrize(
+    ("consumer", "refusal"),
+    [("pcm", AudioSourceRefusedError), ("http", web.HTTPNotFound)],
+    ids=["pcm", "http"],
+)
 @pytest.mark.usefixtures("virtual_clock")
 async def test_a_refusal_reaches_the_consumer_before_the_source_is_released(
     consumer: str, refusal: type[Exception]
@@ -693,3 +764,162 @@ async def test_an_opened_source_that_never_streams_is_released_once() -> None:
         source_id=session.source_id,
         playback_session_id=session.playback_session_id,
     )
+
+
+async def test_every_http_request_selects_the_source_for_its_owner_with_a_new_token() -> None:
+    """
+    The route tells the plugin the owner as both the player and the owner, never the url's.
+
+    A plugin stores the player id to stop or re-target the player later, and the url's
+    player can be a protocol bridge whose id is gone by then.
+    """
+    session = _session()
+    session.streamdetails = MagicMock()
+    ctrl, provider, _player, _store = _controller(session)
+
+    async def audio() -> AsyncGenerator[bytes]:
+        yield b"audio"
+
+    ctrl._prepare_audio_source_stream = AsyncMock(
+        side_effect=lambda **_kwargs: (MagicMock(write=AsyncMock()), audio())
+    )
+
+    for _ in range(2):
+        await ctrl.serve_audio_source_stream(_request(session_id=session.playback_session_id))
+
+    _assert_selected_and_released_per_request(provider, session, OWNER_ID, requests=2)
+
+
+async def test_every_pcm_open_selects_the_source_for_its_consumer_with_a_new_token() -> None:
+    """
+    A raw PCM consumer is told to the plugin as the player, next to the owner.
+
+    Unlike the route, which names the owner for both, the opener passes the protocol the
+    audio goes to as the player.
+    """
+    session = _session()
+    session.streamdetails = MagicMock()
+    ctrl, provider, _player, _store = _controller(session)
+    media = PlayerMedia(
+        uri="x://audio_source/main",
+        media_type=MediaType.AUDIO_SOURCE,
+        source_id=OWNER_ID,
+        queue_session_id=session.playback_session_id,
+    )
+
+    for _ in range(2):
+        source_stream = await ctrl.open_audio_source_stream(media, CONSUMER_ID)
+        assert source_stream is not None
+        await source_stream.aclose()
+
+    _assert_selected_and_released_per_request(provider, session, CONSUMER_ID, requests=2)
+
+
+def _serve_silent_source(
+    ctrl: Any, provider: MagicMock, session: AudioSourceSession
+) -> tuple[Any, list[str]]:
+    """
+    Answer a request for ``session`` with a source that never yields audio.
+
+    :param ctrl: The streams controller.
+    :param provider: The plugin of the source.
+    :param session: The session of the source, playing on its owner.
+    :return: The request, with a player that holds its connection, and the teardown steps
+        in the order they ran.
+    """
+    teardown: list[str] = []
+
+    async def silent_source() -> AsyncGenerator[bytes]:
+        try:
+            await asyncio.Event().wait()
+            yield b"never"
+        except asyncio.CancelledError:
+            teardown.append("read cancelled")
+            raise
+        finally:
+            teardown.append("source closed")
+
+    ctrl._prepare_audio_source_stream = AsyncMock(
+        side_effect=lambda **_kwargs: (MagicMock(write=AsyncMock()), silent_source())
+    )
+    provider.on_source_unselected = AsyncMock(
+        side_effect=lambda *_args: teardown.append("source released")
+    )
+    request = _request(session_id=session.playback_session_id)
+    request.transport = MagicMock(is_closing=MagicMock(return_value=False))
+    return request, teardown
+
+
+@pytest.mark.usefixtures("virtual_clock")
+async def test_a_stream_without_audio_ends_once_the_player_hangs_up() -> None:
+    """A source that stays silent (a named pipe without audio) still ends with its player."""
+    session = _session()
+    session.streamdetails = MagicMock()
+    ctrl, provider, _player, _store = _controller(session)
+    request, teardown = _serve_silent_source(ctrl, provider, session)
+    loop = asyncio.get_running_loop()
+    hang_up_at = loop.time() + 5
+    loop.call_at(hang_up_at, lambda: request.transport.is_closing.configure_mock(return_value=True))
+
+    await asyncio.wait_for(ctrl.serve_audio_source_stream(request), 30)
+
+    assert hang_up_at <= loop.time() <= hang_up_at + 1.5
+    assert teardown == ["read cancelled", "source closed", "source released"]
+    provider.on_source_unselected.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("virtual_clock")
+async def test_a_stream_without_audio_ends_once_a_newer_request_takes_the_source() -> None:
+    """A newer selection of the source ends the silent stream of the request it replaced."""
+    session = _session()
+    session.streamdetails = MagicMock()
+    ctrl, provider, _player, store = _controller(session)
+    request, teardown = _serve_silent_source(ctrl, provider, session)
+    loop = asyncio.get_running_loop()
+    take_over_at = loop.time() + 5
+    loop.call_at(take_over_at, lambda: store._source_sessions.update({OWNER_ID: _session()}))
+
+    await asyncio.wait_for(ctrl.serve_audio_source_stream(request), 30)
+
+    assert take_over_at <= loop.time() <= take_over_at + 1.5
+    ctrl.logger.debug.assert_any_call(
+        "Ending stream for %s: a newer request took the source over", session.source.name
+    )
+    assert teardown == ["read cancelled", "source closed", "source released"]
+
+
+async def test_a_stream_whose_encode_fails_is_closed_and_releases_the_source() -> None:
+    """The failure is logged once and the connection closed, before the source is released."""
+    session = _session()
+    session.streamdetails = MagicMock()
+    ctrl, provider, player, _store = _controller(session)
+    player.display_name = "Kitchen"
+    teardown: list[str] = []
+    response = MagicMock(write=AsyncMock())
+    response.force_close = MagicMock(side_effect=lambda: teardown.append("response closed"))
+
+    async def failing_encode() -> AsyncGenerator[bytes]:
+        try:
+            yield b"audio"
+            raise AudioError("Error while feeding audio to FFmpeg") from AudioError(
+                "encoder exited"
+            )
+        finally:
+            teardown.append("encode closed")
+
+    ctrl._prepare_audio_source_stream = AsyncMock(
+        side_effect=lambda **_kwargs: (response, failing_encode())
+    )
+    provider.on_source_unselected = AsyncMock(
+        side_effect=lambda *_args: teardown.append("source released")
+    )
+
+    resp = await ctrl.serve_audio_source_stream(_request(session_id=session.playback_session_id))
+
+    assert resp is response
+    response.write.assert_awaited_once_with(b"audio")
+    ctrl.logger.error.assert_called_once()
+    assert ctrl.logger.error.call_args.args[1:3] == (session.source.name, "Kitchen")
+    assert str(ctrl.logger.error.call_args.args[3]) == "encoder exited"
+    assert teardown == ["encode closed", "response closed", "source released"]
+    assert ctrl._active_output_streams == 0

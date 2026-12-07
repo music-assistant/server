@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from music_assistant_models.config_entries import PlayerConfig
 from music_assistant_models.enums import PlaybackState, PlayerFeature, PlayerType, ProtocolRole
+from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.constants import (
@@ -498,3 +499,75 @@ class TestCmdStopWithPinnedProtocol:
         audio.stop.assert_awaited_once()
         native.stop.assert_not_awaited()
         controller.schedule_active_output_protocol_clear.assert_called_once_with(player)
+
+
+class TestCmdStopEndsLiveSourceStreams:
+    """Every stop of a player ends the live HLS streams of its source, once the device stopped."""
+
+    @pytest.mark.parametrize("power_off", [False, True])
+    async def test_playing_stop_ends_them_after_the_device_stopped(
+        self, mock_mass: MagicMock, controller: PlayerController, power_off: bool
+    ) -> None:
+        """A stop ends the streams after the device was stopped or powered off."""
+        player, _native, audio = _make_player_with_protocol(
+            mock_mass, controller, PlaybackState.PLAYING
+        )
+        calls: list[str] = []
+        audio.stop = AsyncMock(side_effect=lambda: calls.append("stop"))  # type: ignore[method-assign]
+        audio.power = AsyncMock(side_effect=lambda _powered: calls.append("power"))  # type: ignore[method-assign]
+        if power_off:
+            audio._attr_supported_features.add(PlayerFeature.POWER)
+        release = mock_mass.streams.release_live_source_streams
+        release.side_effect = lambda _player_id: calls.append("release")
+        controller.schedule_active_output_protocol_clear = MagicMock()  # type: ignore[method-assign]
+
+        await controller._handle_cmd_stop(player.player_id)
+
+        assert calls == ["power" if power_off else "stop", "release"]
+        release.assert_called_once_with(player.player_id)
+
+    async def test_idle_stop_ends_them(
+        self, mock_mass: MagicMock, controller: PlayerController
+    ) -> None:
+        """A stop of a player that already reports idle ends the streams too."""
+        player, _native, audio = _make_player_with_protocol(
+            mock_mass, controller, PlaybackState.IDLE
+        )
+        audio.stop = AsyncMock()  # type: ignore[method-assign]
+        controller.schedule_active_output_protocol_clear = MagicMock()  # type: ignore[method-assign]
+
+        await controller._handle_cmd_stop(player.player_id)
+
+        mock_mass.streams.release_live_source_streams.assert_called_once_with(player.player_id)
+
+    async def test_failed_stop_of_the_device_ends_them(
+        self, mock_mass: MagicMock, controller: PlayerController
+    ) -> None:
+        """A stop the device fails still ends the streams, and raises the failure."""
+        player, _native, audio = _make_player_with_protocol(
+            mock_mass, controller, PlaybackState.PLAYING
+        )
+        audio.stop = AsyncMock(side_effect=TimeoutError)  # type: ignore[method-assign]
+
+        with pytest.raises(TimeoutError):
+            await controller._handle_cmd_stop(player.player_id)
+
+        mock_mass.streams.release_live_source_streams.assert_called_once_with(player.player_id)
+
+    async def test_stop_of_a_player_that_can_not_be_reached_ends_them(
+        self, mock_mass: MagicMock, controller: PlayerController
+    ) -> None:
+        """A stop of a player that dropped off the network ends the streams, and raises."""
+        player, native, audio = _make_player_with_protocol(
+            mock_mass, controller, PlaybackState.PLAYING
+        )
+        native._attr_available = False
+        audio._attr_available = False
+        player.refresh_state(signal_event=False)
+        audio.stop = AsyncMock()  # type: ignore[method-assign]
+
+        with pytest.raises(PlayerUnavailableError):
+            await controller._handle_cmd_stop(player.player_id)
+
+        audio.stop.assert_not_awaited()
+        mock_mass.streams.release_live_source_streams.assert_called_once_with(player.player_id)

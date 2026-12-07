@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator, Awaitable
 from typing import TYPE_CHECKING
 
@@ -293,6 +294,7 @@ class YotoProvider(MusicProvider):
         async for episode in self.get_podcast_episodes(card_id):
             if episode.item_id == prov_episode_id:
                 return episode
+            await asyncio.sleep(0)  # yield to eventloop
         raise MediaNotFoundError(f"Episode {prov_episode_id} not found")
 
     async def get_library_radios(self) -> AsyncGenerator[Radio]:

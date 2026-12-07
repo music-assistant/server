@@ -1890,6 +1890,18 @@ also when the clip fails. Downstairs plays all along.
   - `test_announcements.py::test_an_announcement_to_a_member_of_a_fixed_group_leaves_the_group_playing`
   - `test_announcements.py::test_a_member_of_a_fixed_group_returns_to_it_after_an_announcement_that_failed`
 
+### GROUP-76 · A universal group stops for an announcement to the only member that plays it
+
+Downstairs, a universal group of Kitchen and Office with a fixed member list, plays, but Kitchen was
+stopped on the speaker itself, so only Office plays it. Downstairs can not play on without Office:
+an announcement to Office stops Downstairs for the clip, and Downstairs plays again afterwards, on
+Kitchen and Office.
+
+- End-to-end: **possible with** two speakers that do not announce natively, one of them stopped in
+  its own app, and a client that sends an announcement.
+- Proven by:
+  `test_announcements.py::test_a_universal_group_stops_for_an_announcement_to_its_only_member_that_plays`
+
 ### GROUP-35 · A play, a next, a previous or a seek on a group that plays already switches no member on
 
 Downstairs plays on Kitchen and Office: Den's plug refused to switch on when it started, and
@@ -2362,6 +2374,19 @@ Downstairs that already plays keeps its leader when that leader refuses to take 
   - `test_grouping.py::test_a_sync_group_whose_leader_refuses_its_members_forgets_that_leader`
   - `test_grouping.py::test_a_sync_group_whose_leader_refuses_a_member_lets_the_ones_it_took_go`
   - `test_grouping.py::test_a_formed_sync_group_keeps_its_leader_when_it_can_not_take_a_member_back`
+
+### GROUP-75 · A fixed group does not take back a member while its leader plays an input of its own
+
+Downstairs is a sync group with a fixed member list, Kitchen, Office and Den, and plays. Kitchen, a
+soundbar, switches to its TV input, and its device lets Office go: Downstairs leaves Office out
+while Kitchen plays that input. When the user plays Downstairs again, Office joins it. A leader that
+names one of its passive sources while it plays the group's stream, as a WiiM does, still plays
+Downstairs, so Office is taken back.
+
+- End-to-end: **possible with** a Sonos soundbar that leads the group and switches to its TV input.
+- Proven by:
+  - `test_grouping.py::test_a_fixed_group_leaves_out_a_member_while_its_leader_plays_an_input_of_its_own`
+  - `test_grouping.py::test_a_fixed_group_takes_back_a_member_while_its_leader_reports_a_passive_source`
 
 ## Where playback goes
 

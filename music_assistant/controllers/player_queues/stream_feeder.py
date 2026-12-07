@@ -80,9 +80,6 @@ class StreamFeederMixin(_PlayerQueuesBase):
         if next_item is None or next_item.queue_item_id == queue_item_id:
             return None
         queue_data = self._queue_data[queue_id]
-        # AudioSource items are realtime/live and bypass the AudioBuffer
-        if next_item.media_type == MediaType.AUDIO_SOURCE:
-            return None
         # check if buffer already exists and is valid
         if (
             next_item.streamdetails
@@ -490,7 +487,7 @@ class StreamFeederMixin(_PlayerQueuesBase):
         self.mass.streams.audio.clear_crossfade_handover(queue_id)
 
         queue_data = self._queue_data.get(queue_id)
-        self.mass.streams.release_file_streams(
+        self.mass.streams.release_queue_streams(
             queue_id, queue_data.session_id if queue_data else None
         )
         queue_items = queue_data.items if queue_data else []

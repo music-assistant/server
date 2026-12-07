@@ -110,12 +110,14 @@ class FakeProvider:
     def __init__(self) -> None:
         """Initialize."""
         self.requests: list[Seen] = []
+        # the body of every answer
+        self.body: Any = DIRECT_BODY
         self.app = web.Application()
         self.app.router.add_route("*", "/{tail:.*}", self._answer)
 
     async def _answer(self, request: web.Request) -> web.Response:
         self.requests.append(Seen(request.method, request.raw_path, dict(request.headers)))
-        return web.json_response(DIRECT_BODY)
+        return web.json_response(self.body)
 
 
 class ManualClock:

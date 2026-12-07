@@ -16,6 +16,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from music_assistant_models.enums import MediaType
 from music_assistant_models.media_items import (
     ItemMapping,
     MediaItemType,
@@ -269,6 +270,10 @@ class PlayerQueueData:
                 continue
             if cached_without_user:
                 item.userid = state_data.get("userid")
+            if item.media_type == MediaType.AUDIO_SOURCE:
+                # a live source plays when it is selected on a player, never from a queue: one
+                # that a stored queue still holds stays in its place as an unavailable item
+                item.available = False
             items.append(item)
         # keep the wire-facing count consistent with the items actually restored (some may have been
         # skipped above), so refill / "running low" logic reads the right number

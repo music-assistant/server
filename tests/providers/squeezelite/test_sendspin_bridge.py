@@ -11,6 +11,7 @@ output underrun and state updates.
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import math
 import random
@@ -23,6 +24,7 @@ from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
 
+import av
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -241,12 +243,18 @@ def _chunk_24(origin_us: int, first: int, count: int) -> AudioChunk:
     )
 
 
-def _frames_24(pcm: bytes) -> list[int]:
-    """Return the source frame number of every frame of 24-bit stereo PCM, -1 for silence."""
-    assert len(pcm) % 6 == 0
+def _frames_24(pcm: bytes, channels: int = 2) -> list[int]:
+    """
+    Return the source frame number of every frame of 24-bit PCM, -1 for silence.
+
+    :param pcm: The PCM, with the same sample in every channel of a frame.
+    :param channels: The channels of the PCM.
+    """
+    frame_size = 3 * channels
+    assert len(pcm) % frame_size == 0
     frames = []
-    for at in range(0, len(pcm), 6):
-        assert pcm[at : at + 3] == pcm[at + 3 : at + 6]
+    for at in range(0, len(pcm), frame_size):
+        assert pcm[at : at + frame_size] == pcm[at : at + 3] * channels
         frames.append(int.from_bytes(pcm[at : at + 3], "little") - 1)
     return frames
 
@@ -536,7 +544,7 @@ class _BufferedPlayer(_Response):
 class _Rig:
     """A bridge of a player, with everything around it mocked."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0915
         self,
         *,
         sync_adjust: int = 0,
@@ -595,6 +603,11 @@ class _Rig:
         self.output_codec = output_codec
         type(protocol).output_codec = PropertyMock(
             side_effect=lambda: ContentType(self.output_codec)
+        )
+        # the output channels setting of the player
+        self.output_channels = "stereo"
+        mass.streams.audio.get_output_channels.side_effect = lambda _player, _protocol_id: (
+            self.output_channels
         )
         # the Sendspin protocol of the bridge client, which knows no source yet
         self.sendspin_player = mass.players.get_protocol.return_value
@@ -919,6 +932,8 @@ class _Rig:
 async def rig() -> AsyncGenerator[_Rig]:
     """Return a bridge of a player that is not registered with Sendspin yet."""
     rig = _Rig()
+    # the conversion the player offers for an artwork URL; a test may swap in the real one
+    rig.protocol.player_artwork_url = MagicMock(side_effect=lambda url: url)
     yield rig
     await rig.close()
 
@@ -929,6 +944,13 @@ async def flac_rig() -> AsyncGenerator[_Rig]:
     rig = _Rig(output_codec="flac")
     yield rig
     await rig.close()
+
+
+@pytest.fixture
+def pinned_time_of_day() -> Any:
+    """Stop the time of day, by which a playing client and its track count their position on."""
+    with patch("time.time", return_value=time.time()):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -2122,12 +2144,17 @@ async def test_the_stream_request_tells_the_player_the_format(
     assert len(session.preroll) == sample_rate // 4 * session.frame_size
 
 
-async def test_24_bit_audio_reaches_the_player_in_3_bytes_per_sample(rig: _Rig) -> None:
+@pytest.mark.parametrize(("output_channels", "channels"), [("stereo", 2), ("mono", 1)])
+async def test_24_bit_audio_reaches_the_player_in_3_bytes_per_sample(
+    rig: _Rig, output_channels: str, channels: int
+) -> None:
     """Sendspin delivers a 24-bit sample in 32 bits, of which a slimproto player takes 24."""
+    rig.output_channels = output_channels
     await rig.start_hires()
 
     session = await rig.start_playing(frames=4 * 48000, chunk=_chunk_24)
 
+    assert session.frame_size == 3 * channels
     # on the timeline as any stream: its first frame a lead-in after its start
     assert session.start_us == rig.origin_us - LEAD_IN_US
     assert session.loop is not None
@@ -2135,14 +2162,18 @@ async def test_24_bit_audio_reaches_the_player_in_3_bytes_per_sample(rig: _Rig) 
     # the lead-in of 1.45 seconds in frames of this stream, less the preroll, and then the
     # lead of a second and a half ahead of the 300 ms it played
     lead = rig.align(session) + rig.drain(session)
-    assert _frames_24(lead) == [-1] * (69600 - 12000) + list(range(14400 + 72000 - 69600))
+    assert _frames_24(lead, channels) == [-1] * (69600 - 12000) + list(range(14400 + 72000 - 69600))
     # and a second more for every second that it plays
     rig.clock.advance_us(1_000_000)
-    assert _frames_24(rig.drain(session)) == list(range(16800, 64800))
+    assert _frames_24(rig.drain(session), channels) == list(range(16800, 64800))
 
 
-async def test_corrections_are_frames_of_the_format_of_the_stream(rig: _Rig) -> None:
+@pytest.mark.parametrize("output_channels", ["stereo", "mono"])
+async def test_corrections_are_frames_of_the_format_of_the_stream(
+    rig: _Rig, output_channels: str
+) -> None:
     """The sync loop counts in frames of the stream: a start error is that many of them."""
+    rig.output_channels = output_channels
     await rig.start_hires()
     session = await rig.start_playing(frames=4 * 48000, chunk=_chunk_24)
     rig.clock.advance_us(session.start_us - rig.now_us + 1_000_000)
@@ -2151,7 +2182,7 @@ async def test_corrections_are_frames_of_the_format_of_the_stream(rig: _Rig) -> 
 
     assert session.loop is not None
     assert session.loop.start_error_ms == pytest.approx(49.5)
-    session.loop.process(bytes(48000 * 6))
+    session.loop.process(bytes(48000 * session.frame_size))
     assert session.loop.frames_consumed - session.loop.frames_sent == round(49.5 * 48)
     assert session.loop.frames_sent == 12000 + 48000 - round(49.5 * 48)
 
@@ -2261,6 +2292,79 @@ async def test_another_format_before_the_first_audio_starts_the_stream_again(rig
     assert rig.client.play_url.await_args.kwargs["mime_type"] == (
         "audio/pcm;rate=44100;bitrate=24;channels=2"
     )
+
+
+@pytest.mark.parametrize(
+    ("output_channels", "channels"),
+    [("stereo", 2), ("mono", 1), ("left", 1), ("right", 1)],
+)
+async def test_a_player_set_to_one_channel_is_sent_one(
+    rig: _Rig, output_channels: str, channels: int
+) -> None:
+    """A player set to play mono, its left or its right channel gets a stream of one channel."""
+    rig.output_channels = output_channels
+    await rig.bridge.start()
+
+    session = await rig.start_stream()
+
+    assert session.audio_format.channels == channels
+    assert rig.client.play_url.await_args.kwargs["mime_type"] == (
+        f"audio/pcm;rate=44100;bitrate=16;channels={channels}"
+    )
+    rig.mass.streams.audio.get_output_channels.assert_called_with(rig.protocol, PLAYER_ID)
+    # Sendspin delivers stereo all the same
+    requirements = rig.role.get_audio_requirements()
+    assert requirements is not None
+    assert requirements.channels == 2
+
+
+@pytest.mark.parametrize(
+    ("content_type", "bit_depth", "frame_size"),
+    [
+        (ContentType.PCM_S16LE, 16, 2),
+        (ContentType.PCM_S24LE, 24, 3),
+        # the encoder takes the samples as Sendspin delivers them
+        (ContentType.FLAC, 16, 2),
+        (ContentType.FLAC, 24, 4),
+    ],
+)
+def test_a_stream_of_one_channel_is_the_average_of_the_two_sendspin_delivers(
+    content_type: ContentType, bit_depth: int, frame_size: int
+) -> None:
+    """Both channels mix into one, which is the same sample where they are the same."""
+    session = BridgeSession(
+        AudioFormat(content_type=content_type, sample_rate=48000, bit_depth=bit_depth, channels=1),
+        0,
+    )
+    session.start_us = EPOCH_US
+    peak = (1 << (bit_depth - 1)) - 1
+    # 50 ms of stereo, in the samples Sendspin delivers
+    pairs = [(peak, peak), (-peak - 1, peak), (1000, 3000), (-5, 6), (-7, -8), (1234, 1234)] * 400
+    shift, sample_type = (8, "i") if bit_depth == 24 else (0, "h")
+    delivered = struct.pack(
+        f"<{2 * len(pairs)}{sample_type}", *(sample << shift for pair in pairs for sample in pair)
+    )
+    session.add(
+        AudioChunk(
+            data=delivered, timestamp_us=EPOCH_US, duration_us=50_000, byte_count=len(delivered)
+        )
+    )
+    mono = [(left + right) // 2 for left, right in pairs]
+
+    pcm = session.take(0, len(pairs))
+
+    assert session.frame_size == frame_size
+    assert len(session.preroll) % frame_size == 0
+    if content_type == ContentType.FLAC:
+        assert session.mime_type == "audio/flac"
+        stream = session.encode(session.preroll) + session.encode(pcm) + session.flush()
+        with av.open(io.BytesIO(stream), mode="r", format="flac") as container:
+            assert container.streams.audio[0].codec_context.channels == 1
+        decoded = decode_flac(stream)[0][len(session.preroll) :]
+        assert decoded == struct.pack(f"<{len(mono)}{sample_type}", *(s << shift for s in mono))
+    else:
+        assert session.mime_type == f"audio/pcm;rate=48000;bitrate={bit_depth};channels=1"
+        assert pcm == b"".join(s.to_bytes(bit_depth // 8, "little", signed=True) for s in mono)
 
 
 # ---------------------------------------------------------------- chunk placement
@@ -4161,6 +4265,34 @@ async def test_a_track_change_while_the_stream_is_requested_reaches_the_player(r
     rig.client.update_metadata.assert_awaited_once_with(_metadata("Two"))
 
 
+async def test_the_cover_of_the_bridge_goes_through_the_player_conversion(rig: _Rig) -> None:
+    """An https cover is fetched by no SqueezePlay: the bridge asks the player for a URL it can."""
+    rig.protocol.player_artwork_url = MagicMock(
+        side_effect=lambda url: f"http://streams:8097/imageproxy/converted?from={url}"
+    )
+    media = _media("One")
+    media.image_url = "https://cdn.example/cover.jpg"
+    rig.protocol.player.current_media = media
+
+    await rig.start_stream()
+
+    assert rig.client.play_url.await_args.kwargs["metadata"]["image_url"] == (
+        "http://streams:8097/imageproxy/converted?from=https://cdn.example/cover.jpg"
+    )
+    # called for the start and for the current media the player reports
+    assert rig.protocol.player_artwork_url.call_args_list[0] == call(
+        "https://cdn.example/cover.jpg"
+    )
+    # and the same on a change while the stream plays
+    rig.protocol.player.current_media = _media("Two")
+    rig.protocol.player.current_media.image_url = "https://cdn.example/two.jpg"
+    rig.bridge.update_now_playing()
+    await _settle()
+    assert rig.client.update_metadata.await_args.args[0]["image_url"] == (
+        "http://streams:8097/imageproxy/converted?from=https://cdn.example/two.jpg"
+    )
+
+
 async def test_the_player_shows_the_format_of_the_stream_of_the_bridge(rig: _Rig) -> None:
     """Clients of the player show the format of the PCM stream the bridge plays on it."""
     await rig.start_hires()
@@ -4457,6 +4589,7 @@ async def _reported_position(cli: SlimProtoCLI, client: SlimClient) -> tuple[int
     return answer["_time"], status.get("time")
 
 
+@pytest.mark.usefixtures("pinned_time_of_day")
 async def test_the_players_of_a_group_report_its_position_in_the_track() -> None:
     """
     A player reports the position Music Assistant shows, whenever its stream started.
@@ -4489,6 +4622,7 @@ async def test_the_players_of_a_group_report_its_position_in_the_track() -> None
             await rig.close()
 
 
+@pytest.mark.usefixtures("pinned_time_of_day")
 async def test_a_player_reports_its_position_in_the_next_track_of_its_stream(rig: _Rig) -> None:
     """The stream of the bridge plays on into the next track: the position is in that track."""
     reader, client = _cli_client(rig, PLAYER_ID)
@@ -4545,6 +4679,7 @@ async def test_a_player_of_a_stopped_group_reports_where_the_group_stopped(rig: 
         pytest.param("nothing", (100, None), id="nothing, out of the group it stopped with"),
     ],
 )
+@pytest.mark.usefixtures("pinned_time_of_day")
 async def test_a_player_reports_its_own_elapsed_time_without_a_track_of_its_bridge(
     rig: _Rig, plays: str, reported: tuple[int, int | None]
 ) -> None:

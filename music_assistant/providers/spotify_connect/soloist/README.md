@@ -66,7 +66,7 @@ uses the shared `helpers/pulse_capture.py` infrastructure: a private per-MA Puls
 daemon hosting one `module-pipe-sink` per daemon, delivering s32le/44.1kHz/2ch PCM into
 a FIFO. The daemon is spawned with `PULSE_SERVER`/`PULSE_SINK` pointing at its sink.
 
-- `get_stream_source()` is a **pure read** (it also runs from queue preload): it returns
+- `get_stream_source()` is a **pure read** (it runs when stream details are resolved): it returns
   the FIFO as a `NAMED_PIPE` source or raises when no usable sink exists. ffmpeg reads the
   FIFO directly and is the single pacing owner (`-readrate` with a small initial burst).
 - A **generation watcher** detects a restarted pulse daemon and recreates the sink;
@@ -109,6 +109,23 @@ streams JSON events (auth/session/playback/track/volume, with metadata nested in
 acknowledged FIFO per command type. `play()` claims active device status first
 (`activate`) — a bare play would start local playback without a Connect transfer, leaving
 the Spotify apps unaware.
+
+Every daemon reports the account's session, also while another device plays it: its
+`playback_state` snapshot then says `is_active: false`, and the `playback_changed` deltas
+say nothing about activity. The backend follows its own device's activity (`auth_state`,
+`device_changed`, snapshots) and passes another device's session on only as its context,
+which taking playback back needs; as its own state, a second player would believe it
+already plays and never claim the session. `activate` moves the account's session to this
+device at its track, at the position Spotify holds for it (after quick moves that can lag
+behind, back to the track's start; a pick in the Spotify app moves it the same way), so
+`play()` continues it when it plays the requested context and starts that context from its
+beginning otherwise. A session that moves over from
+another device, through `activate` or a pick in the Spotify app, keeps playing and is announced
+only by `device_changed` (after an `activate`, about a second after its acknowledgement), so
+the backend asks for a fresh snapshot whenever its device becomes active. The position updates
+of such a move arrive while the device still mirrors another device's session, so the first
+snapshot after the device became active passes the session's position on, as it is at that
+moment (`position_ms` at `timestamp_ms`, advancing at `speed`).
 
 An `auth_state` reporting `logged_in: false` is always a `SESSION_INACTIVE`, never an
 error: the daemon keeps advertising itself for Connect while logged out, so awaiting a

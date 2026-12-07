@@ -62,6 +62,7 @@ from music_assistant.controllers.tasks.context import (
 )
 from music_assistant.helpers.images import replace_provider_images
 from music_assistant.helpers.playlists import playlist_block_move_steps
+from music_assistant.helpers.util import collect_cooperatively
 
 from .media_capabilities import AudioStreamMixin, MediaCatalogMixin, RecommendationsMixin
 from .provider import Provider
@@ -1292,7 +1293,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             ):
                 return artists
             # library items not (yet) synced, fallback to direct retrieval
-            return [x async for x in self.get_library_artists()]
+            return await collect_cooperatively(self.get_library_artists())
         if subpath == "albums":
             if albums := await self.mass.music.albums.library_items(
                 provider=self.instance_id,
@@ -1300,7 +1301,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             ):
                 return albums
             # library items not (yet) synced, fallback to direct retrieval
-            return [x async for x in self.get_library_albums()]
+            return await collect_cooperatively(self.get_library_albums())
         if subpath == "tracks":
             if tracks := await self.mass.music.tracks.library_items(
                 provider=self.instance_id,
@@ -1308,7 +1309,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             ):
                 return tracks
             # library items not (yet) synced, fallback to direct retrieval
-            return [x async for x in self.get_library_tracks()]
+            return await collect_cooperatively(self.get_library_tracks())
         if subpath == "radios":
             if radios := await self.mass.music.radio.library_items(
                 provider=self.instance_id,
@@ -1316,7 +1317,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             ):
                 return radios
             # library items not (yet) synced, fallback to direct retrieval
-            return [x async for x in self.get_library_radios()]
+            return await collect_cooperatively(self.get_library_radios())
         if subpath == "playlists":
             if playlists := await self.mass.music.playlists.library_items(
                 provider=self.instance_id,
@@ -1324,7 +1325,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             ):
                 return playlists
             # library items not (yet) synced, fallback to direct retrieval
-            return [x async for x in self.get_library_playlists()]
+            return await collect_cooperatively(self.get_library_playlists())
         if subpath == "audiobooks":
             if audiobooks := await self.mass.music.audiobooks.library_items(
                 provider=self.instance_id,
@@ -1332,7 +1333,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             ):
                 return audiobooks
             # library items not (yet) synced, fallback to direct retrieval
-            return [x async for x in self.get_library_audiobooks()]
+            return await collect_cooperatively(self.get_library_audiobooks())
         if subpath == "podcasts":
             if podcasts := await self.mass.music.podcasts.library_items(
                 provider=self.instance_id,
@@ -1340,10 +1341,10 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             ):
                 return podcasts
             # library items not (yet) synced, fallback to direct retrieval
-            return [x async for x in self.get_library_podcasts()]
+            return await collect_cooperatively(self.get_library_podcasts())
         if subpath == "sound_effects":
             # sound effects are not library-backed, always retrieve them live
-            return [x async for x in self.get_sound_effects()]
+            return await collect_cooperatively(self.get_sound_effects())
         if subpath == "recommendations" and sub_subpath:
             # recommendations contents listing
             return await self.get_recommendation_items(sub_subpath)

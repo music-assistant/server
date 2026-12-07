@@ -55,6 +55,11 @@ NEXT_SEGMENT_WAIT: Final[int] = 2 * LIVE_SEGMENT_SECONDS
 # for nothing; the queue stops it at its pause timeout, which is shorter than this.
 IDLE_TIMEOUT: Final[int] = BUFFER_INACTIVITY_TIMEOUT
 
+# Seconds the stream of a live source runs on without a request. A live source never resumes in
+# its stream (a resume gets a new one), and a player that plays it asks for the playlist every
+# segment, so a stream nobody asks for is one its player let go.
+LIVE_SOURCE_IDLE_TIMEOUT: Final[int] = 30
+
 # Seconds between two looks at whether a waiting request or encode can go on.
 _CHECK_INTERVAL: Final[float] = 0.5
 
@@ -79,18 +84,21 @@ class LiveHlsStream:
         still_wanted: Callable[[], bool],
         logger: logging.Logger,
         window: bool = False,
+        idle_timeout: float | None = None,
     ) -> None:
         """
         Initialize the stream, on the first request for its playlist.
 
         :param sample_rate: Sample rate of the stream.
         :param head_start: Seconds of audio the encode of the stream hands over at once when it
-            starts, and runs ahead of the newest segment a player asked for. It is rounded up
-            to whole segments.
+            starts and, in a stream without a window, runs ahead of the newest segment a player
+            asked for. It is rounded up to whole segments.
         :param still_wanted: Reports whether the stream is still wanted, as when the playback
             session it belongs to still plays.
         :param logger: Logger for an encode that fails.
         :param window: List only the last minute, and run with the source.
+        :param idle_timeout: Seconds the stream runs on without a request, `IDLE_TIMEOUT` when
+            not given.
         """
         self.head_start_segments = max(ceil(head_start / LIVE_SEGMENT_SECONDS), 1)
         # whether the encode ended, for good: the playlist lists no more segments
@@ -98,6 +106,7 @@ class LiveHlsStream:
         self._sample_rate = sample_rate
         self._window = round(WINDOW_SECONDS / LIVE_SEGMENT_SECONDS) if window else None
         self._still_wanted = still_wanted
+        self._idle_timeout = IDLE_TIMEOUT if idle_timeout is None else idle_timeout
         self._logger = logger
         self._init: bytes | None = None
         # the segments kept, and the length of every segment cut, by number
@@ -305,7 +314,7 @@ class LiveHlsStream:
         return (
             not self._closed
             and self._still_wanted()
-            and time.monotonic() - self._last_request < IDLE_TIMEOUT
+            and time.monotonic() - self._last_request < self._idle_timeout
         )
 
     async def _wait(

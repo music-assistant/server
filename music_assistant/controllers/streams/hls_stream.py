@@ -21,7 +21,11 @@ from urllib.parse import urlparse
 from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items import AudioFormat
 
-from music_assistant.controllers.streams.constants import ALLOWANCE_RATE, RUN_IN_SECONDS
+from music_assistant.controllers.streams.constants import (
+    ALLOWANCE_RATE,
+    LEAD_CAP_SECONDS,
+    RUN_IN_SECONDS,
+)
 from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
 
 if TYPE_CHECKING:
@@ -52,11 +56,6 @@ _FLAC_FRAMES_PER_SECOND: Final[int] = 10
 # one it plays again (when it resumes, or a new leader of a group takes over). An encode of a
 # source that is read ahead can also run on this far to a segment a player asks for ahead.
 KEPT_SECONDS: Final[int] = 30
-
-# Seconds a segment may start ahead of where the player is estimated to play: the start of
-# its playback run plus the time since. A player that reads every listed segment at once
-# keeps the allowance of the stream for a seek. See the usage policy.
-LEAD_CAP_SECONDS: Final[int] = 30
 
 # Seconds between two looks at whether a player still waits for a segment that is held.
 _HOLD_CHECK_INTERVAL: Final[float] = 0.5
@@ -263,7 +262,8 @@ class HlsStream:
         :param pcm_format: PCM format the audio is read in.
         :param output_format: The FLAC format of the stream.
         :param frames: Length of the audio the stream declares, in frames.
-        :param head_start: Seconds of audio the stream may send ahead of playback.
+        :param head_start: Seconds of audio the stream may send ahead at the first request for
+            a segment, the start of its allowance (see `ALLOWANCE_RATE`).
         :param source_read_out: Reports whether the source of the item was read to its end.
         :param realtime: Whether the source of the item hands its audio over at playback
             pace. The stream then has short segments, a request never waits for an encode to

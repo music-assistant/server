@@ -116,7 +116,7 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   afterwards nothing reaches them, and the track being started needs the source slot they hold.
 - **Shuffle is a queue setting; only the media's own order overrides it.** Shuffle stays as the
   user left it across everything they play, except when the media carries an order of its own:
-  starting an album, podcast, podcast episode, audiobook or audio source (`ORDERED_MEDIA_TYPES`)
+  starting an album, podcast, podcast episode or audiobook (`ORDERED_MEDIA_TYPES`)
   with *play* or *replace* switches shuffle off, because those are sequenced content rather than a
   pool of tracks. An artist counts as sequenced too when it plays its albums under an album
   order. Top tracks, an artist without library albums, and authors or narrators keep the queue's shuffle. An explicit `shuffle` argument on `play_media` sets the queue's shuffle for every
@@ -155,7 +155,9 @@ debounced and marked persistent, and each category is written only when its cont
 the items list only when the items change, and the state only when its persist-worthy content changes
 (volatile playback-progress fields such as elapsed time are ignored), so neither is re-serialized on
 every state tick. Restore is resilient — the queue's settings survive even if some media items no
-longer deserialize, and an incompatible cache-format version is discarded rather than misread. On
+longer deserialize, and an incompatible cache-format version is discarded rather than misread. A
+live source plays when it is selected on a player, never from a queue, so one that a stored queue
+still holds is restored in its place as an unavailable item, which playback skips. On
 player registration `PlayerQueueData.from_cache` restores both, recomputes the dynamic-source flag,
 and resets the play-action-in-progress flag in case the server was killed mid-action (the runtime-only
 fields reset to their defaults). On permanent player removal the whole record and both cache entries
@@ -283,15 +285,10 @@ else goes, including what sessions that ended earlier left behind: sessions rota
 so a claim that is no longer current marks audio nobody will come back for. A clear or a replace
 drops the items themselves, so all of their audio goes with them.
 
-A buffer that still fills holds one of its provider's stream slots, and it knows who uses it: whoever
-waits for its first audio and every stream that is open on it (a speaker's request, a direct PCM
-consumer, the flow stream and the fade-in it collects ahead of time, a fade into the next track). A
-stream also claims the item it decided to play, from before it has any of the item's audio: an item
-stream for as long as it runs, a flow stream from the moment it selects its next track. A speaker's
-request for an item claims it from the moment it is accepted until it ends, so a queue change while
-the request is still being set up leaves the track the speaker asked for alone. The claim is
-on the item, so it holds whichever buffer the item has or gets, and every stream takes its own claim
-away when it ends. A claim holds its item only for the playback session its stream is part of: once
+A buffer that still fills holds one of its provider's stream slots. Who uses a buffer, and how a
+stream claims the item it decided to play from before it has any of the item's audio, is described
+in [Buffer Lifecycle](../streams/README.md#buffer-lifecycle) in the streams README. A claim holds
+its item only for the playback session its stream is part of: once
 the queue stopped or started over, or was transferred to another player (which gets the same items
 and plays them in a session of its own), a stream that is still open from before holds nothing of the
 playback that followed. The buffer such a stream still reads keeps it as a user. A queue keeps the
@@ -552,7 +549,10 @@ An album with nothing to play whose own sources give it, or every track it lists
 another streaming service (`AlbumsController.link_playable_copy`) and then played from it. The
 other streaming services the playback user may play from are searched in turn, their own accounts
 first and one account per service, with the strict match the library links albums with; the
-first service that has the album wins. Its copy is stored as a mapping on the album's database
+first service that has the album wins. While the provider proxy is active, the albums MusicBrainz
+links the album's release to (for a library album also those of its release group's single digital
+edition) are tried first, read from the proxy's aggregate only, so the wait gains no MusicBrainz
+request; the search runs when none of them is playable. Its copy is stored as a mapping on the album's database
 row (`store_found_copies`), which is created outside the library and without a media item event
 for an album that has none, so the album's playback listing lists it from then on and playing the
 album again searches nothing. A service found not to have the album is not searched for it again

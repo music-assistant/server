@@ -299,7 +299,11 @@ class AudioStreamMixin(Provider):
 
 
 class AudioSourceRefusedError(AudioError):
-    """Raised when the plugin of a live source refuses a consumer; the refusal is logged already."""
+    """
+    Raised when the plugin of a live source refuses a consumer or reports the source gone.
+
+    The refusal is logged already.
+    """
 
 
 class AudioSourceMixin(AudioStreamMixin):
@@ -320,7 +324,7 @@ class AudioSourceMixin(AudioStreamMixin):
         source where it is shown elsewhere.
 
         Streaming contract for AudioSources: ``get_stream_details`` must stay side-effect-free
-        (MA also calls it from queue preload), so an exclusive source is claimed in
+        (MA calls it once per session, not per stream request), so an exclusive source is claimed in
         ``on_source_selected``, paired with ``on_source_unselected``. In the returned
         StreamDetails ``audio_format`` describes the source, ``decoded_audio_format`` the PCM
         actually delivered (set it when the provider decodes the source itself) and
@@ -422,12 +426,10 @@ class AudioSourceMixin(AudioStreamMixin):
         React to an AudioSource being selected for playback.
 
         Providers exposing an exclusive AudioSource MUST claim ownership in this
-        hook (rather than in ``get_stream_details``). This hook fires only on
-        the actual stream request — not on queue preload — so claiming here
-        keeps the preload path side-effect-free and lets cross-queue handoffs
-        succeed (the streams controller fires this **before**
-        ``get_stream_details`` so the provider can stop the previous player and
-        replace its claim before the upcoming stream-details fetch).
+        hook (rather than in ``get_stream_details``). This hook fires on every
+        stream request of the source, ``get_stream_details`` only once per
+        session (the streams controller fires this **before** that fetch, so
+        the provider can stop the previous player and replace its claim first).
 
         ``stream_session_id`` is a fresh per-request token paired with the
         matching ``on_source_unselected`` call. Providers should store it (and
@@ -455,15 +457,15 @@ class AudioSourceMixin(AudioStreamMixin):
         stream_session_id: str,
     ) -> None:
         """
-        React to MA tearing down an AudioSource stream from this queue.
+        React to MA tearing down a stream of this AudioSource.
 
-        Fired in the ``finally`` block of the queue-item streaming handler — so
+        Fired when a stream that ``on_source_selected`` was fired for ends — so
         it runs whether the stream ended normally, the player disconnected, the
-        queue moved on, or an exception interrupted streaming. Override to
-        release any per-queue state set in ``get_stream_details`` (notably the
-        exclusive lock used to reject cross-queue claims) so the source becomes
-        available to other queues without depending on an external session
-        event.
+        source was deselected, or an exception interrupted streaming. Override
+        to release any per-player state set in ``on_source_selected`` (notably
+        the exclusive lock used to reject claims of other players) so the
+        source becomes available to other players without depending on an
+        external session event.
 
         Implementations MUST guard on ``stream_session_id`` matching the value
         last set in ``on_source_selected``. A owner_player_id-only check is not

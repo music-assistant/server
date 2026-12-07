@@ -140,7 +140,12 @@ class NativeAnnouncementUnavailable(Exception):
 
 
 class Delivery(StrEnum):
-    """How a player can be handed a stream."""
+    """
+    How a player can be handed a stream.
+
+    A file is WAV or MP3, an HLS stream FLAC; a way that a playable format names for another
+    codec is not used.
+    """
 
     # one response without a length
     STREAM = "stream"
@@ -383,20 +388,20 @@ class PlayerProtocol(ABC):
         Return if the player needs a Content-Length on a stream whose length is not known.
 
         Set this only for a player that stops or loops the audio without one. Every stream
-        that is not a file (see `fetches_files`) then declares a length it never reaches, and
-        is held open after its audio ends until the player played out what it received. A file
-        and an announcement are sent with their real length.
+        without a length then declares one it never reaches, and is held open after its audio
+        ends until the player played out what it received. A file (see `fetches_files`), the
+        parts of an HLS stream and an announcement are sent with their real length.
         """
         return False
 
     @property
     def shows_stream_titles(self) -> bool:
         """
-        Return if the player shows the titles sent inside the stream of a radio or live item.
+        Return if the player shows the titles sent inside the stream of a radio station.
 
-        Such a player gets them (as ICY metadata) in the stream of a radio station or live
-        source whenever it asks for them. The ICY metadata setting plays no part in that:
-        it only applies to a queue in flow mode.
+        Such a player gets them (as ICY metadata) in the stream of a radio station whenever it
+        asks for them. The ICY metadata setting plays no part in that: it only applies to a
+        queue in flow mode.
         """
         return False
 
@@ -1081,8 +1086,9 @@ class PlayerProtocol(ABC):
         AirPlay/DLNA protocol that merely happens to be its preferred playback output. When
         this is set, grouping selection tries native grouping first; the usual compatibility
         checks still decide whether native grouping is actually possible, and every other
-        player keeps the default protocol-first ordering. Playback output selection is
-        unaffected.
+        player keeps the default protocol-first ordering. A group that is on an audio protocol
+        that can group members already, and that the player can play on, takes the player on
+        that protocol instead. Playback output selection is unaffected.
         """
         return False
 
@@ -1205,6 +1211,21 @@ class PlayerProtocol(ABC):
         :param position: The position to seek to, in seconds.
         """
         raise NotImplementedError("seek needs to be implemented when PlayerFeature.SEEK is set")
+
+    async def resync_live_source(  # noqa: B027
+        self, get_position: Callable[[], float | None]
+    ) -> None:
+        """
+        Drop the audio queued for a live source and play on from what the source delivers now.
+
+        A live source (such as Spotify Connect) counts audio as played when it is
+        read, so audio the player still has queued is audio the source's clock
+        already ran past. A player that queues a long lead can drop it here, after
+        a seek, so what is heard matches the source's position.
+
+        :param get_position: Returns the source's position now, in seconds, or None
+            when the source does not play; read at the moment the re-sync starts.
+        """
 
     async def set_shuffle(self, shuffle_enabled: bool) -> None:
         """

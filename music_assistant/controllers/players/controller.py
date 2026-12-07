@@ -110,6 +110,9 @@ class PlayerController(
         )
         # the attach that is setting up a protocol, by protocol id
         self._attaching: dict[str, _Attach] = {}
+        # a token per registered protocol id that an unregister takes away: a registration
+        # that waits for the register lock is called off when its token is gone
+        self._registration_tokens: dict[str, object] = {}
         # the ids of the players that are being removed, which no protocol attaches to
         self._removing: set[str] = set()
         # when each player provider was last loaded (monotonic), by instance id

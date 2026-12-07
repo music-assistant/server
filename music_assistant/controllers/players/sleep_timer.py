@@ -190,7 +190,7 @@ class SleepTimerMixin(_PlayerControllerBase):
         """
         Return the player that holds the sleep timer of the given player.
 
-        That is the owner of its playback (see _resolve_playback_owner).
+        That is the owner of its playback (see get_playback_owner).
 
         :param player_id: The player the sleep timer command names.
         :raises InsufficientPermissions: if the current user may not use the player or that owner.

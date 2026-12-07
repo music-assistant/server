@@ -1056,7 +1056,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 setattr(result, result_fields[media_type], items)
         return result
 
-    @api_command("music/browse", required_scope=Scope.LIBRARY_READ)
+    @api_command("music/browse", required_scope=Scope.LIBRARY_READ, allow_impersonation=True)
     async def browse(
         self,
         path: str | None = None,
@@ -4697,10 +4697,13 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         # fast return for a provider uri on a music source this user may not use
         # MediaType.UNKNOWN is a plain url or local file resolved by the builtin provider,
         # not catalog content of a music service, so it must bypass the filter entirely
+        # only music sources carry an access record, so the items of any other provider (the
+        # live sources of a plugin or player provider) bypass it as well
         if (
             provider_instance_id_or_domain != "library"
             and media_type != MediaType.UNKNOWN
             and allowed is not None
+            and not self._is_non_music_provider(provider_instance_id_or_domain)
         ):
             allowed_instance = self._resolve_allowed_provider_instance(
                 provider_instance_id_or_domain, allowed
@@ -4744,6 +4747,14 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             if prov.available:
                 return prov.instance_id
         return allowed_instances[0].instance_id if allowed_instances else None
+
+    def _is_non_music_provider(self, provider_instance_id_or_domain: str) -> bool:
+        """Return whether the instance id or domain names a provider that is no music source."""
+        return any(
+            prov.type != ProviderType.MUSIC
+            and provider_instance_id_or_domain in (prov.instance_id, prov.domain)
+            for prov in self.mass.providers
+        )
 
     def _item_reachable_via(
         self,

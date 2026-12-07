@@ -68,6 +68,7 @@ def _controller(resolved: Any = None) -> tuple[Any, MagicMock, MagicMock]:
     player.active_source = None
     player.active_group = None
     player.synced_to = None
+    player.extra_data = {}
     # the code reads both player.<field> and the snapshot player.state: the mock is its own
     # state, so a value a test changes is the same for both
     player.state = player
@@ -517,6 +518,7 @@ async def test_cmd_stop_locks_the_redirected_playback_owner() -> None:
     controller._players[group_id] = group
     players = {PLAYER_ID: player, group_id: group}
     controller.get_player.side_effect = lambda player_id, *_args, **_kwargs: players.get(player_id)
+    controller.mass.players = controller
     player.active_group = group_id
     controller.mass.player_queues.get.return_value = None
 

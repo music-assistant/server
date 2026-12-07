@@ -539,8 +539,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         # when the player requests it. For the current/first track this ensures
         # immediate playback start. For preloaded next tracks we skip this and
         # initialize the buffer when the stream of the track before it nears its end.
-        # AudioSource items are realtime/live and bypass the AudioBuffer.
-        if is_start and queue_item.streamdetails.media_type != MediaType.AUDIO_SOURCE:
+        if is_start:
             await self.mass.streams.audio.get_audio_buffer(
                 queue_item,
                 seek_position_ms=int(seek_position * 1000),
@@ -1451,10 +1450,10 @@ class QueueLoaderMixin(_PlayerQueuesBase):
 
         :param media_type: The media type of the (first) requested item.
         """
-        # Radio + AudioSource share a single "live_sources" enqueue default —
-        # both are live infinite streams where REPLACE is almost always the
-        # right semantic. Other media types use their per-type config key.
-        if media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE):
+        # Radio uses the "live_sources" enqueue default — a live infinite
+        # stream where REPLACE is almost always the right semantic. Other
+        # media types use their per-type config key.
+        if media_type == MediaType.RADIO:
             config_key = CONF_DEFAULT_ENQUEUE_OPTION_LIVE_SOURCES
         else:
             config_key = f"default_enqueue_option_{media_type.value}"

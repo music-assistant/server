@@ -51,9 +51,11 @@ from tests.controllers.streams.route_rig import (
     SESSION_ID,
     WAV_16,
     Download,
+    ManualMonotonicTime,
     SingleItemRig,
     make_tone,
     mock_protocol,
+    passthrough_encoding,
     pcm_samples,
     require_complete_files,
     set_repeat,
@@ -77,20 +79,8 @@ def rig() -> SingleItemRig:
 @pytest.fixture
 def passthrough_encoder(rig: SingleItemRig) -> Iterator[list[list[str]]]:
     """Hand the audio to the player as it comes, and return the pacing of every encode."""
-
-    async def _passthrough(
-        audio_input: AsyncGenerator[bytes], extra_input_args: list[str], **_kwargs: Any
-    ) -> AsyncGenerator[bytes]:
-        rig.pacing.append(extra_input_args)
-        async with aclosing(audio_input):
-            async for chunk in audio_input:
-                yield chunk
-
-    with (
-        patch("music_assistant.controllers.streams.controller.get_ffmpeg_stream", _passthrough),
-        patch("music_assistant.controllers.streams.file_stream.PROBE_GRACE", 0.05),
-    ):
-        yield rig.pacing
+    with passthrough_encoding(rig.pacing) as pacing:
+        yield pacing
 
 
 def _burst(pacing: list[str]) -> float:
@@ -804,6 +794,22 @@ async def test_a_file_of_an_item_that_starts_at_a_position() -> None:
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_repeat_from_the_start_after_a_play_from_a_position_is_the_whole_track() -> None:
+    """A track that repeats in the same session gets a file of its own for each start position."""
+    rig = SingleItemRig(make_tone(12), duration=12, seek_position=5)
+    set_repeat(rig, RepeatMode.ONE, crossfade=False)
+    await rig.decode()
+    await rig.fetch()
+    # the repeat loads the item again, from its start
+    rig.queue_item.streamdetails.seek_position = 0  # type: ignore[union-attr]
+
+    resp, body = await rig.fetch()
+
+    assert resp.content_length == HEADER_SIZE + len(rig.pcm)
+    assert body[HEADER_SIZE:] == rig.pcm
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
 async def test_a_file_from_a_position_of_a_track_that_is_longer_than_its_item_lists() -> None:
     """After a seek by Music Assistant the file is what the source has left of the track."""
     rig = SingleItemRig(make_tone(12.4), duration=8, seek_position=5)
@@ -1238,22 +1244,10 @@ async def test_a_request_that_waits_after_the_start_leaves_the_file_to_a_newer_o
     assert rig.encodes == 2
 
 
-class _Clock:
-    """The clock of the files of a test, which moves only when the test moves it."""
-
-    def __init__(self) -> None:
-        """Initialize the clock."""
-        self.now = 1000.0
-
-    def monotonic(self) -> float:
-        """Return the time."""
-        return self.now
-
-
 @pytest.fixture
-def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+def clock(monkeypatch: pytest.MonkeyPatch) -> ManualMonotonicTime:
     """Return the clock that the files of a test read."""
-    clock = _Clock()
+    clock = ManualMonotonicTime()
     monkeypatch.setattr(file_stream, "time", clock)
     return clock
 
@@ -1308,7 +1302,7 @@ def _hold_audio(rig: SingleItemRig, until: asyncio.Event, error: AudioError | No
 
 @pytest.mark.usefixtures("passthrough_encoder")
 async def test_a_request_dropped_before_its_audio_costs_nothing(
-    rig: SingleItemRig, clock: _Clock
+    rig: SingleItemRig, clock: ManualMonotonicTime
 ) -> None:
     """A player that hangs up before an encode hands it anything leaves the next one all it had."""
     await rig.decode()
@@ -1327,7 +1321,7 @@ async def test_a_request_dropped_before_its_audio_costs_nothing(
 @pytest.mark.usefixtures("passthrough_encoder")
 @pytest.mark.parametrize("ending", ["cancel", "disconnect", "error"])
 async def test_an_encode_that_ends_before_its_audio_costs_nothing(
-    rig: SingleItemRig, clock: _Clock, ending: str
+    rig: SingleItemRig, clock: ManualMonotonicTime, ending: str
 ) -> None:
     """Cancelled, left by its player or failed: an encode without audio sent nothing."""
     await rig.decode()
@@ -1375,7 +1369,7 @@ async def test_audio_handed_to_a_player_that_was_still_there_counts_as_sent(
 
 
 async def test_a_new_leader_gets_what_the_file_has_sent_at_once_any_number_of_times(
-    long_rig: SingleItemRig, clock: _Clock, passthrough_encoder: list[list[str]]
+    long_rig: SingleItemRig, clock: ManualMonotonicTime, passthrough_encoder: list[list[str]]
 ) -> None:
     """The speaker that takes a group over asks a few seconds behind where the file has got."""
     long_rig.queue_item.streamdetails.is_realtime = True  # type: ignore[union-attr]
@@ -1408,7 +1402,7 @@ async def test_a_new_leader_gets_what_the_file_has_sent_at_once_any_number_of_ti
 )
 async def test_a_request_that_goes_on_after_a_pause_gets_the_credit_the_clock_built(
     long_rig: SingleItemRig,
-    clock: _Clock,
+    clock: ManualMonotonicTime,
     passthrough_encoder: list[list[str]],
     is_realtime: bool,
     read: int,
@@ -1428,7 +1422,7 @@ async def test_a_request_that_goes_on_after_a_pause_gets_the_credit_the_clock_bu
 
 
 async def test_a_seek_back_gets_what_was_sent_at_once_up_to_where_that_stretch_ends(
-    long_rig: SingleItemRig, clock: _Clock, passthrough_encoder: list[list[str]]
+    long_rig: SingleItemRig, clock: ManualMonotonicTime, passthrough_encoder: list[list[str]]
 ) -> None:
     """Audio that left before goes as fast as the player takes it, the rest within the allowance."""
     long_rig.queue_item.streamdetails.is_realtime = True  # type: ignore[union-attr]
@@ -1446,7 +1440,7 @@ async def test_a_seek_back_gets_what_was_sent_at_once_up_to_where_that_stretch_e
 
 
 async def test_a_seek_forward_into_audio_never_sent_gets_only_the_credit_there_is(
-    long_rig: SingleItemRig, clock: _Clock, passthrough_encoder: list[list[str]]
+    long_rig: SingleItemRig, clock: ManualMonotonicTime, passthrough_encoder: list[list[str]]
 ) -> None:
     """Right after a start the head start is spent, so a seek forward gets what the clock built."""
     long_rig.queue_item.streamdetails.is_realtime = True  # type: ignore[union-attr]

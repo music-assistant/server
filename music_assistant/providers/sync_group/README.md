@@ -101,7 +101,7 @@ The sync leader is the **source of truth** for the group's playback state:
 - **Use case**: Permanent whole-home audio setup
 - **Behavior**: All static members rejoin automatically when playback starts
 - **All or nothing**: Taking a member out (playing on it, selecting a source on it, switching it off, ungrouping it) ends the session of the whole group. So does another sender that takes over the AirPlay receiver of a member
-- **A failure does not end it**: The other members play on without a member that dropped out of playback. It still belongs to the group, which adds it again once it is back, unless it plays something of its own by then
+- **A failure does not end it**: The other members play on without a member that dropped out of playback. It still belongs to the group, which adds it again once it is back, unless it plays something of its own by then. While the leader plays an input of its own, such as a soundbar its TV input, the group adds no member back
 - **Neither does an announcement on a member**: An announcement played as media on a member that follows the leader takes it off the leader for the clip (`lets_out_for_announcement`). The other members play on, and the member is added back to the leader afterwards, also when the clip failed. It still belongs to the group meanwhile, as a member that dropped out. An announcement on the leader still stops the group for the clip
 
 ### Dynamic Groups
@@ -302,7 +302,7 @@ A player can join the sync leader outside Music Assistant: a Sonos speaker that 
      A provider may hand its session to another member than the one picked: Sonos chooses the member that coordinates the group itself. Once the old leader stepped out, the group follows the member whose protocol of the session lists the picked member in its group, and the second call goes to that member. Until then the group keeps reporting what it played: the member that was picked does not report for the session, and it gets the output back that it had.
      The protocol of the session becomes the active output of the new leader, as a play on it would have made it: a member that followed its leader on its own protocol has none, and a pause of the group would stop it instead.
      Other members removed in the same command are released by the old leader first, as the handoff only takes the leader itself out of the session.
-     Members the old leader holds outside that session (e.g. a Sonos speaker that follows it natively) are released before its stream ends. Those that can be reached on the session's protocol join it once the new leader has taken over, the others leave the group.
+     Members the old leader holds outside that session (e.g. a Sonos speaker that follows it natively) are released before its stream ends. Those that can be reached on the session's protocol join it once the new leader has taken over, the others leave the group. A released member that has the session's protocol, but can not play on it yet, gets a few seconds to come back on it (a LinkPlay speaker advertises its AirPlay receiver again only once its native leader let it go). That wait runs after the old leader's lock is let go of.
    - If no remaining member is part of the live session (e.g. only freshly-added players are left), or the protocol doesn't support handoff: fall back to **dissolve + re-form** (brief audio gap)
 3. If removing a non-leader member: forward to `cmd_set_members` on the leader
 

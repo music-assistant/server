@@ -18,8 +18,9 @@ of what the player plays, as far as Sendspin delivered its audio, so the player 
 through a stall of its network.
 
 The stream is FLAC or PCM, by the playback quality setting of the player and what the player
-says it plays, in no more bits than the audio of its playback session has. A player whose
-FLAC stream fails before it played ``MIN_PLAYED_US`` is sent PCM from then on.
+says it plays, in no more bits than the audio of its playback session has, and mono for a
+player set to play one channel. A player whose FLAC stream fails before it played
+``MIN_PLAYED_US`` is sent PCM from then on.
 
 Audio flow:
 Sendspin PushStream -> BridgePlayerRole.on_audio_chunk -> session -> HTTP stream -> player
@@ -35,6 +36,7 @@ from contextlib import suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
+import numpy as np
 from aiohttp import web
 from aiosendspin.models.core import ClientHelloPayload
 from aiosendspin.models.core import DeviceInfo as SendspinDeviceInfo
@@ -264,9 +266,9 @@ class BridgeSession:
         self.sample_rate = audio_format.sample_rate
         self.frame_size = audio_format.channels * audio_format.bit_depth // 8
         # Sendspin delivers a 24-bit sample in 32 bits, the player takes it in 24
-        self._chunk_frame_size = (
-            audio_format.channels * 4 if audio_format.bit_depth == 24 else self.frame_size
-        )
+        self._sample_size = 4 if audio_format.bit_depth == 24 else audio_format.bit_depth // 8
+        # Sendspin delivers stereo, which a stream of one channel mixes down
+        self._chunk_frame_size = BRIDGE_CHANNELS * self._sample_size
         # Players take the PCM format from the content type, which goes in the stream
         # request too.
         self.mime_type = (
@@ -281,7 +283,7 @@ class BridgeSession:
         if audio_format.content_type == ContentType.FLAC:
             self.max_block = min(self.max_block, MAX_FLAC_BLOCKS * BLOCK_FRAMES)
             # the encoder takes the samples as Sendspin delivers them
-            self.frame_size = self._chunk_frame_size
+            self.frame_size = audio_format.channels * self._sample_size
             self.mime_type = "audio/flac"
             self._encoder = FlacEncoder(
                 audio_format.sample_rate, audio_format.bit_depth, audio_format.channels
@@ -401,7 +403,11 @@ class BridgeSession:
                 self._head_taken = first + count
         pcm = b"".join(parts)
         # only what goes to the player now: a late joiner is handed half a minute at once
-        return _pack_24_bit(pcm) if size != self.frame_size else pcm
+        if self.audio_format.channels == 1:
+            pcm = _mix_to_mono(pcm, self._sample_size)
+        if self.frame_size != self.audio_format.channels * self._sample_size:
+            pcm = _pack_24_bit(pcm)
+        return pcm
 
     def encode(self, pcm: bytes) -> bytes:
         """
@@ -1026,9 +1032,10 @@ class SendspinSqueezeliteBridge:
         """
         Return the format of a new stream.
 
-        That is the PCM format the role of the bridge asks Sendspin for, sent as FLAC to a
-        player that is set to it and says that it plays it, unless a FLAC stream failed
-        on it before it played ``MIN_PLAYED_US``.
+        That is the PCM format the role of the bridge asks Sendspin for, in one channel for
+        a player whose output channels are not stereo, sent as FLAC to a player that is set
+        to it and says that it plays it, unless a FLAC stream failed on it before it played
+        ``MIN_PLAYED_US``.
         """
         requirements = self._bridge_role.preferred_format if self._bridge_role else None
         sample_rate = requirements.sample_rate if requirements else BRIDGE_SAMPLE_RATE
@@ -1038,11 +1045,14 @@ class SendspinSqueezeliteBridge:
             and "flc" in self._client.supported_codecs
             and not self._flac_failed
         )
+        output_channels = self.mass.streams.audio.get_output_channels(
+            self.protocol, self.protocol.protocol_id
+        )
         return AudioFormat(
             content_type=ContentType.FLAC if flac else ContentType.from_bit_depth(bit_depth),
             sample_rate=sample_rate,
             bit_depth=bit_depth,
-            channels=BRIDGE_CHANNELS,
+            channels=BRIDGE_CHANNELS if output_channels == "stereo" else 1,
         )
 
     async def _start_session(self, session: BridgeSession) -> None:
@@ -1102,7 +1112,9 @@ class SendspinSqueezeliteBridge:
                 "title": media.title,
                 "album": media.album,
                 "artist": media.artist,
-                "image_url": media.image_url,
+                # the same conversion as for a stream of the protocol itself: an https cover is
+                # never fetched by a SqueezePlay, so it goes through this server's image proxy
+                "image_url": self.protocol.player_artwork_url(media.image_url),
                 "duration": None if media.duration is None else round(media.duration),
             },
         )
@@ -1847,6 +1859,19 @@ def _supported_formats(protocol: SqueezelitePlayer) -> list[SupportedAudioFormat
             formats, key=lambda fmt: (fmt[0] != BRIDGE_SAMPLE_RATE, fmt[0], -fmt[1])
         )
     ]
+
+
+def _mix_to_mono(pcm: bytes, sample_size: int) -> bytes:
+    """
+    Return stereo PCM mixed down to one channel: the average of its two.
+
+    :param pcm: The samples of both channels in turn, little endian.
+    :param sample_size: The bytes of a sample: 2, or 4 for a 24-bit one.
+    """
+    sample_type = np.dtype(f"<i{sample_size}")
+    stereo = np.frombuffer(pcm, sample_type).reshape(-1, 2).astype(np.int64)
+    mono = (stereo[:, 0] + stereo[:, 1]) >> 1
+    return mono.astype(sample_type).tobytes()
 
 
 def _pack_24_bit(pcm: bytes) -> bytes:
