@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from music_assistant_models.player import PlayerMedia
     from music_assistant_models.streamdetails import StreamDetails
 
+    from music_assistant.controllers.players import PlayerController
     from music_assistant.controllers.players.audio_sources import AudioSourceSession
     from music_assistant.controllers.streams.controller import StreamsController
     from music_assistant.models.player_protocol import PlayerProtocol
@@ -153,10 +154,8 @@ class AudioSourceStream:
                 )
             ) as source_pcm:
                 async for chunk in source_pcm:
-                    if (
-                        players.get_audio_source_session(session.player_id) is not session
-                        or session.playback_session_id != self._playback_session_id
-                        or session.stream_session_id != self._stream_session_id
+                    if not _stream_owns_session(
+                        players, session, self._playback_session_id, self._stream_session_id
                     ):
                         break
                     yield chunk
@@ -254,11 +253,8 @@ class LiveSources:
                     aclosing(_chunks_with_idle_ticks(audio_bytes, interval=1)) as chunks,
                 ):
                     async for chunk in chunks:
-                        if (
-                            self.mass.players.get_audio_source_session(source_player_id)
-                            is not session
-                            or session.playback_session_id != playback_session_id
-                            or session.stream_session_id != stream_session_id
+                        if not _stream_owns_session(
+                            self.mass.players, session, playback_session_id, stream_session_id
                         ):
                             self.streams.logger.debug(
                                 "Ending stream for %s: a newer request took the source over",
@@ -855,3 +851,24 @@ async def _chunks_with_idle_ticks(
             next_chunk.cancel()
             with suppress(asyncio.CancelledError):
                 await next_chunk
+
+
+def _stream_owns_session(
+    players: PlayerController,
+    session: AudioSourceSession,
+    playback_session_id: str,
+    stream_session_id: str,
+) -> bool:
+    """
+    Return whether a stream request still owns the session of the live source it claimed.
+
+    :param players: The player controller that holds the live source sessions.
+    :param session: The session the stream request claimed.
+    :param playback_session_id: Playback session active when the stream was opened.
+    :param stream_session_id: The token the stream request claimed the session with.
+    """
+    return (
+        players.get_audio_source_session(session.player_id) is session
+        and session.playback_session_id == playback_session_id
+        and session.stream_session_id == stream_session_id
+    )
