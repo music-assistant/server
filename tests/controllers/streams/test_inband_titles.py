@@ -61,6 +61,21 @@ def test_title_waits_until_playback_reaches_it() -> None:
     assert _title(streamdetails) == FIRST
 
 
+def test_title_read_after_playback_moved_on_waits_for_its_position() -> None:
+    """A title read minutes into the stream waits for its place, not for the read-ahead alone."""
+    streamdetails = _stream_details(read_position=27)
+    assert streamdetails.buffer is not None
+    # five minutes in, the buffer dropped the 300 seconds the player read already
+    streamdetails.buffer.first_buffered_chunk = 300
+
+    assert record_inband_title(streamdetails, FIRST) == "327s"
+
+    assert not apply_heard_inband_title(streamdetails, 310)
+    assert _title(streamdetails) is None
+    assert apply_heard_inband_title(streamdetails, 327)
+    assert _title(streamdetails) == FIRST
+
+
 def test_latest_reached_title_wins() -> None:
     """When playback passed several titles at once, the provider gets the latest of them."""
     streamdetails = _stream_details(read_position=27)
