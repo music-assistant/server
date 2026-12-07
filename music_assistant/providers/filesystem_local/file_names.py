@@ -21,9 +21,8 @@ if TYPE_CHECKING:
 
     from music_assistant.helpers.tags import AudioTags
 
-# a track number may lie this far above the number of files of the folder, so the tracks of an
-# incomplete album keep their numbers while a name such as "50 Cent - …" or "311 - …" does not
-# pass for one
+# a number that could as well start a name ("50 Cent - …", "311 - …") may lie this far above the
+# number of files of the folder to pass for a track number
 MAX_TRACK_ABOVE_FILE_COUNT: Final[int] = 10
 
 # the separator after a leading number; a plain space only counts after a number of two digits
@@ -100,8 +99,8 @@ def read_file_names(names: Mapping[str, str]) -> dict[str, NameFields]:
     Return what the names of the files of one folder say, judged together.
 
     A number at the start of the names (or else at their end) is a track number when all names
-    carry one there, no number occurs twice on a disc and none lies more than
-    MAX_TRACK_ABOVE_FILE_COUNT above the number of files. After a leading track number,
+    carry one there and no number occurs twice on a disc. A number of three digits or with only
+    a space behind it must also fit the number of files. After a leading track number,
     "Artist - Title" is only split when all names hold the separator and their titles differ.
     Without one, each "Artist - Title" name is split on its own.
 
@@ -127,6 +126,16 @@ def read_file_names(names: Mapping[str, str]) -> dict[str, NameFields]:
         )
         for path, name in readable.items()
     }
+
+
+def reads_alone(name: str) -> bool:
+    """
+    Return whether a name says the same whatever the other files of its folder are named.
+
+    :param name: The name of a file, without its extension.
+    """
+    name = _readable(name)
+    return not (_TRACK_AT_START.match(name) or _TRACK_AT_END.match(name))
 
 
 def named_by_earlier_rule(path: str, name: str, artists: Collection[str]) -> bool:
@@ -178,7 +187,12 @@ def _track_numbers(names: Mapping[str, str], pattern: re.Pattern[str]) -> dict[s
     positions = {(match.groupdict().get("disc"), int(match["track"])) for match in matches.values()}
     if len(positions) < len(matches):
         return {}
-    if max(track for _, track in positions) > len(matches) + MAX_TRACK_ABOVE_FILE_COUNT:
+    # three digits, or two with only a space behind them, could as well start a name
+    could_start_a_name = any(
+        len(match["track"]) > 2 or not match["separator"].strip() for match in matches.values()
+    )
+    highest = max(track for _, track in positions)
+    if could_start_a_name and highest > len(matches) + MAX_TRACK_ABOVE_FILE_COUNT:
         return {}
     return matches
 

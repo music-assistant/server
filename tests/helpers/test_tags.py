@@ -440,7 +440,8 @@ async def test_parse_metadata_from_filename() -> None:
         # a stream: its query is no part of the name
         ("https://example.com/files/Song.mp3?token=a.b.c", "Song", (UNKNOWN_ARTIST,), None),
         ("https://example.com/live/", "live", (UNKNOWN_ARTIST,), None),
-        ("http://radio.example.com", "radio.example", (UNKNOWN_ARTIST,), None),
+        # no path to name it by
+        ("http://radio.example.com", "", (UNKNOWN_ARTIST,), None),
     ],
 )
 def test_the_file_name_fallback_reads_the_whole_name(

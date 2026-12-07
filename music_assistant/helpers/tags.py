@@ -815,8 +815,7 @@ class AudioTags:
         name = self.filename
         if "://" in name:
             # a stream: the last part of its path, without the query that may hold dots
-            url = urlparse(name)
-            name = url.path.rstrip("/").rsplit("/", 1)[-1] or url.netloc
+            name = urlparse(name).path.rstrip("/").rsplit("/", 1)[-1]
         return Path(name).stem
 
 

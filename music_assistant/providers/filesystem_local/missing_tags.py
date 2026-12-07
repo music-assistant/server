@@ -22,7 +22,7 @@ from music_assistant_models.helpers import create_safe_string
 from music_assistant.constants import UNKNOWN_ARTIST, VARIOUS_ARTISTS_NAME
 
 from .constants import CACHE_CATEGORY_TRACK_SUMMARIES, TRACK_EXTENSIONS
-from .file_names import NameFields, TrackFields, read_file_names
+from .file_names import NameFields, TrackFields, read_file_names, reads_alone
 from .helpers import get_album_dir
 
 if TYPE_CHECKING:
@@ -248,6 +248,9 @@ class AlbumTracks:
         fields = TrackFields.from_tags(tags)
         if not fields.has_gaps:
             return fields
+        if reads_alone(own_name := _name(item)):
+            # no number for the other files of the folder to confirm, so no folder to read
+            return fields.filled_from(read_file_names({"": own_name})[""])
         folder = await self._folder(item.relative_parent_path)
         names = folder.names
         if folder.tracks.get(item.relative_path) != TrackSummary.from_tags(
@@ -258,7 +261,7 @@ class AlbumTracks:
                 read_file_names,
                 {
                     **{path: _name(file) for path, file in folder.files.items() if path in names},
-                    item.relative_path: _name(item),
+                    item.relative_path: own_name,
                 },
             )
         name = names.get(item.relative_path)

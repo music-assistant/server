@@ -47,9 +47,11 @@ one of these tags. Each name only fills the fields its tags leave out:
 
 - a number at the start of all names (`01 - `, `01. `, `01_`, `01 `, or `1-01 ` for disc and
   track) is the track number, and else a number at their end (`Track 01`, which stays in the
-  title). The numbers must not repeat on a disc, may lie at most 10 above the number of files, and
-  a number followed by just a space needs two digits, so `50 Cent - …`, `311 - …` and
-  `3 Doors Down - …` keep their number in the name;
+  title). The numbers must not repeat on a disc. A number that could as well start a name must
+  also fit the number of files (at most 10 above it): one of three digits, or of two digits with
+  just a space behind it. One digit and a space is never a track number. So `50 Cent - …`,
+  `311 - …` and `3 Doors Down - …` keep their number in the name, and the tracks `02 - …` and
+  `14 - …` kept from an album keep their track numbers;
 - after a track number, `Artist - Title` gives the artist and title only when all names hold the
   ` - ` and their titles differ (not when every name ends in ` - Live`); otherwise the rest is the
   title;
@@ -69,4 +71,5 @@ another title, artist or track number.
 What each file says about its album is cached per folder with the file's checksum, so a folder is
 read in full once and afterwards only for its new and changed files. During a sync the tags of a
 file are read once, for both its own track and the album of its folder. A folder is only read for
-a file whose tags leave out its album artist, title, artist or track number.
+a file without an album artist tag, and for a file without a title, artist or track number tag
+whose name starts or ends with a number: any other name says the same whatever its folder holds.

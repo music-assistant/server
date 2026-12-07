@@ -11,6 +11,7 @@ from music_assistant.providers.filesystem_local.file_names import (
     TrackFields,
     named_by_earlier_rule,
     read_file_names,
+    reads_alone,
 )
 
 # per folder: the names of its files, each with the title, artist, disc and track it gives
@@ -50,7 +51,21 @@ FOLDERS: list[tuple[str, dict[str, tuple[str, str | None, int | None, int | None
             "11 - C": ("C", None, None, 11),
         },
     ),
+    (
+        "a few tracks kept from an album",
+        {
+            "02 - A": ("A", None, None, 2),
+            "09 - B": ("B", None, None, 9),
+            "14 - C": ("C", None, None, 14),
+        },
+    ),
     ("one track of an album", {"07 - Title": ("Title", None, None, 7)}),
+    ("a late track of an album", {"12. Title": ("Title", None, None, 12)}),
+    ("a late track of an album, named with a space", {"12 Title": ("12 Title", None, None, None)}),
+    (
+        "an artist that starts with a number",
+        {"50 Cent - In Da Club": ("In Da Club", "50 Cent", None, None)},
+    ),
     (
         "a number at the end",
         {f"Track 0{n}": (f"Track 0{n}", None, None, n) for n in (1, 2, 3)},
@@ -137,6 +152,28 @@ def test_the_names_of_a_folder(
         name: (fields.title, fields.artist, fields.disc, fields.track)
         for name, fields in read.items()
     } == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("Queen - Bohemian Rhapsody", True),
+        ("Mr. Brightside", True),
+        ("10cc - Dreadlock Holiday", True),
+        ("1979", True),
+        ("01 - Title", False),
+        ("01_Title", False),
+        ("1-01 Title", False),
+        ("50 Cent - In Da Club", False),
+        ("Track 01", False),
+    ],
+)
+def test_a_name_without_a_number_reads_alone(name: str, expected: bool) -> None:
+    """Only a name that starts or ends with a number depends on the other names of its folder."""
+    assert reads_alone(name) is expected
+    if expected:
+        others = {"01 - Intro": "01 - Intro", "02 - Song": "02 - Song", "Other": "Other"}
+        assert read_file_names({name: name})[name] == read_file_names({name: name, **others})[name]
 
 
 def _tags(**tags: str) -> AudioTags:

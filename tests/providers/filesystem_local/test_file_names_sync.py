@@ -147,6 +147,24 @@ async def test_a_name_fills_only_what_the_tags_leave_out(
     }
 
 
+async def test_names_without_a_number_need_no_read_of_their_folder(
+    mass: MusicAssistant, library: Library
+) -> None:
+    """A file whose name holds no number is named without the other files of its folder."""
+    library.add("Singles/Queen - Bohemian Rhapsody.mp3", title="")
+    library.add("Singles/Mr. Brightside.mp3", artist="The Killers")
+    provider = await _load_provider(mass, library)
+
+    with patch.object(AlbumTracks, "_read_folder") as read_folder:
+        await _sync(provider, library)
+
+    read_folder.assert_not_called()
+    assert await _tracks(mass) == {
+        "Singles/Queen - Bohemian Rhapsody.mp3": ("Bohemian Rhapsody", ["Queen"], 0),
+        "Singles/Mr. Brightside.mp3": ("Mr. Brightside", ["The Killers"], 0),
+    }
+
+
 async def test_an_added_file_changes_what_the_names_of_its_folder_say(
     mass: MusicAssistant, library: Library
 ) -> None:
