@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from aiosxm import NowPlaying
+from aiosxm import Image, NowPlaying
 from music_assistant_models.enums import ImageType
 
 from music_assistant.providers.siriusxm.parsers import (
+    THUMB_SIZE,
     parse_radio,
     parse_stream_metadata,
     parse_track,
+    parse_xtra_playlist,
 )
 
 from .conftest import make_channel, make_track
@@ -41,6 +43,44 @@ def test_parse_radio() -> None:
     }
     # SiriusXM's image service is https-only, so no upgrade step is needed.
     assert all((image.path or "").startswith("https://") for image in radio.metadata.images or [])
+
+
+def test_parse_radio_uses_dark_logo_for_logo() -> None:
+    """Logo uses the transparent dark_logo when SiriusXM provides one."""
+    channel = make_channel()
+    channel.images.append(Image(name="dark_logo", aspect_ratio="1x1", key="dark-logo-key"))
+    radio = parse_radio(channel, INSTANCE_ID, DOMAIN)
+
+    by_type = {image.type: image for image in radio.metadata.images or []}
+    assert by_type[ImageType.THUMB].path == channel.image_url("tile", "1x1", THUMB_SIZE)
+    assert by_type[ImageType.LOGO].path == channel.image_url("dark_logo", "1x1", THUMB_SIZE)
+    assert by_type[ImageType.THUMB].path != by_type[ImageType.LOGO].path
+
+
+def test_parse_radio_falls_back_when_tile_is_missing() -> None:
+    """Thumb and logo fall back when the preferred image kind is absent."""
+    channel = make_channel()
+    channel.images = [
+        Image(name="dark_logo", aspect_ratio="1x1", key="dark-logo-key"),
+        Image(name="background", aspect_ratio="16x9", key="bg-key"),
+    ]
+    radio = parse_radio(channel, INSTANCE_ID, DOMAIN)
+
+    by_type = {image.type: image for image in radio.metadata.images or []}
+    expected = channel.image_url("dark_logo", "1x1", THUMB_SIZE)
+    assert by_type[ImageType.THUMB].path == expected
+    assert by_type[ImageType.LOGO].path == expected
+
+
+def test_parse_xtra_playlist_uses_dark_logo_for_logo() -> None:
+    """Xtra channels use the same thumb/logo split as linear radio."""
+    channel = make_channel(channel_type="channel-xtra")
+    channel.images.append(Image(name="dark_logo", aspect_ratio="1x1", key="dark-logo-key"))
+    playlist = parse_xtra_playlist(channel, INSTANCE_ID, DOMAIN)
+
+    by_type = {image.type: image for image in playlist.metadata.images or []}
+    assert by_type[ImageType.THUMB].path == channel.image_url("tile", "1x1", THUMB_SIZE)
+    assert by_type[ImageType.LOGO].path == channel.image_url("dark_logo", "1x1", THUMB_SIZE)
 
 
 def test_parse_track() -> None:
