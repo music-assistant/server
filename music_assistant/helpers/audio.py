@@ -328,7 +328,7 @@ def build_concat_filelist(paths: list[str], verify_ssl: bool = True) -> str:
 async def realtime_pcm_pacer(
     inner: AsyncGenerator[bytes],
     pcm_format: AudioFormat,
-    initial_burst_s: float = 0.5,
+    initial_burst_s: float,
 ) -> AsyncGenerator[bytes]:
     """
     Pace a PCM byte stream at the format's native rate.

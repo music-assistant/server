@@ -29,6 +29,7 @@ from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.constants import (
     HLS_RADIO_INPUT_BURST,
     HLS_RADIO_SEGMENT_RETRIES,
+    LIVE_SOURCE_INPUT_BURST,
     RADIO_BUFFER_SIZE,
     STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY,
     STREAMDETAILS_INBAND_TITLE_KEY,
@@ -1678,7 +1679,7 @@ async def test_get_media_stream_adds_realtime_pacing_for_audio_source(
         "-readrate",
         "1",
         "-readrate_initial_burst",
-        "0.5",
+        str(LIVE_SOURCE_INPUT_BURST),
     ]
 
 

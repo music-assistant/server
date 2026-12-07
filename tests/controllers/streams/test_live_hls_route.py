@@ -14,7 +14,6 @@ from music_assistant_models.errors import AudioError
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.controllers.streams import live_hls_stream
-from music_assistant.controllers.streams.constants import PacingProfile
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.kept_streams import KeptStreamKey
 from music_assistant.controllers.streams.live_hls_stream import (
@@ -64,8 +63,8 @@ class _LiveRig:
         """
         self.rig = rig
         self.ctrl = rig.ctrl
-        # the pacing every live encode was started with
-        self.pacing: list[tuple[PacingProfile, float | None]] = []
+        # the head start every live encode was started with
+        self.bursts: list[float | None] = []
         serve_flac_as_hls(rig.ctrl, rig.player)
         # the tests set the source a request names
         rig.ctrl._live_sources._resolve_audio_source_request = MagicMock()
@@ -78,14 +77,13 @@ class _LiveRig:
         self.live_claims: list[MagicMock] = []
         rig.ctrl.audio.claim_item.side_effect = self._claim
 
-    def pacing_args(self, profile: PacingProfile, burst: float | None = None) -> list[str]:
+    def pacing_args(self, burst: float | None = None) -> list[str]:
         """
-        Record the pacing of a live encode, and hand its audio over as it comes.
+        Record the head start of a live encode, and hand its audio over as it comes.
 
-        :param profile: The kind of source the stream carries.
         :param burst: Seconds handed over at once.
         """
-        self.pacing.append((profile, burst))
+        self.bursts.append(burst)
         return []
 
     @property
@@ -367,7 +365,7 @@ async def test_a_radio_station_goes_out_as_a_live_stream_with_a_window(
     assert _segments_listed(playlist) == [f"{index}.m4s" for index in range(8)]
     assert audio == rig.rig.pcm[: 7 * 3 * PCM_16.pcm_sample_size]
     # a station rounds its head start of 5 seconds up to two segments
-    assert rig.pacing == [(PacingProfile.RADIO, 6)]
+    assert rig.bursts == [6]
     assert rig.encodes == 1
     rig.ctrl.mass.player_queues.track_loaded_in_buffer.assert_called_once_with(
         QUEUE_ID, ITEM_ID, faded_in=False
@@ -403,7 +401,7 @@ async def test_a_track_without_a_length_to_declare_goes_out_as_an_event_stream(
     assert audio == rig.rig.pcm
     assert _segments_listed(last) == [f"{index}.m4s" for index in range(8)]
     assert last.endswith("#EXTINF:2.000000,\n7.m4s\n#EXT-X-ENDLIST\n")
-    assert rig.pacing == [(PacingProfile.BUFFERED, 12)]
+    assert rig.bursts == [12]
     rig.ctrl._queue_stream_requests.mark_served_to_end.assert_called_once_with(
         QUEUE_ID, SESSION_ID, ITEM_ID
     )
@@ -466,7 +464,7 @@ async def test_the_flow_stream_goes_out_as_an_event_stream(live_rig: _LiveRig) -
     assert _segments_listed(first)[0] == "0.m4s"
     assert audio == rig.rig.pcm
     assert last.endswith("#EXT-X-ENDLIST\n")
-    assert rig.pacing == [(PacingProfile.BUFFERED, 12)]
+    assert rig.bursts == [12]
     assert rig.encodes == 1
     # a flow that ended without a stream of the player is no stream to start
     await rig.release()
@@ -520,7 +518,7 @@ async def test_a_live_source_goes_out_as_a_live_stream_with_a_window(
     rig.ctrl._live_sources._open_audio_source_stream.assert_awaited_once_with(
         session, SOURCE_PLAYER_ID
     )
-    assert rig.pacing == [(PacingProfile.LOW_LATENCY, 3)]
+    assert rig.bursts == [3]
 
     # the source ended: a player that got the end and loads the source again gets a new stream
     for _ in range(100):
