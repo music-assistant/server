@@ -401,10 +401,15 @@ class RaumfeldPlayer(PlayerProtocol):
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         # The base default is the highest level the player offers, which is uncompressed
-        # audio. A room joining a running zone hooks into the host's relay mid-stream, and a
-        # WAV stream carries its format only in the leading header: a late joiner then plays
-        # headerless PCM as noise. FLAC frames are self-describing, so a joiner locks on
-        # cleanly - hence lossless compressed, not uncompressed.
+        # audio. Raumfeld plays the queue as one continuous flow stream by default (see
+        # default_playback_method), so a WAV stream carries its format only in the single
+        # header at the very start of the whole queue. A room joining a running zone hooks
+        # into the host's relay mid-stream, never sees that header, and plays the headerless
+        # PCM as noise - and does not recover until the flow restarts. With flow mode off the
+        # damage is limited (each track is its own file with its own header, so a joiner
+        # recovers at the next track), but flow is the default. FLAC frames are
+        # self-describing, so a joiner locks on cleanly regardless - hence lossless
+        # compressed, not uncompressed.
         return PlaybackQuality.LOSSLESS_COMPRESSED
 
     async def get_config_entries(self) -> list[ConfigEntry]:
