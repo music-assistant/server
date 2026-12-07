@@ -341,6 +341,20 @@ async def test_a_player_fetches_the_playlist_the_init_segment_and_the_segments()
     assert rig.ctrl._active_output_streams == 0
 
 
+async def test_an_hls_stream_with_its_length_gets_no_live_dsp_stage() -> None:
+    """It keeps the segments it encoded, so a DSP change restarts its session instead."""
+    rig = await _hls_rig()
+
+    await _fetch(rig.ctrl, "index.m3u8")
+    await _fetch(rig.ctrl, "0.m4s")
+
+    assert rig.ctrl.audio.select_pcm_format.call_args.kwargs["dsp_stage"] is False
+    call = rig.ctrl.audio.get_live_dsp_stream.call_args
+    assert call.args[3] == (QUEUE_ID, SESSION_ID, ITEM_ID)
+    assert call.kwargs["allow_stage"] is False
+    await _release(rig.ctrl)
+
+
 async def test_every_part_allows_any_origin() -> None:
     """A Cast receiver fetches the parts from the web page of its app."""
     rig = await _hls_rig()

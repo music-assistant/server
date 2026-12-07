@@ -159,6 +159,18 @@ async def test_no_part_of_a_resumed_track_fades_in(rig: SingleItemRig) -> None:
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_file_gets_no_live_dsp_stage(rig: SingleItemRig) -> None:
+    """A file keeps what it encoded, so a DSP change restarts its session instead."""
+    await rig.decode()
+
+    await rig.fetch()
+
+    call = rig.ctrl.audio.get_live_dsp_stream.call_args
+    assert call.args[3] == (QUEUE_ID, SESSION_ID, ITEM_ID)
+    assert call.kwargs["allow_stage"] is False
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
 @pytest.mark.parametrize(
     ("byte_range", "first", "last"),
     [

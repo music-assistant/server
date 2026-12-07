@@ -214,6 +214,14 @@ _CATCHUP: Final[str] = "2"
 REALTIME_COLD_START_BANK: Final[int] = 5
 REALTIME_COLD_START_MAX_REMAINING: Final[int] = 60
 
+# Streams of a player that start within this long after its last DSP save follow later DSP changes
+DSP_LIVE_AFTER_SAVE_SECONDS: Final[float] = 300.0
+
+
+def output_pace(profile: PacingProfile) -> tuple[float, float, float]:
+    """Return the pace, the head start in seconds and the catch-up pace of a stream of a profile."""
+    return float(_PACE), float(STREAM_HEAD_START[profile]), float(_CATCHUP)
+
 
 def pacing_profile(media_type: MediaType, is_realtime: bool = False) -> PacingProfile:
     """

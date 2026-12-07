@@ -27,6 +27,7 @@ def mock_mass() -> Iterator[MagicMock]:
     mass.config.get_player_dsp_config = MagicMock(return_value=SimpleNamespace(enabled=True))
     mass.player_queues.is_playing_queue = MagicMock(return_value=True)
     mass.config.get_player_dsp_config_id = MagicMock(side_effect=lambda player_id: player_id)
+    mass.streams.audio.hand_over_dsp = AsyncMock(return_value=False)
     yield mass
     for scheduled in mass.create_task.call_args_list:
         target = scheduled.args[0] if scheduled.args else None
@@ -257,6 +258,47 @@ class TestDspChangeRestart:
         # waiting never starts playback of a player the user stopped
         assert len(mock_mass.call_later.call_args_list) == len(waits)
         _stop_and_play(controller)[1].assert_not_awaited()
+
+    async def test_settings_change_a_playing_stream_takes_is_not_restarted(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A DSP change the playing stream hands over to needs no restart."""
+        controller = _controller(mock_mass, _player())
+        mock_mass.player_queues.get = MagicMock(return_value=MagicMock(queue_id="player_1"))
+        mock_mass.streams.audio.hand_over_dsp = AsyncMock(return_value=True)
+
+        await controller.on_player_dsp_change("player_1")
+
+        mock_mass.streams.audio.hand_over_dsp.assert_awaited_once_with("player_1")
+        mock_mass.call_later.assert_not_called()
+        _stop_and_play(controller)[0].assert_not_awaited()
+
+    async def test_settings_change_is_handed_over_to_the_streams_of_its_dsp_config(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A change on a group that streams with its member's DSP reaches that member's streams."""
+        controller = _controller(mock_mass, _player())
+        mock_mass.config.get_player_dsp_config_id = MagicMock(return_value="member_1")
+        mock_mass.streams.audio.hand_over_dsp = AsyncMock(return_value=True)
+
+        await controller.on_player_dsp_change("player_1")
+
+        mock_mass.streams.audio.hand_over_dsp.assert_awaited_once_with("member_1")
+
+    async def test_group_change_restarts_even_when_a_stream_could_hand_over(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A group change rebuilds the stream, it is never handed over."""
+        controller = _controller(mock_mass, _player())
+        mock_mass.player_queues.get = MagicMock(return_value=MagicMock(queue_id="player_1"))
+        mock_mass.streams.audio.hand_over_dsp = AsyncMock(return_value=True)
+
+        await controller.on_player_dsp_change("player_1", after_group_change=True)
+
+        mock_mass.streams.audio.hand_over_dsp.assert_not_awaited()
+        mock_mass.call_later.assert_called_once_with(
+            0, controller._resume_queue_after_dsp_change, "player_1"
+        )
 
     async def test_does_nothing_when_not_playing(self, mock_mass: MagicMock) -> None:
         """An idle player has nothing to restart."""
