@@ -22,6 +22,7 @@ from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player, PlayerMedia
 from music_assistant.providers.wiim import player as wiim_player
 from music_assistant.providers.wiim.constants import (
+    CONF_NATIVE_PLAYQUEUE,
     INPUT_MODE_SOURCES,
     PLAYER_ID_PREFIX,
     SOURCE_EXTERNAL,
@@ -1988,6 +1989,24 @@ class TestTrackFetchedAsFile:
 
         mock_provider.mass.create_task.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_native_queue_prevents_file_handover(
+        self,
+        mock_provider: MagicMock,
+        mock_wiim_device: MagicMock,
+        clock: _FakeClock,
+    ) -> None:
+        """File recovery must not replace an active native playlist."""
+        player, device_media = await self._hand_over(mock_provider, mock_wiim_device)
+
+        with patch.object(type(player._native_queue), "active", True):
+            clock.advance(0.4)
+            device_media.position = 10
+            await player._sync_position()
+
+        mock_wiim_device.async_play.assert_awaited_once()
+        assert player._unchecked_file_metadata is None
+
 
 class TestCommandSourceOverride:
     """A command knows what it just started; the device state can still report the old source."""
@@ -2271,3 +2290,185 @@ class TestExternalSessionFromThePolledStatus:
 def test_the_wiim_library_keeps_the_polled_player_status() -> None:
     """The provider reads the status the SDK caches, so pin that the library keeps holding it."""
     assert "_player_properties" in WiimDevice.__annotations__
+
+
+class TestNativePlayQueue:
+    """Test integration of native PlayQueue with the WiiM player."""
+
+    STREAM_URL = "http://192.168.1.80:8097/single/abc/queue/item/uuid:test.wav"
+
+    @pytest.mark.asyncio
+    async def test_native_queue_is_opt_in(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """Native PlayQueue must be disabled by default."""
+        player = _wiim_player(
+            provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device
+        )
+
+        entries = await player.get_config_entries()
+        entry = next(entry for entry in entries if entry.key == CONF_NATIVE_PLAYQUEUE)
+
+        assert entry.default_value is False
+        assert entry.advanced is True
+        assert entry.requires_reload is True
+        assert player._native_queue_enabled() is False
+
+    @pytest.mark.parametrize(
+        ("enabled", "role", "members", "expected"),
+        [
+            (False, NativeGroupRole.STANDALONE, [], False),
+            (True, NativeGroupRole.STANDALONE, [], True),
+            (True, NativeGroupRole.STANDALONE, ["uuid:test"], True),
+            (True, NativeGroupRole.LEADER, ["uuid:test", "uuid:follower"], False),
+            (True, NativeGroupRole.FOLLOWER, [], False),
+        ],
+    )
+    def test_native_queue_eligibility(
+        self,
+        mock_provider: MagicMock,
+        mock_wiim_device: MagicMock,
+        enabled: bool,
+        role: NativeGroupRole,
+        members: list[str],
+        expected: bool,
+    ) -> None:
+        """Only opted-in standalone players may use native PlayQueue."""
+        mock_provider.native_groups.role_of.return_value = role
+        mock_provider.native_groups.members_of.return_value = members
+        player = _wiim_player(
+            provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device
+        )
+
+        with patch.object(player, "get_config_value", return_value=enabled):
+            assert player._native_queue_enabled() is expected
+
+    def test_native_queue_requires_device_ip(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """Native PlayQueue cannot operate without a device IP."""
+        player = _wiim_player(
+            provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device
+        )
+        mock_wiim_device.ip_address = None
+
+        with patch.object(player, "get_config_value", return_value=True):
+            assert player._native_queue_enabled() is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("handled", [True, False])
+    async def test_play_media_delegates_to_native_queue(
+        self,
+        mock_provider: MagicMock,
+        mock_wiim_device: MagicMock,
+        handled: bool,
+    ) -> None:
+        """Native playback suppresses DLNA only when the manager handles it."""
+        player = self._make_player(mock_provider, mock_wiim_device)
+        media = PlayerMedia(
+            uri="library://track/1",
+            title="Track",
+            duration=198,
+            queue_item_id="item1",
+        )
+
+        with patch.object(player._native_queue, "start", AsyncMock(return_value=handled)) as start:
+            await player.play_media(media)
+
+        start.assert_awaited_once()
+        assert start.await_args is not None
+        passed_media, url, metadata = start.await_args.args
+        assert passed_media == media
+        assert url == self.STREAM_URL
+        assert metadata
+
+        if handled:
+            mock_wiim_device.async_play.assert_not_awaited()
+            assert player._unchecked_file_metadata is None
+        else:
+            mock_wiim_device.async_play.assert_awaited_once_with(uri=url, metadata=metadata)
+            assert player._unchecked_file_metadata == metadata
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("handled", [True, False])
+    async def test_enqueue_delegates_to_native_queue(
+        self,
+        mock_provider: MagicMock,
+        mock_wiim_device: MagicMock,
+        handled: bool,
+    ) -> None:
+        """Native enqueue suppresses SetNextAVTransportURI when successful."""
+        player = self._make_player(mock_provider, mock_wiim_device)
+        media = PlayerMedia(
+            uri="library://track/2",
+            title="Next Track",
+            queue_item_id="item2",
+        )
+
+        with patch.object(
+            player._native_queue, "enqueue", AsyncMock(return_value=handled)
+        ) as enqueue:
+            await player.enqueue_next_media(media)
+
+        enqueue.assert_awaited_once()
+        assert enqueue.await_args is not None
+        passed_media, url, metadata = enqueue.await_args.args
+        assert passed_media == media
+        assert url == self.STREAM_URL
+
+        if handled:
+            mock_wiim_device._invoke_upnp_action.assert_not_awaited()
+        else:
+            mock_wiim_device._invoke_upnp_action.assert_awaited_once_with(
+                "AVTransport",
+                "SetNextAVTransportURI",
+                NextURI=url,
+                NextURIMetaData=metadata,
+            )
+
+    @pytest.mark.asyncio
+    async def test_stop_resets_native_queue(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """Stopping playback also resets the native queue session."""
+        player = self._make_player(mock_provider, mock_wiim_device)
+
+        with patch.object(player._native_queue, "reset", AsyncMock()) as reset:
+            await player.stop()
+
+        reset.assert_awaited_once()
+        mock_wiim_device.async_stop.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_poll_synchronizes_native_queue(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """Polling synchronizes native playback when SDK events are missed."""
+        player = self._make_player(mock_provider, mock_wiim_device)
+
+        with patch.object(player._native_queue, "sync_position", AsyncMock()) as sync_position:
+            await player.poll()
+
+        sync_position.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_detach_cleans_up_native_queue(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """Detaching the player releases native queue resources."""
+        player = self._make_player(mock_provider, mock_wiim_device)
+        mock_provider.wiim_controller.remove_device = AsyncMock()
+
+        with patch.object(player._native_queue, "detach", AsyncMock()) as detach:
+            await player.on_detach()
+
+        detach.assert_awaited_once()
+
+    def _make_player(self, provider: MagicMock, device: MagicMock) -> WiimPlayer:
+        """Create a player with a resolved file-based stream."""
+        provider.mass.streams.resolve_stream_url = AsyncMock(return_value=self.STREAM_URL)
+        provider.mass.streams.stream_url_serves_as_file = MagicMock(return_value=True)
+        device._invoke_upnp_action = AsyncMock()
+        player = _wiim_player(provider=provider, protocol_id="uuid:test", device=device)
+        player.update_state = MagicMock()  # type: ignore[misc,method-assign]
+        return player
