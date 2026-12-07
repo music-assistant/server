@@ -189,3 +189,6 @@ EXTERNAL_SOURCES: dict[str, PlayerSource] = {
 # Every source that only mirrors what the device is doing (AirPlay, Spotify Connect, an external
 # streaming session): Music Assistant has no queue of its own playing there.
 REPORTED_SOURCES: dict[str, PlayerSource] = {**PASSIVE_SOURCES, **EXTERNAL_SOURCES}
+
+# Opt-in experimental native playlist transport.
+CONF_NATIVE_PLAYQUEUE = "native_playqueue"

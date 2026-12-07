@@ -9,7 +9,14 @@ import typing
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from music_assistant_models.enums import IdentifierType, PlaybackState, PlayerFeature, PlayerType
+from music_assistant_models.config_entries import ConfigEntry
+from music_assistant_models.enums import (
+    ConfigEntryType,
+    IdentifierType,
+    PlaybackState,
+    PlayerFeature,
+    PlayerType,
+)
 from music_assistant_models.errors import (
     MusicAssistantError,
     PlayerCommandFailed,
@@ -32,6 +39,7 @@ from music_assistant.models.player_protocol import PlayerProtocol
 
 from .constants import (
     BACKEND_OFFICIAL,
+    CONF_NATIVE_PLAYQUEUE,
     EXTERNAL_SOURCES,
     INPUT_MODE_SOURCES,
     PASSIVE_SOURCES,
@@ -43,11 +51,11 @@ from .constants import (
     SOURCE_UNKNOWN,
 )
 from .grouping import NativeGroupRole
+from .native_queue import NativeQueueManager
 from .sources import is_own_stream, resolve_active_source
 
 if TYPE_CHECKING:
     from async_upnp_client.client import UpnpDevice, UpnpService, UpnpStateVariable
-    from music_assistant_models.config_entries import ConfigEntry
     from wiim.models import WiimMediaMetadata
 
     from .grouping import NativeGroupCoordinator
@@ -171,6 +179,7 @@ class WiimPlayer(PlayerProtocol):
         # the firmware lifts the mute on any volume command, so a level set while muted
         # is held here and only sent at the unmute
         self._volume_while_muted: int | None = None
+        self._native_queue = NativeQueueManager(self)
         self._position_sync_task_id = f"wiim_sync_position_{protocol_id}"
 
     @property
@@ -293,6 +302,7 @@ class WiimPlayer(PlayerProtocol):
 
         :param player: The player the protocol is attached to.
         """
+        self._native_queue.attach()
         self._connect_task = self.mass.create_task(self._connect())
 
     async def poll(self) -> None:
@@ -302,11 +312,13 @@ class WiimPlayer(PlayerProtocol):
             return
         await self._sync_position()
         await self._refresh_device_status()
+        await self._native_queue.sync_position()
         # slow, TTL-gated re-read of the native slave list (no busy polling loop)
         await self._native_groups.refresh_leader(self)
 
     async def on_detach(self) -> None:
         """Handle logic when the protocol is detached from its player."""
+        await self._native_queue.detach()
         await super().on_detach()
         self.mass.cancel_timer(self._position_sync_task_id)
         if (connect_task := self._connect_task) is not None:
@@ -341,6 +353,13 @@ class WiimPlayer(PlayerProtocol):
                 max_bit_depth=24,
                 safe_max_bit_depth=24,
             ),
+            ConfigEntry(
+                key=CONF_NATIVE_PLAYQUEUE,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=False,
+                requires_reload=True,
+                advanced=True,
+            ),
         ]
 
     # --- Player commands ---
@@ -365,6 +384,11 @@ class WiimPlayer(PlayerProtocol):
         self._attr_elapsed_time_last_updated = time.time()
         self._ma_stream_uri = stream_url
         self._ma_stream_sent = (stream_url, time.monotonic())
+        # The DLNA file handover recovery must not run while PlayQueue is starting.
+        self._unchecked_file_metadata = None
+        if await self._native_queue.start(media, stream_url, didl_metadata):
+            self._update_ma_state_from_sdk_cache(preferred_source=self._queue_id)
+            return
         self._unchecked_file_metadata = didl_metadata if serves_as_file else None
         try:
             await self.device.async_play(uri=stream_url, metadata=didl_metadata)
@@ -388,6 +412,8 @@ class WiimPlayer(PlayerProtocol):
             media.queue_item_id,
             stream_url,
         )
+        if await self._native_queue.enqueue(media, stream_url, didl_metadata):
+            return
         try:
             await self.device._invoke_upnp_action(
                 "AVTransport",
@@ -420,6 +446,7 @@ class WiimPlayer(PlayerProtocol):
     async def stop(self) -> None:
         """Stop command."""
         self._drop_join_restart_resume()
+        await self._native_queue.reset()
         self._attr_active_source = None
         self._attr_current_media = None
         self._ma_stream_uri = None
@@ -591,6 +618,8 @@ class WiimPlayer(PlayerProtocol):
     ) -> None:
         """Handle PlayQueue events from the SDK."""
         self._update_ma_state_from_sdk_cache()
+        if self._native_queue.active:
+            self.mass.create_task(self._native_queue.sync_position())
 
     # --- Private helpers ---
 
@@ -737,7 +766,9 @@ class WiimPlayer(PlayerProtocol):
         is_ma_source = self._queue_id is not None and self._attr_active_source == self._queue_id
         sdk_has_metadata = bool(media and (media.title or media.artist or media.album))
 
-        if self._attr_active_source is None:
+        if is_ma_source and (native_media := self._native_queue.current_media()) is not None:
+            self._attr_current_media = native_media
+        elif self._attr_active_source is None:
             self._attr_current_media = None
         elif is_ma_source and not sdk_has_metadata:
             # Keep the metadata play_media set until the SDK catches up.
@@ -924,6 +955,10 @@ class WiimPlayer(PlayerProtocol):
         :param since_sent: Seconds since MA handed the device the stream.
         :return: Whether the file was handed over again.
         """
+        # A SetAVTransportURI handover would destroy the device-native playlist.
+        if self._native_queue.active:
+            self._unchecked_file_metadata = None
+            return False
         metadata = self._unchecked_file_metadata
         if metadata is None:
             return False
@@ -1144,3 +1179,12 @@ class WiimPlayer(PlayerProtocol):
             if decoded and decoded.lower() != "unknown":
                 return decoded
         return None
+
+    def _native_queue_enabled(self) -> bool:
+        """Enable the experiment only for explicitly opted-in standalone players."""
+        return (
+            self.get_config_value(CONF_NATIVE_PLAYQUEUE, False) is True
+            and bool(self.native_ip)
+            and len(self._native_groups.members_of(self.protocol_id)) <= 1
+            and self._native_groups.role_of(self.protocol_id) != NativeGroupRole.FOLLOWER
+        )
