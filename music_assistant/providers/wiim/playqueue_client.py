@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from logging import Logger
+from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
 from xml.sax.saxutils import escape
@@ -36,15 +37,9 @@ class PlayQueueClient:
         url = self.endpoint
         parsed = urlsplit(url)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            raise PlayerCommandFailed("Invalid WiiM PlayQueue HTTP endpoint")
+            raise PlayerCommandFailed("Invalid queue HTTP endpoint")
 
-        self.logger.debug(
-            "Native queue: sending %s to %s (discovery=%s, bytes=%s)",
-            action,
-            url,
-            description_url,
-            len(body.encode()),
-        )
+        started = monotonic()
 
         # Use a fresh connection to avoid device-side connection reuse issues.
         try:
@@ -72,30 +67,37 @@ class PlayQueueClient:
                 )
         except (ClientError, TimeoutError) as err:
             raise PlayerCommandFailed(
-                f"WiiM PlayQueue {action} at {url}: {type(err).__name__}: {err}"
+                f"SOAP {action} at {url}: {type(err).__name__}: {err}"
             ) from err
 
         try:
             root = ElementTree.fromstring(payload, forbid_dtd=True)
         except (ElementTree.ParseError, DefusedXmlException) as err:
             raise PlayerCommandFailed(
-                f"WiiM PlayQueue {action} at {url}: HTTP {status}, invalid XML: {payload[:300]!r}"
+                f"SOAP {action} at {url}: HTTP {status}, invalid XML"
             ) from err
 
         if root.find(".//{*}Fault") is not None:
             code = root.findtext(".//{*}errorCode", default="unknown")
             description = root.findtext(".//{*}errorDescription", default="unknown")
             raise PlayerCommandFailed(
-                f"WiiM PlayQueue {action} at {url}: HTTP {status}, SOAP {code}: {description}"
+                f"SOAP {action} at {url}: HTTP {status}, SOAP {code}: {description}"
             )
 
         if not 200 <= status < 300:
-            raise PlayerCommandFailed(f"WiiM PlayQueue {action} at {url}: HTTP {status}")
+            raise PlayerCommandFailed(f"SOAP {action} at {url}: HTTP {status}")
 
         if root.find(f".//{{{service}}}{action}Response") is None:
-            raise PlayerCommandFailed(f"WiiM PlayQueue {action} at {url}: missing SOAP response")
+            raise PlayerCommandFailed(f"SOAP {action} at {url}: missing SOAP response")
 
-        self.logger.debug("Native queue: %s succeeded (HTTP %s)", action, status)
+        self.logger.debug(
+            "Native queue: SOAP %s completed (HTTP %s, %.0f ms, endpoint=%s, discovery=%s)",
+            action,
+            status,
+            (monotonic() - started) * 1000,
+            url,
+            description_url,
+        )
 
         return {element.tag.split("}")[-1]: element.text or "" for element in root.iter()}
 
@@ -123,17 +125,17 @@ class PlayQueueClient:
         try:
             root = ElementTree.fromstring(context, forbid_dtd=True)
         except (ElementTree.ParseError, DefusedXmlException) as err:
-            raise PlayerCommandFailed("Invalid native queue XML") from err
+            raise PlayerCommandFailed("Invalid queue XML") from err
 
         tracks = root.find("Tracks")
         if tracks is None:
-            raise PlayerCommandFailed("Missing native queue tracks")
+            raise PlayerCommandFailed("Missing queue tracks")
 
         urls: list[str] = []
         for track in tracks:
             url = track.findtext("URL")
             if not url:
-                raise PlayerCommandFailed("Missing native queue track URI")
+                raise PlayerCommandFailed("Missing queue track URI")
             urls.append(url)
 
         return urls

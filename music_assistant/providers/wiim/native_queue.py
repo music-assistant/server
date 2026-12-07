@@ -40,6 +40,7 @@ class NativeQueueManager:
         self._dirty = False
         self._edits_blocked = False
         self._cache_valid = True
+        self._position_mismatch_reported = False
 
     @property
     def logger(self) -> Logger:
@@ -52,13 +53,14 @@ class NativeQueueManager:
         return bool(self._entries)
 
     def clear(self) -> None:
-        """Forget the local native playlist, as in v4."""
+        """Forget the local native playlist."""
         self._entries.clear()
         self._soap_client = None
         self._index = None
         self._dirty = False
         self._edits_blocked = False
         self._cache_valid = True
+        self._position_mismatch_reported = False
         self._revision += 1
 
     async def reset(self) -> None:
@@ -115,57 +117,70 @@ class NativeQueueManager:
                 index = int(result["CurrentIndex"])
                 count = int(result["TrackNums"])
                 if count != len(self._entries) or not 1 <= index <= count:
-                    self.logger.warning(
-                        "Native queue mismatch: index=%s count=%s expected=%s",
-                        index,
-                        count,
-                        len(self._entries),
-                    )
+                    if not self._position_mismatch_reported:
+                        self.logger.warning(
+                            "Native queue: index/count mismatch (index=%s, count=%s, expected=%s)",
+                            index,
+                            count,
+                            len(self._entries),
+                        )
+                    else:
+                        self.logger.debug(
+                            "Native queue: mismatch persists (index=%s, count=%s, expected=%s)",
+                            index,
+                            count,
+                            len(self._entries),
+                        )
+                    self._position_mismatch_reported = True
                     return
+                self._position_mismatch_reported = False
                 if index != self._index:
-                    self.logger.info("Experimental native queue index changed to %s", index)
+                    self.logger.debug(
+                        "Native queue: index changed from %s to %s", self._index, index
+                    )
                     self._index = index
                     self._player._attr_elapsed_time = 0
                     self._player._attr_elapsed_time_last_updated = time.time()
                 self._player._update_ma_state_from_sdk_cache()
             except (MusicAssistantError, KeyError, ValueError) as err:
-                self.logger.debug("Experimental native queue read failed: %s", err)
+                self.logger.debug("Native queue: failed to read playback position: %s", err)
 
     async def start(self, media: PlayerMedia, stream_url: str, didl_metadata: str) -> bool:
         """Try native playback; return False to let the player use DLNA."""
         await self.reset()
         enabled = self._player._native_queue_enabled()
-        self.logger.debug(
-            "Native queue v7: play_media ip=%s enabled=%s group=%s role=%s queue_item=%s duration=%s single=%s",
-            self._player.native_ip,
-            enabled,
-            self._player._native_groups.members_of(self._player.protocol_id),
-            self._player._native_groups.role_of(self._player.protocol_id),
-            bool(media.queue_item_id),
-            media.duration,
-            "/single/" in stream_url,
-        )
         if enabled and media.queue_item_id and media.duration and "/single/" in stream_url:
             try:
                 async with self._lock:
                     entries = await self._build_batch(media, stream_url, didl_metadata)
                     try:
                         await self._start_batch(entries)
-                    except Exception:
+                    except Exception as err:
                         if len(entries) == 1:
                             raise
-                        self.logger.exception(
-                            "Native queue v7: bulk start failed; retrying one track"
+                        self.logger.debug(
+                            "Native queue: multi-track startup failed; retrying with one track: %s",
+                            err,
+                            exc_info=True,
                         )
                         await self._start_batch(entries[:1])
-                self.logger.info("Experimental native WiiM queue started")
                 self._player._update_ma_state_from_sdk_cache()
                 return True
-            except Exception:
-                self.logger.exception("Native queue v7: start failed; reverting to DLNA")
+            except (MusicAssistantError, KeyError, ValueError) as err:
+                self.logger.warning("Native queue: startup failed; falling back to DLNA: %s", err)
                 self.clear()
-        else:
-            self.logger.debug("Native queue v7: activation conditions not met; using DLNA")
+            except Exception:
+                self.logger.exception(
+                    "Native queue: unexpected startup failure; falling back to DLNA"
+                )
+                self.clear()
+        elif enabled:
+            self.logger.debug(
+                "Native queue: playback not eligible (queue_item=%s, duration=%s, single=%s)",
+                bool(media.queue_item_id),
+                media.duration,
+                "/single/" in stream_url,
+            )
         return False
 
     async def enqueue(self, media: PlayerMedia, stream_url: str, didl_metadata: str) -> bool:
@@ -185,13 +200,15 @@ class NativeQueueManager:
                             return True
                         # A handover may race the device's physical skip or an MA state poll.
                         # Do not alter the native queue in this situation.
-                        self.logger.debug("Native queue v7: next differs from cached playlist")
+                        self.logger.debug(
+                            "Native queue: next item differs from cached playlist; ignoring handover"
+                        )
                         # Queue edits also emit QUEUE_ITEMS_UPDATED; avoid treating every
                         # stale handover during rapid remote skips as a fresh edit.
                         return True
                     if any(item.queue_item_id == media.queue_item_id for _, item in self._entries):
                         return True
-                    # At the tail, preserve the proven v3 single-track append behavior.
+                    # Append a single track at the tail of the native queue.
                     # A multi-track append has not yet been validated on this firmware.
                     await self._soap(
                         "AppendTracksInQueueEx",
@@ -202,15 +219,11 @@ class NativeQueueManager:
                         Action="",
                     )
                     self._entries.append((stream_url, media))
-                    self.logger.info(
-                        "Experimental native WiiM track appended (count=%s)", count + 1
-                    )
+                    self.logger.debug("Native queue: appended track (count=%s)", count + 1)
                     return True
                 except Exception as err:
-                    self.logger.warning("Experimental native enqueue failed: %s", err)
-                    raise PlayerCommandFailed(
-                        "Native WiiM enqueue failed; restart playback or revert patch"
-                    ) from err
+                    self.logger.warning("Native queue: failed to enqueue track: %s", err)
+                    raise PlayerCommandFailed("Queue enqueue failed; restart playback") from err
         return False
 
     @property
@@ -220,7 +233,7 @@ class NativeQueueManager:
             if endpoint is None:
                 native_ip = self._player.native_ip
                 if native_ip is None:
-                    raise PlayerCommandFailed("WiiM IP address is unavailable")
+                    raise PlayerCommandFailed("Device IP address is unavailable")
                 address = ip_address(native_ip)
                 host = f"[{address}]" if address.version == 6 else str(address)
                 endpoint = f"http://{host}:59152/upnp/control/PlayQueue1"
@@ -252,7 +265,7 @@ class NativeQueueManager:
                 except (MusicAssistantError, KeyError, ValueError) as err:
                     self._edits_blocked = True
                     self.logger.warning(
-                        "Native queue v7: reconciliation suspended until new playback: %s", err
+                        "Native queue: reconciliation suspended until playback restarts: %s", err
                     )
 
     async def _soap(self, action: str, **args: Any) -> dict[str, str]:
@@ -307,11 +320,11 @@ class NativeQueueManager:
                 )
                 entries.append((url, upcoming, metadata))
             except (MusicAssistantError, KeyError, ValueError) as err:
-                self.logger.warning("Native queue v7: lookahead stopped: %s", err)
+                self.logger.debug("Native queue: lookahead stopped: %s", err)
                 break
         # Guard against session changes or edits while the URLs were being prepared.
         if data.session_id != media.queue_session_id:
-            raise PlayerCommandFailed("Native queue playback session changed during preparation")
+            raise PlayerCommandFailed("Playback session changed during queue preparation")
         current = queues.items(queue_id, limit=len(entries), offset=offset)
         if [item.queue_item_id for item in current] != [m.queue_item_id for _, m, _ in entries]:
             return entries[:1]
@@ -328,7 +341,7 @@ class NativeQueueManager:
         await self._soap("PlayQueueWithIndex", QueueName="MA-Native", Index=1)
         self._entries = [(u, m) for u, m, _ in entries]
         self._index = 1
-        self.logger.warning("Native queue v7: started with %s tracks", len(entries))
+        self.logger.debug("Native queue: started with %s tracks", len(entries))
 
     def _edit_context(self, current: PlayerMedia) -> str | None:
         """Return the MA queue ID only for ordinary single-track playback."""
@@ -358,7 +371,7 @@ class NativeQueueManager:
         result = await self._soap("GetQueueIndex", QueueName="CurrentQueue")
         index, count = int(result["CurrentIndex"]), int(result["TrackNums"])
         if count != len(self._entries) or not 1 <= index <= count:
-            raise PlayerCommandFailed("Native queue index/count mismatch")
+            raise PlayerCommandFailed("Queue index/count mismatch")
         return index
 
     async def _verify_device_order(
@@ -416,7 +429,7 @@ class NativeQueueManager:
             return
         if await self._device_urls() != [u for u, _ in self._entries]:
             self._cache_valid = False
-            raise PlayerCommandFailed("Native queue changed externally; restart playback")
+            raise PlayerCommandFailed("Queue changed externally; restart playback")
         index = await self._read_index()
         current = self._entries[index - 1][1]
         queue_id = self._edit_context(current)
@@ -425,7 +438,9 @@ class NativeQueueManager:
         queues = self._player.mass.player_queues
         offset = queues.index_by_id(queue_id, current.queue_item_id)
         if offset is None:
-            self.logger.warning("Native queue v7: playing item absent from MA; no live edit")
+            self.logger.debug(
+                "Native queue: playing item absent from MA queue; skipping reconciliation"
+            )
             return
         items = []
         for item in queues.items(
@@ -548,6 +563,6 @@ class NativeQueueManager:
                 )
                 changes += 1
         if changes:
-            self.logger.warning(
-                "Native queue v7: reconciled %s edits, %s upcoming tracks", changes, len(desired)
+            self.logger.debug(
+                "Native queue: reconciled %s edits, %s upcoming tracks", changes, len(desired)
             )
