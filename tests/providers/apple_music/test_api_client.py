@@ -327,6 +327,20 @@ async def test_iter_all_items_page_without_servable_items_aborts() -> None:
 
 
 @pytest.mark.asyncio
+async def test_iter_all_items_stops_slicing_when_no_first_slice_is_servable() -> None:
+    """When only the lean request works, a page costs its first-level slices, not every item."""
+    client, provider = _make_client()
+    client.get_data = AsyncMock(  # type: ignore[method-assign]
+        side_effect=_library_with_bad_items(250, set(range(250)))
+    )
+    with pytest.raises(RetriesExhausted):
+        await client.get_all_items("me/library/songs", media_type=MediaType.TRACK)
+    # the page, the lean total request and the four 25-item slices
+    assert client.get_data.call_count == 6
+    provider.report_skipped_sync_item.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_iter_all_items_rate_limited_page_is_not_sliced() -> None:
     """A page that stays rate limited aborts the listing rather than adding more requests."""
     client, provider = _make_client()

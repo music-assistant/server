@@ -421,10 +421,11 @@ class AppleMusicAPIClient:
         # a lean request fails too during an outage, which should abort the listing instead
         total = int((await self.get_data(endpoint, limit=1))["meta"]["total"])
         end = min(offset + page_size, total)
-        items = await self._get_slices(endpoint, key, offset, end, media_type, kwargs)
-        if not items and end - offset == page_size:
-            # a full page of nothing points to a wider problem than a few songs
-            raise page_error
+        # a full page without a single servable slice points to a wider problem than a few songs
+        full_page_error = page_error if end - offset == page_size else None
+        items = await self._get_slices(
+            endpoint, key, offset, end, media_type, kwargs, full_page_error
+        )
         return {key: items, "next": end < total}
 
     async def _get_slices(
@@ -435,19 +436,16 @@ class AppleMusicAPIClient:
         end: int,
         media_type: MediaType,
         kwargs: dict[str, Any],
+        all_failed_error: RetriesExhausted | None = None,
     ) -> list[dict[str, Any]]:
         """Return the items from start to end in smaller slices, skipping those Apple cannot serve."""
         size = next((size for size in _PAGE_SLICE_SIZES if size < end - start), 1)
+        bounds = [(s, min(s + size, end)) for s in range(start, end, size)]
+        results = [await self._get_slice(endpoint, key, s, e, kwargs) for s, e in bounds]
+        if all_failed_error and not any(key in result for result in results):
+            raise all_failed_error
         items: list[dict[str, Any]] = []
-        for slice_start in range(start, end, size):
-            slice_end = min(slice_start + size, end)
-            slice_kwargs = {**kwargs, "limit": slice_end - slice_start, "offset": slice_start}
-            try:
-                result = await self._get_page(endpoint, key, slice_start, slice_kwargs)
-            except RetriesExhausted as err:
-                if is_rate_limit_error(err):
-                    raise
-                result = {}
+        for (slice_start, slice_end), result in zip(bounds, results, strict=True):
             if key in result:
                 items += result[key]
             elif slice_end - slice_start > 1:
@@ -463,6 +461,19 @@ class AppleMusicAPIClient:
                     ),
                 )
         return items
+
+    async def _get_slice(
+        self, endpoint: str, key: str, start: int, end: int, kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Return one slice of a paged listing, or an empty dict when Apple keeps failing on it."""
+        try:
+            return await self._get_page(
+                endpoint, key, start, {**kwargs, "limit": end - start, "offset": start}
+            )
+        except RetriesExhausted as err:
+            if is_rate_limit_error(err):
+                raise
+            return {}
 
     def _headers_for(self, endpoint: str) -> dict[str, str]:
         """Return the auth headers for a request to the given endpoint."""
