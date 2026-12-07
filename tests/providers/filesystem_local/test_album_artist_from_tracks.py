@@ -446,6 +446,28 @@ async def test_an_album_folder_becomes_a_compilation_with_a_track_of_another_art
     assert await _albums(mass) == {"Hits / Various Artists": ["1", "2", "3"]}
 
 
+async def test_an_album_follows_a_disc_folder_that_is_added_or_removed(
+    mass: MusicAssistant, library: Library
+) -> None:
+    """The album of an album folder follows a whole disc folder that is added or removed."""
+    for number in (1, 2):
+        library.add(f"Hits/CD1/1-{number}.mp3", artist="Queen", album="Hits", track=str(number))
+    provider = await _load_provider(mass, library)
+    await _sync(provider, library)
+    assert await _albums(mass) == {"Hits / Queen": ["1-1", "1-2"]}
+
+    for number in (1, 2):
+        library.add(f"Hits/CD2/2-{number}.mp3", artist="ABBA", album="Hits", track=str(number))
+    await _sync(provider, library)
+    assert await _albums(mass) == {"Hits / Various Artists": ["1-1", "1-2", "2-1", "2-2"]}
+
+    for number in (1, 2):
+        library.remove(f"Hits/CD2/2-{number}.mp3")
+    (library.root / "Hits/CD2").rmdir()
+    await _sync(provider, library)
+    assert await _albums(mass) == {"Hits / Queen": ["1-1", "1-2"]}
+
+
 async def test_an_added_file_of_a_tagged_folder_is_read_alone(
     mass: MusicAssistant, library: Library
 ) -> None:

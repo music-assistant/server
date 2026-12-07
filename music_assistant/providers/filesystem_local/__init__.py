@@ -2977,6 +2977,7 @@ class LocalFileSystemProvider(MusicProvider):
             {"instance_id": self.instance_id, "various_artists": VARIOUS_ARTISTS_NAME},
             limit=0,
         ):
+            await asyncio.sleep(0)
             # a CUE sheet's tracks are read again through the CUE sheet itself
             item_id = db_row["provider_item_id"]
             paths.add(parsed[0] if (parsed := parse_cue_track_id(item_id)) else item_id)

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import os
 from collections import OrderedDict
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final
 
@@ -19,6 +20,7 @@ from music_assistant_models.helpers import create_safe_string
 from music_assistant.constants import UNKNOWN_ARTIST, VARIOUS_ARTISTS_NAME
 
 from .constants import CACHE_CATEGORY_TRACK_SUMMARIES, TRACK_EXTENSIONS
+from .helpers import get_album_dir
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -197,7 +199,7 @@ class AlbumTracks:
         if item.relative_path in self._synced:
             albums = self._albums_now.setdefault(item.relative_parent_path, set())
             if tags.album:
-                albums.add(album_key(tags.album))
+                albums.add(tags.album)
         return tags
 
     def processed(self, path: str) -> None:
@@ -235,39 +237,42 @@ class AlbumTracks:
         """
         Return the files whose album artist may change with the files this sync processed.
 
-        These are the files without an album artist tag in the folder of an added, changed or
-        removed file, that name the album that file named before or names now. Only a folder
-        read for its album before holds such files.
+        These are the files without an album artist tag that name the album an added, changed
+        or removed file named before or names now, in the folder of that file and in the other
+        folders of its album. Only a folder read for its album before holds such files.
 
         :param removed: The relative paths of the audio files this sync found removed.
         """
-        files: list[FileSystemItem] = []
+        files: dict[str, FileSystemItem] = {}
         folders = self._albums_now.keys() | {os.path.dirname(path) for path in removed}
         for folder in folders:
             await asyncio.sleep(0)
-            if folder in self._before:
-                stored = self._before[folder]
-            else:
-                stored = await self._cached_entry(folder)
-            summaries = {
-                os.path.join(folder, filename): summary
-                for filename, entry in stored.items()
-                if (summary := _from_cache(entry, folder)) is not None
-            }
-            touched = {path for path in summaries if path in self._synced or path in removed}
+            before = await self._summaries_before(folder)
             albums = self._albums_now.get(folder, set()) | {
-                key for path in touched if (key := summaries[path].album_key)
+                summary.album
+                for path, summary in before.items()
+                if summary.album and (path in self._synced or path in removed)
             }
-            if paths := {
-                path
-                for path, summary in summaries.items()
-                if not summary.has_album_artist
-                and summary.album_key in albums
-                and path not in touched
-            }:
-                read_folder = await self._folder(folder)
-                files.extend(read_folder.files[path] for path in paths if path in read_folder.files)
-        return files
+            keys = {album_key(album) for album in albums}
+            for album_folder in await self._album_folders(folder, albums):
+                summaries = (
+                    before if album_folder == folder else await self._summaries_before(album_folder)
+                )
+                if paths := {
+                    path
+                    for path, summary in summaries.items()
+                    if not summary.has_album_artist
+                    and summary.album_key in keys
+                    and path not in self._synced
+                    and path not in removed
+                }:
+                    read_folder = await self._folder(album_folder)
+                    files.update(
+                        (path, read_folder.files[path])
+                        for path in paths
+                        if path in read_folder.files
+                    )
+        return list(files.values())
 
     async def _summaries(self, folder: str, include_subfolders: bool) -> dict[str, TrackSummary]:
         """Return the summaries of the audio files of a folder, and of its subfolders if asked."""
@@ -344,6 +349,33 @@ class AlbumTracks:
                 )
                 return
         result.add(item, TrackSummary.from_tags(tags, item.relative_parent_path))
+
+    async def _summaries_before(self, folder: str) -> dict[str, TrackSummary]:
+        """Return the summaries of the files of a folder as they were before this sync."""
+        stored = self._before.get(folder)
+        if stored is None:
+            stored = await self._cached_entry(folder)
+        return {
+            os.path.join(folder, filename): summary
+            for filename, entry in stored.items()
+            if (summary := _from_cache(entry, folder)) is not None
+        }
+
+    async def _album_folders(self, folder: str, albums: set[str]) -> set[str]:
+        """Return a folder and the other folders of the albums its files name."""
+        folders = {folder}
+        for album in albums:
+            if (album_folder := get_album_dir(folder, album)) is None:
+                continue
+            folders.add(album_folder)
+            # the album folder may be gone with its files
+            with suppress(MusicAssistantError, OSError):
+                folders.update(
+                    item.relative_path
+                    for item in await self._provider._scandir(album_folder)
+                    if item.is_dir
+                )
+        return folders
 
     async def _cached_entry(self, folder: str) -> dict[str, object]:
         """Return the cache entry of a folder, empty when there is none."""
