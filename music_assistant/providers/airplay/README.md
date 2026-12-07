@@ -467,6 +467,8 @@ for the player: each of those plays a new stream from the source's position anyw
 
 When the binary of a playing player exits unexpectedly, a group member leaves its group and
 gets a bounded re-join (`schedule_group_rejoin()`, on `AIRPLAY_REJOIN_ATTEMPT_DELAYS`). A
+stream that never connected leaves its group the same way but lines up no re-join of its own,
+so a re-join attempt whose stream fails counts as an attempt and the backoff moves on. A
 solo player that played its own queue asks the queue to restart where it played
 (`player_queues.restart_lost_flow_stream()`); the queue skips that once a command halted or
 moved it on, or when it restarted too often already, and a restart that fails leaves the player

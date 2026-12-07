@@ -4053,16 +4053,20 @@ async def test_process_idle_timeout_cleans_up_command_pipe() -> None:
 
 
 async def _run_unexpected_process_death(
-    player: MagicMock, *, still_owned: bool = True
+    player: MagicMock, *, still_owned: bool = True, connected: bool = True
 ) -> AirPlayStream:
     """
     Drive the stderr reader through an unexpected process exit.
 
     :param still_owned: Whether the dying stream is still the player's current
         one. False models a stream a newer session already superseded.
+    :param connected: Whether the stream had connected to its device. False models
+        a join that failed.
     """
     stream = AirPlayStream(player)
     stream._leave_group = MagicMock()  # type: ignore[method-assign]
+    if connected:
+        stream._connected.set()
     if still_owned:
         player.stream = stream
     process = MagicMock()
@@ -4128,6 +4132,25 @@ async def test_unexpected_death_of_leader_schedules_rejoin_to_members() -> None:
 
 
 @pytest.mark.asyncio
+async def test_death_of_a_stream_that_never_connected_leaves_the_group_without_a_rejoin() -> None:
+    """A member whose stream dies before it connected leaves its group, as a failed join."""
+    player = _make_player()
+    player.synced_to = "leader"
+    player.group_members = []
+    leader = MagicMock()
+    leader.group_members = ["leader", player.protocol_id, "sibling"]
+    player.provider.mass.players.get_protocol.return_value = leader
+
+    stream = await _run_unexpected_process_death(player, connected=False)
+
+    stream._leave_group.assert_called_once_with(leader.player, "plplayera0001")  # type: ignore[attr-defined]
+    player.schedule_group_rejoin.assert_not_called()
+    player.set_state_from_stream.assert_called_once_with(
+        state=PlaybackState.IDLE, elapsed_time=0, stream=stream
+    )
+
+
+@pytest.mark.asyncio
 async def test_receiver_taken_over_leaves_the_group_without_a_rejoin(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -4149,6 +4172,7 @@ async def test_receiver_taken_over_leaves_the_group_without_a_rejoin(
     stream._cli_proc = process
 
     async def _stderr_lines() -> AsyncGenerator[str]:
+        yield "[STATUS] connected"
         yield "[STATUS] receiver_closed"
 
     with (
@@ -4238,6 +4262,7 @@ def _queue_stream(player: MagicMock, source_id: str = "plplayera0001") -> AirPla
     """Build the published stream of a session that plays the queue of the given source."""
     stream = AirPlayStream(player)
     stream._leave_group = MagicMock()  # type: ignore[method-assign]
+    stream._connected.set()
     stream.session = MagicMock()
     stream.session.media = PlayerMedia(uri="flow", source_id=source_id, queue_session_id="session1")
     player.stream = stream

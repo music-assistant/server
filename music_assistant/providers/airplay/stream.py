@@ -1778,7 +1778,9 @@ class AirPlayStream:
                                 session.end_silent_member(player, taken_over=self._receiver_closed)
                             )
                         return
-                    if self.handle_stream_loss():
+                    # a stream that never connected is a join that failed, which lines up no
+                    # return of its own
+                    if self.handle_stream_loss(rejoin=self.connected):
                         return
                 player.set_state_from_stream(state=PlaybackState.IDLE, elapsed_time=0, stream=self)
                 if not self.ended_cleanly:
