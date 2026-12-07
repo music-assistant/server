@@ -50,8 +50,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Tags are mutable, so the fetched tag is verified against the pinned SHA. Renovate bumps
 # both together.
 # renovate: datasource=github-tags depName=FFmpeg/FFmpeg
-ARG FFMPEG_VERSION=9.0.1
-ARG FFMPEG_SHA=bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa
+ARG FFMPEG_VERSION=9.0.3
+ARG FFMPEG_SHA=76c070aa057b590b75343e848f8b98b03c496572
 RUN set -x \
     && git init /tmp/ffmpeg \
     && cd /tmp/ffmpeg \
