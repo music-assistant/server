@@ -38,6 +38,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_drop_http_profile,
     _migrate_drop_smart_shuffle_optimize_smart_fades,
     _migrate_drop_ugp_output_format,
+    _migrate_dsp_default_limiter,
     _migrate_dsp_gains,
     _migrate_dynamic_volume_normalization_to_automatic,
     _migrate_emby_album_artists_heal,
@@ -122,6 +123,56 @@ def test_migrate_dsp_gains_moves_both_gains_into_gain_filters_once() -> None:
         limiter,
         tone,
         {"type": "gain", "enabled": True, "gain": 2.0},
+    ]
+
+
+def test_migrate_dsp_default_limiter_adds_one_limiter_once() -> None:
+    """A stored config or preset without a Safety Limiter gets one at the end, once."""
+    tone = {"type": "tone_control", "enabled": True, "bass_level": 2.0}
+    own_limiter = {"type": "safety_limiter", "enabled": False, "ceiling": -6.0}
+    data: dict[str, Any] = {
+        "player_dsp": {
+            "without": {"enabled": True, "filters": [tone]},
+            "no_filters": {"enabled": False},
+            "with": {"enabled": True, "filters": [own_limiter, tone]},
+            "malformed": {"enabled": True, "filters": "none"},
+            "not_a_config": None,
+        },
+        "player_dsp_presets": {
+            "preset_a": {"name": "A", "preset_id": "a", "config": {"filters": [tone]}},
+            "malformed": "none",
+        },
+    }
+
+    assert _migrate_dsp_default_limiter(data) is True
+    migrated = deepcopy(data)
+    assert _migrate_dsp_default_limiter(data) is False
+
+    limiter = {"type": "safety_limiter", "enabled": True}
+    assert data == migrated
+    assert data["player_dsp"] == {
+        "without": {"enabled": True, "filters": [tone, limiter]},
+        "no_filters": {"enabled": False, "filters": [limiter]},
+        "with": {"enabled": True, "filters": [own_limiter, tone]},
+        "malformed": {"enabled": True, "filters": "none"},
+        "not_a_config": None,
+    }
+    assert data["player_dsp_presets"] == {
+        "preset_a": {"name": "A", "preset_id": "a", "config": {"filters": [tone, limiter]}},
+        "malformed": "none",
+    }
+
+
+async def test_migrate_adds_the_limiter_after_the_migrated_output_gain() -> None:
+    """The settings migration puts the Safety Limiter behind the Gain filter of an output gain."""
+    data: dict[str, Any] = {"player_dsp": {"p1": {"enabled": True, "output_gain": 3.0}}}
+
+    assert await migrate(data) is True
+
+    assert data["player_dsp"]["p1"]["filters"] == [
+        {"type": "gain", "enabled": True, "gain": 0.0},
+        {"type": "gain", "enabled": True, "gain": 3.0},
+        {"type": "safety_limiter", "enabled": True},
     ]
 
 

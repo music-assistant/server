@@ -16,6 +16,7 @@ from music_assistant_models.enums import IdentifierType
 from music_assistant.constants import (
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED,
     CONF_DSP_GAINS_MIGRATED,
+    CONF_DSP_LIMITER_MIGRATED,
     CONF_PLAYER_DSP,
     CONF_PLAYER_PROTOCOLS,
     CONF_PLAYER_QUEUES,
@@ -1358,13 +1359,14 @@ async def test_new_installation_gets_no_backup(tmp_path: Path) -> None:
 
     # and with the AirPlay sync adjust on its current sign, one Sendspin output per player,
     # Smart Fades only set up automatically on its recommended hardware and the DSP gains as
-    # Gain filters
+    # Gain filters, with a Safety Limiter
     assert controller._data == {
         **FLAGS,
         CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED: True,
         CONF_SENDSPIN_ONE_OUTPUT_MIGRATED: True,
         CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED: True,
         CONF_DSP_GAINS_MIGRATED: True,
+        CONF_DSP_LIMITER_MIGRATED: True,
     }
     assert list(tmp_path.iterdir()) == []
 
