@@ -765,6 +765,32 @@ async def test_http_setup_stops_when_the_session_is_reselected() -> None:
     ctrl.mass.players.deselect_source.assert_not_awaited()
 
 
+async def test_live_hls_setup_turns_a_reselected_session_away_without_an_error() -> None:
+    """A live HLS stream of a session selected again meanwhile gets the 404 the stream route does."""
+    session = _session()
+    ctrl, provider, _player, _store = _controller(session)
+
+    async def supersede_session(*_args: Any) -> None:
+        session.playback_session_id = "replacement-session"
+
+    provider.on_source_selected = AsyncMock(side_effect=supersede_session)
+    request = _request(session_id=session.playback_session_id)
+    request.match_info["hls_part"] = "index.m3u8"
+
+    with pytest.raises(web.HTTPNotFound, match="superseded"):
+        await ctrl.serve_audio_source_stream(request)
+
+    ctrl.logger.error.assert_not_called()
+    ctrl.logger.debug.assert_any_call(
+        "Refusing %s request to %s: %s",
+        "GET",
+        request.path,
+        "AudioSource session was superseded",
+    )
+    provider.on_source_unselected.assert_awaited_once()
+    ctrl.mass.players.deselect_source.assert_not_awaited()
+
+
 async def test_direct_pcm_setup_stops_when_the_session_is_reselected() -> None:
     """PCM setup cannot stamp its stream token onto a newer source selection."""
     session = _session()

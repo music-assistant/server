@@ -21,7 +21,7 @@ from music_assistant.controllers.streams.constants import (
     PacingProfile,
     output_pacing_args,
 )
-from music_assistant.controllers.streams.errors import root_cause
+from music_assistant.controllers.streams.errors import AudioSourceSupersededError, root_cause
 from music_assistant.controllers.streams.file_stream import is_connected
 from music_assistant.controllers.streams.hls_stream import PLAYLIST_NAME
 from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
@@ -563,7 +563,8 @@ class LiveSources:
         :param session: The session of the live source playing on a player.
         :param consumer_player_id: The id of the output protocol that will consume the stream.
         :raises AudioSourceRefusedError: When the plugin of the source refuses this consumer.
-        :raises AudioError: When the provider is not available or the session was superseded.
+        :raises AudioSourceSupersededError: When the session was superseded.
+        :raises AudioError: When the provider is not available.
         """
         prov = self.mass.get_provider(session.provider_instance_id)
         if not isinstance(prov, AudioSourceMixin):
@@ -584,7 +585,7 @@ class LiveSources:
             if not self.mass.players.claim_audio_source_session(
                 session, playback_session_id, stream_session_id
             ):
-                raise AudioError("AudioSource session was superseded")
+                raise AudioSourceSupersededError("AudioSource session was superseded")
             if (streamdetails := session.streamdetails) is None:
                 with request_priority(RequestPriority.HIGH):
                     streamdetails = await prov.get_stream_details(
@@ -711,8 +712,9 @@ class LiveSources:
             try:
                 # the owner for both, as the stream route does
                 source_stream = await self._open_audio_source_stream(session, session.player_id)
-            except AudioSourceRefusedError as err:
-                # logged where the source refused
+            except (AudioSourceRefusedError, AudioSourceSupersededError) as err:
+                # logged where the source refused; a superseded session is no error, as on
+                # the stream route
                 raise web.HTTPNotFound(reason=str(err)) from err
             except Exception as err:
                 self.streams.logger.error(

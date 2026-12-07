@@ -23,6 +23,10 @@ class RadioStreamRefusedError(AudioError):
         )
 
 
+class AudioSourceSupersededError(AudioError):
+    """Raised when the session of a live source no longer plays by the time a stream claims it."""
+
+
 def root_cause(err: BaseException) -> BaseException:
     """Return the deepest error in a chain of re-raises that still says something."""
     # a bare TimeoutError() ends plenty of chains: taking it would report nothing
