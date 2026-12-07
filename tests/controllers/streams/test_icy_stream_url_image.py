@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from unittest.mock import MagicMock
 
 from music_assistant_models.enums import ContentType, MediaType, StreamType
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.streams.radio import RadioStreams
 
 _STATION_IMAGE = "https://example.invalid/station.png"
 
@@ -28,7 +29,7 @@ def _parse(stream_url: str) -> tuple[StreamDetails, MagicMock]:
         duration=0,
     )
     meta = f"StreamTitle='Tinashe - Too Easy';StreamUrl='{stream_url}';StreamArtwork='';"
-    StreamsAudio(mass)._radio._parse_icy_metadata(meta.encode(), sd)
+    RadioStreams(mass, logging.getLogger(__name__))._parse_icy_metadata(meta.encode(), sd)
     return sd, mass
 
 

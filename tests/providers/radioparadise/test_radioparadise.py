@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -10,11 +11,11 @@ from music_assistant_models.enums import ContentType, MediaType, StreamType
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.constants import (
     STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY,
     STREAMDETAILS_INBAND_TITLE_KEY,
 )
+from music_assistant.controllers.streams.radio import RadioStreams
 from music_assistant.providers.radioparadise import SUPPORTED_FEATURES
 from music_assistant.providers.radioparadise.helpers import find_song_by_stream_title
 from music_assistant.providers.radioparadise.provider import RadioParadiseProvider
@@ -226,11 +227,11 @@ async def test_controller_to_provider_inband_handoff(
 ) -> None:
     """The controller's captured ICY title is consumed by Radio Paradise enrichment."""
     sd = _stream_details(opt_in=True)
-    audio = StreamsAudio(MagicMock())
-    audio_mass = cast("Any", audio.mass)
-    audio_mass.metadata.normalize_radio_artist_name.side_effect = lambda artist: artist
-    audio_mass.metadata.get_radio_stream_station_image.return_value = None
-    audio._radio._parse_icy_metadata(b"StreamTitle='Mary Gauthier - Mercy Now';", sd)
+    radio = RadioStreams(MagicMock(), logging.getLogger(__name__))
+    mass = cast("Any", radio.mass)
+    mass.metadata.normalize_radio_artist_name.side_effect = lambda artist: artist
+    mass.metadata.get_radio_stream_station_image.return_value = None
+    radio._parse_icy_metadata(b"StreamTitle='Mary Gauthier - Mercy Now';", sd)
     assert sd.data is not None
     sd.data["block_data"] = _block()
 

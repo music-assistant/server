@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from unittest.mock import MagicMock
 
 import pytest
@@ -10,7 +11,7 @@ from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.metadata.radio import RadioArtworkMixin
-from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.streams.radio import RadioStreams
 
 
 @pytest.mark.parametrize(
@@ -36,7 +37,9 @@ def test_html_entities_are_decoded(
         duration=0,
     )
 
-    StreamsAudio(mass)._radio._parse_icy_metadata(f"StreamTitle='{stream_title}';".encode(), sd)
+    RadioStreams(mass, logging.getLogger(__name__))._parse_icy_metadata(
+        f"StreamTitle='{stream_title}';".encode(), sd
+    )
 
     assert sd.stream_title == f"{expected_artist} - {expected_title}"
     assert sd.stream_metadata is not None
@@ -65,7 +68,7 @@ def test_repeated_title_is_applied_once(stream_title: str) -> None:
         duration=0,
         queue_id="queue1",
     )
-    radio = StreamsAudio(mass)._radio
+    radio = RadioStreams(mass, logging.getLogger(__name__))
 
     for title in (stream_title, stream_title, stream_title, "Daft Punk - One More Time"):
         radio._parse_icy_metadata(f"StreamTitle='{title}';".encode(), sd)

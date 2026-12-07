@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import struct
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -13,7 +14,6 @@ from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.metadata.radio import RadioArtworkMixin
-from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.constants import (
     STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY,
     STREAMDETAILS_INBAND_TITLE_KEY,
@@ -29,6 +29,7 @@ from music_assistant.controllers.streams.ogg_handler import (
     OGG_FLAG_EOS,
     get_chained_ogg_stream,
 )
+from music_assistant.controllers.streams.radio import RadioStreams
 
 DEFAULT_VENDOR = "Music Assistant"
 DEFAULT_SERIAL = 1
@@ -190,20 +191,20 @@ def _stream_details(*, opt_in: bool) -> StreamDetails:
 
 def test_ogg_metadata_handoff_requires_explicit_opt_in() -> None:
     """Only opted-in providers receive chained-Ogg titles through StreamDetails.data."""
-    audio = StreamsAudio(MagicMock())
+    radio = RadioStreams(MagicMock(), logging.getLogger(__name__))
     metadata = {"title": "Some Song", "artist": "Some Artist"}
 
     opted_in = _stream_details(opt_in=True)
-    audio._radio.handle_inband_metadata(opted_in, metadata)
+    radio.handle_inband_metadata(opted_in, metadata)
     assert opted_in.data is not None
     assert opted_in.data[STREAMDETAILS_INBAND_TITLE_KEY] == "Some Artist - Some Song"
     assert opted_in.stream_metadata is None
 
     legacy = _stream_details(opt_in=False)
-    legacy_mass = cast("Any", audio.mass)
+    legacy_mass = cast("Any", radio.mass)
     legacy_mass.metadata.normalize_radio_artist_name.side_effect = lambda artist: artist
     legacy_mass.metadata.get_radio_stream_station_image.return_value = None
-    audio._radio.handle_inband_metadata(legacy, metadata)
+    radio.handle_inband_metadata(legacy, metadata)
     assert legacy.stream_metadata is not None
     assert legacy.stream_metadata.title == "Some Song"
     assert legacy.stream_metadata.artist == "Some Artist"
@@ -211,13 +212,13 @@ def test_ogg_metadata_handoff_requires_explicit_opt_in() -> None:
 
 def test_ogg_metadata_decodes_html_entities() -> None:
     """Entity-encoded Ogg fields reach the player metadata decoded."""
-    audio = StreamsAudio(MagicMock())
-    audio_mass = cast("Any", audio.mass)
-    audio_mass.metadata.normalize_radio_artist_name.side_effect = lambda artist: artist
-    audio_mass.metadata.get_radio_stream_station_image.return_value = None
+    radio = RadioStreams(MagicMock(), logging.getLogger(__name__))
+    mass = cast("Any", radio.mass)
+    mass.metadata.normalize_radio_artist_name.side_effect = lambda artist: artist
+    mass.metadata.get_radio_stream_station_image.return_value = None
     details = _stream_details(opt_in=False)
 
-    audio._radio.handle_inband_metadata(
+    radio.handle_inband_metadata(
         details,
         {"title": "I&apos;m Losing You", "artist": "John Lennon", "album": "Milk &amp; Honey"},
     )
@@ -237,20 +238,20 @@ def test_ogg_metadata_decodes_html_entities() -> None:
 )
 def test_ogg_metadata_repeated_title_is_applied_once(metadata: dict[str, str]) -> None:
     """A title the stream repeats applies once, also when it is shown tidied."""
-    audio = StreamsAudio(MagicMock())
-    audio_mass = cast("Any", audio.mass)
-    audio_mass.metadata.normalize_radio_artist_name.side_effect = (
+    radio = RadioStreams(MagicMock(), logging.getLogger(__name__))
+    mass = cast("Any", radio.mass)
+    mass.metadata.normalize_radio_artist_name.side_effect = (
         RadioArtworkMixin.normalize_radio_artist_name
     )
-    audio_mass.metadata.get_radio_stream_station_image.return_value = None
+    mass.metadata.get_radio_stream_station_image.return_value = None
     details = _stream_details(opt_in=False)
     details.queue_id = "queue1"
 
     for fields in [metadata] * 3 + [{"title": "One More Time", "artist": "Daft Punk"}]:
-        audio._radio.handle_inband_metadata(details, fields)
+        radio.handle_inband_metadata(details, fields)
 
-    assert audio_mass.player_queues.signal_update.call_count == 2
-    assert audio_mass.call_later.call_count == 2
+    assert mass.player_queues.signal_update.call_count == 2
+    assert mass.call_later.call_count == 2
 
 
 async def test_vorbis_comment_page_emits_metadata() -> None:
