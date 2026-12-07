@@ -6,7 +6,7 @@ import asyncio
 import time
 from collections import deque
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import groupby
 from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid4
@@ -16,7 +16,7 @@ from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
 from aiosendspin.server.push_stream import MAIN_CHANNEL, PushStream, StreamStoppedError
 from aiosendspin.server.roles.player.v1 import PlayerV1Role
 from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType, SpeakerChannel
-from music_assistant_models.errors import MusicAssistantError
+from music_assistant_models.errors import AudioError, MusicAssistantError
 from music_assistant_models.media_items.audio_format import AudioFormat
 
 from music_assistant.constants import PlaybackMethod
@@ -24,6 +24,7 @@ from music_assistant.controllers.streams.audio import overlay_mixed_in
 from music_assistant.controllers.streams.audio_processing import get_media_session_id
 from music_assistant.helpers.audio import arriving_audio_format, iter_pcm_slices, resample_pcm_audio
 from music_assistant.helpers.ffmpeg import FFMpeg
+from music_assistant.helpers.filter_handover import FilterHandover
 from music_assistant.helpers.util import import_module_in_thread
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.models.music_provider import ProviderStreamLimitError
@@ -97,6 +98,10 @@ _PRODUCER_BUFFER_LIMIT_US = 30_000_000
 _REALTIME_START_LEAD_US = 5_000_000
 _REALTIME_LEAD_HOLD_US = 300_000_000
 _REALTIME_LEAD_RAMP_US = 600_000_000
+# A session buffers this little while it follows DSP changes live, so a change is heard within
+# seconds, though never less than a client's lead plus the margin
+_SWITCHING_BUFFER_LIMIT_US = 2_000_000
+_SWITCHING_BUFFER_MARGIN_US = 1_000_000
 # PCM a buffered source queues before its first commit, which carries all of it. That schedules
 # this much audio ahead of real time at once, so neither a producer that lags right after the
 # start nor a slow first commit moves the play timeline.
@@ -133,7 +138,7 @@ _HISTORY_KEEP_PAST_US = 1_000_000
 class _BufferedFfmpegProcessor:
     """FFmpeg wrapper with small output carry-over buffer and duration-based reads."""
 
-    def __init__(self, ffmpeg: FFMpeg, audio_format: AudioFormat) -> None:
+    def __init__(self, ffmpeg: FFMpeg | FilterHandover, audio_format: AudioFormat) -> None:
         self._ffmpeg = ffmpeg
         self._output_buffer = bytearray()
         bytes_per_sample = max(1, int(audio_format.bit_depth // 8))
@@ -166,6 +171,12 @@ class _BufferedFfmpegProcessor:
         :param duration_us: The length of the output to drop.
         """
         self._discard_bytes += self._target_bytes_for_duration_us(duration_us)
+
+    async def hand_over(self, filter_params: tuple[str | ComplexFilter, ...]) -> None:
+        """Play another filter chain from now on, without a gap in the output."""
+        if not isinstance(self._ffmpeg, FilterHandover):
+            raise AudioError("This filter process cannot switch its chain")
+        await self._ffmpeg.hand_over(filter_params)
 
     @property
     def produced_output_us(self) -> int:
@@ -336,6 +347,8 @@ class _JoinCatchupState:
     writer_task: asyncio.Task[None]
     drainer_task: asyncio.Task[None]
     snapshot_task: asyncio.Task[None] | None = None
+    # The filter chain the processor was started with.
+    filter_params: tuple[str | ComplexFilter, ...] = ()
     # Timeline position of the first history chunk fed into the processor.
     first_history_start_us: int | None = None
     # Timeline position up to which PCM has been enqueued into the processor.
@@ -353,6 +366,7 @@ class _JoinCatchupState:
 class _PipelineConfig:
     requires_transform: bool
     filter_params: tuple[str | ComplexFilter, ...]
+    dsp_config_id: str | None = None
 
     @property
     def signature(self) -> tuple[bool, tuple[str | ComplexFilter, ...]]:
@@ -367,6 +381,8 @@ class _MemberPipeline:
     processor: _BufferedFfmpegProcessor | None = None
     ready: bool = False
     push_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # held while the processor is handed over to a changed filter chain
+    hand_over_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class SendspinPlaybackSession:
@@ -455,6 +471,16 @@ class SendspinPlaybackSession:
         # where in the session audio the audio starts that every member got in the format
         # it has now: a member takes no cut in audio it was sent in another format
         self._member_format_offset_us = 0
+        # whether the session started while the DSP of one of its clients was live, which
+        # gives its filter processes a chain that can be switched
+        self._switching = False
+        # whether the session still follows DSP changes live, with a short buffer. Once no
+        # DSP of its clients is live any more it buffers far ahead until it ends
+        self._short_buffer = False
+        # the DSP configs that were live at some time in the session, by their id
+        self._live_dsp_ids: set[str] = set()
+        # the handovers of members that joined on an older filter chain than their config names
+        self._join_handovers: set[asyncio.Task[bool | None]] = set()
 
     def flow_track_anchor_us(self, track_start_offset_us: int) -> int | None:
         """
@@ -860,7 +886,9 @@ class SendspinPlaybackSession:
 
         await self._stop_join_catchup(player_id)
 
-        ffmpeg_obj = self._create_member_ffmpeg(pipeline.config.filter_params)
+        # read once, as a change made while the processor starts replaces the config
+        filter_params = pipeline.config.filter_params
+        ffmpeg_obj = self._create_member_ffmpeg(filter_params)
         pcm_format = self._pcm_format
         processor = _BufferedFfmpegProcessor(ffmpeg_obj, pcm_format)
         await processor.start()
@@ -908,6 +936,7 @@ class SendspinPlaybackSession:
                         input_queue=input_queue,
                         writer_task=writer_task,
                         drainer_task=drainer_task,
+                        filter_params=filter_params,
                         history_end_us=history_end_us,
                     )
                     self._join_catchup[player_id] = state
@@ -1048,6 +1077,11 @@ class SendspinPlaybackSession:
                     return
                 old_processor = pipeline.processor
                 pipeline.processor = state.processor
+                joined_with_older_chain = state.filter_params != pipeline.config.filter_params
+                if joined_with_older_chain:
+                    # the config names the chain that plays, which the handover below starts from
+                    pipeline.config = replace(pipeline.config, filter_params=state.filter_params)
+                    self._pipeline_config_cache[player_id] = pipeline.config
             if state.snapshot_task is not None:
                 state.snapshot_task.cancel()
                 with suppress(asyncio.CancelledError, Exception):
@@ -1062,6 +1096,12 @@ class SendspinPlaybackSession:
             state.drainer_task.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await state.drainer_task
+        if joined_with_older_chain:
+            # not awaited, as the chain lands in the reads of the caller
+            handing_over = asyncio.create_task(self._hand_over_member(player_id))
+            self._join_handovers.add(handing_over)
+            handing_over.add_done_callback(self._join_handovers.discard)
+            self._attach_task_exception_logger(handing_over, f"join_handover_{player_id}")
         if self._producer_eof_sent and pipeline.config.requires_transform:
             with suppress(Exception):
                 await pipeline.processor.write_eof()
@@ -1119,6 +1159,8 @@ class SendspinPlaybackSession:
                 else self._get_item_streamdetails(media)
             )
             self._start_mixes = self._get_start_mixes(media)
+            self._live_dsp_ids = set()
+            self._switching = self._short_buffer = self._has_live_switch()
             await self._follow_session_sample_rate(
                 [client.client_id for client in self.player.api.group.clients]
             )
@@ -1699,7 +1741,13 @@ class SendspinPlaybackSession:
                     # Stream stopped since it was replaced by another stream
                     self.player.logger.debug("Stopping commit loop due to stopped push stream")
                     break
-                await push_stream.sleep_to_limit_buffer(_PRODUCER_BUFFER_LIMIT_US)
+                if self._short_buffer and not self._has_live_switch():
+                    self._short_buffer = False
+                await push_stream.sleep_to_limit_buffer(
+                    self._switching_buffer_limit_us()
+                    if self._short_buffer
+                    else _PRODUCER_BUFFER_LIMIT_US
+                )
                 commit_now_us = push_stream.now_us()
                 committed_history_chunk = _HistoryChunk(
                     start_time_us=int(commit_start_us),
@@ -1759,6 +1807,9 @@ class SendspinPlaybackSession:
         commit_task = asyncio.create_task(_commit_pending_chunks())
         self._attach_task_exception_logger(commit_task, "commit_pending_chunks")
         producer_stopped_cleanly = False
+        remove_dsp_handler = self.player.mass.streams.audio.add_live_dsp_handler(
+            self._hand_over_dsp
+        )
         try:
             item_media: PlayerMedia | None = media
             while item_media is not None:
@@ -1793,6 +1844,7 @@ class SendspinPlaybackSession:
                 self._replacement = None
                 if not replacement.done.done():
                     replacement.done.set_result(True)
+            remove_dsp_handler()
             if producer_stopped_cleanly and not self._cancel_requested and not commit_task.done():
                 # Mark EOF so that catchup processors promoted after this
                 # point also get flushed (see _promote_join_catchup_processor).
@@ -2101,6 +2153,86 @@ class SendspinPlaybackSession:
             await self._close_member_ffmpeg(release_processor)
         return pipeline
 
+    async def _hand_over_dsp(self, dsp_config_id: str) -> bool | None:
+        """
+        Switch the members that play a changed DSP config to it without a gap.
+
+        :param dsp_config_id: The player whose DSP config changed.
+        :return: None when no member plays it, else whether every member that does took it.
+        """
+        async with self._state_lock:
+            player_ids = [
+                player_id
+                for player_id, pipeline in self._member_pipelines.items()
+                if pipeline.config.dsp_config_id == dsp_config_id
+            ]
+            # a member that is still joining reads the changed config once it gets its pipeline
+            for player_id, config in list(self._pipeline_config_cache.items()):
+                if (
+                    config.dsp_config_id == dsp_config_id
+                    and player_id not in self._member_pipelines
+                ):
+                    del self._pipeline_config_cache[player_id]
+        if not player_ids:
+            return None
+        if not self._short_buffer:
+            # the change would be heard only once the long buffer has played
+            return False
+        # together, so the speakers of a multi-channel player switch at about the same audio
+        results = await asyncio.gather(
+            *(self._hand_over_member(player_id) for player_id in player_ids)
+        )
+        handed_over = [result for result in results if result is not None]
+        return all(handed_over) if handed_over else None
+
+    async def _hand_over_member(self, player_id: str) -> bool | None:
+        """
+        Switch one member to the filter chain its config names now, without a gap in its audio.
+
+        :param player_id: The member whose DSP config changed.
+        :return: Whether the member plays that chain from now on, None when its pipeline is gone.
+        """
+        pipeline = self._member_pipelines.get(player_id)
+        if pipeline is None:
+            return None
+        # one change after the other, so the member ends on the newest one
+        async with pipeline.hand_over_lock:
+            config = self._read_pipeline_config(player_id)
+            while True:
+                async with self._state_lock:
+                    if self._member_pipelines.get(player_id) is not pipeline:
+                        # the member left, or its next pipeline reads the config again
+                        return None
+                    if pipeline.config.signature == config.signature:
+                        return True
+                    processor = pipeline.processor
+                    if processor is None or not (
+                        pipeline.config.requires_transform and config.requires_transform
+                    ):
+                        # more than the filter chain changed
+                        return False
+                try:
+                    await processor.hand_over(config.filter_params)
+                except AudioError as err:
+                    if (
+                        pipeline.processor is processor
+                        and self._member_pipelines.get(player_id) is pipeline
+                    ):
+                        self.player.logger.warning(
+                            "Could not change the DSP of %s live: %s", player_id, err
+                        )
+                        return False
+                    # the member left, or a join catch-up promoted meanwhile replaced the processor
+                    continue
+                async with self._state_lock:
+                    if (
+                        pipeline.processor is processor
+                        and self._member_pipelines.get(player_id) is pipeline
+                    ):
+                        pipeline.config = config
+                        self._pipeline_config_cache[player_id] = config
+                        return True
+
     def _get_pipeline_config_cached(
         self,
         player_id: str,
@@ -2140,10 +2272,11 @@ class SendspinPlaybackSession:
         custom_filter_graph = any(
             not isinstance(param, str) or param.strip() for param in filter_params
         )
-        requires_transform = dsp_enabled or custom_filter_graph
+        requires_transform = dsp_enabled or custom_filter_graph or self._has_dsp_stage(player_id)
         return _PipelineConfig(
             requires_transform=requires_transform,
             filter_params=filter_params,
+            dsp_config_id=output_plan.dsp_config_id if output_plan is not None else None,
         )
 
     def _get_output_plan(self, player_id: str, queue_item_id: str | None) -> AudioOutputPlan | None:
@@ -2382,8 +2515,12 @@ class SendspinPlaybackSession:
 
     # -- FFmpeg lifecycle ------------------------------------------------------
 
-    def _create_member_ffmpeg(self, filter_params: tuple[str | ComplexFilter, ...]) -> FFMpeg:
+    def _create_member_ffmpeg(
+        self, filter_params: tuple[str | ComplexFilter, ...]
+    ) -> FFMpeg | FilterHandover:
         """Create per-member FFMpeg for DSP pipeline."""
+        if self._switching:
+            return FilterHandover(self._pcm_format, filter_params, self.player.logger)
         return FFMpeg(
             audio_input="-",
             input_format=self._pcm_format,
@@ -2442,11 +2579,13 @@ class SendspinPlaybackSession:
     async def _restart_member_pipelines(self) -> None:
         """Start the member DSP processes and DSP catch-ups over from the next produced audio."""
         async with self._state_lock:
-            self._pipeline_config_cache.clear()
             self._mapping_dirty = True
             joining = list(self._join_catchup)
         await self._clear_join_catchup()
         await self._clear_member_pipelines()
+        # cleared once the pipelines are gone, as a handover of theirs records its config
+        async with self._state_lock:
+            self._pipeline_config_cache.clear()
         # a member still catching up starts over in the session's current format
         for player_id in joining:
             try:
@@ -2849,6 +2988,8 @@ class SendspinPlaybackSession:
             self._item_streamdetails = None
             self._start_mixes = (False, False)
             self._item_starts = []
+            self._switching = self._short_buffer = False
+            self._live_dsp_ids = set()
             # Drop cached DSP decisions so next playback reflects latest config.
             self._pipeline_config_cache.clear()
 
@@ -3021,6 +3162,56 @@ class SendspinPlaybackSession:
         group_protocol = group_player.own_protocol if group_player else None
         group_media = group_protocol.current_media if group_protocol else None
         return group_media is not None and self._is_live_source(group_media)
+
+    def _has_dsp_stage(self, player_id: str) -> bool:
+        """
+        Return whether a client plays through a filter process also while its DSP is off.
+
+        A client gets one once its DSP is live while the session follows DSP changes, so that
+        DSP on and off are a chain handover. It keeps the process until the session ends.
+
+        :param player_id: The client, a multi-channel player for its speakers.
+        """
+        dsp_config_id = self._member_dsp_config_id(player_id)
+        if dsp_config_id is None:
+            return False
+        if self._short_buffer and self.player.mass.streams.audio.is_dsp_live(dsp_config_id):
+            self._live_dsp_ids.add(dsp_config_id)
+        return dsp_config_id in self._live_dsp_ids
+
+    def _has_live_switch(self) -> bool:
+        """Return whether the DSP of a client in the group of the session is live."""
+        is_dsp_live = self.player.mass.streams.audio.is_dsp_live
+        # the group holds a client before the session has it as a member
+        return any(
+            is_dsp_live(self._member_dsp_config_id(client.client_id))
+            for client in self.player.api.group.clients
+        )
+
+    def _member_dsp_config_id(self, player_id: str) -> str | None:
+        """Return the player whose DSP config a client plays with, None for a virtual player."""
+        provider = cast("SendspinProvider", self.player.provider)
+        if provider.is_virtual_player(player_id):
+            return None
+        # a speaker of a multi-channel player plays with the settings of that player, which
+        # stands for its speakers while they are still to join
+        protocol_id = provider.speaker_output(player_id)[0]
+        protocol = self.player.mass.players.get_output_protocol(protocol_id)
+        if protocol is None:
+            return protocol_id
+        return self.player.mass.streams.audio.resolve_player_dsp_config_id(protocol)
+
+    def _switching_buffer_limit_us(self) -> int:
+        """Return how far ahead a session buffers while it follows DSP changes, above every lead."""
+        lead_us = max(
+            (
+                max(role.get_min_buffer_us(), role.get_required_lead_time_us())
+                for client in self.player.api.group.clients
+                for role in client.roles_by_family("player")
+            ),
+            default=0,
+        )
+        return max(_SWITCHING_BUFFER_LIMIT_US, lead_us + _SWITCHING_BUFFER_MARGIN_US)
 
 
 def later_item_sample_rate(sample_rate: int, session_sample_rate: int) -> int:
