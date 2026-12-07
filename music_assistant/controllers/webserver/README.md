@@ -349,6 +349,10 @@ two kinds of handlers:
 When one of these channels or its local WebSocket closes, only that channel is torn down and
 the session stays up.
 
+A `sendspin` channel is bridged once the session's API channel is signed in, and the
+permissions of that user decide which controls its player gets. A channel that opens before
+the sign-in waits up to 10 seconds for it and is closed when it does not come.
+
 The client's own API channel has no fixed label: the **first** channel with a label the server
 does not recognise becomes the API channel (the frontend labels it `ma-api`) and is bridged to
 `/ws`. Any **later** unrecognised label is refused, since taking it for a second API channel

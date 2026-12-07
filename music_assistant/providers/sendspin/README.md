@@ -160,11 +160,11 @@ A client that only reaches the Music Assistant webserver, such as the web player
 |-------|-----------|---------|
 | `ws://<ma-server-ip>:8095/sendspin` | The client talks to the webserver directly | The first message is `{"type": "auth", "token": "<access token>"}`, answered with `{"type": "auth_ok"}` |
 | The same route behind Home Assistant Ingress | Music Assistant is opened from Home Assistant | Home Assistant signs the request in, so the client sends no token |
-| The `sendspin` data channel of a remote access session | The client connects over [remote access](../../controllers/webserver/README.md#remote-access-webrtc) | The user signed in on that session's API channel |
+| The `sendspin` data channel of a remote access session | The client connects over [remote access](../../controllers/webserver/README.md#remote-access-webrtc) | The user signed in on that session's API channel. A data channel opened before that sign-in is connected once it is done, and closed when it does not come within 10 seconds |
 
 A client adds `"client_id": "<web player id>"` to its auth message to announce its web player, which makes that player available to its own session. Over Ingress it also adds `"ingress_client_key"`, the same key it passes on its API connection.
 
-The webserver forwards the connection with the roles its user may use. The `controller` role, which carries the playback commands, is left out for a user who may not control players (such as a guest) and for a connection without a signed-in user. Such a player still plays and shows what is playing.
+The webserver forwards the connection with the roles its user may use. The `controller` role, which carries the playback commands, is left out for a user who may not control players (such as a guest). Such a player still plays and shows what is playing.
 
 ## Implementing a Sendspin Client
 
