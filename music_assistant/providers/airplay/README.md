@@ -339,7 +339,11 @@ Apple TV and Mac devices require pairing before they can be used for streaming.
 The `AirPlayStreamSession` class in [stream_session.py](stream_session.py) manages streaming to one or more synchronized players:
 
 1. **Initialization** (`start()` method)
-   - Connects every member before anchoring playback
+   - Connects every member before anchoring playback. A member synced to the group leader
+     that fails to spawn its CLI or to connect is left out and handled as a lost stream (see
+     [Lost Stream Recovery](#lost-stream-recovery)): it leaves the group and re-joins it later.
+     The start still fails as a whole when the leader, a speaker of a set (a stereo pair, the
+     HomePods of an Apple TV) or every member fails
    - Wires each member's ffmpeg into its persistent CLI stdin and starts feeding audio
    - Waits until every member's binary confirms the feed flowing (`[STATUS] audio`),
      then sends one shared audible start instant with an anchor lead

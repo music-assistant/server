@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncGenerator, Coroutine
+from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import aclosing, suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -201,8 +201,9 @@ class AirPlayStreamSession:
 
         Spawns and connects each member's CLI, wires the per-seek ffmpeg into its
         persistent stdin and starts feeding audio, then commands one shared
-        audible start instant. On any failure the whole session is stopped so the
-        caller can fall back to a cold restart.
+        audible start instant. A member synced to the group leader that fails to
+        spawn or connect is left out and lined up to re-join; on any other failure
+        the whole session is stopped so the caller can fall back to a cold restart.
 
         :raises AudioSourceRefusedError: When the source refuses to play on the members.
         """
@@ -214,22 +215,18 @@ class AirPlayStreamSession:
             self._shared_ptp_resolved = True
         position_ms = int((self.media.elapsed_time or 0) * 1000)
         try:
-            async with asyncio.TaskGroup() as task_group:
-                for player in self.sync_clients:
-                    task_group.create_task(
-                        self._member_start_step(
-                            player, "spawn its cli", self._start_client(player, self.use_shared_ptp)
-                        )
-                    )
-            await asyncio.gather(
-                *[
-                    self._member_start_step(
-                        player, "connect to its device", player.stream.wait_for_connection()
-                    )
-                    for player in self.sync_clients
-                    if player.stream
-                ]
+            step = "spawn its cli"
+            failed = await self._run_start_step(
+                step, lambda player: self._start_client(player, self.use_shared_ptp)
             )
+            await self._drop_failed_members(failed, step)
+            step = "connect to its device"
+            failed = await self._run_start_step(
+                step,
+                self._wait_for_connection,
+                members=[player for player in self.sync_clients if player.stream],
+            )
+            await self._drop_failed_members(failed, step)
             # The binary buffers stdin into its ring from process start; feed
             # audio first and wait for every member to confirm it flowing, then
             # anchor with a short lead. Readiness is fully event-driven
@@ -271,7 +268,7 @@ class AirPlayStreamSession:
             # A member can fail for a specific, user-actionable reason (a device
             # that needs its password configured, for example). That error must
             # reach the caller intact instead of being flattened into the generic
-            # message; the TaskGroup above nests it inside an exception group.
+            # message; a later start step can still nest it inside an exception group.
             if (specific := _first_music_assistant_error(err)) is not None:
                 raise specific from err
             raise PlayerCommandFailed("Playback failed to start") from err
@@ -1317,16 +1314,74 @@ class AirPlayStreamSession:
                 return_exceptions=True,
             )
 
+    async def _run_start_step(
+        self,
+        step: str,
+        make_step: Callable[[AirPlayPlayer], Coroutine[Any, Any, None]],
+        members: list[AirPlayPlayer] | None = None,
+    ) -> list[AirPlayPlayer]:
+        """Run one start step on every member at once and return the members that failed it."""
+        # A member refusing the stream must not take the rest of the group down with it, so its
+        # failure is only collected. The start still fails as a whole, at once, when the group
+        # leader or a speaker of a set fails, or when every member does: the steps still running
+        # are cancelled then.
+        members = list(self.sync_clients) if members is None else members
+        tasks = {
+            asyncio.create_task(self._member_start_step(player, step, make_step(player))): player
+            for player in members
+        }
+        failed: list[AirPlayPlayer] = []
+        try:
+            pending = set(tasks)
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_EXCEPTION)
+                for task in done:
+                    if (err := task.exception()) is None:
+                        continue
+                    player = tasks[task]
+                    failed.append(player)
+                    # the HomePod that carries a stereo pair is a speaker of its set too
+                    follows_a_leader = (
+                        player.owner is player
+                        and not player.speakers
+                        and player.synced_to is not None
+                    )
+                    everyone_failed = len(failed) == len(members)
+                    if not follows_a_leader or everyone_failed:
+                        raise err
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        return failed
+
+    async def _drop_failed_members(self, failed: list[AirPlayPlayer], step: str) -> None:
+        """Leave the members that failed a start step out of the session, lined up to re-join."""
+        for player in failed:
+            self.prov.logger.warning(
+                "AirPlay group start: going on without %s", player.display_name
+            )
+            stream = player.stream
+            await self.remove_client(player, reason=f"failed to {step} at group start")
+            # a newer session that took the player over keeps it in its group
+            if (
+                stream is not None
+                and stream.session is self
+                and not stream.superseded
+                and player.stream is stream
+            ):
+                stream.handle_stream_loss()
+
     async def _member_start_step(
         self, airplay_player: AirPlayPlayer, step: str, awaitable: Coroutine[Any, Any, None]
     ) -> None:
         """
         Run one per-member step of a group start, naming the member if it fails.
 
-        A group start fans its members out over a task group and a gather, both
-        of which collapse into a single exception at the caller - so with five
-        speakers connecting, nothing in the log says which one failed. That,
-        with whatever reason its binary reported, is the whole diagnostic.
+        A group start runs its members at once and its failure does not say whose
+        it was - so with five speakers connecting, nothing in the log says which
+        one failed. That, with whatever reason its binary reported, is the whole
+        diagnostic.
 
         :param airplay_player: The member the step belongs to.
         :param step: What the member was doing, for the failure message.
@@ -1344,6 +1399,11 @@ class AirPlayStreamSession:
                 err,
             )
             raise
+
+    async def _wait_for_connection(self, airplay_player: AirPlayPlayer) -> None:
+        """Wait for a member's stream to connect to its device."""
+        if airplay_player.stream:
+            await airplay_player.stream.wait_for_connection()
 
     async def _start_client(self, airplay_player: AirPlayPlayer, use_shared_ptp: bool) -> None:
         """
