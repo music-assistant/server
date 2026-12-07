@@ -25,7 +25,7 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.player_queues.state import PlayerQueueData
-from music_assistant.controllers.streams.constants import FLOW_STREAM_MAX_LEAD_OUT_SECONDS
+from music_assistant.controllers.streams.constants import STREAM_MAX_LEAD_OUT_SECONDS
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.queue_stream_requests import QueueStreamRequests
 from tests.controllers.streams.route_rig import real_streams_controller
@@ -403,8 +403,8 @@ async def test_the_hold_ends_once_playback_moved_on(change: str) -> None:
 
 async def test_the_hold_is_bounded() -> None:
     """A player that never plays the item out is let go after the bound of the flow hold."""
-    play_out = _PlayOut(seconds_streamed=FLOW_STREAM_MAX_LEAD_OUT_SECONDS * 10)
+    play_out = _PlayOut(seconds_streamed=STREAM_MAX_LEAD_OUT_SECONDS * 10)
 
     await play_out.run()
 
-    assert play_out.waits == FLOW_STREAM_MAX_LEAD_OUT_SECONDS
+    assert play_out.waits == STREAM_MAX_LEAD_OUT_SECONDS

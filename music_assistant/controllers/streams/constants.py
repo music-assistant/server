@@ -262,7 +262,7 @@ DECLARED_STREAM_LENGTH_SECONDS: Final[int] = 12 * 3600
 # moment the connection is closed, cutting off the end of the audio. Holding the (idle)
 # connection open until they played it out avoids that. What a player holds is about its
 # head start, as the stream goes out at playback speed after it.
-FLOW_STREAM_MAX_LEAD_OUT_SECONDS: Final[int] = 300
+STREAM_MAX_LEAD_OUT_SECONDS: Final[int] = 300
 
 # Write size for ICY-framed flow streams. Writes are sized independently of the
 # metadata interval, so the player buffer grows with the encoder's output instead
