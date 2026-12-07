@@ -252,6 +252,10 @@ def output_pacing_args(
     ]
 
 
+# Seconds of audio a stream of unknown size declares as its length to a player that requires
+# one: a length it never reaches, so the player keeps playing until the stream ends.
+DECLARED_STREAM_LENGTH_SECONDS: Final[int] = 12 * 3600
+
 # Longest time to keep a stream response open after its last audio byte: the flow stream
 # at the end of a queue, and a single item stream to a player that requires a length.
 # Players buffer ahead of what they actually render; some of them drop that buffer the

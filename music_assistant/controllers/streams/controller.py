@@ -92,6 +92,7 @@ from music_assistant.controllers.streams.constants import (
     CONF_SMART_FADES_LOG_LEVEL,
     CONF_STREAM_SOURCE_MODE,
     CONF_UPGRADE_BELOW_QUALITY,
+    DECLARED_STREAM_LENGTH_SECONDS,
     DEFAULT_PORT,
     DEFAULT_VOLUME_NORMALIZATION_MODE,
     FILE_HEAD_START,
@@ -1713,8 +1714,9 @@ class StreamsController(CoreController):
         resp = web.StreamResponse(status=200, reason="OK", headers=plan.headers)
         resp.content_type = get_mime_type(plan.output_format.output_format_str)
         if player.requires_content_length:
-            # just set an insane high content length to make sure the player keeps playing
-            resp.content_length = calculate_content_length(plan.output_format, 12 * 3600)
+            resp.content_length = calculate_content_length(
+                plan.output_format, DECLARED_STREAM_LENGTH_SECONDS
+            )
 
         await resp.prepare(request)
 
@@ -2055,8 +2057,9 @@ class StreamsController(CoreController):
 
         resp = web.StreamResponse(status=200, reason="OK", headers=headers)
         if player.requires_content_length:
-            # just set an insane high content length to make sure the player keeps playing
-            resp.content_length = calculate_content_length(plan.output_format, 12 * 3600)
+            resp.content_length = calculate_content_length(
+                plan.output_format, DECLARED_STREAM_LENGTH_SECONDS
+            )
 
         await resp.prepare(request)
 

@@ -17,6 +17,7 @@ from music_assistant_models.errors import AudioError, MediaNotFoundError
 
 from music_assistant.constants import DEFAULT_STREAM_HEADERS, DLNA_CONTENT_FEATURES_REALTIME
 from music_assistant.controllers.streams.constants import (
+    DECLARED_STREAM_LENGTH_SECONDS,
     STREAM_HEAD_START,
     PacingProfile,
     output_pacing_args,
@@ -476,8 +477,9 @@ class LiveSources:
         )
         resp.content_type = get_mime_type(output_format.output_format_str)
         if player.requires_content_length:
-            # a live source has no length, so advertise one it will never reach
-            resp.content_length = calculate_content_length(output_format, 12 * 3600)
+            resp.content_length = calculate_content_length(
+                output_format, DECLARED_STREAM_LENGTH_SECONDS
+            )
         await resp.prepare(request)
 
         audio_input = self.streams.audio.get_audio_source_stream(
