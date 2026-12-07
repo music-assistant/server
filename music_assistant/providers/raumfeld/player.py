@@ -32,6 +32,7 @@ from music_assistant.constants import (
     CONF_SAMPLE_RATES,
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
     PlaybackMethod,
+    PlaybackQuality,
 )
 from music_assistant.helpers.upnp import create_didl_metadata
 from music_assistant.models.player_protocol import (
@@ -395,6 +396,16 @@ class RaumfeldPlayer(PlayerProtocol):
         # its own stream there is a gap between tracks, but the Raumfeld app then shows each
         # track's own elapsed time and duration.
         return PlaybackMethod.CONTINUOUS
+
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality level to use when the user picked none."""
+        # The base default is the highest level the player offers, which is uncompressed
+        # audio. A room joining a running zone hooks into the host's relay mid-stream, and a
+        # WAV stream carries its format only in the leading header: a late joiner then plays
+        # headerless PCM as noise. FLAC frames are self-describing, so a joiner locks on
+        # cleanly - hence lossless compressed, not uncompressed.
+        return PlaybackQuality.LOSSLESS_COMPRESSED
 
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return the player-specific config entries (sample-rate / bit-depth options)."""
