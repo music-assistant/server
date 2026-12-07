@@ -68,17 +68,7 @@ def disable_dressed_transitions(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(generator, "generate", lambda _self, _ctx: iter(()))
 
 
-def _envelope(value: float | list[float] | np.ndarray) -> list[float]:
-    """Broadcast a scalar to a flat 1800-bin envelope, or pass an array through."""
-    if isinstance(value, (list, np.ndarray)):
-        arr = np.asarray(value, dtype=np.float32)
-        if len(arr) != 1800:
-            raise ValueError(f"band envelope arrays must have 1800 bins, got {len(arr)}")
-        return cast("list[float]", arr.tolist())
-    return np.full(1800, value, dtype=np.float32).tolist()
-
-
-def _analysis_with_bands(
+def analysis_with_bands(
     low: float | list[float] | np.ndarray,
     low_mid: float | list[float] | np.ndarray,
     mid: float | list[float] | np.ndarray,
@@ -118,3 +108,13 @@ def _analysis_with_bands(
         band_rms_mid=_envelope(mid),
         band_rms_high=_envelope(high),
     )
+
+
+def _envelope(value: float | list[float] | np.ndarray) -> list[float]:
+    """Broadcast a scalar to a flat 1800-bin envelope, or pass an array through."""
+    if isinstance(value, (list, np.ndarray)):
+        arr = np.asarray(value, dtype=np.float32)
+        if len(arr) != 1800:
+            raise ValueError(f"band envelope arrays must have 1800 bins, got {len(arr)}")
+        return cast("list[float]", arr.tolist())
+    return np.full(1800, value, dtype=np.float32).tolist()

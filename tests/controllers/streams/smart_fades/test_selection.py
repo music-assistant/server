@@ -21,7 +21,7 @@ from music_assistant.controllers.streams.smart_fades.planner.selection import (
     ScoredCandidate,
 )
 from music_assistant.models.audio_analysis import AudioAnalysisData
-from tests.controllers.streams.smart_fades.conftest import build_test_candidate
+from tests.controllers.streams.smart_fades.planner_rig import build_test_candidate
 
 
 class _FixedPenaltyPolicy(Policy):

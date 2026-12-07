@@ -36,8 +36,7 @@ from music_assistant.controllers.streams.smart_fades.planner.context import (
 from music_assistant.controllers.streams.smart_fades.structure import CodaZone
 from music_assistant.controllers.streams.smart_fades.vocal import VocalMask
 from music_assistant.models.audio_analysis import AudioAnalysisData
-
-from .conftest import _analysis_with_bands
+from tests.controllers.streams.smart_fades.planner_rig import analysis_with_bands
 
 LOGGER = logging.getLogger(__name__)
 
@@ -120,7 +119,7 @@ def _out_analysis_with_quiet_tail() -> AudioAnalysisData:
     t = np.linspace(0.0, 240.0, 1800)
     mid = np.where(t < 195.0, 0.5, 0.02).astype(np.float32)
     low = np.full(1800, 0.05, dtype=np.float32)
-    analysis = _analysis_with_bands(low, low, mid, low, duration=240.0)
+    analysis = analysis_with_bands(low, low, mid, low, duration=240.0)
     return _with_vocal_activity(analysis, [])
 
 
@@ -233,7 +232,7 @@ class TestFadeOnsetPin:
         # the D2 mastered-fadeout signature (>=10dB drop, still audible)
         gain_db = np.where(t < 210.0, 0.0, -(t - 210.0) / 30.0 * 14.0)
         band = (0.3 * 10.0 ** (gain_db / 20.0)).astype(np.float32)
-        out = _analysis_with_bands(band, band, band, band, duration=240.0)
+        out = analysis_with_bands(band, band, band, band, duration=240.0)
         inc = _analysis(120.0, duration=240.0)
 
         ctx = build_transition_context(out, inc, 45.0, LOGGER)
@@ -250,7 +249,7 @@ class TestCodaAnchorGenerator:
 
     def _profile_ctx(self, zone: CodaZone, **overrides: Any) -> TransitionContext:
         """Build a context with a real outgoing band profile and the given coda zone."""
-        profile = _analysis_with_bands(0.3, 0.3, 0.3, 0.3, duration=240.0)
+        profile = analysis_with_bands(0.3, 0.3, 0.3, 0.3, duration=240.0)
         merged: dict[str, object] = {
             "coda_zone": zone,
             "outgoing_profile": build_band_profile(profile),
