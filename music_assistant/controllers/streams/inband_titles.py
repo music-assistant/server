@@ -14,7 +14,10 @@ import weakref
 from typing import TYPE_CHECKING, Any, Final
 
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
-from music_assistant.controllers.streams.constants import STREAMDETAILS_INBAND_TITLE_KEY
+from music_assistant.controllers.streams.constants import (
+    STREAMDETAILS_INBAND_TITLE_KEY,
+    STREAMDETAILS_STATION_TITLE_KEY,
+)
 
 if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails
@@ -28,11 +31,12 @@ INBAND_TITLE_MAX_LEAD_SECONDS: Final[int] = 60
 MAX_PENDING_INBAND_TITLES: Final[int] = 10
 # StreamDetails.data key with a weak reference to the buffer the waiting titles count in
 STREAMDETAILS_INBAND_TITLE_BUFFER_KEY: Final[str] = "inband_title_buffer"
-# the StreamDetails.data keys of the title state, which holds as long as its buffer fills
-_INBAND_TITLE_STATE_KEYS: Final[tuple[str, ...]] = (
+# the StreamDetails.data keys of the title state, which a station keeps when it restarts
+_TITLE_STATE_KEYS: Final[tuple[str, ...]] = (
     STREAMDETAILS_INBAND_TITLE_KEY,
     STREAMDETAILS_PENDING_INBAND_TITLES_KEY,
     STREAMDETAILS_INBAND_TITLE_BUFFER_KEY,
+    STREAMDETAILS_STATION_TITLE_KEY,
 )
 
 
@@ -97,19 +101,19 @@ def apply_heard_inband_title(streamdetails: StreamDetails, elapsed_time: float) 
     return True
 
 
-def keep_inband_title_state(
+def keep_title_state(
     data: dict[str, Any] | None, fresh_data: dict[str, Any] | None
 ) -> dict[str, Any] | None:
     """
-    Return the data of fresh stream details, with the in-band title state of the old data.
+    Return the data of fresh stream details, with the title state of the old data.
 
-    For a radio stream that restarts on fresh stream details and goes on filling the same
-    buffer: its titles keep their place in the stream.
+    A radio stream that restarts on fresh stream details plays on into the same buffer: a
+    title it repeats is not new, and a title still waiting keeps its place in the stream.
 
     :param data: The data of the stream details the fresh ones replace.
     :param fresh_data: The data of the fresh stream details.
     """
-    state = {key: data[key] for key in _INBAND_TITLE_STATE_KEYS if key in data} if data else {}
+    state = {key: data[key] for key in _TITLE_STATE_KEYS if key in data} if data else {}
     return {**(fresh_data or {}), **state} if state else fresh_data
 
 

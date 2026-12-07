@@ -395,6 +395,10 @@ STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY: Final[str] = "inband_title_handoff"
 # stream title after an opted-in provider takes ownership of stream_metadata
 # (StreamDetails.stream_title is a derived view whose setter would overwrite it).
 STREAMDETAILS_INBAND_TITLE_KEY: Final[str] = "inband_stream_title"
+# StreamDetails.data key where the streams controller records the cleaned title a radio
+# station sent last; the stream metadata shows a tidied form of it, which cannot tell a
+# repeated title from a new one.
+STREAMDETAILS_STATION_TITLE_KEY: Final[str] = "station_stream_title"
 # StreamDetails.data key where the streams controller records how many seconds behind the
 # live edge an HLS radio stream started (None when its playlist gave no segment durations),
 # so the title shown follows what the listener hears.

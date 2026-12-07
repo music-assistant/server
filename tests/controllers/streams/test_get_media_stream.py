@@ -2093,6 +2093,26 @@ async def test_radio_stream_keeps_its_inband_titles_over_a_restart(
 
 
 @pytest.mark.asyncio
+async def test_radio_stream_keeps_its_station_title_over_a_restart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A title a station sends again after a restart on fresh stream details is not new."""
+    audio, streamdetails, _, _ = _radio_refresh_setup(monkeypatch, (b"first",), (b"second",))
+    mass = cast("MagicMock", audio.mass)
+    streamdetails.queue_id = "queue1"
+    metadata_block = b"StreamTitle='Artist - Now';"
+    audio._radio._parse_icy_metadata(metadata_block, streamdetails)
+    stream = audio.get_media_stream(streamdetails, _make_pcm_format())
+
+    chunks = [await anext(stream), await anext(stream)]
+    await stream.aclose()
+    audio._radio._parse_icy_metadata(metadata_block, streamdetails)
+
+    assert chunks == [b"first", b"second"]
+    assert mass.player_queues.signal_update.call_count == 1
+
+
+@pytest.mark.asyncio
 async def test_hls_radio_input_reads_ahead_of_realtime(monkeypatch: pytest.MonkeyPatch) -> None:
     """HLS radio is read at playback pace with a head start that rides out a segment reload."""
     audio = _make_audio_controller()

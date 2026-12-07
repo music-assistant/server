@@ -39,6 +39,7 @@ from music_assistant.controllers.streams.constants import (
     ICY_PLACEHOLDER_IMAGE_URLS,
     STREAMDETAILS_HLS_START_SECONDS_KEY,
     STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY,
+    STREAMDETAILS_STATION_TITLE_KEY,
 )
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 from music_assistant.controllers.streams.inband_titles import record_inband_title
@@ -81,9 +82,6 @@ RADIO_MIRROR_FAILOVER_ERRORS = (
 
 HLS_RADIO_PLAYLIST_TIMEOUT = 10
 _EXTINF_DURATION = re.compile(r"^#EXTINF:\s*(\d+(?:\.\d+)?)", re.MULTILINE)
-# StreamDetails.data key with the cleaned title the station sent last; the stream metadata
-# shows a tidied form of it, so that form cannot tell a repeated title from a new one
-STREAMDETAILS_STATION_TITLE_KEY = "station_stream_title"
 
 
 class RadioStreams:
