@@ -177,7 +177,7 @@ class RankingsMixin(_StatisticsBase):
             )
             result.append(TopItemResult(item=item_mapping, play_count=row["play_count"]))
 
-        await self._set_library_item_availability([entry.item for entry in result])
+        await self._refresh_item_references([entry.item for entry in result])
         return result
 
     @api_command("statistics/genre_distribution", required_scope=Scope.LIBRARY_READ)

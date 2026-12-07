@@ -77,8 +77,8 @@ class _StatisticsBase(CoreController):
             user_ids.append(resolved.user_id)
         return user_ids
 
-    async def _set_library_item_availability(self, items: list[ItemMapping]) -> None:
-        """Apply current library availability to historical item references."""
+    async def _refresh_item_references(self, items: list[ItemMapping]) -> None:
+        """Set current availability on historical item references and fill in missing artwork."""
         library_items: dict[MediaType, list[ItemMapping]] = {}
         provider_items: dict[MediaType, list[ItemMapping]] = {}
         for item in items:
@@ -112,9 +112,14 @@ class _StatisticsBase(CoreController):
                 limit=0,
                 in_library_only=False,
             )
-            available_ids = {item.item_id for item in current_items if item.available}
+            current_items_by_id = {current.item_id: current for current in current_items}
             for item in references:
-                item.available = item.item_id in available_ids
+                if (current := current_items_by_id.get(item.item_id)) is None:
+                    continue
+                item.available = current.available
+                # a stored reference can lack artwork, like the artist credits of a library track
+                if item.image is None:
+                    item.image = current.image
 
         for media_type, references in provider_items.items():
             available_providers = get_global_cache_value("available_providers") or set()
