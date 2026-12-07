@@ -14,6 +14,7 @@ from tests.controllers.streams.transition_rig import (
     TEST_PCM_FORMAT,
     drain_flow_stream,
     flow_queue_item,
+    install_lossless_mixer,
 )
 
 # the real server with fake providers, so the players and their ids are the real ones
@@ -95,25 +96,9 @@ async def _crossfades(
             yield bytes(TEST_PCM_FORMAT.pcm_sample_size)
             await asyncio.sleep(0)
 
-    async def _mix(
-        *_args: object, fade_out_part: bytes, **_kwargs: object
-    ) -> AsyncGenerator[bytes]:
-        yield fade_out_part
-
-    build = AsyncMock(
-        return_value=SimpleNamespace(
-            timing_info=SimpleNamespace(
-                fadein_trimmed_duration=0.0,
-                crossfade_duration=float(STANDARD_CROSSFADE_DURATION),
-                pre_crossfade_duration=0.0,
-                post_crossfade_duration=0.0,
-            )
-        )
-    )
     monkeypatch.setattr(audio, "get_queue_item_stream", _item_stream)
     monkeypatch.setattr(audio, "select_pcm_format", AsyncMock(return_value=TEST_PCM_FORMAT))
-    monkeypatch.setattr(audio.smart_fades_mixer, "build", build)
-    monkeypatch.setattr(audio.smart_fades_mixer, "mix", _mix)
+    mixer = install_lossless_mixer(monkeypatch, audio)
     monkeypatch.setattr(
         mass.player_queues, "load_next_queue_item", AsyncMock(return_value=following)
     )
@@ -131,4 +116,4 @@ async def _crossfades(
     )
     if handover := audio._crossfade_handover.pop(player_id, None):
         await handover.close()
-    return build.await_count == 1
+    return mixer.build.await_count == 1

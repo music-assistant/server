@@ -28,7 +28,6 @@ from music_assistant.controllers.streams.file_stream import (
 )
 from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
 from music_assistant.controllers.streams.mixed_track import SMART_FADE_STRETCH, MixedTrack
-from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version
 from tests.controllers.streams.route_rig import (
     DITHER,
@@ -1899,10 +1898,6 @@ async def test_the_held_tail_is_cut_at_exactly_the_fade_window(
 
     monkeypatch.setattr(audio, "get_queue_item_stream", _item_stream)
     build = cast("Any", audio.smart_fades_mixer.build)
-    build.side_effect = None
-    build.return_value = SimpleNamespace(
-        timing_info=CrossfadeTimingInfo(crossfade_duration=float(STANDARD_CROSSFADE_DURATION))
-    )
     marks = MagicMock()
 
     output = bytearray()

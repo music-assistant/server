@@ -62,6 +62,7 @@ from music_assistant.controllers.streams.audio_processing import (
     get_audio_quality,
     get_normalization_details,
 )
+from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
 from music_assistant.helpers.dsp import ComplexFilter
 from music_assistant.models.player_protocol import PlayableFormat
 from tests.common import MockProtocol, MockProvider, attach_mock, mock_player_mass
@@ -2336,10 +2337,7 @@ async def test_flow_zero_audio_skip_restores_seek_position(
     audio.setup()
     build = AsyncMock(
         return_value=SimpleNamespace(
-            timing_info=SimpleNamespace(
-                fadein_trimmed_duration=2,
-                crossfade_duration=8,
-            )
+            timing_info=CrossfadeTimingInfo(fadein_trimmed_duration=2, crossfade_duration=8)
         )
     )
     monkeypatch.setattr(audio.smart_fades_mixer, "build", build)
@@ -2592,7 +2590,7 @@ def _flow_smart_fade(
     """
     build = AsyncMock(
         return_value=SimpleNamespace(
-            timing_info=SimpleNamespace(
+            timing_info=CrossfadeTimingInfo(
                 fadein_trimmed_duration=fadein_trimmed,
                 crossfade_duration=crossfade,
                 pre_crossfade_duration=pre_crossfade,
