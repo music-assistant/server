@@ -1459,10 +1459,9 @@ class StreamsController(CoreController):
         """
         Forward a stream while it counts towards the active-output-stream gauge.
 
-        For a stream that no route counts itself, such as the raw PCM that direct-PCM
-        consumers (AirPlay, Snapcast, Sendspin, Squeezelite, UGP, ...) get from ``get_stream``:
-        without this they never register as playing and audio analysis keeps its idle CPU
-        budget while they stream.
+        Audio analysis reads the gauge to leave the CPU to playback. The routes count what
+        they write to a player this way, and so does the raw PCM that direct-PCM consumers
+        (AirPlay, Snapcast, Sendspin, Squeezelite, UGP, ...) get from ``get_stream``.
 
         :param inner: The stream to forward.
         """
