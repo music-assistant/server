@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import stat
+import time
 from contextlib import suppress
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -1468,6 +1470,42 @@ async def test_session_picked_in_the_app_is_reported_as_playing() -> None:
         BackendEventType.METADATA,
         BackendEventType.PLAYING,
     ]
+
+
+@pytest.mark.parametrize(
+    ("status", "status_event", "speed", "expected_s"),
+    [
+        pytest.param("playing", BackendEventType.PLAYING, 1.0, 22.0, id="playing"),
+        pytest.param("paused", BackendEventType.PAUSED, 0.0, 20.0, id="paused"),
+    ],
+)
+async def test_session_position_is_reported_once_the_device_is_active(
+    status: str, status_event: BackendEventType, speed: float, expected_s: float
+) -> None:
+    """The first snapshot after the device became active reports the session's position now."""
+    backend, events = _make_backend()
+    # the position was 20 s two seconds ago
+    position = SoloistPosition(
+        position_ms=20000, timestamp_ms=int(time.time() * 1000) - 2000, speed=speed
+    )
+    state = replace(_session_state(status, is_active=True), position=position)
+    await backend._handle_event(
+        _event("playback_state", replace(state, is_active=False, status="playing"))
+    )
+    events.clear()
+
+    await backend._handle_event(_event("device_changed", SoloistDeviceChanged(is_active=True)))
+    await backend._handle_event(_event("playback_state", state))
+    await backend._handle_event(_event("playback_state", state))
+
+    assert [event.type for event in events] == [
+        BackendEventType.SESSION_ACTIVE,
+        BackendEventType.METADATA,
+        BackendEventType.POSITION,
+        status_event,
+        status_event,
+    ]
+    assert events[2].position == pytest.approx(expected_s, abs=0.5)
 
 
 @pytest.mark.parametrize(

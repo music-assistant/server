@@ -120,7 +120,10 @@ device at its track and position, so `play()` continues it when it plays the req
 context and starts that context from its beginning otherwise. A session that moves over from
 another device, through `activate` or a pick in the Spotify app, keeps playing and is announced
 only by `device_changed` (after an `activate`, about a second after its acknowledgement), so
-the backend asks for a fresh snapshot whenever its device becomes active.
+the backend asks for a fresh snapshot whenever its device becomes active. The position updates
+of such a move arrive while the device still mirrors another device's session, so the first
+snapshot after the device became active passes the session's position on, as it is at that
+moment (`position_ms` at `timestamp_ms`, advancing at `speed`).
 
 An `auth_state` reporting `logged_in: false` is always a `SESSION_INACTIVE`, never an
 error: the daemon keeps advertising itself for Connect while logged out, so awaiting a

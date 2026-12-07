@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from asyncio import FIRST_COMPLETED
 from contextlib import suppress
 from dataclasses import replace
@@ -77,7 +78,13 @@ if TYPE_CHECKING:
         BackendEventCallback,
     )
 
-    from .runtime import SoloistEntity, SoloistEvent, SoloistPlaybackOptions, SoloistQueueEntry
+    from .runtime import (
+        SoloistEntity,
+        SoloistEvent,
+        SoloistPlaybackOptions,
+        SoloistPosition,
+        SoloistQueueEntry,
+    )
 
 # How Spotify-side volume changes are handled (see set_volume).
 VOLUME_MODE_PLAYER_ONLY: Final = "player_only"
@@ -231,6 +238,8 @@ class SoloistBackend(SpotifyConnectBackend):
         self._last_track_uri: str | None = None
         # whether this device is the active Spotify device, None until the engine reports it
         self._device_active: bool | None = None
+        # the device became active and no snapshot has reported the session's position since
+        self._session_position_pending: bool = False
         # the activation play() runs, shared by a play() made while it is still under way
         self._activation: asyncio.Task[SoloistPlaybackState | None] | None = None
         # resolved with the first session state reported after play() activated this device
@@ -904,6 +913,12 @@ class SoloistBackend(SpotifyConnectBackend):
         if (active := _reported_active(data)) is not None:
             became_active = active and self._device_active is not True
             self._device_active = active
+            if became_active:
+                # the position of a session moving over is reported while another device still
+                # plays it; the first snapshot from now on carries it
+                self._session_position_pending = True
+            elif not active:
+                self._session_position_pending = False
             pending = self._activation_state
             if isinstance(data, SoloistPlaybackState):
                 if active and pending is not None and not pending.done():
@@ -943,6 +958,15 @@ class SoloistBackend(SpotifyConnectBackend):
             # does not stay stale until the next track_changed
             await self._event_callback(
                 self._make_event(BackendEventType.METADATA, metadata=_entity_metadata(item))
+            )
+        if (
+            isinstance(event.data, SoloistPlaybackState)
+            and self._session_position_pending
+            and (position := event.data.position) is not None
+        ):
+            self._session_position_pending = False
+            await self._event_callback(
+                self._make_event(BackendEventType.POSITION, position=_position_now_s(position))
             )
         if isinstance(event.data, SoloistPlaybackState) and event.data.options is not None:
             # a state snapshot/delta carrying the playback options doubles as an
@@ -1082,6 +1106,12 @@ def _reported_active(data: Any) -> bool | None:
     if isinstance(data, (SoloistDeviceChanged, SoloistPlaybackState)):
         return data.is_active
     return None
+
+
+def _position_now_s(position: SoloistPosition) -> float:
+    """Return the playback position a reference point describes at this moment, in seconds."""
+    elapsed_ms = max(0.0, time.time() * 1000 - position.timestamp_ms) * position.speed
+    return (position.position_ms + elapsed_ms) / 1000
 
 
 def _entity_metadata(item: SoloistEntity) -> BackendTrackMetadata:

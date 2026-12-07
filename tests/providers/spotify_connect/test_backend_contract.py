@@ -2079,6 +2079,31 @@ async def test_a_new_track_starting_from_zero_is_not_a_seek(
     resync.assert_not_awaited()
 
 
+async def test_a_session_that_moves_over_at_its_position_is_not_a_seek(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session landing mid-track reports its position before it plays, which is no seek."""
+    monkeypatch.setattr(provider_mod, "SEEK_RESYNC_SETTLE_S", 0)
+    provider, daemon, mass = _make_provider(FakeBackend(), active_player_id="player1")
+    resync = _resync_output(mass)
+    _set_clock(monkeypatch, [100.0])
+
+    for event in (
+        BackendEvent(
+            BackendEventType.METADATA,
+            metadata=BackendTrackMetadata(track_uri="spotify:track:a", position=0),
+        ),
+        BackendEvent(BackendEventType.POSITION, position=97),
+        BackendEvent(BackendEventType.PLAYING),
+        BackendEvent(BackendEventType.POSITION, position=97),
+    ):
+        await provider._handle_backend_event(daemon, event)
+    await _let_the_resync_run()
+
+    assert daemon.stream_metadata.elapsed_time == 97
+    resync.assert_not_awaited()
+
+
 async def test_starting_playback_does_not_resync_the_player(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
