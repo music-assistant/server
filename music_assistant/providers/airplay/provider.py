@@ -85,6 +85,7 @@ from .helpers import (
     get_protocol_id,
     is_airplay_record_of,
     is_apple_device,
+    is_apple_tv,
     parse_set_membership,
     supported_remote_commands,
 )
@@ -298,7 +299,13 @@ class AirPlayProvider(PlayerProvider):
         playing = get_active_queue_or_source(self.mass, playback_owner)
         repeat_mode = playing.repeat_mode if playing else None
         return RemoteControls(
-            supported_remote_commands(playing, playback_owner.current_media),
+            supported_remote_commands(
+                playing,
+                playback_owner.current_media,
+                keeps_first_list=is_apple_tv(
+                    player.device_info.manufacturer, player.device_info.model
+                ),
+            ),
             shuffle_enabled=bool(playing and playing.shuffle_enabled),
             # a mode a source has not told, or that Music Assistant cannot name, shows as off
             repeat_mode=(

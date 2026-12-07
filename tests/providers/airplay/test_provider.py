@@ -1648,10 +1648,10 @@ def _playing_player(
     )
 
 
-def _queue(**state: Any) -> PlayerQueue:
-    """Return a queue that plays three items, in the given state."""
+def _queue(items: int = 3, **state: Any) -> PlayerQueue:
+    """Return a queue that plays, holding the given number of items, in the given state."""
     return PlayerQueue(
-        queue_id="queue", active=True, display_name="Queue", available=True, items=3, **state
+        queue_id="queue", active=True, display_name="Queue", available=True, items=items, **state
     )
 
 
@@ -1712,6 +1712,43 @@ def test_a_group_member_offers_the_commands_of_what_its_group_plays() -> None:
             AirPlayRemoteCommand.PREVIOUS,
         ]
     )
+
+
+@pytest.mark.parametrize(
+    ("model", "commands"),
+    [
+        (
+            "Apple TV 4K",
+            [
+                AirPlayRemoteCommand.PLAY,
+                AirPlayRemoteCommand.STOP,
+                AirPlayRemoteCommand.NEXT,
+                AirPlayRemoteCommand.PREVIOUS,
+            ],
+        ),
+        ("HomeView", [AirPlayRemoteCommand.PLAY, AirPlayRemoteCommand.STOP]),
+    ],
+)
+def test_an_apple_tv_offers_next_and_previous_for_a_single_item(
+    model: str, commands: list[AirPlayRemoteCommand]
+) -> None:
+    """
+    An Apple TV offers next and previous also while its queue holds a single item.
+
+    Its own Now Playing panel keeps the first list for the whole session, also for what plays
+    later in it, while other receivers follow a change.
+    """
+    prov, airplay_player = _remote_command_player(None)
+    airplay_player.device_info.manufacturer = "Apple Inc."
+    airplay_player.device_info.model = model
+    radio = PlayerMedia(uri="library://radio/1", media_type=MediaType.RADIO)
+    players = cast("MagicMock", prov.mass).players
+    players.get_player.side_effect = {
+        "plc43875e9e53a": _playing_player("plc43875e9e53a", current_media=radio)
+    }.get
+    players.get_active_queue.return_value = _queue(items=1)
+
+    assert prov.get_remote_controls(airplay_player).commands == commands
 
 
 def test_a_receiver_shows_the_shuffle_and_repeat_of_the_queue() -> None:

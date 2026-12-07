@@ -588,19 +588,26 @@ class RemoteControls:
 
 
 def supported_remote_commands(
-    playing: PlayerQueue | PlayerSource | None, media: PlayerMedia | None
+    playing: PlayerQueue | PlayerSource | None,
+    media: PlayerMedia | None,
+    *,
+    keeps_first_list: bool = False,
 ) -> list[AirPlayRemoteCommand]:
     """
     Return the commands a receiver can offer for what plays.
 
-    A queue offers next and previous when it holds more than one item, seek only within an
-    item with a known length, and shuffle and repeat unless it plays radio or an audio source
-    or orders itself (a dynamic queue). A source offers what it supports. Where what plays
-    cannot be paused, stop takes the place of pause: a receiver shows one of the two.
+    A queue offers next and previous when it holds more than one item, or always to a receiver
+    that keeps its first list; seek only within an item with a known length; and shuffle and
+    repeat unless it plays radio or an audio source or orders itself (a dynamic queue). A
+    source offers what it supports. Where what plays cannot be paused, stop takes the place of
+    pause: a receiver shows one of the two.
 
     :param playing: The queue that plays, else the source that plays; None when that is not
         known, which offers what a queue does, without shuffle and repeat.
     :param media: The media that plays.
+    :param keeps_first_list: Whether the receiver shows the commands of the first list it gets
+        for its whole session, also for what plays later in it (an Apple TV's own Now Playing
+        panel).
     """
     # radio has nothing to resume where it was paused
     radio = media is not None and media.media_type == MediaType.RADIO
@@ -609,7 +616,7 @@ def supported_remote_commands(
             AirPlayRemoteCommand.PLAY,
             AirPlayRemoteCommand.STOP if radio else AirPlayRemoteCommand.PAUSE,
         ]
-        if playing is None or playing.items > 1:
+        if playing is None or playing.items > 1 or keeps_first_list:
             commands += [AirPlayRemoteCommand.NEXT, AirPlayRemoteCommand.PREVIOUS]
         if media is None or media.duration:
             commands.append(AirPlayRemoteCommand.SEEK)

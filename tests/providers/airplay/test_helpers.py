@@ -614,6 +614,16 @@ def test_a_queue_offers_what_it_can_do(
     assert supported_remote_commands(playing, media) == commands
 
 
+def test_a_receiver_that_keeps_its_first_list_gets_next_and_previous() -> None:
+    """A receiver that keeps the first list of its session gets them also for a single item."""
+    assert supported_remote_commands(_queue(items=1), _RADIO, keeps_first_list=True) == [
+        AirPlayRemoteCommand.PLAY,
+        AirPlayRemoteCommand.STOP,
+        AirPlayRemoteCommand.NEXT,
+        AirPlayRemoteCommand.PREVIOUS,
+    ]
+
+
 @pytest.mark.parametrize(
     ("source", "media", "commands"),
     [
