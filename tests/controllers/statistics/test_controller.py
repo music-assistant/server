@@ -60,10 +60,10 @@ def _frozen_now(timestamp: str) -> Iterator[None]:
         yield
 
 
-def _library_mapping(item_id: str) -> ProviderMapping:
-    """Create the provider mapping of an item that only exists in the library."""
+def _provider_mapping(item_id: str) -> ProviderMapping:
+    """Create the mapping of a library item to its item on the test music source."""
     return ProviderMapping(
-        item_id=item_id, provider_domain="library", provider_instance="library", in_library=True
+        item_id=item_id, provider_domain="test", provider_instance="test-provider", in_library=True
     )
 
 
@@ -738,7 +738,7 @@ async def test_artist_statistics_use_library_artist_image(mass: MusicAssistant) 
             item_id="0",
             provider="library",
             name="Pictured Artist",
-            provider_mappings={_library_mapping("artist")},
+            provider_mappings={_provider_mapping("artist")},
             metadata=MediaItemMetadata(images=UniqueList([artist_image])),
         )
     )
@@ -748,7 +748,7 @@ async def test_artist_statistics_use_library_artist_image(mass: MusicAssistant) 
             provider="library",
             name="Pictured Track",
             duration=180,
-            provider_mappings={_library_mapping("track")},
+            provider_mappings={_provider_mapping("track")},
             artists=UniqueList([artist]),
         )
     )
