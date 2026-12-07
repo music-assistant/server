@@ -25,6 +25,7 @@ def _track(artist: str | None, number: int | None = None, folder: str = "Hits") 
         track=number,
         compilation=False,
         has_album_artist=False,
+        has_title=True,
         folder=folder,
     )
 

@@ -1,0 +1,201 @@
+"""
+Work out the title, artist and track number of music files from their names, where tags are missing.
+
+The files of a folder are each other's witness: a track number is only read from the names when
+the names of all files of the folder with gaps in their tags carry one in the same position.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Final
+
+from music_assistant.constants import UNKNOWN_ARTIST
+from music_assistant.helpers.tags import split_artists
+from music_assistant.helpers.util import parse_title_and_version
+
+if TYPE_CHECKING:
+    from collections.abc import Collection, Mapping
+
+    from music_assistant.helpers.tags import AudioTags
+
+# a track number may lie this far above the number of files of the folder, so the tracks of an
+# incomplete album keep their numbers while a name such as "50 Cent - …" or "311 - …" does not
+# pass for one
+MAX_TRACK_ABOVE_FILE_COUNT: Final[int] = 10
+
+# the separator after a leading number; a plain space only counts after a number of two digits
+_SEPARATOR: Final[str] = r"(?P<separator>\s*-\s*|\.\s*|_|\s+)"
+_DISC_AND_TRACK_AT_START: Final = re.compile(
+    rf"^(?P<disc>\d{{1,2}})-(?P<track>\d{{2,3}}){_SEPARATOR}(?P<rest>\S.*)$"
+)
+_TRACK_AT_START: Final = re.compile(rf"^(?P<track>\d{{1,3}}){_SEPARATOR}(?P<rest>\S.*)$")
+_TRACK_AT_END: Final = re.compile(r"^(?P<rest>.*\S)(?P<separator>\s+)(?P<track>\d{1,3})$")
+_ARTIST_SEPARATOR: Final[str] = " - "
+
+
+@dataclass(frozen=True, slots=True)
+class NameFields:
+    """What the name of a music file says about its track."""
+
+    title: str
+    artist: str | None = None
+    disc: int | None = None
+    track: int | None = None
+
+    @property
+    def artists(self) -> tuple[str, ...]:
+        """Return the artists the name holds, split from featured artists."""
+        return split_artists(self.artist) if self.artist else ()
+
+
+@dataclass(frozen=True, slots=True)
+class TrackFields:
+    """The title, artists, disc and track number of a music file."""
+
+    title: str | None
+    artists: tuple[str, ...]
+    disc: int | None
+    track: int | None
+
+    @classmethod
+    def from_tags(cls, tags: AudioTags) -> TrackFields:
+        """
+        Return what the tags of a file hold, without what the tag reader takes from its name.
+
+        :param tags: The tags of the file.
+        """
+        present = tags.tags
+        return cls(
+            # without the tag itself, these properties fall back to the name of the file
+            title=tags.title if present.get("title") else None,
+            artists=tags.artists if present.get("artists") or present.get("artist") else (),
+            disc=tags.disc,
+            track=tags.track if present.get("track") else None,
+        )
+
+    @property
+    def has_gaps(self) -> bool:
+        """Return whether the title, the artist or the track number is missing."""
+        return self.title is None or not self.artists or self.track is None
+
+    def filled_from(self, name: NameFields) -> TrackFields:
+        """
+        Return these fields with the missing ones taken from the name of the file.
+
+        :param name: What the name of the file says.
+        """
+        return TrackFields(
+            title=self.title if self.title is not None else name.title,
+            artists=self.artists or name.artists,
+            disc=self.disc if self.disc is not None else name.disc,
+            track=self.track if self.track is not None else name.track,
+        )
+
+
+def read_file_names(names: Mapping[str, str]) -> dict[str, NameFields]:
+    """
+    Return what the names of the files of one folder say, judged together.
+
+    A number at the start of the names (or else at their end) is a track number when all names
+    carry one there, no number occurs twice on a disc and none lies more than
+    MAX_TRACK_ABOVE_FILE_COUNT above the number of files. After a leading track number,
+    "Artist - Title" is only split when all names hold the separator and their titles differ.
+    Without one, each "Artist - Title" name is split on its own.
+
+    :param names: The name of each file with gaps in its tags, without its extension, by its path.
+    """
+    readable = {path: _readable(name) for path, name in names.items()}
+    for pattern in (_DISC_AND_TRACK_AT_START, _TRACK_AT_START):
+        if numbered := _track_numbers(readable, pattern):
+            fields = _artists_and_titles({path: match["rest"] for path, match in numbered.items()})
+            return {
+                path: replace(
+                    fields[path],
+                    disc=int(disc) if (disc := match.groupdict().get("disc")) else None,
+                    track=int(match["track"]),
+                )
+                for path, match in numbered.items()
+            }
+    # a number at the end, such as in "Track 01", stays part of the title
+    numbered = _track_numbers(readable, _TRACK_AT_END)
+    return {
+        path: replace(
+            _artist_and_title(name), track=int(numbered[path]["track"]) if numbered else None
+        )
+        for path, name in readable.items()
+    }
+
+
+def named_by_earlier_rule(path: str, name: str, artists: Collection[str]) -> bool:
+    """
+    Return whether an earlier version named a library track from its file name alone.
+
+    That version read the name only up to its first dot and took the part before the first
+    " - " as the artist. A track it named that way may get another title, artist or track
+    number when its file is read again.
+
+    :param path: The relative path of the file of the track.
+    :param name: The name of the track in the library.
+    :param artists: The names of the artists of the track in the library.
+    """
+    file_name = Path(path).name
+    name_now = Path(file_name).stem
+    earlier_name = file_name.split(".")[0]
+    earlier_artist, separator, rest = earlier_name.partition(_ARTIST_SEPARATOR)
+    earlier_artist = earlier_artist.strip()
+    if UNKNOWN_ARTIST in artists or (
+        separator and earlier_artist.isdigit() and earlier_artist in artists
+    ):
+        return True
+    earlier_title = rest.split(_ARTIST_SEPARATOR)[0].strip() if separator else earlier_name
+    return name == parse_title_and_version(earlier_title)[0] and (
+        # cut at a dot or at a second separator, or a track number kept in the title
+        earlier_name != name_now
+        or name_now.count(_ARTIST_SEPARATOR) > 1
+        or (not separator and name_now[:1].isdigit())
+    )
+
+
+def _readable(name: str) -> str:
+    """Return a file name with its underscores as spaces, when it holds no space at all."""
+    return name if " " in name else name.replace("_", " ")
+
+
+def _track_numbers(names: Mapping[str, str], pattern: re.Pattern[str]) -> dict[str, re.Match[str]]:
+    """Return the match of each name, or nothing when the names do not carry track numbers."""
+    if not names:
+        return {}
+    matches: dict[str, re.Match[str]] = {}
+    for path, name in names.items():
+        match = pattern.match(name)
+        # a number and a plain space are often an artist ("3 Doors Down") or a title
+        if match is None or (not match["separator"].strip() and len(match["track"]) < 2):
+            return {}
+        matches[path] = match
+    positions = {(match.groupdict().get("disc"), int(match["track"])) for match in matches.values()}
+    if len(positions) < len(matches):
+        return {}
+    if max(track for _, track in positions) > len(matches) + MAX_TRACK_ABOVE_FILE_COUNT:
+        return {}
+    return matches
+
+
+def _artists_and_titles(names: Mapping[str, str]) -> dict[str, NameFields]:
+    """Return the artist and title of names that follow a track number, judged together."""
+    titles = [name.partition(_ARTIST_SEPARATOR)[2].strip().casefold() for name in names.values()]
+    # a part all names end with, such as "Live", is part of each title and no title of its own
+    if all(titles) and (len(titles) == 1 or len(set(titles)) > 1):
+        return {path: _artist_and_title(name) for path, name in names.items()}
+    return {path: NameFields(title=name.strip()) for path, name in names.items()}
+
+
+def _artist_and_title(name: str) -> NameFields:
+    """Return the artist and title of one "Artist - Title" name, or the name as title."""
+    artist, separator, title = name.partition(_ARTIST_SEPARATOR)
+    artist, title = artist.strip(), title.strip()
+    if separator and artist and title and not artist.isdigit():
+        return NameFields(title=title, artist=artist)
+    return NameFields(title=name.strip())

@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from json import JSONDecodeError
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 from uuid import UUID
 
 from music_assistant_models.enums import AlbumType
@@ -368,7 +369,7 @@ class AudioTags:
         if tag := self.tags.get("title"):
             return str(tag)
         # fallback to parsing from filename
-        title = self.filename.rsplit(os.sep, 1)[-1].split(".")[0]
+        title = self._filename_stem
         if " - " in title:
             title_parts = title.split(" - ")
             if len(title_parts) >= 2:
@@ -423,7 +424,7 @@ class AudioTags:
                 return split_items(tag)
             return split_artists(tag, expected_count=mb_id_count or None)
         # fallback to parsing from filename
-        title = self.filename.rsplit(os.sep, 1)[-1].split(".")[0]
+        title = self._filename_stem
         if " - " in title:
             title_parts = title.split(" - ")
             if len(title_parts) >= 2:
@@ -540,7 +541,7 @@ class AudioTags:
         # or 01.title.mp3
         # or 01 title.mp3
         # or 1. title.mp3
-        filename = self.filename.rsplit(os.sep, 1)[-1].split(".")[0]
+        filename = self._filename_stem
         for splitpos in (4, 3, 2, 1):
             firstpart = filename[:splitpos].strip()
             if firstpart.isnumeric():
@@ -807,6 +808,16 @@ class AudioTags:
     def get(self, key: str, default: Any | None = None) -> Any:
         """Get tag by key."""
         return self.tags.get(key, default)
+
+    @property
+    def _filename_stem(self) -> str:
+        """Return the name of the file without its extension, the fallback for missing tags."""
+        name = self.filename
+        if "://" in name:
+            # a stream: the last part of its path, without the query that may hold dots
+            url = urlparse(name)
+            name = url.path.rstrip("/").rsplit("/", 1)[-1] or url.netloc
+        return Path(name).stem
 
 
 async def async_parse_tags(
