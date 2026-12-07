@@ -33,6 +33,8 @@ type IssueCode = Literal[
 ]
 type EventKind = Literal["marker", "sweep", "end_marker", "noise_step"]
 type LevelHint = Literal["not_heard", "too_quiet", "good", "too_loud"]
+type FIRVariant = Literal["detailed", "bass_timing", "full_timing"]
+type Mode = Literal["seat", "room"]
 
 # 1/48 octave analysis grid, decimated by 4 to 1/12 octave for the UI.
 FREQ_HZ: FloatArray = np.geomspace(20.0, 20000.0, 481)
@@ -270,6 +272,150 @@ class SpotResult:
     def refused(self) -> bool:
         """Whether an issue makes this spot unusable."""
         return any(i.severity in ("repeat", "refuse") for i in self.issues)
+
+
+@dataclass
+class RoomChannel:
+    """One speaker combined over spots."""
+
+    mag_db: FloatArray
+    confidence: FloatArray
+    delay_s: float
+    level_db: float
+    # the onset-aligned IR of every used spot, seat first, for the phase variants
+    irs: list[FloatArray] = field(default_factory=list)
+    onset_index: int = 0
+    # the same IRs even when phase is unusable, for the bass mode decay
+    decay_irs: list[FloatArray] = field(default_factory=list)
+    # the arrival gap of every spot in `irs`, in memory only
+    spot_delays_s: list[float] = field(default_factory=list)
+    # True where the speaker was seen to process its own bass, None when unknown
+    own_bass: npt.NDArray[np.bool_] | None = None
+
+    def to_dict(self, full: bool = False) -> dict[str, Any]:
+        """
+        Return JSON-safe data.
+
+        :param full: Keep full resolution curves and IRs.
+        """
+        out: dict[str, Any] = {
+            "mag_db": _curve(self.mag_db, full),
+            "confidence": _curve(self.confidence, full),
+            "delay_s": self.delay_s,
+            "level_db": round(self.level_db, 3),
+        }
+        if full:
+            out["irs"] = [[float(v) for v in ir] for ir in self.irs]
+            out["onset_index"] = self.onset_index
+            out["decay_irs"] = [[float(v) for v in ir] for ir in self.decay_irs]
+            out["own_bass"] = None if self.own_bass is None else [bool(v) for v in self.own_bass]
+        return out
+
+
+@dataclass
+class RoomResult:
+    """All speakers combined over all spots."""
+
+    freq_hz: FloatArray
+    channels: dict[str, RoomChannel]
+    spots_used: list[int]
+    spots_dropped: list[int]
+    fs: int = 48000
+    mode: Mode = "seat"
+    # False when no used spot kept its timing, so only the level can be corrected
+    phase_usable: bool = True
+
+    def to_dict(self, full: bool = False) -> dict[str, Any]:
+        """
+        Return JSON-safe data.
+
+        :param full: Keep full resolution curves and IRs.
+        """
+        return {
+            "freq_hz": _curve(self.freq_hz, full),
+            "channels": {ch: r.to_dict(full) for ch, r in self.channels.items()},
+            "spots_used": self.spots_used,
+            "spots_dropped": self.spots_dropped,
+            "fs": self.fs,
+            "mode": self.mode,
+            "phase_usable": self.phase_usable,
+        }
+
+
+@dataclass
+class PEQBand:
+    """One band, mapping 1:1 to `ParametricEQBand`."""
+
+    channel: str
+    type: Literal["peak", "low_shelf", "high_shelf"]
+    frequency: float
+    q: float
+    gain: float
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return JSON-safe data."""
+        return {
+            "channel": self.channel,
+            "type": self.type,
+            "frequency": round(self.frequency, 1),
+            "q": round(self.q, 3),
+            "gain": round(self.gain, 2),
+        }
+
+
+@dataclass
+class PEQDesign:
+    """A parametric EQ for all channels."""
+
+    preamp_db: float
+    bands: list[PEQBand]
+    # each channel's combined response with the bands applied, preamp excluded
+    predicted_db: dict[str, FloatArray]
+    corrected_range_hz: dict[str, tuple[float, float]]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return JSON-safe data."""
+        return {
+            "preamp_db": round(self.preamp_db, 2),
+            "bands": [b.to_dict() for b in self.bands],
+            "predicted_db": {ch: _curve(v, False) for ch, v in self.predicted_db.items()},
+            "corrected_range_hz": {
+                ch: [round(lo, 1), round(hi, 1)] for ch, (lo, hi) in self.corrected_range_hz.items()
+            },
+        }
+
+
+@dataclass
+class FIRDesign:
+    """A convolution filter for all channels."""
+
+    taps: npt.NDArray[np.float32]
+    channels: list[str]
+    fs: int
+    latency_s: float
+    # the gain that undoes the normalization FFmpeg's `afir=irnorm=1` applies
+    irnorm_gain_db: float
+    variant: FIRVariant
+    predicted_db: dict[str, FloatArray] = field(default_factory=dict)
+    # per channel, (before, after) seconds the bass arrives after 2-8 kHz, timing versions only
+    bass_delay_s: dict[str, tuple[float, float]] = field(default_factory=dict)
+    # the all-pass shared by all channels, timing versions only
+    allpass: FloatArray | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return JSON-safe data, without the taps."""
+        return {
+            "channels": self.channels,
+            "n_taps": int(self.taps.shape[0]),
+            "fs": self.fs,
+            "latency_s": self.latency_s,
+            "irnorm_gain_db": round(self.irnorm_gain_db, 3),
+            "variant": self.variant,
+            "predicted_db": {ch: _curve(v, False) for ch, v in self.predicted_db.items()},
+            "bass_delay_ms": {
+                ch: [round(d * 1000, 1) for d in delays] for ch, delays in self.bass_delay_s.items()
+            },
+        }
 
 
 @dataclass
