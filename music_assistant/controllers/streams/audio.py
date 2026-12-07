@@ -626,6 +626,33 @@ class _FlowLog(list[PlayLogEntry]):
     running = True
 
 
+class ReadAhead:
+    """
+    Hold back the playback reports of a queue item stream that is read ahead of its playback.
+
+    The stream reports nothing to its provider until its reader calls ``start_playback``, as
+    the first audio goes out to the player. A stream that ends before that leaves its item as
+    if it never streamed.
+    """
+
+    def __init__(self, audio: StreamsAudio, streamdetails: StreamDetails) -> None:
+        """
+        Initialize the reports of a stream that is about to be read ahead.
+
+        :param audio: Audio sub-controller that reports the playback to the provider.
+        :param streamdetails: Stream details of the item the stream plays.
+        """
+        self._audio = audio
+        self._streamdetails = streamdetails
+        self.playing = False
+        self.start_reported = False
+
+    def start_playback(self) -> None:
+        """Report the start of the playback, as the first audio of the stream goes out."""
+        self.playing = True
+        self.start_reported = self._audio._notify_provider_stream_started(self._streamdetails)
+
+
 class _IncomingFadePrefetcher:
     """
     Collect the incoming track's fade-in while the outgoing track's tail is held back.
@@ -654,6 +681,7 @@ class _IncomingFadePrefetcher:
         self._streamdetails: StreamDetails | None = None
         self._seek_position = 0
         self._stream: AsyncGenerator[bytes] | None = None
+        self._read_ahead: ReadAhead | None = None
         self._chunks: deque[bytes] = deque()
         self._target = 0
         self._failed = False
@@ -719,6 +747,7 @@ class _IncomingFadePrefetcher:
         self._streamdetails = streamdetails
         self._seek_position = seek_position
         self._chunks = deque()
+        self._read_ahead = ReadAhead(self._audio, streamdetails)
         self._stream = self._audio.get_queue_item_stream(
             next_item,
             pcm_format=self._pcm_format,
@@ -727,6 +756,7 @@ class _IncomingFadePrefetcher:
             raise_on_error=False,
             session_id=self._session_id,
             prepared_buffer=audio_buffer,
+            read_ahead=self._read_ahead,
         )
         self._task = asyncio.create_task(self._collect(self._stream, self._chunks))
         self._audio.logger.debug(
@@ -768,11 +798,12 @@ class _IncomingFadePrefetcher:
         if self._failed or (self._streamdetails is not None and self._streamdetails.stream_error):
             await self.close()
             return None
-        chunks, stream = self._chunks, self._stream
+        chunks, stream, read_ahead = self._chunks, self._stream, self._read_ahead
         assert stream is not None
+        assert read_ahead is not None
         self._collected_at_handover = sum(len(chunk) for chunk in chunks)
         self._reset()
-        return self._replay(chunks, stream)
+        return self._replay(chunks, stream, read_ahead)
 
     @property
     def collected_at_handover(self) -> int:
@@ -800,6 +831,7 @@ class _IncomingFadePrefetcher:
         """Drop the handles of the current prefetch so a next one can start."""
         self._task = None
         self._stream = None
+        self._read_ahead = None
         self._queue_item_id = None
         self._streamdetails = None
         self._seek_position = 0
@@ -826,10 +858,12 @@ class _IncomingFadePrefetcher:
             self._audio.logger.warning("Failed to prefetch the incoming fade-in: %s", err)
 
     async def _replay(
-        self, chunks: deque[bytes], stream: AsyncGenerator[bytes]
+        self, chunks: deque[bytes], stream: AsyncGenerator[bytes], read_ahead: ReadAhead
     ) -> AsyncGenerator[bytes]:
         """Yield the collected audio, then continue from the same stream."""
         async with aclosing(stream):
+            # the track plays from the first audio handed on, not from when it was collected
+            read_ahead.start_playback()
             while chunks:
                 yield chunks.popleft()
             async for chunk in stream:
@@ -1652,7 +1686,7 @@ class StreamsAudio:
                 analysis_tap.stop()
             streamdetails.seconds_streamed = bytes_received / pcm_format.pcm_sample_size
 
-    async def get_queue_item_stream(  # noqa: C901, PLR0912, PLR0915
+    async def get_queue_item_stream(  # noqa: C901, PLR0912, PLR0913, PLR0915
         self,
         queue_item: QueueItem,
         pcm_format: AudioFormat,
@@ -1664,6 +1698,7 @@ class StreamsAudio:
         exact_seek: bool = False,
         consumer_connected: Callable[[], bool] | None = None,
         seek_position_ms: int | None = None,
+        read_ahead: ReadAhead | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Get the (PCM) audio stream for a single queue item.
@@ -1687,6 +1722,8 @@ class StreamsAudio:
             without audio and without marking the item.
         :param seek_position_ms: The position to start at in whole milliseconds, read
             exactly; takes the place of ``seek_position``.
+        :param read_ahead: For a stream that is read ahead of its playback: holds back its
+            reports to the provider until the reader starts that playback.
         """
         streamdetails = queue_item.streamdetails
         assert streamdetails
@@ -1858,10 +1895,7 @@ class StreamsAudio:
                             streamdetails.uri,
                             asyncio.get_event_loop().time() - stream_started_at,
                         )
-                        # the same streamdetails serve every stream of this playback (a seek,
-                        # a reconnect, a crossfade intro and its body); only the first one,
-                        # the one that finds no streamed seconds yet, starts the playback
-                        if streamdetails.seconds_streamed is None:
+                        if read_ahead is None:
                             start_reported = self._notify_provider_stream_started(streamdetails)
                     # trigger pre-buffering of the next item well before end
                     # to ensure the raw PCM is ready when the next item needs to be streamed.
@@ -1922,7 +1956,6 @@ class StreamsAudio:
                 )
             finally:
                 seconds_streamed = bytes_received / pcm_format.pcm_sample_size
-                streamdetails.seconds_streamed = seconds_streamed
                 logger.log(
                     VERBOSE_LOG_LEVEL,
                     "stream %s for %s in %.2f seconds - seconds streamed/buffered: %.2f",
@@ -1931,9 +1964,15 @@ class StreamsAudio:
                     asyncio.get_event_loop().time() - stream_started_at,
                     seconds_streamed,
                 )
-                self._notify_provider_streamed(
-                    streamdetails, finished, seconds_streamed, start_reported
-                )
+                # a stream read ahead of a playback that never started was never heard
+                if read_ahead is None or read_ahead.playing:
+                    streamdetails.seconds_streamed = seconds_streamed
+                    self._notify_provider_streamed(
+                        streamdetails,
+                        finished,
+                        seconds_streamed,
+                        read_ahead.start_reported if read_ahead else start_reported,
+                    )
                 # closed here rather than by the garbage collector, so the buffer sees
                 # this reader leave when the stream ends
                 await media_stream_gen.aclose()
@@ -3490,6 +3529,11 @@ class StreamsAudio:
 
         Returns whether the provider was told, so its end report is owed.
         """
+        # the same streamdetails serve every stream of this playback (a seek, a reconnect, a
+        # crossfade intro and its body); only the first one, the one that finds no streamed
+        # seconds yet, starts the playback
+        if streamdetails.seconds_streamed is not None:
+            return False
         if (music_prov := self._get_reporting_provider(streamdetails)) is None:
             return False
         # the base hook is a no-op: a provider that does not implement it never hears of
