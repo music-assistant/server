@@ -20,6 +20,7 @@ from music_assistant_models.errors import (
 from music_assistant_models.media_items import (
     Artist,
     Genre,
+    Playlist,
     ProviderMapping,
     Radio,
     SearchResults,
@@ -43,6 +44,22 @@ _RATE_LIMIT_ERRORS = [
     pytest.param(RateLimited("Rate limited", backoff_time=90), id="rate-limited"),
     pytest.param(_give_up(RateLimited("Rate limited", backoff_time=90), 90), id="given-up"),
 ]
+
+
+def _make_playlist(item_id: str, provider: str, name: str) -> Playlist:
+    """Return a minimal Playlist for the given provider."""
+    return Playlist(
+        item_id=item_id,
+        provider=provider,
+        name=name,
+        provider_mappings={
+            ProviderMapping(
+                item_id=item_id,
+                provider_domain=provider,
+                provider_instance=provider,
+            )
+        },
+    )
 
 
 def _make_track(item_id: str, provider: str, name: str) -> Track:
@@ -88,6 +105,11 @@ def _make_search_provider(instance_id: str, domain: str | None = None) -> Mock:
     prov.supported_features = {ProviderFeature.SEARCH}
     prov.is_streaming_provider = True
     prov.search = AsyncMock(return_value=SearchResults())
+    # Mock(spec=MusicProvider) auto-generates an AsyncMock for claims_shareable_url
+    # whose default return is itself a Mock, not None. Setting None here keeps
+    # the URL-interception path off for plain text-query tests. Tests that need
+    # the provider to claim a URL assign claims_shareable_url.return_value.
+    prov.claims_shareable_url = AsyncMock(return_value=None)
     return prov
 
 
@@ -777,7 +799,9 @@ async def test_search_exact_match_shortcut_skipped_for_explicit_providers() -> N
 
 async def test_search_station_share_url_returns_radio() -> None:
     """A pasted Apple Music station share link returns the station as a radio result."""
-    controller = _make_controller([])
+    apple = _make_search_provider("apple_music", domain="apple_music")
+    apple.claims_shareable_url.return_value = (MediaType.RADIO, "ra.123")
+    controller = _make_controller([apple])
     station = Radio(
         item_id="ra.123",
         provider="apple_music",
@@ -847,13 +871,10 @@ async def test_plugin_search_leaves_out_tracks_on_hidden_sources(mock_get_user: 
     plugin.search.assert_awaited_once()
 
 
-@patch("music_assistant.controllers.music.controller.parse_uri", new_callable=AsyncMock)
-async def test_search_shareable_url_resolves_once_across_scoped_searches(
-    mock_parse: AsyncMock,
-) -> None:
+async def test_search_shareable_url_resolves_once_across_scoped_searches() -> None:
     """A pasted URL resolves only on the scoped search that targets its service."""
-    mock_parse.return_value = (MediaType.TRACK, "spotify", "t1")
     spotify = _make_search_provider("spotify--abc", domain="spotify")
+    spotify.claims_shareable_url.return_value = (MediaType.TRACK, "t1")
     prov_a = _make_search_provider("prov_a")
     controller = _make_controller([spotify, prov_a])
     track = _make_track("t1", "spotify--abc", "My Song")
@@ -882,13 +903,11 @@ async def test_search_shareable_url_resolves_once_across_scoped_searches(
     assert result.tracks == [track]
 
 
-@patch("music_assistant.controllers.music.controller.parse_uri", new_callable=AsyncMock)
-async def test_search_shareable_url_skipped_when_media_type_excluded(
-    mock_parse: AsyncMock,
-) -> None:
+async def test_search_shareable_url_skipped_when_media_type_excluded() -> None:
     """A URL resolving to a type not in media_types returns empty without a lookup."""
-    mock_parse.return_value = (MediaType.PLAYLIST, "spotify", "pl1")
-    controller = _make_controller([])
+    spotify = _make_search_provider("spotify", domain="spotify")
+    spotify.claims_shareable_url.return_value = (MediaType.PLAYLIST, "pl1")
+    controller = _make_controller([spotify])
     controller.get_item = AsyncMock()  # type: ignore[method-assign]
 
     result = await controller._search_shareable_url(
@@ -917,3 +936,129 @@ async def test_search_keeps_requested_account_instances(requested: list[str]) ->
     assert {
         p.instance_id for p in (first, second) if cast("AsyncMock", p.search).await_count
     } == set(requested)
+
+
+async def test_search_shareable_url_stand_in_provider_resolves_foreign_url() -> None:
+    """
+    A provider that claims another service's URL resolves it via its own get_item.
+
+    The point of the per-provider ``claims_shareable_url`` hook: a community
+    provider rendering another service's public catalog (plays Spotify URLs
+    via YouTube, for instance) is the only provider configured, yet it still
+    resolves the URL.
+    """
+    standin = _make_search_provider("mixtape", domain="mixtape")
+    standin.claims_shareable_url.return_value = (MediaType.PLAYLIST, "pl1")
+    controller = _make_controller([standin])
+    playlist = _make_playlist("pl1", "mixtape", "Foreign Playlist")
+    controller.get_item = AsyncMock(return_value=playlist)  # type: ignore[method-assign]
+
+    result = await controller._search_shareable_url("https://open.spotify.com/playlist/pl1")
+
+    assert result is not None
+    assert result.playlists == [playlist]
+    controller.get_item.assert_awaited_once_with(
+        media_type=MediaType.PLAYLIST,
+        item_id="pl1",
+        provider_instance_id_or_domain="mixtape",
+    )
+
+
+async def test_search_shareable_url_multiple_claimants_each_resolve() -> None:
+    """
+    When two providers of different services claim the same URL, both resolve.
+
+    Each contributes its own rendering to the SearchResults. Dedup only kicks
+    in for same-``(domain, media_type, item_id)`` claims, so two providers
+    with different domains both get a turn.
+    """
+    spotify = _make_search_provider("spotify", domain="spotify")
+    spotify.claims_shareable_url.return_value = (MediaType.PLAYLIST, "pl1")
+    standin = _make_search_provider("mixtape", domain="mixtape")
+    standin.claims_shareable_url.return_value = (MediaType.PLAYLIST, "pl1")
+    controller = _make_controller([spotify, standin])
+    spotify_pl = _make_playlist("pl1", "spotify", "Authenticated Copy")
+    standin_pl = _make_playlist("pl1", "mixtape", "Stand-in Copy")
+    controller.get_item = AsyncMock(  # type: ignore[method-assign]
+        side_effect=lambda **kw: (
+            spotify_pl if kw["provider_instance_id_or_domain"] == "spotify" else standin_pl
+        )
+    )
+
+    result = await controller._search_shareable_url("https://open.spotify.com/playlist/pl1")
+
+    assert result is not None
+    assert result.playlists == [spotify_pl, standin_pl]
+
+
+async def test_search_shareable_url_dedupes_multi_instance_claims() -> None:
+    """
+    Two instances of the same ``multi_instance: true`` service dedupe to one result.
+
+    The default base ``claims_shareable_url`` matches on ``self.domain``, so an
+    install with two Spotify accounts would otherwise resolve one pasted URL
+    twice. The controller dedupes on ``(provider.domain, media_type, item_id)``
+    so the UI sees one result.
+    """
+    first = _make_search_provider("spotify--first", domain="spotify")
+    first.claims_shareable_url.return_value = (MediaType.PLAYLIST, "pl1")
+    second = _make_search_provider("spotify--second", domain="spotify")
+    second.claims_shareable_url.return_value = (MediaType.PLAYLIST, "pl1")
+    controller = _make_controller([first, second])
+    playlist = _make_playlist("pl1", "spotify", "My Playlist")
+    controller.get_item = AsyncMock(return_value=playlist)  # type: ignore[method-assign]
+
+    result = await controller._search_shareable_url("https://open.spotify.com/playlist/pl1")
+
+    assert result is not None
+    assert result.playlists == [playlist]
+    # dedup happens BEFORE get_item -- second instance's claim is dropped
+    assert controller.get_item.await_count == 1
+    assert controller.get_item.await_args is not None
+    assert controller.get_item.await_args.kwargs["provider_instance_id_or_domain"] == (
+        "spotify--first"
+    )
+
+
+async def test_search_shareable_url_claim_error_does_not_stop_other_providers() -> None:
+    """One provider's claims_shareable_url raising MusicAssistantError isolates it."""
+    broken = _make_search_provider("broken", domain="broken")
+    broken.claims_shareable_url.side_effect = MusicAssistantError("parser crashed")
+    good = _make_search_provider("good", domain="good")
+    good.claims_shareable_url.return_value = (MediaType.TRACK, "t1")
+    controller = _make_controller([broken, good])
+    track = _make_track("t1", "good", "Hello")
+    controller.get_item = AsyncMock(return_value=track)  # type: ignore[method-assign]
+
+    result = await controller._search_shareable_url("https://example.com/whatever/t1")
+
+    assert result is not None
+    assert result.tracks == [track]
+    # both were asked; one failed, the other still contributed
+    broken.claims_shareable_url.assert_awaited_once()
+    good.claims_shareable_url.assert_awaited_once()
+
+
+async def test_search_shareable_url_no_claim_text_query_falls_through() -> None:
+    """A plain text query nobody claims returns None so a regular text search runs."""
+    prov = _make_search_provider("prov_a")
+    controller = _make_controller([prov])
+
+    result = await controller._search_shareable_url("just some words")
+
+    assert result is None
+
+
+async def test_search_shareable_url_no_claim_valid_url_returns_empty() -> None:
+    """
+    A valid share URL nobody claims returns SearchResults(), not None.
+
+    A text search for the literal URL string would dispatch every configured
+    provider for a hit it cannot produce; empty short-circuits that waste.
+    """
+    prov = _make_search_provider("prov_a", domain="prov_a")
+    controller = _make_controller([prov])
+
+    result = await controller._search_shareable_url("https://open.spotify.com/playlist/pl1")
+
+    assert result == SearchResults()

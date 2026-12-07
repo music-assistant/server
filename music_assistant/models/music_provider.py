@@ -53,6 +53,7 @@ from music_assistant.constants import (
     CONF_ENTRY_LIBRARY_SYNC_DELETIONS,
     CONF_ENTRY_LIBRARY_SYNC_PLAYLIST_TRACKS,
     DB_TABLE_PROVIDER_MAPPINGS,
+    PROVIDERS_WITH_SHAREABLE_URLS,
     PlaylistPlayableItem,
 )
 from music_assistant.controllers.cache.helpers import forget_cached
@@ -62,6 +63,7 @@ from music_assistant.controllers.tasks.context import (
 )
 from music_assistant.helpers.images import replace_provider_images
 from music_assistant.helpers.playlists import playlist_block_move_steps
+from music_assistant.helpers.uri import parse_uri
 from music_assistant.helpers.util import collect_cooperatively
 
 from .media_capabilities import AudioStreamMixin, MediaCatalogMixin, RecommendationsMixin
@@ -769,6 +771,44 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
     async def get_track(self, prov_track_id: str) -> Track:
         """Get full track details by id."""
         raise NotImplementedError
+
+    async def claims_shareable_url(self, url_or_uri: str) -> tuple[MediaType, str] | None:
+        """
+        Return ``(media_type, item_id)`` if this provider resolves the given URL/URI.
+
+        Called by the search controller when a URL or a service URI is pasted
+        into search. Any configured provider -- not only the one whose own
+        domain matches the URL's service -- may claim a URL: a community
+        provider that renders another service's public catalog (plays Spotify
+        URLs via YouTube, for instance) returns ``(MediaType.PLAYLIST, "388cO…")``
+        for a Spotify playlist URL.
+
+        Multiple providers may claim the same URL; each is resolved
+        independently via its own :meth:`get_item`, so the user sees one
+        search result per claimant (an authenticated Spotify account's copy
+        of the playlist AND a community provider's rendering of it, for
+        example).
+
+        The default implementation claims URLs the legacy
+        :data:`~music_assistant.constants.PROVIDERS_WITH_SHAREABLE_URLS`
+        whitelist says this provider's own domain serves, so built-in
+        streaming providers claim their own URLs with no extra code.
+        Override to claim URLs of other services.
+
+        :param url_or_uri: The string pasted into search; typically
+            ``https://…`` or a service URI (``spotify:playlist:…``).
+        :return: ``(media_type, item_id)`` resolvable by this provider's
+            :meth:`get_item`, or ``None`` when the URL is not handled.
+        """
+        if self.domain not in PROVIDERS_WITH_SHAREABLE_URLS:
+            return None
+        try:
+            media_type, provider_domain, item_id = await parse_uri(url_or_uri, validate_id=True)
+        except MusicAssistantError:
+            return None
+        if provider_domain != self.domain:
+            return None
+        return media_type, item_id
 
     async def get_audiobook(self, prov_audiobook_id: str) -> Audiobook:
         """Get full audiobook details by id."""

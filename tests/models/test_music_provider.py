@@ -773,3 +773,48 @@ async def test_move_playlist_tracks_counts_entries_the_listing_leaves_out(
     await provider.move_playlist_tracks("playlist_1", positions, to_position)
 
     assert [call.args for call in provider.move_playlist_track.await_args_list] == expected
+
+
+def _make_provider_with_domain(domain: str) -> MusicProvider:
+    """Construct a minimal MusicProvider whose ``domain`` property returns ``domain``."""
+    provider = _make_provider(_StreamingProvider)
+    provider.manifest.domain = domain
+    return provider
+
+
+async def test_default_claims_shareable_url_whitelisted_domain_claims_own_urls() -> None:
+    """A provider whose domain is in the legacy whitelist claims URLs its domain serves."""
+    provider = _make_provider_with_domain("spotify")
+
+    claim = await provider.claims_shareable_url(
+        "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
+    )
+
+    assert claim == (MediaType.PLAYLIST, "37i9dQZF1DXcBWIGoYBM5M")
+
+
+async def test_default_claims_shareable_url_whitelisted_domain_ignores_other_services() -> None:
+    """A whitelisted provider does not claim URLs its domain does not serve."""
+    provider = _make_provider_with_domain("spotify")
+
+    assert (
+        await provider.claims_shareable_url("https://music.apple.com/us/station/chill/ra.123")
+    ) is None
+
+
+async def test_default_claims_shareable_url_ignores_non_whitelisted_domain() -> None:
+    """A provider not in the legacy whitelist does not claim via the default path."""
+    provider = _make_provider_with_domain("some_community_provider")
+
+    assert (
+        await provider.claims_shareable_url(
+            "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
+        )
+    ) is None
+
+
+async def test_default_claims_shareable_url_returns_none_for_non_url_input() -> None:
+    """A plain text query is not claimed by the default implementation."""
+    provider = _make_provider_with_domain("spotify")
+
+    assert await provider.claims_shareable_url("just some words") is None
