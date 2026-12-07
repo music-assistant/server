@@ -260,7 +260,7 @@ class Measuring(PlayerControl):
         self._again = None
         self.issues = []
         self._advance()
-        self._set_state(SessionState.SPOT_DONE)
+        self._spot_done()
 
     def continue_anyway(self) -> None:
         """
@@ -278,7 +278,7 @@ class Measuring(PlayerControl):
         entry = next(item for item in self.spots if item.index == self.next_spot)
         self._record_spot(entry.index, RoomCorrectionSpotStatus.FAILED, entry.issues)
         self._advance()
-        self._set_state(SessionState.SPOT_DONE)
+        self._spot_done()
 
     async def cancel(self, resume_music: bool = True) -> None:
         """
@@ -286,13 +286,7 @@ class Measuring(PlayerControl):
 
         :param resume_music: Also resume the music that measuring stopped.
         """
-        if self._task is not None and not self._task.done():
-            self._task.cancel()
-            await asyncio.wait([self._task])
-        self._stop_analyses()
-        if self._ticker is not None:
-            self._ticker.cancel()
-        await self._end_measuring(resume_music)
+        await self._stop(resume_music)
         await super().cancel()
 
     @property
@@ -370,6 +364,20 @@ class Measuring(PlayerControl):
         self.error = ErrorCode.ANALYSIS_FAILED
         self._set_state(SessionState.FAILED)
         await self._end_capture({"type": "error", "code": self.error})
+
+    async def _stop(self, resume_music: bool) -> None:
+        """
+        Stop whatever runs and put the player back as it was.
+
+        :param resume_music: Also resume the music that measuring stopped.
+        """
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+            await asyncio.wait([self._task])
+        self._stop_analyses()
+        if self._ticker is not None:
+            self._ticker.cancel()
+        await self._end_measuring(resume_music)
 
     async def _run_phone_check(self) -> None:
         """Run the quiet check and the level step, then render the sweep schedule."""
@@ -497,6 +505,10 @@ class Measuring(PlayerControl):
             self.mass.create_task(self._analyze_spot(index, recording, schedule, earlier))
         )
         self._advance()
+        self._spot_done()
+
+    def _spot_done(self) -> None:
+        """Wait for the next spot to be measured."""
         self._set_state(SessionState.SPOT_DONE)
 
     async def _analyze_spot(

@@ -32,6 +32,13 @@ if TYPE_CHECKING:
 # a true stereo impulse response holds the paths L to L, R to R, R to L and L to R
 TRUE_STEREO_IR_CHANNELS: Final = 4
 
+COOKBOOK_BAND_TYPES: Final = (
+    ParametricEQBandType.PEAK,
+    ParametricEQBandType.LOW_SHELF,
+    ParametricEQBandType.HIGH_SHELF,
+    ParametricEQBandType.NOTCH,
+)
+
 # ruff: noqa: PLR0915
 
 
@@ -95,6 +102,22 @@ class RoomCorrectionStage:
     gain_db: float = 0.0
 
 
+@dataclass(slots=True)
+class RoomCorrectionPreview:
+    """
+    The room correction a preview plays in place of a stored profile.
+
+    :param stage: The correction to play, None for the version without correction.
+    :param gain_db: The gain it plays at.
+    :param stereo_only: The corrections it is compared with play on two channel streams only,
+        any other stream then plays without this one too.
+    """
+
+    stage: RoomCorrectionStage | None = None
+    gain_db: float = 0.0
+    stereo_only: bool = False
+
+
 def room_correction_params(
     stage: RoomCorrectionStage, input_format: AudioFormat
 ) -> list[str | ComplexFilter]:
@@ -141,6 +164,58 @@ def room_correction_params(
     return params
 
 
+def biquad_coefficients(
+    band_type: str, frequency: float, gain_db: float, q: float, sample_rate: int
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """
+    Return the numerator and denominator of a parametric EQ band as the DSP chain plays it.
+
+    :param band_type: One of `COOKBOOK_BAND_TYPES`.
+    :param frequency: Center or corner frequency in Hz.
+    :param gain_db: Gain of the band in dB, unused for a notch.
+    :param q: Q factor of the band.
+    :param sample_rate: Sample rate the band runs at.
+    """
+    # From https://webaudio.github.io/Audio-EQ-Cookbook/audio-eq-cookbook.html
+    a = math.sqrt(10 ** (gain_db / 20))
+    w_0 = 2 * math.pi * frequency / sample_rate
+    alpha = math.sin(w_0) / (2 * q)
+    if band_type == ParametricEQBandType.PEAK:
+        return (
+            (1 + alpha * a, -2 * math.cos(w_0), 1 - alpha * a),
+            (1 + alpha / a, -2 * math.cos(w_0), 1 - alpha / a),
+        )
+    if band_type == ParametricEQBandType.LOW_SHELF:
+        return (
+            (
+                a * ((a + 1) - (a - 1) * math.cos(w_0) + 2 * math.sqrt(a) * alpha),
+                2 * a * ((a - 1) - (a + 1) * math.cos(w_0)),
+                a * ((a + 1) - (a - 1) * math.cos(w_0) - 2 * math.sqrt(a) * alpha),
+            ),
+            (
+                (a + 1) + (a - 1) * math.cos(w_0) + 2 * math.sqrt(a) * alpha,
+                -2 * ((a - 1) + (a + 1) * math.cos(w_0)),
+                (a + 1) + (a - 1) * math.cos(w_0) - 2 * math.sqrt(a) * alpha,
+            ),
+        )
+    if band_type == ParametricEQBandType.HIGH_SHELF:
+        return (
+            (
+                a * ((a + 1) + (a - 1) * math.cos(w_0) + 2 * math.sqrt(a) * alpha),
+                -2 * a * ((a - 1) + (a + 1) * math.cos(w_0)),
+                a * ((a + 1) + (a - 1) * math.cos(w_0) - 2 * math.sqrt(a) * alpha),
+            ),
+            (
+                (a + 1) - (a - 1) * math.cos(w_0) + 2 * math.sqrt(a) * alpha,
+                2 * ((a - 1) - (a + 1) * math.cos(w_0)),
+                (a + 1) - (a - 1) * math.cos(w_0) - 2 * math.sqrt(a) * alpha,
+            ),
+        )
+    if band_type == ParametricEQBandType.NOTCH:
+        return (1, -2 * math.cos(w_0), 1), (1 + alpha, -2 * math.cos(w_0), 1 - alpha)
+    raise ValueError(f"Unsupported band type: {band_type}")
+
+
 def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
     dsp_filter: DSPFilter, input_format: AudioFormat, *, ir_dir: str
 ) -> list[str | ComplexFilter]:
@@ -185,68 +260,24 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
             channels = ""
             if b.channel != AudioChannel.ALL:
                 channels = f":c={b.channel}"
-            # From https://webaudio.github.io/Audio-EQ-Cookbook/audio-eq-cookbook.html
-
-            f_s = input_format.sample_rate
-            f_0 = b.frequency
-            db_gain = b.gain
-            q = b.q
-
-            a = math.sqrt(10 ** (db_gain / 20))
-            w_0 = 2 * math.pi * f_0 / f_s
-            alpha = math.sin(w_0) / (2 * q)
-
-            if b.type == ParametricEQBandType.PEAK:
-                b0 = 1 + alpha * a
-                b1 = -2 * math.cos(w_0)
-                b2 = 1 - alpha * a
-                a0 = 1 + alpha / a
-                a1 = -2 * math.cos(w_0)
-                a2 = 1 - alpha / a
-
+            if b.type in COOKBOOK_BAND_TYPES:
+                (b0, b1, b2), (a0, a1, a2) = biquad_coefficients(
+                    b.type, b.frequency, b.gain, b.q, input_format.sample_rate
+                )
                 filter_params.append(
                     f"biquad=b0={b0}:b1={b1}:b2={b2}:a0={a0}:a1={a1}:a2={a2}{channels}"
                 )
-            elif b.type == ParametricEQBandType.LOW_SHELF:
-                b0 = a * ((a + 1) - (a - 1) * math.cos(w_0) + 2 * math.sqrt(a) * alpha)
-                b1 = 2 * a * ((a - 1) - (a + 1) * math.cos(w_0))
-                b2 = a * ((a + 1) - (a - 1) * math.cos(w_0) - 2 * math.sqrt(a) * alpha)
-                a0 = (a + 1) + (a - 1) * math.cos(w_0) + 2 * math.sqrt(a) * alpha
-                a1 = -2 * ((a - 1) + (a + 1) * math.cos(w_0))
-                a2 = (a + 1) + (a - 1) * math.cos(w_0) - 2 * math.sqrt(a) * alpha
-
+            elif b.type in (ParametricEQBandType.HIGH_PASS, ParametricEQBandType.LOW_PASS):
+                # From https://webaudio.github.io/Audio-EQ-Cookbook/audio-eq-cookbook.html
+                w_0 = 2 * math.pi * b.frequency / input_format.sample_rate
+                alpha = math.sin(w_0) / (2 * b.q)
                 filter_params.append(
-                    f"biquad=b0={b0}:b1={b1}:b2={b2}:a0={a0}:a1={a1}:a2={a2}{channels}"
-                )
-            elif b.type == ParametricEQBandType.HIGH_SHELF:
-                b0 = a * ((a + 1) + (a - 1) * math.cos(w_0) + 2 * math.sqrt(a) * alpha)
-                b1 = -2 * a * ((a - 1) + (a + 1) * math.cos(w_0))
-                b2 = a * ((a + 1) + (a - 1) * math.cos(w_0) - 2 * math.sqrt(a) * alpha)
-                a0 = (a + 1) - (a - 1) * math.cos(w_0) + 2 * math.sqrt(a) * alpha
-                a1 = 2 * ((a - 1) - (a + 1) * math.cos(w_0))
-                a2 = (a + 1) - (a - 1) * math.cos(w_0) - 2 * math.sqrt(a) * alpha
-
-                filter_params.append(
-                    f"biquad=b0={b0}:b1={b1}:b2={b2}:a0={a0}:a1={a1}:a2={a2}{channels}"
-                )
-            elif b.type == ParametricEQBandType.HIGH_PASS:
-                filter_params.append(
-                    _pass_biquad_params(high_pass=True, w_0=w_0, alpha=alpha, channels=channels)
-                )
-            elif b.type == ParametricEQBandType.LOW_PASS:
-                filter_params.append(
-                    _pass_biquad_params(high_pass=False, w_0=w_0, alpha=alpha, channels=channels)
-                )
-            elif b.type == ParametricEQBandType.NOTCH:
-                b0 = 1
-                b1 = -2 * math.cos(w_0)
-                b2 = 1
-                a0 = 1 + alpha
-                a1 = -2 * math.cos(w_0)
-                a2 = 1 - alpha
-
-                filter_params.append(
-                    f"biquad=b0={b0}:b1={b1}:b2={b2}:a0={a0}:a1={a1}:a2={a2}{channels}"
+                    _pass_biquad_params(
+                        high_pass=b.type == ParametricEQBandType.HIGH_PASS,
+                        w_0=w_0,
+                        alpha=alpha,
+                        channels=channels,
+                    )
                 )
     if isinstance(dsp_filter, ToneControlFilter):
         # A basic 3-band equalizer

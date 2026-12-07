@@ -666,16 +666,18 @@ A stream can run the player's DSP filters in a filter process of its own, the li
 of the process that encodes the stream. A stream with the stage plays a DSP change without a
 restart. Any other stream runs in one process as before, and a DSP change restarts it. The
 player's room correction runs in that process too, ahead of the filters, and a change of what
-it plays counts as a DSP change. A room correction session can switch it and the DSP off in
-memory for a test signal (`set_dsp_bypass`).
+it plays counts as a DSP change. A room correction session can replace it in memory by a
+version it previews (`set_room_correction_preview`), and switch it and the DSP off for a test
+signal (`set_dsp_bypass`).
 
 A correction can push audio at full scale over full scale, measured up to +1.5 dBFS for a level
 only version, +2.8 dBFS with the bass timing and +4.4 dBFS with the full timing corrected. So
 the output plan puts a limiter right after the correction while the player's DSP is off, built
 as a Safety Limiter filter at its defaults and listed as one in the DSP details. With the DSP
-on it adds none, the chain after the correction is the user's own. The limiter of volume
-normalization sits ahead of the correction and follows its own rule: it stays while the
-player's DSP is off, so such a stream has both.
+on it adds none, the chain after the correction is the user's own. Every version of a preview
+follows the same rule, also the one without correction. The limiter of volume normalization
+sits ahead of the correction and follows its own rule: it stays while the player's DSP is off,
+so such a stream has both.
 
 Which stream gets the stage:
 
@@ -687,6 +689,9 @@ Which stream gets the stage:
   after them runs in one process again.
 - A DSP change that is no save, as after a group change or a removed impulse response, starts
   no such 5 minutes.
+- A stream that starts while a room correction session holds the player's DSP live
+  (`hold_dsp_live`): from its start or its last command until it is saved, ends or closes as
+  idle. A hold counts as those 5 minutes do, for a Sendspin session too.
 - A stream whose output plan plays the player's loudness (see
   [DSP loudness filter](#dsp-loudness-filter)), also without a save. A group that cannot run
   DSP plays no loudness, so its stream gets no stage for it.

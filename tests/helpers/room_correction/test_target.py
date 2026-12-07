@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+import scipy.signal as sig
 
+from music_assistant.helpers.dsp import biquad_coefficients
 from music_assistant.helpers.room_correction.fir import design_fir
 from music_assistant.helpers.room_correction.models import (
     FREQ_HZ,
@@ -17,6 +19,7 @@ from music_assistant.helpers.room_correction.peq import (
 from music_assistant.helpers.room_correction.target import (
     DIP_LIFT_BOOST_DB,
     LOW_BOOST_DB,
+    BiquadKind,
     Correction,
     TargetCurve,
     biquad_db,
@@ -323,3 +326,14 @@ def test_dip_lift_lifts_nothing_where_the_speaker_processes_its_own_bass() -> No
     corr = desired_corrections(room, sound_target("reference"), 8000.0, dip_lift=True)["A"]
 
     assert corr.desired_db[FREQ_HZ < 300].max() <= 0.0
+
+
+@pytest.mark.parametrize("kind", ["peak", "low_shelf", "high_shelf"])
+def test_the_design_sees_a_band_as_the_dsp_chain_plays_it(kind: BiquadKind) -> None:
+    """`biquad_db` follows the coefficients the DSP chain plays a band with."""
+    b, den = biquad_coefficients(kind, 80.0, -9.0, 4.0, FS)
+    _, response = sig.freqz(b, den, worN=FREQ_HZ, fs=FS)
+
+    np.testing.assert_allclose(
+        biquad_db(kind, 80.0, -9.0, 4.0, FREQ_HZ, FS), 20 * np.log10(np.abs(response)), atol=1e-6
+    )
