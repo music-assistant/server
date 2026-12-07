@@ -46,6 +46,7 @@ from music_assistant.helpers.room_correction.combine import (
 )
 from music_assistant.helpers.room_correction.fir import design_firs
 from music_assistant.helpers.room_correction.models import (
+    FREQ_HZ,
     UI_DECIMATION,
     FIRVariant,
     FloatArray,
@@ -95,12 +96,16 @@ NOISY_ROOM_SWEEP_L = 1.0
 # the silence before the sweep that checks the chain for level dependence, the session lowers
 # the player's volume in it
 LEVEL_CHECK_GAP_S = 3.0
-# the top of the corrected range, raised where the options trust the mic higher up
+# the top of the corrected range, raised when a calibration makes the mic trustworthy higher up
 RANGE_HI_HZ = 8000.0
+CALIBRATED_RANGE_HI_HZ = 16000.0
 UNLIMITED_RANGE_HI_HZ = 20000.0
-RANGE_HI_HZ_BY_MIC: dict[MicPath, float] = {"ignore_mic_limits": UNLIMITED_RANGE_HI_HZ}
+RANGE_HI_HZ_BY_MIC: dict[MicPath, float] = {
+    "calibrated": CALIBRATED_RANGE_HI_HZ,
+    "ignore_mic_limits": UNLIMITED_RANGE_HI_HZ,
+}
 # a phone's own tilt reads as the speaker's slope, so only these follow it
-SPEAKER_SLOPE_MICS: frozenset[MicPath] = frozenset(("ignore_mic_limits",))
+SPEAKER_SLOPE_MICS: frozenset[MicPath] = frozenset(("calibrated", "ignore_mic_limits"))
 # a frequency counts as corrected when every channel gets at least this share of its correction
 CORRECTED_SHARE = 0.5
 # a seat result holds the earlier speaker back by an arrival difference within these bounds
@@ -334,6 +339,7 @@ class Engine(Protocol):
         platform: str | None,
         mode: str,
         *,
+        calibration: list[tuple[float, float]] | None = None,
         on_designing: Callable[[], None] | None = None,
     ) -> RoomResult:
         """
@@ -342,6 +348,7 @@ class Engine(Protocol):
         :param spots: The analyzed spots by index.
         :param platform: The capture platform the spots were recorded with.
         :param mode: "seat" or "room".
+        :param calibration: The (frequency in Hz, dB) points of the microphone calibration.
         :param on_designing: Called from the worker thread when the versions start to be designed.
         """
 
@@ -514,6 +521,7 @@ class RoomCorrectionEngine(Engine):
         platform: str | None,
         mode: str,
         *,
+        calibration: list[tuple[float, float]] | None = None,
         on_designing: Callable[[], None] | None = None,
     ) -> RoomResult:
         handles = [spots[index].handle for index in sorted(spots)]
@@ -522,11 +530,12 @@ class RoomCorrectionEngine(Engine):
             seat_index=0 if SEAT_SPOT in spots else None,
             mic="ignore_mic_limits",
             mode="room" if mode == "room" else "seat",
+            calibration_db=_calibration_db(calibration),
         )
         advice = room_advice([handles[i] for i in combined.spots_used], platform)
         return self._result(
             combined,
-            "native",
+            "calibrated" if calibration is not None else "native",
             advice,
             on_designing,
             early_sound(handles[combined.spots_used[0]]),
@@ -838,7 +847,7 @@ class _RoomState:
         )
         return cls(
             room=room,
-            mic="native",
+            mic=stored.mic,
             modes=stored.modes,
             pairs=[
                 PairCancel(
@@ -907,7 +916,7 @@ class StoredRoomState(DataClassDictMixin):
     """The room state `dump_room` stores."""
 
     format_version: int = ROOM_ENGINE_FORMAT_VERSION
-    mic: str
+    mic: MicPath
     room: StoredCombinedRoom
     modes: dict[str, list[ModalBand]]
     pairs: list[StoredPairCancel]
@@ -1172,3 +1181,14 @@ def _issues(issues: list[Issue]) -> list[RoomCorrectionIssue]:
             )
         )
     return sent
+
+
+def _calibration_db(
+    calibration: list[tuple[float, float]] | None,
+) -> npt.NDArray[np.float64] | None:
+    """Return a microphone calibration on FREQ_HZ, held flat outside the range it covers."""
+    if calibration is None:
+        return None
+    freq_hz, db = np.asarray(calibration, dtype=np.float64).T
+    curve: npt.NDArray[np.float64] = np.interp(np.log2(FREQ_HZ), np.log2(freq_hz), db)
+    return curve

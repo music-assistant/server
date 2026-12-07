@@ -27,6 +27,7 @@ from music_assistant_models.errors import (
 )
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.room_correction import (
+    RoomCorrectionCalibration,
     RoomCorrectionMode,
     RoomCorrectionOption,
     RoomCorrectionProfile,
@@ -50,10 +51,14 @@ from music_assistant.helpers.datetime import LOCAL_TIMEZONE, from_utc_timestamp,
 from music_assistant.helpers.dsp import RoomCorrectionStage
 from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
 from music_assistant.helpers.json import json_loads
+from music_assistant.helpers.room_correction.calibration import CalibrationError, parse_calibration
 from music_assistant.helpers.util import import_module_in_thread
 from music_assistant.models.core_controller import CoreController
 
 from .constants import (
+    CALIBRATION_MAX_CHARS,
+    CALIBRATION_NAME_MAX_CHARS,
+    CALIBRATIONS_DIRNAME,
     CAPTURE_ROUTE,
     CORRECTION_FILENAME,
     EDITS_DIRNAME,
@@ -75,14 +80,15 @@ from .constants import (
     SessionState,
     api_error,
 )
-from .models import StoredRoom
-from .profiles import ProfileStore, equalizer_apo
+from .models import StoredCalibration, StoredRoom
+from .profiles import ProfileStore, equalizer_apo, write_json
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
     from logging import Logger
 
     from aiohttp.abc import AbstractStreamWriter
+    from mashumaro import DataClassDictMixin
     from music_assistant_models.config_entries import CoreConfig
 
     from music_assistant.mass import MusicAssistant
@@ -137,9 +143,7 @@ class RoomCorrectionController(CoreController):
         self._capture_handler: CaptureHandler | None = None
         self._unregister: list[Callable[[], None]] = []
         self._file_tasks: set[asyncio.Task[None]] = set()
-        self.profiles = ProfileStore(
-            os.path.join(mass.storage_path, ROOM_CORRECTION_DIRNAME, PROFILES_DIRNAME)
-        )
+        self.profiles = ProfileStore(os.path.join(self._storage_dir(), PROFILES_DIRNAME))
         # per player, keeps two commands from both finding no session of it and both opening one
         self._session_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         # one analysis, combination or design at a time on the server, whatever the session
@@ -288,7 +292,7 @@ class RoomCorrectionController(CoreController):
         if self.mass.players.get_player(player_id) is None:
             raise PlayerUnavailableError(f"Player {player_id} is not available")
         room_path = Path(self.profiles.room_path(profile_id))
-        room = await asyncio.to_thread(_read_room, room_path, self.logger)
+        room = await asyncio.to_thread(_read_stored, StoredRoom, room_path, self.logger)
         if (
             room is None
             or room.format_version != ROOM_FORMAT_VERSION
@@ -366,6 +370,60 @@ class RoomCorrectionController(CoreController):
         session = self._get_session(session_id)
         session.set_volume(volume)
         return session.snapshot()
+
+    @api_command(
+        "room_correction/session/set_calibration", required_scope=Scope.CONFIG_PLAYERS_WRITE
+    )
+    async def set_calibration(self, session_id: str, calibration_id: str | None) -> SessionModel:
+        """
+        Change the calibration of the session's microphone, before the first spot is kept.
+
+        :param session_id: The session to change.
+        :param calibration_id: The calibration to use, None for a microphone without one.
+        """
+        session = self._get_session(session_id)
+        calibration = await self._load_calibration(calibration_id) if calibration_id else None
+        session.set_calibration(calibration)
+        return session.snapshot()
+
+    @api_command("room_correction/calibration/add", required_scope=Scope.CONFIG_PLAYERS_WRITE)
+    async def add_calibration(self, name: str, text: str) -> RoomCorrectionCalibration:
+        """
+        Store a microphone calibration file for later measurements.
+
+        :param name: The file name.
+        :param text: The content of the file: a frequency in Hz and its dB on each line.
+        """
+        name = name[:CALIBRATION_NAME_MAX_CHARS]
+        if len(text) > CALIBRATION_MAX_CHARS:
+            raise api_error(InvalidDataError, ErrorCode.INVALID_CALIBRATION)
+        try:
+            curve = await asyncio.to_thread(parse_calibration, text)
+        except CalibrationError as err:
+            self.logger.debug("Refused calibration file %s: %s", name, err)
+            raise api_error(InvalidDataError, ErrorCode.INVALID_CALIBRATION) from err
+        calibration = StoredCalibration(
+            calibration_id=secrets.token_hex(8),
+            name=name,
+            added_at=utc_timestamp(),
+            curve=curve,
+        )
+        path = self._calibration_path(calibration.calibration_id)
+        await asyncio.to_thread(os.makedirs, path.parent, exist_ok=True)
+        await asyncio.to_thread(write_json, str(path), calibration.to_dict())
+        return calibration.to_model()
+
+    @api_command("room_correction/calibration/list", required_scope=Scope.CONFIG_PLAYERS_READ)
+    async def list_calibrations(self) -> list[RoomCorrectionCalibration]:
+        """Return the stored microphone calibrations, newest first."""
+        calibrations_dir = Path(self._storage_dir(), CALIBRATIONS_DIRNAME)
+        calibrations = await asyncio.to_thread(_read_calibrations, calibrations_dir, self.logger)
+        return [calibration.to_model() for calibration in calibrations]
+
+    @api_command("room_correction/calibration/remove", required_scope=Scope.CONFIG_PLAYERS_WRITE)
+    async def remove_calibration(self, calibration_id: str) -> None:
+        """Remove a stored microphone calibration, the sessions that used it keep their copy."""
+        await asyncio.to_thread(self._calibration_path(calibration_id).unlink, missing_ok=True)
 
     @api_command("room_correction/session/level/start", required_scope=Scope.CONFIG_PLAYERS_WRITE)
     def start_level(self, session_id: str) -> SessionModel:
@@ -975,6 +1033,10 @@ class RoomCorrectionController(CoreController):
         # nobody may be in the room any more to hear the music come back
         await self._end_session(session, ErrorCode.IDLE_CLOSED, resume_music=False)
 
+    def _storage_dir(self) -> str:
+        """Return the folder that holds the room correction files."""
+        return os.path.join(self.mass.storage_path, ROOM_CORRECTION_DIRNAME)
+
     def _sessions_dir(self) -> str:
         """Return the folder of the session folders, in the cache."""
         return os.path.join(self.mass.cache_path, ROOM_CORRECTION_DIRNAME, SESSIONS_DIRNAME)
@@ -1017,6 +1079,20 @@ class RoomCorrectionController(CoreController):
     def _edits_dir(self) -> str:
         """Return the folder the edit sessions keep their previews in."""
         return os.path.join(self.mass.cache_path, ROOM_CORRECTION_DIRNAME, EDITS_DIRNAME)
+
+    def _calibration_path(self, calibration_id: str) -> Path:
+        """Return the file of a stored calibration, raising when the id is not one."""
+        if not calibration_id.isalnum():
+            raise InvalidDataError(f"Unknown calibration: {calibration_id}")
+        return Path(self._storage_dir(), CALIBRATIONS_DIRNAME, f"{calibration_id}.json")
+
+    async def _load_calibration(self, calibration_id: str) -> StoredCalibration:
+        """Return a stored calibration with its curve, raising when it is unknown."""
+        path = self._calibration_path(calibration_id)
+        calibration = await asyncio.to_thread(_read_stored, StoredCalibration, path, self.logger)
+        if calibration is None:
+            raise InvalidDataError(f"Unknown calibration: {calibration_id}")
+        return calibration
 
     @staticmethod
     def _setting_key(player_id: str) -> str:
@@ -1083,12 +1159,22 @@ def _is_channel_list(channels: list[str]) -> bool:
     return bool(channels) and all(channel in MEASURABLE_CHANNELS for channel in channels)
 
 
-def _read_room(path: Path, logger: Logger) -> StoredRoom | None:
-    """Return the room.json in a file, None when it is missing or unreadable (blocking)."""
+def _read_stored[T: DataClassDictMixin](cls: type[T], path: Path, logger: Logger) -> T | None:
+    """Return the stored data in a file, None when it is missing or unreadable (blocking)."""
     try:
-        return StoredRoom.from_dict(json_loads(path.read_text()))
+        return cls.from_dict(json_loads(path.read_text()))
     except FileNotFoundError:
         return None
     except (OSError, LookupError, ValueError) as err:
         logger.warning("Cannot read %s: %s", path, err)
         return None
+
+
+def _read_calibrations(calibrations_dir: Path, logger: Logger) -> list[StoredCalibration]:
+    """Return the stored calibrations, newest first (blocking)."""
+    calibrations = [
+        calibration
+        for path in calibrations_dir.glob("*.json")
+        if (calibration := _read_stored(StoredCalibration, path, logger)) is not None
+    ]
+    return sorted(calibrations, key=lambda item: item.added_at, reverse=True)
