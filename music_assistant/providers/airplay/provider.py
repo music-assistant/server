@@ -14,7 +14,13 @@ from ipaddress import IPv4Address, IPv6Address, ip_address
 from typing import TYPE_CHECKING, Final, cast
 
 from music_assistant_models.config_entries import ConfigEntry
-from music_assistant_models.enums import ConfigEntryType, EventType, PlaybackState, PlayerType
+from music_assistant_models.enums import (
+    ConfigEntryType,
+    EventType,
+    PlaybackState,
+    PlayerType,
+    RepeatMode,
+)
 from music_assistant_models.errors import MediaNotFoundError
 from zeroconf import NonUniqueNameException, ServiceStateChange
 from zeroconf.asyncio import AsyncServiceInfo
@@ -69,6 +75,7 @@ from .constants import (
 from .control_player import AirPlayControlPlayer
 from .dashboard import AirPlayDashboards
 from .helpers import (
+    RemoteControls,
     SetKind,
     SetMembership,
     cli_clock_args,
@@ -78,6 +85,7 @@ from .helpers import (
     get_protocol_id,
     is_airplay_record_of,
     is_apple_device,
+    is_apple_tv,
     parse_set_membership,
     supported_remote_commands,
 )
@@ -132,7 +140,7 @@ class AirPlayProvider(PlayerProvider):
     _ptp_daemon_warns_in_window: int = 0
     _ptp_daemon_warns_suppressed: int = 0
     _unsub_timeline_rate: Callable[[], None] | None = None
-    _unsub_player_updated: Callable[[], None] | None = None
+    _unsub_player_or_queue_updated: Callable[[], None] | None = None
     _ptp_daemon_restart_task: asyncio.Task[None] | None = None
 
     @property
@@ -218,14 +226,18 @@ class AirPlayProvider(PlayerProvider):
         command: AirPlayRemoteCommand,
         interval_ms: int | None = None,
         position_ms: int | None = None,
+        shuffle_enabled: bool | None = None,
+        repeat_mode: RepeatMode | None = None,
     ) -> None:
         """
-        Dispatch a transport command received from an AirPlay receiver.
+        Dispatch a command received from an AirPlay receiver.
 
         :param player: The player whose receiver sent the command.
         :param command: The command received.
         :param interval_ms: The distance of a skip, in milliseconds; negative skips back.
         :param position_ms: The position a seek goes to, in milliseconds.
+        :param shuffle_enabled: Whether a shuffle asks to play shuffled.
+        :param repeat_mode: The mode a repeat asks for.
         """
         # a speaker of a set controls its set
         if (owner := player.owner) is None:
@@ -261,10 +273,16 @@ class AirPlayProvider(PlayerProvider):
                 self.mass.create_task(
                     self.mass.players.cmd_skip(player_id, round(interval_ms / 1000))
                 )
+            case AirPlayRemoteCommand.SHUFFLE if shuffle_enabled is not None:
+                self.mass.create_task(
+                    self.mass.players.cmd_shuffle(player_id, shuffle_enabled=shuffle_enabled)
+                )
+            case AirPlayRemoteCommand.REPEAT if repeat_mode is not None:
+                self.mass.create_task(self.mass.players.cmd_repeat(player_id, repeat_mode))
 
-    def get_remote_controls(self, player: AirPlayPlayer) -> list[AirPlayRemoteCommand]:
+    def get_remote_controls(self, player: AirPlayPlayer) -> RemoteControls:
         """
-        Return the transport commands the receiver of a player can offer for what it plays.
+        Return the controls the receiver of a player can offer for what it plays.
 
         :param player: The player whose receiver offers them; a speaker of a set offers those
             of its set.
@@ -275,11 +293,24 @@ class AirPlayProvider(PlayerProvider):
         ):
             target = self.mass.players.get_player(target_id)
         if target is None:
-            return supported_remote_commands(None, None)
+            return RemoteControls(supported_remote_commands(None, None))
         # the media of the owner: that of a group member follows it only after a moment
         playback_owner = self.mass.players.get_playback_owner(target)
-        return supported_remote_commands(
-            get_active_queue_or_source(self.mass, playback_owner), playback_owner.current_media
+        playing = get_active_queue_or_source(self.mass, playback_owner)
+        repeat_mode = playing.repeat_mode if playing else None
+        return RemoteControls(
+            supported_remote_commands(
+                playing,
+                playback_owner.current_media,
+                keeps_first_list=is_apple_tv(
+                    player.device_info.manufacturer, player.device_info.model
+                ),
+            ),
+            shuffle_enabled=bool(playing and playing.shuffle_enabled),
+            # a mode a source has not told, or that Music Assistant cannot name, shows as off
+            repeat_mode=(
+                repeat_mode if repeat_mode and repeat_mode != RepeatMode.UNKNOWN else RepeatMode.OFF
+            ),
         )
 
     def get_set_carrier(self, set_id: str) -> AirPlayPlayer | None:
@@ -428,8 +459,8 @@ class AirPlayProvider(PlayerProvider):
         self._unsub_timeline_rate = self.mass.timeline_clock.add_rate_listener(
             self._on_timeline_rate_changed, pinned=self._has_running_streams
         )
-        self._unsub_player_updated = self.mass.subscribe(
-            self._on_player_updated, EventType.PLAYER_UPDATED
+        self._unsub_player_or_queue_updated = self.mass.subscribe(
+            self._on_player_or_queue_updated, (EventType.PLAYER_UPDATED, EventType.QUEUE_UPDATED)
         )
 
     async def update_config(self, config: ProviderConfig, changed_keys: set[str]) -> None:
@@ -525,9 +556,9 @@ class AirPlayProvider(PlayerProvider):
         if self._unsub_timeline_rate is not None:
             self._unsub_timeline_rate()
             self._unsub_timeline_rate = None
-        if self._unsub_player_updated is not None:
-            self._unsub_player_updated()
-            self._unsub_player_updated = None
+        if self._unsub_player_or_queue_updated is not None:
+            self._unsub_player_or_queue_updated()
+            self._unsub_player_or_queue_updated = None
         # terminate the shared PTP clock daemon
         self._ptp_daemon_stop_requested = True
         if self._ptp_daemon_ready is not None:
@@ -1528,15 +1559,15 @@ class AirPlayProvider(PlayerProvider):
             for player in [*self.get_players(), *self._speakers.values()]
         )
 
-    async def _on_player_updated(self, event: MassEvent) -> None:
-        """Keep the transport commands each receiver offers in line with what it plays."""
+    async def _on_player_or_queue_updated(self, event: MassEvent) -> None:
+        """Keep the controls each receiver offers in line with what it plays, and how."""
         for player in [*self.get_players(), *self._speakers.values()]:
             if (stream := player.stream) is not None and stream.running:
                 await stream.send_remote_controls()
 
     def _remote_command_target(self, player: AirPlayPlayer) -> str | None:
         """
-        Return the id of the player the transport commands of a receiver act on.
+        Return the id of the player the commands of a receiver act on.
 
         :param player: The player the receiver plays for, not a speaker of a set.
         """

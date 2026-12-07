@@ -238,7 +238,7 @@ class RemoteAccessManager:
             key_pem=self._key_pem,
             signaling_url=SIGNALING_SERVER_URL,
             local_ws_url=local_ws_url,
-            sendspin_url_callback=lambda: self.webserver.internal_sendspin_url,
+            sendspin_url_callback=self.webserver.internal_sendspin_url_for_webrtc_session,
             ice_servers=ice_servers,
             # Pass callback to get fresh ICE servers for each client connection
             # This ensures TURN credentials are always valid

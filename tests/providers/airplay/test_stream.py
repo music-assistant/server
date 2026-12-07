@@ -13,7 +13,7 @@ from typing import Any, cast
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 
 import pytest
-from music_assistant_models.enums import ContentType, MediaType, PlaybackState
+from music_assistant_models.enums import ContentType, MediaType, PlaybackState, RepeatMode
 from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
@@ -37,6 +37,7 @@ from music_assistant.providers.airplay.constants import (
     ClockReadiness,
     StreamingProtocol,
 )
+from music_assistant.providers.airplay.helpers import RemoteControls
 from music_assistant.providers.airplay.stream import AirPlayStream, CliError
 
 START_UNIX_MS = 1_750_000_000_000
@@ -921,14 +922,18 @@ async def test_stdout_reader_dispatches_remote_events_once() -> None:
     player = _make_player()
     stream = AirPlayStream(player)
     process = MagicMock()
-    commands = [
-        c
-        for c in AirPlayRemoteCommand
-        if c not in (AirPlayRemoteCommand.SEEK, AirPlayRemoteCommand.SKIP)
-    ]
+    with_arguments = (
+        AirPlayRemoteCommand.SEEK,
+        AirPlayRemoteCommand.SKIP,
+        AirPlayRemoteCommand.SHUFFLE,
+        AirPlayRemoteCommand.REPEAT,
+    )
+    commands = [c for c in AirPlayRemoteCommand if c not in with_arguments]
     output = "".join(f"[EVENT] remote command={command}\n" for command in commands)
     output += "[EVENT] remote command=seek position_ms=305525\n"
     output += "[EVENT] remote command=skip interval_ms=30000\n"
+    output += "[EVENT] remote command=shuffle enabled=1\n"
+    output += "[EVENT] remote command=repeat mode=all\n"
     process.read = AsyncMock(side_effect=[output.encode(), b""])
     stream._cli_proc = process
 
@@ -938,6 +943,8 @@ async def test_stdout_reader_dispatches_remote_events_once() -> None:
         *(call(player, command) for command in commands),
         call(player, AirPlayRemoteCommand.SEEK, position_ms=305525),
         call(player, AirPlayRemoteCommand.SKIP, interval_ms=30000),
+        call(player, AirPlayRemoteCommand.SHUFFLE, shuffle_enabled=True),
+        call(player, AirPlayRemoteCommand.REPEAT, repeat_mode=RepeatMode.ALL),
     ]
 
 
@@ -1061,24 +1068,118 @@ def test_a_stop_the_receiver_repeats_counts_once(caplog: pytest.LogCaptureFixtur
     assert "Storm guard" not in caplog.text
 
 
+@pytest.mark.parametrize(("enabled", "shuffle_enabled"), [("1", True), ("0", False)])
+def test_parse_remote_shuffle(enabled: str, shuffle_enabled: bool) -> None:
+    """A tap on shuffle is dispatched with the state it asks for."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+
+    stream._parse_remote_event(f"[EVENT] remote command=shuffle enabled={enabled}")
+
+    player.provider.handle_remote_command.assert_called_once_with(
+        player, AirPlayRemoteCommand.SHUFFLE, shuffle_enabled=shuffle_enabled
+    )
+
+
+@pytest.mark.parametrize("mode", [RepeatMode.OFF, RepeatMode.ONE, RepeatMode.ALL])
+def test_parse_remote_repeat(mode: RepeatMode) -> None:
+    """A tap on repeat is dispatched with the mode it asks for."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+
+    stream._parse_remote_event(f"[EVENT] remote command=repeat mode={mode}")
+
+    player.provider.handle_remote_command.assert_called_once_with(
+        player, AirPlayRemoteCommand.REPEAT, repeat_mode=mode
+    )
+
+
+@pytest.mark.parametrize(
+    ("event", "warning"),
+    [
+        ("shuffle", "Ignoring a remote shuffle without a state"),
+        ("shuffle enabled=2", "Ignoring a remote shuffle without a state"),
+        ("repeat", "Ignoring a remote repeat without a mode"),
+        ("repeat mode=unknown", "Ignoring a remote repeat without a mode"),
+    ],
+)
+def test_parse_remote_shuffle_or_repeat_without_a_state_is_ignored(
+    event: str, warning: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A shuffle or repeat reported without a state it can ask for is ignored with a warning."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+
+    with caplog.at_level(logging.WARNING):
+        stream._parse_remote_event(f"[EVENT] remote command={event}")
+
+    player.provider.handle_remote_command.assert_not_called()
+    assert warning in caplog.text
+
+
+def test_a_shuffle_asking_another_state_is_a_new_command() -> None:
+    """A shuffle asking the same state again counts once, one asking the other state again."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+
+    for enabled in ("1", "1", "0"):
+        stream._parse_remote_event(f"[EVENT] remote command=shuffle enabled={enabled}")
+
+    assert player.provider.handle_remote_command.call_args_list == [
+        call(player, AirPlayRemoteCommand.SHUFFLE, shuffle_enabled=True),
+        call(player, AirPlayRemoteCommand.SHUFFLE, shuffle_enabled=False),
+    ]
+
+
+def test_one_repeat_press_counts_once(caplog: pytest.LogCaptureFixture) -> None:
+    """
+    The burst one press of repeat arrives as counts once, and is not reported as a storm.
+
+    An Apple TV sends one press as four of the same command, about 105 ms apart. The next press
+    asks another mode, which is a new command.
+    """
+    player = _make_player()
+    stream = AirPlayStream(player)
+
+    with (
+        patch("music_assistant.providers.airplay.stream.time.monotonic") as monotonic,
+        caplog.at_level(logging.WARNING),
+    ):
+        for repeat in range(4):
+            monotonic.return_value = 100 + repeat * 0.105
+            stream._parse_remote_event("[EVENT] remote command=repeat mode=all")
+        monotonic.return_value = 100.4
+        stream._parse_remote_event("[EVENT] remote command=repeat mode=one")
+
+    assert player.provider.handle_remote_command.call_args_list == [
+        call(player, AirPlayRemoteCommand.REPEAT, repeat_mode=RepeatMode.ALL),
+        call(player, AirPlayRemoteCommand.REPEAT, repeat_mode=RepeatMode.ONE),
+    ]
+    assert "Storm guard" not in caplog.text
+
+
 @pytest.mark.asyncio
 async def test_remote_controls_are_sent_when_they_change() -> None:
     """The receiver is told the commands to offer once, and again only after they changed."""
     player = _make_player()
-    player.provider.get_remote_controls.return_value = [
-        AirPlayRemoteCommand.PLAY,
-        AirPlayRemoteCommand.STOP,
-    ]
+    player.provider.get_remote_controls.return_value = RemoteControls(
+        [
+            AirPlayRemoteCommand.PLAY,
+            AirPlayRemoteCommand.STOP,
+        ]
+    )
     stream = AirPlayStream(player)
 
     with patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send_command:
         await stream.send_remote_controls()
         await stream.send_remote_controls()
-        player.provider.get_remote_controls.return_value = [
-            AirPlayRemoteCommand.PLAY,
-            AirPlayRemoteCommand.PAUSE,
-            AirPlayRemoteCommand.SEEK,
-        ]
+        player.provider.get_remote_controls.return_value = RemoteControls(
+            [
+                AirPlayRemoteCommand.PLAY,
+                AirPlayRemoteCommand.PAUSE,
+                AirPlayRemoteCommand.SEEK,
+            ]
+        )
         await stream.send_remote_controls()
 
     assert send_command.await_args_list == [
@@ -1091,10 +1192,12 @@ async def test_remote_controls_are_sent_when_they_change() -> None:
 async def test_remote_controls_that_did_not_arrive_are_sent_again() -> None:
     """A list the binary did not take goes out again with the next update."""
     player = _make_player()
-    player.provider.get_remote_controls.return_value = [
-        AirPlayRemoteCommand.PLAY,
-        AirPlayRemoteCommand.STOP,
-    ]
+    player.provider.get_remote_controls.return_value = RemoteControls(
+        [
+            AirPlayRemoteCommand.PLAY,
+            AirPlayRemoteCommand.STOP,
+        ]
+    )
     stream = AirPlayStream(player)
 
     with patch.object(
@@ -1104,6 +1207,69 @@ async def test_remote_controls_that_did_not_arrive_are_sent_again() -> None:
             await stream.send_remote_controls()
 
     assert send_command.await_args_list == [call("CONTROLS=play,stop")] * 2
+
+
+@pytest.mark.asyncio
+async def test_shuffle_and_repeat_state_is_sent_while_offered() -> None:
+    """
+    The state of shuffle and repeat goes ahead of the list that offers them, and on a change.
+
+    While they are not offered, the binary is not told their state. Offered again, it is told
+    what changed since it was last told.
+    """
+    player = _make_player()
+    offered = [AirPlayRemoteCommand.PLAY, AirPlayRemoteCommand.SHUFFLE, AirPlayRemoteCommand.REPEAT]
+    stream = AirPlayStream(player)
+
+    with patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send_command:
+        for controls in (
+            RemoteControls(offered, shuffle_enabled=True, repeat_mode=RepeatMode.ALL),
+            RemoteControls(offered, shuffle_enabled=False, repeat_mode=RepeatMode.ALL),
+            RemoteControls([AirPlayRemoteCommand.PLAY], repeat_mode=RepeatMode.ONE),
+            RemoteControls(offered, shuffle_enabled=False, repeat_mode=RepeatMode.ONE),
+        ):
+            player.provider.get_remote_controls.return_value = controls
+            await stream.send_remote_controls()
+
+    assert send_command.await_args_list == [
+        call("SHUFFLE=1\nREPEAT=all\nCONTROLS=play,shuffle,repeat"),
+        call("SHUFFLE=0"),
+        call("CONTROLS=play"),
+        call("REPEAT=one\nCONTROLS=play,shuffle,repeat"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_state_that_did_not_arrive_is_sent_again() -> None:
+    """What a failed write carried goes out again, but not a state told after it was taken."""
+    player = _make_player()
+    offered = [AirPlayRemoteCommand.PLAY, AirPlayRemoteCommand.SHUFFLE, AirPlayRemoteCommand.REPEAT]
+    player.provider.get_remote_controls.return_value = RemoteControls(offered, shuffle_enabled=True)
+    stream = AirPlayStream(player)
+    commands: list[str] = []
+    release_first_write = asyncio.Event()
+
+    async def send_cli_command(command: str) -> bool:
+        commands.append(command)
+        if len(commands) > 1:
+            return True
+        await release_first_write.wait()
+        return False
+
+    with patch.object(stream, "send_cli_command", side_effect=send_cli_command):
+        failing_write = asyncio.create_task(stream.send_remote_controls())
+        await asyncio.sleep(0)
+        player.provider.get_remote_controls.return_value = RemoteControls(offered)
+        await stream.send_remote_controls()
+        release_first_write.set()
+        await failing_write
+        await stream.send_remote_controls()
+
+    assert commands == [
+        "SHUFFLE=1\nREPEAT=off\nCONTROLS=play,shuffle,repeat",
+        "SHUFFLE=0",
+        "REPEAT=off\nCONTROLS=play,shuffle,repeat",
+    ]
 
 
 def test_command_pipe_paths_are_unique_per_stream() -> None:
@@ -3326,10 +3492,12 @@ async def test_initial_metadata_skips_artwork() -> None:
 async def test_metadata_line_breaks_are_replaced() -> None:
     """Line breaks in the metadata text never add lines to the SENDMETA command."""
     player = _make_player()
-    player.provider.get_remote_controls.return_value = [
-        AirPlayRemoteCommand.PLAY,
-        AirPlayRemoteCommand.PAUSE,
-    ]
+    player.provider.get_remote_controls.return_value = RemoteControls(
+        [
+            AirPlayRemoteCommand.PLAY,
+            AirPlayRemoteCommand.PAUSE,
+        ]
+    )
     stream = AirPlayStream(player)
     stream._cli_proc = _make_cli_proc()
     metadata = MagicMock(
@@ -3377,10 +3545,12 @@ async def test_now_playing_carries_the_remote_controls_when_they_changed() -> No
     A push that does not arrive leaves them to the next one.
     """
     player = _make_player()
-    player.provider.get_remote_controls.return_value = [
-        AirPlayRemoteCommand.PLAY,
-        AirPlayRemoteCommand.STOP,
-    ]
+    player.provider.get_remote_controls.return_value = RemoteControls(
+        [
+            AirPlayRemoteCommand.PLAY,
+            AirPlayRemoteCommand.STOP,
+        ]
+    )
     stream = AirPlayStream(player)
     stream._cli_proc = _make_cli_proc()
 
@@ -3389,13 +3559,35 @@ async def test_now_playing_carries_the_remote_controls_when_they_changed() -> No
     ) as send_command:
         for title in ("Lost", "First", "Second"):
             await stream.send_metadata(None, _track(title), send_artwork=False)
-        player.provider.get_remote_controls.return_value = [AirPlayRemoteCommand.PLAY]
+        player.provider.get_remote_controls.return_value = RemoteControls(
+            [AirPlayRemoteCommand.PLAY]
+        )
         await stream.send_metadata(None, _track("Third"), send_artwork=False)
 
     bundles = [call.args[0] for call in send_command.await_args_list]
     assert [bundle.startswith("CONTROLS=") for bundle in bundles] == [True, True, False, True]
     assert bundles[1].startswith("CONTROLS=play,stop\n")
     assert bundles[3].startswith("CONTROLS=play\n")
+
+
+@pytest.mark.asyncio
+async def test_now_playing_carries_the_shuffle_and_repeat_state() -> None:
+    """The state of an offered shuffle or repeat rides along with a push, ahead of the list."""
+    player = _make_player()
+    player.provider.get_remote_controls.return_value = RemoteControls(
+        [AirPlayRemoteCommand.PLAY, AirPlayRemoteCommand.REPEAT], repeat_mode=RepeatMode.ONE
+    )
+    stream = AirPlayStream(player)
+    stream._cli_proc = _make_cli_proc()
+
+    with patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send_command:
+        await stream.send_metadata(None, _track("Track"), send_artwork=False)
+
+    assert (
+        send_command.await_args_list[0]
+        .args[0]
+        .startswith("REPEAT=one\nCONTROLS=play,repeat\nTITLE=Track\n")
+    )
 
 
 @pytest.mark.asyncio
@@ -3407,10 +3599,12 @@ async def test_a_push_in_flight_while_connecting_carries_the_remote_controls() -
     holding the metadata lock and reaches the binary before the connection path does.
     """
     player = _make_player()
-    player.provider.get_remote_controls.return_value = [
-        AirPlayRemoteCommand.PLAY,
-        AirPlayRemoteCommand.STOP,
-    ]
+    player.provider.get_remote_controls.return_value = RemoteControls(
+        [
+            AirPlayRemoteCommand.PLAY,
+            AirPlayRemoteCommand.STOP,
+        ]
+    )
     stream = AirPlayStream(player)
     stream._cli_proc = _make_cli_proc()
     render_started, render_done = asyncio.Event(), asyncio.Event()
@@ -3538,13 +3732,15 @@ async def test_wait_for_connection_tells_the_remote_controls_ahead_of_the_metada
     Also when they were written before the binary read its command pipe, where they were lost.
     """
     player = _make_player()
-    player.provider.get_remote_controls.return_value = [
-        AirPlayRemoteCommand.PLAY,
-        AirPlayRemoteCommand.STOP,
-    ]
+    player.provider.get_remote_controls.return_value = RemoteControls(
+        [
+            AirPlayRemoteCommand.PLAY,
+            AirPlayRemoteCommand.STOP,
+        ]
+    )
     stream = AirPlayStream(player)
     stream._connected.set()
-    stream._remote_controls = "play,stop"
+    stream._remote_controls = {"CONTROLS": "play,stop"}
     operation_order: list[str] = []
 
     async def send_cli_command(command: str) -> bool:
