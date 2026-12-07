@@ -194,6 +194,22 @@ def test_a_url_for_a_player_playing_nothing_is_turned_away() -> None:
         ctrl._live_sources._resolve_audio_source_request(_request(session_id="anything"))
 
 
+async def test_a_url_whose_source_provider_is_gone_is_turned_away_without_an_error() -> None:
+    """A source whose provider is gone gets a 404 that is logged at debug level only."""
+    session = _session()
+    ctrl, _provider, _player, _store = _controller(session)
+    ctrl.mass.get_provider = MagicMock(return_value=None)
+    request = _request(session_id=session.playback_session_id)
+    reason = f"AudioSource provider {INSTANCE_ID} unavailable"
+
+    with pytest.raises(web.HTTPNotFound, match=reason):
+        await ctrl.serve_audio_source_stream(request)
+
+    ctrl.logger.debug.assert_any_call("Refusing %s request to %s: %s", "GET", request.path, reason)
+    ctrl.logger.error.assert_not_called()
+    ctrl.mass.players.deselect_source.assert_not_awaited()
+
+
 def test_an_unknown_consuming_player_is_turned_away() -> None:
     """The url also names who is consuming, which has to exist."""
     session = _session()
@@ -306,6 +322,82 @@ async def test_http_output_is_registered_to_the_source_session(
         queue_id=session.player_id,
         session_id=session.playback_session_id,
     )
+
+
+async def test_the_route_publishes_the_processing_of_the_source_once_its_output_stands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What the source does to its audio is published after the response and the output plan."""
+    session = _session()
+    session.streamdetails = MagicMock()
+    ctrl, provider, player, _store = _controller(session)
+    steps: list[str] = []
+    ctrl.audio = MagicMock()
+    output_format = AudioFormat(content_type=ContentType.FLAC, sample_rate=48000, bit_depth=24)
+    ctrl.audio.select_pcm_format = AsyncMock(return_value=output_format)
+    ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
+
+    def output_plan(**_kwargs: Any) -> SimpleNamespace:
+        steps.append("output plan")
+        return SimpleNamespace(filter_params=[])
+
+    ctrl.audio.get_player_output_plan.side_effect = output_plan
+    ctrl.audio_processing.update_source_context.side_effect = lambda *_args, **_kwargs: (
+        steps.append("source processing")
+    )
+    player.requires_content_length = False
+    response = SimpleNamespace(
+        prepare=AsyncMock(side_effect=lambda _request: steps.append("response")),
+        content_type=None,
+        content_length=None,
+    )
+    monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))
+    monkeypatch.setattr(
+        "music_assistant.controllers.streams.live_sources.get_ffmpeg_stream",
+        MagicMock(return_value="encoded-audio"),
+    )
+
+    await ctrl._live_sources._prepare_audio_source_stream(
+        SimpleNamespace(match_info={"fmt": "flac"}),
+        player,
+        session,
+        session.streamdetails,
+        provider,
+        "tok-1",
+    )
+
+    assert steps == ["response", "output plan", "source processing"]
+
+
+async def test_the_route_names_the_source_in_its_logs_as_the_fetching_player_shows_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The log lines of the source's own stream name it as the player fetching it shows it."""
+    session = _session()
+    ctrl, provider, player, _store = _controller(session)
+    player.player = MagicMock(player_id="living_room")
+    ctrl.mass.players.get_audio_source_name = MagicMock(
+        side_effect=lambda source, player_id=None: f"{source.name} on {player_id}"
+    )
+    ctrl.audio = MagicMock()
+    output_format = AudioFormat(content_type=ContentType.FLAC, sample_rate=48000, bit_depth=24)
+    ctrl.audio.select_pcm_format = AsyncMock(return_value=output_format)
+    ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
+    ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
+    player.requires_content_length = False
+    response = SimpleNamespace(prepare=AsyncMock(), content_type=None, content_length=None)
+    monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))
+    monkeypatch.setattr(
+        "music_assistant.controllers.streams.live_sources.get_ffmpeg_stream",
+        MagicMock(return_value="encoded-audio"),
+    )
+
+    await ctrl._live_sources._prepare_audio_source_stream(
+        SimpleNamespace(match_info={"fmt": "flac"}), player, session, MagicMock(), provider, "tok-1"
+    )
+
+    display_name = ctrl.audio.get_audio_source_stream.call_args.kwargs["display_name"]
+    assert display_name == "Spotify Connect on living_room"
 
 
 @pytest.mark.parametrize("head_start", [1, 0])
@@ -929,3 +1021,62 @@ async def test_a_stream_whose_encode_fails_is_closed_and_releases_the_source() -
     assert str(ctrl.logger.error.call_args.args[3]) == "encoder exited"
     assert teardown == ["encode closed", "response closed", "source released"]
     assert ctrl._active_output_streams == 0
+
+
+@pytest.mark.parametrize(
+    "take_over",
+    [
+        # a reconnect of the player claims the session with a token of its own
+        lambda session: setattr(session, "stream_session_id", "newer-request"),
+        # the source is selected again on the same player
+        lambda session: setattr(session, "playback_session_id", "replacement-session"),
+    ],
+    ids=["newer_request", "new_playback_session"],
+)
+async def test_a_stream_ends_between_two_chunks_once_a_newer_request_takes_the_source(
+    take_over: Any,
+) -> None:
+    """A stream taken over while its audio flows writes nothing more and releases the source."""
+    session = _session()
+    session.streamdetails = MagicMock()
+    ctrl, provider, _player, _store = _controller(session)
+
+    async def audio() -> AsyncGenerator[bytes]:
+        yield b"first"
+        yield b"second"
+
+    response = MagicMock(write=AsyncMock(side_effect=lambda _chunk: take_over(session)))
+    ctrl._live_sources._prepare_audio_source_stream = AsyncMock(
+        side_effect=lambda **_kwargs: (response, audio())
+    )
+
+    await ctrl.serve_audio_source_stream(_request(session_id=session.playback_session_id))
+
+    response.write.assert_awaited_once_with(b"first")
+    ctrl.logger.debug.assert_any_call(
+        "Ending stream for %s: a newer request took the source over", session.source.name
+    )
+    provider.on_source_unselected.assert_awaited_once()
+    ctrl.mass.players.deselect_source.assert_not_awaited()
+
+
+async def test_a_player_that_hangs_up_at_the_first_write_leaves_the_source_on_its_player() -> None:
+    """A stream counts as served once its response is prepared, before any audio was read."""
+    session = _session()
+    session.streamdetails = MagicMock()
+    ctrl, provider, _player, _store = _controller(session)
+
+    async def audio() -> AsyncGenerator[bytes]:
+        yield b"wav header"
+
+    response = MagicMock(
+        write=AsyncMock(side_effect=ConnectionResetError("Cannot write to closing transport"))
+    )
+    ctrl._live_sources._prepare_audio_source_stream = AsyncMock(
+        side_effect=lambda **_kwargs: (response, audio())
+    )
+
+    await ctrl.serve_audio_source_stream(_request(session_id=session.playback_session_id))
+
+    provider.on_source_unselected.assert_awaited_once()
+    ctrl.mass.players.deselect_source.assert_not_awaited()
