@@ -31,6 +31,7 @@ from music_assistant_models.room_correction import (
 )
 from music_assistant_models.room_correction import RoomCorrectionSession as SessionModel
 
+from music_assistant.controllers.room_correction import blind_session as blind_session_module
 from music_assistant.controllers.room_correction import measuring as measuring_module
 from music_assistant.controllers.room_correction import player_control as player_control_module
 from music_assistant.controllers.room_correction import result as result_module
@@ -65,7 +66,12 @@ PLAYER_ID = "player-1"
 
 
 # the modules the session is made of, a test patches a name in each one that uses it
-SESSION_MODULES = (player_control_module, measuring_module, result_module)
+SESSION_MODULES = (
+    player_control_module,
+    measuring_module,
+    result_module,
+    blind_session_module,
+)
 
 
 OFF, PARAMETRIC, DETAILED, BASS_TIMING, FULL_TIMING = (
