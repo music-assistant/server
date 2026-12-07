@@ -248,7 +248,7 @@ async def test_a_player_that_did_not_ask_again_restarts_its_queue() -> None:
 async def test_a_player_that_asked_again_restarts_nothing() -> None:
     """An open GET of the same player in the same session streams again."""
     controller = _waiting_controller()
-    controller._queue_stream_requests._open_item_streams[QUEUE_ID] = [_open_request()]
+    controller._queue_stream_requests._open_streams[QUEUE_ID] = [_open_request()]
 
     await _end_wait(controller)
 
@@ -270,7 +270,7 @@ async def test_a_request_that_streams_nothing_to_the_player_still_restarts(
 ) -> None:
     """Only an open GET of the same player in the same session counts as asking again."""
     controller = _waiting_controller()
-    controller._queue_stream_requests._open_item_streams[QUEUE_ID] = [request_entry]
+    controller._queue_stream_requests._open_streams[QUEUE_ID] = [request_entry]
 
     await _end_wait(controller)
 
@@ -316,7 +316,7 @@ async def test_a_player_that_asks_again_while_it_is_polled_restarts_nothing(
     monkeypatch.setattr(queue_stream_requests_mod, "LOST_STREAM_POLL_SETTLE", 0)
     controller = _waiting_controller(needs_poll=True)
     controller.mass.players.get_output_protocol.return_value.poll.side_effect = lambda: (
-        controller._queue_stream_requests._open_item_streams.setdefault(QUEUE_ID, []).append(
+        controller._queue_stream_requests._open_streams.setdefault(QUEUE_ID, []).append(
             _open_request()
         )
     )

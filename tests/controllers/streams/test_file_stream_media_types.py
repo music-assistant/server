@@ -353,7 +353,7 @@ async def test_a_player_that_hangs_up_during_the_wait_leaves_nothing_behind() ->
     assert not opened.await_args_list[0].kwargs["consumer_connected"]()
     assert download.body == b""
     assert episode.encodes == 0
-    assert episode.ctrl._queue_stream_requests._open_item_streams == {}
+    assert episode.ctrl._queue_stream_requests._open_streams == {}
     assert episode.ctrl._active_output_streams == 0
     assert not episode.file.readers
     episode.ctrl.audio.claim_item.return_value.assert_called_once_with()

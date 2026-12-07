@@ -1993,7 +1993,7 @@ async def test_single_item_handler_is_abortable_throughout_its_setup() -> None:
     async def _spy(**kwargs: Any) -> Any:
         registered_during_setup.extend(
             session_id
-            for session_id, _ in controller._queue_stream_requests._open_item_streams.get("queue-1")
+            for session_id, _ in controller._queue_stream_requests._open_streams.get("queue-1")
             or []
         )
         return await original_select(**kwargs)
@@ -2004,7 +2004,7 @@ async def test_single_item_handler_is_abortable_throughout_its_setup() -> None:
         await controller.serve_queue_item_stream(request)
 
     assert registered_during_setup == ["session-1"]
-    assert controller._queue_stream_requests._open_item_streams == {}
+    assert controller._queue_stream_requests._open_streams == {}
 
 
 async def test_single_item_handler_keeps_crossfade_for_a_buffered_item() -> None:

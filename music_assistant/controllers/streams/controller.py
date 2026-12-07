@@ -974,15 +974,15 @@ class StreamsController(CoreController):
             stream_url += f"/{PLAYLIST_NAME}"
         return stream_url
 
-    def close_superseded_item_streams(self, queue_id: str, current_session_id: str | None) -> None:
+    def close_superseded_streams(self, queue_id: str, current_session_id: str | None) -> None:
         """
-        Abort open per-item responses of sessions the queue has moved past.
+        Abort the open responses of the streams of a queue in sessions it has moved past.
 
         :param queue_id: The queue whose open responses to check.
         :param current_session_id: The session that owns playback now; every open
             response of another session is aborted.
         """
-        self._queue_stream_requests.close_superseded_item_streams(queue_id, current_session_id)
+        self._queue_stream_requests.close_superseded_streams(queue_id, current_session_id)
 
     def requested_item_ids(self, queue_id: str, session_id: str) -> set[str]:
         """
@@ -2737,9 +2737,8 @@ class StreamsController(CoreController):
             await resp.write(data)
 
         cut_off = False
-        # same registry as the single-item route: a forced-flow player (overlay)
-        # seeks through the same session rotation and its stale response must be
-        # abortable the same way
+        # same registry as the single-item route: a seek moves a flow stream to a new
+        # session too, and its stale response must be abortable the same way
         stream_entry = (session_id, request)
         self._queue_stream_requests.register_open_stream(queue_id, stream_entry)
         try:

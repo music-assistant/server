@@ -108,7 +108,7 @@ async def test_a_plain_request_gets_the_whole_file(rig: SingleItemRig) -> None:
     assert body[HEADER_SIZE:] == rig.pcm
     rig.ctrl.mass.player_queues.track_loaded_in_buffer.assert_called_once_with(QUEUE_ID, ITEM_ID)
     assert rig.ctrl._active_output_streams == 0
-    assert rig.ctrl._queue_stream_requests._open_item_streams == {}
+    assert rig.ctrl._queue_stream_requests._open_streams == {}
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
@@ -1729,7 +1729,7 @@ async def test_a_renderer_fetches_a_file_over_a_real_connection(
                 assert resp.content_length == len(whole_file)
             assert rig.encodes == 3
     assert rig.ctrl._active_output_streams == 0
-    assert rig.ctrl._queue_stream_requests._open_item_streams == {}
+    assert rig.ctrl._queue_stream_requests._open_streams == {}
 
 
 JOIN_CASES = {

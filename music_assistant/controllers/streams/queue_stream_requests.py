@@ -50,11 +50,11 @@ class QueueStreamRequests:
         """
         self.streams = streams
         self.mass = streams.mass
-        # Open per-item responses by queue, so a session rotation can abort the
-        # stale ones: some players (Sonos) sit out their old stream before they
-        # load the new session, and a response blocked in a write never notices
-        # on its own that its session is gone
-        self._open_item_streams: dict[str, list[tuple[str, web.Request]]] = {}
+        # Per queue, the open responses of its streams, single items and flow streams alike,
+        # so a session rotation can abort the stale ones: some players (Sonos) sit out their
+        # old stream before they load the new session, and a response blocked in a write
+        # never notices on its own that its session is gone
+        self._open_streams: dict[str, list[tuple[str, web.Request]]] = {}
         # Per queue, the session and the items whose GET requests ended in it since the
         # player last asked for another item, which that next request checks
         self._ended_item_streams: dict[str, tuple[str, set[str]]] = {}
@@ -71,7 +71,7 @@ class QueueStreamRequests:
         :param queue_id: The queue the request streams.
         :param stream_entry: The playback session the request belongs to, and the request.
         """
-        self._open_item_streams.setdefault(queue_id, []).append(stream_entry)
+        self._open_streams.setdefault(queue_id, []).append(stream_entry)
 
     def unregister_open_stream(self, queue_id: str, stream_entry: tuple[str, web.Request]) -> None:
         """
@@ -80,21 +80,21 @@ class QueueStreamRequests:
         :param queue_id: The queue the request streams.
         :param stream_entry: The registration of the request among the open ones.
         """
-        if entries := self._open_item_streams.get(queue_id):
+        if entries := self._open_streams.get(queue_id):
             with suppress(ValueError):
                 entries.remove(stream_entry)
             if not entries:
-                del self._open_item_streams[queue_id]
+                del self._open_streams[queue_id]
 
-    def close_superseded_item_streams(self, queue_id: str, current_session_id: str | None) -> None:
+    def close_superseded_streams(self, queue_id: str, current_session_id: str | None) -> None:
         """
-        Abort open per-item responses of sessions the queue has moved past.
+        Abort the open responses of the streams of a queue in sessions it has moved past.
 
         :param queue_id: The queue whose open responses to check.
         :param current_session_id: The session that owns playback now; every open
             response of another session is aborted.
         """
-        for session_id, request in list(self._open_item_streams.get(queue_id) or []):
+        for session_id, request in list(self._open_streams.get(queue_id) or []):
             if session_id == current_session_id:
                 continue
             # aborted rather than closed: a graceful close waits for the very send
@@ -175,7 +175,7 @@ class QueueStreamRequests:
         # yet, while its source may already hold the slot
         candidate_ids.update(
             _request_queue_item_id(request)
-            for entry_session_id, request in self._open_item_streams.get(queue_id) or []
+            for entry_session_id, request in self._open_streams.get(queue_id) or []
             if entry_session_id == session_id
             and request.method == "GET"
             and request.transport is None
@@ -455,7 +455,7 @@ class QueueStreamRequests:
             and request.method == "GET"
             and request.match_info.get("player_id") == player_id
             and request.transport is not None
-            for entry_session_id, request in self._open_item_streams.get(queue_id) or []
+            for entry_session_id, request in self._open_streams.get(queue_id) or []
         )
 
     def _requested_item_ids(
@@ -471,7 +471,7 @@ class QueueStreamRequests:
         :param session_id: The playback session the requests must belong to.
         :param after: Only count the requests that came in after this registered one.
         """
-        entries = self._open_item_streams.get(queue_id) or []
+        entries = self._open_streams.get(queue_id) or []
         if after is not None:
             entries = entries[entries.index(after) + 1 :] if after in entries else []
         # a request whose player closed the connection no longer counts, even while its
