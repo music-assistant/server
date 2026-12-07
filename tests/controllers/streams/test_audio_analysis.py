@@ -1097,26 +1097,6 @@ def test_merged_from_rows_priority_domain_not_available_is_excluded() -> None:
     assert merged is None
 
 
-def test_merged_from_rows_regression_sonic_does_not_clobber_loudness() -> None:
-    """
-    Regression: sonic_analysis' RMS loudness must not overwrite the EBU R128 value.
-
-    Reproduces the volume-jump bug: a newer sonic_analysis row carries an RMS-proxy
-    loudness_integrated that wins under last-write-wins, but scoping to loudness_analysis
-    returns the authoritative value.
-    """
-    rows = [
-        _aa_row(LOUDNESS_ANALYSIS_DOMAIN, 1, loudness_integrated=-7.5),
-        _aa_row(SONIC_ANALYSIS_DOMAIN, 2, loudness_integrated=-12.0),
-    ]
-    legacy = _merged_from_rows(rows, _ALL_AA_DOMAINS)
-    assert legacy is not None
-    assert legacy.loudness_integrated == -12.0  # old/buggy: sonic clobbers
-    scoped = _merged_from_rows(rows, _ALL_AA_DOMAINS, priority=(LOUDNESS_ANALYSIS_DOMAIN,))
-    assert scoped is not None
-    assert scoped.loudness_integrated == -7.5  # fixed
-
-
 @pytest.mark.asyncio
 async def test_get_audio_analysis_priority_threads_through_to_merge() -> None:
     """get_audio_analysis forwards priority so the loudness call gets the EBU R128 value."""

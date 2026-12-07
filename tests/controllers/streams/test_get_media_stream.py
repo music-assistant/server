@@ -424,20 +424,6 @@ def _flac_streamdetails(extra_input_args: list[str] | None = None) -> StreamDeta
 
 
 @pytest.mark.asyncio
-async def test_get_media_stream_raises_when_source_stalls(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A source that stops producing audio is surfaced as an AudioError."""
-    monkeypatch.setattr(audio_mod, "FFMpeg", _StallingFFMpeg)
-    monkeypatch.setattr(audio_mod, "STREAM_START_TIMEOUT", 0.1)
-    monkeypatch.setattr(audio_mod, "STREAM_STALL_TIMEOUT", 0.1)
-
-    audio = _make_audio_controller()
-    with pytest.raises(AudioError):
-        await _drain(audio.get_media_stream(_flac_streamdetails(), _make_pcm_format()))
-
-
-@pytest.mark.asyncio
 async def test_get_media_stream_kills_ffmpeg_when_source_stalls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

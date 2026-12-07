@@ -650,6 +650,26 @@ def _hold_track(
     rig.audio.get_queue_item_stream = _held  # type: ignore[method-assign]
 
 
+def _hold_fade(rig: CrossfadeQueueRig, until: asyncio.Event) -> None:
+    """
+    Let the fade into the next track, kept for its handover, wait for its audio.
+
+    :param rig: The rig whose queue keeps the fade.
+    :param until: Set when the audio comes.
+    """
+    handover = rig.audio._crossfade_handover[QUEUE_ID]
+    fade = handover.stream
+    assert fade is not None
+
+    async def _held() -> AsyncGenerator[bytes]:
+        async with aclosing(fade):
+            await until.wait()
+            async for chunk in fade:
+                yield chunk
+
+    handover.stream = _held()
+
+
 class _BesideCase(NamedTuple):
     """Where two speakers are in the stream of a track when the second one asks for it."""
 
@@ -749,17 +769,7 @@ async def test_a_speaker_takes_a_mixed_track_over_while_the_fade_into_it_is_made
     """The fade into the track is kept for the request that takes it over, which runs its own pass."""
     rig, whole = middle
     made = asyncio.Event()
-    handover = rig.audio._crossfade_handover[QUEUE_ID]
-    fade = handover.stream
-    assert fade is not None
-
-    async def _held() -> AsyncGenerator[bytes]:
-        async with aclosing(fade):
-            await made.wait()
-            async for chunk in fade:
-                yield chunk
-
-    handover.stream = _held()
+    _hold_fade(rig, made)
     start = rig.offset(5)
     first_request, first = rig.request("b")
     first_task = _serve(rig, first_request)
@@ -827,17 +837,7 @@ async def test_two_speakers_wait_for_the_fade_into_a_track(
     """The fade into a track is made once, for every speaker that asks for its start."""
     rig, whole = middle
     made = asyncio.Event()
-    handover = rig.audio._crossfade_handover[QUEUE_ID]
-    fade = handover.stream
-    assert fade is not None
-
-    async def _held() -> AsyncGenerator[bytes]:
-        async with aclosing(fade):
-            await made.wait()
-            async for chunk in fade:
-                yield chunk
-
-    handover.stream = _held()
+    _hold_fade(rig, made)
 
     downloads, tasks = [], []
     for address in (PLAYER_ADDRESS, OTHER_ADDRESS):

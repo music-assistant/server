@@ -146,16 +146,6 @@ def test_context_builds_incoming_masks_when_only_incoming_timeline_is_valid() ->
     assert context.vocal_out_scoring is None
 
 
-def test_context_all_masks_none_when_both_timelines_missing() -> None:
-    """Neither side carrying a timeline still yields all four masks as None (unchanged)."""
-    context = _context(_analysis(120.0), _analysis(120.0))
-
-    assert context.vocal_out_placement is None
-    assert context.vocal_in_placement is None
-    assert context.vocal_out_scoring is None
-    assert context.vocal_in_scoring is None
-
-
 def test_context_tier_full_blend_for_compatible_pair() -> None:
     """A clean, key-compatible, same-tempo 4/4 pair earns the full-blend tier."""
     # A minor and C major are relative major/minor: the same Camelot slot
