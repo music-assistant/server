@@ -399,7 +399,8 @@ class SoloistBackend(SpotifyConnectBackend):
         Make this device the active one and play a Spotify URI/context on it.
 
         When the account's session plays this context, it continues on this device at its
-        track and position; otherwise the context starts from its beginning.
+        track, at the position Spotify holds for it; otherwise the context starts from its
+        beginning.
 
         :param uri: Spotify URI (track, album, playlist, ...) — typically a context.
         :param skip_to_uri: Ignored — soloist's play command has no skip-to-track option.
@@ -555,7 +556,8 @@ class SoloistBackend(SpotifyConnectBackend):
         state: asyncio.Future[SoloistPlaybackState] = asyncio.get_running_loop().create_future()
         self._activation_state = state
         try:
-            # activating moves the account's session to this device at its track and position
+            # activating moves the account's session to this device at its track and the
+            # position Spotify holds for it
             await self._client.activate(await_result=True)
             await self._client.get_state()
             with suppress(TimeoutError):

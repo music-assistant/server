@@ -56,7 +56,8 @@ as `BackendEvent`s through a single async callback and answers `get_stream_sourc
   Spotify app, or on the Connect device of another player) and the user presses play or
   selects this source in MA, the last seen context is played on this device — the
   backend's `play()` contract includes claiming active device status. Whether the track
-  continues at its position is up to the backend (Soloist does).
+  continues at its position is up to the backend (Soloist does, at the position Spotify holds
+  for the session).
 - **Stream teardown → release**: stopping the MA player or clearing the queue releases
   the Spotify session (`deactivate`), so the Spotify app drops the device as its
   playback target instead of staying tethered to it.
