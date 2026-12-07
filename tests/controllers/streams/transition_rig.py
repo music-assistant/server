@@ -90,11 +90,10 @@ def flow_queue_item(item_id: str, name: str, duration: int = 300) -> SimpleNames
         uri=f"test://{item_id}",
         seek_position=0,
         seconds_streamed=0,
-        duration=300,
+        duration=duration,
         is_realtime=False,
         volume_normalization_mode=None,
     )
-    streamdetails.duration = duration
     return SimpleNamespace(
         queue_id="queue-1",
         queue_item_id=item_id,

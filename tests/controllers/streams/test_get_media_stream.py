@@ -165,8 +165,6 @@ def patch_two_minute_ffmpeg(monkeypatch: pytest.MonkeyPatch) -> type[_TwoMinuteF
 def _make_audio_controller() -> StreamsAudio:
     """Build a StreamsAudio with just enough mass scaffolding to run get_media_stream."""
     audio = StreamsAudio(MagicMock())
-    audio.mass.loop = MagicMock()
-    audio.mass.loop.time = MagicMock(return_value=0.0)
     audio.mass.cache = cast("Any", _FakeCache())
     use_real_create_task(audio.mass)
     return audio
