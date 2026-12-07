@@ -1741,15 +1741,7 @@ class StreamsController(CoreController):
         if stream_completed and first_chunk_received and not queue_item.streamdetails.stream_error:
             self._queue_stream_requests.mark_served_to_end(queue_id, session_id, queue_item_id)
         if stream_failure is not None or queue_item.streamdetails.stream_error:
-            # every stage in between replaces the message with one of its own, so
-            # the reason worth reporting is the one at the bottom of the chain
-            self.logger.error(
-                "Error streaming QueueItem %s (%s) to %s: %s",
-                queue_item.name,
-                queue_item.uri,
-                player.display_name,
-                root_cause(stream_failure) if stream_failure else "see the preceding log",
-            )
+            self._log_item_stream_error(queue_item, player, stream_failure)
             # the body stops short of an announced content length, and aiohttp
             # relays the 'Connection: close' we advertise without applying it -
             # so the player waits out a stream that already ended (as the flow route)
@@ -2392,13 +2384,7 @@ class StreamsController(CoreController):
             self._active_output_streams -= 1
             file.remove_reader(request)
         if stream_failure is not None or queue_item.streamdetails.stream_error:
-            self.logger.error(
-                "Error streaming QueueItem %s (%s) to %s: %s",
-                queue_item.name,
-                queue_item.uri,
-                player.display_name,
-                root_cause(stream_failure) if stream_failure else "see the preceding log",
-            )
+            self._log_item_stream_error(queue_item, player, stream_failure)
         elif offset >= file.size:
             # the audio ran up to the end of the file, its real size once it ended short
             self._queue_stream_requests.mark_served_to_end(
@@ -2686,13 +2672,7 @@ class StreamsController(CoreController):
                 lambda: is_connected(request),
             )
         except AudioError as err:
-            self.logger.error(
-                "Error streaming QueueItem %s (%s) to %s: %s",
-                queue_item.name,
-                queue_item.uri,
-                player.display_name,
-                root_cause(err),
-            )
+            self._log_item_stream_error(queue_item, player, err)
             raise web.HTTPNotFound(reason=f"No audio for segment {index}") from err
         if segment is None:
             raise web.HTTPNotFound(reason=f"The audio broke off before segment {index}")
@@ -2961,13 +2941,7 @@ class StreamsController(CoreController):
                 async for chunk in encoded:
                     yield chunk
         except AudioError as err:
-            self.logger.error(
-                "Error streaming QueueItem %s (%s) to %s: %s",
-                queue_item.name,
-                queue_item.uri,
-                player.display_name,
-                root_cause(err),
-            )
+            self._log_item_stream_error(queue_item, player, err)
         finally:
             end_claim()
 
@@ -3366,6 +3340,26 @@ class StreamsController(CoreController):
             # or restarts its stream: it continues at the item that plays now
             queue_item_id = queue.current_item.queue_item_id
         return self.mass.player_queues.get_item(queue.queue_id, queue_item_id)
+
+    def _log_item_stream_error(
+        self, queue_item: QueueItem, player: PlayerProtocol, failure: AudioError | None
+    ) -> None:
+        """
+        Log that the stream of a queue item to a player failed.
+
+        :param queue_item: The queue item that was streamed.
+        :param player: The player it was streamed to.
+        :param failure: The error the audio failed with; None when an earlier log line tells.
+        """
+        self.logger.error(
+            "Error streaming QueueItem %s (%s) to %s: %s",
+            queue_item.name,
+            queue_item.uri,
+            player.display_name,
+            # every stage in between replaces the message with one of its own, so
+            # the reason worth reporting is the one at the bottom of the chain
+            root_cause(failure) if failure else "see the preceding log",
+        )
 
     def _log_request(self, request: web.Request) -> None:
         """Log request."""
