@@ -370,6 +370,139 @@ async def test_direct_pcm_stream_crossfades_on_a_gapless_player() -> None:
     audio.get_queue_item_stream.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("player_present", "gapless", "details_known", "fade_in_pending", "mixed_with"),
+    [
+        (True, True, True, False, CrossfadeMode.STANDARD_CROSSFADE),
+        (True, True, True, True, CrossfadeMode.STANDARD_CROSSFADE),
+        (True, False, True, False, None),
+        (True, False, True, True, CrossfadeMode.DISABLED),
+        (True, True, False, False, None),
+        (True, True, False, True, CrossfadeMode.DISABLED),
+        (False, True, True, False, None),
+        (False, True, True, True, None),
+    ],
+    ids=[
+        "gapless player",
+        "gapless player, fade into the item pending",
+        "player without gapless",
+        "player without gapless, fade into the item pending",
+        "no stream details",
+        "no stream details, fade into the item pending",
+        "no player",
+        "no player, fade into the item pending",
+    ],
+)
+def test_direct_pcm_stream_decides_the_mix_of_an_item(
+    player_present: bool,
+    gapless: bool,
+    details_known: bool,
+    fade_in_pending: bool,
+    mixed_with: CrossfadeMode | None,
+) -> None:
+    """An item is mixed when its player plays gapless or a fade into it waits, never without one."""
+    controller = _pcm_stream_controller()
+    cast("Any", controller).get_crossfade_mode = MagicMock(
+        return_value=CrossfadeMode.STANDARD_CROSSFADE
+    )
+    player = _gapless_player(supports_enqueue=True)
+    if not gapless:
+        player.supported_features.discard(PlayerFeature.GAPLESS_PLAYBACK)
+    cast("Any", controller.mass.players.get_output_protocol).return_value = player
+    queue_item = _queue_item(0)
+    assert queue_item.streamdetails is not None
+    queue_item.streamdetails.media_type = MediaType.TRACK
+    if not details_known:
+        queue_item.streamdetails = None
+    cast("Any", controller.mass.player_queues.get_item).return_value = queue_item
+    audio = cast("Any", controller.audio)
+    audio.fade_into_pending.return_value = fade_in_pending
+
+    controller.get_stream(_media(), PCM_FORMAT, player_id=QUEUE_ID if player_present else None)
+
+    audio.fade_into_pending.assert_called_once_with(QUEUE_ID, QUEUE_ITEM_ID)
+    smartfade = audio.get_queue_item_stream_with_smartfade
+    if mixed_with is None:
+        smartfade.assert_not_called()
+        audio.get_queue_item_stream.assert_called_once()
+    else:
+        assert smartfade.call_args.kwargs["crossfade_mode"] is mixed_with
+        audio.get_queue_item_stream.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("media_type", "overlay_mixed"),
+    [(MediaType.RADIO, True), (MediaType.TRACK, False)],
+    ids=["radio", "track"],
+)
+def test_direct_pcm_stream_mixes_the_overlay_into_a_radio_item_only(
+    media_type: MediaType, overlay_mixed: bool
+) -> None:
+    """The overlay of the queue rides on the stream of a radio item, not on that of a track."""
+    controller = _pcm_stream_controller()
+    cast("Any", controller.mass.player_queues.get).return_value = PlayerQueue(
+        queue_id=QUEUE_ID,
+        active=True,
+        display_name="Player",
+        available=True,
+        items=1,
+        overlay_enabled=True,
+        overlay_source=ItemMapping(
+            media_type=MediaType.SOUND_EFFECT, item_id="rain", provider="builtin", name="Rain"
+        ),
+    )
+    queue_item = _queue_item(0)
+    assert queue_item.streamdetails is not None
+    queue_item.streamdetails.media_type = media_type
+    cast("Any", controller.mass.player_queues.get_item).return_value = queue_item
+    cast("Any", controller.audio).fade_into_pending.return_value = False
+
+    controller.get_stream(_media(), PCM_FORMAT)
+
+    assert cast("Any", controller.audio).get_overlay_mixed_stream.called is overlay_mixed
+    update_item_context = cast("Any", controller.audio_processing).update_item_context
+    assert update_item_context.call_args.kwargs["queue_processing"].overlay_active is overlay_mixed
+
+
+@pytest.mark.parametrize("overlay_on", [True, False], ids=["overlay on", "overlay off"])
+@pytest.mark.asyncio
+async def test_direct_flow_stream_mixes_the_overlay_and_counts_as_an_output_stream(
+    overlay_on: bool,
+) -> None:
+    """The flow stream of a queue carries its overlay and registers as playing while it streams."""
+    controller = _pcm_stream_controller()
+    player = _gapless_player(supports_enqueue=True)
+    player.flow_mode = True
+    cast("Any", controller.mass.players.get_output_protocol).return_value = player
+    cast("Any", controller.mass.player_queues.get).return_value = PlayerQueue(
+        queue_id=QUEUE_ID,
+        active=True,
+        display_name="Player",
+        available=True,
+        items=1,
+        overlay_enabled=overlay_on,
+        overlay_source=ItemMapping(
+            media_type=MediaType.SOUND_EFFECT, item_id="rain", provider="builtin", name="Rain"
+        ),
+    )
+    audio = cast("Any", controller.audio)
+    audio.get_queue_flow_stream.side_effect = lambda **_kwargs: _pcm_chunks((b"flow",))
+    audio.get_overlay_mixed_stream.side_effect = lambda _queue, _audio, _fmt: _pcm_chunks(
+        (b"flow with overlay",)
+    )
+
+    stream = controller.get_stream(_media(), PCM_FORMAT, player_id=QUEUE_ID)
+    assert controller.output_stream_active() is False
+    chunk = await anext(stream)
+    assert controller.output_stream_active() is True
+    await stream.aclose()
+
+    assert chunk == (b"flow with overlay" if overlay_on else b"flow")
+    update_item_context = cast("Any", controller.audio_processing).update_item_context
+    assert update_item_context.call_args.kwargs["queue_processing"].overlay_active is overlay_on
+    assert controller.output_stream_active() is False
+
+
 def test_direct_pcm_stream_mixes_for_the_player_and_load_it_was_asked_for() -> None:
     """The mixes of the item are made for the player and the load the stream was asked for."""
     controller = _pcm_stream_controller()

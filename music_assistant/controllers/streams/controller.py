@@ -1274,70 +1274,19 @@ class StreamsController(CoreController):
             protocol_player = (
                 self.mass.players.get_output_protocol(player_id) if player_id else None
             )
-            queue_id = media.source_id
-            queue = self.mass.player_queues.get(queue_id)
-            queue_session_id = media.queue_session_id
-            flow_mode = _plays_as_flow(protocol_player, media.media_type)
-            if flow_mode:
-                # flow stream request
-                assert queue
-                start_queue_item = self._get_flow_start_item(queue, media.queue_item_id)
-                assert start_queue_item
-                mix_overlay = overlay_mixed_in(queue, start_queue_item, flow_mode=True)
-                self._update_audio_processing_context(
-                    queue=queue,
-                    queue_item=start_queue_item,
-                    pcm_format=pcm_format,
-                    overlay_enabled=mix_overlay,
-                    session_id=queue_session_id,
+            if _plays_as_flow(protocol_player, media.media_type):
+                return self._queue_flow_pcm(
+                    media.source_id, media.queue_item_id, media.queue_session_id, pcm_format
                 )
-                flow_stream = self._flow_audio_input(
-                    queue, start_queue_item, pcm_format, mix_overlay, queue_session_id
-                )
-                return self._count_as_output_stream(flow_stream)
             # single item stream (e.g. radio or non-flow mode)
-            queue_item = self.mass.player_queues.get_item(media.source_id, media.queue_item_id)
-            assert queue_item
-            assert queue  # the item was found in that queue's data, so the queue exists
-            crossfade_mode = (
-                self._select_item_crossfade_mode(queue, queue_item, protocol_player)
-                if protocol_player is not None and queue_item.streamdetails is not None
-                else CrossfadeMode.DISABLED
-            )
-            mix_overlay = overlay_mixed_in(queue, queue_item, flow_mode=False)
-            self._update_audio_processing_context(
-                queue=queue,
-                queue_item=queue_item,
-                pcm_format=pcm_format,
-                overlay_enabled=mix_overlay,
-                session_id=queue_session_id,
-            )
-            # the item before may have mixed (or be mixing) a fade into this one,
-            # which only the smart fade stream plays
-            fade_in_pending = self.audio.fade_into_pending(queue_id, queue_item.queue_item_id)
-            inner_stream = self._item_audio_input(
-                queue,
-                queue_item,
-                protocol_player,
+            return self._queue_item_pcm(
+                media.source_id,
+                media.queue_item_id,
+                media.queue_session_id,
                 pcm_format,
-                crossfade_mode,
-                fade_in_pending,
-                mix_overlay,
-                queue_session_id,
+                protocol_player,
                 player_id,
             )
-            # the HTTP route and the flow stream record the first chunk that goes out to the
-            # player; this stream is handed to the player provider itself, so record it here, on
-            # the final stream: an overlay mix that fails before emitting audio served nothing
-            inner_stream = self._follow_single_item_stream(
-                inner_stream,
-                queue_item,
-                queue_session_id,
-                loads_next=protocol_player is not None
-                and protocol_player.supports_feature(PlayerFeature.ENQUEUE),
-                faded_in=fade_in_pending,
-            )
-            return self._count_as_output_stream(inner_stream)
         # assume url or some other direct path
         # NOTE: this will fail if its an uri not playable by ffmpeg
         return get_ffmpeg_stream(
@@ -1595,15 +1544,12 @@ class StreamsController(CoreController):
         :param player: The protocol that renders the stream for the player that fetches it.
         """
         assert queue_item.streamdetails is not None  # for type checking
-        queue_id = request.match_info["queue_id"]
         standard_crossfade_duration = get_standard_crossfade_duration(self.mass)
-        crossfade_mode = self._select_item_crossfade_mode(queue, queue_item, player)
-        # the item before may have mixed (or be mixing) a fade into this one,
-        # which only the smart fade stream plays
-        fade_in_pending = self.audio.fade_into_pending(queue_id, queue_item.queue_item_id)
+        crossfade_mode, fade_in_pending, mix_overlay = self._select_item_mix(
+            queue, queue_item, player
+        )
         mix_mode = _item_mix_mode(crossfade_mode, fade_in_pending)
 
-        mix_overlay = overlay_mixed_in(queue, queue_item, flow_mode=False)
         # pick output format based on the streamdetails and player capabilities
         pcm_format = await self.audio.select_pcm_format(
             player=player,
@@ -2991,6 +2937,95 @@ class StreamsController(CoreController):
             encoder_args=encoder_args(output_format.sample_rate, LIVE_SEGMENT_SECONDS),
         )
 
+    def _queue_flow_pcm(
+        self,
+        queue_id: str,
+        queue_item_id: str,
+        session_id: str | None,
+        pcm_format: AudioFormat,
+    ) -> AsyncGenerator[bytes]:
+        """
+        Return the flow stream of a queue as raw PCM, for a player that takes it directly.
+
+        :param queue_id: The queue to stream.
+        :param queue_item_id: The item the playback session started at.
+        :param session_id: The playback session the stream belongs to.
+        :param pcm_format: The PCM format to stream in.
+        """
+        queue = self.mass.player_queues.get(queue_id)
+        assert queue
+        start_queue_item = self._get_flow_start_item(queue, queue_item_id)
+        assert start_queue_item
+        mix_overlay = overlay_mixed_in(queue, start_queue_item, flow_mode=True)
+        self._update_audio_processing_context(
+            queue=queue,
+            queue_item=start_queue_item,
+            pcm_format=pcm_format,
+            overlay_enabled=mix_overlay,
+            session_id=session_id,
+        )
+        flow_stream = self._flow_audio_input(
+            queue, start_queue_item, pcm_format, mix_overlay, session_id
+        )
+        return self._count_as_output_stream(flow_stream)
+
+    def _queue_item_pcm(
+        self,
+        queue_id: str,
+        queue_item_id: str,
+        session_id: str | None,
+        pcm_format: AudioFormat,
+        player: PlayerProtocol | None,
+        player_id: str | None,
+    ) -> AsyncGenerator[bytes]:
+        """
+        Return the stream of a single queue item as raw PCM, for a player that takes it directly.
+
+        :param queue_id: The queue the item plays on.
+        :param queue_item_id: The queue item to stream.
+        :param session_id: The playback session the stream belongs to.
+        :param pcm_format: The PCM format to stream in.
+        :param player: The protocol that plays the stream, or None for a stream without one,
+            which is mixed with no neighbour.
+        :param player_id: The id the player asks for the stream under.
+        """
+        queue_item = self.mass.player_queues.get_item(queue_id, queue_item_id)
+        assert queue_item
+        queue = self.mass.player_queues.get(queue_id)
+        assert queue  # the item was found in that queue's data, so the queue exists
+        crossfade_mode, fade_in_pending, mix_overlay = self._select_item_mix(
+            queue, queue_item, player
+        )
+        self._update_audio_processing_context(
+            queue=queue,
+            queue_item=queue_item,
+            pcm_format=pcm_format,
+            overlay_enabled=mix_overlay,
+            session_id=session_id,
+        )
+        inner_stream = self._item_audio_input(
+            queue,
+            queue_item,
+            player,
+            pcm_format,
+            crossfade_mode,
+            fade_in_pending,
+            mix_overlay,
+            session_id,
+            player_id,
+        )
+        # the HTTP route and the flow stream record the first chunk that goes out to the
+        # player; this stream is handed to the player provider itself, so record it here, on
+        # the final stream: an overlay mix that fails before emitting audio served nothing
+        inner_stream = self._follow_single_item_stream(
+            inner_stream,
+            queue_item,
+            session_id,
+            loads_next=player is not None and player.supports_feature(PlayerFeature.ENQUEUE),
+            faded_in=fade_in_pending,
+        )
+        return self._count_as_output_stream(inner_stream)
+
     def _item_audio_input(
         self,
         queue: PlayerQueue,
@@ -3164,6 +3199,30 @@ class StreamsController(CoreController):
             extra_input_args=pacing_args,
             extra_output_args=encoder_args,
         )
+
+    def _select_item_mix(
+        self, queue: PlayerQueue, queue_item: QueueItem, player: PlayerProtocol | None
+    ) -> tuple[CrossfadeMode, bool, bool]:
+        """
+        Return how the single item stream of a queue item is mixed.
+
+        :param queue: The queue the item plays on.
+        :param queue_item: The item about to be streamed.
+        :param player: The protocol that plays the stream, or None for a stream without one,
+            which mixes its end into nothing.
+        :return: How the stream mixes its end into the next item, whether the item before
+            mixed a fade into this one, and whether the overlay of the queue is mixed in.
+        """
+        crossfade_mode = (
+            self._select_item_crossfade_mode(queue, queue_item, player)
+            if player is not None and queue_item.streamdetails is not None
+            else CrossfadeMode.DISABLED
+        )
+        # the item before may have mixed (or be mixing) a fade into this one,
+        # which only the smart fade stream plays
+        fade_in_pending = self.audio.fade_into_pending(queue.queue_id, queue_item.queue_item_id)
+        mix_overlay = overlay_mixed_in(queue, queue_item, flow_mode=False)
+        return crossfade_mode, fade_in_pending, mix_overlay
 
     def _select_item_crossfade_mode(
         self, queue: PlayerQueue, queue_item: QueueItem, player: PlayerProtocol
