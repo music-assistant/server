@@ -2152,8 +2152,8 @@ async def test_resolve_release_by_tracks_takes_the_likeliest_of_fitting_editions
     assert _requested(get_data) == ["release?query", "release/rel-xw", "release/rel-cd"]
 
 
-async def test_resolve_release_by_tracks_checks_four_editions_at_most() -> None:
-    """An edition left unchecked may fit as well, so the one found is not certain."""
+async def test_resolve_release_by_tracks_stops_when_the_edition_stays_uncertain() -> None:
+    """With more editions than are looked up no edition is certain, so the first fit is enough."""
     hits = [
         _tracklist_hit("rel-0"),
         *(_tracklist_hit(f"rel-{i}", country="GB") for i in (1, 2, 3, 4)),
@@ -2161,11 +2161,7 @@ async def test_resolve_release_by_tracks_checks_four_editions_at_most() -> None:
     provider, get_data = _routed_provider(
         {
             "release?query": {"count": 5, "releases": hits},
-            "release/rel-0": _tracklist_lookup("rel-0"),
-            **{
-                f"release/rel-{i}": _tracklist_lookup(f"rel-{i}", tracks=IN_RAINBOWS_TRACKS[::-1])
-                for i in (1, 2, 3, 4)
-            },
+            **{f"release/rel-{i}": _tracklist_lookup(f"rel-{i}") for i in range(5)},
         }
     )
 
@@ -2176,6 +2172,30 @@ async def test_resolve_release_by_tracks_checks_four_editions_at_most() -> None:
     assert match is not None
     assert match.release.id == "rel-0"
     assert not match.edition_certain
+    assert _requested(get_data) == ["release?query", "release/rel-0"]
+
+
+async def test_resolve_release_by_tracks_checks_four_editions_at_most() -> None:
+    """An edition beyond the four that are looked up is never compared."""
+    hits = [
+        _tracklist_hit("rel-0"),
+        *(_tracklist_hit(f"rel-{i}", country="GB") for i in (1, 2, 3, 4)),
+    ]
+    provider, get_data = _routed_provider(
+        {
+            "release?query": {"count": 5, "releases": hits},
+            **{
+                f"release/rel-{i}": _tracklist_lookup(f"rel-{i}", tracks=IN_RAINBOWS_TRACKS[::-1])
+                for i in (0, 1, 2, 3)
+            },
+            "release/rel-4": _tracklist_lookup("rel-4"),
+        }
+    )
+
+    assert (
+        await provider.resolve_release_by_tracks("In Rainbows", "Radiohead", _in_rainbows_files())
+        is None
+    )
     assert _requested(get_data) == [
         "release?query",
         "release/rel-0",
@@ -2200,6 +2220,25 @@ async def test_resolve_release_by_tracks_abstains_on_more_albums_than_it_checks(
         is None
     )
     assert _requested(get_data) == ["release?query"]
+
+
+async def test_resolve_release_by_tracks_abstains_on_an_unreadable_edition() -> None:
+    """An edition that cannot be looked up may fit as well, so none is taken."""
+    provider, get_data = _routed_provider(
+        {
+            "release?query": {
+                "count": 2,
+                "releases": [_tracklist_hit("rel-a", "rg-a"), _tracklist_hit("rel-b", "rg-b")],
+            },
+            "release/rel-a": _tracklist_lookup("rel-a", "rg-a"),
+        }
+    )
+
+    assert (
+        await provider.resolve_release_by_tracks("In Rainbows", "Radiohead", _in_rainbows_files())
+        is None
+    )
+    assert _requested(get_data) == ["release?query", "release/rel-a", "release/rel-b"]
 
 
 async def test_resolve_release_by_tracks_without_an_artist() -> None:

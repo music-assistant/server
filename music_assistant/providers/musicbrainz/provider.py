@@ -319,27 +319,38 @@ class MusicbrainzProvider(MetadataProvider):
             for edition in editions
             if edition is not None
         ][:MAX_TRACK_LIST_DETAIL_FETCHES]
-        fitting: list[tuple[MusicBrainzBarcodeRelease, MusicBrainzRelease, list[ReleaseTrack]]] = []
+        checked_ids = {edition.id for edition in to_check}
+        # the edition of an album is only certain when each of its editions is compared
+        fully_checked = {
+            group_id
+            for group_id, editions in editions_by_group.items()
+            if all(edition.id in checked_ids for edition in editions)
+        }
+        matched_group: str | None = None
+        fitting: list[tuple[MusicBrainzRelease, list[ReleaseTrack]]] = []
         for edition in to_check:
+            group_id = edition.release_group.id
+            if group_id == matched_group and group_id not in fully_checked:
+                # the album is found and its edition stays uncertain: nothing left to learn
+                continue
             try:
                 release = await self.get_release_details(edition.id)
             except InvalidDataError:
-                continue
+                # an edition that cannot be read may be the tracks as well
+                return None
             if (paired := await asyncio.to_thread(pair_release_tracks, release, tracks)) is None:
                 continue
-            fitting.append((edition, release, paired))
-            # releases of two albums by the name fit, so the tracks identify neither
-            if len({fit[0].release_group.id for fit in fitting}) > 1:
+            if matched_group not in (None, group_id):
+                # releases of two albums by the name fit, so the tracks identify neither
                 return None
+            matched_group = group_id
+            fitting.append((release, paired))
         if not fitting:
             return None
-        best_edition, release, paired = fitting[0]
-        checked_ids = {edition.id for edition in to_check}
-        every_edition_checked = all(
-            edition.id in checked_ids
-            for edition in editions_by_group[best_edition.release_group.id]
+        release, paired = fitting[0]
+        return ReleaseMatch(
+            release, tuple(paired), len(fitting) == 1 and matched_group in fully_checked
         )
-        return ReleaseMatch(release, tuple(paired), len(fitting) == 1 and every_edition_checked)
 
     async def resolve_recording(
         self, track: Track, *, aggregate_only: bool = False
