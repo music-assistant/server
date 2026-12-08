@@ -343,7 +343,7 @@ async def test_a_held_device_approved_here_pairs_without_asking_again() -> None:
     assert player.setup_flow_available
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     session.handle_submit({CONF_PAIRING_PIN: "123456"})
 
     await _wait_for(lambda: session.finished)
