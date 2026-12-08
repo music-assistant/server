@@ -314,7 +314,7 @@ class AppleMusicAPIClient:
             try:
                 result = await self._get_page(endpoint, key, offset, kwargs)
             except RetriesExhausted as err:
-                if media_type is None or is_rate_limit_error(err):
+                if media_type is None:
                     raise
                 result = await self._get_page_in_slices(
                     endpoint, key, offset, page_size, media_type, kwargs, err
@@ -418,7 +418,8 @@ class AppleMusicAPIClient:
             endpoint,
             offset,
         )
-        # a lean request fails too during an outage, which should abort the listing instead
+        # a lean request fails too during an outage or a lasting rate limit, which should
+        # abort the listing instead
         total = int((await self.get_data(endpoint, limit=1))["meta"]["total"])
         end = min(offset + page_size, total)
         # a full page without a single servable slice points to a wider problem than a few songs
