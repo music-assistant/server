@@ -462,6 +462,28 @@ class MetaDataController(
             await self._link_track_to_musicbrainz(item)
             await self.mass.music.tracks.update_item_in_library(item.item_id, item)
 
+    async def mark_album_for_musicbrainz_link(self, album_id: int) -> None:
+        """
+        Make an album identified on MusicBrainz due for the MusicBrainz link run again.
+
+        Call it when a track joins the album, so the run lines that track up with the
+        album's release too. An album not identified or not looked up yet is left alone,
+        as its own lookup lines up all of its tracks.
+
+        :param album_id: The library id of the album.
+        """
+        marker = _musicbrainz_lookup_marker(DB_TABLE_ALBUMS)
+        identified = _has_musicbrainz_id(
+            f"{DB_TABLE_ALBUMS}.item_id", MediaType.ALBUM, ExternalID.MB_ALBUM
+        )
+        await self.mass.music.database.execute_write(
+            f"UPDATE {DB_TABLE_ALBUMS} "
+            "SET metadata = json_remove(metadata, '$.last_musicbrainz_lookup') "
+            f"WHERE item_id = :album_id AND {_valid_metadata_guard(DB_TABLE_ALBUMS)} "
+            f"AND {marker} NOTNULL AND {identified}",
+            {"album_id": album_id},
+        )
+
     @api_command(
         "metadata/get_track_lyrics", required_scope=Scope.LIBRARY_READ, allow_impersonation=True
     )

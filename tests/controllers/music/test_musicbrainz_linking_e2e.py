@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, PropertyMock, patch
 
@@ -49,6 +48,7 @@ BARCODE = "0634904032463"
 TIDAL_INSTANCE = "tidal--test"
 TIDAL_ALBUM_ID = "79280548"
 ARTIST_MBID = "0fe841c1-0d1a-4d2c-9a4e-3b7a1f6c2e10"
+_CONTROLLER = "music_assistant.controllers.metadata.controller"
 
 
 class _TidalStub(MusicProvider):
@@ -248,65 +248,90 @@ async def test_album_is_identified_and_linked_through_musicbrainz(mass: MusicAss
 async def test_tracks_arriving_after_their_album_was_identified_are_linked(
     mass: MusicAssistant,
 ) -> None:
-    """Tracks added to an identified album get its release's recordings and its Tidal tracks."""
+    """Tracks added to an identified album are lined up with its release by the next link run."""
     mass._providers[TIDAL_INSTANCE] = _TidalStub(mass)
     album = await _add_spotify_album(mass, with_tracks=False)
     await _identify_album(mass, album)
-    album = await mass.music.albums.get_library_item(album.item_id)
+
+    await _add_spotify_tracks(mass, album)
+
+    assert await _lookup_marker(mass, album) is None
     release_details = AsyncMock(return_value=_release())
-
-    with (
-        patch("music_assistant.controllers.music.media.albums._RELEASE_TRACKS_LINK_DELAY", 2),
-        patch.object(MusicbrainzProvider, "get_release_details", release_details),
-    ):
-        await _add_spotify_tracks(mass, album)
-        tracks = await _wait_for_tidal_tracks(mass, int(album.item_id))
-
-    # both tracks are lined up in one run
+    looked_up = await _run_link_run(mass, release_details)
+    # the album step lines both tracks up, so they are not looked up one by one
+    assert looked_up.count(MediaType.ALBUM) == 1
+    assert MediaType.TRACK not in looked_up
     release_details.assert_awaited_once_with(RELEASE_ID)
+    tracks = sorted(
+        await mass.music.albums.get_library_album_tracks(album.item_id),
+        key=lambda x: x.track_number,
+    )
     assert [track.mbid for track in tracks] == list(RECORDING_IDS)
     assert [{x.provider_domain for x in track.provider_mappings} for track in tracks] == [
         {"spotify", "tidal"},
         {"spotify", "tidal"},
     ]
+    assert await _lookup_marker(mass, album) is not None
 
 
-@pytest.mark.parametrize("state", ["not looked up", "not identified", "removed"])
-async def test_tracks_of_an_album_not_identified_are_left_to_the_album_step(
-    mass: MusicAssistant, state: str
+@pytest.mark.parametrize("overwrite", [False, True])
+async def test_track_staying_on_an_identified_album_keeps_it_looked_up(
+    mass: MusicAssistant, overwrite: bool
 ) -> None:
-    """An album MusicBrainz has not identified yet, or that left the library, is not looked up."""
+    """Updating a track already on an identified album leaves the album looked up."""
     album = await _add_spotify_album(mass)
-    if state == "not looked up":
-        album.mbid = RELEASE_ID
-        await mass.music.albums.update_item_in_library(album.item_id, album)
-    elif state == "not identified":
-        album.metadata.last_musicbrainz_lookup = 1
-        await mass.music.albums.update_item_in_library(album.item_id, album)
-    else:
-        await mass.music.albums.remove_item_from_library(album.item_id)
-    release_details = AsyncMock(return_value=_release())
+    await _identify_album(mass, album)
+    marker = await _lookup_marker(mass, album)
+    track = (await mass.music.albums.get_library_album_tracks(album.item_id))[0]
+    track.album = album
 
-    with patch.object(MusicbrainzProvider, "get_release_details", release_details):
-        await mass.music.albums._link_tracks_to_stored_release(int(album.item_id))
+    await mass.music.tracks.update_item_in_library(track.item_id, track, overwrite=overwrite)
 
-    release_details.assert_not_awaited()
+    assert marker is not None
+    assert await _lookup_marker(mass, album) == marker
 
 
-async def _wait_for_tidal_tracks(mass: MusicAssistant, album_id: int) -> list[Track]:
-    """Return the library tracks of an album once all of them are linked to Tidal."""
-    async with asyncio.timeout(10):
-        while True:
-            tracks = sorted(
-                await mass.music.albums.get_library_album_tracks(album_id),
-                key=lambda x: x.track_number,
-            )
-            if tracks and all(
-                any(x.provider_domain == "tidal" for x in track.provider_mappings)
-                for track in tracks
-            ):
-                return tracks
-            await asyncio.sleep(0.05)
+async def test_tracks_of_an_album_not_identified_leave_its_lookup_alone(
+    mass: MusicAssistant,
+) -> None:
+    """Tracks added to an album MusicBrainz has not identified leave its lookup as it is."""
+    album = await _add_spotify_album(mass, with_tracks=False)
+    album.metadata.last_musicbrainz_lookup = 1
+    await mass.music.albums.update_item_in_library(album.item_id, album)
+
+    await _add_spotify_tracks(mass, album)
+
+    assert await _lookup_marker(mass, album) == 1
+
+
+async def _lookup_marker(mass: MusicAssistant, album: Album) -> int | None:
+    """Return when a library album was last looked up on MusicBrainz."""
+    stored = await mass.music.albums.get_library_item(album.item_id)
+    return stored.metadata.last_musicbrainz_lookup
+
+
+async def _run_link_run(mass: MusicAssistant, release_details: AsyncMock) -> list[MediaType]:
+    """
+    Run the MusicBrainz link run on its albums only and return the media types it looked up.
+
+    :param mass: The Music Assistant instance.
+    :param release_details: The MusicBrainz release lookup the album step makes.
+    """
+    looked_up: list[MediaType] = []
+    link_item = MetaDataController.link_item_to_musicbrainz
+
+    async def _link_albums_only(self: MetaDataController, item: Artist | Album | Track) -> None:
+        looked_up.append(item.media_type)
+        if isinstance(item, Album):
+            await link_item(self, item)
+
+    with (
+        patch(f"{_CONTROLLER}.MUSICBRAINZ_LINK_ITEM_INTERVAL", 0),
+        patch.object(MetaDataController, "link_item_to_musicbrainz", _link_albums_only),
+        patch.object(MusicbrainzProvider, "get_release_details", release_details),
+    ):
+        await mass.metadata._link_library_to_musicbrainz()
+    return looked_up
 
 
 async def _add_artists_sharing_an_mbid(

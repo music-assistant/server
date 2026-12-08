@@ -960,6 +960,9 @@ async def test_link_run_selects_the_artists_and_tracks_the_library_holds(
         mass, "Beak>", looked_up=now, mbid=RELEASE_ID, artists=[bare_artist], in_library=False
     )
     await _add_track(mass, "Backwell", bare, bare_artist, in_library=False)
+    # the albums were looked up after their tracks arrived
+    for album in (holder, bare):
+        await mass.music.albums.update_item_in_library(album.item_id, album)
 
     diagnostics = await mass.metadata.get_diagnostics()
     assert diagnostics is not None

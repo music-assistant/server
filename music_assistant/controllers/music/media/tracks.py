@@ -2192,7 +2192,7 @@ class TracksController(MediaControllerBase[Track]):
             },
         )
         if existing_relation is None:
-            self.mass.music.albums.link_release_tracks_later(album_id)
+            await self.mass.metadata.mark_album_for_musicbrainz_link(album_id)
 
     async def _set_track_artists(
         self,

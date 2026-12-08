@@ -204,6 +204,7 @@ async def _music_mass_context(
         mass_instance.metadata = MagicMock()
         mass_instance.metadata.schedule_update_metadata = MagicMock()
         mass_instance.metadata.invalidate_image_cache = AsyncMock()
+        mass_instance.metadata.mark_album_for_musicbrainz_link = AsyncMock()
         # real custom image storage on top of the mocked metadata controller
         image_store = ImageProxyMixin()
         image_store.mass = mass_instance

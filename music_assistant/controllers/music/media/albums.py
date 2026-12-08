@@ -128,9 +128,6 @@ _TRACK_DURATION_TOLERANCE = 8
 # likeliest first: each one costs a MusicBrainz release lookup and a barcode fan-out
 _MAX_EDITION_LOOKUPS = 3
 
-# how many seconds after the last track added to an identified album its tracks are linked
-_RELEASE_TRACKS_LINK_DELAY = 5
-
 
 @dataclass
 class _BaseTracksMemo:
@@ -822,22 +819,6 @@ class AlbumsController(MediaControllerBase[Album]):
                     continue
                 await self._link_tracks_to_provider_album(db_tracks, mapping)
 
-    def link_release_tracks_later(self, album_id: int) -> None:
-        """
-        Link the tracks of an identified album to its MusicBrainz release once tracks stop arriving.
-
-        Call it for each track added to a library album. An album MusicBrainz has not
-        identified yet is left to its own MusicBrainz lookup, which links its tracks too.
-
-        :param album_id: The library id of the album the track was added to.
-        """
-        self.mass.call_later(
-            _RELEASE_TRACKS_LINK_DELAY,
-            self._link_tracks_to_stored_release,
-            album_id,
-            task_id=f"link_release_tracks_{album_id}",
-        )
-
     async def add_item_mapping_as_album_to_library(self, item: ItemMapping) -> Album:
         """
         Add an ItemMapping as an Album to the library.
@@ -1308,39 +1289,6 @@ class AlbumsController(MediaControllerBase[Album]):
         """Return True if the album holding a linked album is not identified as another release."""
         # an identified album is the release whose links are being added
         return bool(db_item.mbid) and holder.mbid in (None, db_item.mbid)
-
-    async def _link_tracks_to_stored_release(self, album_id: int) -> None:
-        """Link the tracks of a library album to the MusicBrainz release it was identified as."""
-        musicbrainz = cast("MusicbrainzProvider | None", self.mass.get_provider("musicbrainz"))
-        if musicbrainz is None:
-            return
-        try:
-            album = await self.get_library_item(album_id)
-            if not album.mbid or album.metadata.last_musicbrainz_lookup is None:
-                return
-            # the album's own lookup cached the release
-            with self._musicbrainz_request():
-                async with musicbrainz.aggregate_answer(
-                    MediaType.ALBUM, musicbrainz.aggregate_evidence(album)
-                ):
-                    release = await musicbrainz.get_release_details(album.mbid)
-            await self.link_album_tracks(
-                album,
-                await self.get_library_album_tracks(album_id),
-                release,
-                link_providers=self.mass.metadata.link_providers_via_musicbrainz,
-            )
-        except _MUSICBRAINZ_LOOKUP_ERRORS as err:
-            self.logger.debug(
-                "Tracks of album %s could not be linked to its release: %s", album_id, err
-            )
-        except Exception as err:
-            self.logger.warning(
-                "Error linking the tracks of album %s to its release: %s",
-                album_id,
-                err,
-                exc_info=err if self.logger.isEnabledFor(logging.DEBUG) else None,
-            )
 
     async def _link_tracks_to_release(
         self, album: Album, db_tracks: Sequence[Track], release: MusicBrainzRelease
