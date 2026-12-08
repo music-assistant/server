@@ -7,8 +7,8 @@ are subclasses that replace how a folder is listed and how a file is read.
 ## Layout
 
 - `__init__.py`: the provider: the sync, and the parsing of tracks, albums and artists.
-- `missing_tags.py`: what the tags of a file leave out, worked out from the other files of its
-  album and folder.
+- `missing_tags.py`: what the tags of a file leave out (album artist, album, artist), worked out
+  from the other files of its album and folder.
 - `file_names.py`: the title, artist and track number the names of a folder's files give.
 - `cue.py`: CUE sheets, which split one audio file into tracks.
 - `helpers.py`: folder walking, path handling and the matching of folder names to albums and
@@ -29,6 +29,25 @@ in those folders add metadata, and a change to one of them reads its album again
 What the tags say always wins. A gap is filled from the album as a whole, never from one file
 alone: the album is every audio file in the album folder (including its disc subfolders) that
 names the same album, or the files in the track's own folder when no album folder matches.
+
+A music file without an album tag takes the album of the other files of its folder when both
+hold:
+
+1. at least one other file of the folder has an album tag, and all files there that have one name
+   the same album (compared ignoring case and punctuation);
+2. that album is tied to a folder, the file's own folder or its parent, the way a tagged file's
+   album is: by name (exact, a validated `album.nfo`, or relaxed). An album without a folder of
+   its own (identified by album artist and name) does not count.
+
+The album is then parsed from the tags of one of those files (the first by path), so the file
+lands on the very same album as its neighbours, with the same album artist and album details; its
+disc and track number stay its own. A folder of loose singles, or one whose files name two albums,
+gives no album, and neither does the root folder.
+
+A music file without any artist (no artist tag, and none in its file name) takes the album artist
+of its album as its track artist, when that is one artist, not Various Artists, that does not come
+from the file's own album artist tag, and the album's artist folder is named after it (the folder
+the album artist is matched to).
 
 A track without an album artist tag gets its album artist in this order:
 
@@ -64,17 +83,22 @@ number in a file name is never taken for an artist.
 
 An album follows its files. When a sync finds a file added, changed or removed, it reads again
 the other files without an album artist tag that name the album the file named before or names
-now, in that folder and in the other folders of the album, so the whole album takes the album
-artist its files give it now. It also reads again the files of that folder whose names now give
-another title, artist or track number.
+now, and the files without an album tag that take that album from their folder, in that folder
+and in the other folders of the album, so the whole album takes the album artist its files give it
+now. It also reads again the files of that folder whose names now give another title, artist or
+track number, and its files without an album tag when the folder gives another album, or none, now.
 
 A changed file also takes back what it no longer gives: its track leaves the album it no longer
-names, and loses its track number on the album when the file gives none. Both hold only for an
+names or takes from its folder, and loses its track number on the album when the file gives none. Both hold only for an
 album no other source provides and a track with one file, since otherwise another source or file
 may be what placed or numbered the track.
 
 What each file says about its album is cached per folder with the file's checksum, so a folder is
 read in full once and afterwards only for its new and changed files. During a sync the tags of a
 file are read once, for both its own track and the album of its folder. A folder is only read for
-a file without an album artist tag, and for a file without a title, artist or track number tag
-whose name starts or ends with a number: any other name says the same whatever its folder holds.
+a file without an album artist tag, for a file without an album tag outside the root folder, and
+for a file without a title, artist or track number tag whose name starts or ends with a number: any
+other name says the same whatever its folder holds. Outside a sync, a file without an album tag
+reads its folder only when the folder's cached summaries say it may give an album, so a folder of
+thousands of loose files is not read for each of them; a folder that gives an album since its last
+read gives it to its files in the next sync.

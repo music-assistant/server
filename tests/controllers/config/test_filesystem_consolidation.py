@@ -1820,6 +1820,7 @@ async def test_album_and_artist_cached_before_a_restart_keep_the_domain_of_local
         filename="Artist/Album/01.flac",
     )
     album = await source._parse_album("Artist/Album/01.flac", tags)
+    assert album is not None
     artist = await source._parse_artist("Artist", artist_path="Artist")
     await mass.music.albums.add_item_to_library(album, overwrite_existing=True)
     await mass.music.artists.add_item_to_library(artist, overwrite_existing=True)

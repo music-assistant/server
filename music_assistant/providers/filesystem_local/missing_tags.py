@@ -3,7 +3,8 @@ Work out what the tags of a file leave out, from the other files of its album an
 
 The album (the files in its folder that name the same album) is the unit, not the single file:
 what the tags say always wins, a gap is only filled when the album's own files agree on it. The
-title, artist and track number a file lacks are read from the names of the files of its folder.
+title, artist and track number a file lacks are read from the names of the files of its folder, and
+an album it lacks from the other files of its folder.
 """
 
 from __future__ import annotations
@@ -18,15 +19,18 @@ from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.errors import MusicAssistantError
 from music_assistant_models.helpers import create_safe_string
+from music_assistant_models.media_items import Artist
 
-from music_assistant.constants import UNKNOWN_ARTIST, VARIOUS_ARTISTS_NAME
+from music_assistant.constants import UNKNOWN_ARTIST, VARIOUS_ARTISTS_MBID, VARIOUS_ARTISTS_NAME
 
 from .constants import CACHE_CATEGORY_TRACK_SUMMARIES, TRACK_EXTENSIONS
 from .file_names import NameFields, TrackFields, read_file_names, reads_alone
 from .helpers import get_album_dir
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping, Sequence
+
+    from music_assistant_models.media_items import ItemMapping
 
     from music_assistant.helpers.tags import AudioTags
 
@@ -158,6 +162,41 @@ def choose_album_artist(
     return _various_artists("its tracks have different main artists")
 
 
+def folder_album_file(tracks: Mapping[str, TrackSummary]) -> str | None:
+    """
+    Return the file whose album the files of its folder without an album tag take.
+
+    That is a file with an album tag, when all files of the folder with an album tag name the
+    same album. Whether a folder is named after that album is up to the caller.
+
+    :param tracks: The summary of each audio file of the folder, by its relative path.
+    """
+    keys: set[str] = set()
+    # a folder can hold thousands of loose files, each of its own album
+    for album in {track.album for track in tracks.values() if track.album}:
+        keys.add(album_key(album))
+        if len(keys) > 1:
+            return None
+    return min(path for path, track in tracks.items() if track.album) if keys else None
+
+
+def artist_from_folder(album_artists: Sequence[Artist | ItemMapping]) -> str | None:
+    """
+    Return the track artist of a file without any artist, from the album artist of its album.
+
+    That is the one album artist of the album, when it is not Various Artists and a folder is
+    named after it.
+
+    :param album_artists: The album artists of the album, as its other files give them.
+    """
+    if len(album_artists) != 1 or not isinstance(artist := album_artists[0], Artist):
+        return None
+    if artist.name == VARIOUS_ARTISTS_NAME or artist.mbid == VARIOUS_ARTISTS_MBID:
+        return None
+    # an artist matched to a folder has that folder as the url of its mapping
+    return artist.name if any(mapping.url for mapping in artist.provider_mappings) else None
+
+
 class AlbumTracks:
     """
     The summaries of the audio files of a source, read per folder.
@@ -267,6 +306,32 @@ class AlbumTracks:
         name = names.get(item.relative_path)
         return fields.filled_from(name) if name else fields
 
+    async def album_tags(self, item: FileSystemItem) -> AudioTags | None:
+        """
+        Return the tags a music file without an album tag takes its album from, if any.
+
+        These are the tags of the file of its folder that `folder_album_file` gives.
+
+        :param item: The audio file.
+        """
+        if not (folder_path := item.relative_parent_path):
+            # the root folder is never an album folder
+            return None
+        if self._reads is None and not await self._may_give_album(folder_path):
+            return None
+        folder = await self._folder(folder_path)
+        if (path := folder.album_file) is None or path == item.relative_path:
+            return None
+        if folder.album_tags is None:
+            try:
+                folder.album_tags = await self.read_tags(folder.files[path])
+            except (MusicAssistantError, OSError) as err:
+                self._provider.logger.debug(
+                    "Skipping %s for the album of its folder: %s", path, err
+                )
+                return None
+        return folder.album_tags
+
     async def album_artist_for(
         self, track_path: str, track: TrackSummary, folder: str, include_subfolders: bool
     ) -> AlbumArtistChoice:
@@ -293,9 +358,11 @@ class AlbumTracks:
 
         These are the files without an album artist tag that name the album an added, changed
         or removed file named before or names now, in the folder of that file and in the other
-        folders of its album, and the files with gaps in their tags in the folder of that file
-        whose names now say something else, as the names of a folder are judged together. Only a
-        folder read before holds such files.
+        folders of its album, and the files without an album tag that take that album from their
+        folder. In the folder of that file, also the files with gaps in their tags whose names now
+        say something else, as the names of a folder are judged together, and the files without
+        an album tag whose folder gives another album now. Only a folder read before holds such
+        files.
 
         :param removed: The relative paths of the audio files this sync found removed.
         """
@@ -310,17 +377,23 @@ class AlbumTracks:
                 if summary.album and (path in self._synced or path in removed)
             }
             keys = {album_key(album) for album in albums}
-            renamed = await self._names_changed(folder, before, removed)
+            changed = await self._names_changed(folder, before, removed)
+            if albums:
+                changed |= await self._folder_album_changed(folder, before)
             for album_folder in await self._album_folders(folder, albums):
                 summaries = (
                     before if album_folder == folder else await self._summaries_before(album_folder)
+                )
+                folder_album = (
+                    await asyncio.to_thread(_folder_album_key, summaries) if keys else None
                 )
                 if paths := {
                     path
                     for path, summary in summaries.items()
                     if (
                         (not summary.has_album_artist and summary.album_key in keys)
-                        or (album_folder == folder and path in renamed)
+                        or (summary.album is None and folder_album in keys)
+                        or (album_folder == folder and path in changed)
                     )
                     and path not in self._synced
                     and path not in removed
@@ -349,6 +422,25 @@ class AlbumTracks:
         )
         names_now = (await self._folder(folder)).names
         return {path for path, name in names_before.items() if names_now.get(path) != name}
+
+    async def _folder_album_changed(self, folder: str, before: dict[str, TrackSummary]) -> set[str]:
+        """Return the files of a folder without an album tag, when it gives another album now."""
+        if not any(summary.album is None for summary in before.values()):
+            return set()
+        album_before = await asyncio.to_thread(_folder_album_key, before)
+        album_now = await asyncio.to_thread(_folder_album_key, (await self._folder(folder)).tracks)
+        if album_before == album_now:
+            return set()
+        return {path for path, summary in before.items() if summary.album is None}
+
+    async def _may_give_album(self, folder: str) -> bool:
+        """Return whether a folder may give an album, as its cache entry tells outside a sync."""
+        # a folder of thousands of loose files is only read in full when it may give an album;
+        # a folder that gives one since its last read gives it to its files in the next sync
+        stored = await self._cached_entry(folder)
+        return (
+            not stored or await asyncio.to_thread(_album_file_of_entry, folder, stored) is not None
+        )
 
     async def _summaries(self, folder: str, include_subfolders: bool) -> dict[str, TrackSummary]:
         """Return the summaries of the audio files of a folder, and of its subfolders if asked."""
@@ -404,6 +496,7 @@ class AlbumTracks:
         if to_read:
             await asyncio.gather(*(self._read_into(item, result) for item in to_read))
         await result.read_names()
+        result.album_file = await asyncio.to_thread(folder_album_file, result.tracks)
         if to_read or len(result.entries) != len(stored):
             await provider.cache.set(
                 _cache_key(folder),
@@ -480,6 +573,9 @@ class _Folder:
     # what the names of the files with gaps in their tags say, and the summaries filled from it
     names: dict[str, NameFields] = field(default_factory=dict)
     filled: dict[str, TrackSummary] = field(default_factory=dict)
+    # the file whose album the files without an album tag take, and its tags once read
+    album_file: str | None = None
+    album_tags: AudioTags | None = None
 
     def add(self, item: FileSystemItem, summary: TrackSummary) -> None:
         """Add the summary of an audio file of the folder."""
@@ -536,6 +632,22 @@ def _read_names(
         for path, summary in tracks.items()
     }
     return names, filled
+
+
+def _album_file_of_entry(folder: str, stored: dict[str, object]) -> str | None:
+    """Return the file whose album the files of a folder take, as its cache entry tells."""
+    return folder_album_file(
+        {
+            os.path.join(folder, filename): summary
+            for filename, entry in stored.items()
+            if (summary := _from_cache(entry, folder)) is not None
+        }
+    )
+
+
+def _folder_album_key(tracks: Mapping[str, TrackSummary]) -> str | None:
+    """Return the album the files of a folder without an album tag take, as compared."""
+    return tracks[path].album_key if (path := folder_album_file(tracks)) else None
 
 
 def _main_artist(artists: tuple[str, ...]) -> str | None:

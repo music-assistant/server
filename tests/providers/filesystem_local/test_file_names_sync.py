@@ -151,8 +151,19 @@ async def test_names_without_a_number_need_no_read_of_their_folder(
     mass: MusicAssistant, library: Library
 ) -> None:
     """A file whose name holds no number is named without the other files of its folder."""
-    library.add("Singles/Queen - Bohemian Rhapsody.mp3", title="")
-    library.add("Singles/Mr. Brightside.mp3", artist="The Killers")
+    # with album and album artist tags, so neither the album nor its artist needs the folder
+    library.add(
+        "Singles/Queen - Bohemian Rhapsody.mp3",
+        title="",
+        album="A Night at the Opera",
+        albumartist="Queen",
+    )
+    library.add(
+        "Singles/Mr. Brightside.mp3",
+        artist="The Killers",
+        album="Hot Fuss",
+        albumartist="The Killers",
+    )
     provider = await _load_provider(mass, library)
 
     with patch.object(AlbumTracks, "_read_folder") as read_folder:

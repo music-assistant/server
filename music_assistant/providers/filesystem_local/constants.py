@@ -31,6 +31,9 @@ CONF_VARIOUS_ARTISTS_REREAD_DUE = "various_artists_reread_due"
 # name, so they get what the names of their folder say now?
 CONF_FILE_NAMES_REREAD_DUE = "file_names_reread_due"
 
+# Hidden conf: Read the files again that may take their album or artist from their folder now?
+CONF_FOLDER_NAMES_REREAD_DUE = "folder_names_reread_due"
+
 # Use a prefix: Authors/ narrators cannot be distinguished by their file path, like music artists.
 AUTHOR_ID_PREFIX: Final[str] = "author:"
 NARRATOR_ID_PREFIX: Final[str] = "narrator:"
