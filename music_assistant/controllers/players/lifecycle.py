@@ -866,6 +866,7 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         self._clear_sleep_timer(player)
         self._drop_power_state(player)
         self.mass.cancel_timer(f"player_update_state_{player_id}")
+        self.mass.cancel_timer(f"player_grouping_update_{player_id}")
         # once the player is gone its id can be a legacy id of another player, whose queue
         # this update must not reach
         self.mass.cancel_timer(f"queue_on_player_update_{player_id}")
