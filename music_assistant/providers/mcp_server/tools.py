@@ -224,6 +224,47 @@ async def get_recently_played(mass: MusicAssistant, limit: int = 20) -> dict[str
     return {"items": [_compact_item(item) for item in items]}
 
 
+@mcp_tool("get_play_history_events", Scope.LIBRARY_READ)
+async def get_play_history_events(
+    mass: MusicAssistant,
+    limit: int = 20,
+    offset: int = 0,
+    played_after_timestamp: int | None = None,
+) -> dict[str, Any]:
+    """
+    List completed plays with their event IDs and timestamps for the current user.
+
+    :param limit: The maximum number of items to return, at most 50.
+    :param offset: Number of matching plays to skip.
+    :param played_after_timestamp: Earliest play time in Unix seconds.
+    """
+    items = await mass.statistics.get_play_history_events(
+        limit=_clamp_limit(limit), offset=offset, played_after_timestamp=played_after_timestamp
+    )
+    return {"items": [item.to_dict() for item in items]}
+
+
+@mcp_tool("import_track_play", Scope.LIBRARY_WRITE)
+async def import_track_play(
+    mass: MusicAssistant, track_id: str, played_at: float, dry_run: bool = True
+) -> dict[str, str]:
+    """
+    Preview or import one historical play of a library track.
+
+    An exact track and timestamp match is reported as a possible duplicate. Other duplicates
+    cannot be detected automatically.
+
+    :param track_id: The library track ID.
+    :param played_at: The play time in Unix seconds.
+    :param dry_run: Preview without changing history; defaults to True.
+    """
+    return {
+        "status": await mass.statistics.import_track_play(
+            track_id=track_id, played_at=played_at, dry_run=dry_run
+        )
+    }
+
+
 @mcp_tool("get_favorites", Scope.LIBRARY_READ)
 async def get_favorites(
     mass: MusicAssistant, media_type: SearchMediaType = "any", limit: int = 50

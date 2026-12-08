@@ -137,6 +137,15 @@ def test_statistics_commands_are_read_only_library_queries() -> None:
     }
 
 
+def test_statistics_history_import_requires_write_capability() -> None:
+    """Importing history must not be available to read-only MCP clients."""
+    decision = resolve_command_policy("statistics/import_track_play", "library.write", profile=None)
+
+    assert decision.hard_denied is False
+    assert decision.required_capabilities == frozenset({str(Capability.EDIT_LIBRARY)})
+    assert decision.annotations["readOnlyHint"] is False
+
+
 def test_track_preview_is_hard_denied() -> None:
     """Provider preview URLs must not leave Music Assistant through MCP."""
     decision = resolve_command_policy("music/tracks/preview", "library.read", None)

@@ -1,5 +1,6 @@
 """Tests for statistics backed by completed play history."""
 
+import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -83,7 +84,7 @@ async def _insert_plays(mass: MusicAssistant, user: User, timestamps: tuple[str,
         )
 
 
-async def test_statistics_api_registration_is_unchanged(mass: MusicAssistant) -> None:
+async def test_statistics_api_registration(mass: MusicAssistant) -> None:
     """All statistics mixins retain their registered commands, parameters and scopes."""
     expected_parameters = {
         "statistics/top_items": ("media_type", "period", "limit", "timezone", "users", "all_users"),
@@ -100,6 +101,13 @@ async def test_statistics_api_registration_is_unchanged(mass: MusicAssistant) ->
         ),
         "statistics/decade_distribution": ("period", "limit", "timezone", "users", "all_users"),
         "statistics/play_history": ("limit", "media_types", "played_after_timestamp", "offset"),
+        "statistics/play_history_events": (
+            "limit",
+            "media_types",
+            "played_after_timestamp",
+            "offset",
+        ),
+        "statistics/import_track_play": ("track_id", "played_at", "dry_run"),
         "statistics/play_count": ("item_id", "provider", "media_type", "users", "all_users"),
     }
     commands = {
@@ -110,7 +118,86 @@ async def test_statistics_api_registration_is_unchanged(mass: MusicAssistant) ->
     assert commands.keys() == expected_parameters.keys()
     for command, handler in commands.items():
         assert tuple(handler.signature.parameters) == expected_parameters[command]
-        assert handler.required_scope == Scope.LIBRARY_READ
+        assert handler.required_scope == (
+            Scope.LIBRARY_WRITE if command == "statistics/import_track_play" else Scope.LIBRARY_READ
+        )
+
+
+async def test_history_events_include_timestamp_without_changing_existing_history(
+    mass: MusicAssistant,
+) -> None:
+    """Event history carries timestamps and IDs while the existing listing stays compatible."""
+    user = await mass.webserver.auth.create_user("history-events")
+    await _insert_plays(mass, user, ("2025-01-01T10:00:00", "2025-01-02T10:00:00"))
+
+    with _as_user(user):
+        events = await mass.statistics.get_play_history_events(limit=1)
+        old_history = await mass.statistics.get_play_history(limit=1)
+
+    assert len(events) == len(old_history) == 1
+    assert events[0].item_id == old_history[0].item_id
+    assert events[0].played_at == datetime(2025, 1, 2, 10, tzinfo=UTC).timestamp()
+    assert events[0].event_id > 0
+    assert "played_at" not in old_history[0].to_dict()
+
+
+async def test_import_history_preview_duplicates_and_user_isolation(mass: MusicAssistant) -> None:
+    """Import only an explicitly confirmed play, and recognize exact provider matches."""
+    user = await mass.webserver.auth.create_user("history-import")
+    other_user = await mass.webserver.auth.create_user("other-history-import")
+    artist = await mass.music.artists.add_item_to_library(
+        Artist(
+            item_id="0",
+            provider="library",
+            name="History Artist",
+            provider_mappings={_provider_mapping("history-artist")},
+        )
+    )
+    track = await mass.music.tracks.add_item_to_library(
+        Track(
+            item_id="0",
+            provider="library",
+            name="History Track",
+            duration=180,
+            provider_mappings={_provider_mapping("history-track")},
+            artists=UniqueList([artist]),
+        )
+    )
+    await mass.music.database.insert(
+        DB_TABLE_PLAY_HISTORY,
+        {
+            "item_id": "history-track",
+            "provider": "test-provider",
+            "media_type": MediaType.TRACK.value,
+            "userid": user.user_id,
+            "name": track.name,
+            "timestamp": 1_000.25,
+        },
+    )
+    with _as_user(user):
+        assert (
+            await mass.statistics.import_track_play(track.item_id, 1_000.25) == "possible_duplicate"
+        )
+        assert await mass.statistics.import_track_play(track.item_id, 1_000) == "would_import"
+        assert await mass.statistics.import_track_play(track.item_id, 2_000) == "would_import"
+        results = await asyncio.gather(
+            mass.statistics.import_track_play(track.item_id, 2_000, dry_run=False),
+            mass.statistics.import_track_play(track.item_id, 2_000, dry_run=False),
+        )
+        events = await mass.statistics.get_play_history_events()
+        ranking = await mass.statistics.get_top_items(MediaType.TRACK, period="all_time")
+        with pytest.raises(InvalidDataError):
+            await mass.statistics.import_track_play(track.item_id, 0, dry_run=False)
+        with pytest.raises(InvalidDataError):
+            await mass.statistics.import_track_play(track.item_id, float("nan"), dry_run=False)
+    with _as_user(other_user):
+        assert await mass.statistics.import_track_play(track.item_id, 2_000) == "would_import"
+
+    assert sorted(results) == ["imported", "possible_duplicate"]
+    assert [event.played_at for event in events] == [2_000, 1_000.25]
+    assert events[0].artists[0].item_id == artist.item_id
+    assert ranking[0].play_count == 2
+    assert not await mass.music.database.get_rows(DB_TABLE_MEDIA_PROGRESS, {"userid": user.user_id})
 
 
 async def test_top_items_counts_history_not_media_progress(mass: MusicAssistant) -> None:

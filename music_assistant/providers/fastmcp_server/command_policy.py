@@ -316,6 +316,7 @@ EXACT_POLICIES: dict[str, CommandDecision] = {
     **{command: _control(Capability.CONTROL_PLAYBACK) for command in _PLAYBACK_COMMANDS},
     **{command: _control(Capability.CONTROL_MEDIA) for command in _MEDIA_CONTROL_COMMANDS},
     **{command: _control(Capability.CONTROL_VOLUME) for command in _VOLUME_COMMANDS},
+    "statistics/import_track_play": _control(Capability.EDIT_LIBRARY),
     "music/radios/radio_tracks": CommandDecision(
         _READ_ANNOTATIONS,
         frozenset({str(Capability.QUERY_LIBRARY)}),
