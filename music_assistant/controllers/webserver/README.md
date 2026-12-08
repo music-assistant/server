@@ -233,8 +233,8 @@ Home Assistant without an External URL. The login token never travels in a URL o
 1. **Initiate OAuth**: Over its Remote Access connection the client calls
    `auth/authorization_url` with `redirect_target: "app"`, a PKCE `code_challenge` and
    `code_challenge_method: "S256"`. This is only allowed when the connection really comes from the
-   Remote Access gateway (it came from the gateway's connect address and its `webrtc_session_id`
-   is a live gateway session) and when the provider lists `supports_remote_app` in
+   Remote Access gateway (it is the connection the gateway opened for the live session that its
+   `webrtc_session_id` names) and when the provider lists `supports_remote_app` in
    `auth/providers`. For Home Assistant that is when it reports an external or Home Assistant
    Cloud URL, or the configured `hass` URL is public: the user's browser must reach it
 2. **Authorize in HA**: The callback is `https://app.music-assistant.io/auth/callback/` (no
@@ -488,11 +488,16 @@ webserver binds the player to the API connections of the same browser or app:
 1. While it forwards a Sendspin connection, the webserver keeps its own connection to the
    Sendspin server on record, together with what tells the API connections of that browser or
    app: the access token on `/sendspin`, the Home Assistant user and browser key over Ingress,
-   the session over remote access.
+   the session over remote access (its API connection is the one the gateway opened for it).
 2. The Sendspin provider reports every client that connects to its server, with the socket
    address it connected from.
-3. When that is the address a forwarded connection was dialed from, the player is bound to the
-   API connections on record for it.
+3. When that is the address a forwarded connection was dialed from, the player is kept on the
+   record of that connection and bound to the API connections of that browser or app.
+4. An API connection of that browser or app that signs in while the forwarded connection lasts
+   is bound to the player on that record. So a browser or app keeps its player when its API
+   connection reconnects, or when it opens another one, such as a second tab. Over remote access
+   the player stays with its session: a second tab is a session of its own, and a session ends
+   together with its API channel.
 
 The binding follows the connection a player came in over, so a client that connects to the
 Sendspin server directly is bound to nothing.

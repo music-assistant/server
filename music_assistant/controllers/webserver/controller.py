@@ -20,6 +20,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterator
 from concurrent import futures
 from contextlib import aclosing, contextmanager
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Final, cast
 from urllib.parse import urlparse
@@ -227,10 +228,10 @@ class WebserverController(CoreController):
         self.register_dynamic_route = self._server.register_dynamic_route
         self.unregister_dynamic_route = self._server.unregister_dynamic_route
         self.clients: set[WebsocketClientHandler] = set()
-        # For each Sendspin connection this webserver forwards, keyed on the socket address
-        # it was dialed from: the check for the API connections of the same browser or app
+        # The Sendspin connections this webserver forwards, keyed on the socket address
+        # each was dialed from
         self._forwarded_sendspin_connections: dict[
-            tuple[str, int], Callable[[WebsocketClientHandler], bool]
+            tuple[str, int], _ForwardedSendspinConnection
         ] = {}
         # the URL that the "auto" base_url setting resolves to, detected at setup
         self._auto_base_url: str = ""
@@ -681,7 +682,9 @@ class WebserverController(CoreController):
         """
         # the Sendspin server sees the connection come in from the address it was dialed from
         dialed_from = _socket_address(forwarded_ws.get_extra_info("sockname"))
-        self._forwarded_sendspin_connections[dialed_from] = is_own_api_connection
+        self._forwarded_sendspin_connections[dialed_from] = _ForwardedSendspinConnection(
+            is_own_api_connection
+        )
         try:
             yield
         finally:
@@ -701,21 +704,25 @@ class WebserverController(CoreController):
         """
         if connected_from is None:
             return
-        is_own_api_connection = self._forwarded_sendspin_connections.get(
-            _socket_address(connected_from)
-        )
-        if is_own_api_connection is None:
+        forwarded = self._forwarded_sendspin_connections.get(_socket_address(connected_from))
+        if forwarded is None:
             return
+        forwarded.player_id = player_id
         for client in list(self.clients):
-            if not is_own_api_connection(client):
-                continue
-            client.bind_sendspin_player(player_id)
-            user = client.authenticated_user
-            self.logger.debug(
-                "Set sendspin player %s for websocket client of user %s",
-                player_id,
-                user.username if user else "unknown",
-            )
+            if forwarded.is_own_api_connection(client):
+                client.bind_sendspin_player(player_id)
+
+    def bind_own_sendspin_player(self, client: WebsocketClientHandler) -> None:
+        """
+        Bind an API connection to the Sendspin player of the browser or app it belongs to.
+
+        Call this when the connection signs in, as its player may have connected before it.
+
+        :param client: The API connection that signed in.
+        """
+        for forwarded in self._forwarded_sendspin_connections.values():
+            if forwarded.player_id is not None and forwarded.is_own_api_connection(client):
+                client.bind_sendspin_player(forwarded.player_id)
 
     def create_preview_url(self, provider_instance_id_or_domain: str, item_id: str) -> str:
         """
@@ -1754,6 +1761,16 @@ def _url_origin(url: str) -> str:
     """
     parsed = urlparse(url)
     return f"{parsed.scheme}://{parsed.netloc}".lower()
+
+
+@dataclass
+class _ForwardedSendspinConnection:
+    """A Sendspin connection this webserver forwards for a browser or app player."""
+
+    # tells whether an API connection belongs to that browser or app
+    is_own_api_connection: Callable[[WebsocketClientHandler], bool]
+    # the player that connected over it
+    player_id: str | None = None
 
 
 def _socket_address(address: tuple[Any, ...]) -> tuple[str, int]:

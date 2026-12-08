@@ -1469,6 +1469,44 @@ async def test_sendspin_server_sees_a_bridged_channel_come_from_the_forwarded_ad
             await gateway._close_session("real-socket-session")
 
 
+async def test_only_the_api_connection_the_gateway_opened_is_the_gateway_connection(
+    cert_pems: tuple[str, str],
+) -> None:
+    """The API server tells the gateway's connection for a session from another that names it."""
+    connected: asyncio.Queue[tuple[str | None, tuple[Any, ...]]] = asyncio.Queue()
+
+    async def _api_server(request: web.Request) -> web.WebSocketResponse:
+        wsock = web.WebSocketResponse()
+        await wsock.prepare(request)
+        connected.put_nowait(
+            (request.query.get("webrtc_session_id"), wsock.get_extra_info("peername"))
+        )
+        async for _msg in wsock:
+            pass
+        return wsock
+
+    app = web.Application()
+    app.router.add_get("/ws", _api_server)
+    async with TestServer(app) as server, aiohttp.ClientSession() as http_session:
+        local_ws_url = str(server.make_url("/ws"))
+        manager = _create_remote_access_manager()
+        manager.gateway = gateway = _routing_gateway(cert_pems, http_session, local_ws_url)
+        session, pc = _register_routed_session(gateway, "real-socket-session")
+        pc.offer_channel(_FakeBidiChannel())
+        try:
+            gateway_connection = await asyncio.wait_for(connected.get(), 5)
+            await _wait_for(lambda: session.local_ws is not None)
+            async with http_session.ws_connect(
+                f"{local_ws_url}?webrtc_session_id=real-socket-session"
+            ):
+                naming_connection = await asyncio.wait_for(connected.get(), 5)
+
+                assert manager.is_gateway_connection(*gateway_connection) is True
+                assert manager.is_gateway_connection(*naming_connection) is False
+        finally:
+            await gateway._close_session("real-socket-session")
+
+
 async def test_sendspin_channel_dials_the_url_current_when_it_opens(
     cert_pems: tuple[str, str],
 ) -> None:
@@ -2934,26 +2972,58 @@ class TestRemoteAccessManagerLifecycle:
         assert manager.gateway is None
 
     @pytest.mark.parametrize(
-        ("session_id", "peer_address", "expected"),
+        ("session_id", "connected_from", "expected"),
         [
-            ("session-1", "127.0.0.1", True),
-            ("session-2", "127.0.0.1", False),
-            ("session-1", "192.168.1.50", False),
-            ("session-1", "not-an-address", False),
-            (None, "127.0.0.1", False),
+            ("session-1", ("127.0.0.1", 50001), True),
+            ("session-1", ("::1", 50001, 0, 0), False),
+            ("session-2", ("127.0.0.1", 50002), True),
+            ("session-2", ("127.0.0.1", 50001), False),
+            ("session-3", ("127.0.0.1", 50001), False),
+            ("session-4", ("127.0.0.1", 50001), False),
+            ("session-5", ("127.0.0.1", 50001), False),
+            ("session-1", ("192.168.1.50", 50001), False),
+            ("session-1", None, False),
+            (None, ("127.0.0.1", 50001), False),
         ],
-        ids=["gateway", "unknown_session", "other_host", "bad_address", "no_session"],
+        ids=[
+            "gateway",
+            "other_address_family",
+            "gateway_of_another_session",
+            "connection_of_another_session",
+            "connection_not_open",
+            "connection_closed",
+            "unknown_session",
+            "other_host",
+            "no_address",
+            "no_session",
+        ],
     )
     def test_gateway_connection_is_recognized(
-        self, session_id: str | None, peer_address: str, expected: bool
+        self, session_id: str | None, connected_from: tuple[Any, ...] | None, expected: bool
     ) -> None:
-        """Only a connection from the gateway's own address for a live session is the gateway's."""
+        """Only the connection the gateway opened for a live session is the gateway's."""
         manager = _create_remote_access_manager()
         manager.gateway = Mock(
-            local_ws_url="ws://127.0.0.1:8095/ws", sessions={"session-1": Mock()}
+            sessions={
+                "session-1": Mock(local_ws=_dialed_ws(("127.0.0.1", 50001))),
+                "session-2": Mock(local_ws=_dialed_ws(("127.0.0.1", 50002))),
+                "session-3": Mock(local_ws=None),
+                "session-4": Mock(local_ws=_dialed_ws(None)),
+            }
         )
 
-        assert manager.is_gateway_connection(session_id, peer_address) is expected
+        assert manager.is_gateway_connection(session_id, connected_from) is expected
+
+
+def _dialed_ws(dialed_from: tuple[Any, ...] | None) -> Mock:
+    """
+    Return a stub of a websocket connection dialed from the given socket address.
+
+    :param dialed_from: The local socket address of the connection, None once it is closed.
+    """
+    dialed_ws = Mock()
+    dialed_ws.get_extra_info.side_effect = {"sockname": dialed_from}.get
+    return dialed_ws
 
 
 def _gateway(cert_pems: tuple[str, str], **kwargs: Any) -> WebRTCGateway:
