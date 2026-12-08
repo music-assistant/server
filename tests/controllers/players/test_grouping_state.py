@@ -17,8 +17,9 @@ from music_assistant_models.media_items import AudioSource
 from music_assistant_models.media_items.provider_mapping import ProviderMapping
 
 from music_assistant.controllers.players import PlayerController
+from music_assistant.controllers.players.grouping_plan import ChangeKind, GroupChange
 from music_assistant.models.player import Player
-from tests.common import MockProtocol, MockProvider, attach_mock, mock_player_mass
+from tests.common import MockProtocol, MockProvider, attach_mock, mock_player_mass, scheduled_call
 
 MAC_1 = {IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"}
 MAC_2 = {IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:02"}
@@ -581,3 +582,27 @@ class TestExternalSourceTakeover:
         rig = TestCanGroupWithExternalSource._build_rig(server)
 
         assert not server.controller._is_ma_managed_source(rig["player"], "tv")
+
+    def test_member_of_native_leader_on_device_source_leaves_protocol(self) -> None:
+        """A member that follows its native leader onto a device source drops its protocol."""
+        server = _Server()
+        rig = self._playing_over_airplay(server)
+        player, leader = rig["player"], rig["native_peer"]
+        # the native leader plays its TV input and reports the player as its member
+        leader_native = leader.own_protocol
+        leader_native._attr_active_source = "tv"
+        leader_native._attr_playback_state = PlaybackState.PLAYING
+        leader_native._attr_group_members = ["sonos_456", "sonos_123"]
+        server.refresh(leader, player)
+        assert player.synced_to == leader.player_id
+        assert player.active_source == "tv"
+
+        server.controller._check_external_source_takeover(player)
+
+        assert player.active_output_protocol == "native"
+        server.mass.create_task.assert_called_once()
+        name, arguments = scheduled_call(server.mass.create_task.call_args.args[0])
+        assert name == "apply_group_change"
+        assert arguments["change"] == GroupChange(
+            kind=ChangeKind.LEAVE_PROTOCOL, target_id="airplay_sonos"
+        )

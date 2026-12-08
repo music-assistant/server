@@ -252,11 +252,9 @@ class PlayerController(
 
     @property
     def providers(self) -> list[PlayerProvider]:
-        """Return all loaded/running MusicProviders."""
+        """Return all loaded/running PlayerProviders."""
         return cast("list[PlayerProvider]", self.mass.get_providers(ProviderType.PLAYER))
 
     def __iter__(self) -> Iterator[Player]:
         """Iterate over all players."""
         return iter(self._players.values())
-
-    # Protocol linking methods are provided by ProtocolLinkingMixin (protocol_linking.py)

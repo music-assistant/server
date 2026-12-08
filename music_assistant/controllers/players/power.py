@@ -428,7 +428,9 @@ class PowerMixin(_PlayerControllerBase):
         """
         Handle player power on/off command.
 
-        Skips permission checks and locking (internal use only).
+        Checks no permissions and takes no lock itself (internal use only); the ungroup at
+        power off goes through cmd_ungroup, and powering on a player that is switched off at
+        its power control checks the current user's access to it.
 
         :param player_id: The player ID to power on/off.
         :param powered: True to power on, False to power off.

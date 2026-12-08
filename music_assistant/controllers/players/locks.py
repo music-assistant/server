@@ -43,7 +43,8 @@ class PlayerLocksMixin(_PlayerControllerBase):
         (call_later / create_task) correctly acquire a fresh lock.
 
         The body never runs without the lock: a command that cannot get it within
-        120s fails with ResourceBusyError, as the player is still busy with another.
+        PLAYER_LOCK_TIMEOUT seconds fails with ResourceBusyError, as the player is still
+        busy with another.
 
         Ordering rule: when a command needs both a group/leader lock and a member
         lock, it must take the group's first. The group players themselves lock their

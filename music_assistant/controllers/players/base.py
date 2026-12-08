@@ -101,9 +101,9 @@ class _PlayerControllerBase(CoreController):
         lookups - which must stay correct no matter which user's command happened
         to trigger it. Use :meth:`all_players` for anything presented to a user.
 
-        :param return_unavailable [bool]: Include unavailable players.
-        :param return_disabled [bool]: Include disabled players.
-        :param provider_filter [str]: Optional filter by the provider (instance) a player names.
+        :param return_unavailable: Include unavailable players.
+        :param return_disabled: Include disabled players.
+        :param provider_filter: Optional filter by the provider (instance) a player names.
         """
         for player in list(self._players.values()):
             if not (player.available or return_unavailable):
@@ -141,9 +141,9 @@ class _PlayerControllerBase(CoreController):
         Note that this applies user filters for players (for non admin users),
         which makes it unsuitable for internal logic - use :meth:`iter_players` there.
 
-        :param return_unavailable [bool]: Include unavailable players.
-        :param return_disabled [bool]: Include disabled players.
-        :param provider_filter [str]: Optional filter by the provider (instance) a player names.
+        :param return_unavailable: Include unavailable players.
+        :param return_disabled: Include disabled players.
+        :param provider_filter: Optional filter by the provider (instance) a player names.
 
         :return: List of Player objects.
         """
@@ -168,9 +168,9 @@ class _PlayerControllerBase(CoreController):
         """
         Return PlayerState for all players.
 
-        :param return_unavailable [bool]: Include unavailable players.
-        :param return_disabled [bool]: Include disabled players.
-        :param provider_filter [str]: Optional filter by the provider (instance) a player names.
+        :param return_unavailable: Include unavailable players.
+        :param return_disabled: Include disabled players.
+        :param provider_filter: Optional filter by the provider (instance) a player names.
 
         :return: List of PlayerState objects.
         """
@@ -191,8 +191,8 @@ class _PlayerControllerBase(CoreController):
         """
         Return Player by player_id.
 
-        :param player_id [str]: ID of the player, or one of its legacy ids.
-        :param raise_unavailable [bool]: Raise if player is unavailable.
+        :param player_id: ID of the player, or one of its legacy ids.
+        :param raise_unavailable: Raise if player is unavailable.
 
         :raises PlayerUnavailableError: If player is unavailable and raise_unavailable is True.
         :return: Player object or None.
@@ -267,7 +267,8 @@ class _PlayerControllerBase(CoreController):
         Return the player an id names: the one a protocol is attached to, or the player itself.
 
         For the ids protocols report, such as their group members: protocols of one
-        provider name each other by protocol id, a group names its members by player id.
+        provider name each other by protocol id, a ProtocolRole.VIRTUAL protocol (a group
+        player) names its members by player id.
 
         :param protocol_or_player_id: ID of an attached protocol or of a player, or one
             of the legacy ids of a player.
@@ -321,11 +322,11 @@ class _PlayerControllerBase(CoreController):
         """
         Return PlayerState by player_id.
 
-        :param player_id [str]: ID of the player.
-        :param raise_unavailable [bool]: Raise if player is unavailable.
+        :param player_id: ID of the player.
+        :param raise_unavailable: Raise if player is unavailable.
 
         :raises PlayerUnavailableError: If player is unavailable and raise_unavailable is True.
-        :return: Player object or None.
+        :return: The state of the player, or None when no player has the given id.
         """
         current_user = get_current_user()
         if current_user and not has_player_access(

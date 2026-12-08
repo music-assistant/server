@@ -496,8 +496,8 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
         """
         Handle SELECT SOURCE command on given player.
 
-        - player_id: player_id of the player to handle the command.
-        - source: The ID of the source that needs to be activated/selected.
+        :param player_id: player_id of the player to handle the command.
+        :param source: The ID of the source that needs to be activated/selected.
         """
         if source is None:
             source = player_id  # default to MA queue source
@@ -1116,14 +1116,9 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
         if self.mass.player_queues.get(source):
             player.set_active_mass_source(source)
             return
-        # Legacy compatibility: the old plugin-source API used the
-        # plugin's instance_id directly as the source string. The refactor
-        # moved plugin sources to first-class AudioSource MediaItems played
-        # via player_queues.play_media. Translate a legacy plugin-instance-id
-        # source into the new flow so old frontends, third-party scripts,
-        # and HA automations keep working — but only when the provider
-        # exposes EXACTLY ONE AudioSource (it was always a 1:1 mapping under
-        # the old API; multi-source providers have to use the explicit URI).
+        # A plugin's instance_id as the source plays its only AudioSource via
+        # player_queues.play_media, for clients, scripts and HA automations that
+        # name the plugin; a plugin with several AudioSources needs the source URI.
         if (legacy_prov := self.mass.get_provider(source)) and isinstance(
             legacy_prov, AudioSourceMixin
         ):

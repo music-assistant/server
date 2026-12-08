@@ -174,8 +174,9 @@ class GroupCommandsMixin(_PlayerControllerBase):
         Handle GROUP command for given player.
 
         Join/add the given player(id) to the given (leader) player/sync group.
-        If the target player itself is already synced to another player, this may fail.
-        If the player can not be synced with the given target player, this may fail.
+        A player that is synced to another player is released from it first. So is a synced
+        target player, unless it plays in a group player: that group player then takes the join.
+        If the player can not be grouped with the target player, it is left out with a warning.
 
         NOTE: This is a convenience helper for cmd_set_members.
 
@@ -183,9 +184,8 @@ class GroupCommandsMixin(_PlayerControllerBase):
         :param target_player: player_id of the syncgroup leader or group player.
 
         :raises UnsupportedFeaturedException: if the target player does not support grouping.
-        :raises PlayerCommandFailed: if the target player is already synced to another player.
         :raises PlayerUnavailableError: if the target player is not available.
-        :raises PlayerCommandFailed: if the player is already grouped to another player.
+        :raises PlayerCommandFailed: if the join moves a playing group to a protocol a member lacks.
         :raises InsufficientPermissions: if the user may not use the player or target player.
         """
         self.check_grouping_access(target_player, player_ids_to_add=[player_id])
@@ -211,6 +211,8 @@ class GroupCommandsMixin(_PlayerControllerBase):
         Handle UNGROUP command for given player.
 
         Remove the given player from any (sync)groups it currently is synced to.
+        On a group player, or a static member of the group player it plays in, this ends the
+        session of that group: the group player is powered off, or stopped without power control.
         If the player is not currently grouped to any other player,
         this will silently be ignored.
         """
