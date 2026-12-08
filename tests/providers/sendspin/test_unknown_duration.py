@@ -35,6 +35,7 @@ def _player(media_type: MediaType, duration: float) -> MagicMock:
     )
     player.mass.player_queues.get_item.return_value = None
     player._send_album_artwork = AsyncMock()
+    player._send_artist_artwork = AsyncMock()
     player._album_artist = AsyncMock(return_value=None)
     player._send_beat_schedule = AsyncMock()
     player._timeline_anchored = lambda metadata, *_args, **_kwargs: (metadata, None)

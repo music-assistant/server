@@ -66,6 +66,7 @@ def _player(queue: Any, *, playing: bool = True) -> Any:
     type(player)._published_held = SendspinPlayer._published_held
     player._repeat_shuffle.return_value = (MagicMock(), False)
     player._send_album_artwork = AsyncMock()
+    player._send_artist_artwork = AsyncMock()
     player._album_artist = AsyncMock(return_value=None)
     player._send_beat_schedule = AsyncMock()
     player._timeline_anchored = MagicMock(

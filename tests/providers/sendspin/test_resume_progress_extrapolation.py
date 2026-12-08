@@ -109,6 +109,7 @@ async def test_push_pairs_the_position_with_the_playing_state() -> None:
         player._player_playing = True
 
     player._send_album_artwork = AsyncMock(side_effect=resume_during_lookup)
+    player._send_artist_artwork = AsyncMock()
 
     await SendspinPlayer.send_current_media_metadata(player)
 
