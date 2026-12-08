@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, Mock, call, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 
 import pytest
 from music_assistant_models.enums import ImageType, MediaType, ProviderType
@@ -105,6 +106,9 @@ async def test_metadata_enrichment_backfills_personal_artwork(
     enrichment.config = Mock()
     enrichment.config.get_value.return_value = False
     enrichment.preferred_language = "en"  # type: ignore[misc]
+    enrichment._album_musicbrainz_lookup = MagicMock(  # type: ignore[method-assign]
+        return_value=nullcontext()
+    )
 
     with patch.object(mass, "get_provider", return_value=provider):
         if isinstance(item, Album):
