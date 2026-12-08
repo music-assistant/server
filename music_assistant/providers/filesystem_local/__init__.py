@@ -201,7 +201,6 @@ if TYPE_CHECKING:
     from music_assistant.helpers.playlists import PlaylistItem
     from music_assistant.mass import MusicAssistant
     from music_assistant.models import ProviderInstanceType
-    from music_assistant.providers.musicbrainz import MusicbrainzProvider
 
 
 isfile = wrap(os.path.isfile)
@@ -3084,6 +3083,29 @@ class LocalFileSystemProvider(MusicProvider):
                 paths.add(path)
         return frozenset(paths)
 
+    async def _folders_without_album(self) -> set[str]:
+        """Return the folders, other than the root, of this source's library tracks without album."""
+        assert self.mass.music.database
+        query = (
+            f"SELECT pm.provider_item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} pm "
+            "WHERE pm.media_type = 'track' AND pm.provider_instance = :instance_id "
+            f"AND NOT EXISTS (SELECT 1 FROM {DB_TABLE_ALBUM_TRACKS} album_tracks "
+            "WHERE album_tracks.track_id = pm.item_id AND album_tracks.album_id IN ("
+            f"SELECT item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+            "WHERE media_type = 'album' AND provider_instance = :instance_id))"
+        )
+        folders: set[str] = set()
+        for db_row in await self.mass.music.database.get_rows_from_query(
+            query, {"instance_id": self.instance_id}, limit=0
+        ):
+            await asyncio.sleep(0)
+            # the album of a CUE sheet's tracks comes from the sheet
+            if not parse_cue_track_id(item_id := db_row["provider_item_id"]) and (
+                folder := os.path.dirname(item_id)
+            ):
+                folders.add(folder)
+        return folders
+
     async def _prune_all_missing_local_refs(self) -> bool:
         """Drop the links and images of this source's albums and artists to missing files, once."""
         # run only once per source: every link and image costs a stat on possibly remote storage,
@@ -3406,6 +3428,11 @@ class LocalFileSystemProvider(MusicProvider):
         """Parse full track details from file tags (implementation, see :meth:`_parse_track`)."""
         # ruff: noqa: PLR0915
         fields = await self._album_tracks.track_fields(file_item, tags)
+        if not tags.album and (
+            release := await self._album_tracks.folder_release(file_item.relative_parent_path)
+        ):
+            # parsed as if the file carried the release in its tags
+            tags, fields = release.fill(file_item.filename, tags, fields)
         name, version = parse_title_and_version(fields.title or tags.title, tags.version)
         track = Track(
             item_id=file_item.relative_path,
@@ -3580,7 +3607,7 @@ class LocalFileSystemProvider(MusicProvider):
         if not mbids or len(parsed_names) == len(mbids):
             return _from_tags()
 
-        mb_provider = cast("MusicbrainzProvider | None", self.mass.get_provider("musicbrainz"))
+        mb_provider = self.mass.metadata.musicbrainz
         if mb_provider is None:
             self.logger.warning(
                 "%s count (%d) doesn't match MBID count (%d) and MusicBrainz "

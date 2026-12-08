@@ -214,6 +214,8 @@ CACHE_CATEGORY_PODCAST_EPISODES: Final[int] = 8
 CACHE_CATEGORY_METADATA_FILE: Final[int] = 9
 # what the tags of the audio files of a folder say about their album, per file and checksum
 CACHE_CATEGORY_TRACK_SUMMARIES: Final[int] = 10
+# the MusicBrainz release found (or not) for a folder of files without album tags, per folder
+CACHE_CATEGORY_FOLDER_RELEASES: Final[int] = 11
 
 # a registration is only ever refreshed by actually reading the file again, never on a timer,
 # so it must not expire under normal operation: an infrequently-touched item (an unchanged NFO
