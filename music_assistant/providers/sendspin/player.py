@@ -114,6 +114,7 @@ from music_assistant.models.player_protocol import (
     PlayerProtocol,
     playable_formats_for,
 )
+from music_assistant.models.player_state import POSITION_JUMP_THRESHOLD
 from music_assistant.models.setup_flow import FINISH_STEP_SILENT, AbortFlow, StepExpiredError
 from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 
@@ -2170,7 +2171,7 @@ class SendspinPlayer(SendspinBasePlayer):
             )
 
     def on_player_updated(self, player_id: str) -> None:
-        """Follow the controls and the repeat and shuffle state of the source this player plays."""
+        """Follow the controls, repeat, shuffle and position of the source this player plays."""
         if (
             self._content_takeover_pending
             or (player := self.player) is None
@@ -2179,6 +2180,24 @@ class SendspinPlayer(SendspinBasePlayer):
         ):
             return
         self._publish_source_controls()
+        # An external source can seek without restarting its stream. A queue item's
+        # position follows the flow stream's timeline instead.
+        if (
+            self.synced_to is None
+            and (media := self._player_media) is not None
+            and not media.queue_item_id
+            and (metadata_role := self._metadata_role) is not None
+            and (published_ms := metadata_role.track_progress) is not None
+        ):
+            position_ms = self._compute_track_progress_ms(media, is_playing=self._player_playing)
+            if duration := _known_duration(media):
+                position_ms = min(position_ms, round(duration * 1000))
+            if abs(position_ms - published_ms) > POSITION_JUMP_THRESHOLD * 1000:
+                self.mass.create_task(
+                    self.send_current_media_metadata(),
+                    task_id=f"sendspin_metadata_{self.protocol_id}",
+                    abort_existing=True,
+                )
 
     async def send_current_media_metadata(self) -> None:
         """Send the current media metadata to the sendspin group."""
