@@ -23,6 +23,7 @@ from music_assistant.constants import (
     CONF_ENCRYPTION_KEY_MIGRATED,
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
+    CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
     CONF_ONBOARD_DONE,
     CONF_SENDSPIN_ONE_OUTPUT_MIGRATED,
     CONF_SERVER_ID,
@@ -350,6 +351,8 @@ class ConfigController(
         self._data[CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED] = True
         # and no Local files tracks named by an earlier file name rule
         self._data[CONF_LOCAL_FILES_FILE_NAMES_MIGRATED] = True
+        # and no Local files tracks that may take their album or artist from their folder
+        self._data[CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED] = True
 
     async def _backup_before_player_split(self, loaded_filename: str) -> None:
         """

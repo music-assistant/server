@@ -633,6 +633,13 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                     self._unencrypted_clients.add(client_id)
                 else:
                     self._unencrypted_clients.discard(client_id)
+                connection = client.connection if client is not None else None
+                if connection is not None and not connection.is_server_initiated:
+                    # a browser or app player comes in through the webserver, which binds the
+                    # player to the API connections of that browser or app
+                    self.mass.webserver.bind_forwarded_sendspin_player(
+                        connection.websocket_connection.get_extra_info("peername"), client_id
+                    )
                 self._set_held_elsewhere(client_id, held=False)
                 # aiosendspin announces a client once while it keeps it, so a client whose
                 # player was removed meanwhile gets a new one here
@@ -2611,6 +2618,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             self._store_released_speakers()
         if client is None:
             return
+        client.assigned_multichannel_group_id = None
         if group_id is not None and not confirmed:
             self._send_group(client, None)
         await client.ungroup()

@@ -162,7 +162,7 @@ A client that only reaches the Music Assistant webserver, such as the web player
 | The same route behind Home Assistant Ingress | Music Assistant is opened from Home Assistant | Home Assistant signs the request in, so the client sends no token |
 | The `sendspin` data channel of a remote access session | The client connects over [remote access](../../controllers/webserver/README.md#remote-access-webrtc) | The user signed in on that session's API channel. A data channel opened before that sign-in is connected once it is done, and closed when it does not come within 10 seconds |
 
-A client adds `"client_id": "<web player id>"` to its auth message to announce its web player, which makes that player available to its own session. Over Ingress it also adds `"ingress_client_key"`, the same key it passes on its API connection.
+The player that connects over such a connection is made available to the API connections of the same browser or app: the ones signed in with the same access token, or the API channel of the same remote access session. Over Ingress, where the client sends no token, it tells which browser it is with `{"type": "auth", "ingress_client_key": "<key>"}` as its first message, the same key it passes on its API connection. [The webserver README](../../controllers/webserver/README.md#browser-and-app-players) describes how.
 
 The webserver forwards the connection with the roles its user may use. The `controller` role, which carries the playback commands, is left out for a user who may not control players (such as a guest). Such a player still plays and shows what is playing.
 
@@ -176,7 +176,7 @@ A browser connects through the webserver and signs in with its first message:
 const socket = new WebSocket("ws://192.168.1.100:8095/sendspin");
 
 socket.onopen = () => {
-  socket.send(JSON.stringify({ type: "auth", token: accessToken, client_id: playerId }));
+  socket.send(JSON.stringify({ type: "auth", token: accessToken }));
 };
 
 socket.onmessage = (event) => {
@@ -472,8 +472,8 @@ their channels in order.
   that is unavailable when the set takes its speakers joins once it reports available again. One
   that leaves by itself, as it is unavailable or went to a group of its own, comes back at the
   next playback session, or when it moves back into the group by itself; its switch finds that
-  group also while the set is alone in it. One that the group of another player takes (its
-  switch) is taken back at once.
+  group also while the set is alone in it. The switch of a speaker in its set moves the whole
+  set, and in the group of another player the set follows that player as a member.
 - One volume: a level set on the set goes to every speaker, and a level a speaker reports itself
   goes to the others. A speaker that reports back a level the set sent changes nothing.
 - A speaker can be added to a set (`players/add_multi_channel_speaker`) and removed from it

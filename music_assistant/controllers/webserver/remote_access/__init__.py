@@ -11,9 +11,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
-from ipaddress import ip_address
-from typing import TYPE_CHECKING, cast
-from urllib.parse import urlparse
+from typing import TYPE_CHECKING, Any, cast
 
 from awesomeversion import AwesomeVersion
 from mashumaro import DataClassDictMixin
@@ -27,6 +25,9 @@ from music_assistant.helpers.webrtc_certificate import (
 )
 
 if TYPE_CHECKING:
+    from contextlib import AbstractContextManager
+
+    from aiohttp import ClientWebSocketResponse
     from music_assistant_models.event import MassEvent
 
     from music_assistant.controllers.webserver import WebserverController
@@ -144,24 +145,23 @@ class RemoteAccessManager:
         return self._remote_id
 
     def is_gateway_connection(
-        self, webrtc_session_id: str | None, peer_address: str | None
+        self, webrtc_session_id: str | None, connected_from: tuple[Any, ...] | None
     ) -> bool:
         """
-        Return whether a websocket connection was opened by the gateway for a live session.
+        Return whether a websocket connection is the one the gateway opened for a live session.
 
         :param webrtc_session_id: The WebRTC session id the connection claims to belong to.
-        :param peer_address: The address the connection came from.
+        :param connected_from: The socket address the connection came from.
         """
-        if self.gateway is None or not webrtc_session_id or not peer_address:
+        if self.gateway is None or not webrtc_session_id or connected_from is None:
             return False
-        # the gateway dials the address of its local websocket URL, so its connections come
-        # from that address, and it registers a session before it opens its connection
-        connect_address = urlparse(self.gateway.local_ws_url).hostname
-        try:
-            is_connect_address = ip_address(peer_address) == ip_address(connect_address or "")
-        except ValueError:
+        session = self.gateway.sessions.get(webrtc_session_id)
+        if session is None or session.local_ws is None:
             return False
-        return is_connect_address and webrtc_session_id in self.gateway.sessions
+        # the gateway's own connection never leaves this host, so the server sees it come from
+        # the socket address the gateway dialed from (the first two fields: host and port)
+        dialed_from = session.local_ws.get_extra_info("sockname")
+        return dialed_from is not None and dialed_from[:2] == connected_from[:2]
 
     def _schedule_start(self) -> None:
         """Schedule a debounced gateway restart."""
@@ -243,8 +243,8 @@ class RemoteAccessManager:
             # Pass callback to get fresh ICE servers for each client connection
             # This ensures TURN credentials are always valid
             ice_servers_callback=self.get_ice_servers if ha_cloud_available else None,
-            # Pass callback to set sendspin player on websocket client
-            set_sendspin_player_callback=self.webserver.set_sendspin_player_for_webrtc_session,
+            # Pass callback to bind the player on a session's Sendspin channel to its API channel
+            sendspin_forwarding_callback=self._forwarded_sendspin_connection,
         )
 
         try:
@@ -265,6 +265,14 @@ class RemoteAccessManager:
         gateway = self.gateway
         await gateway.stop()
         self.gateway = None
+
+    def _forwarded_sendspin_connection(
+        self, session_id: str, forwarded_ws: ClientWebSocketResponse
+    ) -> AbstractContextManager[None]:
+        """Return what to hold while a session's Sendspin channel is forwarded over forwarded_ws."""
+        return self.webserver.forwarded_sendspin_connection(
+            forwarded_ws, lambda client: client.webrtc_session_id == session_id
+        )
 
     async def _on_providers_updated(self, event: MassEvent) -> None:
         """

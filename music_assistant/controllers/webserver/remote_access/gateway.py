@@ -98,7 +98,10 @@ class _BridgeTarget(NamedTuple):
     """The local WebSocket a data channel label is bridged to."""
 
     url: str
-    on_first_message: Callable[[WebRTCSession, str], None] | None = None
+    # returns what to hold for as long as a channel is connected to the given local WebSocket
+    while_connected: (
+        Callable[[aiohttp.ClientWebSocketResponse], contextlib.AbstractContextManager[None]] | None
+    ) = None
 
 
 @dataclass
@@ -135,7 +138,6 @@ class WebRTCSession:
     local_ws: aiohttp.ClientWebSocketResponse | None = None
     # Channels served by label (sendspin, live announcements, http proxy)
     channels: dict[str, _ServedChannel] = field(default_factory=dict)
-    sendspin_player_id: str | None = None  # Extracted from first sendspin auth message
     # Client message being reassembled from __chunk__ frames (one at a time, in order)
     chunk_group: _InboundChunkGroup | None = None
 
@@ -180,7 +182,10 @@ class WebRTCGateway:
         sendspin_url_callback: Callable[[str], Awaitable[str | None]] | None = None,
         ice_servers: list[dict[str, Any]] | None = None,
         ice_servers_callback: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None,
-        set_sendspin_player_callback: Callable[[str, str], None] | None = None,
+        sendspin_forwarding_callback: Callable[
+            [str, aiohttp.ClientWebSocketResponse], contextlib.AbstractContextManager[None]
+        ]
+        | None = None,
     ) -> None:
         """
         Initialize the WebRTC Gateway.
@@ -196,7 +201,8 @@ class WebRTCGateway:
             It may take a while to return, as it waits for the session to sign in.
         :param ice_servers: List of ICE server configurations (used at registration time).
         :param ice_servers_callback: Optional callback to fetch fresh ICE servers for each session.
-        :param set_sendspin_player_callback: Callback to set sendspin player for a session.
+        :param sendspin_forwarding_callback: Callback returning, for a session id and the
+            WebSocket its Sendspin channel is forwarded over, what to hold while it is.
         """
         self.http_session = http_session
         self.signaling_url = signaling_url
@@ -207,7 +213,7 @@ class WebRTCGateway:
         self._key_pem = key_pem
         self.logger = LOGGER
         self._ice_servers_callback = ice_servers_callback
-        self._set_sendspin_player_callback = set_sendspin_player_callback
+        self._sendspin_forwarding_callback = sendspin_forwarding_callback
 
         # Data channel label -> the handler that serves it. The bridged labels each name a
         # local WebSocket; the live announcement route sits on the same webserver as the
@@ -1008,11 +1014,14 @@ class WebRTCGateway:
         if sendspin_url is None:
             await self._close_channel(session, served)
             return
+        forwarding = self._sendspin_forwarding_callback
         await self._bridge_websocket(
             session,
             served,
             channel,
-            target=_BridgeTarget(sendspin_url, self._try_extract_sendspin_client_id),
+            target=_BridgeTarget(
+                sendspin_url, partial(forwarding, session.session_id) if forwarding else None
+            ),
         )
 
     async def _bridge_websocket(
@@ -1031,7 +1040,8 @@ class WebRTCGateway:
         try:
             # TLS verification would fail on the bind address and adds nothing to a dial
             # that never leaves this host (a no-op for the plain ws:// targets)
-            served.local_ws = await self.http_session.ws_connect(target.url, ssl=False)
+            local_ws = await self.http_session.ws_connect(target.url, ssl=False)
+            served.local_ws = local_ws
             self.logger.debug(
                 "%s channel connected for session %s", served.label, session.session_id
             )
@@ -1047,26 +1057,19 @@ class WebRTCGateway:
 
         # from_local runs as its own PC-owned pump; this task drives channel -> local
         session.pc.spawn_task(self._ws_bridge_from_local(session, served, channel))
-        await self._ws_bridge_to_local(session, served, channel, target)
+        with (
+            target.while_connected(local_ws) if target.while_connected else contextlib.nullcontext()
+        ):
+            await self._ws_bridge_to_local(session, served, channel)
         # channel -> local loop ended (remote channel closed): tear down only this bridge
         await self._close_channel(session, served)
 
     async def _ws_bridge_to_local(
-        self,
-        session: WebRTCSession,
-        served: _ServedChannel,
-        channel: DataChannel,
-        target: _BridgeTarget,
+        self, session: WebRTCSession, served: _ServedChannel, channel: DataChannel
     ) -> None:
         """Forward messages from a bridged data channel to its local WebSocket."""
-        first_message = True
         try:
             async for message in channel:
-                if first_message:
-                    first_message = False
-                    if target.on_first_message and isinstance(message, str):
-                        target.on_first_message(session, message)
-
                 local_ws = served.local_ws
                 if local_ws and not local_ws.closed:
                     if isinstance(message, bytes):
@@ -1197,27 +1200,6 @@ class WebRTCGateway:
             # a single failed send (e.g. an over-limit message) must not tear down the pump
             size = len(data.encode()) if isinstance(data, str) else len(data)
             self.logger.warning("Dropping %d-byte data channel message: %s", size, err)
-
-    def _try_extract_sendspin_client_id(self, session: WebRTCSession, message: str) -> None:
-        """Try to extract client_id from sendspin auth message and set on websocket client."""
-        try:
-            data = json.loads(message)
-            if data.get("type") != "auth":
-                return  # Not an auth message
-
-            # This is an auth message - extract client_id if present
-            if client_id := data.get("client_id"):
-                session.sendspin_player_id = client_id
-                self.logger.debug(
-                    "Extracted sendspin player %s for session %s",
-                    client_id,
-                    session.session_id,
-                )
-                # Use callback to set sendspin player on the websocket client
-                if self._set_sendspin_player_callback:
-                    self._set_sendspin_player_callback(session.session_id, client_id)
-        except json.JSONDecodeError, TypeError:
-            pass  # Not valid JSON, ignore
 
 
 class _BenignNativeNoiseFilter(logging.Filter):

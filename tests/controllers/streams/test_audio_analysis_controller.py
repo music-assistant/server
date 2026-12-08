@@ -893,7 +893,7 @@ async def test_provider_start_analysis_uses_media_type_for_version_gating() -> N
     streamdetails = MagicMock()
     streamdetails.item_id = "shared_id"
     streamdetails.provider = "test_prov"
-    streamdetails.media_type = MediaType.RADIO
+    streamdetails.media_type = MediaType.PODCAST_EPISODE
 
     accepted = await AudioAnalysisProvider.start_analysis(
         provider,
@@ -907,7 +907,7 @@ async def test_provider_start_analysis_uses_media_type_for_version_gating() -> N
         "shared_id",
         "test_prov",
         "test_domain",
-        media_type=MediaType.RADIO,
+        media_type=MediaType.PODCAST_EPISODE,
     )
 
 

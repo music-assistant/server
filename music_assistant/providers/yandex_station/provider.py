@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import ipaddress
 import logging
 from typing import TYPE_CHECKING, Any, cast
 
@@ -25,6 +24,7 @@ from ya_passport_auth.ma import (
     KeySpec,
 )
 
+from music_assistant.helpers.util import get_primary_ip_address_from_zeroconf
 from music_assistant.models.player_provider import PlayerProvider
 
 from .constants import (
@@ -39,7 +39,7 @@ from .constants import (
 )
 from .glagol import YandexGlagol
 from .player import YandexStationPlayer
-from .quasar import YandexQuasar
+from .quasar import YandexQuasar, select_preferred_ip
 from .session import YandexSession
 
 if TYPE_CHECKING:
@@ -271,7 +271,7 @@ class YandexStationProvider(PlayerProvider):
 
             device_id = properties.get("deviceId", "")
             platform = properties.get("platform", "")
-            host = str(ipaddress.ip_address(info.addresses[0]))
+            host = get_primary_ip_address_from_zeroconf(info) or select_preferred_ip(info.addresses)
             port = info.port or 0
 
             if not device_id or not port:

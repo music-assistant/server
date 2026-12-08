@@ -18,6 +18,7 @@ from music_assistant.constants import (
     CONF_EMBY_ALBUM_ARTISTS_HEAL_PENDING,
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
+    CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
     CONF_PLAYER_SPLIT_SESSION_ONLY,
     CONF_PLAYER_SPLIT_TREE,
     CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED,
@@ -45,6 +46,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_flow_mode_to_playback_method,
     _migrate_local_files_album_artist,
     _migrate_local_files_file_names,
+    _migrate_local_files_folder_names,
     _migrate_milkdrop_drop_color_tint,
     _migrate_nicovideo_drop_mail_login,
     _migrate_output_codec_to_playback_quality,
@@ -3288,6 +3290,48 @@ def test_migrate_local_files_file_names_tolerates_malformed_data() -> None:
         before = deepcopy(data)
         assert _migrate_local_files_file_names(data) is True
         assert data.pop(CONF_LOCAL_FILES_FILE_NAMES_MIGRATED) is True
+        assert data == before
+
+
+def test_migrate_local_files_folder_names() -> None:
+    """Every Local files source reads the files that may take their folder's album again, once."""
+    data: dict[str, Any] = {
+        "providers": {
+            "filesystem_local--default": {"domain": "filesystem_local", "values": {"other": 1}},
+            "filesystem_smb--share": {"domain": "filesystem_smb"},
+            "spotify--music": {"domain": "spotify", "values": {}},
+        }
+    }
+
+    assert _migrate_local_files_folder_names(data) is True
+
+    providers = data["providers"]
+    assert providers["filesystem_local--default"]["values"] == {
+        "other": 1,
+        "folder_names_reread_due": True,
+    }
+    assert providers["filesystem_smb--share"]["values"] == {"folder_names_reread_due": True}
+    assert providers["spotify--music"]["values"] == {}
+    assert data[CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED] is True
+
+    # done once: a source added or a re-read finished afterwards is left alone
+    providers["filesystem_local--default"]["values"]["folder_names_reread_due"] = False
+    before = deepcopy(data)
+    assert _migrate_local_files_folder_names(data) is False
+    assert data == before
+
+
+def test_migrate_local_files_folder_names_tolerates_malformed_data() -> None:
+    """Missing or malformed provider configs are left as they are, and the marker is claimed."""
+    cases: list[dict[str, Any]] = [
+        {},
+        {"providers": "broken"},
+        {"providers": {"x": None, "y": {"domain": "filesystem_local", "values": ["a"]}}},
+    ]
+    for data in cases:
+        before = deepcopy(data)
+        assert _migrate_local_files_folder_names(data) is True
+        assert data.pop(CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED) is True
         assert data == before
 
 

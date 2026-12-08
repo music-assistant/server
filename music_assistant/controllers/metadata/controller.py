@@ -734,7 +734,7 @@ class MetaDataController(
 
     async def _link_library_to_musicbrainz(self) -> None:
         """Identify a batch of library items on MusicBrainz and link them to the music providers."""
-        if (musicbrainz := self._musicbrainz_provider()) is None:
+        if (musicbrainz := self.musicbrainz) is None:
             update_current_task_progress_text("The MusicBrainz provider is not loaded")
             self.logger.debug(
                 "MusicBrainz link run skipped, the MusicBrainz provider is not loaded"
@@ -971,7 +971,7 @@ class MetaDataController(
         """Return whether an artist misses the links of a music provider loaded since its lookup."""
         if not self.link_providers_via_musicbrainz or self.mass.music.active_sync_tasks:
             return False
-        if (musicbrainz := self._musicbrainz_provider()) is None or musicbrainz.rate_limited:
+        if (musicbrainz := self.musicbrainz) is None or musicbrainz.rate_limited:
             return False
         # a provider the link run has not recorded yet is left to that run
         stored = self._stored_musicbrainz_linked_domains() or {}

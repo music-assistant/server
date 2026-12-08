@@ -1718,6 +1718,7 @@ class StreamsAudio:
         consumer_connected: Callable[[], bool] | None = None,
         seek_position_ms: int | None = None,
         read_ahead: ReadAhead | None = None,
+        continues_play_from_start: bool = False,
     ) -> AsyncGenerator[bytes]:
         """
         Get the (PCM) audio stream for a single queue item.
@@ -1743,6 +1744,8 @@ class StreamsAudio:
             exactly; takes the place of ``seek_position``.
         :param read_ahead: For a stream that is read ahead of its playback: holds back its
             reports to the provider until the reader starts that playback.
+        :param continues_play_from_start: Whether the stream continues a play of the item from
+            its start, whose audio up to the seek position its consumer had from elsewhere.
         """
         streamdetails = queue_item.streamdetails
         assert streamdetails
@@ -1770,7 +1773,9 @@ class StreamsAudio:
             # completed during a previous play is picked up here). A live analyzer run
             # may have already populated streamdetails.loudness in memory — don't clobber
             # that, and don't clobber a value set upstream by the music provider.
-            if streamdetails.loudness is None:
+            if streamdetails.loudness is None and not self._stored_loudness_is_estimate(
+                streamdetails
+            ):
                 if analysis := await self.mass.streams.audio_analysis.get_audio_analysis(
                     streamdetails.item_id,
                     streamdetails.provider,
@@ -1916,7 +1921,8 @@ class StreamsAudio:
                         )
                         if read_ahead is None:
                             start_reported = self._notify_provider_stream_started(
-                                streamdetails, from_item_start=seek_position_ms == 0
+                                streamdetails,
+                                from_item_start=seek_position_ms == 0 or continues_play_from_start,
                             )
                     # trigger pre-buffering of the next item well before end
                     # to ensure the raw PCM is ready when the next item needs to be streamed.
@@ -3847,6 +3853,20 @@ class StreamsAudio:
         if preference in OUTCOME_ONLY_NORMALIZATION_MODES:
             return DEFAULT_VOLUME_NORMALIZATION_MODE
         return preference
+
+    def _stored_loudness_is_estimate(self, streamdetails: StreamDetails) -> bool:
+        """
+        Return whether the stored loudness of an item is only the estimate its gain starts at.
+
+        That holds for a radio station under Automatic, which is measured again on every play.
+
+        :param streamdetails: The stream details of the item.
+        """
+        return (
+            streamdetails.media_type == MediaType.RADIO
+            and self._get_volume_normalization_preference(streamdetails)
+            == VolumeNormalizationMode.FALLBACK_DYNAMIC
+        )
 
     async def _get_stream_details(  # noqa: PLR0915
         self,

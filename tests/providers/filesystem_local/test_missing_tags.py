@@ -1,31 +1,38 @@
-"""Tests for the rule that picks the album artist of a file from the tracks of its album."""
+"""Tests for the rules that fill what the tags of a file leave out from its album and folder."""
 
 from __future__ import annotations
 
 import pytest
+from music_assistant_models.media_items import Artist, ItemMapping, ProviderMapping
 
+from music_assistant.constants import VARIOUS_ARTISTS_MBID, VARIOUS_ARTISTS_NAME
 from music_assistant.providers.filesystem_local.missing_tags import (
     TrackSummary,
+    artist_from_folder,
     choose_album_artist,
+    folder_album_file,
 )
 
 
-def _track(artist: str | None, number: int | None = None, folder: str = "Hits") -> TrackSummary:
+def _track(
+    artist: str | None, number: int | None = None, folder: str = "Hits", album: str | None = "Hits"
+) -> TrackSummary:
     """
-    Return the summary of a track of the album "Hits", without disc and album artist tags.
+    Return the summary of a track, without disc and album artist tags.
 
     :param artist: The main artist of the track.
     :param number: The track number.
     :param folder: The folder of the file.
+    :param album: The album the tags of the file name.
     """
     return TrackSummary(
-        album="Hits",
+        album=album,
         main_artist=artist,
         disc=None,
         track=number,
         compilation=False,
         has_album_artist=False,
-        has_title=True,
+        title="Track",
         folder=folder,
     )
 
@@ -87,3 +94,70 @@ def test_disc_folders_without_disc_tags_do_not_collide() -> None:
 
     assert choice.various_artists
     assert not choice.per_artist
+
+
+@pytest.mark.parametrize(
+    ("albums", "expected"),
+    [
+        # one file with an album tag is enough
+        ({"Hits/1.mp3": "Hits", "Hits/2.mp3": None}, "Hits/1.mp3"),
+        # albums are compared as step 1 compares them, the first file is taken
+        ({"Hits/2.mp3": "Greatest Hits", "Hits/1.mp3": "greatest  hits!"}, "Hits/1.mp3"),
+        # loose singles name no album, or each their own
+        ({"Singles/a.mp3": None, "Singles/b.mp3": None}, None),
+        ({"Singles/a.mp3": "A", "Singles/b.mp3": "B", "Singles/c.mp3": None}, None),
+        ({}, None),
+    ],
+)
+def test_the_album_all_tagged_files_of_a_folder_name(
+    albums: dict[str, str | None], expected: str | None
+) -> None:
+    """A file without an album tag takes the album all tagged files of its folder name."""
+    tracks = {path: _track("Queen", album=album) for path, album in albums.items()}
+
+    assert folder_album_file(tracks) == expected
+
+
+def _artist(name: str, folder: str | None, mbid: str | None = None) -> Artist:
+    """
+    Return an artist of a Local files source.
+
+    :param name: The name of the artist.
+    :param folder: The folder named after the artist, if any.
+    :param mbid: The MusicBrainz id of the artist.
+    """
+    artist = Artist(
+        item_id=folder or name,
+        provider="filesystem_local--music",
+        name=name,
+        provider_mappings={
+            ProviderMapping(
+                item_id=folder or name,
+                provider_domain="filesystem_local",
+                provider_instance="filesystem_local--music",
+                url=folder,
+            )
+        },
+    )
+    if mbid:
+        artist.mbid = mbid
+    return artist
+
+
+@pytest.mark.parametrize(
+    ("album_artists", "expected"),
+    [
+        ([_artist("Queen", "Queen")], "Queen"),
+        ([_artist("Queen", None)], None),
+        ([_artist("Queen", "Queen"), _artist("David Bowie", "David Bowie")], None),
+        ([_artist(VARIOUS_ARTISTS_NAME, VARIOUS_ARTISTS_NAME)], None),
+        ([_artist("VA", "VA", VARIOUS_ARTISTS_MBID)], None),
+        ([ItemMapping(item_id="Queen", provider="filesystem_local--music", name="Queen")], None),
+        ([], None),
+    ],
+)
+def test_a_file_without_artist_takes_an_album_artist_with_a_folder(
+    album_artists: list[Artist | ItemMapping], expected: str | None
+) -> None:
+    """The one album artist of an album is the artist of its files without one, with a folder."""
+    assert artist_from_folder(album_artists) == expected

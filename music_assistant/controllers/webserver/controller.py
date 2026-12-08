@@ -17,9 +17,10 @@ import os
 import secrets
 import socket
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from concurrent import futures
-from contextlib import aclosing
+from contextlib import aclosing, contextmanager
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Final, cast
 from urllib.parse import urlparse
@@ -118,6 +119,7 @@ from .websocket_client import WebsocketClientHandler
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from aiohttp import ClientWebSocketResponse
     from music_assistant_models.auth import User
     from music_assistant_models.config_entries import CoreConfig
 
@@ -226,6 +228,11 @@ class WebserverController(CoreController):
         self.register_dynamic_route = self._server.register_dynamic_route
         self.unregister_dynamic_route = self._server.unregister_dynamic_route
         self.clients: set[WebsocketClientHandler] = set()
+        # The Sendspin connections this webserver forwards, keyed on the socket address
+        # each was dialed from
+        self._forwarded_sendspin_connections: dict[
+            tuple[str, int], _ForwardedSendspinConnection
+        ] = {}
         # the URL that the "auto" base_url setting resolves to, detected at setup
         self._auto_base_url: str = ""
         # whether SSL is switched on in the config, resolved at setup
@@ -657,77 +664,65 @@ class WebserverController(CoreController):
             live_user.player_filter[:] = user.player_filter
             self.logger.debug("Updated a live session of %s", live_user.username)
 
-    def set_sendspin_player_for_token(self, token: str, player_id: str) -> None:
+    @contextmanager
+    def forwarded_sendspin_connection(
+        self,
+        forwarded_ws: ClientWebSocketResponse,
+        is_own_api_connection: Callable[[WebsocketClientHandler], bool],
+    ) -> Iterator[None]:
         """
-        Set the sendspin player_id on the websocket clients holding the given token.
+        Hold this while a browser or app player is forwarded to the internal Sendspin server.
 
-        This is called by the sendspin proxy when a client connects, allowing
-        the player controller to auto-whitelist the player for that session.
-        Party guests all share one guest account, so the token (one per guest
-        device) decides which sessions (all tabs of that browser) a web player
-        belongs to, not the user.
+        The player that connects over the forwarded connection is bound to the API connections
+        of the same browser or app, which gives their user access to that player without
+        modifying the user's player filter.
 
-        :param token: The access token the sendspin proxy authenticated with.
-        :param player_id: The sendspin player ID to set.
+        :param forwarded_ws: The webserver's own connection to the internal Sendspin server.
+        :param is_own_api_connection: Returns True for an API connection of that browser or app.
         """
-        for client in list(self.clients):
-            if not client.matches_token(token):
-                continue
-            client.bind_sendspin_player(player_id)
-            user = client.authenticated_user
-            self.logger.debug(
-                "Set sendspin player %s for websocket client of user %s",
-                player_id,
-                user.username if user else "unknown",
-            )
+        # the Sendspin server sees the connection come in from the address it was dialed from
+        dialed_from = _socket_address(forwarded_ws.get_extra_info("sockname"))
+        self._forwarded_sendspin_connections[dialed_from] = _ForwardedSendspinConnection(
+            is_own_api_connection
+        )
+        try:
+            yield
+        finally:
+            self._forwarded_sendspin_connections.pop(dialed_from, None)
 
-    def set_sendspin_player_for_ingress_client(
-        self, ha_user_id: str, client_key: str, player_id: str
+    def bind_forwarded_sendspin_player(
+        self, connected_from: tuple[Any, ...] | None, player_id: str
     ) -> None:
         """
-        Set the sendspin player_id on the Home Assistant Ingress websocket clients of a browser.
+        Bind a Sendspin player to the API connections of the browser or app it runs in.
 
-        The Ingress counterpart of set_sendspin_player_for_token: Ingress connections hold no
-        token, so the key a browser identifies itself with, together with the Home Assistant
-        user it is signed in as, decides which connections a web player belongs to.
+        The Sendspin provider calls this for every client that connects to its server. Only a
+        client that came in over a connection this webserver forwards is bound.
 
-        :param ha_user_id: Id of the Home Assistant user the browser is signed in as.
-        :param client_key: The key the browser identifies itself with.
-        :param player_id: The sendspin player ID to set.
+        :param connected_from: The socket address the client connected from, when known.
+        :param player_id: The id of the Sendspin player.
         """
+        if connected_from is None:
+            return
+        forwarded = self._forwarded_sendspin_connections.get(_socket_address(connected_from))
+        if forwarded is None:
+            return
+        forwarded.player_id = player_id
         for client in list(self.clients):
-            if not client.matches_ingress_client(ha_user_id, client_key):
-                continue
-            client.bind_sendspin_player(player_id)
-            user = client.authenticated_user
-            self.logger.debug(
-                "Set sendspin player %s for Ingress websocket client of user %s",
-                player_id,
-                user.username if user else "unknown",
-            )
-
-    def set_sendspin_player_for_webrtc_session(self, session_id: str, player_id: str) -> None:
-        """
-        Set the sendspin player_id on a websocket client for a WebRTC session.
-
-        This is called by the WebRTC gateway when it extracts the client_id from
-        the sendspin auth message, allowing auto-whitelisting of the player.
-
-        :param session_id: The WebRTC session ID.
-        :param player_id: The sendspin player ID to set.
-        """
-        for client in list(self.clients):
-            if client.webrtc_session_id == session_id:
+            if forwarded.is_own_api_connection(client):
                 client.bind_sendspin_player(player_id)
-                user = client.authenticated_user
-                username = user.username if user else "unauthenticated"
-                self.logger.debug(
-                    "Set sendspin player %s for WebRTC session %s (user: %s)",
-                    player_id,
-                    session_id,
-                    username,
-                )
-                return
+
+    def bind_own_sendspin_player(self, client: WebsocketClientHandler) -> None:
+        """
+        Bind an API connection to the Sendspin player of the browser or app it belongs to.
+
+        Call this when the connection signs in, as its player may have connected before it.
+
+        :param client: The API connection that signed in.
+        """
+        for forwarded in self._forwarded_sendspin_connections.values():
+            if forwarded.player_id is not None and forwarded.is_own_api_connection(client):
+                client.bind_sendspin_player(forwarded.player_id)
 
     def create_preview_url(self, provider_instance_id_or_domain: str, item_id: str) -> str:
         """
@@ -1766,6 +1761,21 @@ def _url_origin(url: str) -> str:
     """
     parsed = urlparse(url)
     return f"{parsed.scheme}://{parsed.netloc}".lower()
+
+
+@dataclass
+class _ForwardedSendspinConnection:
+    """A Sendspin connection this webserver forwards for a browser or app player."""
+
+    # tells whether an API connection belongs to that browser or app
+    is_own_api_connection: Callable[[WebsocketClientHandler], bool]
+    # the player that connected over it
+    player_id: str | None = None
+
+
+def _socket_address(address: tuple[Any, ...]) -> tuple[str, int]:
+    """Return the host and port of a socket address (an IPv6 address holds more than that)."""
+    return address[0], address[1]
 
 
 def _list_files(directory: Path) -> list[str]:

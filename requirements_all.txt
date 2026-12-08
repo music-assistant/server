@@ -14,7 +14,7 @@ aiojellyfin==0.14.1
 aiolibdatachannel @ git+https://github.com/music-assistant/aiolibdatachannel@feat/certpem-testdrive
 aiomusiccast==0.15.0
 aiosendspin[server]==13.0.0
-aioslimproto==3.6.12
+aioslimproto==3.6.13
 aiosonos==0.5.2
 aiosqlite==0.22.1
 aiosxm==0.3.1
@@ -107,7 +107,7 @@ xmltodict==1.0.4
 ya-dialogs-api==2.4.0
 ya-passport-auth[ma]==2.2.0
 yadisk==3.4.1
-yandex-music[async]==3.2.1
+yandex-music[async]==3.2.3
 yappi @ git+https://github.com/sumerc/yappi@d6593ea0bce0a13c65bd44511c3cee858b5985e8
 yoto-api==4.6.0
 ytmusicapi==1.12.3

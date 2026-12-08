@@ -1272,7 +1272,9 @@ class SendspinBasePlayer(PlayerProtocol):
                 try:
                     pin_values = await session.form(
                         self._pin_form_entries(provider, pin_session),
-                        step_id="enter_pin",
+                        step_id="enter_dynamic_pin"
+                        if pin_session.method is PairMethod.DYNAMIC_PAIRING_CODE
+                        else "enter_pin",
                         errors=errors,
                         expires_in=PAIR_PIN_ENTRY_TIMEOUT,
                     )

@@ -28,6 +28,7 @@ from music_assistant.constants import (
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED,
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
+    CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
     CONF_PLAYER_SPLIT_SESSION_ONLY,
     CONF_PLAYER_SPLIT_TREE,
     CONF_PROVIDERS,
@@ -74,6 +75,7 @@ async def test_migrate_leaves_valid_provider_configs_alone() -> None:
         CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED: True,
         CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED: True,
         CONF_LOCAL_FILES_FILE_NAMES_MIGRATED: True,
+        CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED: True,
     }
     assert await migrate(data) is False
     assert "filesystem_local--1" in data[CONF_PROVIDERS]

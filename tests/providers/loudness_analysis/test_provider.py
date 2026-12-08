@@ -667,6 +667,41 @@ async def test_stored_measurement_is_not_measured_again_from_the_middle(
 
 
 @pytest.mark.asyncio
+async def test_a_station_with_a_stored_measurement_is_measured_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A station is measured on every play; the new value is stored and reaches the play."""
+    controller, provider, set_analysis = _wire_playback_analysis(monkeypatch)
+    cast(
+        "AsyncMock", provider.mass.streams.audio_analysis.get_audio_analysis_version
+    ).return_value = provider.analysis_version
+    streamdetails = MagicMock()
+    streamdetails.media_type = MediaType.RADIO
+    streamdetails.uri = "test://radio/1"
+    streamdetails.item_id = "1"
+    streamdetails.provider = "test_provider"
+    streamdetails.duration = None
+    streamdetails.queue_id = "queue-1"
+    streamdetails.loudness = None
+    streamdetails.volume_normalization_mode = VolumeNormalizationMode.DYNAMIC
+    audio_buffer = AudioBuffer(PCM_FORMAT)
+    audio_buffer.max_size_seconds = MAX_DURATION_SECONDS + 10
+
+    await controller.start_analysis(audio_buffer, streamdetails)
+    for _ in range(MAX_DURATION_SECONDS):
+        await audio_buffer._put(b"\x00" * PCM_FORMAT.pcm_sample_size)
+    for _ in range(100):
+        if set_analysis.await_count:
+            break
+        await asyncio.sleep(0.01)
+    await audio_buffer.clear()
+
+    set_analysis.assert_awaited_once()
+    assert set_analysis.call_args.kwargs["media_type"] == MediaType.RADIO
+    assert streamdetails.loudness == -19.0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("session_end", "tag_written"), [("finalize", True), ("cancel", False)])
 async def test_replaygain_tag_waits_for_the_end_of_a_session_stored_at_the_cap(
     monkeypatch: pytest.MonkeyPatch, session_end: str, tag_written: bool
