@@ -2186,8 +2186,12 @@ class SyncGroupPlayer(PlayerProtocol):
                 continue
             if member := self.mass.players.get_player(member_id):
                 target = self._resolve_session_target(member, domain)
-                # one that lost its stream is left to its own return
-                if target and not target.rejoins_group(self._group_player.player_id):
+                # one that lost its stream is left to its own return, one that left stays out
+                if (
+                    target
+                    and not target.rejoins_group(self._group_player.player_id)
+                    and not target.left_group_by_itself
+                ):
                     protocol_ids.append(target.protocol_id)
         return protocol_ids
 
@@ -2350,10 +2354,10 @@ class SyncGroupPlayer(PlayerProtocol):
                 and member.synced_to is None
                 and member.active_group is None
             )
-            # its protocol in the session can bring it back by itself
+            # its protocol in the session can bring it back by itself, or it left by itself
             and not (
                 (target := self._resolve_session_target(member, domain))
-                and target.rejoins_group(group_player_id)
+                and (target.rejoins_group(group_player_id) or target.left_group_by_itself)
             )
         ]
 

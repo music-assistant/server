@@ -1685,6 +1685,39 @@ async def test_a_speaker_that_becomes_unavailable_is_away_until_the_next_playbac
     assert sendspin.speaker_output(LEFT) == (set_id, SpeakerChannel.FRONT_LEFT, False)
 
 
+async def test_a_speaker_that_is_unavailable_when_combined_is_taken_once_it_is_available(
+    mass: MusicAssistant,
+) -> None:
+    """A speaker that was unavailable when the set took it never left: it is taken on return."""
+    sendspin = _sendspin(mass)
+    await _add_speaker(sendspin, LEFT, "Kitchen left")
+    await _add_speaker(sendspin, RIGHT, "Kitchen right")
+    left_client = sendspin.server_api.get_client(LEFT)
+    assert left_client is not None
+    # it plays its line-in
+    await left_client.set_availability(False)
+    player = await mass.players.create_multi_channel_player(
+        "sendspin",
+        "Kitchen",
+        {
+            _player_id(sendspin, LEFT): SpeakerChannel.FRONT_LEFT,
+            _player_id(sendspin, RIGHT): SpeakerChannel.FRONT_RIGHT,
+        },
+    )
+    set_protocol = _set_of(sendspin, player)
+    await _wait_for(lambda: RIGHT in _group_client_ids(set_protocol))
+    assert LEFT not in _group_client_ids(set_protocol)
+
+    await left_client.handle_availability_change(True)
+
+    await _wait_for(lambda: LEFT in _group_client_ids(set_protocol))
+    assert sendspin.speaker_output(LEFT) == (
+        set_protocol.protocol_id,
+        SpeakerChannel.FRONT_LEFT,
+        False,
+    )
+
+
 async def test_a_speaker_that_another_group_takes_comes_back_to_its_set(
     mass: MusicAssistant,
 ) -> None:
