@@ -3127,7 +3127,11 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
 
     def _locked_index(self, queue_id: str) -> int | None:
         """Return the highest queue index that can no longer be moved or removed, if any."""
-        queue = self._queue_data[queue_id].queue
+        queue_data = self._queue_data[queue_id]
+        queue = queue_data.queue
+        if queue_data.transitioning:
+            # a start already holds the item it loads, before the queue moves onto it or plays
+            return self.committed_index(queue_id)
         if queue.ended:
             # a queue that played to its end holds nothing and starts over from its first item
             return None

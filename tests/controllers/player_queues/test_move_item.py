@@ -471,6 +471,66 @@ async def test_removing_the_playing_track_is_ignored_with_nothing_buffered(
     assert _order(ctrl) == TRACKS
 
 
+def _starting_controller() -> Any:
+    """Build a bare controller whose stopped queue "q1" is loading item 2 to start it."""
+    ctrl = _controller(state=PlaybackState.IDLE, current_index=1, index_in_buffer=2)
+    ctrl._queue_data["q1"].transitioning = True
+    return ctrl
+
+
+@pytest.mark.parametrize("command", ["move_item", "move_item_end"])
+async def test_moving_the_item_a_start_loads_is_refused(command: str) -> None:
+    """A start holds the item it loads, before the queue moves onto it."""
+    ctrl = _starting_controller()
+
+    with pytest.raises(IndexError):
+        getattr(ctrl, command)("q1", _item_id_at(ctrl, 2))
+
+    assert _order(ctrl) == TRACKS
+
+
+async def test_removing_the_item_a_start_loads_is_ignored() -> None:
+    """A start holds the item it loads, so removing it leaves the queue as it is."""
+    ctrl = _starting_controller()
+
+    ctrl.delete_item("q1", _item_id_at(ctrl, 2))
+
+    assert _order(ctrl) == TRACKS
+
+
+async def test_play_next_lands_behind_the_item_a_start_loads() -> None:
+    """While a start loads its item, "play next" goes right behind that item."""
+    ctrl = _starting_controller()
+
+    ctrl.move_item("q1", _item_id_at(ctrl, 4), pos_shift=0)
+
+    assert _order(ctrl) == ["t0", "t1", "t2", "t4", "t3"]
+
+
+async def test_clients_get_the_item_a_start_loads_as_locked() -> None:
+    """Clients see the item being started as locked while it loads."""
+    ctrl = _starting_controller()
+
+    PlayerQueuesController.signal_update(ctrl, "q1")
+
+    assert ctrl._queue_data["q1"].queue.last_locked_index == 2
+
+
+async def test_an_ended_queue_that_starts_over_keeps_its_items_locked() -> None:
+    """While an ended queue loads its first item, the items up to its parked one stay locked."""
+    ctrl = _ended_controller()
+    ctrl._queue_data["q1"].transitioning = True
+    ctrl._queue_data["q1"].queue.index_in_buffer = 0
+
+    with pytest.raises(IndexError):
+        ctrl.move_item_end("q1", _item_id_at(ctrl, 2))
+    ctrl.delete_item("q1", _item_id_at(ctrl, 2))
+    PlayerQueuesController.signal_update(ctrl, "q1")
+
+    assert _order(ctrl) == TRACKS
+    assert ctrl._queue_data["q1"].queue.last_locked_index == 4
+
+
 async def test_play_next_on_a_queue_without_a_current_item_puts_the_item_first() -> None:
     """A queue with no current item starts at the front, so that is where the item goes."""
     ctrl = _controller(state=PlaybackState.IDLE, index_in_buffer=None)
