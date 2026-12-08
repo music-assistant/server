@@ -80,6 +80,9 @@ MAX_REVERSE_URL_LOOKUPS = 3
 MAX_REF_ITEMS = 3
 MAX_BARCODE_DETAIL_FETCHES = 2
 MAX_NAME_SEARCH_DETAIL_FETCHES = 2
+# A track list search checks the likeliest edition of every album by the name first, so
+# this also bounds how many albums of one name it tells apart.
+MAX_TRACK_LIST_DETAIL_FETCHES = 4
 # MusicBrainz' per-request maximum. A release group with more editions than fit on one
 # page is not identified at all, and an artist's discography is browsed in pages of this
 # size, so the page is as large as it can be.
