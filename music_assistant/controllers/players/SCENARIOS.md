@@ -303,9 +303,9 @@ shown, exposed and not private, while attached, while away and after a restart.
 
 As in AWAY-4, the Bathroom player is on a smart plug that is switched off. A user speaks a live
 announcement to it from the app. The player is accepted, and once the clip is spoken it is
-announced on the player. The app is told that the clip played. When the announcement fails, such
-as for a player that can not be reached after its start-up time, the app is told why, never that
-the clip played.
+announced on the player, which switches the plug on and waits for the start-up time. The app is
+told that the clip played. When the player can not be reached after its start-up time, the app is
+told why, never that the clip played.
 
 - End-to-end: **possible with** a power control the lab can switch, which stops and starts the
   container of a virtual player, and a client that speaks a live announcement.
@@ -1771,9 +1771,9 @@ all three once Den has started up.
 ### GROUP-26 · A stop of the group calls off the start that waits
 
 The user plays Downstairs, which switches Den's plug on and waits. The user stops Downstairs,
-pauses it or powers it off, through the player or its queue. The play fails as unavailable and
-nothing starts, also not on Kitchen and Office. Den's plug stays on and Den keeps starting up:
-once it has started up, Den is idle and in no group.
+pauses it or powers it off, through the player or its queue; Downstairs itself still reads as
+off. The play fails as unavailable and nothing starts, also not on Kitchen and Office. Den's plug
+stays on and Den keeps starting up: once it has started up, Den is idle and in no group.
 
 - End-to-end: **possible with** a power control the lab can switch, which stops and starts the
   container of a virtual player.
@@ -1862,8 +1862,8 @@ switched on, is over. The plug is not switched a second time.
 ### GROUP-34 · An announcement to a group switches no member on
 
 Den's plug is switched off, and Downstairs is idle, plays or is paused on Kitchen and Office. An
-announcement to Downstairs is done without waiting for Den: Den's plug stays off and Den gets no
-command, also when Downstairs played before the clip. The same holds for an announcement to
+announcement to Downstairs plays on Kitchen and Office: Den's plug stays off and nothing waits
+for Den, also not when Downstairs plays on afterwards. The same holds for an announcement to
 Kitchen alone while Downstairs plays: Kitchen leaves Downstairs for the clip, and the restore
 that follows switches nothing on.
 
@@ -2694,7 +2694,7 @@ it played and is as slow to start.
 The Kitchen speaker plays the last track of its queue out, as one flow stream or track by
 track. The queue is taken for ended 5 s later, also when a stop arrives in those 5 s. A queue
 that was started from a dynamic playlist plays the track that playlist hands back instead. A
-sleep timer that stops the speaker at the end of the last track ends the queue too.
+sleep timer that stops the speaker at the end of the last track ends the queue at once.
 
 - End-to-end: **possible with** a check of the lab that lets a queue play out and reads it 6 s
   later.
@@ -2892,10 +2892,10 @@ examples a Spotify Connect session plays on the Kitchen speaker, which has no pa
 
 ### SOURCE-1 · A live source that pauses leaves its player paused
 
-Spotify is paused in its app. The speaker is silent at once, and clients see the player go from
-playing to paused, never idle in between, with the song and the source it had. A speaker that can
-stay connected while it waits is held instead of stopped. The Office speaker that plays along with
-Kitchen over AirPlay shows as paused as well, for as long as Kitchen does.
+Spotify is paused, in its app or on the Kitchen player. The speaker is silent at once, and clients
+see the player go from playing to paused, never idle in between, with the song and the source it
+had. A speaker that can stay connected while it waits is held instead of stopped. The Office speaker
+that plays along with Kitchen over AirPlay shows as paused as well, for as long as Kitchen does.
 
 - End-to-end: **possible with** a Spotify Connect session in the lab that can be paused.
 - Proven by:
@@ -2924,7 +2924,8 @@ before the speaker plays, the start is stopped and the player stays paused.
 ### SOURCE-3 · A paused live source goes idle at the pause timeout and can still be resumed
 
 Spotify stays paused on the Kitchen player. After the pause timeout of 30 s the player is idle, as
-it is after the pause of its queue. It keeps the source, and play still resumes Spotify.
+it is after the pause of its queue. It keeps the source and the song, and play still resumes
+Spotify.
 
 - End-to-end: **possible with** a Spotify Connect session in the lab that can be paused.
 - Proven by:
@@ -2934,8 +2935,7 @@ it is after the pause of its queue. It keeps the source, and play still resumes 
 
 Spotify is paused on the Kitchen player. The user stops the player, within the pause timeout or
 after it, Spotify itself ends the session, or it plays on on the Office player: the Kitchen player
-is idle, and after a stop or the move it is back on its own queue. A stop by the user also ends the
-session of Spotify.
+is idle and back on its own queue. A stop by the user also ends the session of Spotify.
 
 - End-to-end: **possible with** a Spotify Connect session in the lab that can be paused.
 - Proven by:
@@ -2947,7 +2947,7 @@ session of Spotify.
 
 Spotify is paused on the Kitchen player. Music played on its queue starts at once and takes the
 place of Spotify. An announcement plays without waiting for the player to go idle and leaves
-Spotify on it: the player is idle after the clip, still on Spotify. When the Kitchen player
+Spotify on it: the player is idle after the clip, and play resumes Spotify. When the Kitchen player
 joins the Office player and that plays, it plays along, also past the pause timeout. So does a
 speaker that plays something of its own by then.
 

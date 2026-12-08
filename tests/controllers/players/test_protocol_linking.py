@@ -680,7 +680,8 @@ async def test_protocol_only_player_keeps_its_id_when_its_device_returns_with_ot
     A device returns to its player by what is stored, whatever identifiers it reports then.
 
     API consumers (such as the Home Assistant integration) bind their entities to the id of
-    the player, so a device that comes back with other identifiers keeps that id.
+    the player, so a device that comes back with other identifiers keeps that id
+    (music-assistant/support#5888).
     """
     airplay = await scenario.add_provider("airplay")
     # at first only its address is known
@@ -935,7 +936,7 @@ async def test_receivers_of_one_domain_on_one_host_are_one_player_each(
     Receivers of one protocol on one host, sharing its IP address, stay a player each.
 
     Also across a restart, each keeps its own player, as three squeezelite instances on one
-    VM do.
+    VM do (https://github.com/music-assistant/support/issues/5266).
     """
     provider = await scenario.add_provider(domain)
     receivers = [

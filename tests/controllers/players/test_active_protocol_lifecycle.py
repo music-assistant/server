@@ -1,7 +1,7 @@
 """
 Tests for the active output protocol lifecycle in play/stop command handling.
 
-Among the rules pinned here:
+Covers two rules, both from support#5771:
 - a leftover ``active_output_protocol`` from a previous session must not be
   reused on a fresh playback start: protocol selection runs again, so a Sonos
   that left a sync group it played in over AirPlay plays natively again;
