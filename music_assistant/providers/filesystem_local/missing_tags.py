@@ -597,9 +597,18 @@ class AlbumTracks:
     async def _settle_release(self, folder: str) -> FolderRelease | None:
         """Return the release of a folder in a sync, asking MusicBrainz for a new question."""
         stored = await self._stored_outcome(folder)
+        if (stored is None or stored.question is None) and self._musicbrainz() is None:
+            # no answer to keep and nobody to ask, so the folder is not even read
+            return None
         question = await self._question(folder)
         fingerprint = question.fingerprint if question else NO_QUESTION
-        if stored is not None and stored.question == fingerprint:
+        # reading all files again asks again for a folder MusicBrainz had no release for
+        ask_again = self._provider._reread_all_files and question is not None
+        if (
+            stored is not None
+            and stored.question == fingerprint
+            and (stored.release is not None or not ask_again)
+        ):
             return stored.release
         release: FolderRelease | None = None
         if question:
@@ -616,6 +625,13 @@ class AlbumTracks:
                         err,
                     )
                 self._musicbrainz_failed = True
+                await self._unsettle(folder, stored)
+                return None
+            except Exception:
+                # recognising an album must never keep a file out of the library
+                self._provider.logger.exception(
+                    "Looking up the MusicBrainz release of %s failed", folder
+                )
                 await self._unsettle(folder, stored)
                 return None
             if release:

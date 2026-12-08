@@ -15,7 +15,10 @@ from music_assistant_models.errors import RetriesExhausted
 from music_assistant.constants import VARIOUS_ARTISTS_MBID
 from music_assistant.controllers.metadata.constants import CONF_ENABLE_ONLINE_METADATA
 from music_assistant.helpers.throttle_retry import RequestPriority, current_priority
-from music_assistant.providers.filesystem_local.constants import CACHE_CATEGORY_TRACK_SUMMARIES
+from music_assistant.providers.filesystem_local.constants import (
+    CACHE_CATEGORY_TRACK_SUMMARIES,
+    CONF_REREAD_ALL_FILES_DUE,
+)
 from music_assistant.providers.filesystem_local.helpers import album_from_folder_name
 from music_assistant.providers.filesystem_local.missing_tags import (
     TrackSummary,
@@ -576,6 +579,70 @@ async def test_a_folder_follows_its_outcome(
     # the outcome is kept: nothing is asked or read again
     assert await _sync(provider, library) == []
     assert release_by_tracks.await_count == 3
+
+
+async def test_reading_all_files_again_asks_again_for_a_folder_without_release(
+    mass: MusicAssistant, library: Library, release_by_tracks: AsyncMock
+) -> None:
+    """A folder MusicBrainz had no release for is only asked again when all files are read again."""
+    _add_jazz(library, artist="Queen")
+    provider = await _load_provider(mass, library)
+    await _sync(provider, library)
+    release_by_tracks.side_effect = _musicbrainz_knows(_release())
+    await _sync(provider, library)
+    assert await _albums(mass) == {}
+    release_by_tracks.assert_awaited_once()
+
+    mass.config.set_raw_provider_config_value(INSTANCE_ID, CONF_REREAD_ALL_FILES_DUE, True)
+    await _sync(provider, library)
+
+    assert await _albums(mass) == {"Jazz / Queen": sorted(JAZZ_TITLES)}
+    assert release_by_tracks.await_count == 2
+
+
+async def test_reading_all_files_again_keeps_a_release_musicbrainz_gave(
+    mass: MusicAssistant, library: Library, release_by_tracks: AsyncMock
+) -> None:
+    """A recognised folder keeps its album when all files are read again, whatever MusicBrainz."""
+    release_by_tracks.side_effect = _musicbrainz_knows(_release())
+    _add_jazz(library, artist="Queen")
+    provider = await _load_provider(mass, library)
+    await _sync(provider, library)
+    release_by_tracks.reset_mock(side_effect=True)
+    release_by_tracks.side_effect = RetriesExhausted("offline")
+
+    mass.config.set_raw_provider_config_value(INSTANCE_ID, CONF_REREAD_ALL_FILES_DUE, True)
+    assert len(await _sync(provider, library)) == len(JAZZ_TITLES)
+
+    assert await _albums(mass) == {"Jazz / Queen": sorted(JAZZ_TITLES)}
+    release_by_tracks.assert_not_awaited()
+
+
+async def test_a_lookup_that_breaks_keeps_the_files_in_the_library(
+    mass: MusicAssistant, library: Library, release_by_tracks: AsyncMock
+) -> None:
+    """An unexpected error of a lookup costs that folder its album only, until the next sync."""
+    release_by_tracks.side_effect = ValueError("unexpected")
+    _add_jazz(library, artist="Queen")
+    for title in NEWS_TITLES:
+        library.add(f"Queen/News of the World/{title}.mp3", title=title, artist="Queen")
+    provider = await _load_provider(mass, library)
+
+    await _sync(provider, library)
+
+    assert await _albums(mass) == {}
+    assert (await _track(mass, "Queen/Jazz/Mustapha.mp3"))["album"] is None
+    # the next folder is still asked
+    assert release_by_tracks.await_count == 2
+
+    release_by_tracks.side_effect = _musicbrainz_knows(
+        _release(), _release(NEWS_TITLES, title="News of the World")
+    )
+    await _sync(provider, library)
+    assert await _albums(mass) == {
+        "Jazz / Queen": sorted(JAZZ_TITLES),
+        "News of the World / Queen": sorted(NEWS_TITLES),
+    }
 
 
 async def test_online_metadata_off_asks_nothing(

@@ -704,7 +704,7 @@ class MusicbrainzProvider(MetadataProvider):
                 result["id"] = album_id
             try:
                 return MusicBrainzRelease.from_raw(result)
-            except MissingField as err:
+            except (MissingField, InvalidFieldValue) as err:
                 raise InvalidDataError from err
         msg = "Invalid MusicBrainz Album ID provided"
         raise InvalidDataError(msg)

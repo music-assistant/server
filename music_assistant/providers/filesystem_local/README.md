@@ -67,9 +67,9 @@ track for a file without them. Titles and track artists stay as the files give t
 album parsing does the rest, so all files of the folder land on the same album.
 
 The outcome of a folder, a release or none, is stored with a fingerprint of the question (the
-search keys and the track of every file). It holds until the question changes or "read all files
-again" runs; MusicBrainz is only asked during a sync, at low priority, when the MusicBrainz provider
-is loaded and online metadata is enabled. A sync asks again for a folder whose question changed:
+search keys and the track of every file). It holds until the question changes; a folder without a
+release is also asked again when "read all files again" runs. MusicBrainz is only asked during a
+sync, at low priority, when the MusicBrainz provider is loaded and online metadata is enabled. A sync asks again for a folder whose question changed:
 one with a file it reads without an album tag, one a file went from, a matched one a file came
 to, and, after its walk, the folders of library tracks without an album that have no current
 outcome, which is how an existing library is recognised.

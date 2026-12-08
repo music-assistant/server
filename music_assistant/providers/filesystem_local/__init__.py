@@ -128,7 +128,6 @@ from .constants import (
     CACHE_CATEGORY_ARTIST_INFO,
     CACHE_CATEGORY_AUDIOBOOK_CHAPTERS,
     CACHE_CATEGORY_FOLDER_IMAGES,
-    CACHE_CATEGORY_FOLDER_RELEASES,
     CACHE_CATEGORY_METADATA_FILE,
     CACHE_CATEGORY_PODCAST_EPISODES,
     CACHE_CATEGORY_PODCAST_METADATA,
@@ -843,11 +842,6 @@ class LocalFileSystemProvider(MusicProvider):
                     )
 
             if self.media_content_type == "music":
-                if self._reread_all_files:
-                    # every folder is asked again, also the ones MusicBrainz had no release for
-                    await self.cache.delete(
-                        key=None, category=CACHE_CATEGORY_FOLDER_RELEASES, provider=self.instance_id
-                    )
                 self._album_tracks.start_sync(
                     {
                         item.relative_path
