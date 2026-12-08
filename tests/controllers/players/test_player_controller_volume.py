@@ -175,6 +175,12 @@ def mock_mass() -> Iterator[MagicMock]:
             target.close()
 
 
+@pytest.fixture(autouse=True)
+def _frozen_volume_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stop the clock of the volume commands, so a slow runner can't age out the level last set."""
+    monkeypatch.setattr(players_volume, "time", SimpleNamespace(monotonic=lambda: 1_000.0))
+
+
 @pytest.fixture
 def controller(mock_mass: MagicMock) -> PlayerController:
     """Create a PlayerController instance."""
