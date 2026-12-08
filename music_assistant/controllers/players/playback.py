@@ -770,7 +770,8 @@ class PlaybackMixin(_PlayerControllerBase):
         player = self._get_player_with_redirect(player_id)
         source = source or player.active_source
         media = media or player.current_media
-        await self._power_on_for_playback(player)
+        # skip auto-play since we're about to start playback
+        await self._power_on_for_playback(player, skip_auto_play=True)
         # Redirect to queue controller if it is active
         if active_queue := self.mass.player_queues.get(source or player_id):
             await self.mass.player_queues.resume(active_queue.queue_id)

@@ -4495,6 +4495,30 @@ class TestSelectSourcePowerOn:
         mock_mass.player_queues.resume.assert_not_awaited()
 
 
+class TestResumePowerOn:
+    """A resume powers a switched-off player on first."""
+
+    async def test_switched_off_player_resumes_its_queue_once(self, mock_mass: MagicMock) -> None:
+        """The resume starts the queue, without auto play starting it on top."""
+        mock_mass.config.get_player_value = MagicMock(
+            side_effect=_player_config_stub({CONF_POWER_CONTROL: PLAYER_CONTROL_FAKE})
+        )
+        mock_mass.cache.set = AsyncMock()
+        mock_mass.player_queues.get = MagicMock(return_value=MagicMock(queue_id="player_1"))
+        mock_mass.player_queues.resume = AsyncMock()
+        controller = _controller(mock_mass)
+        provider = MockProvider("test_provider", instance_id="test", mass=mock_mass)
+        player, _protocol = _attach(provider, "player_1", "Player 1")
+        _set_config_value(player, CONF_AUTO_PLAY, True)
+        player.refresh_state(signal_event=False)
+        assert player.powered is False
+
+        await controller.cmd_resume("player_1")
+
+        assert player.extra_data[ATTR_FAKE_POWER] is True
+        mock_mass.player_queues.resume.assert_awaited_once_with("player_1")
+
+
 class TestCurrentMediaTimeUpdates:
     """Playback-position anchor semantics of timing-only state updates."""
 
