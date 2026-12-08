@@ -13,10 +13,14 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from music_assistant_models.config_entries import PlayerConfig
 from music_assistant_models.enums import (
     ContentType,
     MediaType,
     PlaybackState,
+    PlayerFeature,
+    PlayerType,
+    ProtocolRole,
     ProviderFeature,
     ProviderType,
     RepeatMode,
@@ -34,9 +38,11 @@ from music_assistant_models.errors import (
     UnsupportedFeaturedException,
 )
 from music_assistant_models.media_items import AudioFormat, AudioSource
+from music_assistant_models.player import DeviceInfo
 from music_assistant_models.streamdetails import StreamDetails
 from ya_passport_auth import SecretStr
 
+from music_assistant.controllers.players.controller import PlayerController
 from music_assistant.controllers.streams.constants import STREAM_SLOT_PLAYBACK_WAIT_TIMEOUT
 from music_assistant.helpers.throttle_retry import (
     RequestPriority,
@@ -44,6 +50,12 @@ from music_assistant.helpers.throttle_retry import (
 )
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
+from music_assistant.models.player import Player
+from music_assistant.models.player_protocol import (
+    PlayableFormat,
+    PlayerProtocol,
+    playable_formats_for,
+)
 from music_assistant.providers.yandex_ynison.constants import (
     CONF_ALLOW_PLAYER_SWITCH,
     CONF_DEVICE_ID,
@@ -71,6 +83,156 @@ from music_assistant.providers.yandex_ynison.ynison_client import (
     YnisonState,
     make_version_block,
 )
+
+try:
+    from tests.common import MockProtocol, MockProvider, attach_mock, mock_player_mass
+except ImportError:
+    # Standalone provider repository fallback when music-assistant/server's tests.common
+    # is not installed. Wires real Player / PlayerProtocol / PlayerController lookups.
+
+    def mock_player_mass() -> MagicMock:
+        """Return a mocked MusicAssistant whose players controller does real lookups."""
+        mass = MagicMock()
+        mass.closing = False
+        config = mass.config
+        config.get = MagicMock(side_effect=lambda _key, default=None: default)
+        config.get_player_value = MagicMock(
+            side_effect=lambda _player_id, _key, default=None: default
+        )
+        config.get_protocol_value = MagicMock(
+            side_effect=lambda _protocol_id, _key, default=None: default
+        )
+        config.get_protocol_record = MagicMock(return_value=None)
+        config.get_protocol_ids_of_player = MagicMock(return_value=[])
+        config.get_primary_protocol_id = MagicMock(return_value=None)
+        mass.player_queues.get = MagicMock(return_value=None)
+
+        players = MagicMock()
+        players.mass = mass
+        players._players = {}
+        players._protocols = {}
+        players._legacy_ids = {}
+        for lookup in (
+            "get_player",
+            "resolve_player_id",
+            "get_protocol",
+            "get_player_by_protocol",
+            "get_player_or_protocol_player",
+            "get_output_protocol",
+            "iter_players",
+            "iter_protocols",
+        ):
+            setattr(players, lookup, MethodType(getattr(PlayerController, lookup), players))
+        players.get_audio_source_session = MagicMock(return_value=None)
+        players.is_live_audio_source = MagicMock(return_value=False)
+        players.get_player_control = MagicMock(return_value=None)
+        players.player_controls = MagicMock(return_value=[])
+        mass.players = players
+        return mass
+
+    class MockProvider:  # type: ignore[no-redef]
+        """Minimal mock player provider for standalone tests."""
+
+        def __init__(
+            self,
+            domain: str,
+            instance_id: str = "test_instance",
+            mass: MagicMock | None = None,
+        ) -> None:
+            """Initialize the mock provider."""
+            self.domain = domain
+            self.instance_id = instance_id
+            self.name = f"Mock {domain.title()}"
+            self.manifest = MagicMock()
+            self.manifest.name = f"Mock {domain} Provider"
+            self.mass = mass or MagicMock()
+            self.logger = MagicMock()
+            self.unloading = False
+            self.type = ProviderType.PLAYER
+            self.available = True
+            self.supported_features: set[ProviderFeature] = set()
+
+    class MockProtocol(PlayerProtocol):  # type: ignore[no-redef]
+        """Minimal mock protocol for standalone tests."""
+
+        declared_sample_rates: list[tuple[int, int]] | None = None
+
+        def __init__(
+            self,
+            provider: MockProvider,
+            protocol_id: str,
+            name: str,
+            role: ProtocolRole = ProtocolRole.NATIVE,
+        ) -> None:
+            """Initialize the mock protocol."""
+            if isinstance(provider.mass.config, MagicMock):
+                provider.mass.config.get_base_protocol_config.return_value = PlayerConfig(
+                    values={},
+                    provider=provider.instance_id,
+                    player_id=protocol_id,
+                    default_name=name,
+                )
+            super().__init__(provider, protocol_id)  # type: ignore[arg-type]
+            self._attr_name = name
+            self._attr_role = role
+            self._attr_type = PlayerType.PLAYER
+            self._attr_available = True
+            self._attr_powered = True
+            self._attr_supported_features = {PlayerFeature.VOLUME_SET}
+            self._attr_device_info = DeviceInfo(
+                model="Test Model",
+                manufacturer="Test Manufacturer",
+            )
+
+        @property
+        def playable_formats(self) -> list[PlayableFormat]:
+            """Return WAV, FLAC and MP3 in the declared sample rates, else the default formats."""
+            if self.declared_sample_rates is None:
+                return super().playable_formats
+            return playable_formats_for(
+                (ContentType.WAV, ContentType.FLAC, ContentType.MP3),
+                self.declared_sample_rates,
+            )
+
+        @property
+        def declares_supported_sample_rates(self) -> bool:
+            """Return whether the test declared the sample rates of the protocol."""
+            return self.declared_sample_rates is not None
+
+        async def stop(self) -> None:
+            """Stop playback - required abstract method."""
+
+    def attach_mock(
+        provider: MockProvider,
+        protocol_id: str,
+        name: str | None = None,
+        *,
+        role: ProtocolRole = ProtocolRole.NATIVE,
+        player: Player | None = None,
+        player_id: str | None = None,
+    ) -> tuple[Player, MockProtocol]:
+        """Return a real Player and MockProtocol wired into provider.mass.players."""
+        controller = provider.mass.players
+        protocol = MockProtocol(provider, protocol_id, name or protocol_id, role)
+        if player is None:
+            player_id = player_id or f"pl_{protocol_id}"
+            player = Player(
+                provider.mass,
+                player_id,
+                PlayerConfig(
+                    values={},
+                    provider=provider.instance_id,
+                    player_id=player_id,
+                    default_name=name or protocol_id,
+                    player_type=PlayerType.PLAYER,
+                ),
+            )
+            controller._players[player_id] = player
+            player.set_initialized()
+        controller._protocols[protocol_id] = protocol
+        player.add_protocol(protocol, role)
+        protocol.set_player(player)
+        return player, protocol
 
 
 def _arm_play_media_recorder(provider: YandexYnisonProvider) -> list[tuple[str, str]]:
@@ -2400,13 +2562,16 @@ class TestPlayerRateSnap:
         )
 
     @staticmethod
-    def _link_player(provider: YandexYnisonProvider, rates: list[tuple[int, int]]) -> MagicMock:
-        player = MagicMock()
-        protocol = MagicMock()
-        protocol.get_supported_sample_rates = MagicMock(return_value=rates)
-        player.resolve_output_protocol = MagicMock(return_value=protocol)
+    def _link_player(provider: YandexYnisonProvider, rates: list[tuple[int, int]]) -> MockProtocol:
+        """Make p1 the target player, rendered by a protocol that supports the given rates."""
+        registry = mock_player_mass()
+        player, protocol = attach_mock(
+            MockProvider("airplay", mass=registry), "ap_1", player_id="p1"
+        )
+        protocol.declared_sample_rates = rates
+        player.update_state()
         provider._playback.consumer_player_id = "p1"
-        provider.mass.players.get_player = MagicMock(return_value=player)  # type: ignore[attr-defined]
+        provider.mass.players.get_player = registry.players.get_player  # type: ignore[method-assign]
         return protocol
 
     async def test_hi_res_rate_snapped_down_to_supported(self) -> None:
@@ -2432,6 +2597,23 @@ class TestPlayerRateSnap:
         provider._update_normalized_format(hint=self._hint(48000))
         assert provider._normalized_format.sample_rate == 48000
 
+    async def test_rate_follows_the_protocol_that_renders_the_player(self) -> None:
+        """The rates of the active output protocol apply, not those of the native one."""
+        provider = _make_provider()
+        native = self._link_player(provider, [(44100, 16)])
+        player = native.player
+        assert player is not None
+        _output_player, airplay = attach_mock(
+            MockProvider("airplay", mass=cast("MagicMock", native.mass)),
+            "ap_2",
+            player=player,
+            role=ProtocolRole.AUDIO,
+        )
+        airplay.declared_sample_rates = [(44100, 16), (48000, 24)]
+        player._active_output_protocol = "ap_2"
+        provider._update_normalized_format(hint=self._hint(96000))
+        assert provider._normalized_format.sample_rate == 48000
+
     async def test_no_resolvable_player_keeps_hint_rate(self) -> None:
         """With no target player the hint rate survives and nothing raises (AC10)."""
         provider = _make_provider()
@@ -2451,7 +2633,11 @@ class TestPlayerRateSnap:
         """A defective player capability implementation cannot select guessed PCM."""
         provider = _make_provider()
         protocol = self._link_player(provider, [])
-        protocol.get_supported_sample_rates.side_effect = ValueError("invalid capabilities")
+        _stub_attr(
+            protocol,
+            "get_supported_sample_rates",
+            MagicMock(side_effect=ValueError("invalid capabilities")),
+        )
 
         with pytest.raises(ValueError, match="invalid capabilities"):
             provider._update_normalized_format(hint=self._hint(96000))
@@ -2460,7 +2646,9 @@ class TestPlayerRateSnap:
         """An internal capability error must not be hidden by rate fallback."""
         provider = _make_provider()
         protocol = self._link_player(provider, [])
-        protocol.get_supported_sample_rates.side_effect = RuntimeError("bug")
+        _stub_attr(
+            protocol, "get_supported_sample_rates", MagicMock(side_effect=RuntimeError("bug"))
+        )
 
         with pytest.raises(RuntimeError, match="bug"):
             provider._update_normalized_format(hint=self._hint(96000))
