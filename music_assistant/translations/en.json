@@ -2690,6 +2690,7 @@
   "provider.podcastfeed.config_entries.username.description": "Only needed for a feed that asks for a login.",
   "provider.podcastfeed.config_entries.username.label": "Username",
   "provider.podcastfeed.errors.login_in_feed_url": "Enter the username and password in their own fields, not in the feed URL.",
+  "provider.podcastfeed.errors.login_in_feed_url_and_fields": "This feed URL already holds a login. Leave the username and password fields empty.",
   "provider.podcastfeed.errors.username_has_colon": "The username cannot contain a colon.",
   "provider.podcastfeed.manifest.description": "Subscribe to and play any podcast via its RSS feed.",
   "provider.podcastfeed.media.folder.rss_podcasts.name": "RSS Podcasts",

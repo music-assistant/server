@@ -14,7 +14,7 @@ from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING, Any
 
 import podcastparser
-from aiohttp import encode_basic_auth
+from aiohttp import BasicAuth, encode_basic_auth
 from aiohttp.client_exceptions import ClientError
 from music_assistant_models.enums import (
     ContentType,
@@ -33,6 +33,7 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 from music_assistant_models.streamdetails import StreamDetails
+from yarl import URL
 
 from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME
 from music_assistant.controllers.cache import use_cache
@@ -98,6 +99,9 @@ class PodcastMusicprovider(MusicProvider):
         if username:
             password = self.get_setup_value(CONF_PASSWORD)
             self.feed_authorization = encode_basic_auth(str(username), str(password or ""))
+        elif url_login := BasicAuth.from_url(URL(self.feed_url)):
+            # a feed added with the login in its url needs that login for its episodes too
+            self.feed_authorization = encode_basic_auth(url_login.login, url_login.password)
 
         try:
             self.parsed_podcast: dict[str, Any] = await self._cache_get_podcast()
