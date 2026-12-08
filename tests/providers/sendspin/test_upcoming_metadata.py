@@ -91,6 +91,18 @@ async def test_the_next_item_takes_over_the_metadata_and_artwork_when_it_starts(
     player._artwork_role.set_album_artwork.assert_awaited_once()
 
 
+async def test_the_next_item_without_loadable_artwork_clears_it_when_it_starts() -> None:
+    """The art of the item before does not stay on when the next item's art fails to load."""
+    player = _player()
+    player._fetch_album_artwork = AsyncMock(return_value=None)
+
+    await player._schedule_upcoming_metadata()
+
+    player._artwork_role.set_album_artwork.assert_awaited_once_with(
+        None, timestamp_us=_NEXT_START_US
+    )
+
+
 async def test_the_next_item_takes_over_from_where_a_crossfade_starts_its_audio() -> None:
     """An item that starts mixed into the one before it shows its position past its start."""
     player = _player()

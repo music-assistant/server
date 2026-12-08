@@ -2208,8 +2208,7 @@ class SendspinPlayer(SendspinBasePlayer):
         await self._send_album_artwork(current_media, generation=generation)
         if not self._metadata_publish_allowed(generation):
             return
-        if queue_item:
-            await self._send_artist_artwork(queue_item, generation=generation)
+        await self._send_artist_artwork(queue_item, generation=generation)
         if not self._metadata_publish_allowed(generation):
             return
 
@@ -2469,6 +2468,10 @@ class SendspinPlayer(SendspinBasePlayer):
         self._publish_source_controls()
         # Cancel active playback - push stream belongs to the old group
         self.mass.create_task(self.playback_session.cancel("group changed"))
+        # the artwork sent so far went to the old group, so the next send reaches the new one
+        self.last_sent_artwork_url = None
+        self.last_sent_artist_artwork_url = None
+        self._scheduled_artwork = None
         super()._on_group_changed(new_group)
 
     def _on_group_stopped(self) -> None:
@@ -2984,11 +2987,13 @@ class SendspinPlayer(SendspinBasePlayer):
         # image_url is resolved per-source upstream (radio / Spotify Connect / queue items).
         artwork_url = current_media.image_url
         if self._metadata_publish_allowed(generation) and artwork_url != self.last_sent_artwork_url:
-            if artwork_url is not None:
-                image = await self._fetch_album_artwork(artwork_url)
-                if image is not None:
-                    await self._publish_artwork(image, artwork_url, generation)
-            else:
+            image = (
+                await self._fetch_album_artwork(artwork_url) if artwork_url is not None else None
+            )
+            if image is not None:
+                await self._publish_artwork(image, artwork_url, generation)
+            elif self.last_sent_artwork_url is not None:
+                # a failed load records no URL, so the next push loads it again
                 await self._publish_artwork(None, None, generation)
 
         return artwork_url
@@ -3059,8 +3064,6 @@ class SendspinPlayer(SendspinBasePlayer):
         image: Image.Image | None = None
         if artwork is not None and artwork != self._scheduled_artwork and next_media.image_url:
             image = await self._fetch_album_artwork(next_media.image_url)
-            if image is None:
-                artwork = None
         async with self._metadata_lock:
             if (
                 not self._metadata_publish_allowed(generation)
@@ -3133,13 +3136,17 @@ class SendspinPlayer(SendspinBasePlayer):
         return None
 
     async def _send_artist_artwork(
-        self, current_item: QueueItem, *, generation: int | None = None
+        self, current_item: QueueItem | None, *, generation: int | None = None
     ) -> None:
         """Send artist artwork to the sendspin group."""
         generation = self._metadata_generation if generation is None else generation
         artist_artwork_url: str | None = None
 
-        if current_item.media_item is not None and is_track(current_item.media_item):
+        if (
+            current_item is not None
+            and current_item.media_item is not None
+            and is_track(current_item.media_item)
+        ):
             artists = current_item.media_item.artists
             if artists:
                 primary_artist = artists[0]
@@ -3157,6 +3164,7 @@ class SendspinPlayer(SendspinBasePlayer):
             self._metadata_publish_allowed(generation)
             and artist_artwork_url != self.last_sent_artist_artwork_url
         ):
+            artist_image: Image.Image | None = None
             if artist_artwork_url is not None:
                 # Fetch bytes from the already-resolved URL to avoid the secondary
                 # provider lookup that get_image_data_for_item triggers for ItemMappings.
@@ -3165,15 +3173,15 @@ class SendspinPlayer(SendspinBasePlayer):
                         artist_artwork_url, provider="builtin"
                     )
                 except MediaNotFoundError:
-                    # artwork file was removed from disk; skip rather than crash the send
+                    # artwork file was removed from disk; clear rather than crash the send
                     artist_image_data = None
                 if isinstance(artist_image_data, bytes):
                     artist_image = await self._decode_artwork(artist_image_data)
-                    if artist_image is not None:
-                        await self._publish_artwork(
-                            artist_image, artist_artwork_url, generation, artist=True
-                        )
-            else:
+            if artist_image is not None:
+                await self._publish_artwork(
+                    artist_image, artist_artwork_url, generation, artist=True
+                )
+            elif self.last_sent_artist_artwork_url is not None:
                 await self._publish_artwork(None, None, generation, artist=True)
 
     async def _decode_artwork(self, image_data: bytes) -> Image.Image | None:
