@@ -370,14 +370,15 @@ async def test_iter_all_items_slices_page_that_timed_out_before_a_rate_limit() -
 
 @pytest.mark.asyncio
 async def test_iter_all_items_rate_limited_page_is_not_sliced() -> None:
-    """A page that stays rate limited aborts the listing rather than adding more requests."""
+    """A page that stays rate limited aborts the listing at the lean request, before any slice."""
     client, provider = _make_client()
     client.get_data = AsyncMock(  # type: ignore[method-assign]
         side_effect=RetriesExhausted("limited", translation_key=RateLimited.translation_key)
     )
     with pytest.raises(RetriesExhausted):
         await client.get_all_items("me/library/songs", media_type=MediaType.TRACK)
-    assert client.get_data.call_count == 1
+    # the page and the lean total request
+    assert client.get_data.call_count == 2
     provider.report_skipped_sync_item.assert_not_called()
 
 
