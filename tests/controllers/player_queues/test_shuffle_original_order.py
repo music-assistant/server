@@ -1,11 +1,12 @@
 """
 Tests for the order a queue goes back to when its shuffle is switched off.
 
-A queue remembers the order it would have without shuffle: switching shuffle off puts the upcoming
-items back in it. Items that came in while the queue was shuffled have no place in that order, so
-they go behind everything else, in the order they were handed in. These drive the real
-``play_media``, ``load``, ``transfer_queue`` and ``restore`` against a bare controller: resolution
-and playback are stubbed and the shuffle is a fixed reordering.
+Switching shuffle on records the order the queue is in, and switching it off puts the upcoming
+items back in that order. Items that come in while the queue is shuffled get the place they would
+have had without shuffle: a play next and a play go in front of what was still to play, an add
+and a refill go behind everything. These drive the real ``play_media``, ``load``,
+``transfer_queue`` and ``restore`` against a bare controller: resolution and playback are stubbed
+and the shuffle is a fixed reordering.
 """
 
 from __future__ import annotations
@@ -135,6 +136,20 @@ def _order(ctrl: Any, queue_id: str = "q1") -> list[str]:
     return [item.media_item.item_id for item in ctrl._queue_data[queue_id].items]
 
 
+def _set_items(ctrl: Any, numbered: list[tuple[str, int]], *, shuffle_enabled: bool) -> None:
+    """Fill queue "q1" with tracks that carry the given order numbers, its first one playing."""
+    items = []
+    for item_id, sort_index in numbered:
+        item = QueueItem.from_media_item("q1", _track(item_id))
+        item.sort_index = sort_index
+        items.append(item)
+    queue_data = ctrl._queue_data["q1"]
+    queue_data.items = items
+    queue_data.queue.items = len(items)
+    queue_data.queue.current_index = 0
+    queue_data.queue.shuffle_enabled = shuffle_enabled
+
+
 async def test_switching_shuffle_on_and_off_restores_the_order(ctrl: Any) -> None:
     """A queue that was only shuffled goes back to the order it was loaded in."""
     await _shuffled_queue(ctrl)
@@ -176,8 +191,8 @@ async def test_a_second_add_goes_behind_the_first(ctrl: Any) -> None:
     assert _order(ctrl) == [*ORIGINAL, "X", "Y", "V", "W"]
 
 
-async def test_play_next_on_a_shuffled_queue_keeps_the_original_order(ctrl: Any) -> None:
-    """The items a play next put in front go behind the original order at shuffle off."""
+async def test_play_next_on_a_shuffled_queue_stays_in_front(ctrl: Any) -> None:
+    """What was picked to play next keeps playing next when shuffle goes off."""
     await _shuffled_queue(ctrl)
     await _play_media(ctrl, ["X", "Y"], QueueOption.NEXT)
     # play next puts its items right behind the playing one, as a block
@@ -185,11 +200,23 @@ async def test_play_next_on_a_shuffled_queue_keeps_the_original_order(ctrl: Any)
 
     await ctrl.set_shuffle("q1", False)
 
-    assert _order(ctrl) == [*ORIGINAL, "X", "Y"]
+    assert _order(ctrl) == ["A", "X", "Y", *ORIGINAL[1:]]
 
 
-async def test_play_on_a_shuffled_queue_keeps_the_original_order(ctrl: Any) -> None:
-    """The items that stay behind a play go back to their order, the played ones behind them."""
+async def test_a_second_play_next_goes_in_front_of_the_first(ctrl: Any) -> None:
+    """A later play next plays before an earlier one, with shuffle on and after it went off."""
+    await _shuffled_queue(ctrl)
+    await _play_media(ctrl, ["X", "Y"], QueueOption.NEXT)
+    await _play_media(ctrl, ["V", "W"], QueueOption.NEXT)
+    assert _order(ctrl)[:5] == ["A", "V", "W", "X", "Y"]
+
+    await ctrl.set_shuffle("q1", False)
+
+    assert _order(ctrl) == ["A", "V", "W", "X", "Y", *ORIGINAL[1:]]
+
+
+async def test_play_on_a_shuffled_queue_keeps_its_items_in_front(ctrl: Any) -> None:
+    """The rest of what a play started stays in front of what was still to play before it."""
     await _shuffled_queue(ctrl)
     await _play_media(ctrl, ["X", "Y", "Z"], QueueOption.PLAY)
     # the first of the (shuffled) new items plays now, behind the item that played before
@@ -202,8 +229,8 @@ async def test_play_on_a_shuffled_queue_keeps_the_original_order(ctrl: Any) -> N
     assert _order(ctrl) == [
         "A",
         playing,
-        *ORIGINAL[1:],
         *(item_id for item_id in ("X", "Y", "Z") if item_id != playing),
+        *ORIGINAL[1:],
     ]
 
 
@@ -247,24 +274,72 @@ async def test_an_unshuffled_queue_is_shuffled_from_the_order_it_is_in(ctrl: Any
     assert _order(ctrl) == in_order
 
 
-async def test_a_queue_saved_with_other_numbers_takes_new_items_behind_them(ctrl: Any) -> None:
-    """The saved order values only have to compare: what comes in goes behind the highest one."""
-    saved = [("A", 0), ("D", 21), ("B", 4), ("C", 4)]
-    items = []
-    for item_id, sort_index in saved:
-        item = QueueItem.from_media_item("q1", _track(item_id))
-        item.sort_index = sort_index
-        items.append(item)
-    queue_data = ctrl._queue_data["q1"]
-    queue_data.items = items
-    queue_data.queue.items = len(items)
-    queue_data.queue.current_index = 0
-    queue_data.queue.shuffle_enabled = True
-    await _play_media(ctrl, ["X", "Y"], QueueOption.NEXT)
+async def test_shuffle_on_records_the_order_whatever_numbers_the_items_carry(ctrl: Any) -> None:
+    """An unshuffled queue saved with stale order numbers is shuffled from the order it is in."""
+    # as a move in an unshuffled queue left them: D went up, its number did not
+    in_order = [("A", 0), ("D", 3), ("B", 1), ("C", 2), ("E", 4), ("F", 5)]
+    _set_items(ctrl, in_order, shuffle_enabled=False)
+    await ctrl.set_shuffle("q1", True)
+    assert _order(ctrl) != [item_id for item_id, _ in in_order]
 
     await ctrl.set_shuffle("q1", False)
 
-    assert _order(ctrl) == ["A", "B", "C", "D", "X", "Y"]
+    assert _order(ctrl) == [item_id for item_id, _ in in_order]
+
+
+async def test_a_queue_saved_shuffled_takes_new_items_by_its_saved_numbers(ctrl: Any) -> None:
+    """The saved order numbers only have to compare, also when they have gaps and doubles."""
+    _set_items(ctrl, [("A", 0), ("D", 21), ("B", 4), ("C", 4)], shuffle_enabled=True)
+    await _play_media(ctrl, ["X"], QueueOption.NEXT)
+    await _play_media(ctrl, ["K"], QueueOption.ADD)
+
+    await ctrl.set_shuffle("q1", False)
+
+    order = _order(ctrl)
+    assert order[:2] == ["A", "X"]
+    # the two with the same number stay together, in the order the queue had them in
+    assert sorted(order[2:4]) == ["B", "C"]
+    assert order[4:] == ["D", "K"]
+
+
+async def test_what_played_stays_where_it_is(ctrl: Any) -> None:
+    """Shuffle off sorts the upcoming items only: the played ones keep the order they played in."""
+    await _shuffled_queue(ctrl)
+    played = _order(ctrl)[:3]
+    await ctrl.play_index("q1", 2)
+
+    await ctrl.set_shuffle("q1", False)
+
+    assert _order(ctrl) == [*played, *(item_id for item_id in ORIGINAL if item_id not in played)]
+    assert played != ORIGINAL[:3]
+
+
+async def test_a_move_in_a_shuffled_queue_is_undone_at_shuffle_off(ctrl: Any) -> None:
+    """Moving an item while shuffle is on does not change the order shuffle off restores."""
+    await _shuffled_queue(ctrl)
+    shuffled = _order(ctrl)
+    ctrl.move_item("q1", ctrl._queue_data["q1"].items[-1].queue_item_id, -4)
+    assert _order(ctrl) != shuffled
+
+    await ctrl.set_shuffle("q1", False)
+
+    assert _order(ctrl) == ORIGINAL
+
+
+async def test_an_item_with_its_neighbours_number_stays_next_to_it(ctrl: Any) -> None:
+    """An item that shares the order number of its neighbour (an AI Radio clip) stays in front of it."""
+    await _shuffled_queue(ctrl)
+    items = list(ctrl._queue_data["q1"].items)
+    announced_index = _order(ctrl).index("F")
+    clip = QueueItem.from_media_item("q1", _track("J"))
+    clip.sort_index = items[announced_index].sort_index
+    items.insert(announced_index, clip)
+    ctrl.update_items("q1", items)
+    await _play_media(ctrl, ["X"], QueueOption.NEXT)
+
+    await ctrl.set_shuffle("q1", False)
+
+    assert _order(ctrl) == ["A", "X", "B", "C", "D", "E", "J", "F", "G", "H"]
 
 
 async def test_a_transferred_queue_keeps_its_original_order(ctrl: Any) -> None:

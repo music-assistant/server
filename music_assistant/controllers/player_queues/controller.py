@@ -2474,8 +2474,9 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         """
         Load new items into the queue at the given index.
 
-        Items that are new to a shuffled queue go at the end of the order that switching shuffle
-        off restores.
+        On a shuffled queue the new items also get their place in the order that switching
+        shuffle off restores: in front of the items kept behind them, or behind all items when
+        none are kept there.
 
         :param queue_id: The queue to load the items into.
         :param queue_items: The items to load.
@@ -2493,17 +2494,21 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         )
 
         if self._queue_data[queue_id].queue.shuffle_enabled:
-            # sort_index holds the order to un-shuffle to: the items a shuffled queue already
-            # has keep their place in it, the ones that come in go behind them as handed in
+            # sort_index holds the order to un-shuffle to. The items a shuffled queue already has
+            # keep their order in it; the ones that come in go where they would be without
+            # shuffle: in front of the items kept behind them, else behind all items
             held_ids = {item.queue_item_id for item in self._queue_data[queue_id].items}
+            new_items = [item for item in queue_items if item.queue_item_id not in held_ids]
             kept_items = [*prev_items, *remaining_items] + [
                 item for item in queue_items if item.queue_item_id in held_ids
             ]
-            sort_index = max((item.sort_index for item in kept_items), default=-1)
-            for item in queue_items:
-                if item.queue_item_id not in held_ids:
-                    sort_index += 1
-                    item.sort_index = sort_index
+            behind_all = max((item.sort_index for item in kept_items), default=-1) + 1
+            first = min((item.sort_index for item in remaining_items), default=behind_all)
+            for item in kept_items:
+                if item.sort_index >= first:
+                    item.sort_index += len(new_items)
+            for sort_index, item in enumerate(new_items, start=first):
+                item.sort_index = sort_index
         # shuffle the new items if needed: smart shuffle when enabled, else pure random
         if shuffle:
             queue = self._queue_data[queue_id].queue
@@ -2527,10 +2532,6 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         self._queue_data[queue_id].items = queue_items
         queue = self._queue_data[queue_id].queue
         queue.items = len(self._queue_data[queue_id].items)
-        if not queue.shuffle_enabled:
-            # the order of an unshuffled queue is the order a later shuffle is undone to
-            for index, item in enumerate(queue_items):
-                item.sort_index = index
         current_item = queue.current_item
         if current_item and queue.index_in_buffer is not None:
             current_index = self.index_by_id(queue_id, current_item.queue_item_id)
@@ -3715,6 +3716,9 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             # shuffle disabled, try to restore original sort order of the remaining items
             next_items.sort(key=lambda x: x.sort_index, reverse=False)
         else:
+            # the order the queue is in now is the one that switching shuffle off restores
+            for index, item in enumerate(queue_items):
+                item.sort_index = index
             # the reshuffle scatters what was picked to play next, so it no longer plays next
             self._queue_data[queue_id].play_next_item_ids.clear()
         await self.load(
