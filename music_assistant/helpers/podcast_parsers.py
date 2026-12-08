@@ -31,6 +31,7 @@ from music_assistant_models.media_items import (
     ProviderMapping,
     UniqueList,
 )
+from yarl import URL
 
 from music_assistant.constants import DEFAULT_AUDIOBOOK_PODCAST_GENRE
 from music_assistant.helpers.transcripts import (
@@ -117,6 +118,8 @@ async def get_podcastparser_dict(
     feed_data: bytes | None = None
     feed_gone = False
     last_error: ClientError | TimeoutError | None = None
+    # aiohttp refuses a login in both the url and the header, so the header replaces it
+    request_url = feed_url if authorization is None else URL(feed_url).with_user(None)
     # reports on discord show that some feeds need the opposite, so also try without any UA
     for headers in [_BROWSER_UA_HEADERS, {}]:
         # raises ClientError on status failure
@@ -129,7 +132,7 @@ async def get_podcastparser_dict(
                 headers if authorization is None else {**headers, hdrs.AUTHORIZATION: authorization}
             )
             async with session.get(
-                feed_url, headers=request_headers, raise_for_status=True
+                request_url, headers=request_headers, raise_for_status=True
             ) as response:
                 feed_data = await response.read()
         except (ClientError, TimeoutError) as err:

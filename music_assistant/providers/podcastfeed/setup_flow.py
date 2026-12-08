@@ -62,9 +62,10 @@ def _apply_submitted_values(setup_data: dict[str, Any], submitted: dict[str, Any
     setup_data.update({key: value for key, value in submitted.items() if key != CONF_PASSWORD})
     if password:
         setup_data[CONF_PASSWORD] = password
+    # a reconfigure keeps every stored key it is not given, so the login is cleared, not dropped
     if not setup_data.get(CONF_USERNAME):
-        setup_data.pop(CONF_USERNAME, None)
-        setup_data.pop(CONF_PASSWORD, None)
+        setup_data[CONF_USERNAME] = None
+        setup_data[CONF_PASSWORD] = None
 
 
 def _validate_setup_data(setup_data: dict[str, Any], *, is_new_setup: bool) -> str | None:
@@ -79,8 +80,11 @@ def _validate_setup_data(setup_data: dict[str, Any], *, is_new_setup: bool) -> s
     # a login in the url would end up in the podcast's id and the cache, so a new feed
     # has to use the login fields. An existing feed keeps working, as moving the login
     # out of its url would change the podcast's id.
-    if is_new_setup and urlsplit(str(setup_data.get(CONF_FEED_URL, ""))).password:
+    feed_url_parts = urlsplit(str(setup_data.get(CONF_FEED_URL, "")))
+    if is_new_setup and feed_url_parts.password:
         return "login_in_feed_url"
+    if feed_url_parts.username and setup_data.get(CONF_USERNAME):
+        return "login_in_feed_url_and_fields"
     if ":" in str(setup_data.get(CONF_USERNAME) or ""):
         return "username_has_colon"
     return None

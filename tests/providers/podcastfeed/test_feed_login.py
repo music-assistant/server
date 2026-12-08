@@ -3,24 +3,27 @@
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import aiohttp
 import pytest
 from aiohttp import encode_basic_auth, web
 from aiohttp.test_utils import TestServer
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import MediaType, ProviderType
 from music_assistant_models.errors import LoginFailed
+from music_assistant_models.provider import ProviderManifest
 
-from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME
+from music_assistant.constants import CONF_PASSWORD, CONF_PROVIDERS, CONF_USERNAME
 from music_assistant.helpers.podcast_parsers import (
     get_podcastparser_dict,
     resolve_login_protected_stream_url,
 )
+from music_assistant.mass import MusicAssistant
 from music_assistant.providers.podcastfeed import (
     CONF_FEED_URL,
     SUPPORTED_FEATURES,
     PodcastMusicprovider,
+    setup_flow,
 )
 from music_assistant.providers.podcastfeed.setup_flow import (
     _apply_submitted_values,
@@ -100,8 +103,10 @@ async def _serve_chain(chain: _HostChain) -> AsyncIterator[aiohttp.ClientSession
             await server.close()
 
 
-def _provider(session: aiohttp.ClientSession, enclosure_url: str) -> PodcastMusicprovider:
-    """Return a logged in provider serving one episode, bypassing the feed fetch."""
+def _provider(
+    session: aiohttp.ClientSession, enclosure_url: str, feed_authorization: str | None = LOGIN
+) -> PodcastMusicprovider:
+    """Return a provider serving one episode, bypassing the feed fetch."""
     mass = Mock()
     mass.http_session = session
     manifest = Mock(domain="podcastfeed")
@@ -112,7 +117,7 @@ def _provider(session: aiohttp.ClientSession, enclosure_url: str) -> PodcastMusi
     provider = PodcastMusicprovider(mass, manifest, config, SUPPORTED_FEATURES)
     provider.feed_url = "https://example.com/feed.xml"
     provider.podcast_id = "testpodcast"
-    provider.feed_authorization = LOGIN
+    provider.feed_authorization = feed_authorization
     provider.parsed_podcast = {
         "title": "Members Show",
         "episodes": [{"guid": "ep1", "enclosures": [{"url": enclosure_url}]}],
@@ -213,6 +218,27 @@ async def test_feed_rejecting_the_login_raises_login_failed() -> None:
             )
 
 
+async def test_login_in_feed_url_is_used_for_the_feed_and_its_episodes() -> None:
+    """A feed added with the login in its url loads, and keeps that login for its episodes."""
+    async with _serve_feed() as (session, feed_url):
+        url_with_login = feed_url.replace("://", "://listener%40example.com:secret@", 1)
+        provider = _provider(session, "https://example.com/ep1.mp3", feed_authorization=None)
+        provider.get_setup_value = Mock(  # type: ignore[method-assign]
+            side_effect=lambda key, default=None: {CONF_FEED_URL: url_with_login}.get(key, default)
+        )
+        provider._cache_get_podcast = Mock(  # type: ignore[method-assign]
+            side_effect=lambda: get_podcastparser_dict(
+                session=session,
+                feed_url=provider.feed_url,
+                authorization=provider.feed_authorization,
+            )
+        )
+        await provider.handle_async_init()
+
+    assert provider.feed_authorization == LOGIN
+    assert provider.parsed_podcast["title"] == "Members Show"
+
+
 @pytest.mark.parametrize(
     ("stored", "submitted", "expected"),
     [
@@ -231,7 +257,7 @@ async def test_feed_rejecting_the_login_raises_login_failed() -> None:
         pytest.param(
             {CONF_FEED_URL: "https://x/feed", CONF_USERNAME: "me", CONF_PASSWORD: "pw"},
             {CONF_FEED_URL: "https://x/feed", CONF_USERNAME: "", CONF_PASSWORD: ""},
-            {CONF_FEED_URL: "https://x/feed"},
+            {CONF_FEED_URL: "https://x/feed", CONF_USERNAME: None, CONF_PASSWORD: None},
             id="cleared username removes the login",
         ),
     ],
@@ -252,7 +278,58 @@ def test_login_in_feed_url_is_refused_for_a_new_feed_only() -> None:
     assert _validate_setup_data(setup_data, is_new_setup=False) is None
 
 
+def test_login_in_both_feed_url_and_fields_is_refused() -> None:
+    """A login is taken from the feed url or from the fields, never from both."""
+    setup_data = {CONF_FEED_URL: "https://me:pw@example.com/feed.xml", CONF_USERNAME: "me"}
+    assert _validate_setup_data(setup_data, is_new_setup=False) == "login_in_feed_url_and_fields"
+
+
 def test_username_with_colon_is_refused() -> None:
     """Basic auth cannot carry a colon in the username."""
     setup_data = {CONF_FEED_URL: "https://example.com/feed.xml", CONF_USERNAME: "a:b"}
     assert _validate_setup_data(setup_data, is_new_setup=False) == "username_has_colon"
+
+
+async def test_reconfigure_clearing_the_username_removes_the_stored_login(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """A login cleared on reconfigure is gone from the stored setup data, not kept by the merge."""
+    instance_id = "podcastfeed--test"
+    mass_minimal._provider_manifests["podcastfeed"] = ProviderManifest(
+        type=ProviderType.MUSIC,
+        domain="podcastfeed",
+        name="Podcast RSS Feed",
+        description="",
+        codeowners=[],
+    )
+    encrypt = mass_minimal.config.encrypt_string
+    mass_minimal.config.set(
+        f"{CONF_PROVIDERS}/{instance_id}",
+        {
+            "type": "music",
+            "domain": "podcastfeed",
+            "instance_id": instance_id,
+            "enabled": True,
+            "values": {},
+            "setup_data": {
+                CONF_FEED_URL: encrypt("https://example.com/feed.xml"),
+                CONF_USERNAME: encrypt("me"),
+                CONF_PASSWORD: encrypt("pw"),
+            },
+        },
+    )
+    with (
+        patch.object(
+            mass_minimal.config, "_get_setup_flow_module", AsyncMock(return_value=setup_flow)
+        ),
+        patch.object(mass_minimal, "load_provider_config", AsyncMock()),
+    ):
+        step = await mass_minimal.config.reconfigure_provider(instance_id)
+        await mass_minimal.config.submit_setup_flow(
+            step.flow_id,
+            {CONF_FEED_URL: "https://example.com/feed.xml", CONF_USERNAME: "", CONF_PASSWORD: ""},
+        )
+
+    setup_data = mass_minimal.config.get(f"{CONF_PROVIDERS}/{instance_id}/setup_data")
+    assert setup_data[CONF_USERNAME] is None
+    assert setup_data[CONF_PASSWORD] is None

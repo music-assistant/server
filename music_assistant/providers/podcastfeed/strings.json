@@ -14,6 +14,7 @@
   },
   "errors": {
     "login_in_feed_url": "Enter the username and password in their own fields, not in the feed URL.",
+    "login_in_feed_url_and_fields": "This feed URL already holds a login. Leave the username and password fields empty.",
     "username_has_colon": "The username cannot contain a colon."
   },
   "manifest": {
