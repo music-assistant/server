@@ -99,12 +99,55 @@ class AIRadioQueueDJMixin:
             if has_player_access(queue_id)
         }
 
-    async def _set_queue_dj(self, queue_id: str, host_id: str | None) -> dict[str, dict[str, str]]:
+    async def on_queue_start(self, queue_id: str, start_index: int) -> None:
+        """
+        Arm a show's host and plan the show's opening before the show starts playing.
+
+        :param queue_id: The queue that is about to start playing.
+        :param start_index: The queue index playback starts at.
+        """
+        if (station_id := self._queue_show_station(queue_id)) is None:
+            return
+        previous = self._dj_queues.get(queue_id)
+        if previous is not None and not previous.station_id:
+            # a host picked by hand keeps the queue
+            return
+        if previous is None and self._armed_show_queues.get(queue_id) == station_id:
+            # the DJ of this show was switched off by hand, which a restart of the show keeps
+            return
+        if previous is not None and previous.station_id == station_id:
+            # a host switched to during this show stays with it
+            host_id = previous.host_id
+        else:
+            station = self._stations.get(station_id)
+            host_id = str(station["host_id"]) if station is not None else ""
+        if host_id not in self._hosts:
+            return
+        self.mass.streams.set_boundary_mix_required(
+            queue_id, self.instance_id, self._host_posts(host_id)
+        )
+        state = self._arm_dj_state(queue_id, host_id, station_id)
+        self._armed_show_queues[queue_id] = station_id
+        self.mass.players.keep_player(queue_id)
+        self._remove_dj_clips_from(queue_id, start_index)
+        try:
+            await self._replan_queue(queue_id, start_index=start_index)
+        finally:
+            # whatever the opening did, the show goes on with an armed DJ
+            state.ready = True
+            async with self._dj_lock:
+                await self._write_queue_dj()
+
+    async def _set_queue_dj(
+        self, queue_id: str, host_id: str | None, station_id: str = ""
+    ) -> dict[str, dict[str, str]]:
         """
         Enable, switch or disable the sticky AI DJ on a queue, whatever its player's playback method.
 
         :param queue_id: The queue to change.
         :param host_id: The host to enable, or None to disable.
+        :param station_id: The show an automatic arm binds the DJ to. Such an arm leaves a DJ
+            the queue already has alone.
         :return: The full per-queue DJ status after the change.
         """
         armed: DJQueueState | None = None
@@ -117,7 +160,10 @@ class AIRadioQueueDJMixin:
                     if host_id not in self._hosts:
                         raise InvalidDataError(f"Unknown host id: {host_id}")  # noqa: TRY301 - re-raised after cleanup
                     previous = self._dj_queues.get(queue_id)
-                    armed = self._arm_dj_state(queue_id, host_id)
+                    if station_id and previous is not None:
+                        # appeared while this arm waited for the lock, e.g. a show's opening
+                        return await self.get_queue_dj_status()
+                    armed = self._arm_dj_state(queue_id, host_id, station_id)
                     if previous is not None:
                         # a mid-show host switch keeps the show binding
                         armed.station_id = previous.station_id
@@ -188,7 +234,7 @@ class AIRadioQueueDJMixin:
         await self._write_json_file(self._dj_file, payload)
         self.signal_provider_event({"event": EVENT_QUEUE_DJ_UPDATED})
 
-    def _arm_dj_state(self, queue_id: str, host_id: str) -> DJQueueState:
+    def _arm_dj_state(self, queue_id: str, host_id: str, station_id: str = "") -> DJQueueState:
         """Create fresh in-memory DJ state for a queue."""
         # a fresh session id per arm keeps clip ids from colliding with clips
         # persisted in the queue by a previous run of this provider
@@ -196,6 +242,7 @@ class AIRadioQueueDJMixin:
             queue_id=queue_id,
             host_id=host_id,
             dj_session_id=f"dj{uuid4().hex[:12]}",
+            station_id=station_id,
         )
         self._dj_queues[queue_id] = state
         return state
@@ -238,17 +285,12 @@ class AIRadioQueueDJMixin:
             self.mass.streams.set_boundary_mix_required(queue_id, self.instance_id, True)
         try:
             # not refused like an arm by hand: nobody would see the error of a queue event
-            await self._set_queue_dj(queue_id, host_id)
+            await self._set_queue_dj(queue_id, host_id, station_id)
         except Exception:
             self.mass.streams.set_boundary_mix_required(queue_id, self.instance_id, False)
             raise
-        if (state := self._dj_queues.get(queue_id)) is None:
-            return
-        state.station_id = station_id
-        self._armed_show_queues[queue_id] = station_id
-        # _set_queue_dj persisted the state before it carried the binding
-        async with self._dj_lock:
-            await self._write_queue_dj()
+        if queue_id in self._dj_queues:
+            self._armed_show_queues[queue_id] = station_id
 
     async def _maybe_detach_show_dj(self, queue_id: str) -> None:
         """Detach an auto-armed show DJ once the queue left the show."""
@@ -331,15 +373,17 @@ class AIRadioQueueDJMixin:
                     live_state.replan_pending = False
                 return
 
-    async def _replan_queue(self, queue_id: str) -> None:  # noqa: PLR0915
-        """Run one planning, injection and repair pass over a queue."""
+    async def _replan_queue(  # noqa: PLR0915
+        self, queue_id: str, start_index: int | None = None
+    ) -> None:
+        """Run one planning, injection and repair pass over a queue, or plan its opening."""
         state = self._dj_queues.get(queue_id)
         if state is None:
             return
         async with state.lock:
             # cleared up front so an event landing mid-pass requests a fresh pass
             state.replan_pending = False
-            if not state.ready:
+            if not state.ready and start_index is None:
                 # a switch armed this state but hasn't finished clearing the old clips yet;
                 # planning now would mark their gaps served. the switch replans once ready
                 self.logger.debug("Queue %s is waiting for its DJ switch cleanup", queue_id)
@@ -358,8 +402,10 @@ class AIRadioQueueDJMixin:
                 # load); state is kept, QUEUE_ADDED resumes it, PLAYER_REMOVED is what drops it
                 self.logger.debug("Queue %s is not registered (yet), skipping replan", queue_id)
                 return
+            # the opening runs before playback starts, so nothing from start_index on is handed
+            # to the player yet
+            guard_index = self._dj_guard_index(queue) if start_index is None else start_index - 1
             items = self._dj_queue_items(queue_id)
-            guard_index = self._dj_guard_index(queue)
             if self._repair_dj_clips(queue_id, state, items, guard_index):
                 items = self._dj_queue_items(queue_id)
             # tracks that left the queue keep no decision, so the set cannot grow unbounded
@@ -416,6 +462,8 @@ class AIRadioQueueDJMixin:
                 if track["item_id"] not in state.decided_gap_ids
             }
             allowed_slot_when = ["between_songs"]
+            if start_index is not None:
+                allowed_slot_when.append("start_of_playlist")
             outro_target: dict[str, Any] | None = None
             if state.station_id:
                 # the whole show is enqueued up front, so the outro belongs after the
@@ -438,8 +486,9 @@ class AIRadioQueueDJMixin:
             # flood every client with queue events
             working = self._dj_queue_items(queue_id)
             # re-read: the planning awaits above can take seconds, letting the player buffer
-            # further ahead
-            guard_index = self._dj_guard_index(queue)
+            # further ahead. the opening lifts the one slot margin, so its intro can go in at
+            # start_index itself
+            guard_index = self._dj_guard_index(queue) if start_index is None else start_index - 2
             # insert order is not load bearing: every clip resolves its own target position
             # in the working copy. descending walks back from the queue tail
             injected = 0
@@ -528,9 +577,9 @@ class AIRadioQueueDJMixin:
             return "too_close"
         # occupied checks the slot on the insertion side of the target: behind it (the item
         # that would follow the new clip) for an after-target splice, ahead of it otherwise.
-        # an outro behind the queue tail has no such slot
+        # an outro behind the queue tail and an intro at the queue head have no such slot
         occupant_index = insert_index if after_target else insert_index - 1
-        if occupant_index < len(items) and items[occupant_index].extra_attributes.get(
+        if 0 <= occupant_index < len(items) and items[occupant_index].extra_attributes.get(
             ATTR_QUEUE_DJ
         ):
             return "occupied"
@@ -549,6 +598,18 @@ class AIRadioQueueDJMixin:
         clip.sort_index = items[target_index].sort_index
         items.insert(insert_index, clip)
         return "injected"
+
+    def _remove_dj_clips_from(self, queue_id: str, start_index: int) -> None:
+        """Remove the DJ clips from the given queue index on."""
+        # an earlier DJ may have planned into newly loaded items already, on the event of their load
+        items = self._dj_queue_items(queue_id)
+        kept = [
+            item
+            for index, item in enumerate(items)
+            if index < start_index or not item.extra_attributes.get(ATTR_QUEUE_DJ)
+        ]
+        if len(kept) != len(items):
+            self.mass.player_queues.update_items(queue_id, kept)
 
     def _remove_pending_dj_clips(self, queue_id: str) -> None:
         """Remove not-yet-played DJ clips from the queue, except the armed session's own."""
