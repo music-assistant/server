@@ -1914,8 +1914,8 @@ members and its power.
 ## A group that switches its members on
 
 A speaker that is switched off at a power control that cuts its power is switched on first: the
-group that is started, or the leader or group it is added to, waits until it has started up
-(GROUP-22 and on). In those examples Den's plug is set to cut its power.
+group that is started, or the leader or group it is added to, waits until it has started up. In
+the examples Den's plug is set to cut its power.
 
 ### GROUP-22 · A group waits for the members it switches on and starts once
 
