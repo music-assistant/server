@@ -495,8 +495,11 @@ async def test_a_failing_release_neither_hides_the_announcement_error_nor_skips_
     ctrl.mass.streams.announcement_renderer.unregister.assert_awaited_once()  # type: ignore[attr-defined]
 
 
-def test_the_sleep_timer_estimate_stands_still_for_the_length_of_the_clip() -> None:
+def test_the_sleep_timer_estimate_stands_still_for_the_length_of_the_clip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The time a sleep timer needs does not shrink while the clip plays."""
+    monkeypatch.setattr(time, "time", lambda: 1_000.0)
     queue = _queue()
     queue.resume_pos = SAVED_POSITION
     ctrl = _controller(queue, _player())
@@ -510,7 +513,7 @@ def test_the_sleep_timer_estimate_stands_still_for_the_length_of_the_clip() -> N
     expires_at = ctrl._sleep_timer_expires_at(queue)
 
     assert expires_at is not None
-    assert expires_at == pytest.approx(now + 100 - SAVED_POSITION, abs=1)
+    assert expires_at == now + 100 - SAVED_POSITION
 
 
 async def test_a_change_of_the_playback_speed_during_the_clip_keeps_the_saved_position() -> None:

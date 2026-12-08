@@ -394,6 +394,7 @@ async def test_play_media_resets_elapsed_anchor() -> None:
     player._attr_elapsed_time_last_updated = time.time() - 4
     mass.streams.resolve_stream_url = AsyncMock(return_value="http://127.0.0.1:8097/x.flac")
 
+    started = time.time()
     with (
         patch.object(player, "_handle_play_url_for_slimplayer", new=AsyncMock()),
         patch.object(player, "update_attributes"),
@@ -404,7 +405,7 @@ async def test_play_media_resets_elapsed_anchor() -> None:
         )
 
     assert player._attr_elapsed_time == 0
-    assert time.time() - player._attr_elapsed_time_last_updated < 1
+    assert started <= player._attr_elapsed_time_last_updated <= time.time()
 
 
 async def test_play_media_drops_heartbeat_from_before_the_flush() -> None:
@@ -1018,11 +1019,12 @@ def test_a_stream_that_takes_the_player_over_ends_the_position_of_the_protocol()
     player, _mass = _player_with_mocked_mass()
     player._attr_elapsed_time = 80.0
     player._attr_elapsed_time_last_updated = time.time() - 80
+    started = time.time()
 
     player.release_native_playback()
 
     assert player._attr_elapsed_time == 0
-    assert time.time() - player._attr_elapsed_time_last_updated < 1
+    assert started <= player._attr_elapsed_time_last_updated <= time.time()
 
 
 @pytest.mark.parametrize(
