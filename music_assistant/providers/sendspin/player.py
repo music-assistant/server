@@ -1435,8 +1435,9 @@ class SendspinPlayer(SendspinBasePlayer):
     # Queue item id, server-clock start and start position in ms of the metadata scheduled
     # on the group.
     _scheduled_item: tuple[str | None, int, int] | None = None
-    # Album artwork URL scheduled on the group, and the server-clock time it takes effect.
-    _scheduled_artwork: tuple[str | None, int] | None = None
+    # Album artwork URL scheduled on the group, the server-clock time it takes effect, and
+    # whether its image loaded.
+    _scheduled_artwork: tuple[str | None, int, bool] | None = None
     # The queue the metadata last published was held for at the position of an announcement.
     _published_held_queue_id: str | None = None
     playback_session: SendspinPlaybackSession
@@ -3044,6 +3045,7 @@ class SendspinPlayer(SendspinBasePlayer):
             return
         next_media = player.queue_item_media(queue, queue_item)
         self._settle_scheduled_artwork()
+        scheduled_artwork = self._scheduled_artwork[:2] if self._scheduled_artwork else None
         artwork: tuple[str | None, int] | None = None
         if next_media.image_url != self.last_sent_artwork_url:
             artwork = (next_media.image_url, start_us)
@@ -3052,7 +3054,7 @@ class SendspinPlayer(SendspinBasePlayer):
             int(queue_item.streamdetails.seek_position * 1000) if queue_item.streamdetails else 0
         )
         scheduled_item = (media.queue_item_id, start_us, start_ms)
-        if self._scheduled_item == scheduled_item and self._scheduled_artwork == artwork:
+        if self._scheduled_item == scheduled_item and scheduled_artwork == artwork:
             return
         album_artist = await self._album_artist(queue_item)
         metadata = replace(
@@ -3062,7 +3064,7 @@ class SendspinPlayer(SendspinBasePlayer):
             track_progress=start_ms,
         )
         image: Image.Image | None = None
-        if artwork is not None and artwork != self._scheduled_artwork and next_media.image_url:
+        if artwork is not None and artwork != scheduled_artwork and next_media.image_url:
             image = await self._fetch_album_artwork(next_media.image_url)
         async with self._metadata_lock:
             if (
@@ -3073,11 +3075,10 @@ class SendspinPlayer(SendspinBasePlayer):
             if (metadata_role := self._metadata_role) is not None:
                 metadata_role.set_metadata(metadata, timestamp_us=start_us)
                 self._scheduled_item = scheduled_item
-            if (artwork_role := self._artwork_role) is not None and (
-                artwork != self._scheduled_artwork
-            ):
+            scheduled_artwork = self._scheduled_artwork[:2] if self._scheduled_artwork else None
+            if (artwork_role := self._artwork_role) is not None and artwork != scheduled_artwork:
                 # aiosendspin takes the change before it sends, so record it before awaiting
-                self._scheduled_artwork = artwork
+                self._scheduled_artwork = None if artwork is None else (*artwork, image is not None)
                 if artwork is None:
                     await artwork_role.cancel_scheduled(ArtworkSource.ALBUM)
                 else:
@@ -3106,10 +3107,11 @@ class SendspinPlayer(SendspinBasePlayer):
         """Count the scheduled album artwork as sent once its start time has passed."""
         if self._scheduled_artwork is None:
             return
-        artwork_url, start_us = self._scheduled_artwork
+        artwork_url, start_us, loaded = self._scheduled_artwork
         provider = cast("SendspinProvider", self.provider)
         if start_us <= provider.server_api.clock.now_us():
-            self.last_sent_artwork_url = artwork_url
+            # a URL that failed to load is not counted as sent, so the next push loads it again
+            self.last_sent_artwork_url = artwork_url if loaded else None
             self._scheduled_artwork = None
 
     async def _album_artist(self, queue_item: QueueItem | None) -> str | None:
