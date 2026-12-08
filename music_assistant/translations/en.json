@@ -2895,6 +2895,8 @@
   "provider.sendspin.setup_flow.confirming.description": "Completing the secure pairing with the device.",
   "provider.sendspin.setup_flow.confirming.progress_text": "Completing pairing with the device...",
   "provider.sendspin.setup_flow.confirming.title": "Finishing pairing",
+  "provider.sendspin.setup_flow.enter_dynamic_pin.description": "Put the device in pairing mode first, then enter the code it gives you. Only trust a code that appears after you did that.",
+  "provider.sendspin.setup_flow.enter_dynamic_pin.title": "Enter the pairing code",
   "provider.sendspin.setup_flow.enter_pin.title": "Enter the pairing code",
   "provider.sendspin.setup_flow.enter_token.description": "Paste the device's pairing token to set up a secure connection.",
   "provider.sendspin.setup_flow.enter_token.title": "Enter the pairing token",
