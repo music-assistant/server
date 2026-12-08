@@ -1718,6 +1718,7 @@ class StreamsAudio:
         consumer_connected: Callable[[], bool] | None = None,
         seek_position_ms: int | None = None,
         read_ahead: ReadAhead | None = None,
+        continues_play_from_start: bool = False,
     ) -> AsyncGenerator[bytes]:
         """
         Get the (PCM) audio stream for a single queue item.
@@ -1743,6 +1744,8 @@ class StreamsAudio:
             exactly; takes the place of ``seek_position``.
         :param read_ahead: For a stream that is read ahead of its playback: holds back its
             reports to the provider until the reader starts that playback.
+        :param continues_play_from_start: Whether the stream continues a play of the item from
+            its start, whose audio up to the seek position its consumer had from elsewhere.
         """
         streamdetails = queue_item.streamdetails
         assert streamdetails
@@ -1916,7 +1919,8 @@ class StreamsAudio:
                         )
                         if read_ahead is None:
                             start_reported = self._notify_provider_stream_started(
-                                streamdetails, from_item_start=seek_position_ms == 0
+                                streamdetails,
+                                from_item_start=seek_position_ms == 0 or continues_play_from_start,
                             )
                     # trigger pre-buffering of the next item well before end
                     # to ensure the raw PCM is ready when the next item needs to be streamed.
