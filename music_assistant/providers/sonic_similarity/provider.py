@@ -388,12 +388,12 @@ class SonicSimilarityPlugin(PluginProvider):
         self._unregister_handles.clear()
         try:
             self.mass.tasks.unregister_scheduled_task(PERIODIC_REFRESH_TASK_ID)
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - cleanup must carry on
             self.logger.debug("Periodic refresh task unregister failed: %s", err)
         if self._clap_index is not None:
             try:
                 await self._clap_index.close()
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - cleanup must carry on
                 self.logger.debug("Character index close failed: %s", err)
             self._clap_index = None
         # Drop encoder ref so its (large) tensors can be GC'd.
@@ -471,6 +471,41 @@ class SonicSimilarityPlugin(PluginProvider):
             return UniqueList()
         return folder.items
 
+    async def search(
+        self,
+        search_query: str,
+        media_types: list[MediaType],
+        limit: int = 5,
+    ) -> SearchResults:
+        """Implement ProviderFeature.SEARCH via CLAP free-text → track similarity."""
+        if MediaType.TRACK not in media_types:
+            return SearchResults()
+        if self._clap_index is None or len(self._clap_index) == 0:
+            return SearchResults()
+        # Never hold up the timeout-less global SEARCH gather on the ~500MB encoder load:
+        # warm it in the background and short-circuit until it is ready. create_task dedupes
+        # on task_id while a load is in flight, and re-attempts after a previous load failed.
+        if self._text_encoder is None:
+            self.mass.create_task(
+                self._get_text_encoder(), task_id="sonic_similarity_text_encoder_warm"
+            )
+            return SearchResults()
+        emb_np = await self._embed_text_query(search_query)
+        if emb_np is None:
+            return SearchResults()
+        matches = await self._clap_index.search(emb_np, limit)
+
+        async def _resolve(provider: str, item_id: str) -> Track | None:
+            try:
+                return await self.mass.music.tracks.get(item_id, provider)
+            except MusicAssistantError:
+                return None
+
+        resolved = await asyncio.gather(
+            *[_resolve(cand.provider, cand.item_id) for cand in matches]
+        )
+        return SearchResults(tracks=[t for t in resolved if t is not None])
+
     @use_cache(60, base_class=RecommendationFolder, allow_expired_cache=True)
     async def _get_inspired_recommendations(
         self, user_id: str | None
@@ -497,7 +532,7 @@ class SonicSimilarityPlugin(PluginProvider):
                 media_types=[MediaType.TRACK],
                 fully_played_only=False,
             )
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - recommendations are optional
             self.logger.debug("recently_played failed: %s", err)
             return None
         if not recent:
@@ -588,41 +623,6 @@ class SonicSimilarityPlugin(PluginProvider):
             icon="mdi-shimmer",
             items=items,
         )
-
-    async def search(
-        self,
-        search_query: str,
-        media_types: list[MediaType],
-        limit: int = 5,
-    ) -> SearchResults:
-        """Implement ProviderFeature.SEARCH via CLAP free-text → track similarity."""
-        if MediaType.TRACK not in media_types:
-            return SearchResults()
-        if self._clap_index is None or len(self._clap_index) == 0:
-            return SearchResults()
-        # Never hold up the timeout-less global SEARCH gather on the ~500MB encoder load:
-        # warm it in the background and short-circuit until it is ready. create_task dedupes
-        # on task_id while a load is in flight, and re-attempts after a previous load failed.
-        if self._text_encoder is None:
-            self.mass.create_task(
-                self._get_text_encoder(), task_id="sonic_similarity_text_encoder_warm"
-            )
-            return SearchResults()
-        emb_np = await self._embed_text_query(search_query)
-        if emb_np is None:
-            return SearchResults()
-        matches = await self._clap_index.search(emb_np, limit)
-
-        async def _resolve(provider: str, item_id: str) -> Track | None:
-            try:
-                return await self.mass.music.tracks.get(item_id, provider)
-            except MusicAssistantError:
-                return None
-
-        resolved = await asyncio.gather(
-            *[_resolve(cand.provider, cand.item_id) for cand in matches]
-        )
-        return SearchResults(tracks=[t for t in resolved if t is not None])
 
     def _collect_status_text(self) -> tuple[str, str, str]:
         """
@@ -1658,7 +1658,7 @@ class SonicSimilarityPlugin(PluginProvider):
                 try:
                     await self._clap_index.add(row["provider"], row["item_id"], emb)
                     added += 1
-                except Exception as err:
+                except Exception as err:  # noqa: BLE001 - one failing item must not stop the rest
                     self.logger.debug(
                         "Add to Character index failed for %s/%s: %s",
                         row["provider"],
@@ -1737,7 +1737,7 @@ class SonicSimilarityPlugin(PluginProvider):
             try:
                 self._text_encoder = await asyncio.to_thread(self._load_text_encoder)
                 self.logger.info("CLAP text encoder loaded (lazy)")
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - model loading can fail in any way
                 self.logger.warning("CLAP text encoder load failed: %s", err)
                 self._text_encoder = None
         return self._text_encoder

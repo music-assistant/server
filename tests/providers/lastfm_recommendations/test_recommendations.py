@@ -394,6 +394,7 @@ async def test_artist_toptracks_are_matched_off_the_event_loop(
         (503, ""),
         (200, ""),
         (502, "[]"),
+        (503, '{"error": "Upstream request failed"}'),
         TimeoutError(),
     ],
     ids=[
@@ -402,6 +403,7 @@ async def test_artist_toptracks_are_matched_off_the_event_loop(
         "empty_error_body",
         "empty_body",
         "not_an_object",
+        "proxy_error_body",
         "timeout",
     ],
 )

@@ -18,10 +18,10 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Final, cast
 from uuid import uuid4
 
-from music_assistant_models.enums import PlaybackState
+from music_assistant_models.enums import MediaType, PlaybackState, RepeatMode
 from music_assistant_models.errors import PlayerCommandFailed
 
-from music_assistant.constants import CONF_PASSWORD, VERBOSE_LOG_LEVEL
+from music_assistant.constants import APPLICATION_NAME, VERBOSE_LOG_LEVEL
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.helpers.images import _extract_imageproxy_id, get_image_thumb_path
 from music_assistant.helpers.named_pipe import AsyncNamedPipeWriter
@@ -30,10 +30,14 @@ from music_assistant.helpers.util import strip_control_characters
 from music_assistant.providers.airplay.constants import (
     AIRPLAY_ARTWORK_RENDER_TIMEOUT,
     AIRPLAY_ARTWORK_SIZE,
+    AIRPLAY_BUFFERED_PACING_MARGIN_MS,
     AIRPLAY_CONTENT_CUT_TOLERANCE_MS,
     AIRPLAY_DEFAULT_PORT,
     AIRPLAY_JOIN_START_ACK_TIMEOUT_MS,
     AIRPLAY_PCM_FORMAT,
+    AIRPLAY_RAOP_SEND_AHEAD_MS,
+    AIRPLAY_REPLACE_ANSWER_TIMEOUT,
+    AIRPLAY_STANDARD_BUFFER_MS,
     AIRPLAY_START_ACK_TIMEOUT_MS,
     AIRPLAY_STOP_ACK_TIMEOUT,
     CLI_PROBLEM_MARKERS,
@@ -50,7 +54,8 @@ from music_assistant.providers.airplay.constants import (
     StreamingProtocol,
 )
 from music_assistant.providers.airplay.helpers import (
-    CLI_CLOCK_OFFSET_NS,
+    cli_clock_args,
+    cli_clock_time,
     default_buffer_depth,
     generate_active_remote_id,
     get_cli_binary,
@@ -59,7 +64,7 @@ from music_assistant.providers.airplay.helpers import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Coroutine, Mapping
 
     from music_assistant_models.media_items import AudioFormat
     from music_assistant_models.player import PlayerMedia
@@ -76,6 +81,9 @@ if TYPE_CHECKING:
 # and only the pending ack is answered with a failure.
 CLI_ERROR_AUTH_REQUIRED: Final[str] = "auth_required"
 CLI_ERROR_AUTH_FAILED: Final[str] = "auth_failed"
+# The receiver turned the pairing attempt away for now (backoff, busy) without
+# judging a secret.
+CLI_ERROR_PAIRING_REFUSED: Final[str] = "pairing_refused"
 # A receiver that wants a password challenges with 401. A 403 is a flat refusal
 # of the pairing handshake itself, which no password can satisfy, so it must not
 # be read as a verdict on one.
@@ -83,6 +91,7 @@ CLI_STATUS_REFUSED: Final[int] = 403
 CLI_ERROR_START_FAILED: Final[str] = "start_failed"
 CLI_ERROR_FLUSH_FAILED: Final[str] = "flush_failed"
 CLI_ERROR_ANNOUNCE_FAILED: Final[str] = "announce_failed"
+CLI_ERROR_REPLACE_FAILED: Final[str] = "replace_failed"
 CLI_NATIVE_CONTROL_FAILURE: Final[str] = "[ERROR] AirPlay 2 control channel failed"
 
 _CLI_ERROR_CODE_RE = re.compile(r"\bcode=(\S+)")
@@ -191,7 +200,9 @@ class AirPlayStream:
         # answer clears the other.
         self._started = asyncio.Event()
         self._start_ack: tuple[int, int] | None = None
-        self._progress_anchor_generation = 0
+        # Moves on with every stop, FLUSH and START: what was timed on the anchor before
+        # one, or counted of the audio written for it, no longer holds after it.
+        self._anchor_generation = 0
         self._start_error: CliError | None = None
         # The binary's answers to an ANNOUNCE arm: announce_started carries the
         # actual audible instant plus clip duration, a reported announce failure
@@ -203,14 +214,31 @@ class AirPlayStream:
         self._announce_ack: tuple[int, int] | None = None
         self._announce_error: CliError | None = None
         self._announce_done_cancelled = False
+        # The binary's answer to a REPLACE: how much of the tail it had sent already,
+        # or the failure it reported instead (each answer clears the other). The
+        # answer names no command, so the lock keeps one command waiting for it.
+        self._replaced = asyncio.Event()
+        self._replace_late_bytes: int = 0
+        self._replace_error: CliError | None = None
+        self._replace_lock = asyncio.Lock()
         # Whether the last commanded START was a late-join start: routes the
         # post-commit correction log level (a corrected join is the routine
         # landing path, a corrected origin start is a loud signal).
         self._start_was_join = False
+        # Whether the stream awaits its first state report since connecting or the last
+        # START. A receiver can echo a play command for that start before it arrives.
+        self.start_pending: bool = False
+        # The native level the session starts at, read when connecting (None when the
+        # device keeps its own level, see AirPlayPlayer.native_start_volume).
+        self._native_start_volume: int | None = None
         # Receiver storm guard state: last-honored monotonic time per remote
-        # transport command, plus a counter of suppressed repeats.
-        self._remote_command_last: dict[str, float] = {}
+        # command, with its arguments (the position of a seek, the state a
+        # shuffle or repeat asks for), plus a counter of suppressed repeats.
+        self._remote_command_last: dict[str, tuple[float, str]] = {}
         self._remote_commands_suppressed: int = 0
+        # What the binary was last told of the controls to offer and the state
+        # of shuffle and repeat, by command key (CONTROLS, SHUFFLE, REPEAT).
+        self._remote_controls: dict[str, str] = {}
         # Set when the binary reports the first audio bytes of the current
         # start cycle arriving on its stdin ([STATUS] audio). Together with
         # `connected` this makes readiness fully event-driven, so START can
@@ -260,6 +288,9 @@ class AirPlayStream:
         self.latency_lead_ms: int = 0
         self.device_min_frames: int = 0
         self.device_max_frames: int = 0
+        # The receiver queue depth (ms) the binary was started with, 0 when it was left
+        # to the binary's own default.
+        self._queue_depth_ms: int = 0
         # Minimum lead (ms) a warm commanded START needs for exact placement.
         # Nonzero on the splice timeline, the default for every native AirPlay 2
         # session, where the receiver's queued audio plays out before the new
@@ -319,6 +350,40 @@ class AirPlayStream:
         """Return boolean if the device connection has been established."""
         return self._connected.is_set()
 
+    @property
+    def receiver_closed(self) -> bool:
+        """Whether the receiver ended the session itself, e.g. when another sender took over."""
+        return self._receiver_closed
+
+    @property
+    def audio_bytes_written(self) -> int:
+        """Return how many bytes of audio were written to the binary since it started."""
+        return self._cli_proc.stdin_bytes_written if self._cli_proc else 0
+
+    @property
+    def delivery_lead_ms(self) -> int:
+        """
+        Return how far ahead of the audible position audio is sent to the receiver (ms).
+
+        Audio closer to the audible position than this left the binary already and
+        can no longer be changed: an announcement is mixed into, and written audio
+        is replaced in, what lies beyond it.
+        """
+        if self.buffered_route:
+            # a buffered stream reports no warm lead, so this follows how the binary paces it
+            sample_rate = self.pcm_format.sample_rate
+            margin_frames = AIRPLAY_BUFFERED_PACING_MARGIN_MS * sample_rate // 1000
+            if self.device_max_frames > margin_frames:
+                # the buffer the receiver reported also bounds a deeper queue that was asked for
+                return (self.device_max_frames - margin_frames) * 1000 // sample_rate
+            return max(
+                self._queue_depth_ms,
+                AIRPLAY_STANDARD_BUFFER_MS - AIRPLAY_BUFFERED_PACING_MARGIN_MS,
+            )
+        if self.warm_lead_ms > 0:
+            return self.warm_lead_ms
+        return (self.latency_lead_ms or AIRPLAY_STANDARD_BUFFER_MS) + AIRPLAY_RAOP_SEND_AHEAD_MS
+
     async def connect(
         self,
         use_shared_ptp: bool | None = None,
@@ -339,6 +404,12 @@ class AirPlayStream:
         # A fresh cliairplay process re-anchors from scratch, so drop any shift
         # carried on this stream object.
         self.reset_reanchor_shift()
+        # Covers the echo a receiver sends before START, e.g. while the group awaits
+        # its members' clock readiness.
+        self.start_pending = True
+        # Read before the receiver is reached: a device that sets a level of its own when
+        # a session starts may have reported it by the time the session is connected.
+        self._native_start_volume = self.player.native_start_volume
         args = await self._build_cli_args(use_shared_ptp)
         self.player.logger.debug("Starting cliairplay for player %s", self.player.protocol_id)
         self._cli_proc = AsyncProcess(args, stdin=True, stdout=True, stderr=True, name="cliairplay")
@@ -350,7 +421,7 @@ class AirPlayStream:
         except BaseException:
             try:
                 await self._cleanup_failed_start()
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - cleanup must not hide the start error
                 self.player.logger.warning("Failed to clean up cliairplay startup: %s", err)
             raise
 
@@ -362,8 +433,9 @@ class AirPlayStream:
         are not dropped.
 
         :raises PlayerCommandFailed: If the binary reported that the device needs
-            a password, rejected the configured one, or never opened the command
-            pipe that carries playback commands.
+            a password, rejected the configured one, turned the pairing attempt
+            away for now, or never opened the command pipe that carries playback
+            commands.
         :raises TimeoutError: If the connection was not established for any other
             reason (including an unreported one).
         """
@@ -390,6 +462,9 @@ class AirPlayStream:
             self._metadata_item_identity = ""
             self._pending_metadata_checksum = ""
             self._metadata_generation += 1
+            self._remote_controls.clear()
+        # ahead of the metadata, so the receiver offers the right commands from the start
+        await self.send_remote_controls()
         # Push track metadata before START. Some receivers (notably Sonos) hold
         # back audio rendering until they receive track metadata; deferring it
         # can keep them silent past the commanded start. Artwork rides the
@@ -400,15 +475,24 @@ class AirPlayStream:
         # connect, so its delivery continues on a background task.
         await self._send_current_metadata(defer_artwork_followup=True)
         # An AirPlay volume command writes the receiver's own volume and persists there
-        # after the session ends, so it is only sent when nothing else owns this output's
-        # volume: otherwise the device keeps playing at the level its own app or remote is
-        # set to. A latched mute would start the stream silent, so it does travel along.
-        if self.player.owns_volume or self.player.volume_muted:
+        # after the session ends, so the level of this output is only sent when nothing
+        # else owns its volume: otherwise the device keeps playing at the level its own app
+        # or remote is set to. A latched mute would start the stream silent, so it does
+        # travel along. A device whose audio is not heard (the Apple TV of a set) gets
+        # neither.
+        if self.player.renders_audio and (self.player.owns_volume or self.player.volume_muted):
             # Repeat after 2 seconds because some players ignore the first volume command
             # (https://github.com/music-assistant/support/issues/3330). The repeat reads
             # the level when it fires, so it never replays a value that changed since.
             await self._send_current_volume()
             self.mass.call_later(2, self._send_current_volume)
+        elif self.player.renders_audio and (level := self._native_start_volume) is not None:
+            # A device that sets a level of its own when a session starts without one is
+            # handed the native level it had before connecting. The repeat also corrects a
+            # level the device only sets after this first command, but never undoes a
+            # volume command given through Music Assistant meanwhile.
+            await self.send_cli_command(f"VOLUME={level}")
+            self.mass.call_later(2, self._resend_native_start_volume, level, time.monotonic())
         # settle the position and any artwork that missed the bundle budget
         # on top of the identity push above
         self.player.on_player_media_updated()
@@ -420,7 +504,7 @@ class AirPlayStream:
         :param force: If True, kill the process once it confirmed the STOP (bounded)
             instead of waiting for it to exit.
         """
-        self._progress_anchor_generation += 1
+        self._anchor_generation += 1
         async with self._stop_lock:
             if self._cleanup_complete:
                 return
@@ -512,7 +596,7 @@ class AirPlayStream:
             return False
         if (cli_proc := self._cli_proc) is None:
             return False
-        self._progress_anchor_generation += 1
+        self._anchor_generation += 1
         # The FLUSH travels on the command pipe while audio travels on stdin, so
         # the binary can run its drain while bytes we already handed to stdin are
         # still in flight, and can read a write issued after it. Either would land
@@ -620,6 +704,31 @@ class AirPlayStream:
             return False
         return self._announce_error is None and not self._announce_done_cancelled
 
+    def replace_written_audio(
+        self, tail_bytes: int, timeout: float = AIRPLAY_REPLACE_ANSWER_TIMEOUT
+    ) -> Coroutine[Any, Any, int | None]:
+        """
+        Take back the audio written last, so that the audio written next plays in its place.
+
+        The tail is the audio written last as of this call, so the audio that replaces
+        it can be written right away: the coroutine this returns has the binary take
+        the tail back. Only audio the binary has not sent to the receiver yet is taken
+        back (see :attr:`delivery_lead_ms`). What it sent of the tail plays as it was
+        written, and the binary drops as much from the start of the audio written next,
+        which keeps that audio at its place on the timeline.
+
+        :param tail_bytes: How much audio to take back, counted back from the end of
+            what was written. A whole number of frames.
+        :param timeout: Seconds to wait for the answer of the binary.
+        :return: A coroutine that returns how many bytes of the tail had been sent
+            already, also 0 when a flush or a new start dropped the tail before the
+            command went out. None when the binary refused the command or did not
+            answer it (one that does not know the command ignores it).
+        """
+        return self._replace_written_audio(
+            tail_bytes, self.audio_bytes_written, self._anchor_generation, timeout
+        )
+
     async def wait_audio_present(self, timeout: float = 5.0) -> bool:
         """
         Wait until the binary reports the current start cycle's audio arriving.
@@ -689,13 +798,14 @@ class AirPlayStream:
         """
         if not self.running or not self.connected:
             raise RuntimeError("Cannot start playback without a connected cliairplay process")
-        self._progress_anchor_generation += 1
-        progress_generation = self._progress_anchor_generation
+        self._anchor_generation += 1
+        progress_generation = self._anchor_generation
         # A START re-anchors playout from scratch — the binary zeroes its own
         # re-anchor total on start/resume — so drop any shift accumulated against
         # the previous anchor (this also covers the warm-seek FLUSH->refill->START
         # path) to keep the server and binary baselines aligned.
         self.reset_reanchor_shift()
+        self.start_pending = True
         # Whatever was pending belongs to the anchor being replaced here; a later
         # report describes what this start cycle was handed.
         self.audio_pending_ms = 0
@@ -779,6 +889,18 @@ class AirPlayStream:
                 abort_existing=True,
             )
         return audible_unix_ms
+
+    def announce_position_at(self, audible_unix_ms: int) -> None:
+        """
+        Send the receiver its position once a start instant becomes audible.
+
+        :param audible_unix_ms: The acknowledged audible start instant, in unix milliseconds.
+        """
+        self.mass.create_task(
+            self._send_start_progress_anchor(audible_unix_ms, self._anchor_generation),
+            task_id=f"airplay_progress_after_start_{self._stream_id}",
+            abort_existing=True,
+        )
 
     def rebase_position(self, position_ms: int) -> None:
         """
@@ -888,17 +1010,24 @@ class AirPlayStream:
                         artwork_file, artwork_render = await self._render_artwork_bounded(
                             artwork_url, metadata_generation
                         )
+                    # The controls to offer and their state ride along when
+                    # they changed: the receiver takes them with the now-playing
+                    # item, and an Apple TV keeps those of the first one for the
+                    # session, whichever push gets to the binary first.
+                    controls = self._take_remote_controls()
+                    cmd = "".join(f"{key}={value}\n" for key, value in controls.items())
                     # ITEMID gives the binary a stable per-track identity, so
                     # a later tag refinement for the same queue item (library
                     # enrichment can settle after playback starts) updates the
                     # receiver's now-playing item in place instead of
                     # presenting as a new track.
-                    cmd = f"TITLE={title}\nARTIST={artist}\nALBUM={album}\n"
+                    cmd += f"TITLE={title}\nARTIST={artist}\nALBUM={album}\n"
                     cmd += f"DURATION={duration}\nITEMID={item_id}\n"
                     if artwork_file:
                         cmd += f"ARTWORKFILE={artwork_file}\n"
                     cmd += "ACTION=SENDMETA\n"
                     if not await self.send_cli_command(cmd):
+                        self._forget_remote_controls(controls)
                         if artwork_render is not None:
                             # the identity push never went out, so drop the
                             # render and let the next update retry from scratch
@@ -956,9 +1085,89 @@ class AirPlayStream:
                     artwork_url, metadata_generation, artwork_render
                 )
 
+    async def send_remote_controls(self) -> None:
+        """Tell the receiver which controls to offer for what plays, and their state, on a change."""
+        if not (controls := self._take_remote_controls()):
+            return
+        if not await self.send_cli_command(
+            "\n".join(f"{key}={value}" for key, value in controls.items())
+        ):
+            self._forget_remote_controls(controls)
+
+    def handle_stream_loss(self, *, rejoin: bool = True) -> bool:
+        """
+        Take the player of a stream that was lost out of its group, and line up its return.
+
+        A speaker of a set takes its set along. A set that plays on its own stops: it plays on
+        all of its speakers or not at all.
+
+        :param rejoin: Whether to line up its return, which a join that failed does not get.
+        :return: Whether the player led its group, whose state the player controller settles.
+        """
+        player = self.player
+        # a speaker of a set leaves and re-joins a group with its set
+        owner = player.owner or player
+        # Candidates for the automatic re-join: the leader this member
+        # was synced to (plus its other members, in case leadership
+        # transfers while the backoff runs), or - when this was the
+        # leader itself - the members that survive it. Captured before
+        # the ungroup below mutates the group state (create_task
+        # starts eagerly).
+        was_leader = bool(owner.group_members)
+        group_id = owner.player.active_group if owner.player else None
+        if owner.synced_to:
+            rejoin_candidates = [owner.synced_to]
+            if leader := owner.provider.get_protocol(owner.synced_to):
+                rejoin_candidates += [
+                    member_id
+                    for member_id in leader.group_members
+                    if member_id not in (owner.protocol_id, owner.synced_to)
+                ]
+        else:
+            rejoin_candidates = [m for m in owner.group_members if m != owner.protocol_id]
+        # Hand off to the player controller so it drops just this member, or
+        # transfers leadership to a healthy member, instead of dissolving the
+        # whole group over a single dead transport. A sync leader is left in
+        # its current state here on purpose: the controller only transfers
+        # leadership while the queue still looks active, and transfer_queue or
+        # dissolve sets the final state.
+        # The player leaves the group of its AirPlay sync leader only:
+        # cmd_ungroup acts on the player at the visible/group level, which can
+        # remove the member from its (sync)group - or, for a static member,
+        # release the whole group (HA unjoin semantics) - over one dead
+        # transport. The device fell out; its membership is intent that must
+        # survive, so only the leader's live session loses it.
+        if owner.synced_to:
+            sync_leader = owner.provider.get_protocol(owner.synced_to)
+            leader_player = sync_leader.player if sync_leader else None
+        else:
+            leader_player = owner.player if was_leader else None
+        leaving: asyncio.Task[None] | None = None
+        if leader_player is not None and owner.player is not None:
+            leaving = self.mass.create_task(
+                self._leave_group(leader_player, owner.player.player_id)
+            )
+        if rejoin and rejoin_candidates and not self._receiver_closed:
+            # the group (or its successor) may still be playing:
+            # schedule attempts to re-join it
+            if was_leader:
+                # it leads the group until it has left it, which waits for other commands
+                owner.schedule_group_rejoin(rejoin_candidates, group_id, after=leaving)
+            else:
+                owner.schedule_group_rejoin(rejoin_candidates, group_id)
+        if (
+            (owner is not player or player.speakers)
+            and not was_leader
+            and not owner.synced_to
+            and (session := self.session)
+        ):
+            # a set plays on all of its speakers or not at all
+            self.mass.create_task(session.stop())
+        return was_leader
+
     def _full_media_duration(self, metadata: PlayerMedia) -> int:
         """
-        Return the media's full track duration in seconds.
+        Return the media's full track duration in whole seconds.
 
         The queue rewrites ``PlayerMedia.duration`` to the REMAINING time on a
         seek (the stream-restart convention for players whose position resets
@@ -980,7 +1189,7 @@ class AirPlayStream:
                 ) or queue_item.duration
                 if full_duration:
                     return min(int(full_duration), 3600)
-        return min(metadata.duration or 0, 3600)
+        return min(int(metadata.duration or 0), 3600)
 
     async def _render_artwork_bounded(
         self, artwork_url: str, metadata_generation: int
@@ -1103,14 +1312,14 @@ class AirPlayStream:
             prov.dacp_id,
             "--activeremote",
             self.active_remote_id,
+            "--client-name",
+            APPLICATION_NAME,
             "--cmdpipe",
             self.commands_pipe.path,
             "--samplerate",
             str(self.pcm_format.sample_rate),
             "--bitdepth",
             str(self.pcm_format.bit_depth),
-            "--clock-offset-ns",
-            str(CLI_CLOCK_OFFSET_NS),
         ]
         if timing_arg:
             args += ["--timing", timing_arg]
@@ -1142,7 +1351,7 @@ class AirPlayStream:
             metadata_caps = raop_info.decoded_properties.get("md")
             if metadata_caps or target_protocol == StreamingProtocol.RAOP:
                 args += ["--md", metadata_caps or ""]
-        if target_protocol == StreamingProtocol.RAOP and self.player.config.get_value(
+        if target_protocol == StreamingProtocol.RAOP and self.player.settings.get_value(
             CONF_ENCRYPTION, True
         ):
             args += ["--encrypt"]
@@ -1181,8 +1390,8 @@ class AirPlayStream:
             args += ["--secret", auth_secret]
 
         # Device password
-        if password := self.player.config.get_value(CONF_PASSWORD):
-            args += ["--password", str(password)]
+        if password := self.player.device_password:
+            args += ["--password", password]
 
         # Shared PTP daemon clock (multi-room sync for native AP2 streams). The
         # decision is made once per session and passed in, so every native AP2
@@ -1196,13 +1405,14 @@ class AirPlayStream:
             # stock depth. The stored value wins; Automatic (0) resolves
             # through the same device-family table that seeds the config
             # entry default, so selecting it never downgrades a device.
-            depth_ms = cast("int", self.player.config.get_value(CONF_BUFFER_DEPTH) or 0)
+            depth_ms = cast("int", self.player.settings.get_value(CONF_BUFFER_DEPTH) or 0)
             if not depth_ms:
                 depth_ms = default_buffer_depth(
                     self.player.device_info.manufacturer or "",
                     self.player.device_info.model or "",
                     get_decoded_property(airplay_info, "fv") if airplay_info else None,
                 )
+            self._queue_depth_ms = depth_ms
             if depth_ms:
                 args += ["--latency", str(depth_ms)]
             shared_ptp = prov.ptp_daemon_ready if use_shared_ptp is None else use_shared_ptp
@@ -1241,6 +1451,10 @@ class AirPlayStream:
         elif self.prov.logger.isEnabledFor(logging.DEBUG):
             args += ["--debug", "5"]
 
+        # Read after the last await: the process exists before anything else can run,
+        # and from then on it pins the rate of the timeline it was given.
+        args += cli_clock_args(self.mass.timeline_clock)
+
         # Audio is fed continuously on the process stdin; the binary reads it into
         # a single ring buffer for the whole session lifetime (flushed and
         # refilled in place on a seek, never reconnected).
@@ -1260,7 +1474,11 @@ class AirPlayStream:
           [STATUS] capabilities requested=<hex> realtime_formats=<hex> realtime_known=<0|1>
             buffered_formats=<hex> buffered_known=<0|1>
           [STATUS] mrp path=<command> status=<http status>
-          [EVENT] remote command=<play|pause|play_pause|next|previous>
+          [EVENT] remote command=<play|pause|play_pause|stop|next|previous>
+          [EVENT] remote command=seek position_ms=<int>
+          [EVENT] remote command=skip interval_ms=<signed int>
+          [EVENT] remote command=shuffle enabled=<0|1>
+          [EVENT] remote command=repeat mode=<off|one|all>
         """
         if not self._cli_proc:
             return
@@ -1288,7 +1506,11 @@ class AirPlayStream:
 
     def _parse_remote_event(self, line: str) -> None:
         """Dispatch a normalized remote command reported by cliairplay."""
-        command_value = line.removeprefix("[EVENT] remote command=").strip()
+        event = line.removeprefix("[EVENT] remote command=").strip()
+        command_value, _, arguments = event.partition(" ")
+        if command_value == AirPlayRemoteCommand.SKIP:
+            self._parse_remote_skip(arguments.split())
+            return
         try:
             command = AirPlayRemoteCommand(command_value)
         except ValueError:
@@ -1296,21 +1518,54 @@ class AirPlayStream:
                 "Ignoring unknown cliairplay remote command: %s", command_value
             )
             return
+        fields = dict(argument.partition("=")[::2] for argument in arguments.split())
+        position_ms: int | None = None
+        if command == AirPlayRemoteCommand.SEEK:
+            try:
+                position_ms = int(fields.get("position_ms", ""))
+            except ValueError:
+                self.player.logger.warning("Ignoring a remote seek without a position")
+                return
+        elif command == AirPlayRemoteCommand.SHUFFLE and fields.get("enabled") not in ("0", "1"):
+            self.player.logger.warning("Ignoring a remote shuffle without a state")
+            return
+        elif command == AirPlayRemoteCommand.REPEAT and fields.get("mode") not in (
+            RepeatMode.OFF,
+            RepeatMode.ONE,
+            RepeatMode.ALL,
+        ):
+            self.player.logger.warning("Ignoring a remote repeat without a mode")
+            return
         # Receiver storm guard: MediaRemote re-sends an unfulfilled transport
         # command at ~10 Hz (measured on tvOS: a next-track storm at end of
         # item drowned the whole server in seeks until playback collapsed).
         # No human intends repeats that fast, so only one command per window
         # is honored; the suppressed repeats are counted and reported loudly
-        # as the support signal.
-        window = (
-            2.0 if command in (AirPlayRemoteCommand.NEXT, AirPlayRemoteCommand.PREVIOUS) else 0.5
+        # as the support signal. A seek to another position, or a shuffle or
+        # repeat asking another state, is not a repeat. Next/previous and stop
+        # take a while to take effect, and a receiver repeats a stop (about
+        # every 200 ms) for as long as playback goes on. An Apple TV sends one
+        # press of repeat as four of the same command, about 105 ms apart.
+        slow_commands = (
+            AirPlayRemoteCommand.NEXT,
+            AirPlayRemoteCommand.PREVIOUS,
+            AirPlayRemoteCommand.STOP,
         )
+        window = 2.0 if command in slow_commands else 0.5
         now = time.monotonic()
-        last = self._remote_command_last.get(command_value, 0.0)
-        if now - last < window:
+        last, last_arguments = self._remote_command_last.get(command_value, (0.0, ""))
+        if now - last < window and arguments == last_arguments:
             self._remote_commands_suppressed += 1
             suppressed = self._remote_commands_suppressed
-            if suppressed in (1, 10) or suppressed % 100 == 0:
+            # routine repeats are no storm yet: a stop until playback has ended, the burst
+            # of one repeat press, a second tap before the state of the first came back
+            expected_repeats = (
+                AirPlayRemoteCommand.STOP,
+                AirPlayRemoteCommand.SHUFFLE,
+                AirPlayRemoteCommand.REPEAT,
+            )
+            first_reported = 10 if command in expected_repeats else 1
+            if suppressed in (first_reported, 10) or suppressed % 100 == 0:
                 self.player.logger.warning(
                     "Storm guard: suppressed %d repeated remote '%s' "
                     "command(s) from %s within %.1fs",
@@ -1320,10 +1575,33 @@ class AirPlayStream:
                     window,
                 )
             return
-        self._remote_command_last[command_value] = now
+        self._remote_command_last[command_value] = (now, arguments)
         self._remote_commands_suppressed = 0
         prov = cast("AirPlayProvider", self.prov)
-        prov.handle_remote_command(self.player, command)
+        if command == AirPlayRemoteCommand.SEEK:
+            prov.handle_remote_command(self.player, command, position_ms=position_ms)
+        elif command == AirPlayRemoteCommand.SHUFFLE:
+            prov.handle_remote_command(
+                self.player, command, shuffle_enabled=fields["enabled"] == "1"
+            )
+        elif command == AirPlayRemoteCommand.REPEAT:
+            prov.handle_remote_command(self.player, command, repeat_mode=RepeatMode(fields["mode"]))
+        else:
+            prov.handle_remote_command(self.player, command)
+
+    def _parse_remote_skip(self, arguments: list[str]) -> None:
+        """Dispatch a skip forward or back asked of the receiver."""
+        fields = dict(argument.partition("=")[::2] for argument in arguments)
+        try:
+            interval_ms = int(fields.get("interval_ms", ""))
+        except ValueError:
+            interval_ms = 0
+        if not interval_ms:
+            self.player.logger.warning("Ignoring a remote skip without an interval")
+            return
+        # not held against the last one: two skips of the same length are two commands
+        prov = cast("AirPlayProvider", self.prov)
+        prov.handle_remote_command(self.player, AirPlayRemoteCommand.SKIP, interval_ms=interval_ms)
 
     def _parse_mrp_status(self, line: str) -> None:
         """
@@ -1461,10 +1739,11 @@ class AirPlayStream:
           [STATUS] receiver_closed (the receiver ended the session itself)
           [STATUS] announce_started at_unix_ms=<ms> duration_ms=<ms>
           [STATUS] announce_done [cancelled=1]
+          [STATUS] replaced requested_bytes=<n> late_bytes=<n> [head_unix_ms=<ms>]
           [STATUS] error code=<slug> http=<int> detail="<short text>"
-            (auth_required/auth_failed/connect_failed are terminal; the
-             start_failed/flush_failed/announce_failed command slugs answer
-             a pending ack)
+            (auth_required/auth_failed/pairing_refused/connect_failed are terminal; the
+             start_failed/flush_failed/announce_failed/replace_failed command slugs
+             answer a pending ack)
           [ERROR] <message>
         """
         player = self.player
@@ -1520,53 +1799,20 @@ class AirPlayStream:
                         logger.warning(
                             "cliairplay process stopped unexpectedly for %s", player.display_name
                         )
-                    # Candidates for the automatic re-join: the leader this member
-                    # was synced to (plus its other members, in case leadership
-                    # transfers while the backoff runs), or - when this was the
-                    # leader itself - the members that survive it. Captured before
-                    # the ungroup below mutates the group state (create_task
-                    # starts eagerly).
-                    was_leader = bool(player.group_members)
-                    if player.synced_to:
-                        rejoin_candidates = [player.synced_to]
-                        if leader := player.provider.get_protocol(player.synced_to):
-                            rejoin_candidates += [
-                                member_id
-                                for member_id in leader.group_members
-                                if member_id not in (player.protocol_id, player.synced_to)
-                            ]
-                    else:
-                        rejoin_candidates = [
-                            m for m in player.group_members if m != player.protocol_id
-                        ]
-                    # Hand off to the player controller so it drops just this member, or
-                    # transfers leadership to a healthy member, instead of dissolving the
-                    # whole group over a single dead transport. A sync leader is left in
-                    # its current state here on purpose: the controller only transfers
-                    # leadership while the queue still looks active, and transfer_queue or
-                    # dissolve sets the final state.
-                    # The player leaves the group of its AirPlay sync leader only:
-                    # cmd_ungroup acts on the player at the visible/group level, which can
-                    # remove the member from its (sync)group - or, for a static member,
-                    # release the whole group (HA unjoin semantics) - over one dead
-                    # transport. The device fell out; its membership is intent that must
-                    # survive, so only the leader's live session loses it.
-                    if player.synced_to:
-                        sync_leader = player.provider.get_protocol(player.synced_to)
-                        leader_player = sync_leader.player if sync_leader else None
-                    else:
-                        leader_player = player.player if was_leader else None
-                    if leader_player is not None and player.player is not None:
-                        self.mass.create_task(
-                            self._leave_group(leader_player, player.player.player_id)
-                        )
-                    if rejoin_candidates and not self._receiver_closed:
-                        # the group (or its successor) may still be playing:
-                        # schedule bounded attempts to re-join it
-                        player.schedule_group_rejoin(rejoin_candidates)
-                    if was_leader:
+                    if not player.renders_audio:
+                        # the device of a set only shows what its speakers play: they play on
+                        if (session := self.session) is not None:
+                            self.mass.create_task(
+                                session.end_silent_member(player, taken_over=self._receiver_closed)
+                            )
+                        return
+                    # a stream that never connected is a join that failed, which lines up no
+                    # return of its own
+                    if self.handle_stream_loss(rejoin=self.connected):
                         return
                 player.set_state_from_stream(state=PlaybackState.IDLE, elapsed_time=0, stream=self)
+                if not self.ended_cleanly:
+                    self._restart_lost_queue()
             finally:
                 if self._input_ended:
                     # the binary reports eof only once its drain is done, yet keeps the
@@ -1575,6 +1821,37 @@ class AirPlayStream:
                     self.mass.create_task(self.stop())
                 else:
                     await self.commands_pipe.remove()
+
+    def _restart_lost_queue(self) -> None:
+        """Ask the queue of a solo player that lost its stream to restart where it plays now."""
+        player = self.player
+        media = self.session.media if self.session else None
+        if self._receiver_closed or self.prevent_playback:
+            reason = "another sender or source took the device over"
+        elif (
+            media is None
+            or not media.queue_session_id
+            or player.player is None
+            or media.source_id != player.player.player_id
+        ):
+            # the stream of a group plays the queue of the group or its leader, which the
+            # group re-join covers; a Sendspin bridge stream has no session
+            reason = "it did not play the queue of this player"
+        elif self.mass.player_queues.restart_lost_flow_stream(
+            media.source_id, media.queue_session_id
+        ):
+            player.logger.debug(
+                "Requested a restart of the queue of %s after its stream was lost",
+                player.display_name,
+            )
+            return
+        else:
+            reason = "the queue was halted, moved on, played out or restarted too often"
+        player.logger.debug(
+            "Not restarting the queue of %s after its stream was lost: %s",
+            player.display_name,
+            reason,
+        )
 
     def _handle_status_line(self, line: str) -> bool:  # noqa: C901, PLR0912, PLR0915
         """Dispatch one cliairplay status line; True ends the stderr loop."""
@@ -1591,6 +1868,7 @@ class AirPlayStream:
             else:
                 self._update_elapsed(millis / 1000)
         elif "[STATUS] paused" in line:
+            self.start_pending = False
             player.set_state_from_stream(state=PlaybackState.PAUSED, stream=self)
         elif "[STATUS] started " in line:
             try:
@@ -1663,6 +1941,11 @@ class AirPlayStream:
         elif "[STATUS] announce_done" in line:
             self._announce_done_cancelled = "cancelled=1" in line
             self._announce_done.set()
+        elif "[STATUS] replaced " in line:
+            fields = dict(part.split("=", 1) for part in line.split() if "=" in part)
+            self._replace_late_bytes = _status_int(fields, "late_bytes")
+            self._replace_error = None
+            self._replaced.set()
         elif "[STATUS] audio " in line:
             if "buffered_ms=" in line:
                 try:
@@ -1707,6 +1990,7 @@ class AirPlayStream:
         elapsed_time += self._start_position
         # The binary only emits this status while actually playing, so it is
         # also the signal that drives the player into the PLAYING state.
+        self.start_pending = False
         self.player.set_state_from_stream(
             state=PlaybackState.PLAYING, elapsed_time=elapsed_time, stream=self
         )
@@ -1769,13 +2053,19 @@ class AirPlayStream:
                 image_format="JPEG",
                 flatten_transparency=True,
             )
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - artwork is optional, playback goes on without it
             self.player.logger.debug("Could not prepare artwork: %s", err)
             return None
 
     def _current_metadata(self) -> PlayerMedia | None:
         """Return the media the active stream should push to the device."""
-        metadata = self.session.media if self.session else self.player.current_media
+        owner = self.player.owner
+        state_media = owner.player.current_media if owner and owner.player else None
+        if self.session is None:
+            # a Sendspin bridge stream: it plays what its player plays, which is
+            # also what the media-updated pushes send
+            return state_media
+        metadata = self.session.media
         # Prefer the state-composed media when it describes the same queue
         # item: core composes the canonical display text there (title with
         # version, album fallbacks, live radio tags), while the session media
@@ -1784,7 +2074,6 @@ class AirPlayStream:
         # identity checksum back and forth — and every flip is a full
         # now-playing replace that makes an Apple TV degrade its Now Playing
         # screen on the next track change.
-        state_media = self.player.player.current_media if self.player.player else None
         if (
             metadata is not None
             and state_media is not None
@@ -1792,13 +2081,55 @@ class AirPlayStream:
             and state_media.queue_item_id == metadata.queue_item_id
         ):
             return state_media
+        # A live source only names itself on the session media ("Spotify Connect
+        # (Kitchen)"); the state media carries the track it plays right now.
+        if (
+            metadata is not None
+            and metadata.media_type == MediaType.AUDIO_SOURCE
+            and state_media is not None
+            and not state_media.queue_item_id
+            and state_media.title
+        ):
+            return state_media
         return metadata
+
+    def _take_remote_controls(self) -> dict[str, str]:
+        """
+        Return what the binary was not told yet of the controls to offer, by command key.
+
+        They count as told from here on, so a push that starts meanwhile leaves them out.
+        """
+        controls = cast("AirPlayProvider", self.prov).get_remote_controls(self.player)
+        # the state goes ahead of the list, so a button that is newly offered shows it at once
+        current: dict[str, str] = {}
+        if AirPlayRemoteCommand.SHUFFLE in controls.commands:
+            current["SHUFFLE"] = "1" if controls.shuffle_enabled else "0"
+        if AirPlayRemoteCommand.REPEAT in controls.commands:
+            current["REPEAT"] = controls.repeat_mode
+        current["CONTROLS"] = ",".join(controls.commands)
+        changed = {
+            key: value for key, value in current.items() if self._remote_controls.get(key) != value
+        }
+        self._remote_controls.update(changed)
+        return changed
+
+    def _forget_remote_controls(self, controls: dict[str, str]) -> None:
+        """
+        Have the next push tell the binary these controls again.
+
+        :param controls: What did not arrive, by command key.
+        """
+        for key, value in controls.items():
+            # a value taken meanwhile replaced this one
+            if self._remote_controls.get(key) == value:
+                del self._remote_controls[key]
 
     async def _send_start_progress_anchor(self, audible_unix_ms: int, generation: int) -> None:
         """
         Send a RAOP progress anchor once an acknowledged start becomes audible.
 
-        :param audible_unix_ms: Acknowledged audible start instant in Unix milliseconds.
+        :param audible_unix_ms: Acknowledged audible start instant on the cliairplay
+            timeline, in unix milliseconds.
         :param generation: Start generation that owns this progress update.
         """
         # Live inputs do not necessarily have media metadata, so the normal
@@ -1807,16 +2138,13 @@ class AirPlayStream:
         # PROGRESS that arrives before the session streams, so wait until the
         # audible instant, and discard updates belonging to a stopped/flushed/old
         # start. An ASAP start without a usable ack reports 0: treat it as now.
-        audible = audible_unix_ms / 1000 if audible_unix_ms > 0 else time.time()
-        await asyncio.sleep(max(0, audible - time.time()) + 0.1)
+        clock = self.mass.timeline_clock
+        audible = audible_unix_ms / 1000 if audible_unix_ms > 0 else cli_clock_time(clock)
+        await asyncio.sleep(max(0, audible - cli_clock_time(clock)) + 0.1)
         async with self._metadata_lock:
-            if (
-                generation != self._progress_anchor_generation
-                or not self.running
-                or not self.connected
-            ):
+            if generation != self._anchor_generation or not self.running or not self.connected:
                 return
-            progress = int(self._start_position + max(0, time.time() - audible))
+            progress = int(self._start_position + max(0, cli_clock_time(clock) - audible))
             if await self.send_cli_command(f"PROGRESS={progress}"):
                 self._last_progress_sent = progress
 
@@ -1859,6 +2187,19 @@ class AirPlayStream:
         volume = 0 if self.player.volume_muted else self.player.volume_level
         await self.send_cli_command(f"VOLUME={volume}")
 
+    async def _resend_native_start_volume(self, level: int, sent_at: float) -> None:
+        """
+        Send the native start volume again, unless it no longer applies or was overruled.
+
+        It is overruled by a volume command given through Music Assistant since it was sent.
+
+        :param level: The native level the session started at.
+        :param sent_at: When that level was first sent, as a time.monotonic() timestamp.
+        """
+        if self.player.native_start_volume is None or self.player.volume_commanded_since(sent_at):
+            return
+        await self.send_cli_command(f"VOLUME={level}")
+
     async def _cleanup_failed_start(self) -> None:
         """Release all resources owned by a cliairplay process that failed to start."""
         self._stopping = True
@@ -1870,7 +2211,7 @@ class AirPlayStream:
                 await stdout_reader_task
             except asyncio.CancelledError:
                 pass
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - cleanup must not abort, the kill below still runs
                 self.player.logger.debug("cliairplay stdout reader cleanup failed: %s", err)
         try:
             if self._cli_proc and not self._cli_proc.closed:
@@ -1903,6 +2244,47 @@ class AirPlayStream:
         self._announce_error = None
         self._announce_done_cancelled = False
 
+    async def _replace_written_audio(
+        self, tail_bytes: int, written_bytes: int, anchor_generation: int, timeout: float
+    ) -> int | None:
+        """
+        Have the binary take back a tail of the audio it was written.
+
+        :param tail_bytes: How much audio to take back, counted back from its end.
+        :param written_bytes: What the binary had been written when the tail ended.
+        :param anchor_generation: The anchor generation the two counts were taken in.
+        :param timeout: Seconds to wait for the answer of the binary.
+        :return: See :meth:`replace_written_audio`.
+        """
+        if not self.running or not self.connected:
+            return None
+        async with self._replace_lock:
+            if anchor_generation != self._anchor_generation:
+                # A FLUSH emptied the audio the counts are of, and a START anchors what
+                # was written since: the binary would take the tail for audio it sent
+                # already, and drop as much of the audio written for the new anchor.
+                # Checked right before the command is handed to the pipe, which a FLUSH
+                # that comes after this then follows.
+                return 0
+            self._arm_replace_answer()
+            if not await self._write_cli_command(
+                f"REPLACE_TAIL_BYTES={tail_bytes}\n"
+                f"REPLACE_WRITTEN_BYTES={written_bytes}\n"
+                "ACTION=REPLACE"
+            ):
+                return None
+            try:
+                await asyncio.wait_for(self._replaced.wait(), timeout)
+            except TimeoutError:
+                return None
+            return None if self._replace_error is not None else self._replace_late_bytes
+
+    def _arm_replace_answer(self) -> None:
+        """Clear the slots the binary answers a REPLACE in, so only this one's answer is read."""
+        self._replaced.clear()
+        self._replace_late_bytes = 0
+        self._replace_error = None
+
     async def _write_cli_command(self, command: str) -> bool:
         """Write an interactive command regardless of stream teardown state."""
         if not self._cli_proc or self._cli_proc.closed:
@@ -1912,7 +2294,7 @@ class AirPlayStream:
         command_delivered = await self.commands_pipe.write(command.encode("utf-8"))
         if command_delivered:
             self.player.last_command_sent = time.time()
-            if command.startswith("VOLUME="):
+            if command.startswith(("VOLUME=", "VOLUME_DB=")):
                 # the receiver echoes every level it is handed back over DACP
                 self.player.suppress_volume_reports()
         return command_delivered
@@ -1933,7 +2315,7 @@ class AirPlayStream:
         target_protocol = self.player.protocol_override or self.player.protocol
         if target_protocol != StreamingProtocol.AIRPLAY2 or not self.player.password_required:
             return
-        if self.player.config.get_value(CONF_PASSWORD):
+        if self.player.device_password:
             return
         # stored credentials keep the binary's pair-verify leg viable, and its own
         # failure report guides the user when that leg is rejected after all
@@ -1987,6 +2369,13 @@ class AirPlayStream:
         error = self._connect_error
         if error and error.http_status == CLI_STATUS_REFUSED:
             return self._connection_refused_error()
+        if error and error.code == CLI_ERROR_PAIRING_REFUSED:
+            return PlayerCommandFailed(
+                f"{self.player.display_name} refused the connection attempt for now. "
+                "Try again in a moment.",
+                translation_key="pairing_refused",
+                translation_owner=self.player.translation_owner,
+            )
         if error and error.code == CLI_ERROR_AUTH_REQUIRED:
             return self._password_required_error()
         if error and error.code == CLI_ERROR_AUTH_FAILED:
@@ -2051,6 +2440,10 @@ class AirPlayStream:
             self._announce_error = error
             self._announce_started.set()
             self._announce_done.set()
+            return
+        if error.code == CLI_ERROR_REPLACE_FAILED:
+            self._replace_error = error
+            self._replaced.set()
             return
         self._connect_error = error
         if (
@@ -2325,9 +2718,38 @@ class AirPlayStream:
         )
 
     async def _leave_group(self, leader: Player, player_id: str) -> None:
-        """Take a player out of the group of its sync leader, on the server's own behalf."""
+        """
+        Take a player out of the group it plays in, on the server's own behalf.
+
+        :param leader: The player that leads the group.
+        :param player_id: Id of the player that leaves, which can be the leader itself.
+        """
         players = self.mass.players
-        async with players.get_player_lock(leader.player_id, PlayerLockPurpose.PLAYBACK):
+        player = players.get_player(player_id)
+        if self._receiver_closed and player and player.active_group:
+            # the other sender takes it out of its group player, as a user does
+            async with players.get_group_and_player_lock(player_id):
+                # unless a command that came first restarted the stream
+                if self.player.stream is self:
+                    await players.cmd_ungroup(player_id)
+            return
+        if leader.player_id != player_id:
+            async with players.get_player_lock(leader.player_id, PlayerLockPurpose.PLAYBACK):
+                await players._handle_set_members(leader, player_ids_to_remove=[player_id])
+            return
+        async with players.get_group_and_player_lock(player_id):
+            owner = self.player.owner or self.player
+            if self.player.stream is not self or not owner.group_members:
+                # a command that came first restarted the stream or took the leadership away
+                return
+            group = players.get_player(leader.active_group) if leader.active_group else None
+            if (
+                not self._receiver_closed
+                and group
+                and group.own_protocol
+                and await group.own_protocol.on_session_leader_lost(owner)
+            ):
+                return
             await players._handle_set_members(leader, player_ids_to_remove=[player_id])
 
 

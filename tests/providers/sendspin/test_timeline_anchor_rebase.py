@@ -11,6 +11,7 @@ from music_assistant_models.dsp import DSPConfig
 from music_assistant_models.media_items.audio_format import AudioFormat
 
 from music_assistant.models.player import PlayerMedia
+from music_assistant.providers.sendspin import playback
 from music_assistant.providers.sendspin.playback import (
     _HISTORY_KEEP_PAST_US,
     ANCHOR_REBASE_SIGNIFICANT_US,
@@ -32,7 +33,7 @@ _FRAME_SIZE = 4 * 2
 _CHUNK_BYTES = b"\x00" * (round(_CHUNK_DURATION_US / 1_000_000 * _SAMPLE_RATE) * _FRAME_SIZE)
 _STALL_US = 3_000_000
 # Audio is committed this far ahead of the clock, so now_us() and the commit timestamps
-# stay on one timeline the way aiosendspin's shared RawMonotonicClock keeps them.
+# stay on one timeline the way the shared timeline clock of the server keeps them.
 _SEND_AHEAD_US = 500_000
 
 
@@ -97,6 +98,8 @@ async def _run_commit_loop(
     monkeypatch: pytest.MonkeyPatch,
     commit_timestamps: list[int],
     now_timestamps: list[int] | None = None,
+    *,
+    announcement_held: bool = False,
 ) -> _CommitLoopTrace:
     """
     Drive one real _run_playback pass over the given commit schedule.
@@ -104,6 +107,7 @@ async def _run_commit_loop(
     :param commit_timestamps: Render timestamp commit_audio() returns for each chunk.
     :param now_timestamps: Clock reading after each commit. Defaults to a fixed send-ahead
         behind the commit timestamps.
+    :param announcement_held: Whether an announcement holds the queue of the player.
     """
     player = MagicMock()
     player.player_id = "leader"
@@ -111,6 +115,7 @@ async def _run_commit_loop(
     player.mass.config.get_protocol_value.return_value = "stereo"
     player.mass.streams.get_stream.return_value = _fake_audio_source(len(commit_timestamps))
     player.api.group.stop = AsyncMock()
+    player.announcement_held.return_value = announcement_held
 
     session = SendspinPlaybackSession(player)
     monkeypatch.setattr(
@@ -121,6 +126,8 @@ async def _run_commit_loop(
     monkeypatch.setattr(
         "music_assistant.providers.sendspin.playback.import_module_in_thread", AsyncMock()
     )
+    # every chunk is a commit of its own, the first one too
+    monkeypatch.setattr(playback, "_START_QUEUE_US", _CHUNK_DURATION_US)
 
     trace = _CommitLoopTrace(player=player)
     player.on_flow_timeline_changed.side_effect = lambda *_: trace.player_calls.append(
@@ -144,6 +151,24 @@ async def _run_commit_loop(
     media = PlayerMedia(uri="library://track/1")
     await session._run_playback(media)
     return trace
+
+
+async def test_the_end_of_a_stream_rewinds_the_reported_position(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stream that ends on its own leaves the reported position at the start."""
+    trace = await _run_commit_loop(monkeypatch, [10_000_000])
+
+    trace.player.api.group.stop.assert_awaited_once_with(keep_progress=False)
+
+
+async def test_the_end_of_a_clip_keeps_the_position_of_the_held_track(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The clip of an announcement ends where the held track stands still."""
+    trace = await _run_commit_loop(monkeypatch, [10_000_000], announcement_held=True)
+
+    trace.player.api.group.stop.assert_awaited_once_with(keep_progress=True)
 
 
 async def test_anchor_absorbs_a_mid_stream_rebase(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -418,6 +443,8 @@ async def test_a_commit_finishing_after_its_stream_was_replaced_leaves_the_sessi
     monkeypatch.setattr(
         "music_assistant.providers.sendspin.playback.import_module_in_thread", AsyncMock()
     )
+    # every chunk is a commit of its own, so the stream is replaced during the second
+    monkeypatch.setattr(playback, "_START_QUEUE_US", _CHUNK_DURATION_US)
     seen: list[tuple[int, int | None]] = []
     original_prune = SendspinPlaybackSession._prune_history_locked
 
@@ -429,6 +456,8 @@ async def test_a_commit_finishing_after_its_stream_was_replaced_leaves_the_sessi
 
     await session._run_playback(PlayerMedia(uri="library://track/1"))
 
+    # the stream was replaced during its second commit, which was its last
+    assert old_stream.calls == 2
     # Only the first chunk was taken; the one returned after the replacement was not.
     assert seen == [(1, first_us)]
     cast("MagicMock", player.on_first_audio_heard).assert_not_called()

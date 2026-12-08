@@ -8,7 +8,6 @@ from music_assistant_models.enums import ConfigEntryType
 
 from music_assistant.constants import (
     CONF_ENTRY_ENABLE_ICY_METADATA,
-    CONF_ENTRY_FLOW_MODE,
     create_sample_rates_config_entry,
 )
 
@@ -115,6 +114,12 @@ CACHE_CATEGORY_BUTTON_ITEMS = 1
 # joins it or is away for a while.
 CACHE_CATEGORY_ROOM_ID = 3
 ROOM_ID_CACHE_TTL = 10 * 365 * 24 * 3600
+# The outputs taken off a room because their speaker moved to another room, with the UDN of
+# that speaker. An output taken off a player stays apart from it for the server, so it only
+# joins a room that plays through its speaker again because the provider merges it, also when
+# the speaker returns after a restart.
+CACHE_CATEGORY_RELEASED_OUTPUTS = 4
+RELEASED_OUTPUTS_KEY = "released_outputs"
 SOURCE_LINE_IN = "line_in"
 
 # A room joining a group that plays hooks into the running stream a little behind the others
@@ -129,18 +134,15 @@ CONF_ENTRY_RESTART_ON_JOIN = ConfigEntry(
     advanced=True,
 )
 
-# Per-player config entries (MA adds the flow sample-rate entry itself).
+# Per-player config entries.
 PLAYER_CONFIG_ENTRIES = [
-    # Flow mode on by default. The zone renderer has no SetNextAVTransportURI, so a stream
-    # per queue item tears the transport down at every track boundary: a short gap. One
-    # continuous flow stream, relayed by the host to every room in the zone, is gapless - in
-    # groups too. Switched off, each item plays as its own stream: a gap between tracks, but
-    # the Raumfeld app then shows each track's own elapsed time and duration.
-    ConfigEntry.from_dict({**CONF_ENTRY_FLOW_MODE.to_dict(), "default_value": True}),
-    # No fixed content length entry. The host's stream relay reconnects and replays the
-    # stream from the start whenever the response carries a finite Content-Length
-    # (measured); a chunked response carries none, so the host relays the flow as one
-    # continuous connection.
+    # The player does not set `requires_content_length`. The host's stream relay reconnects
+    # and replays the stream from the start whenever the response carries a finite
+    # Content-Length (measured, on a stream that answers no ranges); a chunked response
+    # carries none, so the host relays the flow as one continuous connection. With flow mode
+    # off, a single track in WAV or MP3 is a file (`fetches_files`): it declares its length
+    # and answers ranges. Whether the relay plays such a file through is not verified on a
+    # device.
     # ICY on by default. The stream never changes - it is one flow for the whole queue - so
     # the ICY StreamTitle, which the host parses out of the relayed stream, is how the
     # Raumfeld app follows the title of each track. "basic" rather than "full": the cover

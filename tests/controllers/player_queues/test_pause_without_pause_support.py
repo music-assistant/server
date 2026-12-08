@@ -2,8 +2,8 @@
 Tests for a queue paused on a player that can not pause.
 
 The pause falls back to a stop of the queue, so its session, its item buffers and the
-stream of the music source are released right away. A later play starts the queue again
-at the paused position.
+stream of the music source are released right away, while the player shows as paused until
+the pause timeout. A later play starts the queue again at the paused position.
 """
 
 from __future__ import annotations
@@ -15,11 +15,12 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
-from music_assistant_models.enums import MediaType, PlaybackState
+from music_assistant_models.enums import MediaType, PlaybackState, SleepTimerMode
 from music_assistant_models.player_queue import PlayerQueue
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
-from music_assistant.controllers.player_queues.state import PlayerQueueData
+from music_assistant.controllers.player_queues.constants import CONF_PAUSE_TIMEOUT
+from music_assistant.controllers.player_queues.state import PlayerQueueData, SleepTimerTarget
 from music_assistant.controllers.players import PlayerController
 from music_assistant.models.player import Player
 from tests.common import MockProtocol, MockProvider, attach_mock
@@ -41,7 +42,11 @@ def _setup() -> tuple[PlayerQueuesController, MockProtocol, PlayerQueueData]:
     mass.closing = False
     mass.loop = None
     mass.config.get = MagicMock(return_value=[])
-    mass.config.get_raw_core_config_value = MagicMock(return_value="GLOBAL")
+    mass.config.get_raw_core_config_value = MagicMock(
+        side_effect=lambda _domain, key, default=None: (
+            default if key == CONF_PAUSE_TIMEOUT else "GLOBAL"
+        )
+    )
 
     def _player_config(_player_id: str, _key: str, default: Any = None) -> Any:
         return default
@@ -114,6 +119,23 @@ def _take_pause_watcher(ctrl: PlayerQueuesController) -> Coroutine[Any, Any, Non
     return watchers[0]
 
 
+def _take_fake_pause_end(ctrl: PlayerQueuesController) -> Coroutine[Any, Any, None]:
+    """
+    Return the end of the fake pause the pause put on a timer of the pause timeout.
+
+    :param ctrl: The controller the pause ran on.
+    """
+    calls = [
+        call
+        for call in cast("MagicMock", ctrl.mass).call_later.call_args_list
+        if call.kwargs.get("task_id") == f"fake_pause_{QUEUE_ID}"
+    ]
+    assert calls
+    delay, target, *args = calls[-1].args
+    assert delay == 30
+    return cast("Coroutine[Any, Any, None]", target(*args))
+
+
 async def test_pause_ends_the_queue_and_releases_its_session() -> None:
     """The queue session ends at once, the queue keeps the position to resume from."""
     ctrl, protocol, queue_data = _setup()
@@ -127,14 +149,22 @@ async def test_pause_ends_the_queue_and_releases_its_session() -> None:
     assert queue_data.session_id is None
     mass.streams.audio_processing.clear.assert_called_once_with(QUEUE_ID, "sess-1")
     assert queue_data.queue.resume_pos == 42
-    assert _playback_state(player) == PlaybackState.IDLE
-    # the pause watcher finds nothing left to stop
-    with patch(
-        "music_assistant.controllers.player_queues.controller.asyncio.sleep", new=AsyncMock()
-    ):
+    assert _playback_state(player) == PlaybackState.PAUSED
+    # the pause watcher leaves the pause to its own timeout
+    sleep = AsyncMock()
+    with patch("music_assistant.controllers.player_queues.controller.asyncio.sleep", new=sleep):
         await _take_pause_watcher(ctrl)
+    sleep.assert_not_awaited()
+    assert _playback_state(player) == PlaybackState.PAUSED
+
+    await _take_fake_pause_end(ctrl)
+
+    assert _playback_state(player) == PlaybackState.IDLE
+    # the device and the session stopped at the pause already
     cast("AsyncMock", protocol.stop).assert_awaited_once()
     mass.streams.audio_processing.clear.assert_called_once()
+    assert queue_data.queue.resume_pos == 42
+    assert queue_data.halted_by_command
 
 
 async def test_play_after_the_pause_starts_the_queue_at_the_paused_position() -> None:
@@ -145,10 +175,34 @@ async def test_play_after_the_pause_starts_the_queue_at_the_paused_position() ->
     queue_data.queue.current_item = item
     await ctrl.pause(QUEUE_ID)
     _take_pause_watcher(ctrl).close()
-    # the queue follows its player to idle (the tracker is stubbed out here)
-    queue_data.queue.state = PlaybackState.IDLE
+    # the queue follows its player to paused (the tracker is stubbed out here)
+    queue_data.queue.state = PlaybackState.PAUSED
     ctrl.play_index = AsyncMock()  # type: ignore[method-assign]
 
     await ctrl._handle_play(QUEUE_ID)
 
     ctrl.play_index.assert_awaited_once_with(QUEUE_ID, "item-1", 42, False)
+
+
+@pytest.mark.parametrize("resumed", [False, True], ids=["timed-out", "resumed"])
+async def test_pause_keeps_the_sleep_timer_until_the_pause_timeout(resumed: bool) -> None:
+    """The timer waits for the queue to play again, until the pause timeout ends it."""
+    ctrl, protocol, queue_data = _setup()
+    target = SleepTimerTarget(SleepTimerMode.END_OF_CHAPTER, "item-1", 100)
+    queue_data.sleep_timer_target = target
+
+    await ctrl.pause(QUEUE_ID)
+    _take_pause_watcher(ctrl).close()
+
+    assert queue_data.sleep_timer_target == target
+    player = protocol.player
+    assert player is not None
+    if resumed:
+        # what a play of the queue does to the pause, before its player plays
+        player.end_fake_pause()
+
+    await _take_fake_pause_end(ctrl)
+
+    assert queue_data.sleep_timer_target == (target if resumed else None)
+    # the queue already stopped at the pause
+    cast("AsyncMock", protocol.stop).assert_awaited_once()

@@ -28,7 +28,7 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import ActionUnavailable
 from music_assistant_models.player import DeviceInfo, PlayerMedia
 
-from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME
+from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME, PlaybackMethod
 from music_assistant.helpers.util import lock
 from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.models.player_provider import PlayerProvider
@@ -217,9 +217,16 @@ async def api_request(
     Returns the response text on success or raises `ActionUnavailable` on failure.
     """
     url, auth = _api_target(provider, endpoint)
-    return await _request_with_session(
-        provider.mass.http_session, method, url, json_data, timeout, auth
-    )
+    session = provider.mass.http_session
+    try:
+        return await _request_with_session(session, method, url, json_data, timeout, auth)
+    except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError) as err:
+        if isinstance(err, aiohttp.ClientConnectorError):
+            raise
+        # the skill server may close a pooled keep-alive connection while it is idle,
+        # and aiohttp does not retry a POST on a fresh one by itself
+        _LOGGER.debug("Retrying request to %s on a fresh connection: %s", url, err)
+        return await _request_with_session(session, method, url, json_data, timeout, auth)
 
 
 def _api_target(provider: PlayerProvider, endpoint: str) -> tuple[str, BasicAuth | None]:
@@ -331,15 +338,15 @@ class AlexaPlayer(PlayerProtocol):
         self._skill_request_lock = asyncio.Lock()
 
     @property
-    def requires_flow_mode(self) -> bool:
-        """Return if the player requires flow mode."""
-        return True
-
-    @property
     def api(self) -> AlexaAPI:
         """Get the AlexaAPI instance for this player."""
         provider = cast("AlexaProvider", self.provider)
         return AlexaAPI(self.device, provider.login)
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return the playback methods, without track by track: it reports no end of a track."""
+        return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
 
     async def stop(self) -> None:
         """Handle STOP command on the player."""
@@ -434,6 +441,7 @@ class AlexaPlayer(PlayerProtocol):
             "artist": media.artist,
             "album": media.album,
             "imageUrl": media.image_url,
+            **self._track_timing(media),
         }
 
         async with self._skill_request_lock:
@@ -506,7 +514,9 @@ class AlexaPlayer(PlayerProtocol):
             else:
                 return
 
-            meta_checksum = f"{stream_url}-{album}-{artist}-{title}-{image_url}"
+            meta_checksum = (
+                f"{stream_url}-{album}-{artist}-{title}-{image_url}-{media.queue_item_id}"
+            )
             if meta_checksum == self._last_meta_checksum:
                 return
 
@@ -516,6 +526,9 @@ class AlexaPlayer(PlayerProtocol):
                 "artist": artist,
                 "album": album,
                 "imageUrl": image_url,
+                # Lets a skill driving several Echos update the right one.
+                "playerId": self._skill_player_id,
+                **self._track_timing(media),
             }
 
             await api_request(
@@ -697,6 +710,31 @@ class AlexaPlayer(PlayerProtocol):
         self.logger.debug("%s volume: changed on the Echo to %s", self.display_name, volume)
         self._attr_volume_level = volume
         self.update_state()
+
+    def _track_timing(self, media: PlayerMedia) -> dict[str, Any]:
+        """
+        Return the queue item, duration and elapsed time of the media, for the skill to show.
+
+        :param media: The media the skill is told about.
+        """
+        # In flow mode the Echo plays one endless stream: the skill can't read a track's
+        # duration or position from it, so MA tells it.
+        timing: dict[str, Any] = {}
+        if media.queue_item_id:
+            timing["queueItemId"] = media.queue_item_id
+        if media.duration:
+            timing["durationMs"] = int(media.duration * 1000)
+        # The media's own position: for a radio song with a duration it is the position in
+        # that song, not how long the station has played (which the queue's elapsed time is).
+        if media.elapsed_time is not None:
+            elapsed: float = media.elapsed_time
+            if (
+                self.playback_state == PlaybackState.PLAYING
+                and (corrected := media.corrected_elapsed_time) is not None
+            ):
+                elapsed = corrected
+            timing["elapsedMs"] = int(elapsed * 1000)
+        return timing
 
     @property
     def _skill_player_id(self) -> str:

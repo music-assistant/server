@@ -9,9 +9,11 @@ audio protocols.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import time
 from collections.abc import Callable, Iterator
+from contextlib import AbstractAsyncContextManager
 from types import SimpleNamespace
 from typing import Any, NamedTuple, cast
 from unittest.mock import ANY, AsyncMock, MagicMock, PropertyMock, call, patch
@@ -38,18 +40,36 @@ from music_assistant.constants import (
     ATTR_IDLE_SINCE,
     ATTR_MUTE_LOCK,
     ATTR_PREVIOUS_VOLUME,
+    CONF_ANNOUNCE_VOLUME_STRATEGY,
     CONF_ENTRY_TTS_PRE_ANNOUNCE,
     CONF_MAX_VOLUME,
     CONF_MIN_VOLUME,
     CONF_MUTE_CONTROL,
+    CONF_POWER_CONTROL,
     CONF_VOLUME_CONTROL,
 )
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players.announcements import ANNOUNCEMENT_TTS_TIMEOUT
+from music_assistant.controllers.players.constants import PlayerLockPurpose
+from music_assistant.controllers.streams.announcements import (
+    AnnouncementRender,
+    AnnouncementRenderer,
+)
 from music_assistant.helpers.tts import TTS_QUERY_TIMEOUT_SECONDS, TTSLanguageNotSupportedError
 from music_assistant.models.player import Player
-from music_assistant.models.player_protocol import AnnouncementFeature, PlayerProtocol
-from tests.common import MockProtocol, MockProvider, attach_mock, use_real_create_task
+from music_assistant.models.player_protocol import (
+    AnnouncementFeature,
+    NativeAnnouncementUnavailable,
+    PlayerProtocol,
+)
+from tests.common import (
+    MockProtocol,
+    MockProvider,
+    attach_mock,
+    record_lock_waits,
+    use_real_create_task,
+)
+from tests.controllers.players.test_player_grouping import _LockingGroup
 
 
 def _proto(player_id: str) -> str:
@@ -293,6 +313,54 @@ class TestGetAnnouncementVolume:
             assert controller.announce_output_supports_volume(player) is True
             # percentual default applies: 40 + (40/100) * 85 = 74
             assert controller.get_announcement_volume("p1", None) == 74
+
+    @pytest.mark.parametrize(
+        ("features", "expected"),
+        [(set(), "none"), ({AnnouncementFeature.SUPPORTS_VOLUME}, "percentual")],
+    )
+    def test_default_strategy_follows_the_announce_route(
+        self, mock_mass: MagicMock, features: set[AnnouncementFeature], expected: str
+    ) -> None:
+        """A player whose announcement route ignores the level defaults to no adjustment."""
+        controller, player = self._player(mock_mass, features, 40)
+        assert controller.get_default_announcement_volume_strategy(player) == expected
+
+    @pytest.mark.parametrize(
+        ("volume_control", "static_volume"),
+        [(PLAYER_CONTROL_NATIVE, True), ("ha_volume", False)],
+    )
+    def test_route_that_can_not_take_the_level_defaults_to_no_adjustment(
+        self, mock_mass: MagicMock, volume_control: str, static_volume: bool
+    ) -> None:
+        """A device with a static volume, or whose volume another device handles, gets no bump."""
+        mock_mass.config.get_player_value = MagicMock(
+            side_effect=_player_config_stub({CONF_VOLUME_CONTROL: volume_control})
+        )
+        controller, player = self._player(mock_mass, {AnnouncementFeature.SUPPORTS_VOLUME}, 40)
+        controller._controls = {
+            "ha_volume": PlayerControl(
+                id="ha_volume",
+                provider="hass",
+                name="Receiver volume",
+                supports_volume=True,
+                volume_level=40,
+            )
+        }
+        if static_volume:
+            _own(player)._attr_supported_features.discard(PlayerFeature.VOLUME_SET)
+        _refresh(player)
+
+        assert controller.announce_output_supports_volume(player) is False
+        assert controller.get_default_announcement_volume_strategy(player) == "none"
+
+    def test_picked_strategy_wins_over_the_none_default(self, mock_mass: MagicMock) -> None:
+        """A strategy the user picked applies on a player whose route ignores the level."""
+        mock_mass.config.get_player_value = MagicMock(
+            side_effect=_player_config_stub({CONF_ANNOUNCE_VOLUME_STRATEGY: "percentual"})
+        )
+        controller, _player = self._player(mock_mass, set(), 40)
+        # 40 + (40/100) * 85 = 74
+        assert controller.get_announcement_volume("p1", None) == 74
 
 
 class TestNativeRouteIgnoresWantedVolume:
@@ -567,7 +635,12 @@ class _AnnounceSetup(NamedTuple):
 
 @pytest.mark.usefixtures("running_background_tasks")
 class TestNativeAnnouncementVolumeRouting:
-    """The announcement volume is applied through the control that owns it."""
+    """
+    The protocol that announces natively applies the volume when it handles the player's volume.
+
+    The volume control of the player is not adjusted for it: any other protocol, and a device
+    with a static volume, announces at the current volume.
+    """
 
     ANNOUNCE_VOLUME = 45
 
@@ -585,7 +658,8 @@ class TestNativeAnnouncementVolumeRouting:
         )
         controller = _controller(mock_mass)
         provider = MockProvider("test_provider", instance_id="test", mass=mock_mass)
-        player, _ = _attach(provider, "parent", "Parent")
+        player, own = _attach(provider, "parent", "Parent")
+        own._attr_volume_level = 20
         output = _attach_audio(
             MockProvider("airplay", instance_id="airplay", mass=mock_mass), player, "output"
         )
@@ -625,33 +699,58 @@ class TestNativeAnnouncementVolumeRouting:
             setup.player, setup.output, _announcement(), self.ANNOUNCE_VOLUME
         )
 
-    async def test_external_control_applies_the_announcement_volume(
-        self, mock_mass: MagicMock
+    @pytest.mark.parametrize("volume_control", ["output", "bridge"])
+    async def test_output_that_handles_the_player_volume_applies_it(
+        self, mock_mass: MagicMock, volume_control: str
     ) -> None:
-        """Another audio protocol owning the volume gets the announcement volume, not the output."""
-        setup = self._make_setup(mock_mass, "sibling")
+        """The announcing output gets the level when it handles the player's volume itself."""
+        setup = self._make_setup(mock_mass, volume_control)
 
         await self._announce(setup)
 
-        # the output cannot attenuate what another control is already attenuating,
-        # so the level goes through that control and the output announces at unity
-        assert setup.volume_set.await_args_list == [
-            call("parent", self.ANNOUNCE_VOLUME),
-            call("parent", 20),
-        ]
+        setup.volume_set.assert_not_awaited()
+        setup.play_announcement.assert_awaited_once_with(ANY, self.ANNOUNCE_VOLUME)
+
+    @pytest.mark.parametrize("volume_control", ["sibling", "ha_volume", PLAYER_CONTROL_NATIVE])
+    async def test_volume_handled_elsewhere_is_left_alone(
+        self, mock_mass: MagicMock, volume_control: str
+    ) -> None:
+        """
+        A volume that another control handles keeps its level, and the output gets none.
+
+        The level is resolved on the scale of that control, which is not the scale of the
+        output; changing the control could change what plays through it besides this player.
+        """
+        setup = self._make_setup(mock_mass, volume_control)
+
+        await self._announce(setup)
+
+        setup.volume_set.assert_not_awaited()
+        setup.play_announcement.assert_awaited_once_with(ANY, None)
+
+    async def test_output_with_a_static_volume_announces_at_the_current_volume(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A device whose volume is static (such as a fixed line-out) gets no level."""
+        setup = self._make_setup(mock_mass, "output")
+        setup.output._attr_supported_features.discard(PlayerFeature.VOLUME_SET)
+
+        await self._announce(setup)
+
+        setup.volume_set.assert_not_awaited()
         setup.play_announcement.assert_awaited_once_with(ANY, None)
 
     async def test_output_that_applies_the_volume_itself_gets_it_handed_down(
         self, mock_mass: MagicMock
     ) -> None:
         """
-        An output that applies the announcement volume itself is left to do so.
+        An output that applies the announcement volume itself gets it, also with a static volume.
 
-        A player that mixes the clip into audio it is already playing knows when the
-        clip becomes audible; setting the level up front would raise the music that
-        is still playing instead. Any other output has it applied before it starts.
+        A player that mixes the clip into audio it is already playing sets and restores the
+        level itself, once the clip becomes audible.
         """
         setup = self._make_setup(mock_mass, "sibling")
+        setup.output._attr_supported_features.discard(PlayerFeature.VOLUME_SET)
 
         with patch.object(
             type(setup.output),
@@ -666,83 +765,6 @@ class TestNativeAnnouncementVolumeRouting:
 
         setup.volume_set.assert_not_awaited()
         setup.play_announcement.assert_awaited_once_with(ANY, self.ANNOUNCE_VOLUME)
-        setup.play_announcement.reset_mock()
-
-        await self._announce(setup)
-
-        assert setup.volume_set.await_args_list == [
-            call("parent", self.ANNOUNCE_VOLUME),
-            call("parent", 20),
-        ]
-        setup.play_announcement.assert_awaited_once_with(ANY, None)
-
-    async def test_player_control_applies_the_announcement_volume(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """A player control owning the volume (e.g. an HA entity) gets the announcement volume."""
-        setup = self._make_setup(mock_mass, "ha_volume")
-
-        await self._announce(setup)
-
-        assert setup.volume_set.await_args_list == [
-            call("parent", self.ANNOUNCE_VOLUME),
-            call("parent", 20),
-        ]
-        setup.play_announcement.assert_awaited_once_with(ANY, None)
-
-    async def test_external_control_volume_restored_when_the_announcement_fails(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """The temporary volume is restored even when the announcement itself fails."""
-        setup = self._make_setup(mock_mass, "sibling")
-        setup.play_announcement.side_effect = RuntimeError("boom")
-
-        with pytest.raises(RuntimeError):
-            await self._announce(setup)
-
-        assert setup.volume_set.await_args_list[-1] == call("parent", 20)
-
-    async def test_announcing_output_keeps_the_announcement_volume(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """An output that owns the volume applies the announcement volume itself."""
-        setup = self._make_setup(mock_mass, "output")
-
-        await self._announce(setup)
-
-        setup.volume_set.assert_not_awaited()
-        setup.play_announcement.assert_awaited_once_with(ANY, self.ANNOUNCE_VOLUME)
-
-    async def test_bridge_on_the_announcing_output_keeps_the_announcement_volume(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """A bridge riding on the announcing output forwards the volume to it."""
-        setup = self._make_setup(mock_mass, "bridge")
-
-        await self._announce(setup)
-
-        setup.volume_set.assert_not_awaited()
-        setup.play_announcement.assert_awaited_once_with(ANY, self.ANNOUNCE_VOLUME)
-
-    async def test_native_volume_is_applied_through_the_player(self, mock_mass: MagicMock) -> None:
-        """
-        A native volume lives on the player's own protocol, so the player applies and restores it.
-
-        The rendering output has no way to reach the native volume, and its own idea of the
-        level can be stale, so routing through the player keeps both the announcement level
-        and the restore on the control that actually knows it.
-        """
-        setup = self._make_setup(mock_mass, PLAYER_CONTROL_NATIVE)
-        _own(setup.player)._attr_volume_level = 20
-        _refresh(setup.player)
-
-        await self._announce(setup)
-
-        assert setup.volume_set.await_args_list == [
-            call("parent", self.ANNOUNCE_VOLUME),
-            call("parent", 20),
-        ]
-        setup.play_announcement.assert_awaited_once_with(ANY, None)
 
     async def test_native_volume_on_its_own_output_is_kept_by_the_player(
         self, mock_mass: MagicMock
@@ -768,6 +790,72 @@ class TestNativeAnnouncementVolumeRouting:
 
         setup.volume_set.assert_not_awaited()
         setup.play_announcement.assert_awaited_once_with(ANY, None)
+
+    async def test_announcement_to_a_player_that_is_off_leaves_its_receiver_alone(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """
+        A player that is off announces without being switched on or its receiver being raised.
+
+        Its device has a static volume, and the receiver that handles the player's volume may
+        serve another source meanwhile (such as a TV), so the clip plays at the level the player
+        plays at now, also when a volume is requested.
+        """
+        receiver_volume_set = AsyncMock()
+        receiver = PlayerControl(
+            id="media_player.receiver",
+            provider="hass",
+            name="Receiver",
+            supports_volume=True,
+            volume_level=30,
+            volume_set=receiver_volume_set,
+        )
+        power_on = AsyncMock()
+        power = PlayerControl(
+            id="switch.player_power",
+            provider="hass",
+            name="Player power",
+            supports_power=True,
+            power_on=power_on,
+        )
+        mock_mass.config.get_player_value = MagicMock(
+            side_effect=_player_config_stub(
+                {CONF_VOLUME_CONTROL: receiver.id, CONF_POWER_CONTROL: power.id}
+            )
+        )
+        controller, player, render = _announcing_player(mock_mass, {})
+        controller._controls = {receiver.id: receiver, power.id: power}
+        renderer = mock_mass.streams.announcement_renderer
+        renderer.acquire = MagicMock(return_value=render)
+        renderer.release = AsyncMock()
+        protocol = _own(player)
+        # a fixed line-out, like a Sonos Port feeding a receiver
+        protocol._attr_supported_features.discard(PlayerFeature.VOLUME_SET)
+        play_announcement = AsyncMock()
+        protocol.play_announcement = play_announcement  # type: ignore[method-assign]
+        volume_set = AsyncMock()
+        controller._handle_cmd_volume_set = volume_set  # type: ignore[method-assign]
+        _refresh(player)
+        assert player.powered is False
+
+        with patch.object(
+            type(protocol),
+            "announcement_features",
+            new_callable=PropertyMock,
+            return_value={
+                AnnouncementFeature.SUPPORTS_VOLUME,
+                AnnouncementFeature.COORDINATES_START,
+            },
+        ):
+            assert controller.get_default_announcement_volume_strategy(player) == "none"
+            await controller.play_announcement(
+                "player_1", "http://test/announcement.mp3", volume_level=60
+            )
+
+        power_on.assert_not_awaited()
+        receiver_volume_set.assert_not_awaited()
+        volume_set.assert_not_awaited()
+        play_announcement.assert_awaited_once_with(ANY, None)
 
 
 class TestPlayAnnouncementMessage:
@@ -820,11 +908,18 @@ class TestPlayAnnouncementMessage:
         controller, announce = self._make_player(mock_mass, announcements)
         engine = self._make_engine()
 
+        mock_mass.config.get_raw_core_config_value = MagicMock(return_value="global")
+
         with patch(
-            f"{self.ANNOUNCE_MODULE}.select_core_tts_engine", AsyncMock(return_value=engine)
-        ):
+            f"{self.ANNOUNCE_MODULE}.resolve_tts_engine_setting", AsyncMock(return_value=engine)
+        ) as resolve_setting:
             await controller.play_announcement("player_1", message="dinner is ready")
 
+        # the stored setting is resolved, so a setting following the default speaks with it
+        mock_mass.config.get_raw_core_config_value.assert_called_with(
+            "players", "announce_tts_engine"
+        )
+        resolve_setting.assert_awaited_once_with(mock_mass, "global")
         # no language is sent, so the engine speaks in the language it is configured for
         engine.provider.get_tts_message.assert_awaited_once_with(
             "dinner is ready", language=None, engine_id="voice", options=None
@@ -840,7 +935,7 @@ class TestPlayAnnouncementMessage:
         engine = self._make_engine()
 
         with patch(
-            f"{self.ANNOUNCE_MODULE}.select_core_tts_engine", AsyncMock(return_value=engine)
+            f"{self.ANNOUNCE_MODULE}.resolve_tts_engine_setting", AsyncMock(return_value=engine)
         ):
             await controller.play_announcement(
                 "player_1", message="het eten is klaar", language="nl-NL"
@@ -865,7 +960,7 @@ class TestPlayAnnouncementMessage:
         )
 
         with patch(
-            f"{self.ANNOUNCE_MODULE}.select_core_tts_engine", AsyncMock(return_value=engine)
+            f"{self.ANNOUNCE_MODULE}.resolve_tts_engine_setting", AsyncMock(return_value=engine)
         ):
             await controller.play_announcement(
                 "player_1", message="dinner is ready", language="en-US"
@@ -891,7 +986,9 @@ class TestPlayAnnouncementMessage:
         engine.provider.get_tts_message = AsyncMock(side_effect=error)
 
         with (
-            patch(f"{self.ANNOUNCE_MODULE}.select_core_tts_engine", AsyncMock(return_value=engine)),
+            patch(
+                f"{self.ANNOUNCE_MODULE}.resolve_tts_engine_setting", AsyncMock(return_value=engine)
+            ),
             pytest.raises(MusicAssistantError),
         ):
             await controller.play_announcement("player_1", message="dinner is ready")
@@ -909,14 +1006,16 @@ class TestPlayAnnouncementMessage:
             patch(
                 f"{self.ANNOUNCE_MODULE}.resolve_tts_engine", AsyncMock(return_value=engine)
             ) as resolve,
-            patch(f"{self.ANNOUNCE_MODULE}.select_core_tts_engine", AsyncMock()) as select,
+            patch(
+                f"{self.ANNOUNCE_MODULE}.resolve_tts_engine_setting", AsyncMock()
+            ) as resolve_setting,
         ):
             await controller.play_announcement(
                 "player_1", message="hello", tts_engine="tts_plugin/voice"
             )
 
         resolve.assert_awaited_once_with(mock_mass, "tts_plugin/voice")
-        select.assert_not_awaited()
+        resolve_setting.assert_not_awaited()
 
     async def test_pre_announce_follows_the_player_config(self, mock_mass: MagicMock) -> None:
         """A spoken message uses the player's pre-announce setting without sniffing the url."""
@@ -930,7 +1029,7 @@ class TestPlayAnnouncementMessage:
         )
 
         with patch(
-            f"{self.ANNOUNCE_MODULE}.select_core_tts_engine", AsyncMock(return_value=engine)
+            f"{self.ANNOUNCE_MODULE}.resolve_tts_engine_setting", AsyncMock(return_value=engine)
         ):
             await controller.play_announcement("player_1", message="dinner is ready")
 
@@ -947,7 +1046,9 @@ class TestPlayAnnouncementMessage:
         query = AsyncMock(return_value=SimpleNamespace(path="http://speech/spoken.mp3"))
 
         with (
-            patch(f"{self.ANNOUNCE_MODULE}.select_core_tts_engine", AsyncMock(return_value=engine)),
+            patch(
+                f"{self.ANNOUNCE_MODULE}.resolve_tts_engine_setting", AsyncMock(return_value=engine)
+            ),
             patch(f"{self.ANNOUNCE_MODULE}.query_tts_engine_with_language_fallback", query),
         ):
             await controller.play_announcement("player_1", message="hello")
@@ -983,7 +1084,9 @@ class TestPlayAnnouncementMessage:
         engine.provider.get_tts_message = AsyncMock(side_effect=RuntimeError("engine down"))
 
         with (
-            patch(f"{self.ANNOUNCE_MODULE}.select_core_tts_engine", AsyncMock(return_value=engine)),
+            patch(
+                f"{self.ANNOUNCE_MODULE}.resolve_tts_engine_setting", AsyncMock(return_value=engine)
+            ),
             pytest.raises(PlayerCommandFailed),
         ):
             await controller.play_announcement("player_1", message="hello")
@@ -1026,10 +1129,13 @@ class TestPlayAnnouncementMessage:
         controller, _announce = self._make_player(mock_mass, announcements)
 
         with (
-            patch(f"{self.ANNOUNCE_MODULE}.select_core_tts_engine", AsyncMock(return_value=None)),
-            pytest.raises(PlayerCommandFailed, match="No text-to-speech engine"),
+            patch(
+                f"{self.ANNOUNCE_MODULE}.resolve_tts_engine_setting", AsyncMock(return_value=None)
+            ),
+            pytest.raises(PlayerCommandFailed, match="No text-to-speech engine") as error,
         ):
             await controller.play_announcement("player_1", message="hello")
+        assert error.value.translation_key == "tts_engine_unavailable"
 
     async def test_audio_that_can_not_be_fetched_is_rejected(self, mock_mass: MagicMock) -> None:
         """An engine that only rendered to disk fails, since an announcement is fetched by url."""
@@ -1038,7 +1144,9 @@ class TestPlayAnnouncementMessage:
         engine = self._make_engine(path=str(ANNOUNCE_ALERT_FILE))
 
         with (
-            patch(f"{self.ANNOUNCE_MODULE}.select_core_tts_engine", AsyncMock(return_value=engine)),
+            patch(
+                f"{self.ANNOUNCE_MODULE}.resolve_tts_engine_setting", AsyncMock(return_value=engine)
+            ),
             pytest.raises(PlayerCommandFailed, match="rendered the message to a local file"),
         ):
             await controller.play_announcement("player_1", message="hello")
@@ -1052,7 +1160,9 @@ class TestPlayAnnouncementMessage:
         engine = self._make_engine()
 
         with (
-            patch(f"{self.ANNOUNCE_MODULE}.select_core_tts_engine", AsyncMock(return_value=engine)),
+            patch(
+                f"{self.ANNOUNCE_MODULE}.resolve_tts_engine_setting", AsyncMock(return_value=engine)
+            ),
             self._members_coordinate(),
         ):
             await controller.play_announcement("group_1", message="dinner is ready")
@@ -1207,6 +1317,33 @@ class TestNativeAnnouncementRouting:
         _refresh(group)
         return group
 
+    def _make_bridged_player(
+        self, mock_mass: MagicMock, *, own_support: bool = False, output_support: bool = True
+    ) -> tuple[PlayerController, Player, MockProtocol, AsyncMock, AsyncMock]:
+        """
+        Create a player playing through a bridge that rides on its audio protocol.
+
+        :param own_support: Whether the player's own protocol announces natively.
+        :param output_support: Whether the audio protocol the bridge rides on announces.
+        """
+        controller, player, audio, native_path, generic_path = (
+            self._make_player_with_audio_protocol(
+                mock_mass, PlaybackState.PLAYING, own_support=own_support
+            )
+        )
+        if not output_support:
+            audio._attr_supported_features.discard(PlayerFeature.PLAY_ANNOUNCEMENT)
+        bridge = _attach_audio(
+            MockProvider("sendspin", instance_id="sendspin", mass=mock_mass), player, "bridge"
+        )
+        bridge._attr_underlying_protocol_id = "audio_1"
+        bridge._attr_playback_state = PlaybackState.PLAYING
+        player.set_active_output_protocol("bridge")
+        _refresh(player)
+        # a playing player gets no idle fallback, so only the bridge's output can announce
+        assert player.playback_state == PlaybackState.PLAYING
+        return controller, player, audio, native_path, generic_path
+
     async def test_playing_player_does_not_route_to_an_idle_audio_protocol(
         self, mock_mass: MagicMock
     ) -> None:
@@ -1227,6 +1364,27 @@ class TestNativeAnnouncementRouting:
 
         native_path.assert_not_awaited()
         generic_path.assert_awaited_once()
+
+    async def test_native_route_that_turns_out_unavailable_falls_back_to_the_default(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A player that cannot play the announcement natively after all gets it as media."""
+        controller, _player, audio, native_path, generic_path = (
+            self._make_player_with_audio_protocol(mock_mass, PlaybackState.IDLE)
+        )
+        native_path.side_effect = NativeAnnouncementUnavailable("its playback ended")
+
+        await controller.play_announcement("player_1", "http://test/announcement.mp3")
+
+        native_path.assert_awaited_once()
+        assert native_path.call_args.args[1] is audio
+        generic_path.assert_awaited_once()
+        # the player fetches the clip itself now, not the output that could not play it
+        announcement = generic_path.call_args.args[1]
+        assert announcement.custom_data["announce_player_id"] is None
+        registered = mock_mass.streams.announcement_renderer.register.call_args_list
+        assert len(registered) == 1
+        assert registered[0].args[1]["announce_player_id"] is None
 
     async def test_idle_player_routes_to_its_audio_protocol(self, mock_mass: MagicMock) -> None:
         """An idle player announces natively through any capable audio protocol."""
@@ -1310,6 +1468,69 @@ class TestNativeAnnouncementRouting:
         native_path.assert_awaited_once()
         assert native_path.call_args.args[1] is _own(player)
 
+    async def test_bridge_announces_through_the_output_it_rides_on(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """
+        A player playing through a bridge announces through the output the bridge rides on.
+
+        E.g. a WiiM playing Sendspin over AirPlay: the AirPlay protocol mixes the clip
+        into the stream the bridge feeds it.
+        """
+        controller, _player, audio, native_path, generic_path = self._make_bridged_player(mock_mass)
+
+        await controller.play_announcement("player_1", "http://test/announcement.mp3")
+
+        native_path.assert_awaited_once()
+        assert native_path.call_args.args[1] is audio
+        generic_path.assert_not_awaited()
+
+    async def test_bridge_that_announces_itself_beats_the_output_it_rides_on(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """
+        A bridge that plays the announcement itself announces, not the output it rides on.
+
+        E.g. an AirPlay speaker in a Sendspin group that announces: the clip is mixed
+        into the audio of the group, which every member plays in sync.
+        """
+        controller, player, _audio, native_path, generic_path = self._make_bridged_player(mock_mass)
+        bridge = cast("MockProtocol", player.attached_protocols["bridge"])
+        bridge._attr_supported_features.add(PlayerFeature.PLAY_ANNOUNCEMENT)
+        _refresh(player)
+
+        await controller.play_announcement("player_1", "http://test/announcement.mp3")
+
+        native_path.assert_awaited_once()
+        assert native_path.call_args.args[1] is bridge
+        generic_path.assert_not_awaited()
+
+    async def test_bridge_on_an_output_that_does_not_announce_uses_the_default(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A bridge riding on an output without announcement support falls back to the default."""
+        controller, _player, _audio, native_path, generic_path = self._make_bridged_player(
+            mock_mass, output_support=False
+        )
+
+        await controller.play_announcement("player_1", "http://test/announcement.mp3")
+
+        native_path.assert_not_awaited()
+        generic_path.assert_awaited_once()
+
+    async def test_own_native_support_beats_the_output_a_bridge_rides_on(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """The player's own announcement handler wins over the output a bridge rides on."""
+        controller, player, _audio, native_path, _generic_path = self._make_bridged_player(
+            mock_mass, own_support=True
+        )
+
+        await controller.play_announcement("player_1", "http://test/announcement.mp3")
+
+        native_path.assert_awaited_once()
+        assert native_path.call_args.args[1] is _own(player)
+
     async def test_group_member_announcing_through_its_output_is_handed_the_announcement(
         self, mock_mass: MagicMock
     ) -> None:
@@ -1350,6 +1571,261 @@ class TestNativeAnnouncementRouting:
         assert native_path.call_args.args[1] is audio
         generic_path.assert_not_awaited()
 
+    @staticmethod
+    def _only_audio_outputs_line_up() -> Any:
+        """Let the audio protocols line up an announcement start, and no own protocol."""
+        return patch.object(
+            MockProtocol,
+            "announcement_features",
+            property(
+                lambda self: (
+                    {AnnouncementFeature.SUPPORTS_VOLUME, AnnouncementFeature.COORDINATES_START}
+                    if self.protocol_id.startswith("audio_")
+                    else {AnnouncementFeature.SUPPORTS_VOLUME}
+                )
+            ),
+        )
+
+    async def test_group_member_takes_the_output_that_starts_in_step_over_its_own_handler(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """
+        For the announcement of its group, a member plays the clip through the shared route.
+
+        E.g. a speaker with an announcement handler of its own that plays in a Sendspin
+        group: its own handler would announce by itself, out of step with the others, so
+        the output that mixes the clip into the audio of the group plays it.
+        """
+        use_real_create_task(mock_mass)
+        controller, player, audio, native_path, generic_path = (
+            self._make_player_with_audio_protocol(
+                mock_mass,
+                PlaybackState.PLAYING,
+                own_support=True,
+                active_protocol="audio_1",
+            )
+        )
+        self._add_group(mock_mass)
+
+        with self._only_audio_outputs_line_up():
+            # on the member itself its own handler would announce
+            assert controller._resolve_announce_player(player) is _own(player)
+            await controller.play_announcement("group_1", "http://test/announcement.mp3")
+
+        native_path.assert_awaited_once()
+        assert native_path.call_args.args[0] is player
+        assert native_path.call_args.args[1] is audio
+        generic_path.assert_not_awaited()
+
+    async def test_member_of_a_group_keeps_its_own_handler_for_an_announcement_on_itself(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """An announcement on the member alone is no announcement of its group."""
+        use_real_create_task(mock_mass)
+        controller, player, _audio, native_path, generic_path = (
+            self._make_player_with_audio_protocol(
+                mock_mass,
+                PlaybackState.PLAYING,
+                own_support=True,
+                active_protocol="audio_1",
+            )
+        )
+        self._add_group(mock_mass)
+
+        with self._only_audio_outputs_line_up():
+            await controller.play_announcement("player_1", "http://test/announcement.mp3")
+
+        native_path.assert_awaited_once()
+        assert native_path.call_args.args[1] is _own(player)
+        generic_path.assert_not_awaited()
+
+    def _add_second_member(
+        self, mock_mass: MagicMock, *, own_support: bool
+    ) -> tuple[Player, MockProtocol]:
+        """
+        Add a second member to the group, playing through an audio output like the first.
+
+        :param own_support: Whether its own protocol, of the provider of the first member's
+            own protocol, announces natively.
+        :return: The member and its audio protocol.
+        """
+        other, other_protocol = _attach(
+            MockProvider("test_provider", instance_id="test", mass=mock_mass),
+            "player_2",
+            "Player 2",
+        )
+        other_protocol._attr_playback_state = PlaybackState.PLAYING
+        if own_support:
+            other_protocol._attr_supported_features.add(PlayerFeature.PLAY_ANNOUNCEMENT)
+        other_audio = _attach_audio(
+            MockProvider("airplay", instance_id="airplay", mass=mock_mass), other, "audio_2"
+        )
+        other_audio._attr_supported_features.add(PlayerFeature.PLAY_ANNOUNCEMENT)
+        other.set_active_output_protocol("audio_2")
+        _refresh(other)
+        group = self._add_group(mock_mass)
+        _own(group)._attr_group_members = ["player_1", "player_2"]
+        _refresh(group)
+        return other, other_audio
+
+    @staticmethod
+    def _every_protocol_lines_up() -> Any:
+        """Let every protocol line up an announcement start, own protocols too."""
+        return patch.object(
+            MockProtocol,
+            "announcement_features",
+            new_callable=PropertyMock,
+            return_value={
+                AnnouncementFeature.SUPPORTS_VOLUME,
+                AnnouncementFeature.COORDINATES_START,
+            },
+        )
+
+    async def test_group_hands_every_member_the_output_of_the_one_provider_they_share(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A member with a handler of its own and one without play the clip in step."""
+        use_real_create_task(mock_mass)
+        controller, player, audio, native_path, generic_path = (
+            self._make_player_with_audio_protocol(
+                mock_mass,
+                PlaybackState.PLAYING,
+                own_support=True,
+                active_protocol="audio_1",
+            )
+        )
+        other, other_audio = self._add_second_member(mock_mass, own_support=False)
+
+        with self._only_audio_outputs_line_up():
+            await controller.play_announcement("group_1", "http://test/announcement.mp3")
+
+        assert {(call.args[0], call.args[1]) for call in native_path.await_args_list} == {
+            (player, audio),
+            (other, other_audio),
+        }
+        generic_path.assert_not_awaited()
+
+    async def test_group_takes_the_provider_all_members_share_over_a_handler_that_lines_up(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """
+        A member whose own handler lines up still takes the route its whole group has.
+
+        E.g. a speaker whose own protocol announces in step with others of its kind, in a
+        Sendspin group with a speaker of another kind: its own protocol only lines up with
+        its own provider, which the other member has no protocol of.
+        """
+        use_real_create_task(mock_mass)
+        controller, player, audio, native_path, generic_path = (
+            self._make_player_with_audio_protocol(
+                mock_mass,
+                PlaybackState.PLAYING,
+                own_support=True,
+                active_protocol="audio_1",
+            )
+        )
+        other, other_audio = self._add_second_member(mock_mass, own_support=False)
+
+        with self._every_protocol_lines_up():
+            # its own protocol comes first for the member with one, and plays in place
+            assert controller._announces_in_place(player, None) is _own(player)
+            await controller.play_announcement("group_1", "http://test/announcement.mp3")
+
+        assert {(call.args[0], call.args[1]) for call in native_path.await_args_list} == {
+            (player, audio),
+            (other, other_audio),
+        }
+        generic_path.assert_not_awaited()
+
+    async def test_group_whose_members_all_have_the_preferred_provider_keeps_it(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """Members that all announce in step through their own protocols do so."""
+        use_real_create_task(mock_mass)
+        controller, player, _audio, native_path, generic_path = (
+            self._make_player_with_audio_protocol(
+                mock_mass,
+                PlaybackState.PLAYING,
+                own_support=True,
+                active_protocol="audio_1",
+            )
+        )
+        other, _other_audio = self._add_second_member(mock_mass, own_support=True)
+
+        with self._every_protocol_lines_up():
+            await controller.play_announcement("group_1", "http://test/announcement.mp3")
+
+        assert {(call.args[0], call.args[1]) for call in native_path.await_args_list} == {
+            (player, _own(player)),
+            (other, _own(other)),
+        }
+        generic_path.assert_not_awaited()
+
+    async def test_group_whose_members_share_no_provider_that_lines_up_plays_itself(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """Without one provider every member can start in step through, the group plays it."""
+        use_real_create_task(mock_mass)
+        controller, _player, audio, native_path, generic_path = (
+            self._make_player_with_audio_protocol(
+                mock_mass,
+                PlaybackState.PLAYING,
+                own_support=True,
+                active_protocol="audio_1",
+            )
+        )
+        # the first member only announces through its own protocol
+        audio._attr_supported_features.discard(PlayerFeature.PLAY_ANNOUNCEMENT)
+        self._add_second_member(mock_mass, own_support=False)
+        group = cast("Player", controller.get_player("group_1"))
+
+        with self._every_protocol_lines_up():
+            await controller.play_announcement("group_1", "http://test/announcement.mp3")
+
+        native_path.assert_not_awaited()
+        generic_path.assert_awaited_once()
+        assert generic_path.call_args.args[0] is group
+
+    async def test_member_whose_shared_route_is_gone_does_not_announce_by_itself(
+        self, mock_mass: MagicMock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """
+        A member that lost the route its group picked is skipped, own handler or not.
+
+        Its own handler would play the clip out of step with the group, which plays it
+        through its own stream once no member played it.
+        """
+        use_real_create_task(mock_mass)
+        controller, _player, audio, native_path, generic_path = (
+            self._make_player_with_audio_protocol(
+                mock_mass,
+                PlaybackState.PLAYING,
+                own_support=True,
+                active_protocol="audio_1",
+            )
+        )
+        group = self._add_group(mock_mass)
+        ready_waits: list[None] = []
+
+        async def _wait_ready() -> bool:
+            # the member waits again under its own lock, by which time the output its
+            # group picked stopped announcing
+            ready_waits.append(None)
+            if len(ready_waits) > 1:
+                audio._attr_supported_features.discard(PlayerFeature.PLAY_ANNOUNCEMENT)
+            return True
+
+        renderer = mock_mass.streams.announcement_renderer
+        renderer.register.return_value.wait_ready = AsyncMock(side_effect=_wait_ready)
+
+        with self._only_audio_outputs_line_up():
+            await controller.play_announcement("group_1", "http://test/announcement.mp3")
+
+        native_path.assert_not_awaited()
+        generic_path.assert_awaited_once()
+        assert generic_path.call_args.args[0] is group
+        assert "no longer announces natively" in caplog.text
+
     async def test_group_plays_itself_when_a_member_would_drop_the_wanted_volume(
         self, mock_mass: MagicMock
     ) -> None:
@@ -1382,20 +1858,21 @@ class TestNativeAnnouncementRouting:
         generic_path.assert_awaited_once()
         assert generic_path.call_args.args[0] is group
 
-    async def test_group_member_that_lost_its_native_route_is_skipped(
+    async def test_group_plays_itself_when_its_member_lost_its_native_route(
         self, mock_mass: MagicMock, caplog: pytest.LogCaptureFixture
     ) -> None:
         """
-        A fanned-out member that no longer announces natively is left out, not handed the default.
+        A fanned-out member that no longer announces natively is not handed the default.
 
         The default implementation would free the member from its group, which needs the
-        group's lock that the announcement fanning out holds for its whole duration.
+        group's lock that the announcement fanning out holds for its whole duration. With
+        no member left that played it, the group plays the clip through its own stream.
         """
         use_real_create_task(mock_mass)
         controller, player, _audio, native_path, generic_path = (
             self._make_player_with_audio_protocol(mock_mass, PlaybackState.IDLE, own_support=True)
         )
-        self._add_group(mock_mass)
+        group = self._add_group(mock_mass)
         ready_waits: list[None] = []
 
         async def _wait_ready() -> bool:
@@ -1421,7 +1898,8 @@ class TestNativeAnnouncementRouting:
             await controller.play_announcement("group_1", "http://test/announcement.mp3")
 
         native_path.assert_not_awaited()
-        generic_path.assert_not_awaited()
+        generic_path.assert_awaited_once()
+        assert generic_path.call_args.args[0] is group
         assert "no longer announces natively" in caplog.text
 
 
@@ -1481,6 +1959,15 @@ class TestPlayAnnouncementRestore:
         set_members = AsyncMock(side_effect=_set_members)
         group_protocol.set_members = set_members  # type: ignore[method-assign]
         return group, set_members
+
+    @staticmethod
+    def _add_member(leader: Player) -> Player:
+        """Attach a second player, synced to the given one, and return it."""
+        member, _ = _attach(cast("MockProvider", _own(leader).provider), "player_2", "Player 2")
+        _own(leader)._attr_group_members = [_proto("player_1"), _proto("player_2")]
+        _refresh(leader, member)
+        assert leader.group_members == ["player_1", "player_2"]
+        return member
 
     async def test_previous_playback_is_restored(self, mock_mass: MagicMock) -> None:
         """Content that was playing before the announcement is resumed afterwards."""
@@ -1736,27 +2223,109 @@ class TestPlayAnnouncementRestore:
 
         assert mute_mock.await_args_list == [call(False), call(True)]
 
-    async def test_muted_sync_group_members_all_hear_the_announcement(
+    async def test_group_player_plays_the_announcement_on_all_its_members(
         self, mock_mass: MagicMock
     ) -> None:
-        """Every member of a muted sync group is unmuted, keeping its mute lock."""
-        controller, leader, _ = self._make_player(
+        """A group player plays the clip on all its members, each unmuted with its mute lock."""
+        controller, player, _ = self._make_player(
             mock_mass, PlayerMedia(uri="http://test/track.mp3", media_type=MediaType.TRACK)
         )
-        member, _ = _attach(cast("MockProvider", _own(leader).provider), "player_2", "Player 2")
-        _own(leader)._attr_group_members = [_proto("player_1"), _proto("player_2")]
-        _refresh(leader, member)
-        assert leader.group_members == ["player_1", "player_2"]
-        mute_mocks = {player.player_id: _mute_natively(player) for player in (leader, member)}
+        provider = cast("MockProvider", _own(player).provider)
+        member, _ = _attach(provider, "player_2", "Player 2")
+        group, group_protocol = _attach(
+            provider, "group_1", "Group 1", player_type=PlayerType.GROUP
+        )
+        group_protocol._attr_group_members = ["player_1", "player_2"]
+        _refresh(player, member, group)
+        assert group.group_members == ["player_1", "player_2"]
+        mute_mocks = {p.player_id: _mute_natively(p) for p in (player, member)}
         # both members were muted while grouped, so both hold a mute lock
-        for player in (leader, member):
-            player.extra_data[ATTR_MUTE_LOCK] = True
+        for p in (player, member):
+            p.extra_data[ATTR_MUTE_LOCK] = True
+        set_members = AsyncMock()
+        controller.cmd_set_members = set_members  # type: ignore[method-assign]
 
-        await controller._play_announcement(leader, _announcement())
+        await controller._play_announcement(group, _announcement())
 
+        # the group keeps its members and plays the clip through its own stream
+        set_members.assert_not_awaited()
+        cast("AsyncMock", controller._handle_play_media).assert_awaited_once_with("group_1", ANY)
         for player_id, mute_mock in mute_mocks.items():
             assert mute_mock.await_args_list == [call(False), call(True)], player_id
             assert controller._players[player_id].extra_data[ATTR_MUTE_LOCK] is True
+
+    async def test_player_leading_others_plays_the_announcement_alone(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """
+        A player that leads others plays the clip alone, and its group plays on after it.
+
+        Its members leave it once the group stopped, and join it again before the group
+        resumes, so the resumed playback reaches all of them.
+        """
+        controller, leader, resume_mock = self._make_player(
+            mock_mass, PlayerMedia(uri="http://test/track.mp3", media_type=MediaType.TRACK)
+        )
+        self._add_member(leader)
+        set_members = AsyncMock()
+        controller.cmd_set_members = set_members  # type: ignore[method-assign]
+        recorder = MagicMock()
+        recorder.attach_mock(cast("AsyncMock", controller._handle_cmd_stop), "stop")
+        recorder.attach_mock(set_members, "set_members")
+        recorder.attach_mock(cast("AsyncMock", controller._handle_play_media), "play_media")
+        recorder.attach_mock(resume_mock, "resume")
+
+        await controller._play_announcement(leader, _announcement())
+
+        assert recorder.mock_calls == [
+            call.stop("player_1"),
+            call.set_members("player_1", player_ids_to_remove=["player_2"]),
+            call.play_media("player_1", ANY),
+            call.set_members("player_1", player_ids_to_add=["player_2"]),
+            call.resume("player_1", ANY, ANY),
+        ]
+
+    async def test_player_leading_others_is_the_only_one_unmuted_and_raised(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """Only the player that plays the clip is unmuted and set to the announcement volume."""
+        controller, leader, _ = self._make_player(
+            mock_mass, PlayerMedia(uri="http://test/track.mp3", media_type=MediaType.TRACK)
+        )
+        member = self._add_member(leader)
+        controller.cmd_set_members = AsyncMock()  # type: ignore[method-assign]
+        for player in (leader, member):
+            _own(player)._attr_volume_level = 20
+        mute_mocks = {player.player_id: _mute_natively(player) for player in (leader, member)}
+        controller.get_announcement_volume = MagicMock(return_value=80)  # type: ignore[method-assign]
+        volume_mock = AsyncMock()
+        controller._handle_cmd_volume_set = volume_mock  # type: ignore[method-assign]
+
+        await controller._play_announcement(leader, _announcement())
+
+        assert volume_mock.call_args_list == [call("player_1", 80), call("player_1", 20)]
+        assert mute_mocks["player_1"].await_args_list == [call(False), call(True)]
+        mute_mocks["player_2"].assert_not_awaited()
+
+    async def test_synced_member_plays_the_announcement_alone(self, mock_mass: MagicMock) -> None:
+        """A synced member leaves its leader for the clip and joins it again, the leader untouched."""
+        controller, leader, resume_mock = self._make_player(
+            mock_mass, PlayerMedia(uri="http://test/track.mp3", media_type=MediaType.TRACK)
+        )
+        member = self._add_member(leader)
+        assert member.synced_to == "player_1"
+        ungroup = AsyncMock()
+        controller.cmd_ungroup = ungroup  # type: ignore[method-assign]
+        set_members = AsyncMock()
+        controller.cmd_set_members = set_members  # type: ignore[method-assign]
+
+        await controller._play_announcement(member, _announcement())
+
+        ungroup.assert_awaited_once_with("player_2")
+        cast("AsyncMock", controller._handle_play_media).assert_awaited_once_with("player_2", ANY)
+        set_members.assert_awaited_once_with("player_1", player_ids_to_add=["player_2"])
+        cast("AsyncMock", controller._handle_cmd_stop).assert_not_awaited()
+        resume_mock.assert_not_awaited()
 
     async def test_fake_muted_player_announces_at_its_real_volume(
         self, mock_mass: MagicMock
@@ -1851,25 +2420,70 @@ class TestPlayNativeAnnouncement:
 
         assert mute_mock.await_args_list == [call(False), call(True)]
 
-    async def test_muted_sync_group_members_all_hear_the_announcement(
+    async def test_mute_is_back_before_the_default_implementation_takes_over(
         self, mock_mass: MagicMock
     ) -> None:
-        """Every member of a muted sync group is unmuted, keeping its mute lock."""
+        """A native route that turns out unavailable hands a player over as it found it."""
+        controller, player, announce_mock = self._make_player(mock_mass)
+        mute_mock = _mute_natively(player)
+        announce_mock.side_effect = NativeAnnouncementUnavailable("its playback ended")
+        render = MagicMock()
+        render.wait_ready = AsyncMock(return_value=True)
+        renderer = mock_mass.streams.announcement_renderer
+        renderer.register = MagicMock(return_value=render)
+        renderer.unregister = AsyncMock()
+        found: list[tuple[bool | None, list[Any]]] = []
+
+        async def _default(*_args: object, **_kwargs: object) -> None:
+            found.append((player.volume_muted, list(mute_mock.await_args_list)))
+
+        controller._play_announcement = AsyncMock(side_effect=_default)  # type: ignore[method-assign]
+
+        await controller.play_announcement("player_1", "http://test/announcement.mp3")
+
+        # muted again, so the default implementation unmutes and restores it itself
+        assert found == [(True, [call(False), call(True)])]
+        assert mute_mock.await_args_list == [call(False), call(True)]
+
+    async def test_muted_group_player_members_all_hear_the_announcement(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """Every muted member of a group player is unmuted, keeping its mute lock."""
+        controller, player, _ = self._make_player(mock_mass)
+        provider = cast("MockProvider", _own(player).provider)
+        member, _ = _attach(provider, "player_2", "Player 2")
+        group, group_protocol = _attach(
+            provider, "group_1", "Group 1", player_type=PlayerType.GROUP
+        )
+        group_protocol._attr_group_members = ["player_1", "player_2"]
+        group_protocol._attr_supported_features.add(PlayerFeature.PLAY_ANNOUNCEMENT)
+        group_protocol.play_announcement = AsyncMock()  # type: ignore[method-assign]
+        _refresh(player, member, group)
+        assert group.group_members == ["player_1", "player_2"]
+        mute_mocks = {p.player_id: _mute_natively(p) for p in (player, member)}
+        # both members were muted while grouped, so both hold a mute lock
+        for p in (player, member):
+            p.extra_data[ATTR_MUTE_LOCK] = True
+
+        await controller._play_native_announcement(group, _own(group), _announcement(), None)
+
+        for player_id, mute_mock in mute_mocks.items():
+            assert mute_mock.await_args_list == [call(False), call(True)], player_id
+            assert controller._players[player_id].extra_data[ATTR_MUTE_LOCK] is True
+
+    async def test_player_leading_others_only_unmutes_itself(self, mock_mass: MagicMock) -> None:
+        """A player that leads others announces on itself, so a muted member stays muted."""
         controller, leader, _ = self._make_player(mock_mass)
         member, _ = _attach(cast("MockProvider", _own(leader).provider), "player_2", "Player 2")
         _own(leader)._attr_group_members = [_proto("player_1"), _proto("player_2")]
         _refresh(leader, member)
         assert leader.group_members == ["player_1", "player_2"]
         mute_mocks = {player.player_id: _mute_natively(player) for player in (leader, member)}
-        # both members were muted while grouped, so both hold a mute lock
-        for player in (leader, member):
-            player.extra_data[ATTR_MUTE_LOCK] = True
 
         await controller._play_native_announcement(leader, _own(leader), _announcement(), None)
 
-        for player_id, mute_mock in mute_mocks.items():
-            assert mute_mock.await_args_list == [call(False), call(True)], player_id
-            assert controller._players[player_id].extra_data[ATTR_MUTE_LOCK] is True
+        assert mute_mocks["player_1"].await_args_list == [call(False), call(True)]
+        mute_mocks["player_2"].assert_not_awaited()
 
     async def test_fake_muted_player_announces_at_its_real_volume(
         self, mock_mass: MagicMock
@@ -1903,3 +2517,431 @@ class TestPlayNativeAnnouncement:
         assert volume_set.await_args_list == [call(0), call(40), call(0)]
         assert player.volume_muted is True
         assert player.extra_data[ATTR_PREVIOUS_VOLUME] == 40
+
+
+async def _cancel(*tasks: asyncio.Task[Any] | None) -> None:
+    """Cancel the given tasks that are still running and wait for them to end."""
+    for task in tasks:
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+
+class TestAnnouncementInPlace:
+    """
+    An announcement that plays in place holds the player's lock alone.
+
+    The player stays in its group for the clip, so the group's lock is not taken and
+    announcements to several members of one group play at the same time.
+    """
+
+    def _setup(
+        self, mock_mass: MagicMock, *, group_class: type[MockProtocol] = MockProtocol
+    ) -> tuple[PlayerController, MockProtocol, Player, Player]:
+        """
+        Attach group "g1" holding "m1" and "m2", which both announce in place, and "joiner".
+
+        :param mock_mass: The mocked server.
+        :param group_class: The class of the group's protocol.
+        """
+        controller = _controller(mock_mass)
+        use_real_create_task(mock_mass)
+        provider = MockProvider("test_provider", instance_id="test", mass=mock_mass)
+        _, group_protocol = _attach(
+            provider, "g1", "Group", player_type=PlayerType.GROUP, protocol_class=group_class
+        )
+        group_protocol._attr_powered = True
+        group_protocol._attr_group_members = ["m1", "m2"]
+        group_protocol._attr_supported_features = {PlayerFeature.SET_MEMBERS}
+        group_protocol._attr_can_group_with = {"m1", "m2", "joiner"}
+        members: list[Player] = []
+        for player_id in ("m1", "m2"):
+            member, protocol = _attach(
+                provider, player_id, player_id.upper(), protocol_class=_AnnouncingProtocol
+            )
+            protocol._attr_supported_features.add(PlayerFeature.PLAY_ANNOUNCEMENT)
+            cast("_AnnouncingProtocol", protocol).reported_announcement_features = {
+                AnnouncementFeature.SUPPORTS_VOLUME,
+                AnnouncementFeature.COORDINATES_START,
+            }
+            members.append(member)
+        _attach(provider, "joiner", "Joiner")
+        render = MagicMock()
+        render.wait_ready = AsyncMock(return_value=True)
+        renderer = mock_mass.streams.announcement_renderer
+        renderer.register = MagicMock(return_value=render)
+        renderer.unregister = AsyncMock()
+        renderer.acquire = MagicMock(return_value=render)
+        renderer.release = AsyncMock()
+        mock_mass.streams.get_announcement_url = MagicMock(
+            side_effect=lambda player_id, **_kwargs: f"http://ma/announcement/{player_id}.mp3"
+        )
+        _refresh(*controller._players.values())
+        # the group owns the playback of both members, so its lock comes before theirs
+        assert controller._playback_owner_id("m1") == "g1"
+        assert controller._playback_owner_id("m2") == "g1"
+        return controller, group_protocol, members[0], members[1]
+
+    async def test_members_of_one_group_announce_at_the_same_time(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A member's announcement starts while another member of its group still announces."""
+        controller, _group, m1, m2 = self._setup(mock_mass)
+        started = {"m1": asyncio.Event(), "m2": asyncio.Event()}
+        finish = asyncio.Event()
+
+        def _blocking_announcement(player_id: str) -> AsyncMock:
+            async def _play(*_args: object, **_kwargs: object) -> None:
+                started[player_id].set()
+                await finish.wait()
+
+            return AsyncMock(side_effect=_play)
+
+        for member in (m1, m2):
+            _own(member).play_announcement = _blocking_announcement(  # type: ignore[method-assign]
+                member.player_id
+            )
+        waits = record_lock_waits(controller)
+        tasks = [asyncio.create_task(controller.play_announcement("m1", "http://test/one.mp3"))]
+        try:
+            async with asyncio.timeout(1):
+                await started["m1"].wait()
+            tasks.append(
+                asyncio.create_task(controller.play_announcement("m2", "http://test/two.mp3"))
+            )
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(1):
+                    await started["m2"].wait()
+            # neither announcement waited for a lock the other one holds
+            assert waits == []
+            assert started["m2"].is_set()
+            finish.set()
+            async with asyncio.timeout(1):
+                await asyncio.gather(*tasks)
+        finally:
+            await _cancel(*tasks)
+
+    async def test_announcements_to_one_player_play_in_the_order_requested(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A second announcement waits for the first, also while the first one is spoken."""
+        controller, _group, m1, _m2 = self._setup(mock_mass)
+        speaking = asyncio.Event()
+        spoken = asyncio.Event()
+
+        async def _speak(*_args: object) -> str:
+            speaking.set()
+            await spoken.wait()
+            return "http://speech/first.mp3"
+
+        controller._render_announcement_message = AsyncMock(  # type: ignore[method-assign]
+            side_effect=_speak
+        )
+        played: list[str] = []
+
+        async def _play(announcement: PlayerMedia, _volume_level: int | None = None) -> None:
+            played.append(cast("dict[str, Any]", announcement.custom_data)["announcement_url"])
+
+        _own(m1).play_announcement = AsyncMock(side_effect=_play)  # type: ignore[method-assign]
+        waits = record_lock_waits(controller)
+        first = asyncio.create_task(controller.play_announcement("m1", message="first"))
+        second: asyncio.Task[None] | None = None
+        try:
+            async with asyncio.timeout(1):
+                await speaking.wait()
+            second = asyncio.create_task(
+                controller.play_announcement("m1", "http://test/second.mp3")
+            )
+            # the second one waits for the player, which the first one holds while it speaks
+            async with asyncio.timeout(1):
+                while not (waits or second.done()):
+                    await asyncio.sleep(0)
+            spoken.set()
+            async with asyncio.timeout(1):
+                await asyncio.gather(first, second)
+        finally:
+            await _cancel(first, second)
+
+        assert played == ["http://speech/first.mp3", "http://test/second.mp3"]
+
+    async def test_a_group_command_and_an_announcement_in_place_do_not_lock_each_other_out(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """
+        A member announces in place while a group command holds the group's lock.
+
+        The group command then waits for the member's lock until the clip is over, and
+        both complete.
+        """
+        controller, group, m1, _m2 = self._setup(mock_mass, group_class=_LockingGroup)
+        locking_group = cast("_LockingGroup", group)
+        locking_group.leader_id = "m1"
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def _play(*_args: object, **_kwargs: object) -> None:
+            started.set()
+            await finish.wait()
+
+        _own(m1).play_announcement = AsyncMock(side_effect=_play)  # type: ignore[method-assign]
+        join = asyncio.create_task(controller.cmd_set_members("g1", player_ids_to_add=["joiner"]))
+        announcement: asyncio.Task[None] | None = None
+        try:
+            # the join holds the group's lock and is parked inside set_members
+            async with asyncio.timeout(1):
+                await locking_group.entered.wait()
+            announcement = asyncio.create_task(
+                controller.play_announcement("m1", "http://test/clip.mp3")
+            )
+            async with asyncio.timeout(1):
+                await started.wait()
+            assert controller._player_command_locks["playback_g1"].locked()
+            # the join goes on to the lock of the member, which the clip holds
+            locking_group.release.set()
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert not join.done()
+            finish.set()
+            async with asyncio.timeout(2):
+                await asyncio.gather(join, announcement)
+        finally:
+            await _cancel(join, announcement)
+
+    async def test_route_lost_while_the_message_is_spoken_plays_under_the_group_lock(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """
+        A player that stops announcing in place while its message is spoken gets the full path.
+
+        It lets go of its own lock before it takes the group's and its own again, and the
+        message is not spoken a second time.
+        """
+        controller, _group, m1, _m2 = self._setup(mock_mass)
+
+        async def _speak(*_args: object) -> str:
+            # the output stops offering the announcement while the message is spoken
+            _own(m1)._attr_supported_features.discard(PlayerFeature.PLAY_ANNOUNCEMENT)
+            return "http://speech/spoken.mp3"
+
+        speak = AsyncMock(side_effect=_speak)
+        controller._render_announcement_message = speak  # type: ignore[method-assign]
+        held_by_default: list[tuple[bool, bool]] = []
+
+        async def _default(*_args: object, **_kwargs: object) -> None:
+            held_by_default.append(
+                (controller.holds_player_lock("g1"), controller.holds_player_lock("m1"))
+            )
+
+        default_path = AsyncMock(side_effect=_default)
+        controller._play_announcement = default_path  # type: ignore[method-assign]
+        requests: list[tuple[str, bool]] = []
+        get_player_lock = controller.get_player_lock
+
+        def _record(
+            player_id: str, purpose: PlayerLockPurpose = PlayerLockPurpose.PLAYBACK
+        ) -> AbstractAsyncContextManager[None]:
+            requests.append((f"{purpose.value}_{player_id}", controller.holds_player_lock("m1")))
+            return get_player_lock(player_id, purpose)
+
+        controller.get_player_lock = _record  # type: ignore[assignment]
+
+        await controller.play_announcement("m1", message="hello")
+
+        speak.assert_awaited_once()
+        # each lock request with whether the player's own lock was held at that moment
+        assert requests == [
+            ("playback_m1", False),
+            ("playback_g1", False),
+            ("playback_m1", False),
+        ]
+        assert held_by_default == [(True, True)]
+        registered = mock_mass.streams.announcement_renderer.register.call_args_list
+        assert [registration.args[0] for registration in registered] == ["m1", "m1"]
+        announce_data = registered[1].args[1]
+        assert announce_data["announcement_url"] == "http://speech/spoken.mp3"
+        assert announce_data["announce_player_id"] is None
+
+    async def test_route_that_turns_out_unavailable_plays_under_the_group_lock(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """
+        A player that cannot announce in place after all gets the default implementation.
+
+        It lets go of its own lock before it takes the group's and its own again, and is
+        not asked to play the announcement natively a second time, also while it still
+        offers to.
+        """
+        controller, _group, m1, _m2 = self._setup(mock_mass)
+        native = AsyncMock(side_effect=NativeAnnouncementUnavailable("its playback ended"))
+        _own(m1).play_announcement = native  # type: ignore[method-assign]
+        held_by_default: list[tuple[bool, bool]] = []
+
+        async def _default(*_args: object, **_kwargs: object) -> None:
+            held_by_default.append(
+                (controller.holds_player_lock("g1"), controller.holds_player_lock("m1"))
+            )
+
+        default_path = AsyncMock(side_effect=_default)
+        controller._play_announcement = default_path  # type: ignore[method-assign]
+
+        await controller.play_announcement("m1", "http://test/clip.mp3")
+
+        native.assert_awaited_once()
+        assert PlayerFeature.PLAY_ANNOUNCEMENT in _own(m1).supported_features
+        default_path.assert_awaited_once()
+        assert held_by_default == [(True, True)]
+        assert default_path.call_args.args[0] is m1
+        assert default_path.call_args.args[1].custom_data["announce_player_id"] is None
+
+    async def test_clip_is_rendered_once_for_a_player_that_cannot_announce_in_place_after_all(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """The default implementation plays the audio that was rendered for the first try."""
+        controller, _group, m1, _m2 = self._setup(mock_mass)
+        renderer = AnnouncementRenderer()
+        mock_mass.streams.announcement_renderer = renderer
+        rendered: list[AnnouncementRender] = []
+
+        def _render_at_once(render: AnnouncementRender) -> None:
+            rendered.append(render)
+            render._chunks.append(b"\x00" * 8)
+            render._total_bytes = 8
+            render._ready.set()
+            render._finished.set()
+
+        tried: list[AnnouncementRender | None] = []
+
+        async def _native(announcement: PlayerMedia, _volume_level: int | None = None) -> None:
+            tried.append(renderer.get(cast("Any", announcement.custom_data)))
+            raise NativeAnnouncementUnavailable("its playback ended")
+
+        _own(m1).play_announcement = AsyncMock(side_effect=_native)  # type: ignore[method-assign]
+        played: list[AnnouncementRender | None] = []
+
+        async def _default(_player: Player, announcement: PlayerMedia, *_args: object) -> None:
+            played.append(renderer.get(cast("Any", announcement.custom_data)))
+
+        controller._play_announcement = AsyncMock(  # type: ignore[method-assign]
+            side_effect=_default
+        )
+
+        with patch.object(AnnouncementRender, "start", _render_at_once):
+            await controller.play_announcement("m1", "http://test/clip.mp3")
+
+        # one render, so the clip was fetched once, and it is let go at the end
+        assert len(rendered) == 1
+        assert tried == rendered
+        assert played == rendered
+        assert renderer.active_renders == 0
+
+    async def test_group_plays_itself_when_no_member_can_announce_in_place_after_all(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A group whose members all hand the announcement back plays it as media itself."""
+        controller, group, m1, m2 = self._setup(mock_mass)
+        natives = []
+        for member in (m1, m2):
+            native = AsyncMock(side_effect=NativeAnnouncementUnavailable("its playback ended"))
+            _own(member).play_announcement = native  # type: ignore[method-assign]
+            natives.append(native)
+        default_path = AsyncMock()
+        controller._play_announcement = default_path  # type: ignore[method-assign]
+
+        await controller.play_announcement("g1", "http://test/clip.mp3")
+
+        for native in natives:
+            native.assert_awaited_once()
+        default_path.assert_awaited_once()
+        assert _own(default_path.call_args.args[0]) is group
+        assert default_path.call_args.args[1].custom_data["announce_player_id"] is None
+
+    async def test_group_that_announces_natively_plays_as_media_after_its_members_could_not(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """An announcement that was handed back is not handed to another native route."""
+        controller, group, m1, m2 = self._setup(mock_mass)
+        for member in (m1, m2):
+            _own(member).play_announcement = AsyncMock(  # type: ignore[method-assign]
+                side_effect=NativeAnnouncementUnavailable("its playback ended")
+            )
+        group._attr_supported_features.add(PlayerFeature.PLAY_ANNOUNCEMENT)
+        group_native = AsyncMock()
+        group.play_announcement = group_native  # type: ignore[method-assign]
+        _refresh(*controller._players.values())
+        default_path = AsyncMock()
+        controller._play_announcement = default_path  # type: ignore[method-assign]
+
+        await controller.play_announcement("g1", "http://test/clip.mp3")
+
+        group_native.assert_not_awaited()
+        default_path.assert_awaited_once()
+
+    async def test_member_that_lost_its_native_route_is_skipped_while_another_plays(
+        self, mock_mass: MagicMock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A member that no longer announces natively does not have the group play it again."""
+        controller, _group, m1, m2 = self._setup(mock_mass)
+        lost = AsyncMock()
+        _own(m1).play_announcement = lost  # type: ignore[method-assign]
+        played = AsyncMock()
+        _own(m2).play_announcement = played  # type: ignore[method-assign]
+        default_path = AsyncMock()
+        controller._play_announcement = default_path  # type: ignore[method-assign]
+        ready_waits: list[None] = []
+
+        async def _wait_ready() -> bool:
+            # the group waits for the audio before it decides on the members; a member
+            # waits again under its own lock, by which time the output of one stopped
+            ready_waits.append(None)
+            if len(ready_waits) > 1:
+                _own(m1)._attr_supported_features.discard(PlayerFeature.PLAY_ANNOUNCEMENT)
+            return True
+
+        renderer = mock_mass.streams.announcement_renderer
+        renderer.register.return_value.wait_ready = AsyncMock(side_effect=_wait_ready)
+
+        await controller.play_announcement("g1", "http://test/clip.mp3")
+
+        lost.assert_not_awaited()
+        played.assert_awaited_once()
+        default_path.assert_not_awaited()
+        assert "no longer announces natively, skipping it" in caplog.text
+
+    async def test_members_are_told_which_group_player_announces(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A member gets the id of the group it plays the announcement for, a player none."""
+        controller, _group, m1, m2 = self._setup(mock_mass)
+        natives = {}
+        for member in (m1, m2):
+            natives[member.player_id] = AsyncMock()
+            _own(member).play_announcement = natives[member.player_id]  # type: ignore[method-assign]
+
+        await controller.play_announcement("g1", "http://test/clip.mp3")
+        await controller.play_announcement("m1", "http://test/clip.mp3")
+
+        for_the_group, on_its_own = natives["m1"].await_args_list
+        assert for_the_group.args[0].custom_data["group_player_id"] == "g1"
+        assert "group_player_id" not in on_its_own.args[0].custom_data
+        (for_the_group,) = natives["m2"].await_args_list
+        assert for_the_group.args[0].custom_data["group_player_id"] == "g1"
+
+    async def test_member_that_cannot_announce_in_place_after_all_is_skipped(
+        self, mock_mass: MagicMock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """While another member plays the announcement, the group does not play it again."""
+        controller, _group, m1, m2 = self._setup(mock_mass)
+        unavailable = AsyncMock(side_effect=NativeAnnouncementUnavailable("its playback ended"))
+        _own(m1).play_announcement = unavailable  # type: ignore[method-assign]
+        played = AsyncMock()
+        _own(m2).play_announcement = played  # type: ignore[method-assign]
+        default_path = AsyncMock()
+        controller._play_announcement = default_path  # type: ignore[method-assign]
+
+        await controller.play_announcement("g1", "http://test/clip.mp3")
+
+        unavailable.assert_awaited_once()
+        played.assert_awaited_once()
+        default_path.assert_not_awaited()
+        assert "its playback ended, skipping it" in caplog.text

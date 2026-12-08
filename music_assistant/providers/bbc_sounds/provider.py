@@ -1,16 +1,16 @@
 """BBC Sounds provider implementation."""
 
-import logging
 from collections.abc import AsyncGenerator, Sequence
+from datetime import datetime as dt
 from pathlib import Path
 from typing import TYPE_CHECKING
-from zoneinfo import ZoneInfo
 
-from auntie_sounds import LoginFailedError, SoundsClient, exceptions
+from auntie_sounds import SCHEDULE_TIMEZONE, LoginFailedError, SoundsClient, exceptions
 from auntie_sounds.content import MAX_PODCAST_EPISODES
 from auntie_sounds.models import (
     EpisodeTypes,
     Menu,
+    PlayableItem,
     RadioShow,
     ScheduleItem,
 )
@@ -46,14 +46,16 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.cache import use_cache
 from music_assistant.helpers import datetime
+from music_assistant.helpers.podcast_parsers import rank_episodes_by_date
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.recommendation_payload import RecommendationPayloadMixin
 from music_assistant.providers.bbc_sounds.adaptor import Adaptor, ConversionError
-from music_assistant.providers.bbc_sounds.browse import BrowseManager
+from music_assistant.providers.bbc_sounds.browse import BrowseManager, broadcast_time_cache_key
 from music_assistant.providers.bbc_sounds.constants import Constants
 from music_assistant.providers.bbc_sounds.live_rewind import (
     LiveProgrammeId,
 )
+from music_assistant.providers.bbc_sounds.naming import TitleParts, release_date, season_number
 from music_assistant.providers.bbc_sounds.now_playing import NowPlayingManager
 from music_assistant.providers.bbc_sounds.streaming import StreamManager
 
@@ -65,15 +67,22 @@ SUPPORTED_FEATURES = {
     ProviderFeature.BROWSE,
     ProviderFeature.RECOMMENDATIONS,
     ProviderFeature.SEARCH,
+    ProviderFeature.LIBRARY_PODCASTS,
 }
-
-LIBRARY_LOGGER = logging.getLogger("auntie_sounds")
 
 
 class BBCSoundsProvider(RecommendationPayloadMixin, MusicProvider):
     """A MusicProvider class to interact with the BBC Sounds API via auntie-sounds."""
 
     recommendation_payload_ttl = 3600 * 3
+    username: str
+    password: str
+    client: SoundsClient
+
+    @property
+    def supported_media_types(self) -> set[MediaType]:
+        """Return the media types this provider can serve."""
+        return {MediaType.RADIO, MediaType.PODCAST, MediaType.PODCAST_EPISODE}
 
     @property
     def max_concurrent_streams(self) -> None:
@@ -86,14 +95,14 @@ class BBCSoundsProvider(RecommendationPayloadMixin, MusicProvider):
 
     async def handle_async_init(self) -> None:
         """Handle async initialization of the provider."""
-        username = self.get_setup_value(CONF_USERNAME)
-        password = self.get_setup_value(CONF_PASSWORD)
+        self.username = str(self.get_setup_value(CONF_USERNAME) or "")
+        self.password = str(self.get_setup_value(CONF_PASSWORD) or "")
         log_level = self.logger.getEffectiveLevel()
-        if username and password:
+        if self.username and self.password:
             self.client = SoundsClient(
                 session=self.mass.http_session,
-                username=username or None,
-                password=password or None,
+                username=self.username,
+                password=self.password,
                 log_level=log_level,
                 cookie_file_location=Path(self.mass.storage_path)
                 / f"bbc_sounds_{self.instance_id}.jar",
@@ -117,14 +126,13 @@ class BBCSoundsProvider(RecommendationPayloadMixin, MusicProvider):
         """Close the provider's session and, on removal, delete its stored cookies."""
         self.logger.debug("Closing BBC Sounds provider session...")
         try:
-            client = getattr(self, "client", None)
+            client: SoundsClient | None = getattr(self, "client", None)
             if client:
                 await client.close()
             # If the provider has been removed, clean up the cookie jar
             if client and is_removed:
-                jar = client.cookie_path
-                jar.unlink(missing_ok=True)
-                jar.with_name(f"{jar.name}.owner").unlink(missing_ok=True)
+                client.delete_stored_cookies()
+                self.logger.debug("Deleted any stored cookies.")
         finally:
             await super().unload(is_removed)
 
@@ -154,7 +162,12 @@ class BBCSoundsProvider(RecommendationPayloadMixin, MusicProvider):
     async def get_podcast(self, prov_podcast_id: str) -> Podcast:
         """Get full podcast details by id."""
         self.logger.debug("Getting podcast for %s", prov_podcast_id)
-        podcast = await self.client.content.get_podcast(pid=prov_podcast_id)
+        try:
+            podcast = await self.client.content.get_podcast(pid=prov_podcast_id)
+        except exceptions.NotFoundError as e:
+            raise MediaNotFoundError(e) from e
+        except exceptions.SoundsException as e:
+            raise MusicAssistantError(e) from e
         ma_podcast = await self.adaptor.new_object(source_obj=podcast, force_type=Podcast)
 
         if isinstance(ma_podcast, Podcast):
@@ -167,35 +180,60 @@ class BBCSoundsProvider(RecommendationPayloadMixin, MusicProvider):
     ) -> AsyncGenerator[PodcastEpisode]:
         """Get all PodcastEpisodes for given podcast id."""
         self.logger.debug("Getting podcast episodes for %s", prov_podcast_id)
-        podcast_episodes = await self.client.content.get_podcast_episodes(
-            prov_podcast_id, max_items=MAX_PODCAST_EPISODES
+        podcast = await self.client.content.get_podcast(
+            pid=prov_podcast_id, include_episodes=True, max_episodes=MAX_PODCAST_EPISODES
         )
-        if podcast_episodes:
-            for episode in podcast_episodes:
-                try:
-                    this_episode = await self.adaptor.new_object(
-                        source_obj=episode, force_type=PodcastEpisode
-                    )
-                    if this_episode and isinstance(this_episode, PodcastEpisode):
-                        yield this_episode
-                except ConversionError:
-                    self.logger.error("Couldn't convert podcast episode %s", episode)
-                    continue
+
+        # Episodes outside any season have no season number
+        listed: list[tuple[int | None, EpisodeTypes]] = []
+        listed.extend(
+            (None, episode)
+            for episode in podcast.sub_items or []
+            if isinstance(episode, EpisodeTypes)
+        )
+
+        # Seasons are numbered from their name, when present. It's then removed
+        # from the episode's title. A season with has no series number keeps its name in
+        # the episode title.
+        for season in podcast.seasons or []:
+            number = season_number(season.titles.secondary)
+            listed.extend((number, episode) for episode in season.sub_items or [])
+
+        # Sorted by oldest first, any same day clashes stick with the API order
+        positions = rank_episodes_by_date([release_date(episode) for _, episode in listed])
+        for (season_num, episode), position in zip(listed, positions, strict=True):
+            try:
+                ma_episode = await self.adaptor.new_object(
+                    source_obj=episode,
+                    force_type=PodcastEpisode,
+                    title_parts=TitleParts.PODCAST,
+                )
+            except ConversionError:
+                self.logger.error("Couldn't convert podcast episode %s", episode)
+                continue
+            if isinstance(ma_episode, PodcastEpisode):
+                ma_episode.season = season_num
+                ma_episode.position = position
+                yield ma_episode
 
     @use_cache(expiration=Constants.SHORT_EXPIRATION)
     async def get_radio(self, prov_radio_id: str) -> Radio:
         """Get full radio details by id."""
         self.logger.debug("Getting radio for %s", prov_radio_id)
-        station = await self.client.stations.get_station(prov_radio_id, include_stream=True)
+        try:
+            station = await self.client.stations.get_station(prov_radio_id, include_stream=True)
+        except exceptions.NotFoundError as e:
+            raise MediaNotFoundError(e) from e
+        except exceptions.SoundsException as e:
+            raise MusicAssistantError(e) from e
+
         if station:
             ma_radio = await self.adaptor.new_object(station, force_type=Radio)
             if ma_radio and isinstance(ma_radio, Radio):
                 return ma_radio
-        else:
-            raise MediaNotFoundError(f"No station found: {prov_radio_id}")
 
-        self.logger.error("Failed to retrieve station with details: %s %s", station, ma_radio)
-        raise MediaNotFoundError("No valid radio stream found")
+        self.logger.error("Failed to retrieve station with details: %s", station)
+        raise MediaNotFoundError(f"No valid radio stream found for {prov_radio_id}")
 
     @property
     def is_streaming_provider(self) -> bool:
@@ -228,27 +266,33 @@ class BBCSoundsProvider(RecommendationPayloadMixin, MusicProvider):
         """
         return await self.browse_manager.browse(path)
 
+    async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
+        """Retrieve the API's 'My Sounds > Subscribed' contents."""
+        if not self.password:
+            return
+        for programme in await self.client.personal.get_subscriptions():
+            if isinstance(
+                podcast := await self.adaptor.new_object(programme, force_type=Podcast), Podcast
+            ):
+                yield podcast
+
     async def search(
         self, search_query: str, media_types: list[MediaType] | None, limit: int = 5
     ) -> SearchResults:
-        """Perform search for BBC Sounds stations."""
+        """Perform search for BBC Sounds content."""
         results = SearchResults()
         search_result = await self.client.content.search(search_query)
         self.logger.debug(search_result)
+
         if media_types is None or MediaType.RADIO in media_types:
             radios = [await self.adaptor.new_object(radio) for radio in search_result.stations]
             results.radio = [radio for radio in radios if isinstance(radio, Radio)]
-        if (
-            media_types is None
-            or MediaType.TRACK in media_types
-            or MediaType.PODCAST_EPISODE in media_types
-        ):
-            episodes = [await self.adaptor.new_object(track) for track in search_result.episodes]
-            results.tracks = [track for track in episodes if type(track) is Track]
 
         if media_types is None or MediaType.PODCAST in media_types:
             podcasts = [await self.adaptor.new_object(show) for show in search_result.shows]
-            results.podcasts = [podcast for podcast in podcasts if isinstance(podcast, Podcast)]
+            results.podcasts = [
+                podcast for podcast in podcasts if isinstance(podcast, (Podcast, RadioShow))
+            ]
 
         return results
 
@@ -313,6 +357,58 @@ class BBCSoundsProvider(RecommendationPayloadMixin, MusicProvider):
             return await super().handle_menu_action(action_id, uri, player_id)
         return await self._listen_from_start(uri, player_id)
 
+    async def live_programme(self, programme_id: LiveProgrammeId) -> ScheduleItem | RadioShow:
+        """
+        Find a programme played from the live stream in its station's schedule.
+
+        :param programme_id: The programme's broadcast slot.
+        """
+        episode_date = (
+            datetime.from_utc_timestamp(programme_id.start)
+            .astimezone(SCHEDULE_TIMEZONE)
+            .date()
+            .isoformat()
+        )
+        schedule = await self.client.schedules.get_schedule(
+            station_id=programme_id.station_id, date=episode_date
+        )
+        # a programme that has aired is listed as a RadioShow rather than a ScheduleItem
+        for item in schedule.sub_items if schedule and schedule.sub_items else []:
+            # Match on start time too, as pid can be rebroadcast at different times,
+            # albeit unlikely to be twice in the same day
+            if (
+                isinstance(item, (ScheduleItem, RadioShow))
+                and item.item_id == programme_id.pid
+                and item.start is not None
+                and int(item.start.timestamp()) == programme_id.start
+            ):
+                return item
+        raise MediaNotFoundError(
+            f"Programme {programme_id.pid} not found in the {episode_date} schedule"
+        )
+
+    async def get_resume_position(
+        self, item_id: str, media_type: MediaType
+    ) -> tuple[bool, int, dt | None]:
+        """
+        If logged in, get the API's version of the episode's resume position.
+
+        :param item_id: The pid of the episode.
+        :param media_type: The media type of the item.
+        """
+        if not self.client.is_signed_in or LiveProgrammeId.parse(item_id):
+            raise NotImplementedError
+        try:
+            episode = await self.client.content.get_by_pid(item_id)
+        except exceptions.SoundsException as err:
+            self.logger.debug("No progress from BBC Sounds for %s: %s", item_id, err)
+            raise NotImplementedError from err
+        progress = episode.progress if isinstance(episode, PlayableItem) else None
+        if progress:
+            self.logger.debug("Got progress from BBC Sounds for %s: %s", item_id, progress)
+        # the API doesn't say when the progress was set, or that an episode was finished
+        return False, progress.value * 1000 if progress else 0, None
+
     async def _listen_from_start(
         self, uri: str, player_id: str | None
     ) -> ConfigActionResult | None:
@@ -361,37 +457,37 @@ class BBCSoundsProvider(RecommendationPayloadMixin, MusicProvider):
     @use_cache(expiration=Constants.SHORT_EXPIRATION)
     async def _get_live_programme_episode(self, programme_id: LiveProgrammeId) -> PodcastEpisode:
         """Get the episode of a programme that is (or was) played from the live stream."""
-        episode_date = (
-            datetime.from_utc_timestamp(programme_id.start)
-            .astimezone(ZoneInfo(Constants.SCHEDULE_TIMEZONE))
-            .date()
-            .isoformat()
-        )
-        schedule = await self.client.schedules.get_schedule(
-            station_id=programme_id.station_id, date=episode_date
-        )
-        # a programme that has aired is listed as a RadioShow rather than a ScheduleItem
-        for item in schedule.sub_items if schedule and schedule.sub_items else []:
-            if isinstance(item, (ScheduleItem, RadioShow)) and item.item_id == programme_id.pid:
-                return await self.adaptor.new_live_programme(item)
-        raise MediaNotFoundError(
-            f"Programme {programme_id.pid} not found in the {episode_date} schedule"
-        )
+        return await self.adaptor.new_live_programme(await self.live_programme(programme_id))
 
-    @use_cache(expiration=Constants.DEFAULT_EXPIRATION)
+    @use_cache(expiration=Constants.DEFAULT_EXPIRATION, cache_checksum="v3")
     async def _get_on_demand_episode(self, prov_episode_id: str) -> PodcastEpisode:
         """Get the details of an on-demand podcast episode or radio show by id."""
-        # If we are requesting a previously-aired radio show, we lose access to the
-        # schedule time. The best we can find out from the API is original release
-        # date, so the stream title loses access to the air date
         self.logger.debug("Getting podcast episode for %s", prov_episode_id)
-        episode = await self.client.content.get_by_pid(prov_episode_id)
+        try:
+            episode = await self.client.content.get_by_pid(prov_episode_id)
+        except exceptions.NotFoundError as e:
+            raise MediaNotFoundError(e) from e
+        except exceptions.SoundsException as e:
+            raise MusicAssistantError(e) from e
+
         # This can return a mixture of episode/clip types
         if not isinstance(episode, EpisodeTypes):
             raise UnplayableMediaError(
                 f"Unexpected type {type(episode).__name__} for episode {prov_episode_id}"
             )
-        ma_episode = await self.adaptor.new_object(episode, force_type=PodcastEpisode)
+        # A previously-aired radio show fetched by its pid has no schedule time, only its
+        # release date, so use the broadcast time kept when its schedule was browsed
+        if isinstance(episode, RadioShow) and not episode.start:
+            broadcast_time = await self.mass.cache.get(
+                key=broadcast_time_cache_key(prov_episode_id), provider=self.domain
+            )
+            if broadcast_time:
+                episode.start, episode.end = (
+                    datetime.from_iso_string(time) if time else None for time in broadcast_time
+                )
+        ma_episode = await self.adaptor.new_object(
+            episode, force_type=PodcastEpisode, title_parts=TitleParts.EPISODE_DETAILS
+        )
         if not ma_episode:
             raise MediaNotFoundError(f"Podcast episode {prov_episode_id} not found")
         if type(ma_episode) is not PodcastEpisode:

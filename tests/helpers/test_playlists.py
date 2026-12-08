@@ -426,6 +426,28 @@ def test_generate_m3u_no_extinf_without_title() -> None:
     assert "spotify://track/abc123\n" in result
 
 
+@pytest.mark.parametrize(
+    ("album_year", "year"),
+    [("2000", 2000), (None, None), ("", None), ("unknown", None)],
+)
+def test_construct_track_album_year(album_year: str | None, year: int | None) -> None:
+    """The album year is read from the album_year #EXTMA key; anything but digits is ignored."""
+    mass = MagicMock()
+    mass.get_provider.return_value = None
+    extma = "#EXTMA:media_type=track||name=Song"
+    if album_year is not None:
+        extma += f"||album_year={album_year}"
+    album_line = "#EXTALBUM:Kid A||spotify||alb1||spotify--1||"
+    parsed = parse_m3u(f"#EXTM3U\n{extma}\n{album_line}\nspotify://track/abc123\n")
+
+    track = construct_media_item_from_playlist_item(parsed[0], mass)
+
+    assert isinstance(track, Track)
+    assert track.album is not None
+    assert track.album.name == "Kid A"
+    assert track.album.year == year
+
+
 # --------------------------------------------------------------------------- #
 #  Round-trip: generate -> parse                                               #
 # --------------------------------------------------------------------------- #
@@ -796,6 +818,46 @@ def test_media_item_to_playlist_item_track_round_trip_preserves_album_instance()
     assert reconstructed.album is not None
     # The album stays pinned to the captured sibling instance.
     assert reconstructed.album.provider == "spotify--2"
+
+
+@pytest.mark.parametrize("year", [2000, None])
+def test_media_item_to_playlist_item_track_round_trip_preserves_album_year(
+    year: int | None,
+) -> None:
+    """A round-tripped track keeps the year of its album; the album line stays 5 fields."""
+    mass = MagicMock()
+    mass.get_provider.return_value = None
+    album = Album(
+        item_id="alb1",
+        provider="spotify--1",
+        name="Kid A",
+        year=year,
+        provider_mappings={
+            ProviderMapping(
+                item_id="alb1", provider_domain="spotify", provider_instance="spotify--1"
+            )
+        },
+    )
+    track = Track(
+        item_id="abc123",
+        provider="spotify--1",
+        name="Everything In Its Right Place",
+        provider_mappings={
+            ProviderMapping(
+                item_id="abc123", provider_domain="spotify", provider_instance="spotify--1"
+            ),
+        },
+        album=album,
+    )
+
+    m3u = generate_m3u("Kid A", [media_item_to_playlist_item(track)])
+    reconstructed = construct_media_item_from_playlist_item(parse_m3u(m3u)[0], mass)
+
+    assert ("album_year=2000" in m3u) is (year is not None)
+    assert "#EXTALBUM:Kid A||spotify||alb1||spotify--1||\n" in m3u
+    assert isinstance(reconstructed, Track)
+    assert reconstructed.album is not None
+    assert reconstructed.album.year == year
 
 
 def test_media_item_to_playlist_item_track_round_trip_falls_back_to_album_domain() -> None:
@@ -2382,3 +2444,27 @@ def test_media_item_to_playlist_item_keeps_every_instance_of_a_domain() -> None:
         "opensubsonic--userA",
         "opensubsonic--userB",
     }
+
+
+@pytest.mark.parametrize(("duration", "length"), [(240, "240"), (240.0, "240"), (240.6, "241")])
+def test_media_item_to_playlist_item_writes_whole_seconds(duration: float, length: str) -> None:
+    """A playlist holds whole seconds: a whole duration as it is, a fraction rounded."""
+    track = Track(
+        item_id="abc123",
+        provider="spotify",
+        name="Everything In Its Right Place",
+        duration=duration,
+        provider_mappings={
+            ProviderMapping(
+                item_id="abc123",
+                provider_domain="spotify",
+                provider_instance="spotify_1",
+                audio_format=AudioFormat(content_type=ContentType.FLAC),
+            ),
+        },
+    )
+
+    playlist_item = media_item_to_playlist_item(track)
+
+    assert playlist_item.length == length
+    assert f"#EXTINF:{length}," in generate_m3u("Kid A", [playlist_item])

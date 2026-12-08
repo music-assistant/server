@@ -3,14 +3,16 @@
 import sqlite3
 from collections.abc import AsyncGenerator
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
-from music_assistant_models.config_entries import ConfigActionResult
-from music_assistant_models.enums import MediaType
+from music_assistant_models.auth import User, UserRole
+from music_assistant_models.config_entries import ConfigActionResult, ProviderAccess
+from music_assistant_models.enums import MediaType, ProviderSharing, ProviderType
 from music_assistant_models.errors import (
     MediaNotFoundError,
     MusicAssistantError,
+    ProviderUnavailableError,
     UnsupportedFeaturedException,
 )
 from music_assistant_models.media_items import Radio, SearchResults, SoundEffect, Track
@@ -19,8 +21,11 @@ from music_assistant.constants import VACUUM_MIN_RECLAIM_RATIO
 from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.music.constants import CONF_RESET_DB
 from music_assistant.controllers.music.database import MusicDatabaseSetupMixin
+from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.helpers.database import DatabaseConnection
 from music_assistant.mass import MusicAssistant
+from music_assistant.models.music_provider import MusicProvider
+from tests.common import set_music_source_access
 
 
 @pytest.fixture
@@ -95,6 +100,50 @@ async def test_reset_db_action_reports_its_outcome(music: MusicController) -> No
     assert isinstance(result, ConfigActionResult)
     assert result.translation_key == f"{CONF_RESET_DB}.result"
     assert result.open_url is None
+
+
+@pytest.mark.parametrize(("role", "synced"), [(UserRole.ADMIN, True), (UserRole.USER, False)])
+async def test_sync_of_a_source_not_shared_with_the_user(
+    music: MusicController, role: UserRole, synced: bool
+) -> None:
+    """An admin can sync a music source of another user; a member can not."""
+    sources = [
+        MagicMock(spec=MusicProvider, type=ProviderType.MUSIC, instance_id=instance_id)
+        for instance_id in ("spotify--own", "spotify--other")
+    ]
+    set_music_source_access(
+        music.mass,
+        {
+            "spotify--own": ProviderAccess(owner="user-a", sharing=ProviderSharing.PRIVATE),
+            "spotify--other": ProviderAccess(owner="user-b", sharing=ProviderSharing.PRIVATE),
+        },
+    )
+    music.mass.tasks = MagicMock()
+    set_current_user(User(user_id="user-a", username="user-a", role=role))
+    try:
+        with (
+            patch.object(
+                type(music.mass), "providers", new_callable=PropertyMock, return_value=sources
+            ),
+            patch.object(music, "library_supported", return_value=True),
+            patch.object(music, "_schedule_provider_mediatype_sync", AsyncMock()),
+            patch.object(
+                music.mass.config, "get_provider_config_value", AsyncMock(return_value=True)
+            ),
+        ):
+            tasks = await music.start_sync([MediaType.TRACK], ["spotify--other"])
+    finally:
+        set_current_user(None)
+
+    assert bool(tasks) is synced
+
+
+async def test_reset_db_action_is_destructive(music: MusicController) -> None:
+    """The reset-database action is flagged destructive so clients ask for confirmation."""
+    entries = await music.get_config_entries()
+
+    reset_entry = next(entry for entry in entries if entry.key == CONF_RESET_DB)
+    assert reset_entry.destructive is True
 
 
 def test_database_setup_mixin_applied() -> None:
@@ -185,6 +234,47 @@ async def test_add_to_library_rejects_sound_effect() -> None:
     controller.get_item = AsyncMock(return_value=_sound_effect())  # type: ignore[method-assign]
     with pytest.raises(UnsupportedFeaturedException, match="can not be library items"):
         await controller.add_item_to_library(_sound_effect())
+
+
+async def test_add_to_favorites_rejects_podcast_episode() -> None:
+    """An episode is refused as a favorite, as it is never stored in the library."""
+    controller = MusicController.__new__(MusicController)
+    controller.mass = MagicMock()
+    controller.get_item = AsyncMock()  # type: ignore[method-assign]
+    episode = MagicMock(media_type=MediaType.PODCAST_EPISODE)
+    with pytest.raises(
+        UnsupportedFeaturedException, match="podcast_episode items can not be favorites"
+    ) as err:
+        await controller.add_item_to_favorites(episode)
+    assert err.value.translation_key == "item_type_not_favorite"
+    controller.get_item.assert_not_awaited()
+
+
+async def test_add_to_library_rejects_podcast_episode() -> None:
+    """An episode is refused as a library item, without asking its provider for it."""
+    controller = MusicController.__new__(MusicController)
+    controller.mass = MagicMock()
+    episode = MagicMock(media_type=MediaType.PODCAST_EPISODE)
+    controller.get_item = AsyncMock(  # type: ignore[method-assign]
+        side_effect=ProviderUnavailableError("offline")
+    )
+    with pytest.raises(
+        UnsupportedFeaturedException, match="podcast_episode items can not be library items"
+    ) as err:
+        await controller.add_item_to_library(episode)
+    assert err.value.translation_key == "item_type_not_library_item"
+    controller.get_item.assert_not_awaited()
+
+
+async def test_add_to_favorites_rejects_podcast_episode_uri() -> None:
+    """An episode given by its uri is refused before anything is looked up."""
+    controller = MusicController.__new__(MusicController)
+    controller.mass = MagicMock()
+    controller.get_item_by_uri = AsyncMock()  # type: ignore[method-assign]
+    with pytest.raises(UnsupportedFeaturedException, match="can not be favorites") as err:
+        await controller.add_item_to_favorites("itunes_podcasts://podcast_episode/episode-1")
+    assert err.value.translation_key == "item_type_not_favorite"
+    controller.get_item_by_uri.assert_not_awaited()
 
 
 async def test_add_to_favorites_rejects_stale_sound_effect_uri() -> None:

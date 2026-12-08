@@ -60,10 +60,19 @@ deadline = time.monotonic() + 30
 while not interrupted and time.monotonic() < deadline:
     time.sleep(0.01)
 if interrupted:
-    time.sleep(1)
+    time.sleep(0.5)
     sys.stdout.write("{_SLOW_EXIT_LINE}\\n" * {_SLOW_EXIT_LINES})
     sys.stdout.flush()
 """
+
+# Exits once its stdin closes, like ffmpeg at the end of its input, but only after a
+# pause and after writing more to stdout than the pipe and asyncio's read buffer hold
+# together: unless something reads its stdout, it blocks on the full pipe instead of
+# exiting.
+_FLUSH_ON_EOF_CHILD = (
+    "import sys, time; sys.stdin.read(); time.sleep(0.3); "
+    "sys.stdout.write('x' * 2000000); sys.stdout.flush()"
+)
 
 
 @pytest.mark.parametrize("timeout", [False, True])
@@ -245,6 +254,45 @@ async def test_stdin_quiesced_restores_normal_writing(
     assert proc.proc.stdin.transport.get_write_buffer_limits() == limits
     await proc.write(b"second")
     await reader
+
+
+@pytest.mark.asyncio
+async def test_stdin_bytes_written_counts_what_was_handed_to_stdin(
+    piped_process: tuple[AsyncProcess, int],
+) -> None:
+    """
+    Bytes count as written once they were handed to stdin, however the write ends.
+
+    A write that is cancelled while it waits for the pipe to take them still reaches
+    the process.
+    """
+    proc, _ = piped_process
+    assert proc.stdin_bytes_written == 0
+    await proc.write(b"first")
+    assert proc.stdin_bytes_written == len(b"first")
+
+    writing = asyncio.create_task(proc.write(_MORE_THAN_THE_PIPE_HOLDS))
+    await asyncio.sleep(0)
+    assert not writing.done()
+    writing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await writing
+
+    assert proc.stdin_bytes_written == len(b"first") + len(_MORE_THAN_THE_PIPE_HOLDS)
+
+
+@pytest.mark.asyncio
+async def test_stdin_bytes_written_leaves_out_a_write_after_end_of_file() -> None:
+    """A write that came after end of file never reaches the process, so it is not counted."""
+    proc = AsyncProcess(["cat"], stdin=True, stdout=True)
+    await proc.start()
+    await proc.write(b"hello\n")
+    await proc.write_eof()
+
+    await proc.write(b"more\n")
+
+    assert proc.stdin_bytes_written == len(b"hello\n")
+    await proc.close()
 
 
 @pytest.mark.asyncio
@@ -563,6 +611,34 @@ async def test_close_reaps_a_child_while_its_attached_stderr_reader_is_blocked(
 
     assert proc.returncode == -SIGKILL
     assert reader.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_close_cancelled_mid_drain_does_not_wait_out_its_stderr_reader() -> None:
+    """
+    Cancellation landing on the stdout drain does not leave close() waiting on stderr.
+
+    An attached stderr reader only ends once the child exits, which a child with
+    output left to write cannot do while nothing reads its stdout: waiting for that
+    reader first spends the whole release budget on a child the reap ends at once.
+    """
+    proc = AsyncProcess(
+        [sys.executable, "-c", _FLUSH_ON_EOF_CHILD], stdin=True, stdout=True, stderr=True
+    )
+    await proc.start()
+    reader = asyncio.create_task(_collect_lines(proc.iter_stderr(), [], asyncio.Event()))
+    proc.attach_stderr_reader(reader)
+    started = time.monotonic()
+
+    # the child writes nothing before its pause is over, so the cancellation lands on
+    # the stdout drain
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.1):
+            await proc.close()
+
+    # far below STREAM_RELEASE_TIMEOUT, and with its output read the child exits by itself
+    assert time.monotonic() - started < 2.5
+    assert proc.returncode == 0
 
 
 @pytest.mark.asyncio

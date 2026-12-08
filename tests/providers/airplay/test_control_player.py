@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import Coroutine
 from contextlib import AbstractContextManager
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -21,6 +22,7 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import MediaNotFoundError, PlayerCommandFailed
 from music_assistant_models.media_items import MediaItemImage
 from pyatv import exceptions as pyatv_exceptions
+from pyatv.auth.hap_pairing import AuthenticationType, parse_credentials
 from pyatv.const import (
     DeviceState,
     FeatureName,
@@ -29,7 +31,12 @@ from pyatv.const import (
     Protocol,
 )
 from pyatv.const import MediaType as PyatvMediaType
+from pyatv.core import CoreStateDispatcher
+from pyatv.core.facade import FacadeAudio
 from pyatv.interface import App, AppleTV, ArtworkInfo, Playing
+from pyatv.protocols.mrp import MrpAudio, MrpMetadata, messages, protobuf
+from pyatv.protocols.mrp.protobuf.ContentItemMetadata_pb2 import ContentItemMetadata
+from pyatv.protocols.mrp.protobuf.ProtocolMessage_pb2 import ProtocolMessage
 from pyatv.settings import MrpTunnel
 from zeroconf import ServiceStateChange
 
@@ -37,20 +44,30 @@ from music_assistant.models.player import PlayerMedia
 from music_assistant.providers.airplay.constants import (
     AIRPLAY_DISCOVERY_TYPE,
     COMPANION_DISCOVERY_TYPE,
+    CONF_AIRPLAY_CREDENTIALS,
     CONF_COMPANION_CREDENTIALS,
+    CONF_HOMEPODS_ONLY,
+    CONF_IGNORE_VOLUME,
     CONF_MRP_CREDENTIALS,
     CONF_NATIVE_MRP_CREDENTIALS,
+    CONF_STORED_VOLUME,
     EXTERNAL_ARTWORK_PATH_PREFIX,
     MRP_DISCOVERY_TYPE,
 )
 from music_assistant.providers.airplay.control_player import AirPlayControlPlayer
 from music_assistant.providers.airplay.player import AirPlayPlayer, GenericAirPlayPlayer
 from music_assistant.providers.airplay.provider import AirPlayProvider
+from music_assistant.providers.airplay.speaker import AirPlaySpeaker
+from music_assistant.providers.airplay.stream import AirPlayStream
 
 PLAYER_ID = "apaabbccddeeff"
 DEVICE_ID = "AA:BB:CC:DD:EE:FF"
 DACP_ID = "0123456789ABCDEF"
 AP2_FEATURES = "0x4A7FDFD5,0x3C177FDE"
+HOMEVIEW_PI = "2e388006-13ba-4041-9a67-25dd4a43d536"
+HOMEVIEW_PSI = "8F6E2C1A-4B3D-4E5F-9A7B-1C2D3E4F5A6B"
+# controller key (seed, public key) and accessory key, as cliairplay's pair-setup stores them
+STREAMING_CREDENTIALS = "11" * 32 + "22" * 32 + "33" * 32
 
 
 def _service_info(
@@ -189,12 +206,12 @@ def test_playback_state_churn_does_not_force_control_reconnect() -> None:
     """A receiver toggling volatile TXT state must not change the reconnect signature."""
     idle = _service_info(
         AIRPLAY_DISCOVERY_TYPE,
-        properties={"deviceid": DEVICE_ID, "pk": "device-key", "flags": "0x4"},
+        properties={"deviceid": DEVICE_ID, "pk": "device-key", "flags": "0x4", "pgid": "idle"},
     )
-    # Same device while receiving a stream: only the session `flags` bit differs.
+    # Same device while receiving a stream: only the session `flags` bit and the group differ.
     streaming = _service_info(
         AIRPLAY_DISCOVERY_TYPE,
-        properties={"deviceid": DEVICE_ID, "pk": "device-key", "flags": "0x404"},
+        properties={"deviceid": DEVICE_ID, "pk": "device-key", "flags": "0x404", "pgid": "session"},
     )
     assert AirPlayControlPlayer._service_signature(idle) == AirPlayControlPlayer._service_signature(
         streaming
@@ -216,6 +233,29 @@ def test_playback_state_churn_does_not_force_control_reconnect() -> None:
     )
     assert AirPlayControlPlayer._service_signature(idle) != AirPlayControlPlayer._service_signature(
         rekeyed
+    )
+
+
+@pytest.mark.parametrize(
+    ("service_type", "rotating_keys"),
+    [
+        (AIRPLAY_DISCOVERY_TYPE, ("btaddr",)),
+        (COMPANION_DISCOVERY_TYPE, ("rpAD", "rpBA", "rpHA", "rpHI", "rpHN")),
+    ],
+)
+def test_rotating_privacy_ids_do_not_force_control_reconnect(
+    service_type: str, rotating_keys: tuple[str, ...]
+) -> None:
+    """The privacy identifiers Apple devices rotate must not change the reconnect signature."""
+    before = _service_info(
+        service_type, properties={"rpFl": "0x36782"} | dict.fromkeys(rotating_keys, "1")
+    )
+    after = _service_info(
+        service_type, properties={"rpFl": "0x36782"} | dict.fromkeys(rotating_keys, "2")
+    )
+
+    assert AirPlayControlPlayer._service_signature(before) == (
+        AirPlayControlPlayer._service_signature(after)
     )
 
 
@@ -348,7 +388,7 @@ def test_native_volume_update_ignored_while_streaming() -> None:
     # volume_set routes to the stream while streaming and leaves the native device
     # volume alone, so a report about that separate knob must not clobber (or persist)
     # the level the user just set.
-    player = _make_control_player(model="HomePod Mini", companion_flags="0x62792")
+    player = _make_control_player()
     player.stream = MagicMock(running=True)
     player._attr_volume_level = 62
     player._attr_volume_muted = False
@@ -381,6 +421,93 @@ def test_transient_mrp_volume_report_never_latches_mute() -> None:
     update_state.assert_not_called()
 
 
+@pytest.mark.parametrize("muted", [False, True], ids=["audible", "muted"])
+@pytest.mark.parametrize("streaming", [False, True], ids=["idle", "streaming"])
+def test_transient_mrp_volume_report_follows_the_homepod(streaming: bool, muted: bool) -> None:
+    """A level a HomePod reports over its transient MRP tunnel is taken over, never sent back."""
+    player = _make_control_player(model="HomePod Mini", companion_flags="0x62792")
+    assert player._uses_transient_mrp is True
+    assert player._companion_device is None
+    player.stream = MagicMock(running=streaming)
+    player._attr_volume_level = 62
+    player._attr_volume_muted = muted
+
+    with patch.object(player, "update_state"):
+        player._handle_volume_update("mrp", 30)
+
+    assert player.volume_muted is False
+    assert player.volume_level == 30
+    cast("MagicMock", player.mass.config).set_protocol_value.assert_called_once_with(
+        PLAYER_ID, CONF_STORED_VOLUME, 30
+    )
+    cast("MagicMock", player.provider).bridge_manager.sync_volume.assert_called_with(PLAYER_ID)
+    player.stream.send_cli_command.assert_not_called()
+
+
+def test_homepod_echo_of_our_own_volume_is_ignored_while_streaming() -> None:
+    """A level a HomePod echoes back while a later one was sent already does not win."""
+    player = _make_control_player(model="HomePod Mini", companion_flags="0x62792")
+    player.stream = MagicMock(running=True)
+    player._attr_volume_level = 40
+    player._attr_volume_muted = False
+
+    with patch("music_assistant.providers.airplay.player.time.time", return_value=100.0):
+        player.suppress_volume_reports(2)
+        player._handle_volume_update("mrp", 30)
+    assert player.volume_level == 40
+
+    with (
+        patch("music_assistant.providers.airplay.player.time.time", return_value=102.0),
+        patch.object(player, "update_state"),
+    ):
+        player._handle_volume_update("mrp", 30)
+    assert player.volume_level == 30
+
+
+def test_homepod_volume_reports_can_be_ignored_while_streaming() -> None:
+    """The setting to ignore the volume reports of a device covers a streaming HomePod."""
+    player = _make_control_player(
+        model="HomePod Mini",
+        companion_flags="0x62792",
+        config_values={CONF_IGNORE_VOLUME: True},
+    )
+    player.stream = MagicMock(running=True)
+    player._attr_volume_level = 62
+
+    player._handle_volume_update("mrp", 30)
+
+    assert player.volume_level == 62
+
+
+@pytest.mark.parametrize("muted", [False, True], ids=["audible", "muted"])
+def test_a_zero_a_streaming_homepod_reports_changes_nothing(muted: bool) -> None:
+    """A 0 a HomePod reports while it streams leaves the level and the mute alone."""
+    player = _make_control_player(model="HomePod Mini", companion_flags="0x62792")
+    player.stream = MagicMock(running=True)
+    player._attr_volume_level = 62
+    player._attr_volume_muted = muted
+
+    with patch.object(player, "update_state") as update_state:
+        player._handle_volume_update("mrp", 0)
+
+    assert player.volume_muted is muted
+    assert player.volume_level == 62
+    update_state.assert_not_called()
+
+
+def test_mrp_volume_report_is_ignored_while_companion_owns_the_volume() -> None:
+    """An MRP level is ignored while Companion, which owns the volume, is connected."""
+    player = _make_control_player(model="HomePod Mini", companion_flags="0x62792")
+    player.stream = MagicMock(running=False)
+    player._companion_device = MagicMock(spec=AppleTV)
+    player._attr_volume_level = 62
+
+    with patch.object(player, "update_state"):
+        player._handle_volume_update("mrp", 30)
+
+    assert player.volume_level == 62
+
+
 def test_native_volume_update_applies_when_idle() -> None:
     """Native volume reports still drive player state while no stream is running."""
     player = _make_control_player()
@@ -396,12 +523,14 @@ def test_native_volume_update_applies_when_idle() -> None:
 
 
 @pytest.mark.parametrize(
-    ("reported", "expected"), [(10, (10, False)), (0, (62, True))], ids=["level", "mute"]
+    ("source", "reported", "expected"),
+    [("companion", 10, (10, False)), ("command", 0, (62, True))],
+    ids=["level", "mute"],
 )
 def test_native_volume_update_reaches_the_sendspin_bridge(
-    reported: int, expected: tuple[int, bool]
+    source: str, reported: int, expected: tuple[int, bool]
 ) -> None:
-    """A level or mute the device reports through its control reaches the bridge as well."""
+    """A level the device reports, or a native mute, reaches the bridge as well."""
     player = _make_control_player()
     player.stream = MagicMock(running=False)
     player._attr_volume_level = 62
@@ -413,10 +542,97 @@ def test_native_volume_update_reaches_the_sendspin_bridge(
     )
 
     with patch.object(player, "update_state"):
-        player._handle_volume_update("companion", reported)
+        player._handle_volume_update(source, reported)
 
     assert seen == [expected]
     bridge_manager.sync_volume.assert_called_with(PLAYER_ID)
+
+
+@pytest.mark.parametrize("source", ["companion", "mrp"])
+def test_a_zero_the_device_reports_itself_is_not_a_mute(source: str) -> None:
+    """A native volume of 0 the device reports leaves the level and the mute alone."""
+    player = _make_control_player()
+    player.stream = MagicMock(running=False)
+    player._attr_volume_level = 62
+    player._attr_volume_muted = False
+
+    with patch.object(player, "update_state") as update_state:
+        player._handle_volume_update(source, 0)
+
+    assert player.volume_muted is False
+    assert player.volume_level == 62
+    cast("MagicMock", player.mass.config).set_protocol_value.assert_not_called()
+    cast("MagicMock", player.provider).bridge_manager.sync_volume.assert_not_called()
+    update_state.assert_not_called()
+
+
+@pytest.mark.parametrize("unmute", ["command", "report"])
+async def test_only_a_native_mute_of_our_own_latches_and_an_unmute_clears_it(unmute: str) -> None:
+    """A native mute stays latched through a 0 the device echoes, until an unmute or a level."""
+    player = _make_control_player()
+    player.stream = MagicMock(running=False)
+    player._attr_volume_level = 42
+    device = MagicMock(spec=AppleTV)
+    device.features.in_state.side_effect = lambda _state, feature: feature == FeatureName.SetVolume
+    device.audio.set_volume = AsyncMock()
+    player._companion_device = device
+
+    with patch.object(player, "update_state"):
+        await player.volume_mute(True)
+        player._handle_volume_update("companion", 0)
+        muted_after_echo = player.volume_muted
+        if unmute == "command":
+            await player.volume_mute(False)
+        else:
+            player._handle_volume_update("companion", 30)
+
+    assert muted_after_echo is True
+    assert player.volume_muted is False
+    assert player.volume_level == (42 if unmute == "command" else 30)
+
+
+async def test_a_zero_reported_by_a_plain_apple_tv_leaves_its_later_room_audible() -> None:
+    """
+    An Apple TV reporting 0 while its audio goes to the TV plays its room at the room level.
+
+    Back as the carrier of a set, its speakers start their streams at the level of the set.
+    """
+    player = _make_control_player(setup_data={CONF_COMPANION_CREDENTIALS: "credentials"})
+    player.stream = MagicMock(running=False)
+    player._attr_volume_level = 62
+    player._attr_volume_muted = False
+    with patch.object(player, "update_state"):
+        player._handle_volume_update("companion", 0)
+
+    set_txt = {"psgid": "3F2A9C1E", "psgsz": "2", "psgtp": "1", "gpn": "Study"}
+    cast("MagicMock", player.airplay_discovery_info).decoded_properties.update(
+        set_txt | {"pgmid": "0"}
+    )
+    provider = cast("MagicMock", player.provider)
+    provider.get_set_carrier.return_value = player
+    speaker = AirPlaySpeaker(
+        provider=provider,
+        protocol_id="apaabbccddee01",
+        raop_discovery_info=None,
+        airplay_discovery_info=_service_info(
+            AIRPLAY_DISCOVERY_TYPE,
+            properties={"deviceid": "AA:BB:CC:DD:EE:01", "features": AP2_FEATURES}
+            | set_txt
+            | {"pgmid": "1"},
+            address="192.168.1.11",
+        ),
+        address="192.168.1.11",
+        display_name="HomePod Study",
+        manufacturer="Apple",
+        model="HomePod",
+    )
+    stream = MagicMock(player=speaker, send_cli_command=AsyncMock(return_value=True))
+
+    assert player.carries_set
+    assert speaker.owner is player
+    await AirPlayStream._send_current_volume(stream)
+
+    stream.send_cli_command.assert_awaited_once_with("VOLUME=62")
 
 
 def test_control_pairing_is_optional_and_never_requires_setup() -> None:
@@ -655,6 +871,40 @@ async def test_airplay_provider_resolves_only_current_external_artwork() -> None
     device.metadata.artwork_id = "replacement-artwork"
     with pytest.raises(MediaNotFoundError):
         await provider.resolve_image(artwork_path)
+
+
+def _image_response(status: int) -> MagicMock:
+    """
+    Create the response context of an image request.
+
+    :param status: The HTTP status the image server answers with.
+    """
+    response = MagicMock(status=status, headers={"content-type": "image/png"})
+    response.read = AsyncMock(return_value=b"cover")
+    context = MagicMock()
+    context.__aenter__.return_value = response
+    return context
+
+
+async def test_external_artwork_loads_from_an_apple_artwork_url_template() -> None:
+    """Artwork of an AirPlay session on a HomePod loads from Apple's image server."""
+    player = _make_control_player()
+    device = MagicMock(spec=AppleTV)
+    device.features.in_state.side_effect = lambda _state, feature: feature == FeatureName.Artwork
+    content = ContentItemMetadata()
+    content.artworkAvailable = True
+    content.artworkIdentifier = "https://is1-ssl.mzstatic.com/image/thumb/a.jpg/{w}x{h}bb.{f}"
+    psm = MagicMock()
+    psm.playing = SimpleNamespace(metadata=content, location=0, item_identifier="item")
+    # the HomePod answers the playback queue request without artwork data
+    psm.protocol.send_and_receive = AsyncMock(return_value=ProtocolMessage())
+    image_server = MagicMock()
+    # Apple's image server refuses a dimension of 999999
+    image_server.get.side_effect = lambda url: _image_response(400 if "999999" in url else 200)
+    device.metadata = MrpMetadata(psm.protocol, psm, "id", image_server)
+    player._mrp_device = device
+
+    assert await player.async_get_external_artwork(content.artworkIdentifier) == b"cover"
 
 
 def test_mrp_update_without_app_uses_generic_source() -> None:
@@ -1001,6 +1251,52 @@ async def test_homepod_mrp_connection_uses_transient_credentials() -> None:
     assert service.credentials is None
 
 
+def _mrp_audio(
+    answer: float | Exception, known_level: float = 0.0
+) -> tuple[FacadeAudio, MagicMock]:
+    """
+    Create pyatv's audio interface of an MRP connection, and the protocol below it.
+
+    :param answer: The level the device answers a volume request with, or the error raised.
+    :param known_level: The level pyatv knows from a push.
+    """
+    protocol = MagicMock()
+    protocol.device_info = messages.create(protobuf.DEVICE_INFO_MESSAGE)  # type: ignore[no-untyped-call]
+    protobuf.extract_inner(protocol.device_info).deviceUID = "homepod-uid"
+    if isinstance(answer, Exception):
+        protocol.send_and_receive = AsyncMock(side_effect=answer)
+    else:
+        result = messages.create(protobuf.GET_VOLUME_RESULT_MESSAGE)  # type: ignore[no-untyped-call]
+        protobuf.extract_inner(result).volume = answer
+        protocol.send_and_receive = AsyncMock(return_value=result)
+    mrp_audio = MrpAudio(protocol, MagicMock())
+    mrp_audio._volume = known_level
+    audio = FacadeAudio(CoreStateDispatcher())
+    audio.register(mrp_audio, Protocol.MRP)
+    return audio, protocol
+
+
+async def test_a_homepod_asks_for_its_level_at_connect() -> None:
+    """A HomePod is asked for its level at connect, as MRP only reports it once it changes."""
+    player = _make_control_player(model="HomePod Mini", companion_flags="0x62792")
+    player._attr_volume_level = 62
+    device = MagicMock(spec=AppleTV)
+    available = {FeatureName.PushUpdates, FeatureName.Volume}
+    device.features.in_state.side_effect = lambda _state, feature: feature in available
+    device.metadata.playing = AsyncMock(return_value=Playing(device_state=DeviceState.Idle))
+    device.audio, _ = _mrp_audio(0.05)
+
+    with (
+        patch(
+            "music_assistant.providers.airplay.control_player.pyatv.connect", return_value=device
+        ),
+        patch.object(player, "update_state"),
+    ):
+        assert await player._connect_mrp() is False
+
+    assert player.volume_level == 5
+
+
 async def test_third_party_mrp_tunnel_is_forced_from_capabilities() -> None:
     """A third-party MRP tunnel is not blocked by pyatv's model allowlist."""
     player = _make_control_player(companion_flags=None)
@@ -1056,6 +1352,214 @@ async def test_native_mrp_connection_uses_advertised_service() -> None:
     service = config.get_service(Protocol.MRP)
     assert service is not None
     assert service.port == player.mrp_discovery_info.port
+
+
+def _make_homeview(setup_data: dict[str, object] | None = None) -> AirPlayControlPlayer:
+    """Create a HomeView: it advertises the transient MRP tunnel, but refuses it."""
+    player = _make_control_player(model="HomeView", companion_flags=None, setup_data=setup_data)
+    assert player.airplay_discovery_info is not None
+    player.airplay_discovery_info.decoded_properties.update(
+        {
+            "model": "HomeAccessory17,1",
+            "features": "0x4A7FDE55,0x3C177BDE",
+            "pi": HOMEVIEW_PI,
+            "psi": HOMEVIEW_PSI,
+        }
+    )
+    return player
+
+
+def _monitoring_device() -> MagicMock:
+    """Create a pyatv device that offers playback monitoring."""
+    device = MagicMock(spec=AppleTV)
+    device.features.in_state.side_effect = lambda _state, feature: (
+        feature == FeatureName.PushUpdates
+    )
+    device.metadata.playing = AsyncMock(return_value=Playing(device_state=DeviceState.Idle))
+    return device
+
+
+def _tunnel_error(cause: Exception) -> pyatv_exceptions.ProtocolError:
+    """Return the error pyatv raises when the remote control tunnel fails on a cause."""
+    error = pyatv_exceptions.ProtocolError("Failed to set up remote control channel")
+    error.__cause__ = cause
+    return error
+
+
+def test_a_homeview_takes_no_transient_mrp_and_offers_no_mrp_pairing() -> None:
+    """A HomeView refuses the transient tunnel and shows no PIN for an MRP pairing."""
+    homeview = _make_homeview()
+
+    assert homeview._uses_transient_mrp is False
+    assert homeview.mrp_pairing_supported is False
+    homepod = _make_control_player(model="HomePod Mini", companion_flags="0x62792")
+    assert homepod._uses_transient_mrp is True
+
+
+async def test_a_homeview_monitors_playback_with_its_streaming_pairing() -> None:
+    """Without MRP credentials the tunnel of a HomeView connects with its streaming pairing."""
+    homeview = _make_homeview(setup_data={CONF_AIRPLAY_CREDENTIALS: STREAMING_CREDENTIALS})
+
+    with (
+        patch(
+            "music_assistant.providers.airplay.control_player.pyatv.connect",
+            return_value=_monitoring_device(),
+        ) as connect,
+        patch.object(homeview, "update_state"),
+    ):
+        assert await homeview._connect_mrp() is False
+
+    assert homeview._mrp_device is not None
+    assert connect.await_args is not None
+    config = connect.await_args.args[0]
+    service = config.get_service(Protocol.AirPlay)
+    assert service is not None
+    credentials = parse_credentials(service.credentials)
+    assert credentials.type == AuthenticationType.HAP
+    assert credentials.ltpk == bytes.fromhex("33" * 32)
+    assert credentials.ltsk == bytes.fromhex("11" * 32)
+    assert credentials.atv_id == HOMEVIEW_PSI.encode()
+    assert credentials.client_id == DACP_ID.encode()
+    # pyatv only opens the tunnel of a model it does not know when it is forced
+    settings = await connect.await_args.kwargs["storage"].get_settings(config)
+    assert settings.protocols.airplay.mrp_tunnel == MrpTunnel.Force
+
+
+async def test_stored_mrp_credentials_of_a_homeview_win_over_its_streaming_pairing() -> None:
+    """MRP credentials of a PIN pairing are used before the streaming pairing."""
+    stored = "ltpk:ltsk:accessory-id:client-id"
+    homeview = _make_homeview(
+        setup_data={CONF_AIRPLAY_CREDENTIALS: STREAMING_CREDENTIALS, CONF_MRP_CREDENTIALS: stored}
+    )
+
+    with (
+        patch(
+            "music_assistant.providers.airplay.control_player.pyatv.connect",
+            return_value=_monitoring_device(),
+        ) as connect,
+        patch.object(homeview, "update_state"),
+    ):
+        assert await homeview._connect_mrp() is False
+
+    assert connect.await_args is not None
+    service = connect.await_args.args[0].get_service(Protocol.AirPlay)
+    assert service is not None
+    assert service.credentials == stored
+
+
+async def test_a_homeview_without_a_streaming_pairing_is_not_monitored() -> None:
+    """A HomeView without a streaming pairing, or without an accessory id, is not connected."""
+    unpaired = _make_homeview()
+    without_id = _make_homeview(setup_data={CONF_AIRPLAY_CREDENTIALS: STREAMING_CREDENTIALS})
+    assert without_id.airplay_discovery_info is not None
+    del without_id.airplay_discovery_info.decoded_properties["pi"]
+    del without_id.airplay_discovery_info.decoded_properties["psi"]
+
+    for homeview in (unpaired, without_id):
+        with patch(
+            "music_assistant.providers.airplay.control_player.pyatv.connect",
+        ) as connect:
+            assert await homeview._connect_mrp() is False
+        connect.assert_not_awaited()
+
+
+def test_a_homeview_without_psi_takes_pi_as_accessory_id() -> None:
+    """The streaming pairing of a HomeView that advertises no `psi` is verified against `pi`."""
+    homeview = _make_homeview(setup_data={CONF_AIRPLAY_CREDENTIALS: STREAMING_CREDENTIALS})
+    assert homeview.airplay_discovery_info is not None
+    del homeview.airplay_discovery_info.decoded_properties["psi"]
+
+    credentials = parse_credentials(homeview._reused_mrp_credentials)
+
+    assert credentials.atv_id == HOMEVIEW_PI.encode()
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (
+            pyatv_exceptions.InvalidCredentialsError("invalid or missing credentials"),
+            "invalid or missing credentials",
+        ),
+        (
+            _tunnel_error(pyatv_exceptions.AuthenticationError("incorrect device response")),
+            "incorrect device response",
+        ),
+    ],
+    ids=["rejected", "verify-failed"],
+)
+async def test_a_refused_streaming_pairing_is_kept_and_not_tried_again(
+    error: Exception, reason: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A refused streaming pairing warns once, stays for streaming and is not tried again."""
+    setup_data: dict[str, object] = {CONF_AIRPLAY_CREDENTIALS: STREAMING_CREDENTIALS}
+    homeview = _make_homeview(setup_data=setup_data)
+
+    with (
+        caplog.at_level(logging.WARNING),
+        patch(
+            "music_assistant.providers.airplay.control_player.pyatv.connect",
+            side_effect=error,
+        ) as connect,
+    ):
+        assert await homeview._connect_mrp() is False
+        assert await homeview._connect_mrp() is False
+
+    connect.assert_awaited_once()
+    assert setup_data[CONF_AIRPLAY_CREDENTIALS] == STREAMING_CREDENTIALS
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "reuse the AirPlay pairing" in warnings[0].getMessage()
+    assert reason in warnings[0].getMessage()
+
+    # a new streaming pairing is tried again
+    setup_data[CONF_AIRPLAY_CREDENTIALS] = "44" * 96
+    with (
+        patch(
+            "music_assistant.providers.airplay.control_player.pyatv.connect",
+            return_value=_monitoring_device(),
+        ) as connect,
+        patch.object(homeview, "update_state"),
+    ):
+        assert await homeview._connect_mrp() is False
+    connect.assert_awaited_once()
+
+
+async def test_a_streaming_pairing_is_retried_after_a_connection_failure() -> None:
+    """A tunnel that fails for another reason than the pairing is tried again with it."""
+    homeview = _make_homeview(setup_data={CONF_AIRPLAY_CREDENTIALS: STREAMING_CREDENTIALS})
+
+    with patch(
+        "music_assistant.providers.airplay.control_player.pyatv.connect",
+        side_effect=_tunnel_error(OSError("host unreachable")),
+    ):
+        assert await homeview._connect_mrp() is True
+
+    assert homeview._reused_mrp_credentials is not None
+
+
+def test_a_streaming_homeview_follows_its_reported_volume() -> None:
+    """Stream volume and device volume are one control on a HomeView, as on a HomePod."""
+    homeview = _make_homeview()
+    homeview.stream = MagicMock(running=True)
+    homeview._attr_volume_level = 62
+
+    assert homeview._follows_stream_volume is True
+    with patch.object(homeview, "update_state"):
+        homeview._handle_volume_update("mrp", 30)
+
+    assert homeview.volume_level == 30
+    assert _make_control_player()._follows_stream_volume is False
+
+
+def test_the_tunnel_of_a_homeview_is_no_power_control() -> None:
+    """The MRP tunnel of a HomeView is not trusted with power commands, as on a HomePod."""
+    homeview = _make_homeview()
+    device = MagicMock(spec=AppleTV)
+    device.features.in_state.side_effect = lambda _state, feature: feature == FeatureName.TurnOn
+    homeview._mrp_device = device
+
+    assert PlayerFeature.POWER not in homeview.supported_features
 
 
 def test_mrp_credentials_are_scoped_to_transport() -> None:
@@ -1131,6 +1635,8 @@ async def test_provider_selects_player_model_from_device_identity(
         )
     }
     provider._mrp_info_by_address = {}
+    provider._pair_records = {}
+    provider._pair_carriers = {}
     provider.mass.discovery.async_find_mdns_service = AsyncMock(return_value=None)
     provider.mass.players.register = AsyncMock()
     provider.mass.players.get_protocol.return_value = None
@@ -1145,8 +1651,8 @@ async def test_provider_selects_player_model_from_device_identity(
 
     with (
         patch(
-            "music_assistant.providers.airplay.provider.get_primary_ip_address_from_zeroconf",
-            return_value="192.168.1.10",
+            "music_assistant.providers.airplay.provider.get_ip_addresses_from_zeroconf",
+            return_value=["192.168.1.10"],
         ),
         patch(
             "music_assistant.providers.airplay.provider.get_model_info",
@@ -1171,6 +1677,8 @@ async def test_apple_device_setup_attaches_discovered_companion_service() -> Non
     provider.dashboards = MagicMock()
     provider._companion_info_by_address = {}
     provider._mrp_info_by_address = {}
+    provider._pair_records = {}
+    provider._pair_carriers = {}
     companion_info = _service_info(
         COMPANION_DISCOVERY_TYPE,
         properties={"rpFl": "0x367A2"},
@@ -1199,8 +1707,8 @@ async def test_apple_device_setup_attaches_discovered_companion_service() -> Non
 
     with (
         patch(
-            "music_assistant.providers.airplay.provider.get_primary_ip_address_from_zeroconf",
-            return_value="fd00::10",
+            "music_assistant.providers.airplay.provider.get_ip_addresses_from_zeroconf",
+            return_value=["fd00::10"],
         ),
         patch(
             "music_assistant.providers.airplay.provider.get_model_info",
@@ -1276,6 +1784,8 @@ async def test_mrp_discovery_is_attached_by_shared_address() -> None:
     provider = AirPlayProvider.__new__(AirPlayProvider)
     provider.mass = MagicMock()
     provider._mrp_info_by_address = {}
+    provider._pair_records = {}
+    provider._pair_carriers = {}
     player = _make_control_player(companion_flags=None)
     set_mrp_info = AsyncMock()
     player.set_mrp_discovery_info = set_mrp_info  # type: ignore[method-assign]
@@ -1343,6 +1853,8 @@ async def test_generic_device_setup_skips_control_discovery() -> None:
     provider.dashboards = MagicMock()
     provider._companion_info_by_address = {}
     provider._mrp_info_by_address = {}
+    provider._pair_records = {}
+    provider._pair_carriers = {}
     provider.mass.discovery.async_find_mdns_service = AsyncMock(return_value=None)
     provider.mass.players.register = AsyncMock()
     provider.mass.players.get_protocol.return_value = None
@@ -1357,8 +1869,8 @@ async def test_generic_device_setup_skips_control_discovery() -> None:
 
     with (
         patch(
-            "music_assistant.providers.airplay.provider.get_primary_ip_address_from_zeroconf",
-            return_value="192.168.1.10",
+            "music_assistant.providers.airplay.provider.get_ip_addresses_from_zeroconf",
+            return_value=["192.168.1.10"],
         ),
         patch(
             "music_assistant.providers.airplay.provider.get_model_info",
@@ -1611,3 +2123,563 @@ async def test_an_attach_after_a_detach_connects_the_control_services_again() ->
         await _bind()
 
     connect.assert_awaited_once()
+
+
+def _make_set_player(
+    *, homepods_only: bool = False, config_values: dict[str, object] | None = None
+) -> tuple[AirPlayControlPlayer, MagicMock]:
+    """
+    Create an Apple TV that carries a home theater set, and the speaker of that set.
+
+    :param homepods_only: The stored value of the option to play on the HomePods only.
+    :param config_values: The settings of the set.
+    """
+    player = _make_control_player(
+        setup_data={CONF_COMPANION_CREDENTIALS: "credentials"}, config_values=config_values
+    )
+    cast("MagicMock", player.airplay_discovery_info).decoded_properties.update(
+        {"psgid": "3F2A9C1E", "psgsz": "2", "psgtp": "1", "pgmid": "0", "gpn": "Study"}
+    )
+    cast("MagicMock", player.mass.config).get_protocol_value.side_effect = (
+        lambda _protocol_id, key, default=None: (
+            homepods_only if key == CONF_HOMEPODS_ONLY else default
+        )
+    )
+    speaker = _make_speaker("192.168.1.61")
+    cast("MagicMock", player.provider).get_set_speakers.return_value = [speaker]
+    return player, speaker
+
+
+def _make_speaker(address: str) -> MagicMock:
+    """
+    Create a HomePod of a home theater set.
+
+    :param address: The address of the HomePod.
+    """
+    speaker = MagicMock(
+        stream=None,
+        address=address,
+        display_name=f"HomePod {address}",
+        protocol_id=f"ap{address}",
+        volume_echo_pending=False,
+        airplay_discovery_info=_service_info(
+            AIRPLAY_DISCOVERY_TYPE,
+            properties={"features": AP2_FEATURES, "model": "AudioAccessory6,1"},
+            address=address,
+        ),
+    )
+    speaker.name = f"HomePod {address}"
+    return speaker
+
+
+def _speaker_device(player: AirPlayControlPlayer) -> MagicMock:
+    """
+    Give a set a connection to its speaker that sets its volume, and return it.
+
+    :param player: The Apple TV that carries the set.
+    """
+    device = MagicMock(spec=AppleTV)
+    device.features.in_state.side_effect = lambda _state, feature: feature == FeatureName.SetVolume
+    device.audio.set_volume = AsyncMock()
+    player._speaker = player.speakers[0]
+    player._speaker_device = device
+    return device
+
+
+@pytest.mark.parametrize("command", ["play", "play_media"])
+@pytest.mark.parametrize("homepods_only", [False, True])
+async def test_a_set_wakes_its_apple_tv_unless_it_plays_on_its_homepods_only(
+    command: str, homepods_only: bool
+) -> None:
+    """
+    A set has the power control and the wake of its Apple TV, which play leaves out.
+
+    With the HomePods only there is no session to wake the Apple TV for, and no power
+    control the players controller could switch it on with before playback.
+    """
+    player, speaker = _make_set_player(homepods_only=homepods_only)
+    player._attr_powered = False
+    # resume reaches the stream of the set, which plays on its speaker
+    speaker.stream = MagicMock(running=True, session=MagicMock())
+
+    assert (PlayerFeature.POWER in player.supported_features) is not homepods_only
+    with (
+        patch.object(AirPlayControlPlayer, "_wake_for_playback", AsyncMock()) as wake,
+        patch.object(AirPlayPlayer, command, AsyncMock()) as base_command,
+    ):
+        if command == "play":
+            await player.play()
+        else:
+            await player.play_media(MagicMock())
+
+    assert wake.await_count == (0 if homepods_only else 1)
+    base_command.assert_awaited_once()
+
+
+async def test_a_bridged_set_on_its_homepods_only_stops_through_the_bridge() -> None:
+    """A stop reaches the Sendspin bridge that feeds the speakers, not the Apple TV's remote."""
+    player, speaker = _make_set_player(homepods_only=True)
+    speaker.stream = MagicMock(running=True, session=None)
+    bridge_manager = cast("MagicMock", player.provider).bridge_manager
+    bridge_manager.stop_streaming.return_value = True
+
+    with patch.object(player, "_device_for_feature", return_value=None) as remote:
+        await player.stop()
+
+    bridge_manager.stop_streaming.assert_called_once_with(player.protocol_id)
+    remote.assert_not_called()
+
+
+async def test_the_volume_of_a_set_is_not_the_volume_of_its_apple_tv() -> None:
+    """The set's volume never goes to the Apple TV, nor does the Apple TV's volume come back."""
+    player, _ = _make_set_player()
+    device = MagicMock()
+    device.audio.set_volume = AsyncMock()
+
+    with patch.object(player, "_device_for_feature", return_value=device):
+        await player.volume_set(30)
+        await player.volume_mute(True)
+    player._handle_volume_update("companion", 70)
+
+    device.audio.set_volume.assert_not_awaited()
+    assert player.volume_level == 30
+    assert player.volume_muted is True
+
+
+@pytest.mark.parametrize("muted", [False, True], ids=["audible", "muted"])
+@pytest.mark.parametrize("streaming", [False, True], ids=["idle", "streaming"])
+def test_a_set_follows_the_volume_of_its_speakers(streaming: bool, muted: bool) -> None:
+    """A level a speaker of the set reports is taken over, never sent back."""
+    player, speaker = _make_set_player()
+    speaker.stream = MagicMock(running=streaming)
+    device = _speaker_device(player)
+    # Companion owns the volume of the Apple TV, not the one of the speakers
+    player._companion_device = MagicMock(spec=AppleTV)
+    player._attr_volume_level = 62
+    player._attr_volume_muted = muted
+
+    with patch.object(player, "update_state"):
+        player._handle_volume_update("speaker", 30)
+
+    assert player.volume_level == 30
+    assert player.volume_muted is False
+    cast("MagicMock", player.mass.config).set_protocol_value.assert_called_once_with(
+        PLAYER_ID, CONF_STORED_VOLUME, 30
+    )
+    cast("MagicMock", player.provider).bridge_manager.sync_volume.assert_called_with(PLAYER_ID)
+    speaker.stream.send_cli_command.assert_not_called()
+    device.audio.set_volume.assert_not_called()
+
+
+def test_a_set_ignores_the_echo_of_its_own_volume_while_it_streams() -> None:
+    """A level echoed back within the window of any speaker that was sent one does not win."""
+    player, speaker = _make_set_player()
+    other = _make_speaker("192.168.1.62")
+    cast("MagicMock", player.provider).get_set_speakers.return_value = [speaker, other]
+    speaker.stream = MagicMock(running=True)
+    player._attr_volume_level = 62
+
+    other.volume_echo_pending = True
+    player._handle_volume_update("speaker", 30)
+    assert player.volume_level == 62
+
+    other.volume_echo_pending = False
+    with patch.object(player, "update_state"):
+        player._handle_volume_update("speaker", 30)
+    assert player.volume_level == 30
+
+
+def test_the_volume_reports_of_a_set_can_be_ignored_while_it_streams() -> None:
+    """The setting to ignore the volume reports of a device covers the speakers of a set."""
+    player, speaker = _make_set_player(config_values={CONF_IGNORE_VOLUME: True})
+    speaker.stream = MagicMock(running=True)
+    player._attr_volume_level = 62
+
+    player._handle_volume_update("speaker", 30)
+
+    assert player.volume_level == 62
+
+
+@pytest.mark.parametrize("muted", [False, True], ids=["audible", "muted"])
+@pytest.mark.parametrize("streaming", [False, True], ids=["idle", "streaming"])
+def test_a_zero_a_speaker_of_a_set_reports_changes_nothing(streaming: bool, muted: bool) -> None:
+    """A 0 a speaker reports leaves the level and the mute of the set alone."""
+    player, speaker = _make_set_player()
+    speaker.stream = MagicMock(running=streaming)
+    player._attr_volume_level = 62
+    player._attr_volume_muted = muted
+
+    with patch.object(player, "update_state") as update_state:
+        player._handle_volume_update("speaker", 0)
+
+    assert player.volume_level == 62
+    assert player.volume_muted is muted
+    update_state.assert_not_called()
+
+
+def test_a_device_without_a_set_ignores_the_volume_of_a_former_speaker() -> None:
+    """A report over a connection to a speaker of a set that is gone changes nothing."""
+    player = _make_control_player()
+    player._attr_volume_level = 62
+
+    player._handle_volume_update("speaker", 30)
+
+    assert player.volume_level == 62
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["idle", "streaming"])
+async def test_the_volume_set_on_a_set_reaches_its_speakers(streaming: bool) -> None:
+    """A volume reaches the speakers over their streams, or over the connection while idle."""
+    player, speaker = _make_set_player()
+    speaker.stream = MagicMock(running=streaming, send_cli_command=AsyncMock())
+    device = _speaker_device(player)
+
+    with patch.object(player, "update_state"):
+        await player.volume_set(30)
+
+    assert player.volume_level == 30
+    if streaming:
+        speaker.stream.send_cli_command.assert_awaited_once_with("VOLUME=30")
+        device.audio.set_volume.assert_not_awaited()
+    else:
+        speaker.stream.send_cli_command.assert_not_awaited()
+        device.audio.set_volume.assert_awaited_once_with(30)
+
+
+async def test_an_idle_set_is_muted_on_its_speakers() -> None:
+    """Muting an idle set sets its speakers to 0, unmuting restores their level."""
+    player, _ = _make_set_player()
+    device = _speaker_device(player)
+    player._attr_volume_level = 42
+    muted: list[bool | None] = []
+
+    with patch.object(player, "update_state"):
+        for mute in (True, False):
+            await player.volume_mute(mute)
+            muted.append(player.volume_muted)
+
+    assert muted == [True, False]
+    assert [call.args for call in device.audio.set_volume.await_args_list] == [(0,), (42,)]
+    assert player.volume_level == 42
+
+
+async def test_unmuting_an_idle_set_restores_the_level_set_while_it_was_muted() -> None:
+    """A level set on a muted set while it streams is the one an unmute afterwards restores."""
+    player, speaker = _make_set_player()
+    device = _speaker_device(player)
+    player._attr_volume_level = 42
+
+    with patch.object(player, "update_state"):
+        await player.volume_mute(True)
+        speaker.stream = MagicMock(running=True, send_cli_command=AsyncMock())
+        await player.volume_set(30)
+        speaker.stream = None
+        await player.volume_mute(False)
+
+    assert device.audio.set_volume.await_args.args == (30,)
+    assert player.volume_level == 30
+
+
+async def test_a_set_connects_to_one_of_its_speakers() -> None:
+    """A set connects to its first speaker that answers, without any credentials."""
+    player, first = _make_set_player()
+    second = _make_speaker("192.168.1.62")
+    cast("MagicMock", player.provider).get_set_speakers.return_value = [first, second]
+    device = MagicMock(spec=AppleTV)
+    device.features.in_state.return_value = False
+
+    with patch(
+        "music_assistant.providers.airplay.control_player.pyatv.connect",
+        side_effect=[OSError("no route"), device],
+    ) as connect:
+        assert await player._connect_speaker() is False
+        # one connection is enough
+        assert await player._connect_speaker() is False
+
+    configs = [call.args[0] for call in connect.await_args_list]
+    assert [str(config.address) for config in configs] == [first.address, second.address]
+    service = configs[1].get_service(Protocol.AirPlay)
+    assert service is not None
+    assert service.credentials is None
+    assert service.identifier == second.protocol_id
+    storage = connect.await_args_list[1].kwargs["storage"]
+    settings = await storage.get_settings(configs[1])
+    assert settings.protocols.airplay.mrp_tunnel == MrpTunnel.Force
+    assert player._speaker_device is device
+    assert device.audio.listener is player._speaker_listener
+    # pyatv only keeps a weak reference to its listeners
+    assert player._speaker_listener is not None
+
+
+@pytest.mark.parametrize(("reported", "expected"), [(30, 30), (0, 62)])
+async def test_a_set_takes_over_the_level_known_at_connect(reported: int, expected: int) -> None:
+    """A level known at connect is taken over; a HomePod that reported none yet shows 0."""
+    player, _ = _make_set_player()
+    player._attr_volume_level = 62
+    device = MagicMock(spec=AppleTV)
+    device.features.in_state.side_effect = lambda _state, feature: feature == FeatureName.Volume
+    device.audio.volume = reported
+
+    with (
+        patch(
+            "music_assistant.providers.airplay.control_player.pyatv.connect", return_value=device
+        ),
+        patch.object(player, "update_state"),
+    ):
+        await player._connect_speaker()
+
+    assert player.volume_level == expected
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [(0.05, 5), (TimeoutError(), 30), (KeyError("request"), 30)],
+    ids=["answered", "no answer", "connection closed"],
+)
+async def test_a_set_asks_its_speaker_for_the_level_at_connect(
+    answer: float | Exception, expected: int
+) -> None:
+    """The level a HomePod answers at connect is taken over; without an answer, pyatv's is."""
+    player, _ = _make_set_player()
+    player._attr_volume_level = 62
+    device = MagicMock(spec=AppleTV)
+    device.features.in_state.side_effect = lambda _state, feature: feature == FeatureName.Volume
+    device.audio, protocol = _mrp_audio(answer, known_level=30.0)
+
+    with (
+        patch(
+            "music_assistant.providers.airplay.control_player.pyatv.connect", return_value=device
+        ),
+        patch.object(player, "update_state"),
+    ):
+        await player._connect_speaker()
+
+    request = protocol.send_and_receive.await_args.args[0]
+    assert request.type == protobuf.GET_VOLUME_MESSAGE
+    assert protobuf.extract_inner(request).outputDeviceUID == "homepod-uid"
+    assert player.volume_level == expected
+
+
+@pytest.mark.parametrize("set_remains", [True, False], ids=["other speaker", "no set"])
+async def test_a_set_lets_go_of_a_speaker_that_left_it(set_remains: bool) -> None:
+    """The connection to a HomePod that left the set moves to one that is in it, if any."""
+    player, _ = _make_set_player()
+    old_device = _speaker_device(player)
+    other = _make_speaker("192.168.1.62")
+    provider = cast("MagicMock", player.provider)
+    if set_remains:
+        provider.get_set_speakers.return_value = [other]
+    else:
+        assert player.airplay_discovery_info is not None
+        del player.airplay_discovery_info.decoded_properties["psgid"]
+    new_device = MagicMock(spec=AppleTV)
+    new_device.features.in_state.return_value = False
+
+    with patch(
+        "music_assistant.providers.airplay.control_player.pyatv.connect", return_value=new_device
+    ):
+        assert await player._connect_speaker() is False
+
+    old_device.close.assert_called_once()
+    assert player._speaker is (other if set_remains else None)
+    assert player._speaker_device is (new_device if set_remains else None)
+
+
+async def test_a_set_retries_until_one_of_its_speakers_answers() -> None:
+    """A speaker that does not answer is given up on after a while and tried again later."""
+    player, _ = _make_set_player()
+
+    async def _never(*_args: object, **_kwargs: object) -> None:
+        await asyncio.Event().wait()
+
+    with (
+        patch(
+            "music_assistant.providers.airplay.control_player.pyatv.connect", side_effect=_never
+        ) as connect,
+        patch("music_assistant.providers.airplay.control_player._SPEAKER_CONNECT_TIMEOUT", 0.01),
+    ):
+        assert await asyncio.wait_for(player._connect_speaker(), 1) is True
+
+    connect.assert_awaited_once()
+    assert player._speaker_device is None
+
+
+async def test_only_a_set_with_speakers_connects_to_one() -> None:
+    """Neither a plain Apple TV nor a set that has no speaker yet opens a connection."""
+    plain = _make_control_player()
+    empty, _ = _make_set_player()
+    cast("MagicMock", empty.provider).get_set_speakers.return_value = []
+
+    with patch("music_assistant.providers.airplay.control_player.pyatv.connect") as connect:
+        assert await plain._connect_speaker() is False
+        assert await empty._connect_speaker() is False
+
+    connect.assert_not_called()
+
+
+async def test_a_lost_connection_to_a_speaker_moves_to_another_one() -> None:
+    """A HomePod that drops out is replaced; what plays on the Apple TV itself is left alone."""
+    player, first = _make_set_player()
+    second = _make_speaker("192.168.1.62")
+    cast("MagicMock", player.provider).get_set_speakers.return_value = [first, second]
+    cast("MagicMock", player.mass.create_task).side_effect = lambda coro, **_: asyncio.create_task(
+        coro
+    )
+    device = _speaker_device(player)
+    mrp_device = MagicMock(spec=AppleTV)
+    player._mrp_device = mrp_device
+    other_device = MagicMock(spec=AppleTV)
+    other_device.features.in_state.return_value = False
+
+    with (
+        patch(
+            "music_assistant.providers.airplay.control_player.pyatv.connect",
+            side_effect=[OSError("no route"), other_device],
+        ),
+        patch.object(player, "_connect_companion", AsyncMock(return_value=False)),
+        patch.object(player, "_clear_external_state") as clear,
+    ):
+        player._handle_connection_closed("speaker", device)
+        # pyatv reports the close of the device it lost as well
+        player._handle_connection_closed("speaker", device)
+        assert player._connection_task is not None
+        await asyncio.wait_for(player._connection_task, 1)
+
+    device.close.assert_called_once()
+    clear.assert_not_called()
+    assert player._speaker is second
+    assert player._speaker_device is other_device
+    assert player._mrp_device is mrp_device
+
+
+async def test_a_reconnect_of_the_apple_tv_leaves_the_connection_to_its_speaker() -> None:
+    """A changed record of the Apple TV does not touch the connection to a HomePod of its set."""
+    player, _ = _make_set_player()
+    device = _speaker_device(player)
+    player._restart_connections = True
+
+    with (
+        patch("music_assistant.providers.airplay.control_player.pyatv.connect") as connect,
+        patch.object(player, "_connect_companion", AsyncMock(return_value=False)),
+        patch.object(player, "_connect_mrp", AsyncMock(return_value=False)),
+    ):
+        assert await player._connect_control_services() is False
+
+    connect.assert_not_called()
+    device.close.assert_not_called()
+    assert player._speaker_device is device
+
+
+def test_a_new_speaker_gives_its_set_a_connection() -> None:
+    """A set that has no connection yet connects when its speakers change."""
+    player, _ = _make_set_player()
+
+    with patch.object(player, "_schedule_connection") as schedule:
+        # not attached yet: the attach itself connects
+        player.on_speakers_changed()
+        schedule.assert_not_called()
+
+        player.set_player(MagicMock())
+        player.on_speakers_changed()
+        schedule.assert_called_once_with()
+
+        _speaker_device(player)
+        player.on_speakers_changed()
+        schedule.assert_called_once_with()
+
+        # the connected one left the set
+        cast("MagicMock", player.provider).get_set_speakers.return_value = []
+        player.on_speakers_changed()
+        assert schedule.call_count == 2
+
+
+async def test_a_detached_set_closes_its_connection_before_its_speakers_are_released() -> None:
+    """The HomePods of a disabled set become players of their own without a second connection."""
+    player, _ = _make_set_player()
+    device = _speaker_device(player)
+    cast("MagicMock", player.mass.players).wants_protocol.return_value = False
+    closed_before_release: list[bool] = []
+
+    def _release(_set_id: str) -> None:
+        closed_before_release.append(device.close.called)
+
+    cast("MagicMock", player.provider).release_set_speakers = MagicMock(side_effect=_release)
+
+    await player.on_detach()
+
+    assert closed_before_release == [True]
+
+
+async def test_the_volume_of_an_idle_pair_is_the_native_volume_of_its_homepod() -> None:
+    """
+    The HomePod that carries a stereo pair is a speaker of it: its native volume is the pair's.
+
+    As for a HomePod of its own, a volume goes to the device and one it reports comes back.
+    """
+    player = _make_control_player()
+    cast("MagicMock", player.airplay_discovery_info).decoded_properties.update(
+        {"tsid": "7C1E5A20", "gid": "7C1E5A20+0+AABBCC003301", "gpn": "Loft"}
+    )
+    cast("MagicMock", player.provider).get_pair_position.return_value = 0
+    cast("MagicMock", player.provider).get_set_speakers.return_value = [MagicMock(stream=None)]
+    assert player.carries_set is True
+    device = MagicMock()
+    device.audio.set_volume = AsyncMock()
+
+    with patch.object(player, "_device_for_feature", return_value=device):
+        await player.volume_set(30)
+    player._handle_volume_update("companion", 45)
+
+    device.audio.set_volume.assert_awaited_once_with(30)
+    assert player.volume_level == 45
+
+
+def test_the_state_of_a_set_follows_its_speakers_while_they_play() -> None:
+    """While its speaker streams, the Apple TV going to standby or playing an app is ignored."""
+    player, speaker = _make_set_player()
+    speaker.stream = MagicMock(running=True, session=MagicMock())
+    player._attr_powered = True
+    player._attr_playback_state = PlaybackState.PLAYING
+    media = MagicMock()
+    player._attr_current_media = media
+
+    with patch.object(player, "update_state"):
+        player._handle_power_update("companion", PowerState.Off)
+        player._handle_playing_update(
+            Playing(device_state=DeviceState.Playing, title="An app on the TV")
+        )
+
+    assert player.playback_state == PlaybackState.PLAYING
+    assert player.current_media is media
+    # as for a plain Apple TV, a sleep reported while Music Assistant streams is ignored
+    assert player.powered is True
+
+
+@pytest.mark.parametrize("command", ["play", "play_media"])
+async def test_a_set_whose_apple_tv_does_not_wake_fails_to_play_as_a_plain_apple_tv(
+    command: str,
+) -> None:
+    """A wake for playback that fails raises for a set just as for a plain Apple TV."""
+    room, speaker = _make_set_player()
+    plain = _make_control_player(setup_data={CONF_COMPANION_CREDENTIALS: "credentials"})
+    speaker.stream = MagicMock(running=True, session=MagicMock())
+    device = MagicMock()
+    device.power.turn_on = AsyncMock(side_effect=pyatv_exceptions.CommandError("no answer"))
+    for apple_tv in (room, plain):
+        apple_tv._attr_powered = False
+
+    with (
+        patch.object(AirPlayControlPlayer, "_device_for_power_feature", return_value=device),
+        patch.object(AirPlayPlayer, "play", AsyncMock()),
+        patch.object(AirPlayPlayer, "play_media", AsyncMock()),
+        patch.object(AirPlayControlPlayer, "_stream_active", True),
+    ):
+        args = (MagicMock(),) if command == "play_media" else ()
+        for apple_tv in (room, plain):
+            with pytest.raises(PlayerCommandFailed, match="no answer"):
+                await getattr(apple_tv, command)(*args)
+        # and so do its power and a wake asked for itself, such as for a dashboard
+        with pytest.raises(PlayerCommandFailed, match="no answer"):
+            await room.power(True)
+        with pytest.raises(PlayerCommandFailed, match="no answer"):
+            await room.wake()

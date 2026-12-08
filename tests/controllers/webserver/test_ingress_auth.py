@@ -9,11 +9,12 @@ import time
 from collections.abc import AsyncGenerator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
-from unittest.mock import ANY, AsyncMock, MagicMock, PropertyMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, PropertyMock, call, patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
-from aiohttp import web
+from aiohttp import ClientConnectorError, web
+from aiohttp.client_reqrep import ConnectionKey
 from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.api import CommandMessage
 from music_assistant_models.auth import AuthProviderType, Scope, User, UserRole
@@ -57,6 +58,8 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
 
 INGRESS_IP = "172.30.32.1"
+INTERNAL_HA_URL = "http://192.168.1.5:8123"
+EXTERNAL_HA_URL = "https://ha.example.com"
 
 
 @pytest.fixture
@@ -1086,6 +1089,68 @@ async def test_ha_login_exchange_refuses_a_user_that_may_not_sign_in(
     assert len(await auth_manager.list_users()) == user_count
 
 
+@pytest.mark.parametrize(
+    ("internal_url_reachable", "tried_ha_urls"),
+    [(True, [INTERNAL_HA_URL]), (False, [INTERNAL_HA_URL, EXTERNAL_HA_URL])],
+    ids=["internal_url", "internal_url_unreachable"],
+)
+async def test_ha_login_as_add_on_exchanges_the_code_on_the_first_reachable_ha_url(
+    auth_manager: AuthenticationManager, internal_url_reachable: bool, tried_ha_urls: list[str]
+) -> None:
+    """
+    As add-on, the HA login exchanges its code on the internal URL, else on the next reachable one.
+
+    :param internal_url_reachable: Whether the server can connect to the internal URL.
+    :param tried_ha_urls: The Home Assistant URLs the code is exchanged on, in order.
+    """
+    token_details = {"access_token": "ha_token"}
+    get_token = AsyncMock(
+        side_effect=[token_details]
+        if internal_url_reachable
+        else [_ha_unreachable(), token_details]
+    )
+    fetch_ha_user_id = AsyncMock(return_value="ha_alice")
+
+    result = await _add_on_ha_login_callback(auth_manager, get_token, fetch_ha_user_id)
+
+    assert get_token.await_args_list == [
+        call(ha_url, "ha_code", client_id="http://ma.local:8095", code_verifier="login_verifier")
+        for ha_url in tried_ha_urls
+    ]
+    fetch_ha_user_id.assert_awaited_once_with(tried_ha_urls[-1], "ha_token")
+    assert result.success
+
+
+@pytest.mark.parametrize(
+    ("code_refused", "tried_ha_urls"),
+    [(True, [INTERNAL_HA_URL]), (False, [INTERNAL_HA_URL, EXTERNAL_HA_URL])],
+    ids=["code_refused", "ha_unreachable"],
+)
+async def test_ha_login_as_add_on_fails_on_a_refused_code_or_without_a_reachable_ha_url(
+    auth_manager: AuthenticationManager, code_refused: bool, tried_ha_urls: list[str]
+) -> None:
+    """
+    As add-on, the HA login fails when Home Assistant refuses the code or is not reachable.
+
+    A refused code is not exchanged on another URL.
+
+    :param code_refused: Whether HA refuses the code, else none of its URLs is reachable.
+    :param tried_ha_urls: The Home Assistant URLs the code is exchanged on, in order.
+    """
+    get_token = AsyncMock(
+        side_effect=RuntimeError("invalid_request")
+        if code_refused
+        else [_ha_unreachable(), _ha_unreachable()]
+    )
+    fetch_ha_user_id = AsyncMock(return_value="ha_alice")
+
+    result = await _add_on_ha_login_callback(auth_manager, get_token, fetch_ha_user_id)
+
+    assert [ha_call.args[0] for ha_call in get_token.await_args_list] == tried_ha_urls
+    assert result == AuthResult(success=False, error="Home Assistant did not accept the sign-in")
+    fetch_ha_user_id.assert_not_awaited()
+
+
 async def test_a_refused_ha_login_start_returns_429(auth_manager: AuthenticationManager) -> None:
     """Starting a HA login over HTTP while too many are pending answers with a 429."""
     webserver = auth_manager.mass.webserver
@@ -1119,6 +1184,54 @@ def _register_oauth_provider(auth_manager: AuthenticationManager) -> HomeAssista
     provider = _oauth_provider(auth_manager.mass)
     auth_manager.login_providers["homeassistant"] = provider
     return provider
+
+
+async def _add_on_ha_login_callback(
+    auth_manager: AuthenticationManager, get_token: AsyncMock, fetch_ha_user_id: AsyncMock
+) -> AuthResult:
+    """
+    Complete a HA login as add-on, with Home Assistant on an internal and an external URL.
+
+    :param auth_manager: The authentication manager the user signs in with.
+    :param get_token: The mock that exchanges the code for Home Assistant tokens.
+    :param fetch_ha_user_id: The mock that looks up the Home Assistant user of the tokens.
+    """
+    mass = auth_manager.mass
+    ha_config: HomeAssistantProviderConfig = {"ha_url": "http://supervisor/core/api"}
+    provider = HomeAssistantOAuthProvider(mass, "homeassistant", ha_config)
+    auth_manager.login_providers["homeassistant"] = provider
+    pending = auth_manager.pending_logins.start(
+        "homeassistant",
+        AuthTransport.DIRECT,
+        "http://ma.local:8095/auth/callback",
+        idp_code_verifier="login_verifier",
+    )
+    network_urls = {"internal": INTERNAL_HA_URL, "external": EXTERNAL_HA_URL, "cloud": None}
+    hass_provider = _ready_hass_provider(
+        mass, "ha_alice", admin=False, details=("alice", None, None)
+    )
+    with (
+        patch.object(mass, "get_provider", return_value=hass_provider),
+        patch.object(provider, "_get_network_urls", AsyncMock(return_value=network_urls)),
+        patch.object(auth_providers, "get_token", get_token),
+        patch.object(provider, "_fetch_ha_user_id_via_websocket", fetch_ha_user_id),
+    ):
+        return await auth_manager.handle_oauth_callback("homeassistant", "ha_code", pending.state)
+
+
+def _ha_unreachable() -> ClientConnectorError:
+    """Return the error of a connection to Home Assistant that could not be made."""
+    connection_key = ConnectionKey(
+        host="homeassistant.example.ts.net",
+        port=443,
+        is_ssl=True,
+        ssl=True,
+        proxy=None,
+        proxy_auth=None,
+        proxy_headers_hash=None,
+        server_hostname=None,
+    )
+    return ClientConnectorError(connection_key, OSError(101, "Network is unreachable"))
 
 
 async def _start_ha_login(auth_manager: AuthenticationManager) -> str:

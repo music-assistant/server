@@ -15,7 +15,10 @@ from music_assistant_models.enums import ContentType, MediaType, StreamType
 from music_assistant_models.media_items import AudioFormat, AudioSource
 from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
-from music_assistant.controllers.players.audio_sources import AudioSourceMixin, AudioSourceSession
+from music_assistant.controllers.players.audio_sources import (
+    AudioSourceSession,
+    PlayerAudioSourcesMixin,
+)
 from music_assistant.controllers.players.state_updates import PLAYER_UPDATE_DEBOUNCE
 from music_assistant.controllers.streams import audio_analysis as audio_analysis_module
 from music_assistant.controllers.streams.audio import StreamsAudio
@@ -25,7 +28,7 @@ from music_assistant.controllers.streams.audio_analysis import (
 )
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.constants import BufferMode
-from music_assistant.controllers.streams.controller import AudioSourceStream
+from music_assistant.controllers.streams.live_sources import AudioSourceStream
 from music_assistant.models.audio_analysis import AudioAnalysisData
 from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
 from music_assistant.providers.acoustid_lookup.provider import AcoustidLookupProvider
@@ -78,7 +81,7 @@ class _RecognizingProvider(AudioAnalysisProvider):
         return AudioAnalysisData(loudness_integrated=-14.0)
 
 
-class _Players(AudioSourceMixin):
+class _Players(PlayerAudioSourcesMixin):
     """The live source sessions of the player controller, with nothing else of it."""
 
     def __init__(self) -> None:
@@ -288,6 +291,32 @@ async def test_source_that_does_not_allow_analysis_is_offered_to_no_provider(
     prov.start_analysis.assert_not_awaited()
 
 
+async def test_analysis_ends_when_the_source_stops_allowing_it(
+    controller: AudioAnalysisController, registry: dict[str, Any]
+) -> None:
+    """Analysis the user disables for a source that plays ends, and does not start again."""
+    follower = _aa_provider("follower", LIVE_ONLY)
+    registry["follower"] = follower
+    recognizer = _recognizer(controller, registry)
+    source_session = _source_session(controller)
+    placeholder = StreamMetadata(title="Turntable")
+    source_session.attach_streamdetails(_source_streamdetails(placeholder))
+    session_key = await _start_source(controller, source_session)
+    worker = controller._workers[session_key]
+    recognizer.report_stream_metadata(session_key, StreamMetadata(title="Recognised"))
+
+    _players(controller).refresh_source(PLAYER_ID, _audio_source(allow_audio_analysis=False))
+    controller.feed_source_analysis(session_key, b"\x00" * ONE_SECOND)
+    await _ended(worker)
+
+    follower.process_pcm_chunk.assert_not_awaited()
+    follower.cancel.assert_awaited_once_with(session_key)
+    assert source_session.stream_metadata is placeholder
+    _assert_nothing_left(controller, recognizer)
+    # a resume of the same selection asks again
+    assert _start_analysis(controller, source_session) is None
+
+
 @pytest.mark.asyncio
 async def test_provider_that_did_not_declare_live_sources_gets_nothing(
     controller: AudioAnalysisController, registry: dict[str, Any]
@@ -363,6 +392,7 @@ async def test_a_source_no_provider_follows_costs_nothing(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
 async def test_slow_provider_never_holds_up_the_source(
     controller: AudioAnalysisController,
     registry: dict[str, Any],
@@ -892,7 +922,7 @@ async def test_a_raw_stream_is_analysed_only_for_its_own_claim(
     streams.mass.players = players
     streams.audio = _audio(controller)
     streams._count_as_output_stream = lambda chunks: chunks
-    streams._close_audio_source = AsyncMock()
+    streams._live_sources._close_audio_source = AsyncMock()
 
     async def _source_pcm(*_args: Any) -> AsyncGenerator[bytes]:
         for _ in range(3):

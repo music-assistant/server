@@ -15,6 +15,7 @@ from music_assistant_models.media_items import AudioFormat, AudioSource, Provide
 from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
 from music_assistant.constants import (
+    CONF_ALLOW_AUDIO_ANALYSIS,
     CONF_BIND_IP,
     CONF_BIND_PORT,
     CONF_ENTRY_WARN_PREVIEW,
@@ -114,7 +115,7 @@ class VBANReceiverProvider(PluginProvider):
         self._audio_source = AudioSource(
             item_id=AUDIO_SOURCE_ID,
             provider=self.instance_id,
-            name=f"{self.manifest.name}: {self._vban_stream_name}",
+            name=self.name,
             provider_mappings={
                 ProviderMapping(
                     item_id=AUDIO_SOURCE_ID,
@@ -129,13 +130,19 @@ class VBANReceiverProvider(PluginProvider):
             exclusive=True,
             allow_external_trigger=False,
             can_initiate=True,
-            allow_audio_analysis=True,
+            allow_audio_analysis=bool(self.config.get_value(CONF_ALLOW_AUDIO_ANALYSIS, True)),
         )
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return runtime options for this provider."""
         return (
             CONF_ENTRY_WARN_PREVIEW,
+            ConfigEntry(
+                key=CONF_ALLOW_AUDIO_ANALYSIS,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=True,
+                required=False,
+            ),
             ConfigEntry(
                 key=CONF_VBAN_QUEUE_STRATEGY,
                 type=ConfigEntryType.STRING,
@@ -211,7 +218,7 @@ class VBANReceiverProvider(PluginProvider):
             if self._udp_socket_fut:
                 try:
                     await self._udp_socket_fut
-                except Exception as err:
+                except OSError as err:
                     self.logger.debug("Error while closing UDP transport: %s", err)
                 else:
                     self.logger.debug("Closed UDP transport")
@@ -227,11 +234,9 @@ class VBANReceiverProvider(PluginProvider):
         """
         Return StreamDetails for streaming the VBAN PCM audio to a queue.
 
-        Side-effect-free: ownership is claimed in on_source_selected (which the
-        streams controller fires before this method on the actual stream
-        request). Keeping this idempotent means preload paths like
-        player_queues._load_item can fetch streamdetails without claiming the
-        source and blocking a subsequent cross-queue handoff.
+        Side-effect-free: ownership is claimed in on_source_selected, which the
+        streams controller fires before this method on every stream request;
+        this method runs once per session.
         """
         if item_id != AUDIO_SOURCE_ID:
             raise MediaNotFoundError(f"Unknown AudioSource: {item_id}")
@@ -353,11 +358,10 @@ class VBANReceiverProvider(PluginProvider):
         """Claim the source for this queue and let any prior stream wind down."""
         if source_id != AUDIO_SOURCE_ID:
             return
-        # Claim ownership for this queue. The lock lives here (not in
-        # get_stream_details) so preload paths can fetch streamdetails without
-        # accidentally blocking a subsequent cross-queue handoff at the actual
-        # stream request. There is no cmd_stop on a previous player like the
-        # Spotify Connect / AirPlay / Yandex receivers do: VBAN is a purely
+        # Claim ownership for this player. The lock lives here (not in
+        # get_stream_details) because this hook runs for every stream request,
+        # get_stream_details only once per session. There is no cmd_stop on a
+        # previous player like the Spotify Connect / AirPlay / Yandex receivers do: VBAN is a purely
         # passive UDP receiver with no concept of an "active player" — the
         # previous queue's get_audio_stream loop notices the queue change on
         # its 1s timeout and exits cleanly on its own.

@@ -2,22 +2,39 @@
 
 from __future__ import annotations
 
+import asyncio
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
+import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.auth import User, UserRole
 
 from music_assistant.constants import HASSIO_SUPERVISOR_IP, INGRESS_SERVER_PORT
+from music_assistant.controllers.webserver import controller as webserver_controller
 from music_assistant.controllers.webserver.controller import WebserverController
 
 from .conftest import _create_ws_client
+
+if TYPE_CHECKING:
+    from music_assistant.mass import MusicAssistant
 
 # Party guests all authenticate as this one shared account, each with its own token.
 _GUEST_USER = User(user_id="party_guest", username="party_guest", role=UserRole.GUEST)
 # A Home Assistant user signed in through Ingress, from more than one browser.
 _HA_USER = User(user_id="ha_user", username="ha_user", role=UserRole.USER)
 _INGRESS_IP = "172.30.32.1"
+_SENDSPIN_URL = "ws://127.0.0.1:8927/sendspin"
+_SENDSPIN_URL_WITHOUT_CONTROLS = f"{_SENDSPIN_URL}?withhold_roles=controller"
+
+
+@pytest.fixture
+def sendspin_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let the webserver see a running Sendspin server."""
+    monkeypatch.setattr(
+        WebserverController, "internal_sendspin_url", property(lambda _self: _SENDSPIN_URL)
+    )
 
 
 def test_web_player_is_bound_to_the_session_that_announced_it(
@@ -116,6 +133,57 @@ def test_ingress_client_key_is_ignored_outside_ingress(webserver: WebserverContr
     webserver.set_sendspin_player_for_ingress_client("ha-user", "key-a", "player-a")
 
     assert direct._sendspin_player_id is None
+
+
+@pytest.mark.usefixtures("sendspin_server")
+async def test_webrtc_session_url_resolves_the_session_user(
+    webserver: WebserverController,
+) -> None:
+    """The WebRTC Sendspin URL is derived from the user signed in on that session's API channel."""
+    _create_ws_client(webserver, user=_GUEST_USER, webrtc_session_id="session-a")
+    _create_ws_client(webserver, user=_HA_USER, webrtc_session_id="session-b")
+
+    assert (
+        await webserver.internal_sendspin_url_for_webrtc_session("session-a")
+        == _SENDSPIN_URL_WITHOUT_CONTROLS
+    )
+    assert await webserver.internal_sendspin_url_for_webrtc_session("session-b") == _SENDSPIN_URL
+
+
+@pytest.mark.usefixtures("sendspin_server")
+async def test_webrtc_session_url_waits_for_the_sign_in(webserver: WebserverController) -> None:
+    """A session whose Sendspin channel opens first gets its URL once its API channel signs in."""
+    url = asyncio.create_task(webserver.internal_sendspin_url_for_webrtc_session("session-a"))
+
+    # neither the API channel connecting nor a sign-in on another session is enough
+    api_channel = _create_ws_client(webserver, webrtc_session_id="session-a")
+    _create_ws_client(webserver, user=_HA_USER, webrtc_session_id="session-b")
+    await asyncio.sleep(0.25)
+    assert not url.done()
+
+    api_channel._authenticated_user = _GUEST_USER
+    assert await url == _SENDSPIN_URL_WITHOUT_CONTROLS
+
+
+@pytest.mark.usefixtures("sendspin_server")
+async def test_webrtc_session_without_a_sign_in_gets_no_url(
+    webserver: WebserverController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A session that does not sign in in time gets no Sendspin URL."""
+    monkeypatch.setattr(webserver_controller, "_WEBRTC_SENDSPIN_SIGN_IN_TIMEOUT", 0.25)
+    _create_ws_client(webserver, webrtc_session_id="session-a")
+
+    assert await webserver.internal_sendspin_url_for_webrtc_session("session-a") is None
+
+
+async def test_webrtc_session_gets_no_url_without_a_sendspin_server(
+    webserver: WebserverController, mass_minimal: MusicAssistant
+) -> None:
+    """Without a Sendspin server there is no URL, and no wait for a sign-in either."""
+    assert mass_minimal.get_provider("sendspin") is None
+
+    async with asyncio.timeout(1):
+        assert await webserver.internal_sendspin_url_for_webrtc_session("session-a") is None
 
 
 def _ingress_request(client_key: str, ha_user_id: str = "ha-user") -> web.Request:

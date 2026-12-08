@@ -66,12 +66,13 @@ from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
     ATTR_FAKE_POWER,
     ATTR_IDLE_SINCE,
+    ATTR_PLAY_ACTION_IN_PROGRESS,
     CONF_AUTO_PLAY,
     CONF_ICON,
     CONF_IDLE_POWER_OFF,
     CONF_MAX_VOLUME,
     CONF_MIN_VOLUME,
-    CONF_OUTPUT_CODEC,
+    CONF_PLAYBACK_QUALITY,
     CONF_POWER_CONTROL,
     CONF_POWER_CONTROL_CUTS_POWER,
     CONF_POWER_ON_STARTUP_TIME,
@@ -87,6 +88,7 @@ from music_assistant.controllers.players import playback as players_playback
 from music_assistant.controllers.players import power as players_power
 from music_assistant.controllers.players.constants import (
     PLAYER_LOCK_OWNER_ATTEMPTS,
+    POWER_ON_REPORT_TIMEOUT,
     POWER_RESTORE_TIMEOUT,
     PlayerLockPurpose,
 )
@@ -1462,7 +1464,7 @@ class TestPowerOffEndsTheQueue:
 
         await controller._handle_cmd_power("player_1", False)
 
-        queue_stop.assert_awaited_once_with("player_1")
+        queue_stop.assert_awaited_once_with("player_1", pause=False)
         # the queue stop issues the player stop itself
         player_stop.assert_not_awaited()
 
@@ -1484,9 +1486,9 @@ class TestPowerOffEndsTheQueue:
         player_stop.assert_awaited_once_with("player_1")
         queue_stop.assert_not_awaited()
 
-    # a stereo pair is a group member like any single speaker, so powering it off must
+    # a multi-channel player is a group member like any single speaker, so powering it off must
     # detach it from the group instead of leaving the group streaming to a dead speaker
-    @pytest.mark.parametrize("member_type", [PlayerType.PLAYER, PlayerType.STEREO_PAIR])
+    @pytest.mark.parametrize("member_type", [PlayerType.PLAYER, PlayerType.MULTI_CHANNEL])
     @pytest.mark.asyncio
     async def test_powering_off_a_group_member_does_not_end_the_groups_queue(
         self, mock_mass: MagicMock, member_type: PlayerType
@@ -1577,7 +1579,7 @@ class TestSyncLeaderPowerOffUngroup:
 
         leader_protocol.power = _power  # type: ignore[method-assign]
 
-    @pytest.mark.parametrize("player_type", [PlayerType.PLAYER, PlayerType.STEREO_PAIR])
+    @pytest.mark.parametrize("player_type", [PlayerType.PLAYER, PlayerType.MULTI_CHANNEL])
     @pytest.mark.asyncio
     async def test_ma_power_off_ungroups_a_sync_leader(
         self, mock_mass: MagicMock, player_type: PlayerType
@@ -1596,7 +1598,7 @@ class TestSyncLeaderPowerOffUngroup:
 
         assert ungrouped == ["leader"]
 
-    @pytest.mark.parametrize("player_type", [PlayerType.PLAYER, PlayerType.STEREO_PAIR])
+    @pytest.mark.parametrize("player_type", [PlayerType.PLAYER, PlayerType.MULTI_CHANNEL])
     def test_external_power_off_ungroups_a_sync_leader(
         self, mock_mass: MagicMock, player_type: PlayerType
     ) -> None:
@@ -1685,7 +1687,7 @@ class TestSyncLeaderPowerOffUngroup:
         controller.cmd_ungroup.assert_called_once_with("leader")
         assert leader.power_off_issued_at is None
 
-    @pytest.mark.parametrize("player_type", [PlayerType.PLAYER, PlayerType.STEREO_PAIR])
+    @pytest.mark.parametrize("player_type", [PlayerType.PLAYER, PlayerType.MULTI_CHANNEL])
     @pytest.mark.asyncio
     async def test_power_off_leaves_the_synced_followers_powered(
         self,
@@ -1815,7 +1817,7 @@ class TestExternalPowerOffUnsync:
         controller.cmd_ungroup = MagicMock(return_value="ungroup-coro")  # type: ignore[method-assign]
         return controller, player
 
-    @pytest.mark.parametrize("player_type", [PlayerType.PLAYER, PlayerType.STEREO_PAIR])
+    @pytest.mark.parametrize("player_type", [PlayerType.PLAYER, PlayerType.MULTI_CHANNEL])
     def test_power_off_unsyncs_synced_player(
         self, mock_mass: MagicMock, player_type: PlayerType
     ) -> None:
@@ -1914,9 +1916,9 @@ class TestExternalPowerOffEndsTheQueue:
         mock_mass.player_queues._handle_stop = queue_stop
         return controller, player, protocol, queue_stop
 
-    # a stereo pair renders audio and owns a queue just like a single speaker does,
+    # a multi-channel player renders audio and owns a queue just like a single speaker does,
     # and an MA power off ends its queue without looking at the type either
-    @pytest.mark.parametrize("player_type", [PlayerType.PLAYER, PlayerType.STEREO_PAIR])
+    @pytest.mark.parametrize("player_type", [PlayerType.PLAYER, PlayerType.MULTI_CHANNEL])
     def test_power_off_schedules_the_queue_stop(
         self, mock_mass: MagicMock, player_type: PlayerType
     ) -> None:
@@ -1975,9 +1977,9 @@ class TestExternalPowerOffEndsTheQueue:
 
         assert _scheduled_queue_stops(mock_mass) == []
 
-    # a stereo pair reaches the queue-stop gate (it renders audio) but must take the
+    # a multi-channel player reaches the queue-stop gate (it renders audio) but must take the
     # ungroup route, exactly like a single speaker that is part of a group
-    @pytest.mark.parametrize("member_type", [PlayerType.PLAYER, PlayerType.STEREO_PAIR])
+    @pytest.mark.parametrize("member_type", [PlayerType.PLAYER, PlayerType.MULTI_CHANNEL])
     def test_a_grouped_player_is_ungrouped_instead(
         self, mock_mass: MagicMock, member_type: PlayerType
     ) -> None:
@@ -2551,6 +2553,102 @@ class TestOwnerChangesWhileWaitingForTheLock:
         assert not controller._lock_holders
 
 
+class TestMemberOfANewSyncLeader:
+    """A member that its group holds is owned by that group before its new leader reports it."""
+
+    @pytest.fixture(autouse=True)
+    def _shrink_timeouts(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(players_locks, "PLAYER_LOCK_SLOW_THRESHOLD", 0.01)
+        monkeypatch.setattr(players_locks, "PLAYER_LOCK_TIMEOUT", 0.5)
+
+    @pytest.fixture(autouse=True)
+    async def _virtual_clock(self) -> AsyncIterator[None]:
+        # a runner stall can't time out the lock wait before the test releases the lock
+        with virtual_loop_clock():
+            yield
+
+    @staticmethod
+    def _member_of_a_new_leader(mock_mass: MagicMock) -> PlayerController:
+        """
+        Build a sync group that just switched leaders, with a member synced to the new leader.
+
+        The group lists both, the leader's own state still dates from before that: the update
+        a group change brings its members is debounced.
+
+        :return: The controller, with the group "g1", its leader "leader" and member "member".
+        """
+        mock_mass.config.get_player_value = MagicMock(
+            side_effect=_player_config_stub({CONF_POWER_CONTROL: PLAYER_CONTROL_NONE})
+        )
+        controller = _controller(mock_mass)
+        group_provider = MockProvider("test_group", instance_id="test_group", mass=mock_mass)
+        provider = MockProvider("test", instance_id="test", mass=mock_mass)
+        group, group_protocol = _attach(
+            group_provider,
+            "g1",
+            "Group",
+            player_type=PlayerType.GROUP,
+            protocol_class=_SessionedGroup,
+        )
+        group_protocol._attr_powered = True
+        group_protocol._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
+        leader, leader_protocol = _attach(provider, "leader", "Leader")
+        member, member_protocol = _attach(provider, "member", "Member")
+        for protocol in (leader_protocol, member_protocol):
+            protocol._attr_powered = True
+            protocol._attr_playback_state = PlaybackState.PLAYING
+        leader_protocol._attr_group_members = [_proto("leader"), _proto("member")]
+        # a moment ago the group was led by the member, which followed the new leader already
+        group_protocol._attr_group_members = ["member"]
+        _refresh(group, leader, member)
+        group_protocol._attr_group_members = ["leader", "member"]
+        _refresh(group, member)
+        assert member.synced_to == "leader"
+        assert member.active_group == "g1"
+        assert leader.active_group is None
+        controller._player_command_locks = {}
+        return controller
+
+    async def test_the_group_owns_the_playback_of_the_member(self, mock_mass: MagicMock) -> None:
+        """The member's own group owns its playback, as its leader does not report one."""
+        controller = self._member_of_a_new_leader(mock_mass)
+
+        assert controller._playback_owner_id("member") == "g1"
+
+    async def test_a_power_off_of_the_member_does_not_deadlock_the_queue_handover(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """
+        A power off of the member and a handover to the group's leader both complete.
+
+        The handover holds the group's lock and then the leader's, as the next track of the
+        queue of a sync group goes to its leader. The power off takes the member out of the
+        group, under the group's lock.
+        """
+        controller = self._member_of_a_new_leader(mock_mass)
+        controller._handle_set_members = AsyncMock()  # type: ignore[method-assign]
+        holds_group = asyncio.Event()
+        proceed = asyncio.Event()
+
+        async def _handover() -> None:
+            async with controller.get_player_lock("g1"):
+                holds_group.set()
+                await proceed.wait()
+                async with controller.get_player_lock("leader"):
+                    pass
+
+        handover = asyncio.create_task(_handover())
+        await holds_group.wait()
+        power_off = asyncio.create_task(controller.cmd_power("member", False))
+        # the power off takes the locks it can get, then the handover goes on
+        await asyncio.sleep(0.05)
+        proceed.set()
+        await asyncio.gather(handover, power_off)
+
+        controller._handle_set_members.assert_awaited_once()
+        assert not controller._lock_holders
+
+
 class TestNestedGroupLockIsReentered:
     """Taking a player out of its group takes the group's lock again, never for the first time."""
 
@@ -2810,6 +2908,90 @@ class TestExternalSourcePlayPause:
         protocol.pause.assert_not_called()
 
 
+class TestCommandsDuringAnnouncement:
+    """Transport buttons do not change the queue while an announcement plays."""
+
+    @pytest.mark.parametrize(
+        "command",
+        ["cmd_play", "cmd_pause", "cmd_play_pause", "cmd_next_track", "cmd_previous_track"],
+    )
+    @pytest.mark.parametrize("announcing", ["member", "group"])
+    async def test_transport_command_is_discarded_without_waiting(
+        self, mock_mass: MagicMock, command: str, announcing: str
+    ) -> None:
+        """A command during a player's or its owner's clip never runs afterwards."""
+        controller, group, member = self._setup(mock_mass)
+        player = member if announcing == "member" else group
+        player.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = True
+        async with _lock_held_elsewhere(controller, player.player_id):
+            await asyncio.wait_for(getattr(controller, command)("member"), timeout=1)
+            assert mock_mass.player_queues.mock_calls == []
+
+        player.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = False
+        await _yield_to_loop()
+        assert mock_mass.player_queues.mock_calls == []
+        mock_mass.call_later.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("command", "queue_command"),
+        [
+            ("cmd_play", "resume"),
+            ("cmd_pause", "pause"),
+            ("cmd_play_pause", "resume"),
+            ("cmd_next_track", "next"),
+            ("cmd_previous_track", "previous"),
+        ],
+    )
+    async def test_transport_command_works_after_announcement(
+        self, mock_mass: MagicMock, command: str, queue_command: str
+    ) -> None:
+        """A fresh button press after the clip still controls the queue."""
+        controller, group, member = self._setup(mock_mass)
+        group.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = False
+        member.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = False
+
+        await getattr(controller, command)("member")
+
+        getattr(mock_mass.player_queues, queue_command).assert_awaited_once_with("group")
+
+    async def test_volume_and_stop_are_not_discarded(self, mock_mass: MagicMock) -> None:
+        """The announcement filter leaves volume and stop commands available."""
+        controller, group, member = self._setup(mock_mass)
+        group.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = True
+        member.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = True
+        with patch.object(controller, "_handle_cmd_volume_set", new=AsyncMock()) as volume:
+            await controller.cmd_volume_set("member", 5)
+        volume.assert_awaited_once_with("member", 5, record_target=False)
+
+        await controller.cmd_stop("member")
+
+        mock_mass.player_queues.stop.assert_awaited_once_with("group")
+
+    async def test_announcement_holder_can_restore_playback(self, mock_mass: MagicMock) -> None:
+        """The task restoring the clip's group may still resume its playback."""
+        controller, group, _member = self._setup(mock_mass)
+        group.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = True
+
+        async with controller.get_player_lock("group", PlayerLockPurpose.PLAYBACK):
+            await controller.cmd_play("group")
+
+        mock_mass.player_queues.resume.assert_awaited_once_with("group")
+
+    @staticmethod
+    def _setup(mock_mass: MagicMock) -> tuple[PlayerController, Player, Player]:
+        """Return a group and its member with queue commands recorded."""
+        controller, group, member = _group_with_member(mock_mass)
+        queue = _stub_queue("group")
+        controller.get_active_queue = MagicMock(return_value=queue)  # type: ignore[method-assign]
+        controller._forward_to_external_source = AsyncMock(return_value=False)  # type: ignore[method-assign]
+        mock_mass.player_queues = MagicMock()
+        mock_mass.player_queues.get.return_value = queue
+        for method in ("resume", "pause", "next", "previous", "stop"):
+            setattr(mock_mass.player_queues, method, AsyncMock())
+        mock_mass.call_later.reset_mock()
+        return controller, group, member
+
+
 class TestPlayOnAPausedQueue:
     """Play on a player that is paused on its own queue."""
 
@@ -2897,7 +3079,7 @@ class TestProtocolOutputPlayPause:
         await controller._handle_cmd_pause("player_1")
 
         native.pause.assert_not_called()
-        mock_mass.player_queues._handle_stop.assert_awaited_once_with("player_1")
+        mock_mass.player_queues._handle_stop.assert_awaited_once_with("player_1", pause=True)
         # the queue stop issues the player stop itself
         controller._handle_cmd_stop.assert_not_awaited()
 
@@ -2923,7 +3105,8 @@ class TestPauseWithoutPauseSupport:
     Pause on a player that plays its own queue and can not pause.
 
     The pause falls back to a stop of the queue, which releases the queue's audio and the
-    music source right away. A later play resumes the queue at the paused position.
+    music source right away and shows the queue as paused until the pause timeout. A later
+    play resumes the queue at the paused position.
     """
 
     @staticmethod
@@ -2958,8 +3141,69 @@ class TestPauseWithoutPauseSupport:
 
         await controller._handle_cmd_pause("player_1")
 
-        mock_mass.player_queues._handle_stop.assert_awaited_once_with("player_1")
+        mock_mass.player_queues._handle_stop.assert_awaited_once_with("player_1", pause=True)
         cast("AsyncMock", controller._handle_cmd_stop).assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("player_type", "stops_on_pause"),
+        [
+            (PlayerType.PLAYER, True),
+            (PlayerType.PLAYER, False),
+            (PlayerType.GROUP, True),
+            (PlayerType.GROUP, False),
+        ],
+    )
+    async def test_pause_of_a_protocol_that_would_stop_for_it_ends_the_queue(
+        self, mock_mass: MagicMock, player_type: PlayerType, stops_on_pause: bool
+    ) -> None:
+        """
+        A protocol that would stop for a pause is not paused: its player's queue shows the pause.
+
+        :param player_type: The type of player; a group plays on its own protocol, without an
+            active output protocol.
+        :param stops_on_pause: Whether the protocol would stop for the pause.
+        """
+        controller, player = self._player_on_own_queue(mock_mass, player_type)
+        protocol = cast("MockProtocol", player.own_protocol)
+        protocol._attr_supported_features.add(PlayerFeature.PAUSE)
+        protocol._attr_stops_on_pause = stops_on_pause
+        protocol.pause = AsyncMock()  # type: ignore[method-assign]
+        if player_type == PlayerType.PLAYER:
+            player.set_active_output_protocol("native")
+        _refresh(player)
+
+        await controller._handle_cmd_pause("player_1")
+
+        if stops_on_pause:
+            protocol.pause.assert_not_awaited()
+            mock_mass.player_queues._handle_stop.assert_awaited_once_with("player_1", pause=True)
+        else:
+            protocol.pause.assert_awaited_once()
+            mock_mass.player_queues._handle_stop.assert_not_awaited()
+        cast("AsyncMock", controller._handle_cmd_stop).assert_not_awaited()
+
+    async def test_pause_of_a_protocol_that_would_stop_for_it_stops_another_queue(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A player that plays another queue than its own is stopped, as its protocol would be."""
+        controller, player = self._player_on_own_queue(mock_mass)
+        group_queue = _stub_queue("group_1")
+        mock_mass.player_queues.get = MagicMock(
+            side_effect=lambda queue_id: group_queue if queue_id == "group_1" else None
+        )
+        protocol = cast("MockProtocol", player.own_protocol)
+        protocol._attr_supported_features.add(PlayerFeature.PAUSE)
+        protocol._attr_stops_on_pause = True
+        protocol.pause = AsyncMock()  # type: ignore[method-assign]
+        player.set_active_output_protocol("native")
+        player.set_active_mass_source("group_1")
+        _refresh(player)
+
+        await controller._handle_cmd_pause("player_1")
+
+        protocol.pause.assert_not_awaited()
+        mock_mass.player_queues._handle_stop.assert_not_awaited()
+        cast("AsyncMock", controller._handle_cmd_stop).assert_awaited_once_with("player_1")
 
 
 class TestMirrorsParentMedia:
@@ -3061,6 +3305,66 @@ class TestExternalPowerControl:
         wait_for_power_on.assert_awaited_once()
         assert wait_for_power_on.await_args is not None
         assert wait_for_power_on.await_args.args[2] is control
+
+    @pytest.mark.parametrize("report_after", [0.5, 10])
+    async def test_power_on_goes_on_once_the_control_reports_on(
+        self, mock_mass: MagicMock, report_after: float
+    ) -> None:
+        """A power on goes on as soon as the control reports on, also when that takes a while."""
+        loop = asyncio.get_running_loop()
+        control = PlayerControl(
+            id="ext_power",
+            provider="test",
+            name="External Power",
+            supports_power=True,
+            power_off=AsyncMock(),
+        )
+
+        async def _power_on() -> None:
+            loop.call_later(report_after, setattr, control, "power_state", True)
+
+        control.power_on = _power_on
+        controller, _ = self._make_player(mock_mass, control)
+
+        with virtual_loop_clock():
+            started = loop.time()
+            await controller._handle_cmd_power("player_1", True)
+            # the clock adds up the sleeps of the wait, which leaves a rounding error
+            waited = round(loop.time() - started, 6)
+
+        assert report_after <= waited < report_after + 0.5, (
+            f"the power on went on after {waited:.1f}s, the control reported on "
+            f"after {report_after}s"
+        )
+
+    async def test_power_on_goes_on_when_the_control_never_reports_on(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A power on whose control never reports on goes on without an error at the bound."""
+        loop = asyncio.get_running_loop()
+        power_on = AsyncMock()
+        control = PlayerControl(
+            id="ext_power",
+            provider="test",
+            name="External Power",
+            supports_power=True,
+            power_on=power_on,
+            power_off=AsyncMock(),
+        )
+        controller, player = self._make_player(mock_mass, control)
+
+        with virtual_loop_clock():
+            started = loop.time()
+            await controller._handle_cmd_power("player_1", True)
+            # the clock adds up the sleeps of the wait, which leaves a rounding error
+            waited = round(loop.time() - started, 6)
+
+        power_on.assert_awaited_once()
+        assert POWER_ON_REPORT_TIMEOUT <= waited < POWER_ON_REPORT_TIMEOUT + 0.5, (
+            f"the power on went on after {waited:.1f}s, not at the bound of "
+            f"{POWER_ON_REPORT_TIMEOUT}s"
+        )
+        assert player.powered is False
 
     async def test_power_off_forwards_to_control(self, mock_mass: MagicMock) -> None:
         """Powering off a player redirects to its external control's power_off callback."""
@@ -3670,6 +3974,50 @@ class TestOfflinePowerControl:
         controller._handle_play_media.assert_not_awaited()
         assert player.startup_ends_at is None
 
+    @pytest.mark.parametrize("ending", ["started up", "stopped"])
+    async def test_a_play_shows_on_the_queue_of_the_player_while_it_starts_up(
+        self, mock_mass: MagicMock, ending: str
+    ) -> None:
+        """
+        A player command that powers the player on shows on its queue while it starts up.
+
+        It shows until the command ended, and no more when a stop called the power on off.
+
+        :param ending: How the wait for the player ends.
+        """
+        controller, _player, _protocol, _control = self._setup(mock_mass)
+        queues: Any = PlayerQueuesController.__new__(PlayerQueuesController)
+        queues.mass = mock_mass
+        queue = _stub_queue("player_1")
+        queues._queue_data = {"player_1": PlayerQueueData(queue=queue)}
+        queues.signal_update = MagicMock()
+        queues.on_player_update = MagicMock()
+        mock_mass.player_queues._show_play_action = queues._show_play_action
+        played: list[bool] = []
+        controller._handle_play_media = AsyncMock(  # type: ignore[method-assign]
+            side_effect=lambda *_args: played.append(
+                queue.extra_attributes[ATTR_PLAY_ACTION_IN_PROGRESS] is True
+            )
+        )
+        pending = asyncio.create_task(
+            controller.play_media("player_1", PlayerMedia(uri="http://ma/stream.flac"))
+        )
+        await asyncio.sleep(1)
+        assert "player_1" in controller._power_on_waits
+
+        assert queue.extra_attributes.get(ATTR_PLAY_ACTION_IN_PROGRESS) is True, (
+            "the queue does not show the play while its player starts up"
+        )
+        if ending == "stopped":
+            await controller.cmd_stop("player_1")
+            with pytest.raises(PlayerUnavailableError):
+                await pending
+        else:
+            await pending
+        assert played == ([] if ending == "stopped" else [True])
+        assert queue.extra_attributes[ATTR_PLAY_ACTION_IN_PROGRESS] is False
+        assert queues._queue_data["player_1"].play_action_refcount == 0
+
     @pytest.mark.parametrize("command", ["cmd_stop", "cmd_pause"])
     async def test_stop_or_pause_while_starting_up_aborts_the_pending_play(
         self, mock_mass: MagicMock, command: str
@@ -3685,7 +4033,7 @@ class TestOfflinePowerControl:
 
         await getattr(controller, command)("player_1")
         async with asyncio.timeout(1.5):
-            with pytest.raises(PlayerUnavailableError, match="switched off"):
+            with pytest.raises(PlayerUnavailableError, match="was called off"):
                 await pending
 
         controller._handle_play_media.assert_not_awaited()
@@ -3752,7 +4100,10 @@ class TestOfflinePowerControl:
         _ctrl, _player, _protocol, control = self._setup(mock_mass)
         queues: Any = PlayerQueuesController.__new__(PlayerQueuesController)
         queues.mass = mock_mass
-        queues._queue_data = {"player_1": MagicMock()}
+        queue = cast("PlayerQueue", MagicMock(extra_attributes={}))
+        queues._queue_data = {"player_1": PlayerQueueData(queue=queue)}
+        queues.signal_update = MagicMock()
+        queues.on_player_update = MagicMock()
         args = (0,) if action == "play_index" else ()
 
         with _restricted_user(["kitchen"]), pytest.raises(InsufficientPermissions):
@@ -3779,7 +4130,7 @@ class TestOfflinePowerControl:
 
         await getattr(queues, action)("player_1")
         async with asyncio.timeout(1.5):
-            with pytest.raises(PlayerUnavailableError, match="switched off"):
+            with pytest.raises(PlayerUnavailableError, match="was called off"):
                 await pending
 
         queues.play_index.assert_not_awaited()
@@ -4380,14 +4731,14 @@ class TestConfigChangeRestartsPlayback:
     """
     Test that a changed setting which needs a reload restarts playback.
 
-    A setting is stored on the player or on one of its protocols (such as the output
-    codec); a change of either one restarts the queue.
+    A setting is stored on the player or on one of its protocols (such as the playback
+    quality); a change of either one restarts the queue.
     """
 
     @staticmethod
     def _config(scope: str, *, requires_reload: bool) -> PlayerConfig:
         """Build the config of the given scope holding a single setting."""
-        key = CONF_OUTPUT_CODEC if scope == "protocol" else "player_setting"
+        key = CONF_PLAYBACK_QUALITY if scope == "protocol" else "player_setting"
         return PlayerConfig(
             provider="test_prov",
             player_id="player_1" if scope == "player" else _proto("player_1"),
@@ -4396,7 +4747,7 @@ class TestConfigChangeRestartsPlayback:
                     key=key,
                     type=ConfigEntryType.STRING,
                     label="Setting",
-                    value="flac",
+                    value="lossless_compressed",
                     requires_reload=requires_reload,
                 )
             },
@@ -4515,7 +4866,7 @@ class TestAddCurrentlyPlayingToFavorites:
 
         :param mock_mass: The mocked MusicAssistant instance.
         :param session_user: The user the command is called as.
-        :param playback_user: The user the queue plays for.
+        :param playback_user: The user the current item plays for.
         :param expected: The user the favorite must be recorded for.
         """
         controller = _controller(mock_mass)
@@ -4537,7 +4888,7 @@ class TestAddCurrentlyPlayingToFavorites:
                 patch.object(controller, "get_active_queue", return_value=queue),
                 patch.object(
                     players_playback,
-                    "resolve_playback_user",
+                    "resolve_queue_item_user",
                     AsyncMock(return_value=playback_user),
                 ),
             ):
@@ -4546,6 +4897,43 @@ class TestAddCurrentlyPlayingToFavorites:
             current_user.reset(token)
 
         assert acting_users == [expected]
+
+    @pytest.mark.parametrize(
+        ("media_type", "translation_key"),
+        [(None, "nothing_playing"), (MediaType.RADIO, "favorite_track_unknown")],
+        ids=["nothing-playing", "radio-without-track-info"],
+    )
+    async def test_a_track_that_can_not_be_told_is_refused(
+        self, mock_mass: MagicMock, media_type: MediaType | None, translation_key: str
+    ) -> None:
+        """
+        Test that nothing playing, or a radio station that names no track, says so.
+
+        :param mock_mass: The mocked MusicAssistant instance.
+        :param media_type: What the queue plays, None for no queue and no source at all.
+        :param translation_key: The key of the refusal.
+        """
+        controller = _controller(mock_mass)
+        provider = MockProvider("test_provider", instance_id="test_prov", mass=mock_mass)
+        player, _ = _attach(provider, "player1", "Player 1")
+        _refresh(player)
+        queue = None
+        if media_type is None:
+            player.state.active_source = None
+        else:
+            queue = MagicMock(queue_id="player1")
+            queue.current_item.media_item.media_type = media_type
+            queue.current_item.streamdetails = None
+
+        with (
+            patch.object(controller, "get_active_queue", return_value=queue),
+            patch.object(players_playback, "resolve_queue_item_user", AsyncMock(return_value=None)),
+            pytest.raises(PlayerCommandFailed) as error,
+        ):
+            await controller.add_currently_playing_to_favorites("player1")
+
+        assert error.value.translation_key == translation_key
+        assert error.value.translation_args == ["Player 1"]
 
 
 STREAM_URL = "http://stream.example.com/live"
@@ -4784,7 +5172,7 @@ class TestAddCurrentlyPlayingToFavoritesResolution:
         with (
             patch.object(controller, "_get_player_with_redirect", return_value=player),
             patch.object(controller, "get_active_queue", return_value=queue),
-            patch.object(players_playback, "resolve_playback_user", AsyncMock(return_value=None)),
+            patch.object(players_playback, "resolve_queue_item_user", AsyncMock(return_value=None)),
         ):
             await controller.add_currently_playing_to_favorites("player1")
 
@@ -4821,7 +5209,9 @@ class TestAddCurrentlyPlayingToFavoritesResolution:
     async def test_no_active_source(self, mock_mass: MagicMock) -> None:
         """A player without an active source has nothing to add."""
         _search_tracks(mock_mass)
-        idle = SimpleNamespace(player_id="player1", active_source=None, current_media=None)
+        idle = SimpleNamespace(
+            player_id="player1", name="Player 1", active_source=None, current_media=None
+        )
 
         with pytest.raises(PlayerCommandFailed, match="Player has no active source"):
             await self._add(mock_mass, idle, None)

@@ -12,3 +12,7 @@ WS_HEARTBEAT = 30
 
 REQUEST_TIMEOUT = 10
 RECONNECT_DELAY = 10
+# websocket reconnect backoff: quick after a connection that lasted, growing on failures
+RECONNECT_DELAY_MIN = 1
+RECONNECT_DELAY_MAX = 60
+WS_STABLE_CONNECTION = 60

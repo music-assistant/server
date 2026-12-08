@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, cast
 from async_upnp_client.exceptions import UpnpActionError, UpnpError
 from music_assistant_models.config_entries import MULTI_VALUE_SPLITTER
 from music_assistant_models.enums import (
+    ContentType,
     IdentifierType,
     MediaType,
     PlaybackState,
@@ -30,9 +31,15 @@ from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
     CONF_SAMPLE_RATES,
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
+    PlaybackMethod,
+    PlaybackQuality,
 )
 from music_assistant.helpers.upnp import create_didl_metadata
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import (
+    PlayableFormat,
+    PlayerProtocol,
+    playable_formats_for,
+)
 
 from .constants import (
     CONF_RESTART_ON_JOIN,
@@ -51,6 +58,7 @@ from .helpers import (
     parse_play_mode,
     play_mode_for,
     query_last_change,
+    room_player_type,
 )
 from .upnp import SERVICE_AV_TRANSPORT, SERVICE_RENDERING_CONTROL, get_action
 
@@ -98,7 +106,7 @@ FLOW_QUEUE_LAG = 12
 # divergence (a seek, a stall) is still corrected promptly.
 POSITION_DRIFT_THRESHOLD = 1.0
 # The settings below only matter with flow mode switched off, where each queue item is
-# played as its own stream and the provider starts the next one itself.
+# played as its own stream. Queued on the player, the provider starts the next one itself.
 # How close (seconds) to the track's end counts as "near the end": both switches to the
 # fast poll and gates auto-advance, so a mid-track buffer stall can't pass for a finish.
 NEAR_END_WINDOW = 10
@@ -318,6 +326,9 @@ class RaumfeldPlayer(PlayerProtocol):
             manufacturer="Teufel",
             software_version=provider.room_software_version(room),
         )
+        self._attr_type, self._attr_channel_layout = room_player_type(
+            provider.room_speaker_count(room)
+        )
         # Expose the room's media-renderer UUID (and IP) so Music Assistant links this
         # native player to the same renderer's DLNA/Chromecast/Sendspin representation
         # instead of showing them as duplicate players.
@@ -338,9 +349,9 @@ class RaumfeldPlayer(PlayerProtocol):
             PlayerFeature.VOLUME_SET,
             PlayerFeature.VOLUME_MUTE,
             PlayerFeature.SET_MEMBERS,
-            # ENQUEUE lets the flow mode setting be switched off: MA then hands over each
-            # queue item on its own and the provider starts it when the current one ends.
-            # With flow mode on (the default) MA never enqueues, so this changes nothing there.
+            # ENQUEUE offers the playback method that hands over each queue item on its own:
+            # the provider then starts it when the current one ends. With the continuous
+            # stream (the default) MA never enqueues, so this changes nothing there.
             PlayerFeature.ENQUEUE,
             # NOTE: we deliberately do NOT advertise PlayerFeature.PAUSE. Raumfeld
             # renderers drop the HTTP connection on a UPnP Pause and re-fetch the stream
@@ -370,6 +381,36 @@ class RaumfeldPlayer(PlayerProtocol):
             # it on its own (its idle timeout)
             return self._attr_supported_features - EXTERNAL_SOURCE_FEATURES
         return self._attr_supported_features
+
+    @property
+    def fetches_files(self) -> bool:
+        """Return True: with flow mode off, a room gets a track in WAV or MP3 as a file."""
+        return True
+
+    @property
+    def default_playback_method(self) -> PlaybackMethod:
+        """Return the continuous stream, the playback method that plays gapless on Raumfeld."""
+        # The zone renderer has no SetNextAVTransportURI, so a stream per queue item tears the
+        # transport down at every track boundary: a short gap. One continuous stream, relayed
+        # by the host to every room in the zone, is gapless - in groups too. With each item as
+        # its own stream there is a gap between tracks, but the Raumfeld app then shows each
+        # track's own elapsed time and duration.
+        return PlaybackMethod.CONTINUOUS
+
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality level to use when the user picked none."""
+        # The base default is the highest level the player offers, which is uncompressed
+        # audio. Raumfeld plays the queue as one continuous flow stream by default (see
+        # default_playback_method), so a WAV stream carries its format only in the single
+        # header at the very start of the whole queue. A room joining a running zone hooks
+        # into the host's relay mid-stream, never sees that header, and plays the headerless
+        # PCM as noise - and does not recover until the flow restarts. With flow mode off the
+        # damage is limited (each track is its own file with its own header, so a joiner
+        # recovers at the next track), but flow is the default. FLAC frames are
+        # self-describing, so a joiner locks on cleanly regardless - hence lossless
+        # compressed, not uncompressed.
+        return PlaybackQuality.LOSSLESS_COMPRESSED
 
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return the player-specific config entries (sample-rate / bit-depth options)."""
@@ -444,6 +485,18 @@ class RaumfeldPlayer(PlayerProtocol):
         if model is None or model == self._attr_device_info.model:
             return
         self._attr_device_info.model = model
+        self.update_state()
+
+    def set_speaker_count(self, speakers: int) -> None:
+        """
+        Follow the speakers of the room: a room of several is one multi-channel player.
+
+        :param speakers: The number of speakers the host lists in the room now.
+        """
+        player_type = room_player_type(speakers)
+        if player_type == (self._attr_type, self._attr_channel_layout):
+            return
+        self._attr_type, self._attr_channel_layout = player_type
         self.update_state()
 
     async def set_renderer(self, renderer_uuid: str | None, renderer_ip: str | None) -> None:
@@ -529,10 +582,10 @@ class RaumfeldPlayer(PlayerProtocol):
         return self._queue_is_source() and self._attr_playback_state == PlaybackState.PLAYING
 
     @property
-    def supported_sample_rates(self) -> list[tuple[int, int]] | None:
-        """Return the rates a group this room leads plays, or ``None`` for its own setting."""
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the formats of a group this room leads, or those its own setting narrows."""
         if not self.leads_group:
-            return None
+            return super().playable_formats
         # The host relays the leader's stream to every room of the zone as it is, without
         # converting it for a room that cannot play it (measured), so a group plays only
         # the rates each of its rooms plays.
@@ -540,7 +593,14 @@ class RaumfeldPlayer(PlayerProtocol):
         for pid in self._attr_group_members[1:]:
             if isinstance(member := self.provider.get_protocol(pid), RaumfeldPlayer):
                 rates &= set(member._configured_sample_rates())
-        return sorted(rates) or [(44100, 16)]
+        return playable_formats_for(
+            (ContentType.WAV, ContentType.FLAC, ContentType.MP3), sorted(rates) or [(44100, 16)]
+        )
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True for a room that leads a group, which plays the rates of all its rooms."""
+        return self.leads_group
 
     async def power(self, powered: bool) -> None:
         """Send POWER command: wake the room, or switch it off (manual standby)."""
@@ -599,6 +659,11 @@ class RaumfeldPlayer(PlayerProtocol):
             # Spotify Connect plays on the room's own renderer, outside any zone
             await self._external_command("Stop")
         elif (zone := self._active_zone()) is not None:
+            if self.raumfeld.zone_location(zone) is None:
+                # the rooms of the zone changed a moment ago (a group dissolved, say): the
+                # host publishes the zone's renderer again a few seconds after that
+                await self._wait_for_zone([self.room], addressable=True)
+                zone = self._active_zone() or zone
             if self._presented_external() is not None:
                 # MA may replay this source later (after an announcement, say), when the
                 # zone has something else loaded
@@ -688,8 +753,9 @@ class RaumfeldPlayer(PlayerProtocol):
 
         In flow mode (the default) this is the whole queue as one continuous stream and MA
         advances the queue inside it, so this runs on the first play and again whenever MA
-        restarts the flow (a seek, or a sample-rate change). With flow mode off it is one
-        queue item, and the provider starts the next one itself when this one finishes.
+        restarts the flow (a seek, for example). With flow mode off it is one
+        queue item. Queued on the player, the provider starts the next one itself when this
+        one finishes; track by track, the queue does.
         """
         self._drop_ended_external()
         if media.uri.startswith(EXTERNAL_URI_SCHEME):
@@ -711,7 +777,8 @@ class RaumfeldPlayer(PlayerProtocol):
             self.update_state()
             return
         self._mark_play_started()
-        # a new item supersedes the queued next one; MA enqueues the next after it again
+        # a new item supersedes the queued next one; queued on the player, MA enqueues the
+        # next after it again
         self._clear_next()
         self._clear_external()
         self._advance_armed = not self.flow_mode
@@ -723,7 +790,9 @@ class RaumfeldPlayer(PlayerProtocol):
             else self.get_supported_sample_rates()
         )
         url = await self.mass.streams.resolve_stream_url(self.protocol_id, media)
-        didl_metadata = create_didl_metadata(media, url)
+        didl_metadata = create_didl_metadata(
+            media, url, self.mass.streams.stream_url_serves_as_file(url)
+        )
         self._flow_url = url if self._is_queue_flow(url) else None
         self._announced_item_id = None
         self._announced_index = None
@@ -800,6 +869,12 @@ class RaumfeldPlayer(PlayerProtocol):
         # poll() / the end watch when the current track finishes
         self._next_media = media
 
+    def on_file_requested_again(self) -> None:
+        """Read the room's state back after its zone resumed or seeked by itself."""
+        # the zone sends no event for its position, which would leave the old one on
+        # display until the next regular poll
+        self.state_event()
+
     async def volume_set(self, volume_level: int) -> None:
         """Send VOLUME_SET command (Raumfeld volume is 0-100, same as MA)."""
         if (location := self.raumfeld.room_renderer_location(self.room)) is None:
@@ -852,7 +927,7 @@ class RaumfeldPlayer(PlayerProtocol):
         self.state_event()
 
     def state_event(self) -> None:
-        """Read the room's state soon, after an event or the host reported a change."""
+        """Read the room's state soon, after a sign that it changed."""
         self.mass.call_later(
             EVENT_POLL_DELAY, self._start_event_poll, task_id=self._event_poll_timer_id
         )
@@ -911,12 +986,14 @@ class RaumfeldPlayer(PlayerProtocol):
                     # not one that is in standby
                     if self._attr_playback_state == PlaybackState.PLAYING:
                         await self._wake_rooms(add_rooms)
-                for pid in player_ids_to_remove or []:
-                    # only a room in this leader's zone is this leader's to take out
-                    if (room := self._protocol_id_to_room(pid)) is not None and room in (
-                        self._active_zone() or [self.room]
-                    ):
-                        await self.raumfeld.drop_room(room)
+                # only a room in this leader's zone is this leader's to take out
+                zone = self._active_zone() or [self.room]
+                if drop_rooms := [
+                    room
+                    for pid in player_ids_to_remove or []
+                    if (room := self._protocol_id_to_room(pid)) is not None and room in zone
+                ]:
+                    await self._drop_rooms_from_zone(drop_rooms)
             except HOST_ERRORS as err:
                 raise PlayerCommandFailed(
                     f"Failed to change Raumfeld group for {self.room}: {err!r}"
@@ -1029,6 +1106,7 @@ class RaumfeldPlayer(PlayerProtocol):
                 id=SOURCE_LINE_IN,
                 name="Line-in",
                 passive=False,
+                is_input=True,
                 can_play_pause=False,
                 can_next_previous=False,
                 can_seek=False,
@@ -1178,9 +1256,11 @@ class RaumfeldPlayer(PlayerProtocol):
                 self._near_end = _near_track_end(position)
 
         # With flow mode off each item is its own stream and nothing advances the queue on
-        # the device, so start the next item here - from the end watch, which catches the
-        # stop within a fraction of a second, or this poll as the fallback. (With flow mode
-        # on, MA advances the queue inside the flow and none of this is armed.)
+        # the device. Queued on the player, start the next item here - from the end watch,
+        # which catches the stop within a fraction of a second, or this poll as the
+        # fallback. Track by track nothing is queued: the queue starts the next item once
+        # the room reports the stop. (With flow mode on, MA advances the queue inside the
+        # flow and none of this is armed.)
         if self._advance_armed:
             if playing:
                 self._schedule_end_watch(position)
@@ -1188,8 +1268,8 @@ class RaumfeldPlayer(PlayerProtocol):
                 self._maybe_advance(playing, ended)
 
         # poll fast right after a play command so MA sees playback actually start, and in
-        # the final seconds of a track when this room advances the queue itself; a relaxed
-        # rate while it plays on, the slow rate when idle
+        # the final seconds of a track played as its own stream, so its end is seen at once;
+        # a relaxed rate while it plays on, the slow rate when idle
         recently_started = (time.time() - self._play_started_at) < STARTUP_POLL_WINDOW
         evented = (
             self._rendering_events
@@ -2137,7 +2217,9 @@ class RaumfeldPlayer(PlayerProtocol):
                 zone,
                 "BendAVTransportURI",
                 CurrentURI=url,
-                CurrentURIMetaData=create_didl_metadata(media, url),
+                CurrentURIMetaData=create_didl_metadata(
+                    media, url, self.mass.streams.stream_url_serves_as_file(url)
+                ),
             )
         except PlayerCommandFailed as err:
             self.logger.debug("Could not announce %s to %s: %s", media.title, self.room, err)
@@ -2576,6 +2658,23 @@ class RaumfeldPlayer(PlayerProtocol):
             raise PlayerCommandFailed(
                 f"The Raumfeld host did not add {', '.join(missing)} to the zone of {self.room}"
             )
+
+    async def _drop_rooms_from_zone(self, rooms: list[str]) -> None:
+        """Take the given rooms out of this leader's zone, waiting until the host lists them out."""
+        for room in rooms:
+            await self.raumfeld.drop_room(room)
+        # the host's drop call does not wait either: a command right after it (the queue handed
+        # to a room just taken out, say) would still find the old zone, and fail on it
+        started = time.time()
+        while (zone := self._active_zone()) is not None and (
+            remaining := [room for room in rooms if room in zone]
+        ):
+            if time.time() - started >= ZONE_WAIT_TIMEOUT:
+                raise PlayerCommandFailed(
+                    f"The Raumfeld host did not take {', '.join(remaining)} out of the zone of "
+                    f"{self.room}"
+                )
+            await asyncio.sleep(ZONE_WAIT_INTERVAL)
 
     async def _create_zone(self, rooms: list[str]) -> None:
         """

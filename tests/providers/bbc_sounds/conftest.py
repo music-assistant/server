@@ -10,6 +10,7 @@ import pytest
 from auntie_sounds.client import SoundsClient
 from auntie_sounds.content import ContentService
 from auntie_sounds.models import Menu, MenuItem
+from auntie_sounds.personal import PersonalService
 from auntie_sounds.playback import PlaybackService
 from auntie_sounds.schedule import ScheduleService
 from auntie_sounds.stations import StationService
@@ -26,6 +27,7 @@ def client() -> SoundsClient:
     client = AsyncMock(spec=SoundsClient)
     # the services are only created by SoundsClient.start(), so the spec doesn't have them
     client.content = AsyncMock(spec=ContentService)
+    client.personal = AsyncMock(spec=PersonalService)
     client.playback = AsyncMock(spec=PlaybackService)
     client.stations = AsyncMock(spec=StationService)
     client.schedules = AsyncMock(spec=ScheduleService)
@@ -79,6 +81,9 @@ def cache_tasks(provider: BBCSoundsProvider) -> list[asyncio.Future[Any]]:
 
     provider.mass.cache.get_with_freshness = AsyncMock(  # type: ignore[method-assign]
         side_effect=_cache_get
+    )
+    provider.mass.cache.get = AsyncMock(  # type: ignore[method-assign]
+        side_effect=lambda key, **_kwargs: store.get(key)
     )
     provider.mass.cache.set = AsyncMock(side_effect=_cache_set)  # type: ignore[method-assign]
     provider.mass.create_task = Mock(side_effect=_create_task)  # type: ignore[method-assign]

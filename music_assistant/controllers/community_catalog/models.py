@@ -93,10 +93,10 @@ class IndexProvider(DataClassDictMixin):
 
 @dataclass
 class CatalogIndex(DataClassDictMixin):
-    """The index of the community catalog for one server line."""
+    """The index of the community catalog for one channel."""
 
     schema: int
-    server_line: str
+    channel: str
     generated: str
     providers: dict[str, IndexProvider] = field(default_factory=dict)
 
@@ -149,6 +149,8 @@ class CommunityProvider(DataClassDictMixin):
     state: CommunityProviderState
     installed_version: str | None = None
     latest_version: str | None = None
+    # the version an update installs, whatever the state
+    update_version: str | None = None
     # the version that becomes active at the next start of the server
     pending_version: str | None = None
     # a version this server went back from; installed again only when the admin asks for it

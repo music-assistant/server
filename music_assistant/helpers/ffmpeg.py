@@ -7,7 +7,7 @@ import logging
 import re
 import time
 from collections import deque
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import suppress
 from copy import copy
 from dataclasses import dataclass
@@ -35,6 +35,20 @@ CACHE_ATTR_FFMPEG_VERSION: Final[str] = "ffmpeg_version"
 DEFAULT_MP3_BIT_RATE: Final[int] = 320
 # Maximum seconds to spend detecting the format of a source before it is decoded.
 AUDIO_PROBE_TIMEOUT: Final[int] = 5
+# A quoted name (taken whole, spaces and all) or a plain word of an ffmpeg log line
+_LOG_WORD_PATTERN: Final = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"|[^\s'\"]+")
+# Options whose value can hold a secret, with the placeholder logged in its place
+_MASKED_OPTION_PLACEHOLDERS: Final[dict[str, str]] = {
+    "-decryption_key": "<KEY>",
+    "-headers": "<HEADERS>",
+}
+# The key in ffmpeg's debug level echo of the -decryption_key option
+_DECRYPTION_KEY_ECHO_PATTERN: Final = re.compile(
+    r"(Reading option '-decryption_key' .* with argument ')[^'\n]*"
+)
+# The value of a credential header in the headers that ffmpeg logs at its debug level. A
+# provider that sends another credential header adds its name here.
+_CREDENTIAL_HEADER_PATTERN: Final = re.compile(r"\b(authorization|cookie):[^\n]*", re.IGNORECASE)
 
 # FFmpeg's mono->stereo rematrix spreads a source at 1/sqrt(2) per channel; this factor
 # restores its original level. _get_channel_conform_filter avoids the same loss on the
@@ -112,6 +126,7 @@ class FFMpeg(AsyncProcess):
         loglevel: str = "info",
         pass_fds: tuple[int, ...] = (),
         verify_ssl: bool = True,
+        log_line_handler: Callable[[str], bool] | None = None,
     ) -> None:
         """Initialize AsyncProcess."""
         ffmpeg_args = get_ffmpeg_args(
@@ -129,6 +144,8 @@ class FFMpeg(AsyncProcess):
         self.input_format = input_format
         self.collect_log_history = collect_log_history
         self.log_history: deque[str] = deque(maxlen=100)
+        # takes the log lines it returns True for: those are neither kept nor logged
+        self._log_line_handler = log_line_handler
         self.concat_error = False  # switch to True if concat demuxer fails on MultiPartFiles
         self._uses_concat_demuxer = "concat" in (extra_input_args or [])
         # Audio format details for the input and output stream as detected from ffmpeg's
@@ -137,9 +154,11 @@ class FFMpeg(AsyncProcess):
         # values; output_stream_info is informational (useful for logging / future UI use).
         self.input_stream_info: FFMpegStreamInfo | None = None
         self.output_stream_info: FFMpegStreamInfo | None = None
-        # Source duration in (whole) seconds as detected from the ffmpeg input log line,
+        # Source duration in seconds as detected from the ffmpeg input log line,
         # or None if not yet parsed / not reported (e.g. live radio streams).
-        self.parsed_duration: int | None = None
+        self.parsed_duration: float | None = None
+        # ffmpeg only guessed the duration from the bitrate, as it does without a header
+        self.duration_estimated = False
         self._stdin_feeder_task: asyncio.Task[None] | None = None
         self._stdin_feeder_exception: Exception | None = None
         self._stderr_reader_task: asyncio.Task[None] | None = None
@@ -175,17 +194,10 @@ class FFMpeg(AsyncProcess):
         await super().start()
         if self.proc:
             self.logger = LOGGER.getChild(str(self.proc.pid))
-        clean_args = []
-        for arg in self._args[1:]:
-            if arg.startswith("http"):
-                clean_args.append("<URL>")
-            elif "/" in arg and "." in arg:
-                clean_args.append("<FILE>")
-            elif arg.startswith("data:application/"):
-                clean_args.append("<DATA>")
-            else:
-                clean_args.append(arg)
-        args_str = " ".join(clean_args)
+        args_str = " ".join(
+            _MASKED_OPTION_PLACEHOLDERS.get(option) or _mask_source(arg)
+            for option, arg in pairwise(self._args)
+        )
         self.logger.log(VERBOSE_LOG_LEVEL, "started with args: %s", args_str)
         self._stderr_reader_task = asyncio.create_task(self._log_reader_task())
         if isinstance(self.audio_input, AsyncGenerator):
@@ -208,14 +220,16 @@ class FFMpeg(AsyncProcess):
         decode_errors = 0
         decode_errors_reported = False
         async for line in self.iter_stderr():
+            if self._log_line_handler is not None and self._log_line_handler(line):
+                continue
             if self.collect_log_history:
                 self.log_history.append(line)
             # ffmpeg logging can be quite verbose, so we only log critical errors
             # unless verbose logging is enabled
             if "critical" in line:
-                self.logger.error(line)
+                self.logger.error(mask_ffmpeg_log(line))
             elif self.logger.isEnabledFor(VERBOSE_LOG_LEVEL):
-                self.logger.log(VERBOSE_LOG_LEVEL, line)
+                self.logger.log(VERBOSE_LOG_LEVEL, mask_ffmpeg_log(line))
 
             if "Invalid data found when processing input" in line:
                 decode_errors += 1
@@ -233,7 +247,7 @@ class FFMpeg(AsyncProcess):
 
             # Log reconnection events for radio streams
             if "Opening" in line or "Reconnect" in line or "reconnect" in line:
-                self.logger.debug("FFmpeg: %s", line)
+                self.logger.debug("FFmpeg: %s", mask_ffmpeg_log(line))
 
             if self._uses_concat_demuxer and "Error during demuxing" in line:
                 # this can occur if using the concat demuxer for multipart files
@@ -263,6 +277,8 @@ class FFMpeg(AsyncProcess):
 
             # Source duration is reported separately from the stream info. Useful when
             # the provider didn't supply one (some podcast feeds report total_time=0).
+            if "Estimating duration from bitrate" in line:
+                self.duration_estimated = True
             if self.parsed_duration is None:
                 duration = parse_ffmpeg_duration(line)
                 if duration is not None:
@@ -307,9 +323,9 @@ class FFMpeg(AsyncProcess):
             status = "aborted with error"
             raise
         finally:
-            LOGGER.log(
+            self.logger.log(
                 VERBOSE_LOG_LEVEL,
-                "fill_buffer_task: %s (%s chunks received) in in %.2fs",
+                "Reading audio data from source %s (%s chunks received) in %.2fs",
                 status,
                 chunk_count,
                 time.time() - start,
@@ -335,8 +351,9 @@ class FFMpeg(AsyncProcess):
     def _is_expected_task_error(self, err: BaseException) -> bool:
         """Return whether a helper task error is an expected outcome rather than a failure."""
         # a provider with no free source-stream slot is a normal outcome of a
-        # speculative prefetch: the caller retries once the current stream releases it
-        return _is_stream_limit_error(err)
+        # speculative prefetch: the caller retries once the current stream releases it;
+        # a live source that refuses the consumer is logged by the streams controller
+        return _is_expected_source_error(err)
 
 
 def parse_ffmpeg_stream_info(line: str) -> FFMpegStreamInfo | None:
@@ -478,19 +495,33 @@ async def probe_audio_stream(
     return _parse_ffprobe_stream_info(stdout)
 
 
-def parse_ffmpeg_duration(line: str) -> int | None:
+def parse_ffmpeg_duration(line: str) -> float | None:
     """
     Extract the source duration in seconds from an ffmpeg 'Duration: ...' log line.
 
     :param line: A single ffmpeg stderr log line.
-    :returns: Duration in whole seconds, or None if the line does not contain
+    :returns: Duration in seconds, or None if the line does not contain
         a parseable duration (e.g. 'Duration: N/A' on live streams).
     """
     match = _FFMPEG_DURATION_RE.search(line)
     if not match:
         return None
     hours, minutes, seconds = match.groups()
-    return int(hours) * 3600 + int(minutes) * 60 + int(float(seconds))
+    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+
+def mask_ffmpeg_log(text: str) -> str:
+    """
+    Return ffmpeg log output with its sources and the secrets it echoes masked.
+
+    Masked are urls, file paths, data uris, the decryption key and the values of Cookie and
+    Authorization headers.
+
+    :param text: One or more lines that ffmpeg logged.
+    """
+    text = _DECRYPTION_KEY_ECHO_PATTERN.sub(r"\1<KEY>", text)
+    text = _CREDENTIAL_HEADER_PATTERN.sub(r"\1: <SECRET>", text)
+    return _LOG_WORD_PATTERN.sub(_mask_log_word, text)
 
 
 async def get_ffmpeg_stream(
@@ -507,12 +538,33 @@ async def get_ffmpeg_stream(
     """
     Get the ffmpeg audio stream as async generator.
 
-    Takes care of resampling and/or recoding if needed,
-    according to player preferences.
+    Takes care of resampling and/or recoding if needed.
 
+    :param audio_input: The audio to process: a generator of chunks, or a path or URL ffmpeg
+        opens itself.
+    :param input_format: The format of the input audio.
+    :param output_format: The format to output the audio in.
+    :param filter_params: The ffmpeg filters to apply to the audio.
+    :param chunk_size: Read the output in chunks of exactly this many bytes (the last one may
+        be shorter); when omitted, as ffmpeg delivers it.
+    :param extra_input_args: Extra ffmpeg arguments for the input.
+    :param extra_output_args: Extra ffmpeg arguments for the output.
     :param pass_fds: Descriptors ffmpeg needs to open its input(s).
     :param verify_ssl: Whether the certificate of an https source must be verified.
+    :raises ProviderStreamLimitError: When the source had no free stream slot.
+    :raises AudioSourceRefusedError: When the live source refused the consumer.
+    :raises AudioError: When ffmpeg exits uncleanly or feeding it the input audio fails.
     """
+    wave_header = b""
+    if output_format.content_type == ContentType.WAV:
+        # ffmpeg writes a WAVE_FORMAT_EXTENSIBLE header above 16 bit or 48 kHz, which not
+        # every player accepts (a Sonos reports a corrupt file), so the plain header is
+        # written here and ffmpeg only delivers the samples that follow it
+        from .audio import create_streaming_wave_header  # noqa: PLC0415
+
+        wave_header = create_streaming_wave_header(output_format)
+        output_format = copy(output_format)
+        output_format.content_type = ContentType.from_bit_depth(output_format.bit_depth)
     async with FFMpeg(
         audio_input=audio_input,
         input_format=input_format,
@@ -527,19 +579,25 @@ async def get_ffmpeg_stream(
         # read final chunks from stdout
         iterator = ffmpeg_proc.iter_chunked(chunk_size) if chunk_size else ffmpeg_proc.iter_any()
         async for chunk in iterator:
+            if wave_header:
+                # sent with the first audio, so a stream without audio stays empty
+                yield wave_header + chunk
+                wave_header = b""
+                continue
             yield chunk
         # reap the process before trusting returncode: a stream aborted mid-decode (e.g.
         # excessive decode errors) closes stdout early, which ends the loop above before
         # the OS process has actually exited, leaving returncode as None if checked directly
         with suppress(TimeoutError):
             await ffmpeg_proc.wait_with_timeout(5)
+    # a failed input goes first: ffmpeg exits non-zero on a compressed input that broke off
+    if feeder_exception := ffmpeg_proc.stdin_feeder_exception:
+        _raise_feeder_error(feeder_exception)
     if ffmpeg_proc.returncode not in (None, 0) or ffmpeg_proc.concat_error:
         # unclean exit of ffmpeg - raise error with log tail
         log_lines = -20 if ffmpeg_proc.concat_error else -5
-        log_tail = "\n" + "\n".join(list(ffmpeg_proc.log_history)[log_lines:])
+        log_tail = "\n" + mask_ffmpeg_log("\n".join(list(ffmpeg_proc.log_history)[log_lines:]))
         raise AudioError(log_tail)
-    if feeder_exception := ffmpeg_proc.stdin_feeder_exception:
-        _raise_feeder_error(feeder_exception)
 
 
 async def get_ffmpeg_overlay_stream(
@@ -586,35 +644,29 @@ async def get_ffmpeg_overlay_stream(
         # the OS process has actually exited, leaving returncode as None if checked directly
         with suppress(TimeoutError):
             await ffmpeg_proc.wait_with_timeout(5)
-    if ffmpeg_proc.returncode not in (None, 0):
-        # unclean exit of ffmpeg - raise error with log tail
-        log_tail = "\n" + "\n".join(list(ffmpeg_proc.log_history)[-5:])
-        raise AudioError(log_tail)
     if feeder_exception := ffmpeg_proc.stdin_feeder_exception:
         _raise_feeder_error(feeder_exception)
+    if ffmpeg_proc.returncode not in (None, 0):
+        # unclean exit of ffmpeg - raise error with log tail
+        log_tail = "\n" + mask_ffmpeg_log("\n".join(list(ffmpeg_proc.log_history)[-5:]))
+        raise AudioError(log_tail)
 
 
 def get_ffmpeg_resample_filter(
     input_format: AudioFormat,
     output_format: AudioFormat,
-    filter_params: Sequence[str | ComplexFilter],
 ) -> str | None:
     """
     Return the resampling and dithering filter required for a format conversion.
 
     :param input_format: Format entering FFmpeg.
     :param output_format: Requested FFmpeg output format.
-    :param filter_params: Filters that run before resampling.
     """
     if input_format.sample_rate == output_format.sample_rate and not (
         input_format.bit_depth > 16 and output_format.bit_depth == 16
     ):
         return None
-    libsoxr_support = get_global_cache_value(CACHE_ATTR_LIBSOXR_PRESENT)
-    # loudnorm and libsoxr cannot be combined due to https://trac.ffmpeg.org/ticket/11323
-    if libsoxr_support and not any(
-        "loudnorm" in value for value in filter_params if isinstance(value, str)
-    ):
+    if get_global_cache_value(CACHE_ATTR_LIBSOXR_PRESENT):
         resample_filter = "aresample=resampler=soxr:precision=30"
     else:
         resample_filter = "aresample=resampler=swr"
@@ -625,7 +677,7 @@ def get_ffmpeg_resample_filter(
     return resample_filter
 
 
-def get_ffmpeg_args(
+def get_ffmpeg_args(  # noqa: PLR0915
     input_format: AudioFormat,
     output_format: AudioFormat,
     filter_params: Sequence[str | ComplexFilter],
@@ -685,10 +737,7 @@ def get_ffmpeg_args(
                 # that would trigger Range-less restarts from byte 0. MA-initiated seeks
                 # still work via -ss decode-and-discard.
                 input_args += ["-seekable", "0"]
-            if "-ss" in input_args and {
-                input_format.content_type,
-                input_format.codec_type,
-            } & {ContentType.MP3, ContentType.MPEG}:
+            if seeks_by_byte_offset(input_path, input_format, extra_input_args):
                 # without a Xing TOC ffmpeg parses every frame up to the target; fastseek
                 # jumps there by byte offset via a Range request instead
                 add_input_fflag(input_args, "+fastseek")
@@ -711,7 +760,6 @@ def get_ffmpeg_args(
         input_args += ["-i", input_path]
 
     # collect output args
-    # anything below that moves the encoded size needs OUTPUT_ENCODING_REVISION bumped too
     output_args = get_ffmpeg_channel_args(output_format)
     if output_path.upper() == "NULL":
         # devnull stream: nothing is encoded here, so there is no channel count to declare
@@ -770,6 +818,26 @@ def get_ffmpeg_args(
             "-frame_size",
             "4096",
         ]
+    elif (
+        output_format.content_type == ContentType.MP4
+        and output_format.codec_type == ContentType.FLAC
+    ):
+        # FLAC in fragmented MP4, which the segments of an HLS stream are cut from. The caller
+        # gives the frame size and the length of a fragment
+        output_args += [
+            "-c:a",
+            "flac",
+            "-sample_fmt",
+            "s32" if output_format.bit_depth > 16 else "s16",
+            "-ar",
+            str(output_format.sample_rate),
+            "-compression_level",
+            "0",
+            "-f",
+            "mp4",
+            "-movflags",
+            "+frag_keyframe+empty_moov+default_base_moof",
+        ]
     else:
         raise RuntimeError("Invalid/unsupported output format specified")
 
@@ -782,11 +850,7 @@ def get_ffmpeg_args(
     if channel_filter := _get_channel_conform_filter(input_format.channels, output_format.channels):
         filter_params = [channel_filter, *filter_params]
 
-    if resample_filter := get_ffmpeg_resample_filter(
-        input_format,
-        output_format,
-        filter_params,
-    ):
+    if resample_filter := get_ffmpeg_resample_filter(input_format, output_format):
         filter_params.append(resample_filter)
 
     # a complex fragment brings its own inputs, which must follow the main input
@@ -809,6 +873,30 @@ def get_ffmpeg_channel_args(audio_format: AudioFormat) -> list[str]:
     if layout := _get_channel_layout_name(audio_format.channels):
         args += ["-channel_layout", layout]
     return args
+
+
+def seeks_by_byte_offset(
+    input_path: str, input_format: AudioFormat, extra_input_args: Sequence[str]
+) -> bool:
+    """
+    Return whether ffmpeg jumps to a seek position by byte offset.
+
+    :param input_path: The path ffmpeg reads from, or "-" for stdin.
+    :param input_format: The format of the input.
+    :param extra_input_args: The input args of the launch, including the seek.
+    """
+    if "-ss" not in extra_input_args:
+        return False
+    if any("+fastseek" in arg for arg in extra_input_args):
+        return True
+    return (
+        "-f" not in extra_input_args
+        and input_path.startswith("http")
+        and bool(
+            {input_format.content_type, input_format.codec_type}
+            & {ContentType.MP3, ContentType.MPEG}
+        )
+    )
 
 
 def add_input_fflag(input_args: list[str], flag: str) -> None:
@@ -1056,21 +1144,23 @@ def _raise_feeder_error(feeder_exception: Exception) -> NoReturn:
 
     :param feeder_exception: The exception raised by the FFmpeg stdin feeder.
     :raises ProviderStreamLimitError: When the source had no free stream slot.
+    :raises AudioSourceRefusedError: When the live source refused the consumer.
     :raises AudioError: For any other feeder failure, caused by the feeder exception.
     """
-    # keep the capacity error's type so callers can tell a busy source apart
-    if _is_stream_limit_error(feeder_exception):
+    # keep the type of a busy or refusing source's error so callers can tell it apart
+    if _is_expected_source_error(feeder_exception):
         raise feeder_exception
     raise AudioError("Error while feeding audio to FFmpeg") from feeder_exception
 
 
-def _is_stream_limit_error(err: BaseException) -> bool:
-    """Return whether the error means a provider had no free source-stream slot."""
-    # deferred import: the provider models pull the controller graph in at
+def _is_expected_source_error(err: BaseException) -> bool:
+    """Return whether the error means a source had no free stream slot or refused the consumer."""
+    # deferred imports: the provider models pull the controller graph in at
     # import time, which this low-level helper must stay clear of
+    from music_assistant.models.media_capabilities import AudioSourceRefusedError  # noqa: PLC0415
     from music_assistant.models.music_provider import ProviderStreamLimitError  # noqa: PLC0415
 
-    return isinstance(err, ProviderStreamLimitError)
+    return isinstance(err, ProviderStreamLimitError | AudioSourceRefusedError)
 
 
 def _parse_ffprobe_stream_info(output: bytes) -> FFMpegStreamInfo | None:
@@ -1097,6 +1187,26 @@ def _parse_ffprobe_stream_info(output: bytes) -> FFMpegStreamInfo | None:
     elif codec.is_lossless():
         info.bit_depth = _SAMPLE_FMT_BIT_DEPTH.get(stream.get("sample_fmt", ""))
     return info
+
+
+def _mask_source(word: str) -> str:
+    """Return a placeholder for a url, file path or data uri, any other word unchanged."""
+    # a path with a query is the url of an http request, which ffmpeg logs at its debug level
+    if word.startswith("http") or (word.startswith("/") and "?" in word):
+        return "<URL>"
+    if "/" in word and "." in word:
+        return "<FILE>"
+    if word.startswith("data:application/"):
+        return "<DATA>"
+    return word
+
+
+def _mask_log_word(match: re.Match[str]) -> str:
+    """Return a word or quoted name of an ffmpeg log line, masked if it is a source."""
+    word = match.group()
+    if word[0] in "'\"":
+        return f"{word[0]}{_mask_source(word[1:-1])}{word[0]}"
+    return _mask_source(word)
 
 
 def _sets_user_agent(input_args: Sequence[str]) -> bool:

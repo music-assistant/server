@@ -24,6 +24,7 @@ from music_assistant_models.errors import InsufficientPermissions
 from music_assistant_models.player import PlayerMedia
 from music_assistant_models.player_queue import PlayerQueue
 
+from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.helpers import handle_play_action
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.players import PlayerController
@@ -40,7 +41,6 @@ if TYPE_CHECKING:
     from collections.abc import Coroutine
 
     from music_assistant import MusicAssistant
-    from music_assistant.controllers.player_queues import PlayerQueuesController
     from music_assistant.models.player import Player
 
 
@@ -470,6 +470,9 @@ class TestFinalActiveGroupNewModel:
         group, member = self._group_of(controller, powered=None, protocol_class=_SessionedGroup)
 
         assert member.active_group == group.player_id
+        assert group.own_protocol is not None
+        assert group.own_protocol.counts_in(member.player_id)
+        assert not group.own_protocol.counts_in("other")
 
 
 class _LockingGroup(MockProtocol):
@@ -556,6 +559,8 @@ class _PlayingQueues:
 
     def _drop_pending_step(self, queue_id: str) -> None:
         """Hold no step to drop."""
+
+    _show_play_action = PlayerQueuesController._show_play_action
 
 
 @handle_play_action
@@ -901,11 +906,11 @@ class TestGroupAndMemberLockOrder:
         assert "playback_member" not in lock_keys
 
     @pytest.mark.parametrize("command", ["play", "resume", "resume-with-media"])
-    async def test_a_command_that_waits_for_an_announcement_needs_access_to_the_group(
+    async def test_a_command_during_an_announcement_cannot_control_an_inaccessible_group(
         self, mock_mass: MagicMock, command: str
     ) -> None:
         """
-        A play or resume that waits for the member's announcement is refused on the group.
+        Play is discarded; a resume waiting for the announcement is refused on the group.
 
         The announcement takes the member out of its group and joins it back under the
         member's lock, so the command finds the group only once it holds that lock.
@@ -952,16 +957,21 @@ class TestGroupAndMemberLockOrder:
             # the member plays the clip on its own, so the command passes its first check
             assert member.active_group != "g1"
             task = asyncio.create_task(commands[command]())
-            for _ in range(20):
-                await asyncio.sleep(0)
-            assert not task.done()
+            if command == "play":
+                await asyncio.wait_for(task, timeout=1)
+            else:
+                for _ in range(20):
+                    await asyncio.sleep(0)
+                assert not task.done()
             finish.set()
             async with asyncio.timeout(5):
                 await announcement
-                with pytest.raises(
-                    InsufficientPermissions, match=r"limited does not have access to player Group$"
-                ):
-                    await task
+                if command != "play":
+                    with pytest.raises(
+                        InsufficientPermissions,
+                        match=r"limited does not have access to player Group$",
+                    ):
+                        await task
 
         assert member.active_group == "g1"
         device_calls["g1_group", "play_media"].assert_not_awaited()
@@ -977,6 +987,8 @@ class TestPlayerBaseIsActiveSession:
         provider = MockProvider("test", instance_id="test", mass=mock_mass)
         _, protocol = attach_mock(provider, "p1", "P1")
         assert protocol.is_active_session is False
+        protocol._attr_group_members = ["p1", "p2"]
+        assert not protocol.counts_in("p2")
 
 
 def _attach(provider: MockProvider, player_id: str, name: str, **kwargs: Any) -> MockProtocol:
@@ -1244,7 +1256,7 @@ class TestAdHocLeadershipTransfer:
         leader_protocol.set_members.assert_awaited_once_with(
             player_ids_to_add=None, player_ids_to_remove=[_device("visualizer")]
         )
-        queue_stop.assert_awaited_once_with("leader")
+        queue_stop.assert_awaited_once_with("leader", pause=False)
         controller._handle_cmd_stop.assert_not_awaited()
 
     async def test_handle_set_members_dissolves_leader_when_idle(
@@ -1271,7 +1283,7 @@ class TestAdHocLeadershipTransfer:
         controller._transfer_ad_hoc_leadership.assert_not_awaited()
         # an idle queue is where leftovers hide: its session and item buffers outlive
         # the playback that already ended, so the dissolve tears them down too
-        queue_stop.assert_awaited_once_with("leader")
+        queue_stop.assert_awaited_once_with("leader", pause=False)
         controller._handle_cmd_stop.assert_not_awaited()
 
     async def test_transfer_stops_nothing_on_the_way_out(self, mock_mass: MagicMock) -> None:
@@ -1337,7 +1349,7 @@ class TestDissolvedLeaderEndsTheQueue:
 
         await controller._handle_set_members(leader, player_ids_to_remove=["leader"])
 
-        queue_stop.assert_awaited_once_with("leader")
+        queue_stop.assert_awaited_once_with("leader", pause=False)
         # the queue stop issues the device stop itself
         device_stop.assert_not_awaited()
 

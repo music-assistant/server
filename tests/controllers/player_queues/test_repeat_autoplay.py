@@ -73,10 +73,10 @@ def _episode(
     )
 
 
-def _queue_item(media_item: Any) -> Any:
+def _queue_item(media_item: Any, userid: str | None = None) -> Any:
     """Build a queue item stand-in for the given media item."""
     return SimpleNamespace(
-        media_item=media_item, media_type=media_item.media_type, name=media_item.name
+        media_item=media_item, media_type=media_item.media_type, name=media_item.name, userid=userid
     )
 
 
@@ -249,8 +249,9 @@ async def test_set_autoplay_allows_disabling_but_rejects_enabling_while_repeat_l
     assert queue_data.autoplay_override is False
     assert queue_data.queue.autoplay_enabled is False
 
-    with pytest.raises(InvalidCommand):
+    with pytest.raises(InvalidCommand) as error:
         PlayerQueuesController.set_autoplay(queues, "q1", True)
+    assert error.value.translation_key == "autoplay_needs_repeat_off"
 
     with pytest.raises(InvalidCommand):
         PlayerQueuesController.set_dont_stop_the_music(queues, "q1", True)
@@ -352,9 +353,11 @@ async def test_repeat_still_rejects_dynamic_queues(repeat_mode: RepeatMode) -> N
     queue_data = _queue_data(is_dynamic=True)
     queues._queue_data["q1"] = queue_data
 
-    with pytest.raises(InvalidCommand):
+    with pytest.raises(InvalidCommand) as error:
         await PlayerQueuesController.set_repeat(queues, "q1", repeat_mode)
 
+    assert error.value.translation_key == "dynamic_queue_order_fixed"
+    assert error.value.translation_args == ["Queue"]
     queues.signal_update.assert_not_called()
     queues.mass.cancel_timer.assert_not_called()
     queues.mass.call_later.assert_not_called()
@@ -380,11 +383,15 @@ async def test_autoplay_dispatch_rechecks_lock_after_user_context_restore_for_mu
 
 
 async def test_autoplay_dispatch_rechecks_lock_after_user_context_restore_for_series() -> None:
-    """A repeat lock acquired during auth restore prevents a series refill from dispatching."""
+    """
+    A repeat lock acquired during auth restore prevents a series refill from dispatching.
+
+    The series refill restores the user of the episode it follows, not the queue owner.
+    """
     queue = SimpleNamespace(queue_id="q1", display_name="Queue", autoplay_enabled=True)
     podcast = _podcast()
-    last_item = _queue_item(_episode("ep1", 1, podcast))
-    loader = _loader(queue, last_item, userid="u1")
+    last_item = _queue_item(_episode("ep1", 1, podcast), userid="u1")
+    loader = _loader(queue, last_item, userid="owner")
 
     async def _disable_autoplay(*_args: Any, **_kwargs: Any) -> Any:
         queue.autoplay_enabled = False

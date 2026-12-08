@@ -248,8 +248,15 @@ async def _join(run: _GroupRun, join: Join, *, new_content: bool) -> None:  # no
             player_ids_to_add=list(native.add) or None,
             player_ids_to_remove=list(native.remove) or None,
         )
+        rules = run.read()
+        run.clear_outputs(rules.leaving_outputs(native.remove))
     if join.stop_after:
         await players._stop_player_or_its_queue(run.player(target_id))
+    if not join.add:
+        # a leader that stopped while grouped kept its output for the group it may have lost
+        rules = run.read()
+        if rules.holds_idle_output(rules.held_player(target_id)):
+            run.clear_outputs([target_id])
 
 
 async def _regroup(run: _GroupRun, regroup: Regroup) -> None:
@@ -466,7 +473,7 @@ class _GroupRun:
             return
         try:
             await call
-        except Exception:
+        except Exception:  # noqa: BLE001 - provider code, the step decides how a failure counts
             self.players.logger.warning(step.message, *step.args)
             self.left_out = step.failure == Failure.LEAVE_OUT
 
@@ -507,7 +514,12 @@ class _GroupRun:
         except asyncio.CancelledError:
             raise
         except Exception as err:
-            raise PlayerUnavailableError(step.message) from err
+            raise PlayerUnavailableError(
+                step.message,
+                translation_key=step.translation_key,
+                translation_owner=self.players.translation_owner,
+                translation_args=list(step.translation_args),
+            ) from err
 
 
 def _lists(add: tuple[str, ...] | None, remove: tuple[str, ...] | None) -> dict[str, Any]:
@@ -550,7 +562,7 @@ def _player_view(players: _PlayerControllerBase, player: Player) -> PlayerView:
         group_members=tuple(state.group_members),
         static_group_members=tuple(state.static_group_members),
         can_group_with=frozenset(state.can_group_with),
-        playback_owner=players._resolve_playback_owner(player).player_id,
+        playback_owner=players.get_playback_owner(player).player_id,
         own_protocol=own.protocol_id if own is not None else None,
         audio_protocols=tuple(protocol.protocol_id for protocol in player.audio_protocols),
         outputs=tuple(_output_view(player, output) for output in player.output_protocols),

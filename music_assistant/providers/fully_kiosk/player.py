@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
 
 from aiohttp import ClientError, ClientSession, Fingerprint
@@ -14,6 +14,7 @@ from fullykiosk.exceptions import FullyKioskError
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import (
     ConfigEntryType,
+    ContentType,
     IdentifierType,
     PlaybackState,
     PlayerFeature,
@@ -21,14 +22,14 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import PlayerCommandFailed
 
 from music_assistant.constants import (
-    CONF_ENTRY_OUTPUT_CODEC_DEFAULT_AAC,
     CONF_PASSWORD,
     CONF_SSL_FINGERPRINT,
     CONF_USE_SSL,
     CONF_VERIFY_SSL,
+    PlaybackQuality,
 )
 from music_assistant.models.player import DeviceInfo, PlayerMedia
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 from music_assistant.models.setup_flow import SetupFlowError
 
 if TYPE_CHECKING:
@@ -100,9 +101,19 @@ class FullyKioskPlayer(PlayerProtocol):
         return not self._attr_needs_setup
 
     @property
-    def requires_flow_mode(self) -> bool:
-        """Return if the player requires flow mode."""
-        return True
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs the player plays, WAV, FLAC and AAC."""
+        # Fully Kiosk aborts a long lived MP3 stream after roughly 8m45s and re-requests
+        # the url, so radio and long queues never play through. AAC is not affected.
+        return [
+            replace(fmt, codec=ContentType.AAC) if fmt.codec == ContentType.MP3 else fmt
+            for fmt in super().playable_formats
+        ]
+
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality level to use when the user picked none."""
+        return PlaybackQuality.COMPRESSED
 
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return all (provider/player specific) Config Entries for the given player (if any)."""
@@ -125,9 +136,6 @@ class FullyKioskPlayer(PlayerProtocol):
                 required=False,
                 advanced=True,
             ),
-            # Fully Kiosk aborts a long lived MP3 stream after roughly 8m45s and re-requests
-            # the url, so radio and long queues never play through. AAC is not affected.
-            CONF_ENTRY_OUTPUT_CODEC_DEFAULT_AAC,
         ]
 
     async def on_config_updated(self) -> None:

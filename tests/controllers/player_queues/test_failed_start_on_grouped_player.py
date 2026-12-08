@@ -47,6 +47,7 @@ from music_assistant.controllers.player_queues.media_resolver import ResolvedIte
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.helpers.provider_access import PlaybackSources
 from music_assistant.models.music_provider import (
     MusicProvider,
     ProviderStreamHeldError,
@@ -183,7 +184,7 @@ class _Setup:
     def owner_of(self, player_id: str) -> str:
         """Return the id of the player that owns the given player's playback."""
         player = self.players._players[player_id]
-        return self.players._resolve_playback_owner(player).player_id
+        return self.players.get_playback_owner(player).player_id
 
     def refresh(self) -> None:
         """Derive every player's state again, the owner first."""
@@ -221,7 +222,11 @@ class _Setup:
         data.queue.current_index = 0
         data.queue.current_item = item
         self.holder_buffer = await AudioBuffer.get_buffer(
-            self.mass, item.streamdetails, wait_ready=True, source_wait_timeout=0
+            self.mass,
+            item.streamdetails,
+            wait_ready=True,
+            source_wait_timeout=0,
+            on_created=functools.partial(self.queues.register_audio_buffer, item),
         )
         assert not self.provider.has_available_stream_slot
 
@@ -303,10 +308,8 @@ class _Setup:
         audio = StreamsAudio(self.mass)
         audio.get_stream_details = AsyncMock(side_effect=self._stream_details)  # type: ignore[method-assign]
         audio._get_media_stream = self._source  # type: ignore[method-assign]
-        audio._get_mapping_providers = Mock(return_value=[self.provider])  # type: ignore[method-assign]
-        audio._has_alternative_match_providers = Mock(return_value=False)  # type: ignore[method-assign]
-        audio.get_stream_providers = Mock(return_value=[self.provider])  # type: ignore[method-assign]
-        audio.has_alternative_match_providers = Mock(return_value=False)  # type: ignore[method-assign]
+        audio._source_selection.get_stream_providers = Mock(return_value=[self.provider])  # type: ignore[method-assign]
+        audio._source_selection.has_alternative_match_providers = Mock(return_value=False)  # type: ignore[method-assign]
         return audio
 
     def _queue_controller(self) -> Any:
@@ -375,8 +378,12 @@ class _Setup:
 def _no_playback_sources() -> Any:
     """Leave out the active playback sources a real server would report."""
     with (
-        patch.object(audio_mod, "playback_sources", AsyncMock(return_value=(None, []))),
-        patch.object(feeder_mod, "visible_playback_sources", Mock(return_value=None)),
+        patch.object(
+            audio_mod, "playback_sources", AsyncMock(return_value=PlaybackSources(None, []))
+        ),
+        patch.object(
+            feeder_mod, "playback_sources_for", Mock(return_value=PlaybackSources(None, []))
+        ),
     ):
         yield
 

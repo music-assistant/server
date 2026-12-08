@@ -35,6 +35,7 @@ from tests.common import (
     MockProtocol,
     MockProvider,
     attach_mock,
+    hold_loop_clock,
     mock_player_mass,
     use_real_create_task,
 )
@@ -196,6 +197,30 @@ async def test_the_renderer_is_served_the_finished_clip(harness: Harness) -> Non
 
 
 @pytest.mark.asyncio
+async def test_a_renderer_that_hangs_up_ends_its_stream(harness: Harness) -> None:
+    """A renderer that drops the connection mid-clip ends its stream without an error."""
+    served: list[list[bytes]] = []
+
+    async def _pull(_player_id: str, url: str, **_kwargs: Any) -> None:
+        request, writer = _stream_request(_session_id(url))
+        # the header goes out, and the renderer is gone at the first audio
+        writer.write.side_effect = [None, ConnectionResetError("Cannot write to closing transport")]
+        await harness.manager.serve_stream(request)
+        served.append(_written(writer))
+
+    harness.mass.players.play_announcement = AsyncMock(side_effect=_pull)
+
+    ws = await _start_speaking(harness.client)
+    assert await _reply(ws) == "started"
+    await ws.send_bytes(b"\x01\x02")
+    await ws.send_bytes(b"\x03\x04")
+    await ws.send_str('{"type": "stop"}')
+    assert await _reply(ws) == "finished"
+
+    assert served == [[create_streaming_wave_header(LIVE_FORMAT), b"\x01\x02"]]
+
+
+@pytest.mark.asyncio
 async def test_the_session_lives_as_long_as_the_announcement(harness: Harness) -> None:
     """The audio stays available for as long as the player is playing it."""
     blocked = _block_announcement(harness)
@@ -335,6 +360,7 @@ async def test_a_client_that_goes_silent_ends_its_own_clip(
 ) -> None:
     """Silence ends the clip on its own, so a client that stops sending is not left open."""
     monkeypatch.setattr(live_announcements, "IDLE_TIMEOUT", 0.05)
+    _hold_the_clock_until_audio_arrives(monkeypatch)
 
     ws = await _start_speaking(harness.client)
     assert await _reply(ws) == "started"
@@ -352,6 +378,7 @@ async def test_a_clip_that_keeps_going_is_cut_off(
     # with the idle timeout out of reach, only the wall clock bound can end this clip
     monkeypatch.setattr(live_announcements, "MAX_SESSION_SECONDS", 0.1)
     monkeypatch.setattr(live_announcements, "IDLE_TIMEOUT", 30)
+    _hold_the_clock_until_audio_arrives(monkeypatch)
 
     ws = await _start_speaking(harness.client)
     assert await _reply(ws) == "started"
@@ -727,6 +754,21 @@ def _serve_the_clip_when_announced(harness: Harness) -> list[list[bytes]]:
 
     harness.mass.players.play_announcement = AsyncMock(side_effect=_pull)
     return served
+
+
+def _hold_the_clock_until_audio_arrives(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hold the event loop's clock still until the first audio has reached the clip."""
+    arrived = False
+    write = LiveAnnouncementSession.write
+
+    async def _write(session: LiveAnnouncementSession, chunk: bytes) -> None:
+        nonlocal arrived
+        await write(session, chunk)
+        arrived = True
+
+    monkeypatch.setattr(LiveAnnouncementSession, "write", _write)
+    # a session arms its bounds before its audio arrives: a stall could end the clip without it
+    hold_loop_clock(monkeypatch, until=lambda: arrived)
 
 
 async def _wait(event: asyncio.Event) -> None:

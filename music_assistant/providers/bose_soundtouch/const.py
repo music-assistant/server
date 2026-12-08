@@ -17,12 +17,18 @@ CONF_APP_KEY = "app_key"
 UPNP_PORT = 8091
 UPNP_CONTROL_ENDPOINT = "AVTransport/Control"
 
+# seconds after a forwarded remote skip in which INVALID_SOURCE is not a stop
+SKIP_SETTLE_TIME = 5
+
 # physical favorite/preset buttons available on the SoundTouch speakers.
 PRESET_IDS = range(1, 7)
 
 # now_playing "source" value reported while the speaker is in standby.
 SOURCE_STANDBY = "STANDBY"
 SOURCE_INVALID = "INVALID_SOURCE"
+
+# sources that are inputs of the speaker: AUX and the product's own (TV, HDMI)
+INPUT_SOURCES = ("AUX", "PRODUCT")
 
 # strings for overwriting a preset
 ACTION_OVERWRITE_PRESET_1 = "action_overwrite_preset_1"

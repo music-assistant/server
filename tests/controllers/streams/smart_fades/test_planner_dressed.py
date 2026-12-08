@@ -38,8 +38,7 @@ from music_assistant.controllers.streams.smart_fades.planner.selection import (
 )
 from music_assistant.controllers.streams.smart_fades.vocal import VocalMask
 from music_assistant.models.audio_analysis import AudioAnalysisData
-
-from .conftest import disable_dressed_transitions
+from tests.controllers.streams.smart_fades.planner_rig import disable_dressed_transitions
 
 LOGGER = logging.getLogger(__name__)
 DURATION = 240.0

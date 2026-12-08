@@ -30,6 +30,7 @@ async def test_start_and_stop_server(mass: MusicAssistant) -> None:
     domains = frozenset(p.domain for p in mass.get_provider_manifests())
     core_providers = frozenset(
         (
+            "ai",
             "builtin",
             "cache",
             "discovery",
@@ -84,6 +85,13 @@ async def test_server_info_reports_official_build(mass: MusicAssistant) -> None:
     mass.build_info = {"version": "2.11.0"}
 
     assert mass.get_server_info().unsupported_install is False
+
+
+async def test_server_info_reports_unsupported_cpu(mass: MusicAssistant) -> None:
+    """Test that a CPU lacking x86-64-v2 is reported to clients."""
+    mass.unsupported_cpu = True
+
+    assert mass.get_server_info().unsupported_cpu is True
 
 
 async def test_events(mass: MusicAssistant) -> None:

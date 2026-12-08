@@ -64,6 +64,7 @@ def _provider(
     """
     with patch.object(MusicbrainzProvider, "__init__", lambda *_a, **_kw: None):
         provider = MusicbrainzProvider.__new__(MusicbrainzProvider)
+    provider.mass = _mass_without_proxy()
 
     async def _answer(endpoint: str, **_kwargs: Any) -> Any:
         return release_group_response if endpoint == "release-group" else response
@@ -74,6 +75,13 @@ def _provider(
     api_client.get_url_data = AsyncMock(side_effect=partial(_url_lookup_via, get_data))
     provider._api_client = api_client
     return provider, get_data
+
+
+def _mass_without_proxy() -> MagicMock:
+    """Return a MusicAssistant mock whose provider proxy is switched off, as it is by default."""
+    mass = MagicMock()
+    mass.provider_proxy.active = False
+    return mass
 
 
 def _recordings(*first_release_dates: str | None) -> dict[str, Any]:
@@ -948,6 +956,7 @@ def _routed_provider(routes: dict[str, Any]) -> tuple[MusicbrainzProvider, Async
     """
     with patch.object(MusicbrainzProvider, "__init__", lambda *_a, **_kw: None):
         provider = MusicbrainzProvider.__new__(MusicbrainzProvider)
+    provider.mass = _mass_without_proxy()
     provider.logger = MagicMock()
 
     async def _answer(endpoint: str, **kwargs: Any) -> Any:
@@ -2091,6 +2100,59 @@ async def test_identify_artist_tells_a_name_search_apart() -> None:
     assert (searched.artist.id, searched.by_name) == (RADIOHEAD_MBID, True)
 
 
+def _linked_artist_provider(artist_lookup: dict[str, Any]) -> MusicbrainzProvider:
+    """Return a provider whose Spotify artist link MusicBrainz relates to the given artist."""
+    provider, _ = _routed_provider(
+        {
+            SPOTIFY_ARTIST_URL: _url_lookup("artist", artist_lookup["id"]),
+            f"artist/{artist_lookup['id']}": artist_lookup,
+        }
+    )
+    return provider
+
+
+async def test_identify_artist_logs_when_a_link_names_another_artist() -> None:
+    """A link MusicBrainz relates to an artist of another name is still used, and logged."""
+    provider = _linked_artist_provider(_artist_lookup("faces-mbid", "Faces"))
+    artist = _artist_item(
+        "Georgia Satellites", mappings={_mapping("spotify", "4Z8W4fKeB5YxbusRsdQVPb")}
+    )
+
+    identified = await provider.identify_artist(artist, [], [])
+
+    assert identified is not None
+    assert identified.artist.id == "faces-mbid"
+    provider.logger.info.assert_called_once()  # type: ignore[attr-defined]
+    args = provider.logger.info.call_args.args  # type: ignore[attr-defined]
+    assert {SPOTIFY_ARTIST_URL, "Faces", "Georgia Satellites"} <= set(args)
+
+
+@pytest.mark.parametrize(
+    ("mb_name", "aliases", "name"),
+    [
+        ("The Georgia Satellites", [], "Georgia Satellites"),
+        ("Georgia Satellites", [], "The Georgia Satellites"),
+        ("Beyoncé", [], "Beyonce"),
+        ("宇多田ヒカル", ["Hikaru Utada"], "Hikaru Utada"),
+    ],
+)
+async def test_identify_artist_accepts_a_link_by_another_form_of_the_name(
+    mb_name: str, aliases: list[str], name: str
+) -> None:
+    """A leading 'The', accents or a name MusicBrainz knows as an alias are not logged."""
+    artist_lookup = _artist_lookup("artist-mbid", mb_name)
+    artist_lookup["aliases"] = [
+        {"name": alias, "sort-name": alias, "type": "Artist name"} for alias in aliases
+    ]
+    provider = _linked_artist_provider(artist_lookup)
+    artist = _artist_item(name, mappings={_mapping("spotify", "4Z8W4fKeB5YxbusRsdQVPb")})
+
+    identified = await provider.identify_artist(artist, [], [])
+
+    assert identified is not None
+    provider.logger.info.assert_not_called()  # type: ignore[attr-defined]
+
+
 def test_reverse_lookup_urls_take_one_canonical_url_per_provider_first() -> None:
     """A provider's first mapping is looked up canonically; its other mappings come after."""
     artist = _artist_item(
@@ -2228,8 +2290,9 @@ async def test_resolve_artist_spends_a_bounded_number_of_requests_per_leg() -> N
         f"isrc/{ISRC}",
         f"isrc/{ISRC}",
         f"isrc/{ISRC}",
-        # the name search tries a strict and a loose query per track
-        *["recording?query"] * 6,
+        "recording?query",
+        "recording?query",
+        "recording?query",
     ]
 
 
@@ -2422,6 +2485,7 @@ def _browsing_provider(pages: dict[str, Any]) -> tuple[MusicbrainzProvider, Magi
     """Return a MusicbrainzProvider and its mock API client, answering a browse per offset."""
     with patch.object(MusicbrainzProvider, "__init__", lambda *_a, **_kw: None):
         provider = MusicbrainzProvider.__new__(MusicbrainzProvider)
+    provider.mass = _mass_without_proxy()
     provider.logger = MagicMock()
 
     async def _answer(_endpoint: str, **kwargs: Any) -> Any:

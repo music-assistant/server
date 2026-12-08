@@ -22,7 +22,7 @@ import asyncio
 import builtins
 import time
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, TypeVar, final, overload
 
 from music_assistant_models.config_entries import ConfigValueType
@@ -33,11 +33,11 @@ from music_assistant_models.constants import (
     PLAYER_CONTROL_NONE,
 )
 from music_assistant_models.enums import (
+    ChannelLayout,
     PlaybackState,
     PlayerFeature,
     PlayerType,
     ProtocolRole,
-    ProviderFeature,
     SleepTimerMode,
 )
 from music_assistant_models.player import (
@@ -52,6 +52,8 @@ from music_assistant_models.unique_list import UniqueList
 from propcache import under_cached_property as cached_property
 
 from music_assistant.constants import (
+    ATTR_ANNOUNCEMENT_HELD_QUEUE,
+    ATTR_DEVICE_PLAYBACK_STATE,
     ATTR_FAKE_MUTE,
     ATTR_FAKE_POWER,
     ATTR_FAKE_VOLUME,
@@ -83,11 +85,11 @@ from music_assistant.models.player_state import (
     QueueSnapshot,
     StateInputs,
     derive_player_state,
+    queue_item_media,
     reconcile_position_anchor,
     resolve_media_queue,
     resolve_synced_to,
 )
-from music_assistant.models.plugin import PluginProvider
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -97,8 +99,12 @@ if TYPE_CHECKING:
     from music_assistant_models.media_items import AudioSource, MediaItemPalette
     from music_assistant_models.player import PlayerOption, PlayerSoundMode
     from music_assistant_models.player_control import PlayerControl
+    from music_assistant_models.player_queue import PlayerQueue
+    from music_assistant_models.queue_item import QueueItem
+    from music_assistant_models.streamdetails import StreamMetadata
 
     from music_assistant import MusicAssistant
+    from music_assistant.controllers.players.audio_sources import AudioSourceSession
 
 # TypeVar for config value type inference
 _ConfigValueT = TypeVar("_ConfigValueT", bound=ConfigValueType)
@@ -268,6 +274,7 @@ def _state_fingerprint(state: PlayerState) -> dict[str, Any]:
         "player_id": state.player_id,
         "provider": state.provider,
         "type": state.type,
+        "channel_layout": state.channel_layout,
         "name": state.name,
         "available": state.available,
         "playback_state": state.playback_state,
@@ -444,6 +451,7 @@ def _protocol_inputs(protocol: PlayerProtocol, probe_synced_to: bool) -> tuple[A
     device_info = protocol.device_info
     return (
         protocol.type,
+        protocol.channel_layout,
         protocol.private,
         protocol.available,
         protocol.enabled,
@@ -582,6 +590,8 @@ class Player:
         # the ids of all protocols that belong to the player, attached or not
         self._protocol_ids: set[str] = set()
         self._active_output_protocol: str | None = None
+        # the active output protocol last set, which stays after the player went idle
+        self._last_output_protocol: str | None = None
         self._extra_data: dict[str, Any] = {}
         self._active_mass_source: str | None = None
         # when a player that went idle forgets its active mass source (monotonic)
@@ -594,6 +604,9 @@ class Player:
         # when (monotonic) Music Assistant issued a power off the player has not reported yet
         self._power_off_issued_at: float | None = None
         self._stop_called: bool = False
+        self._fake_paused: bool = False
+        # playback started since: the fake pause ends once the player plays
+        self._fake_pause_ending: bool = False
         self._external_pause_since: float | None = None
         self._ended_external_source: str | None = None
         self._foreign_protocol_id: str | None = None
@@ -630,6 +643,7 @@ class Player:
         # after applying any config overrides and other transformations,
         # such as the display name and player controls.
         # the state is updated when calling 'update_state' and is what is sent over the API.
+        self._device_playback_state = PlaybackState.IDLE
         self._state = PlayerState(
             player_id=player_id,
             provider=self.provider_id,
@@ -880,6 +894,11 @@ class Player:
         return self._state.protocols
 
     @property
+    def channel_layout(self) -> ChannelLayout | None:
+        """Return how the speakers of a multi-channel player are laid out, None if not known."""
+        return self._state.channel_layout
+
+    @property
     def corrected_elapsed_time(self) -> float | None:
         """Return the elapsed time of the current media as of now."""
         return self._state.corrected_elapsed_time
@@ -888,6 +907,17 @@ class Player:
     def current_item_id(self) -> str | None:
         """Return the id of the queue item the player has loaded, else the uri of its media."""
         return self._state.current_item_id
+
+    @property
+    def device_playback_state(self) -> PlaybackState:
+        """
+        Return the playback state the device itself reports.
+
+        It differs from the published playback state only while an announcement holds
+        the queue, which keeps the player published as playing across the stops of the
+        device that the announcement needs.
+        """
+        return self._device_playback_state
 
     @property
     def config(self) -> PlayerConfig:
@@ -954,6 +984,18 @@ class Player:
         """
         return self._own_protocol or (self._audio_protocols[0] if self._audio_protocols else None)
 
+    def queue_item_media(self, queue: PlayerQueue, queue_item: QueueItem) -> PlayerMedia:
+        """
+        Return the media this player shows while it plays the given queue item.
+
+        :param queue: The queue the item belongs to.
+        :param queue_item: The queue item to describe.
+        """
+        media = queue_item_media(queue, queue_item, *self._shown_item_details(queue_item))
+        if media.image_url and media.image_url == self._current_palette_url:
+            media.palette = self._current_palette
+        return media
+
     def get_role(self, protocol_id: str) -> ProtocolRole | None:
         """
         Return the role a protocol is attached to the player in, None when it is not attached.
@@ -968,7 +1010,12 @@ class Player:
         own = self._own_protocol
         player_type = own.type if own is not None else self._config.player_type
         # a player is never a protocol, whatever one of its protocols reports
-        return PlayerType.PLAYER if player_type == PlayerType.PROTOCOL else player_type
+        if player_type == PlayerType.PROTOCOL:
+            return PlayerType.PLAYER
+        # a stereo pair is a multi-channel player
+        if player_type == PlayerType.STEREO_PAIR:
+            return PlayerType.MULTI_CHANNEL
+        return player_type
 
     @property
     def provider_id(self) -> str:
@@ -1126,6 +1173,8 @@ class Player:
         self.mass.cancel_task(f"clear_active_protocol_{self.player_id}")
         if self._own_protocol is not None and protocol_id == self._own_protocol.protocol_id:
             protocol_id = "native"  # Normalize to "native" for the native protocol
+        if protocol_id:
+            self._last_output_protocol = protocol_id
         if self._active_output_protocol == protocol_id:
             return  # No change
         if protocol_id:
@@ -1227,6 +1276,17 @@ class Player:
             return protocol
         return self._own_protocol
 
+    @property
+    def last_output_protocol(self) -> PlayerProtocol | None:
+        """
+        Return the protocol that rendered the audio of the player the last time it played.
+
+        Kept until the server restarts or the protocol is detached; None while unknown.
+        """
+        if self._last_output_protocol is None:
+            return None
+        return self.get_output_protocol(self._last_output_protocol)
+
     @overload
     def get_config_value(
         self, key: str, default: _ConfigValueT, *, return_type: builtins.type[_ConfigValueT] = ...
@@ -1263,53 +1323,6 @@ class Player:
             specified type matches the actual config value type.
         """
         return self._config.get_value(key, default)
-
-    @overload
-    def get_output_config_value(
-        self, key: str, default: _ConfigValueT, *, return_type: builtins.type[_ConfigValueT] = ...
-    ) -> _ConfigValueT: ...
-
-    @overload
-    def get_output_config_value(
-        self, key: str, default: ConfigValueType = ..., *, return_type: builtins.type[_ConfigValueT]
-    ) -> _ConfigValueT: ...
-
-    @overload
-    def get_output_config_value(
-        self, key: str, default: ConfigValueType = ..., *, return_type: None = ...
-    ) -> ConfigValueType: ...
-
-    def get_output_config_value(
-        self,
-        key: str,
-        default: ConfigValueType = None,
-        *,
-        return_type: builtins.type[_ConfigValueT | ConfigValueType] | None = None,
-    ) -> _ConfigValueT | ConfigValueType:
-        """
-        Return a config value resolved on the protocol that renders the audio output.
-
-        Audio/output related settings (output codec, fixed content length, output channels,
-        sample rates) live on the protocol that actually renders the audio: the
-        active audio protocol when outputting via one, otherwise the player's own
-        protocol. The output protocol's value (or its provider's entry default) takes
-        precedence; the value of the own protocol is the fallback for keys the output
-        protocol has no entry for.
-
-        :param key: The config key to retrieve.
-        :param default: Value to return when the key is not present in any config.
-        :param return_type: Optional type hint for type inference (e.g., str, int, bool).
-            Note: This parameter is used purely for static type checking and does not
-            perform runtime type validation. Callers are responsible for ensuring the
-            specified type matches the actual config value type.
-        """
-        output_protocol = self.resolve_output_protocol()
-        if output_protocol is not None and key in output_protocol.config.values:
-            return output_protocol.config.get_value(key, default)
-        own = self._own_protocol
-        if own is not None and own is not output_protocol:
-            return own.config.get_value(key, default)
-        return default
 
     def mark_state_dirty(self) -> None:
         """
@@ -1383,11 +1396,23 @@ class Player:
         prev_state = self._state
         self._track_held_volume()
         self._state, effects = derive_player_state(self._collect_state_inputs(reachable))
+        self._device_playback_state = self._state.playback_state
+        if (
+            self.extra_data.get(ATTR_ANNOUNCEMENT_HELD_QUEUE) is not None
+            and self._device_playback_state != PlaybackState.PLAYING
+            and self._state.available
+        ):
+            # the queue plays on after the announcement, so the player does not leave playing
+            # for the stops the announcement needs, unless the device itself went away
+            self._state = replace(self._state, playback_state=PlaybackState.PLAYING)
         self._foreign_protocol_id = effects.foreign_protocol_id
         if effects.clear_active_output:
             self.logger.info("Clearing active output protocol on %s", self.name)
             self._active_output_protocol = None
         # track stop called state
+        if effects.fake_pause_ended:
+            self._fake_paused = self._fake_pause_ending = False
+            self._stop_called = False
         if effects.left_idle:
             self._stop_called = False
             self._active_mass_source_expires_at = None
@@ -1546,13 +1571,14 @@ class Player:
         self._probe_synced_to.pop(protocol_id, None)
         if forget:
             self._protocol_ids.discard(protocol_id)
-        if self._active_output_protocol == protocol_id or (
-            self._active_output_protocol == "native"
-            and self._own_protocol is not None
-            and self._own_protocol.protocol_id == protocol_id
-        ):
-            self._active_output_protocol = None
         own = self._own_protocol
+        removed_ids = {protocol_id}
+        if own is not None and own.protocol_id == protocol_id:
+            removed_ids.add("native")
+        if self._active_output_protocol in removed_ids:
+            self._active_output_protocol = None
+        if self._last_output_protocol in removed_ids:
+            self._last_output_protocol = None
         if own is not None and own.protocol_id == protocol_id:
             if own.external_pause_idle_timeout is not None:
                 self.mass.cancel_timer(f"external_pause_{self.player_id}")
@@ -1648,6 +1674,44 @@ class Player:
         self.mass.cancel_timer(f"set_mass_source_{self.player_id}")
         self._active_mass_source_expires_at = None
         self._active_mass_source = value
+        self.update_state()
+
+    @property
+    def fake_paused(self) -> bool:
+        """Return whether the player shows as paused while its output is idle."""
+        return self._fake_paused
+
+    def set_fake_paused(self, value: bool) -> None:
+        """
+        Set whether the player shows as paused while its output is idle.
+
+        May only be called by the PlayerController.
+
+        :param value: Whether to show the idle player as paused.
+        """
+        self._fake_pause_ending = False
+        if self._fake_paused != value:
+            self._fake_paused = value
+            self.update_state()
+            # a group that reads its state from its leader shows the same state until the
+            # leader, which shows the pause of the group, is updated as well
+            for member_id in self.group_members:
+                if member_id != self.player_id:
+                    self.mass.players.trigger_player_update(member_id)
+
+    @property
+    def fake_pause_ending(self) -> bool:
+        """Return whether playback started since the player was shown as paused."""
+        return self._fake_pause_ending
+
+    def end_fake_pause(self) -> None:
+        """
+        End the fake pause of the player as playback starts.
+
+        May only be called by the PlayerController. A player that is shown as paused goes on to
+        playing once it reports that, never through idle.
+        """
+        self._fake_pause_ending = self._fake_paused
         self.update_state()
 
     def set_sleep_timer(self, mode: SleepTimerMode | None, expires_at: float | None) -> None:
@@ -2199,9 +2263,10 @@ class Player:
         """
         Resolve the control a volume or mute command goes to right now.
 
-        Without a selection in the config that is the protocol rendering the audio,
-        else the native protocol while it can be reached, else any available protocol
-        with the feature.
+        Without a selection in the config that is the native protocol while it can be
+        reached, else the active output, else any available protocol with the feature.
+        With "follow protocol" selected, the active output comes first while it plays or is
+        paused.
 
         :param feature: The feature the control has to support.
         :param conf_key: Config key holding the control selection.
@@ -2217,6 +2282,10 @@ class Player:
                 return protocol.protocol_id
             if _control := self.mass.players.get_player_control(str(conf)):
                 return _control.id
+        if not conf and self._own_controls(feature):
+            # without a selection the own protocol keeps the control, also while another
+            # output renders
+            return PLAYER_CONTROL_NATIVE
         # handle auto-select logic if not explicitly set in config
         active_protocol = self._active_output_protocol
         if (
@@ -2225,6 +2294,12 @@ class Player:
             and (protocol := self._protocols.get(active_protocol))
             and protocol.available_for_playback
             and feature in protocol.supported_features
+            # an output that plays nothing gives way to the own protocol: some protocols
+            # (airplay, sendspin) only take the command while they stream
+            and (
+                protocol.playback_state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
+                or not self._own_controls(feature)
+            )
         ):
             # the protocol that renders the audio owns its level
             return protocol.protocol_id
@@ -2281,6 +2356,10 @@ class Player:
                 return protocol.protocol_id
             if _control := self.mass.players.get_player_control(str(conf)):
                 return _control.id
+        if not conf and self._own_controls(feature):
+            # without a selection the own protocol keeps the control, also while another
+            # output renders
+            return PLAYER_CONTROL_NATIVE
         # Availability is not checked - the named output is the one about to render.
         if (
             output_protocol_id != "native"
@@ -2331,6 +2410,8 @@ class Player:
             extra_data.get(ATTR_FAKE_MUTE),
             self._active_output_protocol,
             self._active_mass_source,
+            self._fake_paused,
+            self._fake_pause_ending,
             self._sleep_timer_expires_at,
             self._sleep_timer_mode,
         )
@@ -2350,6 +2431,12 @@ class Player:
                 return True
         return False
 
+    def _device_previous_state(self) -> PlayerState:
+        """Return the state published last, with the playback state the device reported."""
+        if self._state.playback_state == self._device_playback_state:
+            return self._state
+        return replace(self._state, playback_state=self._device_playback_state)
+
     def _diff_state(self, prev_state: PlayerState, reachable: bool) -> dict[str, tuple[Any, Any]]:
         """
         Return the values of the state that changed since the previous calculation.
@@ -2366,6 +2453,7 @@ class Player:
         # not part of the state: whether the device can be reached, which its availability
         # does not tell for a player that is switched off at its power control
         new_fingerprint[ATTR_REACHABLE] = reachable
+        new_fingerprint[ATTR_DEVICE_PLAYBACK_STATE] = self._device_playback_state
         self._state_fingerprint = new_fingerprint
         changed_values: dict[str, tuple[Any, Any]] = {}
         for key in prev_fingerprint.keys() | new_fingerprint.keys():
@@ -2396,6 +2484,7 @@ class Player:
             if own_protocol is not None
             else _absent_protocol_snapshot(self.player_id, self._missing_provider_reason())
         )
+        own.source_list = self._resolve_input_owners(own.source_list)
         peers: dict[str, PeerSnapshot] = {}
         linked, active_protocol, foreign_app = self._collect_protocols(
             peers, probe_synced_to=not own.synced_to
@@ -2412,15 +2501,20 @@ class Player:
         can_group_with: set[str] = set()
         protocol_can_group_with: set[str] = set()
         grouping_locked = own_protocol.grouping_locked if own_protocol else False
+        synced_to = resolve_synced_to(own, linked, peers)
         # a player that is synced or keeps its grouping locked has nothing to group with,
         # which saves looking up all protocols of the providers it can group through
-        if not grouping_locked and resolve_synced_to(own, linked, peers) is None:
+        if not grouping_locked and synced_to is None:
             if own_protocol is not None:
                 can_group_with = self._collect_can_group_with(peers, own_protocol)
             for protocol in self._audio_protocols:
                 protocol_can_group_with |= self._collect_can_group_with(peers, protocol)
         groups = self._collect_groups(peers)
         session = self.mass.players.get_audio_source_session(self.player_id)
+        session_owner = self._shown_source_owner(session)
+        followed_sessions = self._collect_followed_sessions(groups, synced_to)
+        standing_sources = self._collect_standing_sources()
+        input_sources = self._collect_input_sources()
         source_ids = {self._active_mass_source, own.active_source}
         queues = {
             queue_id: QueueSnapshot(queue=queue)
@@ -2436,8 +2530,9 @@ class Player:
             player_id=self.player_id,
             provider=self.provider_id,
             player_type=self.reported_type,
+            channel_layout=own_protocol.channel_layout if own_protocol else None,
             now=time.time(),
-            previous_state=self._state,
+            previous_state=self._device_previous_state(),
             enabled=self._config.enabled,
             name=self._display_name,
             device_name=self._followed_name(),
@@ -2474,6 +2569,8 @@ class Player:
             protocols=self._protocol_infos(),
             active_output_protocol=self._active_output_protocol,
             active_mass_source=self._active_mass_source,
+            fake_paused=self._fake_paused,
+            fake_pause_ending=self._fake_pause_ending,
             sleep_timer_expires_at=self._sleep_timer_expires_at,
             sleep_timer_mode=self._sleep_timer_mode,
             extra_attributes=self._extra_attributes,
@@ -2496,7 +2593,22 @@ class Player:
                 and not (session.stream_metadata and session.stream_metadata.image_url)
                 else None
             ),
-            standing_sources=self._collect_standing_sources(),
+            session_owner_name=session_owner.name if session_owner else None,
+            followed_sessions=followed_sessions,
+            followed_owner_names={
+                holder_id: owner.name
+                for holder_id, x in followed_sessions.items()
+                if (owner := self._shown_source_owner(x))
+            },
+            standing_sources=standing_sources,
+            input_sources=input_sources,
+            source_owner_ids=self._source_owner_ids(
+                [
+                    *standing_sources,
+                    *input_sources,
+                    *([session.source] if session is not None else []),
+                ]
+            ),
         )
         # stream metadata and artwork are only looked up for the queue the player takes its
         # media from
@@ -2585,22 +2697,81 @@ class Player:
                     group_player.player_id,
                     group_protocol.powered if group_protocol else None,
                     group_protocol.is_active_session if group_protocol else False,
+                    group_protocol.counts_in(self.player_id) if group_protocol else False,
                     group_player.state,
                 )
             )
         return tuple(groups)
 
     def _collect_standing_sources(self) -> tuple[AudioSource, ...]:
-        """Collect the audio sources plugins bound to the player or report as its inputs."""
+        """Collect the audio sources providers bound to the player."""
         sources: list[AudioSource] = []
-        for prov in self.mass.get_providers_supporting_feature(ProviderFeature.AUDIO_SOURCE):
-            if not isinstance(prov, PluginProvider):
-                continue
+        for prov in self.mass.players.get_audio_source_providers():
             sources += prov.get_player_audio_sources(self.player_id) or ()
+        return tuple(sources)
+
+    def _collect_input_sources(self) -> tuple[AudioSource, ...]:
+        """Collect the audio sources providers report as inputs of the player's own device."""
+        sources: list[AudioSource] = []
+        for prov in self.mass.players.get_audio_source_providers():
             # a device's own inputs may be reported for one of its protocols
             for device_id in {self.player_id, *self._protocols}:
                 sources += prov.get_player_input_sources(device_id)
         return tuple(sources)
+
+    def _collect_followed_sessions(
+        self, groups: Iterable[GroupSnapshot], synced_to: str | None
+    ) -> dict[str, AudioSourceSession]:
+        """
+        Collect the live audio sources playing on the players the player can follow.
+
+        Every group player counts, as a group can hold the group that holds the player.
+        Returned by the id of the player each plays on.
+
+        :param groups: The group players.
+        :param synced_to: Id of the player it is synced to.
+        """
+        sessions: dict[str, AudioSourceSession] = {}
+        for parent_id in {*(group.player_id for group in groups), synced_to}:
+            if (
+                parent_id
+                and parent_id != self.player_id
+                and (session := self.mass.players.get_audio_source_session(parent_id))
+            ):
+                sessions[parent_id] = session
+        return sessions
+
+    def _source_owner_ids(self, sources: Iterable[AudioSource]) -> dict[str, str]:
+        """Return the ids of the players the given audio sources are shown with, by uri."""
+        players = self.mass.players
+        return {
+            source.uri: owner.player_id
+            for source in sources
+            if source.uri
+            and (owner := players.get_audio_source_shown_owner(source, self.player_id))
+        }
+
+    def _shown_source_owner(self, session: AudioSourceSession | None) -> Player | None:
+        """Return the player the source of a live session is shown with on the player."""
+        if session is None:
+            return None
+        return self.mass.players.get_audio_source_shown_owner(session.source, self.player_id)
+
+    def _resolve_input_owners(self, sources: list[PlayerSource]) -> list[PlayerSource]:
+        """
+        Return the sources of the device, an input of another player naming it by its player id.
+
+        Such an input names its player by the id the provider knows it by. It is left out when
+        that names no player Music Assistant has, such as a disabled one.
+        """
+        players = self.mass.players
+        resolved: list[PlayerSource] = []
+        for source in sources:
+            if source.owner_player_id is None:
+                resolved.append(source)
+            elif owner := players.get_audio_source_owner(source):
+                resolved.append(replace(source, owner_player_id=owner.player_id))
+        return resolved
 
     def _collect_peer(
         self,
@@ -2652,6 +2823,7 @@ class Player:
                 player._reachable,
                 own.grouping_locked if own else False,
                 player.state,
+                fake_paused=player._fake_paused,
             )
         if peer_id != player_id:
             peers[peer_id] = peer
@@ -2710,21 +2882,32 @@ class Player:
 
     def _resolve_artwork(self, snapshot: QueueSnapshot) -> None:
         """Resolve the stream metadata and artwork of the current item of a queue into its snapshot."""
-        if not (current_item := snapshot.queue.current_item):
-            return
+        if current_item := snapshot.queue.current_item:
+            (
+                snapshot.stream_metadata,
+                snapshot.item_image_url,
+                snapshot.media_item_image_url,
+            ) = self._shown_item_details(current_item)
+
+    def _shown_item_details(
+        self, queue_item: QueueItem
+    ) -> tuple[StreamMetadata | None, str | None, str | None]:
+        """Return the stream metadata a queue item shows, and the urls of its images."""
+        item_image_url = media_item_image_url = None
         # a stream that reports metadata shows its own image, or else that of the item
-        stream_metadata = snapshot.stream_metadata = (
-            self.mass.streams.audio_analysis.shown_stream_metadata(current_item.streamdetails)
-            if current_item.streamdetails
+        stream_metadata = (
+            self.mass.streams.audio_analysis.shown_stream_metadata(queue_item.streamdetails)
+            if queue_item.streamdetails
             else None
         )
         # the image format needs to be 512x512 jpeg for maximum compatibility with players
-        if current_item.image and not (stream_metadata and stream_metadata.image_url):
-            snapshot.item_image_url = self.mass.metadata.get_image_url(current_item.image, size=512)
-        if not stream_metadata and current_item.media_item and current_item.media_item.image:
-            snapshot.media_item_image_url = self.mass.metadata.get_image_url(
-                current_item.media_item.image, size=512
+        if queue_item.image and not (stream_metadata and stream_metadata.image_url):
+            item_image_url = self.mass.metadata.get_image_url(queue_item.image, size=512)
+        if not stream_metadata and queue_item.media_item and queue_item.media_item.image:
+            media_item_image_url = self.mass.metadata.get_image_url(
+                queue_item.media_item.image, size=512
             )
+        return stream_metadata, item_image_url, media_item_image_url
 
     def _power_control_state(self) -> bool | None:
         """Return the power state based on the playercontrol which may have been set-up."""

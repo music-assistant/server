@@ -10,6 +10,7 @@ from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.controllers.streams import StreamsController
+from music_assistant.controllers.streams.live_sources import LiveSources
 from tests.common import MockProtocol, MockProvider, attach_mock, mock_player_mass
 
 PCM_FORMAT = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16)
@@ -35,6 +36,7 @@ def _streams(mass: MagicMock) -> StreamsController:
     """Return a streams controller on a mocked server, for the choice of the audio source."""
     streams = StreamsController.__new__(StreamsController)
     streams.mass = mass
+    streams._live_sources = LiveSources(streams)
     return streams
 
 

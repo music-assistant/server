@@ -5,6 +5,7 @@ import os
 import pathlib
 import re
 from copy import deepcopy
+from enum import StrEnum
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from typing import Any, Final, cast
@@ -70,7 +71,7 @@ PLAYLIST_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
 # a new enum value or error code, a change in what an existing field holds, or a command that
 # only the bundled frontend uses: the frontend ships in lockstep with the server and never
 # gates on this.
-API_SCHEMA_VERSION: Final[int] = 117
+API_SCHEMA_VERSION: Final[int] = 132
 
 # MIN_SCHEMA_VERSION is the minimum API schema version that the current server
 # version can work with. Only bump when there are breaking changes to existing
@@ -125,13 +126,24 @@ CONF_ENCRYPTION_KEY: Final[str] = "encryption_key"
 CONF_ENCRYPTION_KEY_MIGRATED: Final[str] = "encryption_key_migrated"
 CONF_APPLE_MUSIC_SYNC_SCHEDULE_MIGRATED: Final[str] = "apple_music_sync_schedule_migrated"
 CONF_EMBY_ALBUM_ARTISTS_HEAL_MIGRATED: Final[str] = "emby_album_artists_heal_migrated"
+CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED: Final[str] = "local_files_album_artist_migrated"
+CONF_LOCAL_FILES_FILE_NAMES_MIGRATED: Final[str] = "local_files_file_names_migrated"
 CONF_RAUMFELD_ICY_BASIC_MIGRATED: Final[str] = "raumfeld_icy_basic_migrated"
 CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED: Final[str] = "airplay_sync_adjust_sign_migrated"
+CONF_SENDSPIN_ONE_OUTPUT_MIGRATED: Final[str] = "sendspin_one_output_migrated"
+CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED: Final[str] = "smart_fades_below_recommended_migrated"
 CONF_EMBY_ALBUM_ARTISTS_HEAL_PENDING: Final[str] = "emby_album_artists_heal_pending"
 CONF_RETIRED_LOCAL_AUDIO_CLEANED: Final[str] = "retired_local_audio_cleaned"
 CONF_PROVIDER_ACCESS_MIGRATED: Final[str] = "provider_access_migrated"
+CONF_AI_DEFAULT_ENGINES_MIGRATED: Final[str] = "ai_default_engines_migrated"
+CONF_CROSSFADE_OVERLAY_PLAYBACK_METHOD_MIGRATED: Final[str] = (
+    "crossfade_overlay_playback_method_migrated"
+)
+CONF_BLUESOUND_PLAYBACK_METHOD_MIGRATED: Final[str] = "bluesound_playback_method_migrated"
 CONF_PLAYER_SPLIT_SESSION_ONLY: Final[str] = "player_split_session_only"
 CONF_PLAYER_SPLIT_TREE: Final[str] = "player_split_tree"
+# the rate correction the timeline clock runs on, as measured on this host
+CONF_TIMELINE_RATE_PPB: Final[str] = "timeline_rate_ppb"
 CONF_STORAGE_FOLDERS: Final[str] = "storage_folders"
 # the registered folders that were a mountpoint when they were registered
 CONF_STORAGE_FOLDER_MOUNTS: Final[str] = "storage_folder_mounts"
@@ -142,6 +154,7 @@ CONF_PROVIDERS: Final[str] = "providers"
 CONF_PLAYERS: Final[str] = "players"
 CONF_PLAYER_PROTOCOLS: Final[str] = "player_protocols"
 CONF_PLAYER_QUEUES: Final[str] = "player_queues"
+CONF_AI: Final[str] = "ai"
 CONF_CORE: Final[str] = "core"
 CONF_PATH: Final[str] = "path"
 CONF_NAME: Final[str] = "name"
@@ -157,9 +170,19 @@ DSP_IRS_DIRNAME: Final[str] = "dsp_irs"
 # impulse response ids are lowercased shortuuids, so plain lowercase alphanumerics;
 # validating against this keeps a caller-supplied id from escaping the storage dir
 DSP_IR_ID_RE: Final = re.compile(r"^[a-z0-9]+$")
+# subdirectory under the storage path holding user-uploaded custom media item images
+CUSTOM_IMAGES_DIRNAME: Final[str] = "custom_images"
 CONF_OUTPUT_CHANNELS: Final[str] = "output_channels"
-CONF_FLOW_MODE: Final[str] = "flow_mode"
-CONF_FLOW_MODE_SAMPLE_RATE: Final[str] = "flow_mode_sample_rate"
+# How a multi-channel player splits the bass between its subwoofer and its main speakers.
+CONF_CROSSOVER_FREQUENCY: Final[str] = "crossover_frequency"
+CONF_SUBWOOFER_LEVEL: Final[str] = "subwoofer_level"
+CONF_SUBWOOFER_OWN_CROSSOVER: Final[str] = "subwoofer_own_crossover"
+CONF_HIGH_PASS_MAIN_SPEAKERS: Final[str] = "high_pass_main_speakers"  # noqa: S105 - config key
+DEFAULT_CROSSOVER_FREQUENCY: Final[int] = 80
+DEFAULT_SUBWOOFER_LEVEL: Final[int] = 0
+DEFAULT_SUBWOOFER_OWN_CROSSOVER: Final[bool] = False
+DEFAULT_HIGH_PASS_MAIN_SPEAKERS: Final[bool] = True
+CONF_PLAYBACK_METHOD: Final[str] = "playback_method"
 CONF_LOG_LEVEL: Final[str] = "log_level"
 CONF_HIDE_GROUP_CHILDS: Final[str] = "hide_group_childs"
 CONF_CROSSFADE_DURATION: Final[str] = "crossfade_duration"
@@ -167,8 +190,6 @@ CONF_BIND_IP: Final[str] = "bind_ip"
 CONF_BIND_PORT: Final[str] = "bind_port"
 CONF_PUBLISH_IP: Final[str] = "publish_ip"
 WILDCARD_BIND_IPS: Final[tuple[str, ...]] = ("0.0.0.0", "::")  # noqa: S104 - the wildcard addresses themselves
-# Port used by the built-in Sendspin server (runs next to, not behind, the webserver)
-SENDSPIN_SERVER_PORT: Final[int] = 8927
 CONF_AUTO_PLAY: Final[str] = "auto_play"
 CONF_IDLE_POWER_OFF: Final[str] = "idle_power_off"
 CONF_POWER_CONTROL_CUTS_POWER: Final[str] = "power_control_cuts_power"
@@ -186,10 +207,13 @@ CONF_ANNOUNCE_VOLUME_MIN: Final[str] = "announce_volume_min"
 CONF_ANNOUNCE_VOLUME_MAX: Final[str] = "announce_volume_max"
 CONF_PRE_ANNOUNCE_CHIME_URL: Final[str] = "pre_announcement_chime_url"
 CONF_ANNOUNCE_TTS_ENGINE: Final[str] = "announce_tts_engine"
+# the default engine of each kind, stored by the AI core module
+CONF_DEFAULT_TEXT_ENGINE: Final[str] = "text_engine"
+CONF_DEFAULT_SPEECH_ENGINE: Final[str] = "speech_engine"
+CONF_DEFAULT_IMAGE_ENGINE: Final[str] = "image_engine"
 CONF_ICON: Final[str] = "icon"
 CONF_LANGUAGE: Final[str] = "language"
 CONF_SAMPLE_RATES: Final[str] = "sample_rates"
-CONF_REQUIRES_FIXED_CONTENT_LENGTH: Final[str] = "requires_fixed_content_length"
 CONF_BYPASS_NORMALIZATION_RADIO: Final[str] = "bypass_normalization_radio"
 CONF_ENABLE_ICY_METADATA: Final[str] = "enable_icy_metadata"
 CONF_VOLUME_NORMALIZATION_RADIO: Final[str] = "volume_normalization_radio"
@@ -203,6 +227,7 @@ CONF_MUTE_CONTROL: Final[str] = "mute_control"
 CONF_MIN_VOLUME: Final[str] = "min_volume"
 CONF_MAX_VOLUME: Final[str] = "max_volume"
 CONF_PREFERRED_OUTPUT_PROTOCOL: Final[str] = "preferred_output_protocol"
+CONF_ALLOW_AUDIO_ANALYSIS: Final[str] = "allow_audio_analysis"
 CONF_LEGACY_IDS: Final[str] = "legacy_ids"  # ids a player is also known under
 # the player the user took a protocol off, which it is not merged back into by itself
 CONF_UNLINKED_FROM: Final[str] = "unlinked_from"
@@ -230,10 +255,14 @@ CONF_UNDERLYING_PLAYER_ID: Final[str] = (
 # experimental. Its presence also makes the output's enable entry default to disabled;
 # a stored enabled state still wins, so the provider persists that one itself.
 CONF_PROTOCOL_EXPERIMENTAL_NOTE: Final[str] = "protocol_experimental_note"
+# Marker a provider stores on a protocol it switched off itself as its default. Without
+# it a protocol that is switched off was switched off by the user.
+CONF_PROTOCOL_OFF_BY_DEFAULT: Final[str] = "protocol_off_by_default"
 CONF_CACHED_ARP_MAC: Final[str] = "cached_arp_mac"  # cached ARP-resolved MAC for fast restart
 CONF_REPORTED_MAC: Final[str] = "reported_mac"  # original MAC reported by provider (before ARP)
-CONF_OUTPUT_CODEC: Final[str] = "output_codec"
-CONF_PREFER_WAV_FOR_LIVE_SOURCES: Final[str] = "prefer_wav_for_live_sources"
+CONF_PLAYBACK_QUALITY: Final[str] = "playback_quality"
+CONF_LIVE_SOURCE_PLAYBACK_QUALITY: Final[str] = "live_source_playback_quality"
+CONF_RADIO_PLAYBACK_QUALITY: Final[str] = "radio_playback_quality"
 CONF_ALLOW_AUDIO_CACHE: Final[str] = "allow_audio_cache"
 CONF_SMART_FADES_MODE: Final[str] = "smart_fades_mode"  # legacy; consumed by one-time migration
 CONF_CROSSFADE_MODE: Final[str] = "crossfade_mode"
@@ -394,6 +423,7 @@ CONFIGURABLE_CORE_CONTROLLERS = (
     "player_queues",
     "tasks",
     "statistics",
+    "ai",
 )
 VERBOSE_LOG_LEVEL: Final[int] = 5
 PROVIDER_LOAD_CONCURRENCY = 8
@@ -434,48 +464,25 @@ CONF_ENTRY_MAX_CONCURRENT_TASKS = ConfigEntry(
     type=ConfigEntryType.INTEGER,
     range=(1, 10),
     default_value=2,
-    advanced=True,
     requires_reload=False,
 )
 
 DEFAULT_PROVIDER_CONFIG_ENTRIES = (CONF_ENTRY_LOG_LEVEL,)
 DEFAULT_CORE_CONFIG_ENTRIES = (CONF_ENTRY_LOG_LEVEL,)
 
+
+class PlaybackMethod(StrEnum):
+    """How a player plays the tracks of a queue, the value of the playback method setting."""
+
+    # each track on its own, started by Music Assistant when the previous one ended
+    TRACK_BY_TRACK = "track_by_track"
+    # each track on its own, the next one handed to the player ahead of time
+    PLAYER_QUEUE = "player_queue"
+    # the whole queue as one stream (flow mode)
+    CONTINUOUS = "continuous"
+
+
 # some reusable player config entries
-
-CONF_ENTRY_FLOW_MODE = ConfigEntry(
-    key=CONF_FLOW_MODE,
-    type=ConfigEntryType.BOOLEAN,
-    default_value=False,
-    category="protocol_generic",
-    advanced=True,
-    requires_reload=True,
-)
-
-
-FLOW_MODE_SAMPLE_RATE_SMART: Final[str] = "smart"
-FLOW_MODE_SAMPLE_RATE_BIT_PERFECT: Final[str] = "bit_perfect"
-FLOW_MODE_SAMPLE_RATE_48000: Final[str] = "48000"
-FLOW_MODE_SAMPLE_RATE_96000: Final[str] = "96000"
-FLOW_MODE_SAMPLE_RATE_HIGHEST: Final[str] = "highest"
-
-CONF_ENTRY_FLOW_MODE_SAMPLE_RATE = ConfigEntry(
-    key=CONF_FLOW_MODE_SAMPLE_RATE,
-    type=ConfigEntryType.STRING,
-    options=[
-        ConfigValueOption(FLOW_MODE_SAMPLE_RATE_SMART),
-        ConfigValueOption(FLOW_MODE_SAMPLE_RATE_BIT_PERFECT),
-        ConfigValueOption(FLOW_MODE_SAMPLE_RATE_48000),
-        ConfigValueOption(FLOW_MODE_SAMPLE_RATE_96000),
-        ConfigValueOption(FLOW_MODE_SAMPLE_RATE_HIGHEST),
-    ],
-    default_value=FLOW_MODE_SAMPLE_RATE_SMART,
-    depends_on=CONF_FLOW_MODE,
-    category="protocol_generic",
-    advanced=True,
-    requires_reload=True,
-)
-
 
 CONF_ENTRY_AUTO_PLAY = ConfigEntry(
     key=CONF_AUTO_PLAY,
@@ -568,7 +575,7 @@ CONF_ENTRY_VOLUME_NORMALIZATION_TARGET = ConfigEntry(
     type=ConfigEntryType.INTEGER,
     range=(-30, -5),
     default_value=-14,
-    category="playback",
+    category="volume_normalization",
     advanced=True,
     requires_reload=True,
 )
@@ -589,58 +596,30 @@ CONF_ENTRY_CROSSFADE_DURATION = ConfigEntry(
 )
 
 
-CONF_ENTRY_OUTPUT_CODEC = ConfigEntry(
-    key=CONF_OUTPUT_CODEC,
-    type=ConfigEntryType.STRING,
-    default_value="flac",
-    options=[
-        ConfigValueOption("flac"),
-        ConfigValueOption("mp3"),
-        ConfigValueOption("aac"),
-        ConfigValueOption("wav"),
-    ],
-    category="protocol_generic",
-    advanced=True,
-    requires_reload=True,
-)
+class PlaybackQuality(StrEnum):
+    """The quality level a player is streamed in, the value of the playback quality setting."""
 
-CONF_ENTRY_OUTPUT_CODEC_DEFAULT_MP3 = ConfigEntry.from_dict(
-    {**CONF_ENTRY_OUTPUT_CODEC.to_dict(), "default_value": "mp3"}
-)
-CONF_ENTRY_OUTPUT_CODEC_DEFAULT_AAC = ConfigEntry.from_dict(
-    {**CONF_ENTRY_OUTPUT_CODEC.to_dict(), "default_value": "aac"}
-)
-CONF_ENTRY_OUTPUT_CODEC_ENFORCE_MP3 = ConfigEntry.from_dict(
-    {**CONF_ENTRY_OUTPUT_CODEC.to_dict(), "default_value": "mp3", "hidden": True}
-)
-CONF_ENTRY_OUTPUT_CODEC_HIDDEN = ConfigEntry.from_dict(
-    {**CONF_ENTRY_OUTPUT_CODEC.to_dict(), "hidden": True}
-)
-CONF_ENTRY_OUTPUT_CODEC_ENFORCE_FLAC = ConfigEntry.from_dict(
-    {**CONF_ENTRY_OUTPUT_CODEC.to_dict(), "default_value": "flac", "hidden": True}
-)
+    LOSSLESS_UNCOMPRESSED = "lossless_uncompressed"
+    LOSSLESS_COMPRESSED = "lossless_compressed"
+    COMPRESSED = "compressed"
 
-CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES = ConfigEntry(
-    key=CONF_PREFER_WAV_FOR_LIVE_SOURCES,
-    type=ConfigEntryType.BOOLEAN,
-    default_value=False,
-    category="protocol_generic",
-    advanced=True,
-    requires_reload=True,
-)
-CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED = ConfigEntry.from_dict(
-    {**CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES.to_dict(), "default_value": True}
-)
+    @classmethod
+    def from_codec(cls, codec: ContentType) -> PlaybackQuality:
+        """
+        Return the quality level a codec belongs to.
+
+        :param codec: The codec to classify.
+        """
+        if codec == ContentType.WAV or codec.is_pcm():
+            return cls.LOSSLESS_UNCOMPRESSED
+        if codec.is_lossless():
+            return cls.LOSSLESS_COMPRESSED
+        return cls.COMPRESSED
 
 
-def create_output_codec_config_entry(
-    hidden: bool = False, default_value: str = "flac"
-) -> ConfigEntry:
-    """Create output codec config entry based on player specific helpers."""
-    conf_entry = ConfigEntry.from_dict(CONF_ENTRY_OUTPUT_CODEC.to_dict())
-    conf_entry.hidden = hidden
-    conf_entry.default_value = default_value
-    return conf_entry
+# the choices the playback quality settings for radio and live sources offer besides a level
+SAME_AS_PLAYBACK_QUALITY: Final[str] = "same_as_playback_quality"
+FOLLOW_THE_STATION: Final[str] = "follow_station"
 
 
 CONF_ENTRY_SYNC_ADJUST = ConfigEntry(
@@ -673,6 +652,7 @@ CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY = ConfigEntry(
     ],
     default_value="percentual",
     category="announcements",
+    advanced=True,
 )
 
 CONF_ENTRY_ANNOUNCE_VOLUME = ConfigEntry(
@@ -680,6 +660,9 @@ CONF_ENTRY_ANNOUNCE_VOLUME = ConfigEntry(
     type=ConfigEntryType.INTEGER,
     default_value=85,
     category="announcements",
+    advanced=True,
+    depends_on=CONF_ANNOUNCE_VOLUME_STRATEGY,
+    depends_on_value_not="none",
 )
 
 CONF_ENTRY_ANNOUNCE_VOLUME_MIN = ConfigEntry(
@@ -687,6 +670,7 @@ CONF_ENTRY_ANNOUNCE_VOLUME_MIN = ConfigEntry(
     type=ConfigEntryType.INTEGER,
     default_value=15,
     category="announcements",
+    advanced=True,
 )
 
 CONF_ENTRY_ANNOUNCE_VOLUME_MAX = ConfigEntry(
@@ -694,6 +678,7 @@ CONF_ENTRY_ANNOUNCE_VOLUME_MAX = ConfigEntry(
     type=ConfigEntryType.INTEGER,
     default_value=75,
     category="announcements",
+    advanced=True,
 )
 
 
@@ -727,22 +712,6 @@ CONF_ENTRY_SAMPLE_RATES = ConfigEntry(
 )
 
 
-CONF_ENTRY_REQUIRES_FIXED_CONTENT_LENGTH = ConfigEntry(
-    key=CONF_REQUIRES_FIXED_CONTENT_LENGTH,
-    type=ConfigEntryType.BOOLEAN,
-    default_value=False,
-    category="protocol_generic",
-    advanced=True,
-    requires_reload=True,
-)
-CONF_ENTRY_REQUIRES_FIXED_CONTENT_LENGTH_DEFAULT_ENABLED = ConfigEntry.from_dict(
-    {**CONF_ENTRY_REQUIRES_FIXED_CONTENT_LENGTH.to_dict(), "default_value": True}
-)
-CONF_ENTRY_REQUIRES_FIXED_CONTENT_LENGTH_ENFORCED = ConfigEntry.from_dict(
-    {**CONF_ENTRY_REQUIRES_FIXED_CONTENT_LENGTH.to_dict(), "default_value": True, "hidden": True}
-)
-
-
 CONF_ENTRY_ENABLE_ICY_METADATA = ConfigEntry(
     key=CONF_ENABLE_ICY_METADATA,
     type=ConfigEntryType.STRING,
@@ -751,8 +720,8 @@ CONF_ENTRY_ENABLE_ICY_METADATA = ConfigEntry(
         ConfigValueOption("basic"),
         ConfigValueOption("full"),
     ],
-    depends_on=CONF_FLOW_MODE,
-    depends_on_value_not=False,
+    depends_on=CONF_PLAYBACK_METHOD,
+    depends_on_value=PlaybackMethod.CONTINUOUS.value,
     default_value="disabled",
     category="protocol_generic",
     advanced=True,
@@ -786,8 +755,9 @@ CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES = ConfigEntry(
     category="protocol_generic",
     advanced=True,
     requires_reload=True,
-    depends_on=CONF_FLOW_MODE,
-    depends_on_value_not=True,
+    depends_on=CONF_PLAYBACK_METHOD,
+    # the player queue is the one playback method that mixes item streams into each other
+    depends_on_value=PlaybackMethod.PLAYER_QUEUE.value,
 )
 
 CONF_ENTRY_WARN_PREVIEW = ConfigEntry(
@@ -965,6 +935,7 @@ DEFAULT_STREAM_HEADERS = {
 
 # DLNA contentFeatures header values for different stream types.
 # ORG_OP=00: no time-seek, no byte-seek (we encode on-the-fly, unknown size).
+# ORG_OP=01: byte-seek, for a track that is served as a file.
 # ORG_FLAGS bit layout (hex, first 8 chars of 32-char field):
 #   bit 31 (0x80000000): Sender Paced - server controls data rate
 #   bit 24 (0x01000000): Streaming Transfer Mode
@@ -975,6 +946,7 @@ DEFAULT_STREAM_HEADERS = {
 # Bufferable streams (tracks, flow mode): player may buffer aggressively.
 # Flags: 0x01700000 = Streaming + Background + Connection Stalling + V1.5
 DLNA_CONTENT_FEATURES = "DLNA.ORG_OP=00;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+DLNA_CONTENT_FEATURES_FILE = "DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000"
 # Realtime streams (radio, plugin sources): server controls data rate,
 # player should not try to buffer ahead faster than the server delivers.
 # Flags: 0x81700000 = Sender Paced + Streaming + Background + Connection Stalling + V1.5
@@ -1009,6 +981,7 @@ ATTR_FAKE_POWER: Final[str] = "fake_power"
 ATTR_FAKE_VOLUME: Final[str] = "fake_volume_level"
 ATTR_FAKE_MUTE: Final[str] = "fake_volume_muted"
 ATTR_ANNOUNCEMENT_IN_PROGRESS: Final[str] = "announcement_in_progress"
+ATTR_ANNOUNCEMENT_HELD_QUEUE: Final[str] = "announcement_held_queue"
 ATTR_PREVIOUS_VOLUME: Final[str] = "previous_volume"
 ATTR_LAST_POLL: Final[str] = "last_poll"
 ATTR_GROUP_MEMBERS: Final[str] = "group_members"
@@ -1017,6 +990,7 @@ ATTR_VOLUME_TARGET: Final[str] = "volume_target"
 ATTR_ENABLED: Final[str] = "enabled"
 ATTR_AVAILABLE: Final[str] = "available"
 ATTR_REACHABLE: Final[str] = "reachable"
+ATTR_DEVICE_PLAYBACK_STATE: Final[str] = "device_playback_state"
 ATTR_POWERED: Final[str] = "powered"
 ATTR_MUTE_LOCK: Final[str] = "mute_lock"
 ATTR_ACTIVE_SOURCE: Final[str] = "active_source"

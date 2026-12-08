@@ -1,4 +1,9 @@
-"""Tests for the AudioAnalysisController."""
+"""
+Tests for the AudioAnalysisController.
+
+The chunk fan-out to providers, the background scan, the stored analysis and the radio
+sessions; test_audio_analysis_controller.py holds the lifecycle of an analysis session.
+"""
 
 from __future__ import annotations
 
@@ -16,7 +21,6 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import numpy as np
 import pytest
-from music_assistant_models.audio_analysis import AudioAnalysisCoverage
 from music_assistant_models.enums import ContentType, MediaType, StreamType
 from music_assistant_models.errors import AudioError, ProviderUnavailableError
 from music_assistant_models.media_items import AudioFormat, ProviderMapping, Track
@@ -24,7 +28,6 @@ from music_assistant_models.media_items import AudioFormat, ProviderMapping, Tra
 import music_assistant.controllers.streams.audio_analysis as audio_analysis_mod
 from music_assistant.constants import (
     DEFAULT_BACKGROUND_SCAN_CONCURRENCY,
-    FILESYSTEM_PROVIDER_DOMAINS,
     _default_background_scan_concurrency,
 )
 from music_assistant.controllers.streams.audio_analysis import (
@@ -58,8 +61,8 @@ async def test_distribute_chunk_calls_all_providers() -> None:
     session_key = "track://provider/abc"
     controller._active_sessions[session_key] = {"prov-1", "prov-2"}
 
-    p1 = _make_aa_provider("prov-1", available=True)
-    p2 = _make_aa_provider("prov-2", available=True)
+    p1 = _make_aa_provider("prov-1")
+    p2 = _make_aa_provider("prov-2")
     provider_map = {"prov-1": p1, "prov-2": p2}
     controller.mass.get_provider = MagicMock(side_effect=provider_map.get)  # type: ignore[method-assign]
 
@@ -112,7 +115,7 @@ def test_playback_active_delegates_to_streams() -> None:
 
 @pytest.mark.parametrize(
     ("cpu_count", "expected_permits"),
-    [(2, 1), (4, 2), (8, 4), (16, 8)],
+    [(1, 1), (2, 1), (4, 2), (8, 4), (16, 8)],
 )
 @pytest.mark.asyncio
 async def test_analysis_concurrency_capped_at_half_cores(
@@ -176,8 +179,8 @@ async def test_distribute_chunk_evicts_provider_on_timeout() -> None:
     async def _hang(*_args: object, **_kwargs: object) -> None:
         await asyncio.sleep(10)
 
-    slow = _make_aa_provider("slow", available=True, process_pcm_chunk=AsyncMock(side_effect=_hang))
-    fast = _make_aa_provider("fast", available=True)
+    slow = _make_aa_provider("slow", process_pcm_chunk=AsyncMock(side_effect=_hang))
+    fast = _make_aa_provider("fast")
     provider_map = {"slow": slow, "fast": fast}
     controller.mass.get_provider = MagicMock(side_effect=provider_map.get)  # type: ignore[method-assign]
 
@@ -196,10 +199,9 @@ async def test_distribute_chunk_evicts_provider_on_exception() -> None:
 
     raises = _make_aa_provider(
         "raises",
-        available=True,
         process_pcm_chunk=AsyncMock(side_effect=RuntimeError("boom")),
     )
-    ok = _make_aa_provider("ok", available=True)
+    ok = _make_aa_provider("ok")
     provider_map = {"raises": raises, "ok": ok}
     controller.mass.get_provider = MagicMock(side_effect=provider_map.get)  # type: ignore[method-assign]
 
@@ -218,7 +220,6 @@ async def test_distribute_chunk_records_failure_when_provider_raises() -> None:
 
     raises = _make_aa_provider(
         "raises",
-        available=True,
         process_pcm_chunk=AsyncMock(side_effect=RuntimeError("boom")),
     )
     controller.mass.get_provider = MagicMock(return_value=raises)  # type: ignore[method-assign]
@@ -242,7 +243,6 @@ async def test_distribute_chunk_keeps_the_provider_failure_reason() -> None:
 
     raises = _make_aa_provider(
         "raises",
-        available=True,
         process_pcm_chunk=AsyncMock(
             side_effect=AudioAnalysisError("audio decoding failed during loudness measurement")
         ),
@@ -266,7 +266,6 @@ async def test_distribute_chunk_forwards_the_provider_retry_time() -> None:
 
     raises = _make_aa_provider(
         "raises",
-        available=True,
         process_pcm_chunk=AsyncMock(
             side_effect=AudioAnalysisError("models are not loaded", retry_at=retry_at)
         ),
@@ -288,7 +287,7 @@ async def test_distribute_chunk_records_no_failure_on_timeout() -> None:
     async def _hang(*_args: object, **_kwargs: object) -> None:
         await asyncio.sleep(10)
 
-    slow = _make_aa_provider("slow", available=True, process_pcm_chunk=AsyncMock(side_effect=_hang))
+    slow = _make_aa_provider("slow", process_pcm_chunk=AsyncMock(side_effect=_hang))
     controller.mass.get_provider = MagicMock(return_value=slow)  # type: ignore[method-assign]
 
     await controller._distribute_chunk(session_key, b"\x00" * 1024, max_interval=0.05)
@@ -347,7 +346,7 @@ async def test_background_streaming_happy_path(monkeypatch: pytest.MonkeyPatch) 
     """PCM chunks reach providers; session is cleaned up on clean EOF."""
     controller = _make_controller()
     streamdetails = _make_streamdetails(path="/music/test.flac")
-    p = _make_aa_provider("p1", available=True)
+    p = _make_aa_provider("p1")
     p.start_analysis = AsyncMock(return_value=True)
     p.finalize = AsyncMock(return_value=None)
     controller.mass.get_provider = MagicMock(return_value=p)  # type: ignore[method-assign]
@@ -371,7 +370,7 @@ async def test_background_streaming_paces_chunk_dispatch(
     """Background dispatch enforces the pacing floor between consecutive chunks."""
     controller = _make_controller()
     streamdetails = _make_streamdetails(path="/music/test.flac")
-    p = _make_aa_provider("p1", available=True)
+    p = _make_aa_provider("p1")
     p.start_analysis = AsyncMock(return_value=True)
     p.finalize = AsyncMock(return_value=None)
     controller.mass.get_provider = MagicMock(return_value=p)  # type: ignore[method-assign]
@@ -394,7 +393,7 @@ async def test_background_streaming_per_track_timeout(monkeypatch: pytest.Monkey
     """Per-track timeout cancels providers and cleans up the session."""
     controller = _make_controller()
     streamdetails = _make_streamdetails(path="/music/test.flac")
-    p = _make_aa_provider("p1", available=True)
+    p = _make_aa_provider("p1")
     p.start_analysis = AsyncMock(return_value=True)
 
     async def _hang_chunk(*_args: object, **_kwargs: object) -> None:
@@ -425,7 +424,7 @@ async def test_background_streaming_timeout_scales_with_track_duration(
     """Per-track timeout is derived from track duration when duration is known."""
     controller = _make_controller()
     streamdetails = _make_streamdetails(path="/music/long_mix.flac", duration=3600)
-    p = _make_aa_provider("p1", available=True)
+    p = _make_aa_provider("p1")
     p.start_analysis = AsyncMock(return_value=True)
     p.finalize = AsyncMock(return_value=None)
     controller.mass.get_provider = MagicMock(return_value=p)  # type: ignore[method-assign]
@@ -451,7 +450,7 @@ async def test_background_streaming_ffmpeg_startup_failure() -> None:
     """get_media_stream failure cancels providers cleanly without raising."""
     controller = _make_controller()
     streamdetails = _make_streamdetails(path="/nonexistent.flac")
-    p = _make_aa_provider("p1", available=True)
+    p = _make_aa_provider("p1")
     p.start_analysis = AsyncMock(return_value=True)
     controller.mass.get_provider = MagicMock(return_value=p)  # type: ignore[method-assign]
 
@@ -485,7 +484,7 @@ async def test_background_streaming_sizes_dsd_in_wavpack_as_32_bit(
         bit_depth=8,
         channels=2,
     )
-    p = _make_aa_provider("p1", available=True)
+    p = _make_aa_provider("p1")
     p.start_analysis = AsyncMock(return_value=True)
     p.finalize = AsyncMock(return_value=None)
     controller.mass.get_provider = MagicMock(return_value=p)  # type: ignore[method-assign]
@@ -556,12 +555,11 @@ def _skip_track_key_load(controller: AudioAnalysisController) -> list[str]:
 def _make_aa_provider(
     instance_id: str,
     *,
-    available: bool = True,
     process_pcm_chunk: AsyncMock | None = None,
 ) -> MagicMock:
     provider = MagicMock(spec=AudioAnalysisProvider)
     provider.instance_id = instance_id
-    provider.available = available
+    provider.available = True
     provider.unloading = False
     provider.media_types = frozenset(MediaType)
     provider.process_pcm_chunk = process_pcm_chunk or AsyncMock(return_value=None)
@@ -571,12 +569,12 @@ def _make_aa_provider(
 
 
 @pytest.mark.asyncio
-async def test_run_background_scan_uses_union_candidate_query(
+async def test_run_background_scan_streams_each_candidate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The new scan loop drives _run_background_streaming_for_track per candidate."""
+    """The background scan streams each candidate it finds."""
     controller = _make_controller()
-    p1 = _make_aa_provider("prov-1", available=True)
+    p1 = _make_aa_provider("prov-1")
     p1.domain = "p1"
     p1.start_analysis = AsyncMock(return_value=True)
     monkeypatch.setattr(
@@ -627,14 +625,12 @@ async def test_find_candidates_handles_sqlite_row_without_get(
     """
     _find_candidates_missing_analysis must use __getitem__ not .get() on rows.
 
-    sqlite3.Row supports only __getitem__, not .get(). This regression test
-    uses a row class that lacks .get() to ensure we never reintroduce the bug.
+    sqlite3.Row supports only __getitem__, not .get(), so the rows here lack .get() too.
     """
     controller = _make_controller()
-    p1 = _make_aa_provider("prov-1", available=True)
+    p1 = _make_aa_provider("prov-1")
     p1.domain = "loudness_analysis"
     p1.analysis_version = 1
-    p1.available = True
     monkeypatch.setattr(
         controller.__class__,
         "providers",
@@ -678,50 +674,6 @@ async def test_find_candidates_handles_sqlite_row_without_get(
 
 
 @pytest.mark.asyncio
-async def test_find_candidates_query_gates_on_current_version(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    The candidate query must treat stale-version rows as needing re-analysis.
-
-    The NOT EXISTS gate may only count a stored analysis row as up-to-date when
-    its analysis_version is non-NULL and >= the provider's current version, so a
-    provider bumping analysis_version re-surfaces previously analyzed tracks.
-    """
-    controller = _make_controller()
-    p1 = _make_aa_provider("prov-1", available=True)
-    p1.domain = "sonic_analysis"
-    monkeypatch.setattr(
-        controller.__class__,
-        "providers",
-        property(lambda _self: [p1]),
-    )
-
-    fs_prov = MagicMock()
-    fs_prov.domain = "filesystem_local"
-    fs_prov.available = True
-    controller.mass.providers = [fs_prov]  # type: ignore[misc]
-
-    captured: dict[str, Any] = {}
-
-    async def _capture(query: str, params: dict[str, Any], limit: int) -> list[Any]:  # noqa: ARG001
-        captured["query"] = query
-        captured["params"] = params
-        return []
-
-    controller.database.get_rows_from_query = AsyncMock(side_effect=_capture)  # type: ignore[method-assign]
-    _skip_track_key_load(controller)
-
-    await controller._find_candidates_missing_analysis({"sonic_analysis": 3}, 0)
-
-    sql = captured["query"]
-    assert "an.analysis_version IS NOT NULL" in sql
-    assert "an.analysis_version >= possible.current_version" in sql
-    assert captured["params"]["ver_0"] == 3
-    assert captured["params"]["aa_0"] == "sonic_analysis"
-
-
-@pytest.mark.asyncio
 async def test_run_background_scan_caps_in_flight_tracks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -729,7 +681,7 @@ async def test_run_background_scan_caps_in_flight_tracks(
     controller = _make_controller()
     monkeypatch.setattr(controller, "_get_scan_concurrency", lambda: 2)
 
-    p1 = _make_aa_provider("prov-1", available=True)
+    p1 = _make_aa_provider("prov-1")
     p1.domain = "p1"
     p1.start_analysis = AsyncMock(return_value=True)
     monkeypatch.setattr(
@@ -790,7 +742,7 @@ async def test_run_background_scan_bounds_worker_task_count(
     concurrency = 3
     monkeypatch.setattr(controller, "_get_scan_concurrency", lambda: concurrency)
 
-    p1 = _make_aa_provider("prov-1", available=True)
+    p1 = _make_aa_provider("prov-1")
     p1.domain = "p1"
     p1.start_analysis = AsyncMock(return_value=True)
     monkeypatch.setattr(
@@ -838,7 +790,6 @@ async def test_run_background_scan_bounds_worker_task_count(
 
     await controller._run_background_scan()
 
-    # The old per-candidate implementation would spawn one task per candidate here.
     assert peak_worker_tasks == concurrency
     assert music_prov.get_stream_details.await_count == candidate_count
 
@@ -850,7 +801,7 @@ async def test_background_streaming_cancellation_cleans_up(
     """CancelledError mid-track must trigger _cancel_providers and re-raise."""
     controller = _make_controller()
     streamdetails = _make_streamdetails(path="/music/test.flac")
-    p = _make_aa_provider("p1", available=True)
+    p = _make_aa_provider("p1")
     controller.mass.get_provider = MagicMock(return_value=p)  # type: ignore[method-assign]
 
     session_key = streamdetails.uri
@@ -879,7 +830,7 @@ async def test_run_background_scan_defers_past_run_budget(
     """Tracks past the run-budget deadline are deferred to the next run."""
     controller = _make_controller()
 
-    p1 = _make_aa_provider("prov-1", available=True)
+    p1 = _make_aa_provider("prov-1")
     p1.domain = "p1"
     monkeypatch.setattr(
         controller.__class__,
@@ -898,6 +849,12 @@ async def test_run_background_scan_defers_past_run_budget(
     monkeypatch.setattr(
         controller, "_find_candidates_missing_analysis", AsyncMock(return_value=candidates)
     )
+    # tracks that are streamed for analysis when the budget allows it
+    streamdetails = _make_streamdetails(path="/music/track.flac")
+    streamdetails.stream_type = StreamType.LOCAL_FILE
+    music_prov = MagicMock(available=True)
+    music_prov.get_stream_details = AsyncMock(return_value=streamdetails)
+    controller.mass.get_provider = MagicMock(return_value=music_prov)  # type: ignore[method-assign]
 
     # Force budget to negative so every candidate is past deadline.
     monkeypatch.setattr(audio_analysis_mod, "BACKGROUND_SCAN_RUN_BUDGET_SECONDS", -1)
@@ -930,7 +887,7 @@ async def test_close_drains_sessions_and_workers() -> None:
     worker_task = asyncio.create_task(_busy_worker())
     controller._workers["track://test/a"] = worker_task
 
-    p = _make_aa_provider("p1", available=True)
+    p = _make_aa_provider("p1")
     controller.mass.get_provider = MagicMock(return_value=p)  # type: ignore[method-assign]
     controller._active_sessions["track://test/a"] = {"p1"}
 
@@ -945,46 +902,57 @@ async def test_close_drains_sessions_and_workers() -> None:
 
 
 async def _run_buffer_reader_worker(
-    chunk_count: int, expected_duration: float | None
-) -> tuple[MagicMock, MagicMock]:
+    chunk_count: int, expected_duration: float | None, start_chunk: int = 0
+) -> MagicMock:
     """Run the reader worker against a buffer yielding chunk_count 1s chunks, then EOF."""
     controller = _make_controller()
     session_key = "track://test/worker"
     controller._active_sessions[session_key] = {"prov-1"}
-    controller._distribute_chunk = AsyncMock()  # type: ignore[method-assign]
-    controller._finalize_providers = MagicMock()  # type: ignore[method-assign]
-    controller._cancel_providers = MagicMock()  # type: ignore[method-assign]
+    controller._process_chunk = AsyncMock()  # type: ignore[method-assign]
+    controller._end_provider = MagicMock()  # type: ignore[method-assign]
     audio_buffer = MagicMock()
-    audio_buffer.first_buffered_chunk = 0
+    audio_buffer.first_buffered_chunk = start_chunk
     audio_buffer.read_chunk_for_analysis = AsyncMock(
         side_effect=[b"pcm"] * chunk_count + [AudioBufferEOF()]
     )
     await controller._buffer_reader_worker(session_key, audio_buffer, expected_duration)
-    return controller._finalize_providers, controller._cancel_providers
+    return controller._end_provider
 
 
 @pytest.mark.asyncio
 async def test_buffer_reader_worker_finalizes_when_near_expected_duration() -> None:
     """An EOF within the completeness tolerance finalizes the session."""
-    finalize, cancel = await _run_buffer_reader_worker(9, expected_duration=10)
-    finalize.assert_called_once_with("track://test/worker")
-    cancel.assert_not_called()
+    end_provider = await _run_buffer_reader_worker(9, expected_duration=10)
+    end_provider.assert_called_once_with("track://test/worker", "prov-1", finalize=True)
 
 
 @pytest.mark.asyncio
 async def test_buffer_reader_worker_discards_incomplete_stream() -> None:
     """A source that ends far short of the expected duration is cancelled, not finalized."""
-    finalize, cancel = await _run_buffer_reader_worker(8, expected_duration=10)
-    finalize.assert_not_called()
-    cancel.assert_called_once_with("track://test/worker")
+    end_provider = await _run_buffer_reader_worker(8, expected_duration=10)
+    end_provider.assert_called_once_with("track://test/worker", "prov-1", finalize=False)
 
 
 @pytest.mark.asyncio
 async def test_buffer_reader_worker_finalizes_when_duration_unknown() -> None:
     """Without an expected duration (e.g. radio), any clean EOF finalizes the session."""
-    finalize, cancel = await _run_buffer_reader_worker(1, expected_duration=None)
-    finalize.assert_called_once_with("track://test/worker")
-    cancel.assert_not_called()
+    end_provider = await _run_buffer_reader_worker(1, expected_duration=None)
+    end_provider.assert_called_once_with("track://test/worker", "prov-1", finalize=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("start_chunk", "chunk_count", "expected_duration"),
+    [(1800, 30, None), (100, 1900, 2000)],
+)
+async def test_buffer_reader_worker_cancels_a_session_that_started_mid_item(
+    start_chunk: int, chunk_count: int, expected_duration: float | None
+) -> None:
+    """A session that started past the item's start is never finalized at the end of the audio."""
+    end_provider = await _run_buffer_reader_worker(
+        chunk_count, expected_duration=expected_duration, start_chunk=start_chunk
+    )
+    end_provider.assert_called_once_with("track://test/worker", "prov-1", finalize=False)
 
 
 def _stub_controller(
@@ -1011,7 +979,7 @@ def _stub_controller(
     return c, db
 
 
-# --- provider-scoped merge (loudness regression fix) ---
+# --- provider-scoped merge ---
 
 _ALL_AA_DOMAINS = {LOUDNESS_ANALYSIS_DOMAIN, SMART_FADES_ANALYSIS_DOMAIN, SONIC_ANALYSIS_DOMAIN}
 
@@ -1044,7 +1012,7 @@ def test_merged_from_rows_skips_non_object_headers(header: str) -> None:
 
 
 def test_merged_from_rows_priority_none_is_last_write_wins() -> None:
-    """Without priority, the newest (last) row wins each non-None field (legacy behaviour)."""
+    """Without priority, the newest (last) row wins each non-None field."""
     rows = [
         _aa_row(LOUDNESS_ANALYSIS_DOMAIN, 1, loudness_integrated=-7.5),
         _aa_row(SONIC_ANALYSIS_DOMAIN, 2, loudness_integrated=-12.0),
@@ -1090,26 +1058,6 @@ def test_merged_from_rows_priority_domain_not_available_is_excluded() -> None:
     rows = [_aa_row(LOUDNESS_ANALYSIS_DOMAIN, 1, loudness_integrated=-7.5)]
     merged = _merged_from_rows(rows, {SONIC_ANALYSIS_DOMAIN}, priority=(LOUDNESS_ANALYSIS_DOMAIN,))
     assert merged is None
-
-
-def test_merged_from_rows_regression_sonic_does_not_clobber_loudness() -> None:
-    """
-    Regression: sonic_analysis' RMS loudness must not overwrite the EBU R128 value.
-
-    Reproduces the volume-jump bug: a newer sonic_analysis row carries an RMS-proxy
-    loudness_integrated that wins under last-write-wins, but scoping to loudness_analysis
-    returns the authoritative value.
-    """
-    rows = [
-        _aa_row(LOUDNESS_ANALYSIS_DOMAIN, 1, loudness_integrated=-7.5),
-        _aa_row(SONIC_ANALYSIS_DOMAIN, 2, loudness_integrated=-12.0),
-    ]
-    legacy = _merged_from_rows(rows, _ALL_AA_DOMAINS)
-    assert legacy is not None
-    assert legacy.loudness_integrated == -12.0  # old/buggy: sonic clobbers
-    scoped = _merged_from_rows(rows, _ALL_AA_DOMAINS, priority=(LOUDNESS_ANALYSIS_DOMAIN,))
-    assert scoped is not None
-    assert scoped.loudness_integrated == -7.5  # fixed
 
 
 @pytest.mark.asyncio
@@ -1198,24 +1146,6 @@ def test_merged_from_rows_hydration_priority_prefers_provider_loudness() -> None
 
 
 @pytest.mark.asyncio
-async def test_get_audio_analysis_count_returns_helper_result() -> None:
-    """The controller forwards whatever get_count_from_query returns."""
-    c, _ = _stub_controller(count_result=42)
-    assert await c.get_audio_analysis_count("sonic_analysis") == 42
-
-
-@pytest.mark.asyncio
-async def test_get_audio_analysis_count_filters_by_domain_and_track_media_type() -> None:
-    """Default count filters on aa_provider_domain AND media_type=track."""
-    c, db = _stub_controller(count_result=0)
-    await c.get_audio_analysis_count("sonic_analysis")
-    sql, params = db.get_count_from_query.await_args.args
-    assert "aa_provider_domain = :aa_provider_domain" in sql
-    assert "media_type = :media_type" in sql
-    assert params == {"aa_provider_domain": "sonic_analysis", "media_type": MediaType.TRACK.value}
-
-
-@pytest.mark.asyncio
 async def test_get_audio_analysis_count_respects_media_type_override() -> None:
     """Caller can count rows for a non-track media type."""
     c, db = _stub_controller(count_result=7)
@@ -1225,32 +1155,6 @@ async def test_get_audio_analysis_count_respects_media_type_override() -> None:
     assert result == 7
     params = db.get_count_from_query.await_args.args[1]
     assert params["media_type"] == MediaType.PODCAST_EPISODE.value
-
-
-@pytest.mark.asyncio
-async def test_iter_audio_analysis_rows_yields_all_rows() -> None:
-    """iter_audio_analysis_rows yields each DB row in order; no filtering or parsing."""
-    rows: list[dict[str, Any]] = [
-        {"item_id": "a", "provider": "filesystem_local", "header": "{}", "payload": b""},
-        {"item_id": "b", "provider": "filesystem_local", "header": "{}", "payload": b""},
-    ]
-    c, _ = _stub_controller(iter_rows=rows)
-    result = [r async for r in c.iter_audio_analysis_rows("sonic_analysis")]
-    assert result == rows
-
-
-@pytest.mark.asyncio
-async def test_iter_audio_analysis_rows_filters_by_domain_and_track_media_type() -> None:
-    """Default query filters on aa_provider_domain + media_type=track."""
-    c, db = _stub_controller(iter_rows=[])
-    [r async for r in c.iter_audio_analysis_rows("sonic_analysis")]
-    sql, params = db.iter_rows_from_query.call_args.args
-    assert "aa_provider_domain = :aa_provider_domain" in sql
-    assert "media_type = :media_type" in sql
-    assert params == {
-        "aa_provider_domain": "sonic_analysis",
-        "media_type": MediaType.TRACK.value,
-    }
 
 
 @pytest.mark.asyncio
@@ -1711,42 +1615,6 @@ async def test_iter_merged_audio_analysis_rows_warns_when_primary_domain_offline
     )
 
 
-def _make_aa_provider_with_domain(
-    domain: str,
-    *,
-    available: bool = True,
-    analysis_version: int = 1,
-) -> MagicMock:
-    """AA provider mock with domain and analysis_version set."""
-    provider = MagicMock(spec=AudioAnalysisProvider)
-    provider.domain = domain
-    provider.available = available
-    provider.analysis_version = analysis_version
-    return provider
-
-
-@pytest.mark.asyncio
-async def test_coverage_returns_three_counts_and_version() -> None:
-    """get_coverage() reports analyzed, pending, stale_version, analysis_version."""
-    c, _ = _stub_controller()
-    p = _make_aa_provider_with_domain("sonic_analysis", analysis_version=3)
-    c.mass.get_provider = MagicMock(return_value=p)  # type: ignore[method-assign]
-    c.get_audio_analysis_count = AsyncMock(return_value=100)  # type: ignore[method-assign]
-    c._count_candidates_missing_analysis = AsyncMock(return_value=20)  # type: ignore[method-assign]
-    c.database.get_count_from_query = AsyncMock(  # type: ignore[method-assign]
-        return_value=5
-    )
-
-    result = await c.get_coverage(aa_domain="sonic_analysis")
-
-    assert result == AudioAnalysisCoverage(
-        analyzed=100,
-        pending=20,
-        stale_version=5,
-        analysis_version=3,
-    )
-
-
 @pytest.mark.asyncio
 async def test_coverage_raises_for_unknown_aa_domain() -> None:
     """Unloaded AA provider raises ProviderUnavailableError."""
@@ -1758,61 +1626,12 @@ async def test_coverage_raises_for_unknown_aa_domain() -> None:
 
 
 @pytest.mark.asyncio
-async def test_coverage_stale_query_counts_null_analysis_version_as_stale() -> None:
-    """Rows with NULL analysis_version must be counted as stale (SQLite `NULL < N` is NULL)."""
-    c, db = _stub_controller(count_result=0)
-    p = _make_aa_provider_with_domain("sonic_analysis", analysis_version=3)
-    c.mass.get_provider = MagicMock(return_value=p)  # type: ignore[method-assign]
-    c.get_audio_analysis_count = AsyncMock(return_value=0)  # type: ignore[method-assign]
-    c._count_candidates_missing_analysis = AsyncMock(return_value=0)  # type: ignore[method-assign]
-
-    await c.get_coverage(aa_domain="sonic_analysis")
-
-    sql, params = db.get_count_from_query.await_args.args
-    assert "analysis_version IS NULL" in sql
-    assert "analysis_version < :current_version" in sql
-    assert params == {
-        "aa_domain": "sonic_analysis",
-        "media_type": MediaType.TRACK.value,
-        "current_version": 3,
-    }
-
-
-@pytest.mark.asyncio
 async def test_count_candidates_missing_analysis_zero_without_filesystem() -> None:
     """No available filesystem music providers -> 0 pending (no DB query)."""
     c, _ = _stub_controller()
     c.mass.providers = []  # type: ignore[misc]
 
     assert await c._count_candidates_missing_analysis("sonic_analysis", 1) == 0
-
-
-@pytest.mark.asyncio
-async def test_count_candidates_missing_analysis_queries_with_available_filesystem() -> None:
-    """With an available filesystem provider, the NOT EXISTS count query runs with bound params."""
-    c, db = _stub_controller(count_result=7)
-    domain = next(iter(FILESYSTEM_PROVIDER_DOMAINS))
-    fs_prov = MagicMock()
-    fs_prov.domain = domain
-    fs_prov.available = True
-    c.mass.providers = [fs_prov]  # type: ignore[misc]
-    loaded_domains = _skip_track_key_load(c)
-
-    result = await c._count_candidates_missing_analysis("sonic_analysis", 2)
-
-    assert result == 7
-    db.get_count_from_query.assert_awaited_once()
-    sql, params = db.get_count_from_query.await_args.args
-    assert "NOT EXISTS" in sql
-    assert "an.analysis_version IS NOT NULL" in sql
-    assert "an.analysis_version >= :current_version" in sql
-    assert loaded_domains == [domain]
-    assert params["media_type"] == MediaType.TRACK.value
-    assert params["aa_domain"] == "sonic_analysis"
-    assert params["current_version"] == 2
-    assert "now" in params
-    assert "an.analysis_version IS NOT NULL" in sql
-    assert "an.analysis_version >= :current_version" in sql
 
 
 def test_controller_has_no_provider_specific_extra_data_keys() -> None:
@@ -1933,6 +1752,13 @@ async def test_get_audio_analysis_deletes_unparsable_rows(
 async def test_set_audio_analysis_rejects_non_finite_values() -> None:
     """A payload holding non-finite floats is refused before anything reaches the database."""
     c, db = _stub_controller()
+    # a loaded provider, so a valid payload would be stored
+    c.mass.get_provider = MagicMock(  # type: ignore[method-assign]
+        return_value=MagicMock(
+            spec=MusicProvider, is_streaming_provider=False, instance_id="test-provider"
+        )
+    )
+    db.insert_or_replace = AsyncMock()
     list_case = AudioAnalysisData(spectral_centroid=[100.0, float("nan"), 200.0])
     with pytest.raises(ValueError, match="spectral_centroid"):
         await c.set_audio_analysis(

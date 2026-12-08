@@ -166,7 +166,7 @@ def _parse_propfind_response(response_text: str, base_url: str) -> list[WebDAVIt
         if displayname is not None and displayname.text:
             name = displayname.text
         else:
-            name = href.split("/")[-1] or href.split("/")[-2]
+            name = href.rsplit("/", 1)[-1]
 
         items.append(
             WebDAVItem(

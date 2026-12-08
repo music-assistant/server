@@ -1,7 +1,6 @@
 """Browse- and menu-related code for the BBC Sounds provider."""
 
 from collections.abc import Sequence
-from datetime import date
 from typing import TYPE_CHECKING
 
 from auntie_sounds.models import (
@@ -19,7 +18,7 @@ from auntie_sounds.models import (
 from auntie_sounds.models import PodcastEpisode as SoundsPodcastEpisode
 from auntie_sounds.schedule import catch_up_dates, schedule_dates
 from music_assistant_models.enums import ImageType
-from music_assistant_models.errors import MusicAssistantError
+from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
 from music_assistant_models.media_items import (
     BrowseFolder,
     ItemMapping,
@@ -38,7 +37,13 @@ from music_assistant_models.unique_list import UniqueList
 from music_assistant.controllers.cache import use_cache
 from music_assistant.helpers import datetime
 from music_assistant.providers.bbc_sounds.constants import Constants, ValidMenuIDs
-from music_assistant.providers.bbc_sounds.now_playing import station_programme_display
+from music_assistant.providers.bbc_sounds.naming import (
+    TitleParts,
+    full_station_name,
+    schedule_date_title,
+    station_name,
+    station_programme_title,
+)
 
 if TYPE_CHECKING:
     from music_assistant.providers.bbc_sounds.provider import BBCSoundsProvider
@@ -47,23 +52,9 @@ if TYPE_CHECKING:
 _STATION_DATE_MENUS = (ValidMenuIDs.SCHEDULES, ValidMenuIDs.STATIONS)
 
 
-def _ordinal(day: int) -> str:
-    """Return the English ordinal suffix for a day of the month."""
-    if 4 <= day <= 20 or 24 <= day <= 30:
-        return "th"
-    return ("st", "nd", "rd")[day % 10 - 1]  # codespell:ignore
-
-
-def _schedule_date_title(day: date, today: date) -> str:
-    """Return a folder name for a schedule date, e.g. "Today" or "Sunday 8th November"."""
-    match (day - today).days:
-        case 0:
-            return "Today"
-        case -1:
-            return "Yesterday"
-        case 1:
-            return "Tomorrow"
-    return f"{day:%A} {day.day}{_ordinal(day.day)} {day:%B}"
+def broadcast_time_cache_key(pid: str) -> str:
+    """Return the cache key for when a programme in a station schedule was broadcast."""
+    return f"broadcast_time_{pid}"
 
 
 class BrowseManager:
@@ -74,6 +65,7 @@ class BrowseManager:
         self.provider = provider
         self.mass = self.provider.mass
         self.domain = self.provider.domain
+        self.instance_id = self.provider.instance_id
         self.menu: Menu | None = None
         self.menu_last_fetched: float | None = None
 
@@ -84,13 +76,13 @@ class BrowseManager:
         :param path: The path to browse, (e.g. provider_id://artists).
         """
         self.provider.logger.debug("Browsing path: %s", path)
-        if not path.startswith(f"{self.domain}://"):
-            raise MusicAssistantError(f"Invalid path for {self.domain} provider: {path}")
+        if not path.startswith(f"{self.instance_id}://"):
+            raise MusicAssistantError(f"Invalid path for {self.instance_id} provider: {path}")
         path_parts = path.split("://", 1)[1].split("/")
         self.provider.logger.debug("Path parts: %s", path_parts)
 
         path_parts = [
-            f"{self.domain}:/",
+            f"{self.instance_id}:/",
             *[part for part in path_parts if len(part) > 0],
         ]
         dispatch_menu = path_parts[1] if len(path_parts) > 1 else ""
@@ -107,14 +99,14 @@ class BrowseManager:
             return await self._browse_collections(path_parts)
         if dispatch_menu == "playlists":
             if len(path_parts) < 3:
-                raise KeyError("Invalid subpath")
+                raise MediaNotFoundError("Invalid subpath")
             return await self._get_playlist(path_parts[2])
         if (
             dispatch_menu != ""
             and dispatch_menu not in ValidMenuIDs
             and Constants.LATEST_NEWS_PLAYLIST_SUFFIX not in dispatch_menu
         ):
-            raise KeyError("Invalid subpath")
+            raise MediaNotFoundError("Invalid subpath")
         return await self._browse_menu(path_parts)
 
     async def refresh_menu_from_api(self) -> None:
@@ -223,7 +215,7 @@ class BrowseManager:
         # bbc_sounds://stations
         return await self._station_list_as_folders(path_parts=path_parts)
 
-    @use_cache(expiration=Constants.DEFAULT_EXPIRATION)
+    @use_cache(expiration=Constants.SHORT_EXPIRATION, allow_expired_cache=True)
     async def _get_playlist(self, pid: str) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
         """
         Get a playlist from the API.
@@ -237,7 +229,9 @@ class BrowseManager:
             return [
                 obj
                 for obj in [
-                    await self._render_browse_item(item) for item in playlist_contents if item
+                    await self._render_browse_item(item, title_parts=TitleParts.PLAYLIST)
+                    for item in playlist_contents
+                    if item
                 ]
                 if obj
             ]
@@ -247,8 +241,11 @@ class BrowseManager:
         self,
         item: SoundsTypes,
         path_parts: list[str] | None = None,
+        title_parts: TitleParts = TitleParts.LISTING,
     ) -> BrowseFolder | Track | Podcast | PodcastEpisode | RecommendationFolder | Radio | None:
-        new_item = await self.provider.adaptor.new_object(item, path_parts=path_parts)
+        new_item = await self.provider.adaptor.new_object(
+            item, path_parts=path_parts, title_parts=title_parts
+        )
         if isinstance(
             new_item,
             (BrowseFolder | Track | Podcast | PodcastEpisode | RecommendationFolder | Radio),
@@ -285,7 +282,7 @@ class BrowseManager:
         today = dates[0]
         item_list: list[MediaItemType | ItemMapping | BrowseFolder] = []
         for day in dates:
-            folder = MenuItem(id=day.isoformat(), title=_schedule_date_title(day, today))
+            folder = MenuItem(id=day.isoformat(), title=schedule_date_title(day, today))
             if new_folder := await self._render_browse_item(folder, path_parts=path_parts):
                 item_list.append(new_folder)
         return item_list
@@ -330,7 +327,7 @@ class BrowseManager:
                         item_id="local",
                         translation_key="local_radio",
                         name="Local Radio",
-                        provider=self.domain,
+                        provider=self.instance_id,
                         path="/".join([*path_parts, "local"]),
                     ),
                 ]
@@ -350,15 +347,11 @@ class BrowseManager:
                     BrowseFolder(
                         item_id=station.id,
                         path=f"{path}/{station.id}",
-                        name=(
-                            station.network.short_title
-                            if station.network and station.network.short_title
-                            else "Unknown station"
-                        ),
-                        provider=self.domain,
+                        name=station_name(station),
+                        provider=self.instance_id,
                         image=MediaItemImage(
                             type=ImageType.THUMB,
-                            provider=self.domain,
+                            provider=self.instance_id,
                             path=station.network.logo_url,
                             remotely_accessible=True,
                         )
@@ -392,23 +385,18 @@ class BrowseManager:
                         item_id="local",
                         translation_key="local_radio",
                         name="Local Radio",
-                        provider=self.domain,
+                        provider=self.instance_id,
                         path="/".join([*path_parts, "local"]),
                     ),
                     BrowseFolder(
                         item_id="international",
                         translation_key="international_radio",
                         name="International Radio",
-                        provider=self.domain,
+                        provider=self.instance_id,
                         path="/".join([*path_parts, "international"]),
                     ),
                 ]
             )
-
-        def _get_station_title(station: LiveStation | Station) -> str:
-            if isinstance(station, LiveStation):
-                return str(station.network.short_title) if station.network else "Unknown Station"
-            return station.title or station.id
 
         for station in await self.provider.client.stations.get_stations(
             include_local_stations=include_local,
@@ -421,13 +409,12 @@ class BrowseManager:
                 and (isinstance(station, LiveStation) or not station.international)
             ):
                 # A plain Station has no programme, so its titles and synopses are empty
-                station_info = (
-                    station_programme_display(station)
+                description = (
+                    station_programme_title(station)
                     if show_current_programme and isinstance(station, LiveStation)
                     else None
                 )
-                description = station_info.title if station_info else None
-                display_name = _get_station_title(station)
+                display_name = full_station_name(station=station)
                 metadata = MediaItemMetadata(
                     description=description,
                     images=(
@@ -435,7 +422,7 @@ class BrowseManager:
                             [
                                 MediaItemImage(
                                     type=ImageType.THUMB,
-                                    provider=self.domain,
+                                    provider=self.instance_id,
                                     path=station.network.logo_url,
                                     remotely_accessible=True,
                                 ),
@@ -446,7 +433,7 @@ class BrowseManager:
                     ),
                 )
             elif isinstance(station, Station) and station.international:
-                display_name = station.title if station.title is not None else station.id
+                display_name = full_station_name(station=station)
                 metadata = MediaItemMetadata(description=station.description)
             else:
                 continue
@@ -454,12 +441,12 @@ class BrowseManager:
                 Radio(
                     item_id=station.item_id,
                     name=display_name,
-                    provider=self.domain,
+                    provider=self.instance_id,
                     metadata=metadata,
                     provider_mappings={
                         ProviderMapping(
                             item_id=station.item_id,
-                            provider_domain=self.domain,
+                            provider_domain=self.provider.domain,
                             provider_instance=self.provider.instance_id,
                         )
                     },
@@ -487,7 +474,7 @@ class BrowseManager:
                 if isinstance(sub_menu, MenuItem) and sub_menu.sub_items is not None:
                     for item in sub_menu.sub_items:
                         if new_item := await self._render_browse_item(
-                            item, path_parts=[f"{self.domain}:/", *path_parts]
+                            item, path_parts=[f"{self.instance_id}:/", *path_parts]
                         ):
                             item_list.append(new_item)
                 # Playlists are returned empty in the main menu API
@@ -513,12 +500,22 @@ class BrowseManager:
         items = []
         if schedule and schedule.sub_items:
             for folder in schedule.sub_items:
-                new_folder = await self._render_browse_item(folder, path_parts=path_parts)
+                # Fetching a show by its pid loses its broadcast time, so keep it for playback
+                if isinstance(folder, RadioShow) and folder.pid and folder.start:
+                    await self.mass.cache.set(
+                        key=broadcast_time_cache_key(folder.pid),
+                        data=[folder.start.isoformat(), folder.end and folder.end.isoformat()],
+                        provider=self.domain,
+                        expiration=Constants.DEFAULT_EXPIRATION,
+                    )
+                new_folder = await self._render_browse_item(
+                    folder, path_parts=path_parts, title_parts=TitleParts.SCHEDULE
+                )
                 if new_folder:
                     items.append(new_folder)
         return items
 
-    @use_cache(expiration=Constants.DEFAULT_EXPIRATION)
+    @use_cache(expiration=Constants.SHORT_EXPIRATION, allow_expired_cache=True)
     async def _get_category(
         self, category_name: str
     ) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
@@ -534,7 +531,7 @@ class BrowseManager:
             ]
         return []
 
-    @use_cache(expiration=Constants.DEFAULT_EXPIRATION)
+    @use_cache(expiration=Constants.SHORT_EXPIRATION, allow_expired_cache=True)
     async def _get_collection(
         self, pid: str
     ) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:

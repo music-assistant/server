@@ -172,7 +172,7 @@ def test_exception_lru_bound() -> None:
         exc_type = type(f"CustomError{index}", (Exception,), {})
         try:
             raise exc_type("boom")  # noqa: TRY301 - simulates a failure
-        except Exception:
+        except Exception:  # noqa: BLE001 - catches the type made just above
             record = logging.LogRecord(
                 "test", logging.ERROR, __file__, 1, "failed", None, sys.exc_info()
             )
@@ -260,7 +260,7 @@ async def test_get_report(mass: MusicAssistant) -> None:
     except RuntimeError:
         logging.getLogger("music_assistant.test").exception("probe failed")
     report = await mass.diagnostics.get_report()
-    assert report["schema_version"] == 7
+    assert report["schema_version"] == 10
     assert "redaction_notice" in report
     assert report["system"]["python_version"]
     assert report["system"]["unsupported_install"] is True
@@ -286,6 +286,15 @@ async def test_get_report(mass: MusicAssistant) -> None:
     assert "by_status" in report["sections"]["core.tasks"]
     assert "db_size_mb" in report["sections"]["core.cache"]
     assert "mount_backends" in report["sections"]["core.storage"]
+    # a fresh server has no rate correction for its timeline clock, and no estimate yet
+    assert report["sections"]["core.timeline_clock"] == {
+        "active_rate_ppb": 0,
+        "stored_rate_ppb": None,
+        "estimated_rate_ppb": None,
+    }
+    # the event loop watchdog runs once the server has started
+    assert report["sections"]["core.loop_watchdog"]["threshold_ms"] == 500
+    assert isinstance(report["sections"]["core.loop_watchdog"]["stalls"], dict)
     # log tail is opt-in
     assert "log_tail" not in report
     report_with_tail = await mass.diagnostics.get_report(include_log_tail=True)
@@ -404,6 +413,34 @@ def test_player_census_counts_the_players_clients_can_use() -> None:
     assert census["total"] == 5
     # the one that is ready and the one that is switched off
     assert census["available"] == 2
+
+
+async def test_get_recent_exceptions(mass: MusicAssistant) -> None:
+    """
+    Test the recent exceptions of a logger: its children count, others not, sanitized.
+
+    :param mass: Full Music Assistant test instance.
+    """
+    for error_type, logger_name, message in (
+        (ValueError, "music_assistant.Alice", "first for john.doe@example.com"),
+        (KeyError, "music_assistant.Alice.stream", "second"),
+        (TypeError, "music_assistant.Alicia", "another logger"),
+    ):
+        try:
+            raise error_type(message)  # noqa: TRY301 - simulates a failure
+        except error_type:
+            logging.getLogger(logger_name).exception(message)
+
+    exceptions = mass.diagnostics.get_recent_exceptions(["music_assistant.Alice"], 5)
+
+    assert [(entry["type"], entry["count"]) for entry in exceptions] == [
+        ("KeyError", 1),
+        ("ValueError", 1),
+    ]
+    assert exceptions[0]["message"] == "second"
+    assert "john.doe@example.com" not in str(exceptions[1]["message"])
+    assert str(exceptions[1]["origin"]).endswith("in test_get_recent_exceptions")
+    assert mass.diagnostics.get_recent_exceptions(["music_assistant.Alice"], 1) == exceptions[:1]
 
 
 async def test_get_report_command_admin_only(mass: MusicAssistant) -> None:

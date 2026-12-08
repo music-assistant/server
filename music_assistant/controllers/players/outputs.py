@@ -55,6 +55,25 @@ class OutputsMixin(_PlayerControllerBase):
             task_id=f"clear_active_protocol_{player.player_id}",
         )
 
+    def get_playback_protocol(self, player: Player) -> PlayerProtocol | None:
+        """
+        Return the protocol a player plays through, as far as it is known.
+
+        That is the one it plays on, else the one it played on last, else the one it would pick.
+
+        :param player: The player.
+        """
+        if player.active_output_protocol:
+            return player.resolve_output_protocol()
+        if (last_protocol := player.last_output_protocol) is not None:
+            return last_protocol
+        try:
+            protocol, _ = self._select_best_output_protocol(player)
+        except PlayerCommandFailed:
+            # nothing can be played to right now, such as while the device is away
+            return player.resolve_output_protocol()
+        return protocol
+
     def _get_transport_protocol(self, player: Player) -> PlayerProtocol:
         """
         Return the protocol that takes the transport commands for what the device plays itself.
@@ -271,7 +290,12 @@ class OutputsMixin(_PlayerControllerBase):
                 )
                 return protocol, player.get_linked_protocol(protocol.protocol_id)
 
-        raise PlayerCommandFailed(f"Player {player.name} has no available output protocols")
+        raise PlayerCommandFailed(
+            f"Player {player.name} has no available output protocols",
+            translation_key="player_not_available",
+            translation_owner=self.translation_owner,
+            translation_args=[player.name],
+        )
 
     def _get_grouped_output_protocol(self, player: Player) -> PlayerProtocol | None:
         """

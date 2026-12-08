@@ -1,0 +1,68 @@
+{
+  "_synthetic": true,
+  "_about": "How MA's mirror requests (endpoint and keyword params as MusicBrainzAPIClient._request receives them, fmt left out) map to request keys. The barcode vector also shows the query the proxy builds from the barcode MA sends.",
+  "vectors": [
+    {
+      "endpoint": "artist/4f1c9a2e-7b3d-4e8a-9c51-2d6f0b8e3a71?inc=aliases+tags+genres+url-rels",
+      "params": {},
+      "key": "artist/4f1c9a2e-7b3d-4e8a-9c51-2d6f0b8e3a71?inc=aliases+tags+genres+url-rels"
+    },
+    {
+      "endpoint": "release/7a3c5e7f-9b1d-4f3a-8c5e-7f9b1d3f5a04?inc=artist-credits+aliases+labels+release-groups+recordings+isrcs+url-rels+genres",
+      "params": {},
+      "key": "release/7a3c5e7f-9b1d-4f3a-8c5e-7f9b1d3f5a04?inc=artist-credits+aliases+labels+release-groups+recordings+isrcs+url-rels+genres"
+    },
+    {
+      "endpoint": "recording/3b5d7f9a-1c3e-4b5d-9f7a-1c3e5b7d9f11?inc=artists+releases+isrcs+url-rels+genres",
+      "params": {},
+      "key": "recording/3b5d7f9a-1c3e-4b5d-9f7a-1c3e5b7d9f11?inc=artists+releases+isrcs+url-rels+genres"
+    },
+    {
+      "endpoint": "isrc/GBAYE1900001?inc=isrcs+artist-credits+url-rels",
+      "params": {},
+      "key": "isrc/GBAYE1900001?inc=isrcs+artist-credits+url-rels"
+    },
+    {
+      "endpoint": "url",
+      "params": {
+        "resource": "https://open.spotify.com/artist/1dfeR4HaWDbWqFHLkxsg1d",
+        "inc": "artist-rels"
+      },
+      "key": "url?inc=artist-rels&resource=https://open.spotify.com/artist/1dfeR4HaWDbWqFHLkxsg1d"
+    },
+    {
+      "endpoint": "url",
+      "params": {
+        "resource": "https://www.deezer.com/album/90210001",
+        "inc": "release-rels"
+      },
+      "key": "url?inc=release-rels&resource=https://www.deezer.com/album/90210001"
+    },
+    {
+      "endpoint": "url",
+      "params": {
+        "resource": "https://open.spotify.com/track/3n3Ppam7vgaVa1iaRUc9Lp",
+        "inc": "recording-rels"
+      },
+      "key": "url?inc=recording-rels&resource=https://open.spotify.com/track/3n3Ppam7vgaVa1iaRUc9Lp"
+    },
+    {
+      "endpoint": "release",
+      "params": {
+        "query": "barcode:000602547924094 OR barcode:00602547924094 OR barcode:0602547924094 OR barcode:602547924094",
+        "limit": "100"
+      },
+      "key": "release?limit=100&query=barcode:000602547924094 OR barcode:00602547924094 OR barcode:0602547924094 OR barcode:602547924094",
+      "barcode_sent": "00602547924094"
+    },
+    {
+      "endpoint": "release",
+      "params": {
+        "release-group": "1e5b7c9d-2f4a-4c6e-8a0b-3d5f7a9c1e03",
+        "inc": "url-rels+media+release-groups",
+        "limit": "100"
+      },
+      "key": "release?inc=url-rels+media+release-groups&limit=100&release-group=1e5b7c9d-2f4a-4c6e-8a0b-3d5f7a9c1e03"
+    }
+  ]
+}

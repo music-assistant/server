@@ -4,19 +4,29 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import socket
 from asyncio import TaskGroup
-from collections.abc import AsyncGenerator
+from collections import Counter
+from collections.abc import AsyncGenerator, Sequence
+from itertools import batched
 from typing import TYPE_CHECKING, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from aiohttp import ClientError, ClientResponseError
 from aiojellyfin import DEFAULT_FIELDS, Connection, ItemType, NotFound, authenticate_by_name
 from aiojellyfin import MediaLibrary as JellyMediaLibrary
+from aiojellyfin import Playlist as JellyPlaylist
 from aiojellyfin import Track as JellyTrack
+from aiojellyfin.session import NotFound as SessionNotFound
 from aiojellyfin.session import SessionConfiguration
 from music_assistant_models.enums import MediaType, ProviderFeature, StreamType
-from music_assistant_models.errors import LoginFailed, MediaNotFoundError, ProviderUnavailableError
+from music_assistant_models.errors import (
+    InvalidDataError,
+    LoginFailed,
+    MediaNotFoundError,
+    ProviderUnavailableError,
+)
 from music_assistant_models.media_items import (
     Album,
     Artist,
@@ -35,6 +45,7 @@ from music_assistant.constants import (
     UNKNOWN_ARTIST_ID_MBID,
 )
 from music_assistant.controllers.cache import use_cache
+from music_assistant.helpers.playlists import playlist_block_move_steps
 from music_assistant.mass import MusicAssistant
 from music_assistant.models import ProviderInstanceType
 from music_assistant.models.music_provider import MusicProvider
@@ -43,6 +54,7 @@ from music_assistant.providers.jellyfin.parsers import (
     parse_album,
     parse_artist,
     parse_loudness,
+    parse_lyrics,
     parse_playlist,
     parse_track,
     set_api_key,
@@ -51,6 +63,7 @@ from music_assistant.providers.jellyfin.parsers import (
 from .const import (
     ALBUM_FIELDS,
     ARTIST_FIELDS,
+    ARTWORK_PATH_PATTERN,
     COLLECTION_TYPE_MUSIC,
     COLLECTION_TYPE_PLAYLISTS,
     ITEM_KEY_COLLECTION_TYPE,
@@ -82,10 +95,12 @@ SUPPORTED_FEATURES = {
     ProviderFeature.LIBRARY_ALBUMS,
     ProviderFeature.LIBRARY_TRACKS,
     ProviderFeature.LIBRARY_PLAYLISTS,
+    ProviderFeature.PLAYLIST_TRACKS_EDIT,
     ProviderFeature.BROWSE,
     ProviderFeature.SEARCH,
     ProviderFeature.ARTIST_ALBUMS,
     ProviderFeature.SIMILAR_TRACKS,
+    ProviderFeature.LYRICS,
 }
 
 
@@ -147,6 +162,8 @@ class JellyfinProvider(MusicProvider):
     """Provider for a jellyfin music library."""
 
     _verify_ssl: bool = True
+    _supports_move: bool = False
+    _playlist_permission_semaphore: asyncio.Semaphore
 
     async def set_favorite(
         self, prov_item_id: str, media_type: MediaType, favorite: bool | None
@@ -177,6 +194,7 @@ class JellyfinProvider(MusicProvider):
 
     async def handle_async_init(self) -> None:
         """Initialize provider(instance) with given configuration."""
+        self._playlist_permission_semaphore = asyncio.Semaphore(5)
         username = str(self.get_setup_value(CONF_USERNAME) or "")
 
         # Device ID should be stable between reboots
@@ -228,78 +246,41 @@ class JellyfinProvider(MusicProvider):
                     username,
                     str(self.get_setup_value(CONF_PASSWORD) or ""),
                 )
-            except Exception as err:
-                raise LoginFailed(f"Authentication failed: {err}") from err
+            except (ClientError, TimeoutError) as err:
+                if isinstance(err, ClientResponseError) and err.status in (401, 403):
+                    raise LoginFailed(f"Authentication failed: {err}") from err
+                raise ProviderUnavailableError(f"Jellyfin server is unreachable: {err}") from err
+        info = await self._client._session.get_json("/System/Info/Public", params={})
+        version = tuple(int(part) for part in re.findall(r"\d+", info.get("Version", ""))[:2])
+        # Jellyfin before 10.11 places a track moved down one position too far
+        self._supports_move = version >= (10, 11)
+
+    @property
+    def supported_features(self) -> set[ProviderFeature]:
+        """Return the features supported by this provider and its Jellyfin server."""
+        if self._supports_move:
+            return {*self._supported_features, ProviderFeature.PLAYLIST_TRACKS_MOVE}
+        return self._supported_features
 
     @property
     def is_streaming_provider(self) -> bool:
         """Return True if the provider is a streaming provider."""
         return False
 
-    async def resolve_image(self, path: str) -> str | bytes:
+    async def resolve_image(self, path: str) -> str | bytes | None:
         """
-        Return an accessible Jellyfin artwork URL.
+        Return an accessible Jellyfin artwork URL, or None for a server path that is no artwork.
 
         :param path: Artwork URL or provider path to resolve.
         """
         if not path.startswith(f"{self._client.base_url}/"):
             # never hand the token to a host other than the configured Jellyfin server
             return set_api_key(path, None)
+        server_path = urlsplit(path[len(self._client.base_url) :]).path
+        if not ARTWORK_PATH_PATTERN.fullmatch(server_path):
+            return None
         # aiojellyfin has no public accessor for the access token
         return set_api_key(path, self._client._access_token)
-
-    async def _search_track(self, search_query: str, limit: int) -> list[Track]:
-        resultset = (
-            await self._client.tracks.search_term(search_query)
-            .limit(limit)
-            .enable_userdata()
-            .fields(*TRACK_FIELDS)
-            .request()
-        )
-        tracks = []
-        for item in resultset["Items"]:
-            tracks.append(parse_track(self.logger, self.instance_id, self._client, item))
-        return tracks
-
-    async def _search_album(self, search_query: str, limit: int) -> list[Album]:
-        # an "Artist - Album" style query: search on the album part only
-        albumname = search_query.split(" - ", 1)[1] if " - " in search_query else search_query
-        resultset = (
-            await self._client.albums.search_term(albumname)
-            .limit(limit)
-            .enable_userdata()
-            .fields(*ALBUM_FIELDS)
-            .request()
-        )
-        albums = []
-        for item in resultset["Items"]:
-            albums.append(parse_album(self.logger, self.instance_id, self._client, item))
-        return albums
-
-    async def _search_artist(self, search_query: str, limit: int) -> list[Artist]:
-        resultset = (
-            await self._client.artists.search_term(search_query)
-            .limit(limit)
-            .enable_userdata()
-            .fields(*ARTIST_FIELDS)
-            .request()
-        )
-        artists = []
-        for item in resultset["Items"]:
-            artists.append(parse_artist(self.logger, self.instance_id, self._client, item))
-        return artists
-
-    async def _search_playlist(self, search_query: str, limit: int) -> list[Playlist]:
-        resultset = (
-            await self._client.playlists.search_term(search_query)
-            .limit(limit)
-            .enable_userdata()
-            .request()
-        )
-        playlists = []
-        for item in resultset["Items"]:
-            playlists.append(parse_playlist(self.instance_id, self._client, item))
-        return playlists
 
     @use_cache(60 * 15)  # Cache for 15 minutes
     async def search(
@@ -396,12 +377,21 @@ class JellyfinProvider(MusicProvider):
                 .enable_userdata()
                 .stream(100)
             )
+            batch: list[JellyPlaylist] = []
             async for playlist in stream:
-                if ITEM_KEY_MEDIA_TYPE in playlist:  # Only jellyfin has this property
-                    if playlist[ITEM_KEY_MEDIA_TYPE] == MEDIA_TYPE_AUDIO:
-                        yield parse_playlist(self.instance_id, self._client, playlist)
-                else:  # emby playlists are only audio type
-                    yield parse_playlist(self.instance_id, self._client, playlist)
+                if (
+                    ITEM_KEY_MEDIA_TYPE in playlist
+                    and playlist[ITEM_KEY_MEDIA_TYPE] != MEDIA_TYPE_AUDIO
+                ):
+                    continue
+                batch.append(playlist)
+                if len(batch) == 100:
+                    for item in await self._enrich_playlists(batch):
+                        yield item
+                    batch = []
+            if batch:
+                for item in await self._enrich_playlists(batch):
+                    yield item
 
     async def get_album(self, prov_album_id: str) -> Album:
         """Get full album details by id."""
@@ -454,10 +444,19 @@ class JellyfinProvider(MusicProvider):
     async def get_track(self, prov_track_id: str) -> Track:
         """Get full track details by id."""
         try:
-            track = await self._client.get_track(prov_track_id)
+            jellyfin_track = await self._client.get_track(prov_track_id)
         except NotFound:
             raise MediaNotFoundError(f"Item {prov_track_id} not found")
-        return parse_track(self.logger, self.instance_id, self._client, track)
+        track = parse_track(self.logger, self.instance_id, self._client, jellyfin_track)
+        try:
+            raw = await self._client._session.get_json(f"/Audio/{prov_track_id}/Lyrics", params={})
+        except SessionNotFound:
+            return track
+        except ClientError as err:
+            self.logger.debug("Could not fetch lyrics for %s: %s", prov_track_id, err)
+            return track
+        track.metadata.lyrics, track.metadata.lrc_lyrics = parse_lyrics(raw)
+        return track
 
     @use_cache(60 * 15)  # Cache for 15 minutes
     async def get_playlist(self, prov_playlist_id: str) -> Playlist:
@@ -466,7 +465,65 @@ class JellyfinProvider(MusicProvider):
             playlist = await self._client.get_playlist(prov_playlist_id)
         except NotFound:
             raise MediaNotFoundError(f"Item {prov_playlist_id} not found")
-        return parse_playlist(self.instance_id, self._client, playlist)
+        result = parse_playlist(self.instance_id, self._client, playlist)
+        result.is_editable = await self._can_edit_playlist(prov_playlist_id)
+        return result
+
+    async def add_playlist_tracks(self, prov_playlist_id: str, prov_track_ids: list[str]) -> None:
+        """Append tracks to a playlist using the connected Jellyfin account."""
+        if not prov_track_ids:
+            return
+        await self._edit_playlist_items(
+            prov_playlist_id,
+            "POST",
+            {"ids": ",".join(prov_track_ids), "userId": self._client._user_id},
+        )
+
+    async def remove_playlist_tracks(
+        self, prov_playlist_id: str, positions_to_remove: tuple[int, ...]
+    ) -> None:
+        """Remove the selected one-based playlist positions."""
+        if not positions_to_remove:
+            return
+        if any(position < 1 for position in positions_to_remove):
+            raise InvalidDataError("Playlist positions must be positive")
+        entry_ids = await self._get_playlist_entry_ids(prov_playlist_id)
+        removed = [
+            _entry_id_at(entry_ids, position) for position in sorted(set(positions_to_remove))
+        ]
+        # Jellyfin removes every entry that shares the given entry id
+        entry_counts = Counter(entry_ids)
+        if any(entry_counts[entry_id] != count for entry_id, count in Counter(removed).items()):
+            raise InvalidDataError(
+                "Jellyfin can only remove all copies of a track that is in the playlist "
+                "more than once"
+            )
+        await self._edit_playlist_items(
+            prov_playlist_id, "DELETE", {"entryIds": ",".join(dict.fromkeys(removed))}
+        )
+
+    async def move_playlist_track(
+        self, prov_playlist_id: str, from_position: int, to_position: int
+    ) -> None:
+        """Move one track of a playlist to another position (both 1-based)."""
+        await self.move_playlist_tracks(prov_playlist_id, [from_position], to_position)
+
+    async def move_playlist_tracks(
+        self, prov_playlist_id: str, positions: Sequence[int], to_position: int | None = None
+    ) -> None:
+        """Move tracks of a playlist as one block to another position (all 1-based)."""
+        entry_ids = await self._get_playlist_entry_ids(prov_playlist_id)
+        if to_position is None:
+            to_position = len(entry_ids) - len(positions) + 1
+        steps = playlist_block_move_steps(len(entry_ids), positions, to_position)
+        moves = _plan_jellyfin_moves(entry_ids, steps)
+        try:
+            for entry_id, new_index in moves:
+                await self._send_request(
+                    "POST", f"/Playlists/{prov_playlist_id}/Items/{entry_id}/Move/{new_index}"
+                )
+        finally:
+            await self.forget_playlist_tracks(prov_playlist_id)
 
     @use_cache(3600)  # Cache for 1 hour
     async def get_playlist_tracks(self, prov_playlist_id: str, page: int = 0) -> list[Track]:
@@ -557,6 +614,56 @@ class JellyfinProvider(MusicProvider):
             for track in resp["Items"]
         ]
 
+    async def _search_track(self, search_query: str, limit: int) -> list[Track]:
+        resultset = (
+            await self._client.tracks.search_term(search_query)
+            .limit(limit)
+            .enable_userdata()
+            .fields(*TRACK_FIELDS)
+            .request()
+        )
+        tracks = []
+        for item in resultset["Items"]:
+            tracks.append(parse_track(self.logger, self.instance_id, self._client, item))
+        return tracks
+
+    async def _search_album(self, search_query: str, limit: int) -> list[Album]:
+        # an "Artist - Album" style query: search on the album part only
+        albumname = search_query.split(" - ", 1)[1] if " - " in search_query else search_query
+        resultset = (
+            await self._client.albums.search_term(albumname)
+            .limit(limit)
+            .enable_userdata()
+            .fields(*ALBUM_FIELDS)
+            .request()
+        )
+        albums = []
+        for item in resultset["Items"]:
+            albums.append(parse_album(self.logger, self.instance_id, self._client, item))
+        return albums
+
+    async def _search_artist(self, search_query: str, limit: int) -> list[Artist]:
+        resultset = (
+            await self._client.artists.search_term(search_query)
+            .limit(limit)
+            .enable_userdata()
+            .fields(*ARTIST_FIELDS)
+            .request()
+        )
+        artists = []
+        for item in resultset["Items"]:
+            artists.append(parse_artist(self.logger, self.instance_id, self._client, item))
+        return artists
+
+    async def _search_playlist(self, search_query: str, limit: int) -> list[Playlist]:
+        resultset = (
+            await self._client.playlists.search_term(search_query)
+            .limit(limit)
+            .enable_userdata()
+            .request()
+        )
+        return await self._enrich_playlists(resultset["Items"])
+
     async def _get_music_libraries(self) -> list[JellyMediaLibrary]:
         """Return all supported libraries a user has access to."""
         response = await self._client.get_media_folders()
@@ -589,6 +696,91 @@ class JellyfinProvider(MusicProvider):
             raise NotFound(item_id)
         return cast("JellyTrack", raw)
 
+    async def _enrich_playlists(self, items: list[JellyPlaylist]) -> list[Playlist]:
+        """Add cached edit permissions to a playlist listing, preserving its order."""
+        playlists = [parse_playlist(self.instance_id, self._client, item) for item in items]
+        async with TaskGroup() as group:
+            permissions = [
+                group.create_task(self._can_edit_playlist(item.item_id)) for item in playlists
+            ]
+        for playlist, permission in zip(playlists, permissions, strict=True):
+            playlist.is_editable = permission.result()
+        return playlists
+
+    @use_cache(60 * 5)
+    async def _can_edit_playlist(self, playlist_id: str) -> bool:
+        """Return the connected user's edit permission, cached for five minutes."""
+        async with self._playlist_permission_semaphore:
+            try:
+                permission = await self._client._session.get_json(
+                    f"/Playlists/{playlist_id}/Users/{self._client._user_id}", params={}
+                )
+            except SessionNotFound:
+                return False
+            except (ClientError, TimeoutError) as err:
+                if isinstance(err, ClientResponseError) and err.status == 401:
+                    raise
+                if not isinstance(err, ClientResponseError) or err.status != 403:
+                    self.logger.warning(
+                        "Unable to check edit permission for Jellyfin playlist %s (%s); "
+                        "keeping it read-only",
+                        playlist_id,
+                        type(err).__name__,
+                    )
+                return False
+        return permission.get("CanEdit") is True
+
+    async def _edit_playlist_items(
+        self, playlist_id: str, method: str, params: dict[str, str]
+    ) -> None:
+        """Edit playlist entries using the connection's authenticated session."""
+        key = "ids" if method == "POST" else "entryIds"
+        try:
+            # 100 Jellyfin IDs leave ample room below Kestrel's 8 KiB request-line limit.
+            for batch in batched(params[key].split(","), 100, strict=False):
+                await self._send_request(
+                    method,
+                    f"/Playlists/{playlist_id}/Items",
+                    {**params, key: ",".join(batch)},
+                )
+        finally:
+            await self.forget_playlist_tracks(playlist_id)
+
+    async def _get_playlist_entry_ids(self, playlist_id: str) -> list[str | None]:
+        """Return the entry id of every playlist position, in playlist order."""
+        entry_ids: list[str | None] = []
+        while True:
+            result = await self._client._session.get_json(
+                f"/Playlists/{playlist_id}/Items",
+                params={
+                    "userId": self._client._user_id,
+                    "startIndex": str(len(entry_ids)),
+                    "limit": "100",
+                },
+            )
+            entry_ids.extend(item.get("PlaylistItemId") for item in result["Items"])
+            if not result["Items"] or len(entry_ids) >= result["TotalRecordCount"]:
+                return entry_ids
+
+    async def _send_request(
+        self, method: str, path: str, params: dict[str, str] | None = None
+    ) -> None:
+        """Send a write request using the connection's authenticated session."""
+        # aiojellyfin has no playlist writers; reuse its authenticated session settings.
+        config = self._client._session_config
+        async with config.session.request(
+            method,
+            f"{self._client.base_url}{path}",
+            params=params,
+            headers={
+                "Authorization": config.authentication_header(self._client._access_token),
+                "User-Agent": config.user_agent,
+            },
+            ssl=config.verify_ssl,
+            raise_for_status=True,
+        ) as response:
+            await response.read()
+
 
 def _normalize_jellyfin_media_url(url: str) -> str:
     """Return a media URL using Jellyfin's supported auth parameter."""
@@ -599,3 +791,30 @@ def _normalize_jellyfin_media_url(url: str) -> str:
 
     query = [("apiKey" if key.lower() == "api_key" else key, value) for key, value in query]
     return urlunsplit(parsed._replace(query=urlencode(query)))
+
+
+def _entry_id_at(entry_ids: list[str | None], position: int) -> str:
+    """Return the entry id at a one-based playlist position."""
+    if not 1 <= position <= len(entry_ids) or not (entry_id := entry_ids[position - 1]):
+        raise InvalidDataError("Playlist position is unavailable or has no entry ID")
+    return entry_id
+
+
+def _plan_jellyfin_moves(
+    entry_ids: list[str | None], steps: list[tuple[int, int]]
+) -> list[tuple[str, int]]:
+    """Return the (entry id, zero-based index) Move calls for the single-track steps."""
+    current = list(entry_ids)
+    moves: list[tuple[str, int]] = []
+    for from_position, to_position in steps:
+        entry_id = _entry_id_at(current, from_position)
+        # Jellyfin looks up the moved entry, and the entry it lands after, by entry id and
+        # takes the first match, so both must be the first copy of their track
+        anchor = to_position - 1 if 1 < to_position < len(current) else from_position
+        if any(current.index(current[pos - 1]) != pos - 1 for pos in (from_position, anchor)):
+            raise InvalidDataError(
+                "Jellyfin cannot move a repeated copy of a track, or place a track right after one"
+            )
+        current.insert(to_position - 1, current.pop(from_position - 1))
+        moves.append((entry_id, to_position - 1))
+    return moves

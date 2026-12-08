@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator, Awaitable
 from typing import TYPE_CHECKING
 
@@ -293,6 +294,7 @@ class YotoProvider(MusicProvider):
         async for episode in self.get_podcast_episodes(card_id):
             if episode.item_id == prov_episode_id:
                 return episode
+            await asyncio.sleep(0)  # yield to eventloop
         raise MediaNotFoundError(f"Episode {prov_episode_id} not found")
 
     async def get_library_radios(self) -> AsyncGenerator[Radio]:
@@ -500,7 +502,9 @@ class YotoProvider(MusicProvider):
                 total_duration += chapter_duration
             else:
                 self.logger.warning(
-                    f"Audiobook {card_id} has a chapter {chapter.title} with no track data, or zero duration - skipping"
+                    "Audiobook %s has a chapter %s with no track data, or zero duration - skipping",
+                    card_id,
+                    chapter.title,
                 )
 
         return Audiobook(
@@ -657,7 +661,7 @@ class YotoProvider(MusicProvider):
                     ),
                 )
             else:
-                self.logger.warning(f"No tracks found for radio station {station.key}")
+                self.logger.warning("No tracks found for radio station %s", station.key)
 
     async def _refresh_hook(self, token: YotoToken) -> None:
         """Store updated refresh token."""
