@@ -264,3 +264,31 @@ async def test_tracks_named_by_an_earlier_version_are_read_again_once(
         INSTANCE_ID, CONF_FILE_NAMES_REREAD_DUE, False
     )
     assert await _sync(provider, library) == []
+
+
+async def test_a_track_number_guessed_by_an_earlier_version_is_dropped(
+    mass: MusicAssistant, library: Library
+) -> None:
+    """A number an earlier version read from a name that starts with one is not kept."""
+    for name, artist in (
+        ("50 Cent - In Da Club", "50 Cent"),
+        ("Queen - Bohemian Rhapsody", "Queen"),
+    ):
+        library.add(
+            f"Mix/{name}.mp3",
+            title=name.partition(" - ")[2],
+            artist=artist,
+            album="Mix",
+            albumartist="Various",
+        )
+    provider = await _load_provider(mass, library)
+    with patch.object(AlbumTracks, "track_fields", new=_named_as_before):
+        await _sync(provider, library)
+    assert (await _tracks(mass))["Mix/50 Cent - In Da Club.mp3"] == ("In Da Club", ["50 Cent"], 50)
+    mass.config.set_raw_provider_config_value(INSTANCE_ID, CONF_FILE_NAMES_REREAD_DUE, True)
+
+    # the other file of the folder is read along, to judge the names together
+    assert "50 Cent - In Da Club.mp3" in await _sync(provider, library)
+
+    assert (await _tracks(mass))["Mix/50 Cent - In Da Club.mp3"] == ("In Da Club", ["50 Cent"], 0)
+    assert await _sync(provider, library) == []

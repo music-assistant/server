@@ -7,13 +7,14 @@ the names of all files of the folder with gaps in their tags carry one in the sa
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 from music_assistant.constants import UNKNOWN_ARTIST
-from music_assistant.helpers.tags import split_artists
+from music_assistant.helpers.tags import split_artists, track_from_file_name
 from music_assistant.helpers.util import parse_title_and_version
 
 if TYPE_CHECKING:
@@ -166,6 +167,29 @@ def named_by_earlier_rule(path: str, name: str, artists: Collection[str]) -> boo
         or name_now.count(_ARTIST_SEPARATOR) > 1
         or (not separator and name_now[:1].isdigit())
     )
+
+
+def numbered_by_earlier_rule(track_numbers: Mapping[str, Collection[int]]) -> set[str]:
+    """
+    Return the files whose track number an earlier version took from their name alone.
+
+    That version took a number a name starts or ends with for the track number, whatever the
+    other files of the folder were named. A file is returned when the library holds such a
+    number for it that the names of its folder do not give now.
+
+    :param track_numbers: The track numbers of each library track of a source, by its path.
+    """
+    folders: dict[str, dict[str, str]] = {}
+    for path in track_numbers:
+        folders.setdefault(os.path.dirname(path), {})[path] = Path(path).stem
+    files: set[str] = set()
+    for names in folders.values():
+        names_now = read_file_names(names)
+        for path in names:
+            earlier_number = track_from_file_name(Path(path).name.split(".")[0])
+            if earlier_number in track_numbers[path] and names_now[path].track != earlier_number:
+                files.add(path)
+    return files
 
 
 def _readable(name: str) -> str:

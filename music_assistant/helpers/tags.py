@@ -338,6 +338,29 @@ def split_artists(
     return tuple(final_artists) if final_artists else artists
 
 
+def track_from_file_name(name: str) -> int | None:
+    """
+    Return the track number a file name starts or ends with, if any.
+
+    :param name: The name of the file, without its extension.
+    """
+    # this can be in the form of 01 - title.mp3
+    # or 01-title.mp3
+    # or 01.title.mp3
+    # or 01 title.mp3
+    # or 1. title.mp3
+    for splitpos in (4, 3, 2, 1):
+        firstpart = name[:splitpos].strip()
+        if firstpart.isnumeric():
+            return try_parse_int(firstpart, None)
+    # fallback to parsing from last part of filename (if present)
+    # this can be in the form of title 01.mp3
+    lastpart = name.rsplit(" ", maxsplit=1)[-1]
+    if lastpart.isnumeric():
+        return try_parse_int(lastpart, None)
+    return None
+
+
 @dataclass
 class AudioTagsChapter:
     """Chapter data from an audio file."""
@@ -535,23 +558,7 @@ class AudioTags:
         """Return track tag if present."""
         if tag := self.tags.get("track"):
             return try_parse_int(tag.split("/")[0], None)
-        # fallback to parsing from filename (if present)
-        # this can be in the form of 01 - title.mp3
-        # or 01-title.mp3
-        # or 01.title.mp3
-        # or 01 title.mp3
-        # or 1. title.mp3
-        filename = self._filename_stem
-        for splitpos in (4, 3, 2, 1):
-            firstpart = filename[:splitpos].strip()
-            if firstpart.isnumeric():
-                return try_parse_int(firstpart, None)
-        # fallback to parsing from last part of filename (if present)
-        # this can be in the form of title 01.mp3
-        lastpart = filename.split(" ")[-1]
-        if lastpart.isnumeric():
-            return try_parse_int(lastpart, None)
-        return None
+        return track_from_file_name(self._filename_stem)
 
     @property
     def year(self) -> int | None:

@@ -889,6 +889,25 @@ class TracksController(MediaControllerBase[Track]):
         with suppress(MediaNotFoundError):
             await invalidate_listings(self.mass, await self.get_library_item(db_id))
 
+    async def clear_album_track_number(self, item_id: str | int, album_id: str | int) -> None:
+        """
+        Clear the track number of a library track on a library album.
+
+        :param item_id: The library item id of the track.
+        :param album_id: The library item id of the album.
+        """
+        db_id = int(item_id)  # ensure integer
+        db_album_id = int(album_id)  # ensure integer
+        await self.mass.music.database.update(
+            DB_TABLE_ALBUM_TRACKS, {"track_id": db_id, "album_id": db_album_id}, {"track_number": 0}
+        )
+        with suppress(MediaNotFoundError):
+            await invalidate_listings(
+                self.mass, await self.mass.music.albums.get_library_item(db_album_id)
+            )
+        with suppress(MediaNotFoundError):
+            await invalidate_listings(self.mass, await self.get_library_item(db_id))
+
     async def set_identifiers(
         self,
         item_id: str,

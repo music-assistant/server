@@ -68,6 +68,11 @@ now, in that folder and in the other folders of the album, so the whole album ta
 artist its files give it now. It also reads again the files of that folder whose names now give
 another title, artist or track number.
 
+A changed file also takes back what it no longer gives: its track leaves the album it no longer
+names, and loses its track number on the album when the file gives none. Both hold only for an
+album no other source provides and a track with one file, since otherwise another source or file
+may be what placed or numbered the track.
+
 What each file says about its album is cached per folder with the file's checksum, so a folder is
 read in full once and afterwards only for its new and changed files. During a sync the tags of a
 file are read once, for both its own track and the album of its folder. A folder is only read for

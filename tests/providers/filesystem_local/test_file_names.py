@@ -10,6 +10,7 @@ from music_assistant.providers.filesystem_local.file_names import (
     NameFields,
     TrackFields,
     named_by_earlier_rule,
+    numbered_by_earlier_rule,
     read_file_names,
     reads_alone,
 )
@@ -242,3 +243,28 @@ def test_tracks_named_by_the_earlier_rule(
 ) -> None:
     """A library track named from its file name alone is told apart from one named by tags."""
     assert named_by_earlier_rule(path, name, artists) is expected
+
+
+def test_track_numbers_guessed_by_the_earlier_rule() -> None:
+    """A stored track number is told apart when only the earlier rule read it from the name."""
+    track_numbers: dict[str, set[int]] = {
+        # the earlier rule took the number a name starts or ends with
+        "Mix/50 Cent - In Da Club.mp3": {50},
+        "Mix/10cc - Dreadlock Holiday.mp3": {10},
+        "Mix/1979.mp3": {1979},
+        "Mix/Song 2.mp3": {2},
+        # a tag gave another number, or the library holds none
+        "Mix/3 Doors Down - Kryptonite.mp3": {7},
+        "Mix/2 Unlimited - No Limit.mp3": set(),
+        # the names of the folder give the same number now
+        **{f"Album/{n:02} Song {n}.mp3": {n} for n in range(1, 15)},
+        "Kept/02 - A.mp3": {2},
+        "Kept/14 - B.mp3": {14},
+    }
+
+    assert numbered_by_earlier_rule(track_numbers) == {
+        "Mix/50 Cent - In Da Club.mp3",
+        "Mix/10cc - Dreadlock Holiday.mp3",
+        "Mix/1979.mp3",
+        "Mix/Song 2.mp3",
+    }

@@ -171,7 +171,7 @@ from .cue import (
     make_cue_track_id,
     parse_cue_track_id,
 )
-from .file_names import TrackFields, named_by_earlier_rule
+from .file_names import TrackFields, named_by_earlier_rule, numbered_by_earlier_rule
 from .helpers import (
     FileSystemItem,
     ScanErrors,
@@ -2892,19 +2892,21 @@ class LocalFileSystemProvider(MusicProvider):
             )
             await self.mass.music.tracks.add_item_to_library(track, overwrite_existing=True)
             if prior is not None:
-                await self._unlink_stale_albums(track, prior)
+                await self._drop_stale_album_links(track, prior)
 
-    async def _unlink_stale_albums(self, track: Track, prior: Track) -> None:
+    async def _drop_stale_album_links(self, track: Track, prior: Track) -> None:
         """
-        Unlink a changed file's library track from albums of this source its tags no longer name.
+        Drop what a changed file no longer gives from the album links of its library track.
 
-        Albums left without tracks are removed by the orphan cleanup at the end of the sync.
+        The track is unlinked from albums of this source the file no longer names, and loses the
+        track number on its album when the file gives none. Albums left without tracks are
+        removed by the orphan cleanup at the end of the sync.
 
         :param track: The track as just parsed from the changed file.
         :param prior: The library track as it was before the changed file was written to it.
         """
         # with more than one file of this source on the library track, it can not be told
-        # which of those files placed the track on which album
+        # which of those files placed the track on which album, or gave its number
         if sum(x.provider_instance == self.instance_id for x in prior.provider_mappings) > 1:
             return
         keep_album_id: str | None = None
@@ -2918,18 +2920,25 @@ class LocalFileSystemProvider(MusicProvider):
         for db_row in await self.mass.music.database.get_rows(
             DB_TABLE_ALBUM_TRACKS, {"track_id": int(prior.item_id)}, limit=0
         ):
-            if str(db_row["album_id"]) == keep_album_id:
+            kept = str(db_row["album_id"]) == keep_album_id
+            if kept and (track.track_number or not db_row["track_number"]):
                 continue
             try:
                 linked_album = await self.mass.music.albums.get_library_item(db_row["album_id"])
             except MediaNotFoundError:
                 continue
             # an album of another source, or one shared with another source, is left alone:
-            # that source may still place the track on it, and the orphan cleanup would
-            # otherwise remove the shared album as a whole
+            # that source may still place the track on it or number it, and the orphan cleanup
+            # would otherwise remove the shared album as a whole
             if not linked_album.provider_mappings or any(
                 x.provider_instance != self.instance_id for x in linked_album.provider_mappings
             ):
+                continue
+            if kept:
+                # a library track keeps the number it had when an update brings none
+                await self.mass.music.tracks.clear_album_track_number(
+                    prior.item_id, linked_album.item_id
+                )
                 continue
             self.logger.debug(
                 "%s no longer names album %s, unlinking it", track.item_id, linked_album.name
@@ -2995,18 +3004,20 @@ class LocalFileSystemProvider(MusicProvider):
         return frozenset(paths)
 
     async def _files_named_by_earlier_rule(self) -> frozenset[str]:
-        """Return the files of this source whose track an earlier version named from the file name."""
+        """Return the files of this source an earlier version named or numbered by their name."""
         assert self.mass.music.database
         query = (
-            f"SELECT pm.provider_item_id, tracks.name, artists.name AS artist_name "
-            f"FROM {DB_TABLE_PROVIDER_MAPPINGS} pm "
+            f"SELECT pm.provider_item_id, tracks.name, artists.name AS artist_name, "
+            f"album_tracks.track_number FROM {DB_TABLE_PROVIDER_MAPPINGS} pm "
             f"JOIN {DB_TABLE_TRACKS} tracks ON tracks.item_id = pm.item_id "
             f"LEFT JOIN {DB_TABLE_TRACK_ARTISTS} track_artists "
             "ON track_artists.track_id = pm.item_id "
             f"LEFT JOIN {DB_TABLE_ARTISTS} artists ON artists.item_id = track_artists.artist_id "
+            f"LEFT JOIN {DB_TABLE_ALBUM_TRACKS} album_tracks ON album_tracks.track_id = pm.item_id "
             "WHERE pm.media_type = 'track' AND pm.provider_instance = :instance_id"
         )
         tracks: dict[str, tuple[str, set[str]]] = {}
+        track_numbers: dict[str, set[int]] = {}
         for db_row in await self.mass.music.database.get_rows_from_query(
             query, {"instance_id": self.instance_id}, limit=0
         ):
@@ -3017,7 +3028,10 @@ class LocalFileSystemProvider(MusicProvider):
             artists = tracks.setdefault(item_id, (db_row["name"], set()))[1]
             if db_row["artist_name"]:
                 artists.add(db_row["artist_name"])
-        paths: set[str] = set()
+            numbers = track_numbers.setdefault(item_id, set())
+            if db_row["track_number"]:
+                numbers.add(db_row["track_number"])
+        paths = await asyncio.to_thread(numbered_by_earlier_rule, track_numbers)
         for path, (name, artists) in tracks.items():
             await asyncio.sleep(0)
             if named_by_earlier_rule(path, name, artists):
