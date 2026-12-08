@@ -38,7 +38,7 @@ PLAYBACK_STATE_MAP = {
 SOURCE_TIDAL = "Tidal"
 SOURCE_AIRPLAY = "AirPlay"
 SOURCE_SPOTIFY = "Spotify"
-SOURCE_RADIOPARADISE = "Radio Paradise"
+SOURCE_RADIOPARADISE = "RadioParadise"
 SOURCE_TUNEIN = "TuneIn"
 SOURCE_HTTP = "http"
 SOURCE_BLUETOOTH = "Bluetooth"
@@ -120,8 +120,8 @@ PLAYER_SOURCE_MAP = {
         name="Local Music",
         passive=True,
         can_play_pause=True,
-        can_next_previous=False,
-        can_seek=False,
+        can_next_previous=True,
+        can_seek=True,
     ),
 }
 
