@@ -15,21 +15,25 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import MagicMock
 
 import pytest
+from music_assistant_models.auth import User, UserRole
+from music_assistant_models.config_entries import ProviderAccess
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import MediaNotFoundError, ResourceTemporarilyUnavailable
-from music_assistant_models.media_items import Playlist, Track
+from music_assistant_models.media_items import Album, Playlist, ProviderMapping, Track
 from music_assistant_models.queue_item import QueueItem
 
-from music_assistant.constants import DB_TABLE_MEDIA_PROGRESS
+from music_assistant.constants import CONF_PROVIDERS, DB_TABLE_MEDIA_PROGRESS
 from music_assistant.controllers.player_queues import managed_pool
 from music_assistant.controllers.player_queues.constants import (
     MANAGED_POOL_MAX,
     MANAGED_POOL_TARGET,
 )
+from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.helpers.provider_access import exact_provider
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.radio_playlist import radio_playlist_uri
+from tests.common import set_music_source_access
 
 from .conftest import demo_players, wait_for
 
@@ -503,3 +507,73 @@ async def test_not_found_while_its_service_is_not_loaded_keeps_source(
     pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=False)
 
     assert sorted(track.item_id for track in pool) == sorted(f"0_0_{i}" for i in range(20))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mappings", "kept"),
+    [
+        # their own account is not loaded; another user's account that holds it is
+        ({"tidal--own": True, "test": False}, True),
+        # their own account is loaded and does not find it
+        ({"test": True}, False),
+        # it is only on accounts this user may not use
+        ({"test": False, "tidal--other": False}, False),
+    ],
+    ids=["own-account-not-loaded", "own-account-loaded", "no-own-account"],
+)
+async def test_not_found_for_a_limited_user_counts_only_their_services(
+    e2e_mass: MusicAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    mappings: dict[str, bool],
+    kept: bool,
+) -> None:
+    """For a user limited to some music sources, only their own services can report a source gone."""
+    queue_id = demo_players(e2e_mass)[0].player_id
+    test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
+    assert test_prov is not None
+    user = User(user_id="limited", username="limited", role=UserRole.USER)
+    e2e_mass.player_queues.queue_data(queue_id).userid = user.user_id
+    # the "test" key stands for the loaded test provider, the others are accounts never loaded
+    access = {
+        test_prov.instance_id if key == "test" else key: ProviderAccess(
+            owner=user.user_id if own else "someone-else"
+        )
+        for key, own in mappings.items()
+    }
+    set_music_source_access(
+        e2e_mass, {key: value for key, value in access.items() if key != test_prov.instance_id}
+    )
+    e2e_mass.config.set(
+        f"{CONF_PROVIDERS}/{test_prov.instance_id}/access", access[test_prov.instance_id].to_dict()
+    )
+
+    # a library album on exactly these accounts
+    album = Album.from_dict((await test_prov.get_album("0_0")).to_dict())
+    album.item_id = "1"
+    album.provider = "library"
+    album.provider_mappings = {
+        ProviderMapping(
+            item_id="0_0", provider_domain=instance.split("--")[0], provider_instance=instance
+        )
+        for instance in access
+    }
+    sources = cast("list[MediaItemType]", [album])
+    e2e_mass.player_queues.queue_data(queue_id).source_items = sources
+    _fail_fetches(e2e_mass, monkeypatch, {1: MediaNotFoundError(f"{album.name} was not found")})
+
+    set_current_user(user)
+    try:
+        with caplog.at_level(logging.WARNING):
+            pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=True)
+    finally:
+        set_current_user(None)
+
+    assert pool == []
+    assert (e2e_mass.player_queues.queue_data(queue_id).source_items == sources) is kept
+    warned = any(
+        record.levelno == logging.WARNING and album.name in record.getMessage()
+        for record in caplog.records
+    )
+    assert warned is kept

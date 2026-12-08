@@ -54,7 +54,8 @@ from music_assistant.controllers.player_queues.helpers import (
     space_by_artist,
 )
 from music_assistant.controllers.player_queues.smart_fade_ordering import order_tracks
-from music_assistant.helpers.provider_access import exact_provider
+from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
+from music_assistant.helpers.provider_access import exact_provider, hidden_music_sources
 from music_assistant.helpers.track_filter import track_filter
 
 if TYPE_CHECKING:
@@ -364,10 +365,13 @@ class ManagedPool:
         return [track for track in tracks if isinstance(track, Track) and can_be_enqueued(track)]
 
     def _has_loaded_service(self, media_item: MediaItemType) -> bool:
-        """Return whether a service the source lives on is loaded, True when it names none."""
+        """Return whether a service the user may play the source from is loaded, True if none."""
         instances = {mapping.provider_instance for mapping in media_item.provider_mappings}
         if media_item.provider != "library":
             instances.add(media_item.provider)
+        # the services the library picks from for this user: no user means no restriction
+        if user := get_current_user():
+            instances -= hidden_music_sources(self.mass, user)
         return not instances or any(exact_provider(self.mass, instance) for instance in instances)
 
     async def _materialize(
