@@ -5532,12 +5532,17 @@ async def test_a_group_is_only_returned_to_after_a_reconnect(rig: _Rig, case: st
     if case != "attached":
         rig.protocol.player = None
 
+    removed_at = rig.mass.loop.time()
     await rig.manager.remove_bridge(PLAYER_ID)
     if case == "removed for good":
         await rig.manager.remove_bridge(PLAYER_ID, permanent=True)
     if case == "too late":
         _group, until = rig.manager._groups_to_return_to[PLAYER_ID]
-        assert until == pytest.approx(rig.mass.loop.time() + RECONNECT_REJOIN_WINDOW, abs=1)
+        assert (
+            removed_at + RECONNECT_REJOIN_WINDOW
+            <= until
+            <= rig.mass.loop.time() + RECONNECT_REJOIN_WINDOW
+        )
         rig.manager._groups_to_return_to[PLAYER_ID] = (group, rig.mass.loop.time() - 1)
     # the bridge that follows has a client of its own, in a group of its own
     new_client = MagicMock()

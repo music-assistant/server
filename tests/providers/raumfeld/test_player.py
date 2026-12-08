@@ -1278,13 +1278,14 @@ async def test_resuming_an_external_source_does_not_count_the_pause() -> None:
     player._attr_playback_state = PlaybackState.PAUSED
     player._attr_elapsed_time = 70.0
     player._attr_elapsed_time_last_updated = time.time() - 10
+    started = time.time()
     with (
         patch.object(player, "update_state"),
         patch.object(player, "_transport_action", AsyncMock()),
     ):
         await player.play()
     assert player._attr_elapsed_time == 70.0
-    assert time.time() - player._attr_elapsed_time_last_updated < 1
+    assert started <= player._attr_elapsed_time_last_updated <= time.time()
 
 
 async def test_a_poll_older_than_a_play_command_is_not_applied() -> None:

@@ -169,8 +169,11 @@ def test_sleep_timer_stop_position(
     assert get_sleep_timer_stop_position(mode, queue_item, elapsed_time) == expected
 
 
-def test_set_sleep_timer_target_pins_the_end_of_the_chapter() -> None:
+def test_set_sleep_timer_target_pins_the_end_of_the_chapter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The target is the end of the chapter playing now, the estimate counts down to it."""
+    monkeypatch.setattr(time, "time", lambda: 1_000.0)
     ctrl, queue, mass = _controller()
 
     expires_at = ctrl.set_sleep_timer_target("q1", SleepTimerMode.END_OF_CHAPTER)
@@ -178,7 +181,7 @@ def test_set_sleep_timer_target_pins_the_end_of_the_chapter() -> None:
     assert ctrl._queue_data["q1"].sleep_timer_target == SleepTimerTarget(
         SleepTimerMode.END_OF_CHAPTER, "item_1", 100
     )
-    assert expires_at == pytest.approx(time.time() + 60, abs=0.1)
+    assert expires_at == 1_060
     mass.players.update_sleep_timer.assert_called_once_with(
         "q1", SleepTimerMode.END_OF_CHAPTER, expires_at
     )
@@ -277,8 +280,11 @@ async def test_chapters_that_arrive_late_move_a_chapter_timer(
     assert mass.players.update_sleep_timer.call_args.args[:2] == ("q1", mode)
 
 
-def test_queue_stops_once_it_reaches_the_sleep_timer_position() -> None:
+def test_queue_stops_once_it_reaches_the_sleep_timer_position(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Position reports re-estimate the stop until one reaches it, then the queue stops."""
+    monkeypatch.setattr(time, "time", lambda: 1_000.0)
     ctrl, queue, mass = _controller()
     ctrl.set_sleep_timer_target("q1", SleepTimerMode.END_OF_CHAPTER)
     queue.elapsed_time = 99
@@ -287,9 +293,7 @@ def test_queue_stops_once_it_reaches_the_sleep_timer_position() -> None:
     ctrl._handle_sleep_timer(queue, *_states(PlaybackState.PLAYING, "item_1"))
 
     assert "_handle_stop" not in _scheduled(mass)
-    mass.players.update_sleep_timer.assert_called_with(
-        "q1", SleepTimerMode.END_OF_CHAPTER, pytest.approx(time.time() + 1, abs=0.1)
-    )
+    mass.players.update_sleep_timer.assert_called_with("q1", SleepTimerMode.END_OF_CHAPTER, 1_001)
 
     queue.elapsed_time = 100
     queue.elapsed_time_last_updated = time.time()
