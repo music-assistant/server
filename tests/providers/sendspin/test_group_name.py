@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 from unittest.mock import patch
 
+import pytest
 from music_assistant_models.constants import PLAYER_CONTROL_FAKE
 
 from music_assistant.constants import CONF_POWER_CONTROL
@@ -21,6 +22,8 @@ PHONE = "client-phone"
 TABLET = "client-tablet"
 LAPTOP = "client-laptop"
 OWN_NAMES = {PHONE: "Phone", TABLET: "Tablet", LAPTOP: "Laptop"}
+
+pytestmark = pytest.mark.usefixtures("virtual_clock")
 
 
 def _name(sendspin: SendspinProvider, client_id: str) -> str:
