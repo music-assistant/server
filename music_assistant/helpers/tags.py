@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from json import JSONDecodeError
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 from uuid import UUID
 
 from music_assistant_models.enums import AlbumType
@@ -337,6 +338,29 @@ def split_artists(
     return tuple(final_artists) if final_artists else artists
 
 
+def track_from_file_name(name: str) -> int | None:
+    """
+    Return the track number a file name starts or ends with, if any.
+
+    :param name: The name of the file, without its extension.
+    """
+    # this can be in the form of 01 - title.mp3
+    # or 01-title.mp3
+    # or 01.title.mp3
+    # or 01 title.mp3
+    # or 1. title.mp3
+    for splitpos in (4, 3, 2, 1):
+        firstpart = name[:splitpos].strip()
+        if firstpart.isnumeric():
+            return try_parse_int(firstpart, None)
+    # fallback to parsing from last part of filename (if present)
+    # this can be in the form of title 01.mp3
+    lastpart = name.rsplit(" ", maxsplit=1)[-1]
+    if lastpart.isnumeric():
+        return try_parse_int(lastpart, None)
+    return None
+
+
 @dataclass
 class AudioTagsChapter:
     """Chapter data from an audio file."""
@@ -368,7 +392,7 @@ class AudioTags:
         if tag := self.tags.get("title"):
             return str(tag)
         # fallback to parsing from filename
-        title = self.filename.rsplit(os.sep, 1)[-1].split(".")[0]
+        title = self._filename_stem
         if " - " in title:
             title_parts = title.split(" - ")
             if len(title_parts) >= 2:
@@ -423,7 +447,7 @@ class AudioTags:
                 return split_items(tag)
             return split_artists(tag, expected_count=mb_id_count or None)
         # fallback to parsing from filename
-        title = self.filename.rsplit(os.sep, 1)[-1].split(".")[0]
+        title = self._filename_stem
         if " - " in title:
             title_parts = title.split(" - ")
             if len(title_parts) >= 2:
@@ -534,23 +558,7 @@ class AudioTags:
         """Return track tag if present."""
         if tag := self.tags.get("track"):
             return try_parse_int(tag.split("/")[0], None)
-        # fallback to parsing from filename (if present)
-        # this can be in the form of 01 - title.mp3
-        # or 01-title.mp3
-        # or 01.title.mp3
-        # or 01 title.mp3
-        # or 1. title.mp3
-        filename = self.filename.rsplit(os.sep, 1)[-1].split(".")[0]
-        for splitpos in (4, 3, 2, 1):
-            firstpart = filename[:splitpos].strip()
-            if firstpart.isnumeric():
-                return try_parse_int(firstpart, None)
-        # fallback to parsing from last part of filename (if present)
-        # this can be in the form of title 01.mp3
-        lastpart = filename.split(" ")[-1]
-        if lastpart.isnumeric():
-            return try_parse_int(lastpart, None)
-        return None
+        return track_from_file_name(self._filename_stem)
 
     @property
     def year(self) -> int | None:
@@ -807,6 +815,15 @@ class AudioTags:
     def get(self, key: str, default: Any | None = None) -> Any:
         """Get tag by key."""
         return self.tags.get(key, default)
+
+    @property
+    def _filename_stem(self) -> str:
+        """Return the name of the file without its extension, the fallback for missing tags."""
+        name = self.filename
+        if "://" in name:
+            # a stream: the last part of its path, without the query that may hold dots
+            name = urlparse(name).path.rstrip("/").rsplit("/", 1)[-1]
+        return Path(name).stem
 
 
 async def async_parse_tags(

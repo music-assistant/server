@@ -1,8 +1,9 @@
 """
-Work out what the tags of a file leave out, from the other files of its album.
+Work out what the tags of a file leave out, from the other files of its album and folder.
 
 The album (the files in its folder that name the same album) is the unit, not the single file:
-what the tags say always wins, a gap is only filled when the album's own files agree on it.
+what the tags say always wins, a gap is only filled when the album's own files agree on it. The
+title, artist and track number a file lacks are read from the names of the files of its folder.
 """
 
 from __future__ import annotations
@@ -11,7 +12,8 @@ import asyncio
 import os
 from collections import OrderedDict
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.errors import MusicAssistantError
@@ -20,6 +22,7 @@ from music_assistant_models.helpers import create_safe_string
 from music_assistant.constants import UNKNOWN_ARTIST, VARIOUS_ARTISTS_NAME
 
 from .constants import CACHE_CATEGORY_TRACK_SUMMARIES, TRACK_EXTENSIONS
+from .file_names import NameFields, TrackFields, read_file_names, reads_alone
 from .helpers import get_album_dir
 
 if TYPE_CHECKING:
@@ -49,26 +52,31 @@ class TrackSummary:
     track: int | None
     compilation: bool
     has_album_artist: bool
+    has_title: bool
     # the folder of the file, which tells the discs of an album apart without disc tags
     folder: str
 
     @classmethod
-    def from_tags(cls, tags: AudioTags, folder: str) -> TrackSummary:
+    def from_tags(
+        cls, tags: AudioTags, folder: str, fields: TrackFields | None = None
+    ) -> TrackSummary:
         """
         Return the summary of the given tags.
 
         :param tags: The tags of the file.
         :param folder: The relative path of the folder of the file.
+        :param fields: The title, artists, disc and track of the file, when more than its tags
+            hold them.
         """
-        artists = tags.artists
+        fields = fields or TrackFields.from_tags(tags)
         return cls(
             album=tags.album,
-            # the first track artist, as the tags split it from featured artists
-            main_artist=artists[0] if artists and artists[0] != UNKNOWN_ARTIST else None,
-            disc=tags.disc,
-            track=tags.track,
+            main_artist=_main_artist(fields.artists),
+            disc=fields.disc,
+            track=fields.track,
             compilation=tags.is_compilation,
             has_album_artist=bool(tags.album_artists),
+            has_title=fields.title is not None,
             folder=folder,
         )
 
@@ -76,6 +84,24 @@ class TrackSummary:
     def album_key(self) -> str | None:
         """Return the album name as compared between files, or None without an album."""
         return album_key(self.album) if self.album else None
+
+    @property
+    def has_gaps(self) -> bool:
+        """Return whether the title, the artist or the track number is missing."""
+        return not self.has_title or self.main_artist is None or self.track is None
+
+    def filled_from(self, name: NameFields) -> TrackSummary:
+        """
+        Return this summary with the missing artist, disc and track taken from the file name.
+
+        :param name: What the name of the file says.
+        """
+        return replace(
+            self,
+            main_artist=self.main_artist or _main_artist(name.artists),
+            disc=self.disc if self.disc is not None else name.disc,
+            track=self.track if self.track is not None else name.track,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,18 +238,46 @@ class AlbumTracks:
             self._reads.pop(path, None)
         self._pending.discard(path)
 
+    async def track_fields(self, item: FileSystemItem, tags: AudioTags) -> TrackFields:
+        """
+        Return the title, artists, disc and track of a music file, its gaps filled from its name.
+
+        :param item: The audio file.
+        :param tags: The tags of the file.
+        """
+        fields = TrackFields.from_tags(tags)
+        if not fields.has_gaps:
+            return fields
+        if reads_alone(own_name := _name(item)):
+            # no number for the other files of the folder to confirm, so no folder to read
+            return fields.filled_from(read_file_names({"": own_name})[""])
+        folder = await self._folder(item.relative_parent_path)
+        names = folder.names
+        if folder.tracks.get(item.relative_path) != TrackSummary.from_tags(
+            tags, item.relative_parent_path
+        ):
+            # the folder was read before this version of the file
+            names = await asyncio.to_thread(
+                read_file_names,
+                {
+                    **{path: _name(file) for path, file in folder.files.items() if path in names},
+                    item.relative_path: own_name,
+                },
+            )
+        name = names.get(item.relative_path)
+        return fields.filled_from(name) if name else fields
+
     async def album_artist_for(
-        self, track_path: str, tags: AudioTags, folder: str, include_subfolders: bool
+        self, track_path: str, track: TrackSummary, folder: str, include_subfolders: bool
     ) -> AlbumArtistChoice:
         """
         Return the album artist of a file without that tag, from all tracks of its album.
 
         :param track_path: The relative path of the file.
-        :param tags: The tags of the file.
+        :param track: The summary of the file, with what its name adds to its tags.
         :param folder: The album folder, or the folder of the file when no album folder is known.
         :param include_subfolders: Count the files in the subfolders (discs) of the folder too.
         """
-        track = TrackSummary.from_tags(tags, os.path.dirname(track_path))
         key = track.album_key
         album_tracks = {
             path: summary
@@ -235,11 +289,13 @@ class AlbumTracks:
 
     async def files_to_read_again(self, removed: set[str]) -> list[FileSystemItem]:
         """
-        Return the files whose album artist may change with the files this sync processed.
+        Return the files whose album artist or name fields may change with this sync's files.
 
         These are the files without an album artist tag that name the album an added, changed
         or removed file named before or names now, in the folder of that file and in the other
-        folders of its album. Only a folder read for its album before holds such files.
+        folders of its album, and the files with gaps in their tags in the folder of that file
+        whose names now say something else, as the names of a folder are judged together. Only a
+        folder read before holds such files.
 
         :param removed: The relative paths of the audio files this sync found removed.
         """
@@ -254,6 +310,7 @@ class AlbumTracks:
                 if summary.album and (path in self._synced or path in removed)
             }
             keys = {album_key(album) for album in albums}
+            renamed = await self._names_changed(folder, before, removed)
             for album_folder in await self._album_folders(folder, albums):
                 summaries = (
                     before if album_folder == folder else await self._summaries_before(album_folder)
@@ -261,8 +318,10 @@ class AlbumTracks:
                 if paths := {
                     path
                     for path, summary in summaries.items()
-                    if not summary.has_album_artist
-                    and summary.album_key in keys
+                    if (
+                        (not summary.has_album_artist and summary.album_key in keys)
+                        or (album_folder == folder and path in renamed)
+                    )
                     and path not in self._synced
                     and path not in removed
                 }:
@@ -274,14 +333,31 @@ class AlbumTracks:
                     )
         return list(files.values())
 
+    async def _names_changed(
+        self, folder: str, before: dict[str, TrackSummary], removed: set[str]
+    ) -> set[str]:
+        """Return the files of a folder whose names say something else than before this sync."""
+        earlier = {path for path, summary in before.items() if summary.has_gaps}
+        # the names are judged among the files with gaps: a file with all its tags that came or
+        # changed does not count, and one with gaps had its folder read when it was processed
+        if not earlier or not (
+            folder in self._folders or any(p in self._synced or p in removed for p in earlier)
+        ):
+            return set()
+        names_before = await asyncio.to_thread(
+            read_file_names, {path: Path(path).stem for path in earlier}
+        )
+        names_now = (await self._folder(folder)).names
+        return {path for path, name in names_before.items() if names_now.get(path) != name}
+
     async def _summaries(self, folder: str, include_subfolders: bool) -> dict[str, TrackSummary]:
         """Return the summaries of the audio files of a folder, and of its subfolders if asked."""
         top = await self._folder(folder)
         if not include_subfolders:
-            return top.tracks
-        summaries = dict(top.tracks)
+            return top.filled
+        summaries = dict(top.filled)
         for subfolder in top.subfolders:
-            summaries.update((await self._folder(subfolder)).tracks)
+            summaries.update((await self._folder(subfolder)).filled)
         return summaries
 
     async def _folder(self, folder: str) -> _Folder:
@@ -327,6 +403,7 @@ class AlbumTracks:
             self._before.setdefault(folder, stored if has_unsynced_files else {})
         if to_read:
             await asyncio.gather(*(self._read_into(item, result) for item in to_read))
+        await result.read_names()
         if to_read or len(result.entries) != len(stored):
             await provider.cache.set(
                 _cache_key(folder),
@@ -394,12 +471,15 @@ class AlbumTracks:
 class _Folder:
     """The audio files of a folder that were read, and its subfolders."""
 
-    # summary and file per relative path
+    # summary (what the tags say) and file per relative path
     tracks: dict[str, TrackSummary] = field(default_factory=dict)
     files: dict[str, FileSystemItem] = field(default_factory=dict)
     # cache entry per filename
     entries: dict[str, list[object]] = field(default_factory=dict)
     subfolders: list[str] = field(default_factory=list)
+    # what the names of the files with gaps in their tags say, and the summaries filled from it
+    names: dict[str, NameFields] = field(default_factory=dict)
+    filled: dict[str, TrackSummary] = field(default_factory=dict)
 
     def add(self, item: FileSystemItem, summary: TrackSummary) -> None:
         """Add the summary of an audio file of the folder."""
@@ -413,14 +493,20 @@ class _Folder:
             summary.track,
             summary.compilation,
             summary.has_album_artist,
+            summary.has_title,
         ]
+
+    async def read_names(self) -> None:
+        """Read the names of the files with gaps in their tags, once all files are added."""
+        # a folder can hold thousands of loose files
+        self.names, self.filled = await asyncio.to_thread(_read_names, self.tracks, self.files)
 
 
 def _from_cache(entry: object, folder: str) -> TrackSummary | None:
     """Return the summary of a cache entry of a file in a folder, or None when unreadable."""
-    if not isinstance(entry, list) or len(entry) != 7:
+    if not isinstance(entry, list) or len(entry) != 8:
         return None
-    _, album, main_artist, disc, track, compilation, has_album_artist = entry
+    _, album, main_artist, disc, track, compilation, has_album_artist, has_title = entry
     return TrackSummary(
         album=album if isinstance(album, str) else None,
         main_artist=main_artist if isinstance(main_artist, str) else None,
@@ -428,8 +514,33 @@ def _from_cache(entry: object, folder: str) -> TrackSummary | None:
         track=track if isinstance(track, int) else None,
         compilation=compilation is True,
         has_album_artist=has_album_artist is True,
+        has_title=has_title is True,
         folder=folder,
     )
+
+
+def _name(item: FileSystemItem) -> str:
+    """Return the name of a file without its extension."""
+    return Path(item.filename).stem
+
+
+def _read_names(
+    tracks: dict[str, TrackSummary], files: dict[str, FileSystemItem]
+) -> tuple[dict[str, NameFields], dict[str, TrackSummary]]:
+    """Return what the names of the files with gaps say, and the summaries filled from it."""
+    names = read_file_names(
+        {path: _name(files[path]) for path, summary in tracks.items() if summary.has_gaps}
+    )
+    filled = {
+        path: summary.filled_from(name) if (name := names.get(path)) else summary
+        for path, summary in tracks.items()
+    }
+    return names, filled
+
+
+def _main_artist(artists: tuple[str, ...]) -> str | None:
+    """Return the first artist, as the tags split it from featured artists."""
+    return artists[0] if artists and artists[0] != UNKNOWN_ARTIST else None
 
 
 def _cache_key(folder: str) -> str:

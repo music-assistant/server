@@ -36,6 +36,7 @@ from music_assistant.constants import (
     CONF_ICON,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
+    CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
     CONF_MUTE_CONTROL,
     CONF_OUTPUT_CHANNELS,
     CONF_PLAYBACK_METHOD,
@@ -77,6 +78,7 @@ from music_assistant.controllers.tasks.constants import TASK_STATE_CONFIG_KEY
 from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS
 from music_assistant.helpers.util import system_meets_requirements
 from music_assistant.providers.filesystem_local.constants import (
+    CONF_FILE_NAMES_REREAD_DUE,
     CONF_REREAD_ALL_FILES_DUE,
     CONF_VARIOUS_ARTISTS_REREAD_DUE,
 )
@@ -884,6 +886,12 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # another way reads all its files again.
     # TODO: remove after 2.13 release
     if _migrate_local_files_album_artist(data):
+        changed = True
+
+    # Let each Local files source read the files again whose title or artist came from the file
+    # name alone: the names of the files of a folder are now judged together.
+    # TODO: remove after 2.13 release
+    if _migrate_local_files_file_names(data):
         changed = True
 
     return changed
@@ -2175,6 +2183,37 @@ def _migrate_local_files_album_artist(data: dict[str, Any]) -> bool:
     if sources:
         LOGGER.info("Moved %d Local files source(s) to the album artist of their tracks", sources)
     data[CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED] = True
+    return True
+
+
+def _migrate_local_files_file_names(data: dict[str, Any]) -> bool:
+    """
+    Let every Local files source read the files again that were named by the file name, once.
+
+    Guarded by CONF_LOCAL_FILES_FILE_NAMES_MIGRATED, which a new installation starts with and
+    which is claimed even when no source exists, so a source added afterwards reads nothing
+    again. Returns True when the settings were modified, including the first run's marker.
+    """
+    if data.get(CONF_LOCAL_FILES_FILE_NAMES_MIGRATED):
+        return False
+    all_provider_configs = data.get(CONF_PROVIDERS)
+    sources = 0
+    for provider_cfg in (
+        all_provider_configs.values() if isinstance(all_provider_configs, dict) else ()
+    ):
+        if (
+            not isinstance(provider_cfg, dict)
+            or provider_cfg.get("domain") not in FILESYSTEM_PROVIDER_DOMAINS
+        ):
+            continue
+        values = provider_cfg.setdefault("values", {})
+        if not isinstance(values, dict):
+            continue
+        values[CONF_FILE_NAMES_REREAD_DUE] = True
+        sources += 1
+    if sources:
+        LOGGER.info("Let %d Local files source(s) read their files without tags again", sources)
+    data[CONF_LOCAL_FILES_FILE_NAMES_MIGRATED] = True
     return True
 
 

@@ -27,6 +27,10 @@ CONF_REREAD_ALL_FILES_DUE = "reread_all_files_due"
 # the album artist their tracks agree on?
 CONF_VARIOUS_ARTISTS_REREAD_DUE = "various_artists_reread_due"
 
+# Hidden conf: Read the files again whose title or artist an earlier version took from the file
+# name, so they get what the names of their folder say now?
+CONF_FILE_NAMES_REREAD_DUE = "file_names_reread_due"
+
 # Use a prefix: Authors/ narrators cannot be distinguished by their file path, like music artists.
 AUTHOR_ID_PREFIX: Final[str] = "author:"
 NARRATOR_ID_PREFIX: Final[str] = "narrator:"
