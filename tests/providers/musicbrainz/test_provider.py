@@ -1786,6 +1786,7 @@ IN_RAINBOWS_TRACKS = (
     ("Weird Fishes/Arpeggi", 318000),
 )
 REPEATED_TITLE_TRACKS = (("Intro", 60000), ("Song", 200000), ("Intro", 90000))
+OTHER_VERSION_TRACKS = (("Nude", 255000), ("15 Step", 237000), ("Nude (Acoustic)", 257000))
 
 
 def _tracklist_media(*media: Sequence[tuple[str, int | None]]) -> list[dict[str, Any]]:
@@ -1960,6 +1961,44 @@ def _in_rainbows_files() -> list[TrackToMatch]:
             ],
             [(2, 1), (1, 1), (2, 2), (1, 2)],
             id="two discs without disc numbers",
+        ),
+        pytest.param(
+            [IN_RAINBOWS_TRACKS[:2], IN_RAINBOWS_TRACKS[2:]],
+            [
+                TrackToMatch("Nude", 255, track_number=3),
+                TrackToMatch("15 Step", 237, track_number=1),
+                TrackToMatch("Weird Fishes/Arpeggi", 318, track_number=4),
+                TrackToMatch("Bodysnatchers", 242, track_number=2),
+            ],
+            [(2, 1), (1, 1), (2, 2), (1, 2)],
+            id="two discs numbered on from the first to the last",
+        ),
+        pytest.param(
+            [IN_RAINBOWS_TRACKS],
+            [
+                TrackToMatch("Nude", 255, 0, 0),
+                TrackToMatch("15 Step", 237, 0, 0),
+                TrackToMatch("Weird Fishes/Arpeggi", 318, 0, 0),
+                TrackToMatch("Bodysnatchers", 242, 0, 0),
+            ],
+            [(1, 3), (1, 1), (1, 4), (1, 2)],
+            id="a number 0 is no number",
+        ),
+        pytest.param(
+            [OTHER_VERSION_TRACKS],
+            [
+                TrackToMatch("Nude (Acoustic)", 256),
+                TrackToMatch("Nude", 256),
+                TrackToMatch("15 Step"),
+            ],
+            [(1, 3), (1, 1), (1, 2)],
+            id="another version of a track on the release",
+        ),
+        pytest.param(
+            [OTHER_VERSION_TRACKS[1:]],
+            [TrackToMatch("Nude"), TrackToMatch("15 Step")],
+            [(1, 2), (1, 1)],
+            id="a title without the version the release names",
         ),
     ],
 )

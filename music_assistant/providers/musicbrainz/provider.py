@@ -287,7 +287,7 @@ class MusicbrainzProvider(MetadataProvider):
         its whole track list pairs with the tracks: titles, and the disc numbers, track
         numbers and lengths the tracks carry. When fitting releases belong to several
         release groups, or more release groups go by the name than can be checked, none is
-        taken. Costs one search and at most four release lookups.
+        taken. Costs one search and a few release lookups at most.
 
         None means MusicBrainz has no match. When MusicBrainz cannot be asked (offline, rate
         limited, retries exhausted) the error of the request is raised instead.
@@ -1538,13 +1538,15 @@ def pair_release_tracks(
 
     Each track pairs with a release track of the same title and of the disc number, track
     number and length the track carries; a title the release repeats is told apart by those.
+    A track number counts from the start of its disc or of the whole release.
 
     :param release: The release, with its track list.
     :param tracks: Every track of the album, in any order.
     :return: The release track of each track, in the order of the tracks, or None when the
         release holds other tracks or the tracks pair with it in more than one way.
     """
-    # a release lookup lists a medium's pregap and data tracks apart from its tracks
+    # a release lookup lists a medium's pregap and data tracks apart from its tracks.
+    # The list is in release order: a place in it is a position on the whole release
     release_tracks = [
         ReleaseTrack(track, medium.position) for medium in release.media for track in medium.tracks
     ]
@@ -1633,13 +1635,18 @@ def _length_matches(recording: MusicBrainzRecording, track: Track) -> bool:
 def _fitting_release_tracks(
     track: TrackToMatch, release_tracks: Sequence[ReleaseTrack]
 ) -> set[int]:
-    """Return the indexes of the release tracks a track can be, exact titles preferred."""
+    """Return the indexes of the release tracks a track can be, the closest titles only."""
     fitting = [
         index
         for index, release_track in enumerate(release_tracks)
-        if _position_and_length_fit(track, release_track)
+        if _position_and_length_fit(track, release_track, index + 1)
     ]
-    for titles_match in (compare_track_title, partial(compare_strings, strict=False)):
+    # the title itself first, then one that differs by its version only, then a near miss
+    for titles_match in (
+        compare_strings,
+        compare_track_title,
+        partial(compare_strings, strict=False),
+    ):
         if matched := {
             index
             for index in fitting
@@ -1649,11 +1656,17 @@ def _fitting_release_tracks(
     return set()
 
 
-def _position_and_length_fit(track: TrackToMatch, release_track: ReleaseTrack) -> bool:
+def _position_and_length_fit(
+    track: TrackToMatch, release_track: ReleaseTrack, release_position: int
+) -> bool:
     """Return whether a release track has the disc number, track number and length of a track."""
-    if track.disc_number is not None and track.disc_number != release_track.medium_position:
+    if track.disc_number and track.disc_number != release_track.medium_position:
         return False
-    if track.track_number is not None and track.track_number != release_track.track.position:
+    # files of a set of discs are numbered per disc or on from the first to the last
+    if track.track_number and track.track_number not in (
+        release_track.track.position,
+        release_position,
+    ):
         return False
     length = release_track.track.length
     if length is None and release_track.track.recording:
