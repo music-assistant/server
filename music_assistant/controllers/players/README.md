@@ -568,16 +568,17 @@ else to the best available audio protocol.
 
 The level and mute of a player are its own. Without a control the user picked, a volume or mute
 command ([volume.py](volume.py)) goes to the own protocol while that can be reached and has the
-feature, also while another output renders the audio. With "Follow protocol" picked, or when the
-own protocol has no such control, it goes to the protocol that renders the audio while that plays
-or is paused, else to the own protocol, else to an available protocol with the feature. Level
-reports are only taken from the protocol in control. The `volume_control` and `mute_control` of the
-player state name where such a command goes right now, so with "Follow protocol" picked, while
-another output than the own protocol renders the audio, they are the id of that protocol. A client
-only reads from them whether the player has a control (`none` if not). When the output changes and
-another protocol becomes the control, it gets the level and mute of the player before it is made
-the active output and before the stream starts. So does the output a
-group member kept while its group played nothing, before the group starts again.
+feature, also while another output renders the audio. With "Follow protocol" picked, it goes to
+the protocol that renders the audio while that plays or is paused, else to the own protocol. When
+the own protocol has no such control or can not be reached, it goes to the protocol that renders
+the audio, whatever that plays, else to an available protocol with the feature. Level reports are
+only taken from the protocol in control. The `volume_control` and `mute_control` of the
+player state name where such a command goes right now, so with "Follow protocol" picked, or
+without a control of the own protocol, they are the id of another output while that renders the
+audio. A client only reads from them whether the player has a control (`none` if not). When the
+output changes and another protocol becomes the control, it gets the level and mute of the player
+before it is made the active output and before the stream starts. So does the output a group
+member kept while its group played nothing, before the group starts again.
 
 While its own protocol is attached but can not be reached, a player keeps the level and mute it had
 when that began: what any of its protocols reports may be stale then. It is shown as the quieter of
