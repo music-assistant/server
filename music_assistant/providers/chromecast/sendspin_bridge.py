@@ -773,23 +773,30 @@ class SendspinChromecastBridge:
             return "error"
         return "off"
 
-    async def _send_sendspin_config_with_retry(self, max_attempts: int = 3) -> None:
+    async def _send_sendspin_config_with_retry(self) -> None:
+        """Send the Sendspin config to the Cast app, retrying on failure."""
+        await self._send_app_message_with_retry(self._build_sendspin_config)
+
+    async def _send_app_message_with_retry(
+        self, build_message: Callable[[], dict[str, Any]], max_attempts: int = 3
+    ) -> None:
         """
-        Send the Sendspin config to the Cast app, retrying on failure.
+        Send a message to the Cast app, retrying on failure.
 
         The Cast app may not have its custom message listener registered
         immediately after launch. Retry with delays to handle this.
 
+        :param build_message: Builds the message to send, for each attempt.
         :param max_attempts: Maximum number of send attempts.
         """
         for attempt in range(max_attempts):
             try:
-                await self._send_sendspin_config()
+                await self._send_app_message(build_message())
                 return
             except Exception as err:  # noqa: BLE001 - a failed attempt is retried
                 if attempt < max_attempts - 1:
                     self.logger.debug(
-                        "Config send attempt %d/%d failed for %s: %s, retrying...",
+                        "Message send attempt %d/%d failed for %s: %s, retrying...",
                         attempt + 1,
                         max_attempts,
                         self.cast_player.display_name,
@@ -798,19 +805,14 @@ class SendspinChromecastBridge:
                     await asyncio.sleep(2)
                 else:
                     self.logger.warning(
-                        "Failed to send config to Cast app on %s after %d attempts: %s",
+                        "Failed to send a message to the Cast app on %s after %d attempts: %s",
                         self.cast_player.display_name,
                         max_attempts,
                         err,
                     )
 
-    async def _send_sendspin_config(self) -> None:
-        """
-        Send the server URL, client_id, and settings to the Sendspin Cast app.
-
-        The Cast app uses this info to connect its JS Sendspin client
-        back to the server with the same client_id.
-        """
+    def _build_sendspin_config(self) -> dict[str, Any]:
+        """Build the config message with the server URL and settings for the Sendspin Cast app."""
         # The Sendspin server runs on its own port, NOT through
         # the MA webserver or streams server. Use publish_ip directly.
         publish_ip = self.mass.streams.publish_ip
@@ -833,7 +835,7 @@ class SendspinChromecastBridge:
         # The Cast receiver JS reads playerId (not clientId) from the config.
         # It uses this as the client_id in its hello message to the Sendspin server,
         # allowing the server to match it to the bridge's pre-registered external client.
-        message = {
+        return {
             "type": "config",
             "serverUrl": server_url,
             "playerId": self._bridge_client_id,
@@ -843,17 +845,25 @@ class SendspinChromecastBridge:
             "receiverLogLevel": self._get_receiver_log_level(),
         }
 
+    async def _send_app_message(self, message: dict[str, Any]) -> None:
+        """
+        Send a message to the Sendspin Cast app.
+
+        :param message: The message to send.
+        """
+
         def send() -> None:
             self.cast_player.cc.socket_client.send_app_message(SENDSPIN_CAST_NAMESPACE, message)
 
         await self.mass.loop.run_in_executor(None, send)
-        self.logger.debug(
-            "Sent Sendspin config to Cast app on %s: serverUrl=%s, playerId=%s, syncDelay=%dms",
-            self.cast_player.display_name,
-            message["serverUrl"],
-            self._bridge_client_id,
-            sync_delay,
-        )
+        if message["type"] == "config":
+            self.logger.debug(
+                "Sent Sendspin config to Cast app on %s: serverUrl=%s, playerId=%s, syncDelay=%dms",
+                self.cast_player.display_name,
+                message["serverUrl"],
+                message["playerId"],
+                message["syncDelay"],
+            )
 
 
 class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinChromecastBridge]):
