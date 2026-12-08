@@ -1773,7 +1773,9 @@ class StreamsAudio:
             # completed during a previous play is picked up here). A live analyzer run
             # may have already populated streamdetails.loudness in memory — don't clobber
             # that, and don't clobber a value set upstream by the music provider.
-            if streamdetails.loudness is None:
+            if streamdetails.loudness is None and not self._stored_loudness_is_estimate(
+                streamdetails
+            ):
                 if analysis := await self.mass.streams.audio_analysis.get_audio_analysis(
                     streamdetails.item_id,
                     streamdetails.provider,
@@ -3851,6 +3853,20 @@ class StreamsAudio:
         if preference in OUTCOME_ONLY_NORMALIZATION_MODES:
             return DEFAULT_VOLUME_NORMALIZATION_MODE
         return preference
+
+    def _stored_loudness_is_estimate(self, streamdetails: StreamDetails) -> bool:
+        """
+        Return whether the stored loudness of an item is only the estimate its gain starts at.
+
+        That holds for a radio station under Automatic, which is measured again on every play.
+
+        :param streamdetails: The stream details of the item.
+        """
+        return (
+            streamdetails.media_type == MediaType.RADIO
+            and self._get_volume_normalization_preference(streamdetails)
+            == VolumeNormalizationMode.FALLBACK_DYNAMIC
+        )
 
     async def _get_stream_details(  # noqa: PLR0915
         self,
