@@ -687,10 +687,36 @@ async def test_an_existing_library_gets_the_albums_at_the_next_sync(
     assert release_by_tracks.await_count == 2
 
 
-async def test_a_release_of_an_older_layout_is_asked_again(
+async def test_a_split_artist_tag_takes_the_sort_names_of_the_credit(
     mass: MusicAssistant, library: Library, release_by_tracks: AsyncMock
 ) -> None:
-    """A release stored without titles and artists keeps its album until MusicBrainz answers."""
+    """Sort names in the tags that are not one for each credited artist give way to the credit's."""
+    release_by_tracks.side_effect = _musicbrainz_knows(
+        _release(track_credits={"Mustapha": _credit("Brian Eno", " & ", "David Byrne")})
+    )
+    _add_jazz(library)
+    library.change(
+        "Queen/Jazz/Mustapha.mp3",
+        title="Mustapha",
+        artist="Brian Eno & David Byrne",
+        artistsort="Eno, Brian & Byrne, David",
+    )
+    provider = await _load_provider(mass, library)
+
+    await _sync(provider, library)
+
+    track = await mass.music.tracks.get_library_item_by_prov_id(
+        "Queen/Jazz/Mustapha.mp3", INSTANCE_ID
+    )
+    assert track is not None
+    artists = [await mass.music.artists.get_library_item(item.item_id) for item in track.artists]
+    assert [artist.sort_name for artist in artists] == ["Eno, Brian", "Byrne, David"]
+
+
+async def test_a_release_stored_without_titles_is_asked_again_when_a_file_is_read(
+    mass: MusicAssistant, library: Library, release_by_tracks: AsyncMock
+) -> None:
+    """A release stored without titles and artists stays valid until a sync reads one of its files."""
     release_by_tracks.side_effect = _musicbrainz_knows(_release())
     _add_jazz(library)
     provider = await _load_provider(mass, library)
@@ -704,14 +730,21 @@ async def test_a_release_of_an_older_layout_is_asked_again(
     await provider.cache.set(
         "Queen/Jazz", stored, provider=INSTANCE_ID, category=CACHE_CATEGORY_FOLDER_RELEASES
     )
-    release_by_tracks.side_effect = RetriesExhausted("offline")
 
+    # no file to read: the release stays as it is and nothing is asked
     assert await _sync(provider, library) == []
+    assert release_by_tracks.await_count == 1
+
+    # a file that is read keeps the album while MusicBrainz cannot be asked
+    release_by_tracks.side_effect = RetriesExhausted("offline")
+    library.change("Queen/Jazz/Mustapha.mp3", title="Mustapha", genre="Rock")
+    assert await _sync(provider, library) == ["Mustapha.mp3"]
     assert await _albums(mass) == {"Jazz / Queen": sorted(JAZZ_TITLES)}
     assert release_by_tracks.await_count == 2
 
-    # the answer reads all files of the folder again
+    # the answer reads all files of the folder again, once
     release_by_tracks.side_effect = _musicbrainz_knows(_release())
+    library.change("Queen/Jazz/Mustapha.mp3", title="Mustapha", genre="Pop")
     assert await _sync(provider, library) == sorted(f"{title}.mp3" for title in JAZZ_TITLES)
     assert await _albums(mass) == {"Jazz / Queen": sorted(JAZZ_TITLES)}
     assert release_by_tracks.await_count == 3

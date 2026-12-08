@@ -44,7 +44,7 @@ class ReleaseFile(DataClassDictMixin):
     disc: int
     track: int | None
     recording_id: str | None
-    # None in an outcome of an older layout, which is asked again
+    # None in a release stored without the titles and artists of its files
     title: str | None = None
     artists: list[CreditedArtist] = field(default_factory=list)
     # only when no other edition fits the files as well
@@ -217,7 +217,8 @@ class FolderRelease(DataClassDictMixin):
         ):
             artists = credited
             added["musicbrainzartistid"] = [artist.mbid for artist in own.artists]
-            if not tags.artist_sort_names:
+            # sort names of the tags only count when there is one for each artist
+            if len(tags.artist_sort_names) != len(own.artists):
                 added["artistsort"] = [artist.sort_name for artist in own.artists]
         return replace(tags, tags={**tags.tags, **added}), TrackFields(
             title=fields.title if tagged.title else (own.title or fields.title),

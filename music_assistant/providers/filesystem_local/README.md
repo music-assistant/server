@@ -81,8 +81,8 @@ release is also asked again when "read all files again" runs. MusicBrainz is onl
 sync, at low priority, when the MusicBrainz provider is loaded and online metadata is enabled. A sync asks again for a folder whose question changed:
 one with a file it reads without an album tag, one a file went from, a matched one a file came
 to, and, after its walk, the folders of library tracks without an album that have no current
-outcome (which is how an existing library is recognised) and the folders whose release is kept but
-not answered yet, such as a release stored without the titles and artists of its files.
+outcome, which is how an existing library is recognised. A release stored without the titles and
+artists of its files stays valid, and is asked once more when a sync reads a file of its folder.
 When the outcome of a folder changes, all its files are read again in the same sync. When
 MusicBrainz cannot be asked, the folder keeps what it had, nothing is stored, asking stops for the
 rest of that sync and the folder is asked at the next one. Outside a sync only a stored outcome
