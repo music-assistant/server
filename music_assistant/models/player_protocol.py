@@ -938,8 +938,9 @@ class PlayerProtocol(ABC):
 
         If there are other players synced/grouped with this player,
         this should return the protocol id's of this provider synced to this player
-        (player ids for a ProtocolRole.VIRTUAL protocol),
-        and this should include the protocol's own id (as first item in the list).
+        (player ids for a ProtocolRole.VIRTUAL protocol).
+        A sync leader includes its own id (as first item in the list), a
+        PlayerType.GROUP lists its members only.
 
         If there are currently no group members, this should return an empty list.
         """
