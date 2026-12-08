@@ -19,7 +19,6 @@ from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.constants import PlaybackMethod
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.queue_stream_requests import QueueStreamRequests
@@ -62,23 +61,13 @@ MATCH_INFO = {
 }
 
 
-class _TrackByTrackProtocol(MockProtocol):
-    """A protocol that needs a content length and plays a queue one item at a time."""
+class _ContentLengthProtocol(MockProtocol):
+    """A protocol that needs a content length."""
 
     @property
     def requires_content_length(self) -> bool:
         """Return that the player needs a content length."""
         return True
-
-    @property
-    def playback_methods(self) -> set[PlaybackMethod]:
-        """Return track by track only."""
-        return {PlaybackMethod.TRACK_BY_TRACK}
-
-    @property
-    def default_playback_method(self) -> PlaybackMethod:
-        """Return track by track."""
-        return PlaybackMethod.TRACK_BY_TRACK
 
 
 def _queue_item(duration: int | None) -> QueueItem:
@@ -116,7 +105,7 @@ def _controller(queue_item: QueueItem, requires_content_length: bool) -> Any:
     )
     ctrl = real_streams_controller(MagicMock(), MagicMock(), CONTROLLER_STUBS)
     player = (
-        _TrackByTrackProtocol(MockProvider("test", mass=ctrl.mass), PLAYER_ID, "Player")
+        _ContentLengthProtocol(MockProvider("test", mass=ctrl.mass), PLAYER_ID, "Player")
         if requires_content_length
         else MagicMock(requires_content_length=False)
     )
@@ -181,13 +170,6 @@ async def _serve_flow(ctrl: Any, version: HttpVersion = HttpVersion11) -> web.St
     """
     request = make_mocked_request("HEAD", "/flow/item.flac", match_info=MATCH_INFO, version=version)
     return await StreamsController.serve_queue_flow_stream(ctrl, request)
-
-
-def test_the_trait_protocol_plays_single_items() -> None:
-    """The protocol of these tests gets a stream per item, not the continuous stream."""
-    ctrl = _controller(_queue_item(duration=180), requires_content_length=True)
-
-    assert not ctrl.mass.players.get_output_protocol.return_value.flow_mode
 
 
 @pytest.mark.parametrize("duration", [180, None], ids=["duration", "no duration"])

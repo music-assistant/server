@@ -34,6 +34,7 @@ from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 from music_assistant.constants import CONF_VOLUME_NORMALIZATION_TARGET
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.streams.constants import LIVE_SOURCE_INPUT_BURST
 from music_assistant.controllers.streams.live_sources import AudioSourceStream
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player
@@ -960,12 +961,12 @@ class TestAudioSourceSilenceKeepalive:
             async for chunk in inner:
                 yield chunk
 
-        paced_formats: list[AudioFormat] = []
+        paced: list[tuple[AudioFormat, float]] = []
 
         async def _pacer(
-            inner: AsyncGenerator[bytes], pcm_format: AudioFormat
+            inner: AsyncGenerator[bytes], pcm_format: AudioFormat, initial_burst_s: float
         ) -> AsyncGenerator[bytes]:
-            paced_formats.append(pcm_format)
+            paced.append((pcm_format, initial_burst_s))
             async for chunk in inner:
                 yield chunk
 
@@ -1001,7 +1002,7 @@ class TestAudioSourceSilenceKeepalive:
         assert wrapped_formats == [decoded_format]
         # -readrate does not stop the pipe into ffmpeg from filling, so the source is
         # paced before it
-        assert paced_formats == [decoded_format]
+        assert paced == [(decoded_format, LIVE_SOURCE_INPUT_BURST)]
         assert seek_position == 0
         assert extra_input_args == []
 
@@ -1011,15 +1012,15 @@ class TestAudioSourceSilenceKeepalive:
     ) -> None:
         """A source that delivers the format the stream reads is paced as well."""
         pcm_format = _audio_format()
-        paced_formats: list[AudioFormat] = []
+        paced: list[tuple[AudioFormat, float]] = []
 
         async def _pipe(_path: str) -> AsyncGenerator[bytes]:
             yield b"audio"
 
         async def _pacer(
-            inner: AsyncGenerator[bytes], pcm_format: AudioFormat
+            inner: AsyncGenerator[bytes], pcm_format: AudioFormat, initial_burst_s: float
         ) -> AsyncGenerator[bytes]:
-            paced_formats.append(pcm_format)
+            paced.append((pcm_format, initial_burst_s))
             async for chunk in inner:
                 yield chunk
 
@@ -1043,7 +1044,7 @@ class TestAudioSourceSilenceKeepalive:
         ]
 
         assert chunks == [b"audio"]
-        assert paced_formats == [pcm_format]
+        assert paced == [(pcm_format, LIVE_SOURCE_INPUT_BURST)]
 
 
 def _live_source_audio(

@@ -109,6 +109,7 @@ from music_assistant.controllers.streams.constants import (
     DEFAULT_VOLUME_NORMALIZATION_MODE,
     HLS_RADIO_INPUT_BURST,
     HLS_RADIO_SEGMENT_RETRIES,
+    LIVE_SOURCE_INPUT_BURST,
     LOUDNESS_ESTIMATE_WAIT_SECONDS,
     MIN_VOICE_OVER_DURATION,
     NEXT_ITEM_LEAD_SECONDS,
@@ -635,22 +636,28 @@ class ReadAhead:
     if it never streamed.
     """
 
-    def __init__(self, audio: StreamsAudio, streamdetails: StreamDetails) -> None:
+    def __init__(
+        self, audio: StreamsAudio, streamdetails: StreamDetails, from_item_start: bool
+    ) -> None:
         """
         Initialize the reports of a stream that is about to be read ahead.
 
         :param audio: Audio sub-controller that reports the playback to the provider.
         :param streamdetails: Stream details of the item the stream plays.
+        :param from_item_start: Whether the stream plays the item from its start.
         """
         self._audio = audio
         self._streamdetails = streamdetails
+        self._from_item_start = from_item_start
         self.playing = False
         self.start_reported = False
 
     def start_playback(self) -> None:
         """Report the start of the playback, as the first audio of the stream goes out."""
         self.playing = True
-        self.start_reported = self._audio._notify_provider_stream_started(self._streamdetails)
+        self.start_reported = self._audio._notify_provider_stream_started(
+            self._streamdetails, self._from_item_start
+        )
 
 
 class _IncomingFadePrefetcher:
@@ -747,7 +754,7 @@ class _IncomingFadePrefetcher:
         self._streamdetails = streamdetails
         self._seek_position = seek_position
         self._chunks = deque()
-        self._read_ahead = ReadAhead(self._audio, streamdetails)
+        self._read_ahead = ReadAhead(self._audio, streamdetails, from_item_start=not seek_position)
         self._stream = self._audio.get_queue_item_stream(
             next_item,
             pcm_format=self._pcm_format,
@@ -969,6 +976,9 @@ class StreamsAudio:
         self._stream_details_locks: WeakValueDictionary[tuple[str, str], asyncio.Lock] = (
             WeakValueDictionary()
         )
+        # by their id: the stream details whose next stream from the item's start begins a new
+        # playback, as their playback ended or the queue starts the item over
+        self._new_playback_pending: WeakValueDictionary[int, StreamDetails] = WeakValueDictionary()
         self._source_selection = SourceSelection(mass, self.logger)
 
     def setup(self) -> None:
@@ -1905,7 +1915,9 @@ class StreamsAudio:
                             asyncio.get_event_loop().time() - stream_started_at,
                         )
                         if read_ahead is None:
-                            start_reported = self._notify_provider_stream_started(streamdetails)
+                            start_reported = self._notify_provider_stream_started(
+                                streamdetails, from_item_start=seek_position_ms == 0
+                            )
                     # trigger pre-buffering of the next item well before end
                     # to ensure the raw PCM is ready when the next item needs to be streamed.
                     # tracks and sound effects are finite files that fill and close immediately;
@@ -1976,6 +1988,8 @@ class StreamsAudio:
                 # a stream read ahead of a playback that never started was never heard
                 if read_ahead is None or read_ahead.playing:
                     streamdetails.seconds_streamed = seconds_streamed
+                    if finished:
+                        self._new_playback_pending[id(streamdetails)] = streamdetails
                     self._notify_provider_streamed(
                         streamdetails,
                         finished,
@@ -3442,6 +3456,18 @@ class StreamsAudio:
         if pending := self._crossfade_pending.pop(queue_id, None):
             pending[1].set()
 
+    def mark_new_playback(self, queue_item: QueueItem) -> None:
+        """
+        Report the next stream of a queue item from its start as a new playback.
+
+        For a queue that plays an item from its start again: its stream details can still be
+        those of the playback before, which reported its start already.
+
+        :param queue_item: The queue item, with its stream details resolved.
+        """
+        if (streamdetails := queue_item.streamdetails) is not None:
+            self._new_playback_pending[id(streamdetails)] = streamdetails
+
     def item_claimed(self, queue_item: QueueItem) -> bool:
         """
         Return whether a stream of its queue's playback session decided to play the item.
@@ -3530,17 +3556,24 @@ class StreamsAudio:
 
     # --- Private methods ---
 
-    def _notify_provider_stream_started(self, streamdetails: StreamDetails) -> bool:
+    def _notify_provider_stream_started(
+        self, streamdetails: StreamDetails, from_item_start: bool
+    ) -> bool:
         """
         Report the start of an item's playback to the provider that owns it.
 
         :param streamdetails: The stream details of the item.
+        :param from_item_start: Whether the stream plays the item from its start.
         :return: Whether the provider was told, so its end report is owed.
         """
         # the same streamdetails serve every stream of this playback (a seek, a reconnect, a
         # crossfade intro and its body); only the first one, the one that finds no streamed
-        # seconds yet, starts the playback
-        if streamdetails.seconds_streamed is not None:
+        # seconds yet, starts the playback. Once the playback ended, or the queue starts the
+        # item over, a stream from the item's start begins the next one
+        starts_over = (
+            from_item_start and self._new_playback_pending.pop(id(streamdetails), None) is not None
+        )
+        if streamdetails.seconds_streamed is not None and not starts_over:
             return False
         if (music_prov := self._get_reporting_provider(streamdetails)) is None:
             return False
@@ -4503,7 +4536,12 @@ class StreamsAudio:
             and "-re" not in extra_input_args
             and "-readrate" not in extra_input_args
         ):
-            extra_input_args += ["-readrate", "1", "-readrate_initial_burst", "0.5"]
+            extra_input_args += [
+                "-readrate",
+                "1",
+                "-readrate_initial_burst",
+                str(LIVE_SOURCE_INPUT_BURST),
+            ]
 
         # skip a remote MP3's ID3 tag on every launch and handle seek support
         ffmpeg_seek_position = 0
@@ -4584,15 +4622,11 @@ class StreamsAudio:
                     # At this point ffmpeg has started and should now know the codec used
                     # for encoding the audio.
                     # Note: ffmpeg_proc.input_format is the same object as
-                    # ffmpeg_input_format, so sample_rate / bit_depth / bit_rate
-                    # parsed from the ffmpeg log already live on streamdetails too.
+                    # ffmpeg_input_format, so the codec_type / sample_rate / bit_depth /
+                    # bit_rate parsed from the ffmpeg log already live on streamdetails too.
+                    # With a decoded format they land on that one, so audio_format keeps the
+                    # source codec instead of the PCM it was decoded to.
                     first_chunk_received = True
-                    # Skip the codec_type writeback when the provider declared a
-                    # decoded format: audio_format already holds the authoritative
-                    # source codec and the probed value would just be the
-                    # post-decode wire format (e.g. PCM for Spotify Connect).
-                    if streamdetails.decoded_audio_format is None:
-                        streamdetails.audio_format.codec_type = ffmpeg_proc.input_format.codec_type
                     # Some providers omit (or report 0 for) the item duration; ffmpeg can
                     # usually probe it from the source. Only apply when missing so we
                     # don't clobber an accurate provider value with a rounded one.
@@ -5253,7 +5287,9 @@ class StreamsAudio:
         # -readrate limits how fast ffmpeg reads, not how fast the pipe in front of it
         # fills: unpaced, a producer that writes faster than realtime (librespot's pipe
         # backend) fills every buffer behind it with audio that a skip has to play out.
-        return realtime_pcm_pacer(audio_source, arriving_format)
+        return realtime_pcm_pacer(
+            audio_source, arriving_format, initial_burst_s=LIVE_SOURCE_INPUT_BURST
+        )
 
     def _issuing_stream_provider(self, streamdetails: StreamDetails) -> AudioStreamMixin:
         """

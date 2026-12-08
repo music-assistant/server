@@ -3,21 +3,29 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from music_assistant.providers.airplay_receiver import AirPlayReceiverProvider
 from music_assistant.providers.airplay_receiver import provider as provider_module
+from tests.common import virtual_loop_clock
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
 
 PLAYER_ID = "player1"
 SOURCE_ID = "receiver1"
 
 
 @pytest.fixture
-def provider(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
-    """Create a mock provider with the real pause handling bound to it, streaming to a player."""
+async def provider(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[MagicMock]:
+    """
+    Create a mock provider with the real pause handling bound to it, streaming to a player.
+
+    The test runs on a clock that moves only while the event loop has nothing to do.
+    """
     monkeypatch.setattr(provider_module, "FLUSH_PAUSE_DELAY", 0.05)
     mock = MagicMock()
     mock.instance_id = "airplay_receiver"
@@ -48,7 +56,8 @@ def provider(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
 
     mock._clear_active_player.side_effect = _clear_active_player
     mock._write_silence_to_unblock_stream = AsyncMock()
-    return mock
+    with virtual_loop_clock():
+        yield mock
 
 
 def _handle(mock: MagicMock, play_state: str) -> None:

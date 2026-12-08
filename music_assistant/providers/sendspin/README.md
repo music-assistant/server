@@ -131,7 +131,7 @@ The design, and the reasons behind it, are in [CALIBRATION.md](CALIBRATION.md).
                  ▼                  ▼                  ▼
           ┌───────────┐      ┌───────────┐      ┌───────────┐
           │  Browser  │      │ Mobile App│      │  Hardware │
-          │ (WebRTC)  │      │ (WebRTC)  │      │(WebSocket)│
+          │(webserver)│      │(webserver)│      │(WebSocket)│
           └───────────┘      └───────────┘      └───────────┘
 ```
 
@@ -152,126 +152,41 @@ This is suitable for:
 - Native apps with direct network access
 - Development and testing
 
-### 2. WebRTC Connection (Remote/NAT Traversal)
+### 2. Through the Music Assistant webserver (browsers and apps)
 
-For web browsers and mobile apps that need to work across networks (including when accessing Music Assistant remotely), we use WebRTC DataChannels. The signaling happens through the authenticated MA API WebSocket connection.
+A client that only reaches the Music Assistant webserver, such as the web player in the frontend, connects through that webserver, which forwards the connection to the Sendspin server and passes the Sendspin protocol messages on unchanged in both directions.
 
-#### WebRTC Connection Flow
+| Route | Used when | Sign-in |
+|-------|-----------|---------|
+| `ws://<ma-server-ip>:8095/sendspin` | The client talks to the webserver directly | The first message is `{"type": "auth", "token": "<access token>"}`, answered with `{"type": "auth_ok"}` |
+| The same route behind Home Assistant Ingress | Music Assistant is opened from Home Assistant | Home Assistant signs the request in, so the client sends no token |
+| The `sendspin` data channel of a remote access session | The client connects over [remote access](../../controllers/webserver/README.md#remote-access-webrtc) | The user signed in on that session's API channel. A data channel opened before that sign-in is connected once it is done, and closed when it does not come within 10 seconds |
 
-```
-┌──────────────┐                    ┌─────────────────┐
-│   Client     │                    │   MA Server     │
-│  (Browser)   │                    │                 │
-└──────┬───────┘                    └────────┬────────┘
-       │                                     │
-       │  1. sendspin/ice_servers            │
-       │────────────────────────────────────▶│
-       │                                     │
-       │  ICE servers (STUN/TURN)            │
-       │◀────────────────────────────────────│
-       │                                     │
-       │  2. Create RTCPeerConnection        │
-       │     Create DataChannel              │
-       │                                     │
-       │  3. sendspin/connect {offer}        │
-       │────────────────────────────────────▶│
-       │                                     │ Create RTCPeerConnection
-       │                                     │ Connect to local Sendspin
-       │  {session_id, answer, ice}          │
-       │◀────────────────────────────────────│
-       │                                     │
-       │  4. sendspin/ice {candidate}        │
-       │────────────────────────────────────▶│
-       │                                     │
-       │  5. DataChannel opens               │
-       │◀═══════════════════════════════════▶│
-       │     Sendspin protocol messages      │
-       │                                     │
-```
+A client adds `"client_id": "<web player id>"` to its auth message to announce its web player, which makes that player available to its own session. Over Ingress it also adds `"ingress_client_key"`, the same key it passes on its API connection.
 
-#### API Commands for WebRTC
-
-The Sendspin provider registers these API commands for WebRTC signaling:
-
-| Command | Parameters | Description |
-|---------|------------|-------------|
-| `sendspin/ice_servers` | None | Get ICE server configurations (STUN/TURN). Returns HA Link TURN servers if available. |
-| `sendspin/connect` | `offer: {sdp, type}` | Initiate WebRTC connection with SDP offer. Returns `{session_id, answer, ice_candidates}`. |
-| `sendspin/ice` | `session_id, candidate` | Exchange ICE candidates for NAT traversal. |
-| `sendspin/disconnect` | `session_id` | Clean up WebRTC session. |
-
-### ICE Server Configuration
-
-The provider automatically provides optimal ICE servers:
-
-1. **Home Assistant Link TURN servers** (if HA Link is available with active subscription)
-   - Provides reliable connections through firewalls and symmetric NAT
-   - Requires HA 2025.12.0b6 or later
-
-2. **Public STUN servers** (fallback)
-   - `stun:stun.l.google.com:19302`
-   - `stun:stun.cloudflare.com:3478`
-   - `stun:stun.home-assistant.io:3478`
+The webserver forwards the connection with the roles its user may use. The `controller` role, which carries the playback commands, is left out for a user who may not control players (such as a guest). Such a player still plays and shows what is playing.
 
 ## Implementing a Sendspin Client
 
 ### Web Browser (TypeScript/JavaScript)
 
-For web browsers, use the WebRTC approach with the MA API for signaling:
+A browser connects through the webserver and signs in with its first message:
 
 ```typescript
-// 1. Get ICE servers from the server
-const iceServers = await api.sendCommand("sendspin/ice_servers");
+const socket = new WebSocket("ws://192.168.1.100:8095/sendspin");
 
-// 2. Create RTCPeerConnection
-const peerConnection = new RTCPeerConnection({ iceServers });
-
-// 3. Create DataChannel
-const dataChannel = peerConnection.createDataChannel("sendspin", {
-  ordered: true,
-});
-
-// 4. Create and send offer
-const offer = await peerConnection.createOffer();
-await peerConnection.setLocalDescription(offer);
-
-const response = await api.sendCommand("sendspin/connect", {
-  offer: { sdp: offer.sdp, type: offer.type },
-});
-
-// 5. Set remote description (answer)
-await peerConnection.setRemoteDescription(
-  new RTCSessionDescription(response.answer)
-);
-
-// 6. Add ICE candidates from server
-for (const candidate of response.ice_candidates) {
-  await peerConnection.addIceCandidate(new RTCIceCandidate(candidate));
-}
-
-// 7. Handle local ICE candidates
-peerConnection.onicecandidate = (event) => {
-  if (event.candidate) {
-    api.sendCommand("sendspin/ice", {
-      session_id: response.session_id,
-      candidate: {
-        candidate: event.candidate.candidate,
-        sdpMid: event.candidate.sdpMid,
-        sdpMLineIndex: event.candidate.sdpMLineIndex,
-      },
-    });
-  }
+socket.onopen = () => {
+  socket.send(JSON.stringify({ type: "auth", token: accessToken, client_id: playerId }));
 };
 
-// 8. Use dataChannel for Sendspin protocol
-dataChannel.onopen = () => {
-  // DataChannel ready - use sendspin-js library
+socket.onmessage = (event) => {
+  // After {"type": "auth_ok"} the socket carries the Sendspin protocol
 };
 ```
 
 ### Mobile Apps
 
-Mobile apps can use the same WebRTC approach for reliable connectivity across networks. The connection is established through the authenticated MA API, so no additional authentication is needed for the Sendspin connection itself.
+Mobile apps have the same options: the direct connection or the webserver route on the local network, and the `sendspin` data channel of their remote access session when they are away from home.
 
 ### Hardware Devices
 
@@ -391,7 +306,7 @@ clip as a stream.
 
 | File | Description |
 |------|-------------|
-| `provider.py` | Main provider class, handles WebRTC signaling and server lifecycle |
+| `provider.py` | Main provider class: the Sendspin server lifecycle, its clients and their pairing |
 | `player.py` | Player implementation with playback, grouping, and metadata handling |
 | `playback.py` | Playback pipeline with DSP channel processing and timed frame commits |
 | `announce.py` | Announcements mixed into playback: which session, the volume around the clip |
@@ -407,7 +322,6 @@ clip as a stream.
 ## Dependencies
 
 - `aiosendspin` - Async Sendspin protocol implementation
-- `aiolibdatachannel` - WebRTC implementation for Python (used for WebRTC bridging)
 - `PIL/Pillow` - Image processing for artwork
 
 ## Players
