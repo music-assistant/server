@@ -95,6 +95,7 @@ def _connect(
     clients = [_client(client_id) for client_id in client_ids]
     for client in clients:
         client.connection_security = None
+        client.connection = None
     provider, _ = _provider(clients, attached=attached)
     provider._unencrypted_clients = set()
     provider._held_elsewhere = set()

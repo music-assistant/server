@@ -25,9 +25,15 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from music_assistant_models.auth import User
 
     from music_assistant.controllers.webserver import WebserverController
+    from music_assistant.controllers.webserver.websocket_client import WebsocketClientHandler
+
+    # tells whether an API connection belongs to the browser or app behind a proxy connection
+    type _OwnApiConnectionCheck = Callable[[WebsocketClientHandler], bool]
 
 LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.sendspin_proxy")
 
@@ -54,15 +60,15 @@ class SendspinProxyHandler:
 
         Authentication is required as the first message. The client must send:
         {"type": "auth", "token": "<access_token>"}
-        and may add "client_id": "<web player id>" to announce its web player.
 
         Home Assistant Ingress authenticates the request itself, so an Ingress client
-        sends no token and only needs the auth message to announce its web player:
-        {"type": "auth", "client_id": "<web player id>", "ingress_client_key": "<key>"},
+        sends no token and only needs the auth message to tell which browser it is:
+        {"type": "auth", "ingress_client_key": "<key>"},
         with the same key it passes as ingress_client_key query parameter on its API
         websocket. Either auth message is answered with {"type": "auth_ok"}.
 
-        After successful authentication, all messages are proxied bidirectionally.
+        After successful authentication, all messages are proxied bidirectionally, and the
+        player that connects is bound to the API connections of the same browser or app.
 
         :param request: The incoming HTTP request to upgrade to WebSocket.
         :return: The WebSocket response.
@@ -73,6 +79,7 @@ class SendspinProxyHandler:
         self.logger.debug("Sendspin proxy connection from %s", request.remote)
 
         pending_msg: WSMessage | None = None
+        is_own_api_connection: _OwnApiConnectionCheck | None = None
         # Check for ingress authentication (HA handles auth via headers)
         if is_request_from_ingress_proxy(request):
             user = await get_authenticated_user(request)
@@ -83,15 +90,16 @@ class SendspinProxyHandler:
                 await wsock.close(code=4001, message=b"Ingress authentication failed")
                 return wsock
             self.logger.debug("Sendspin proxy authenticated via ingress: %s", user.username)
-            pending_msg = await self._receive_ingress_auth(wsock, request)
+            pending_msg, is_own_api_connection = await self._receive_ingress_auth(wsock, request)
             if wsock.closed:
                 return wsock
         else:
             # Regular auth via first message
             try:
-                user = await self._authenticate(wsock)
-                if not user:
+                authenticated = await self._authenticate(wsock)
+                if not authenticated:
                     return wsock
+                user, is_own_api_connection = authenticated
             except TimeoutError:
                 self.logger.warning("Auth timeout for sendspin proxy from %s", request.remote)
                 await wsock.close(code=4001, message=b"Authentication timeout")
@@ -128,22 +136,18 @@ class SendspinProxyHandler:
             return wsock
         self.logger.debug("Sendspin proxy authenticated and connected for %s", request.remote)
 
-        try:
-            await self._proxy_messages(wsock, internal_ws, pending_msg)
-        finally:
-            if not internal_ws.closed:
-                await internal_ws.close()
-            if not wsock.closed:
-                await wsock.close()
-
+        await self._proxy_connection(wsock, internal_ws, pending_msg, is_own_api_connection)
         return wsock
 
-    async def _authenticate(self, wsock: web.WebSocketResponse) -> User | None:
+    async def _authenticate(
+        self, wsock: web.WebSocketResponse
+    ) -> tuple[User, _OwnApiConnectionCheck] | None:
         """
         Wait for and validate authentication message.
 
         :param wsock: The client WebSocket connection.
-        :return: The authenticated user, or None if authentication failed.
+        :return: The authenticated user and the check that tells its API connections,
+            or None if authentication failed.
         """
         async with asyncio.timeout(AUTH_TIMEOUT):
             msg = await wsock.receive()
@@ -172,58 +176,77 @@ class SendspinProxyHandler:
             await wsock.close(code=4001, message=b"Invalid or expired token")
             return None
 
-        # Set the sendspin player_id on this session's websocket client(s)
-        # This allows the player controller to auto-whitelist this (web)player
-        # without modifying the user's player_filter list
-        client_id = auth_data.get("client_id")
-        if client_id:
-            self.webserver.set_sendspin_player_for_token(token, client_id)
-            self.logger.debug(
-                "Registered sendspin player %s for a session of user %s",
-                client_id,
-                user.username,
-            )
-
         self.logger.debug("Sendspin proxy authenticated user: %s", user.username)
         await wsock.send_str('{"type": "auth_ok"}')
-        return user
+        # Party guests all share one guest account, so the token (one per guest device)
+        # decides which sessions (all tabs of that browser) a web player belongs to,
+        # not the user.
+        return user, lambda client: client.matches_token(token)
 
     async def _receive_ingress_auth(
         self, wsock: web.WebSocketResponse, request: web.Request
-    ) -> WSMessage | None:
+    ) -> tuple[WSMessage | None, _OwnApiConnectionCheck | None]:
         """
         Wait for the optional auth message of an Ingress client.
 
-        A client that does not announce its web player starts with its first Sendspin
+        A client that does not tell which browser it is starts with its first Sendspin
         message instead.
 
         :param wsock: The client WebSocket connection.
         :param request: The incoming HTTP request.
         :return: The first message of the client when it is not an auth message, so it can
-            still be forwarded, otherwise None.
+            still be forwarded, and the check that tells the API connections of its browser
+            when it sent one.
         """
         try:
             msg = await wsock.receive(timeout=AUTH_TIMEOUT)
         except TimeoutError:
-            return None
+            return None, None
         if msg.type == WSMsgType.BINARY:
-            return msg
+            return msg, None
         if msg.type != WSMsgType.TEXT:
-            return None
+            return None, None
         try:
             auth_data = json.loads(msg.data)
         except json.JSONDecodeError:
-            return msg
+            return msg, None
         if not isinstance(auth_data, dict) or auth_data.get("type") != "auth":
-            return msg
+            return msg, None
 
-        client_id = auth_data.get("client_id")
         client_key = auth_data.get(INGRESS_CLIENT_KEY)
         ha_user_id = request.headers.get("X-Remote-User-ID")
-        if client_id and client_key and ha_user_id:
-            self.webserver.set_sendspin_player_for_ingress_client(ha_user_id, client_key, client_id)
         await wsock.send_str('{"type": "auth_ok"}')
-        return None
+        if not client_key or not ha_user_id:
+            return None, None
+        # Ingress connections hold no token, so the key a browser identifies itself with,
+        # together with the Home Assistant user it is signed in as, decides which
+        # connections a web player belongs to.
+        return None, lambda client: client.matches_ingress_client(ha_user_id, client_key)
+
+    async def _proxy_connection(
+        self,
+        client_ws: web.WebSocketResponse,
+        internal_ws: aiohttp.ClientWebSocketResponse,
+        pending_msg: WSMessage | None,
+        is_own_api_connection: _OwnApiConnectionCheck | None,
+    ) -> None:
+        """Proxy a client to the internal Sendspin server and close both connections after."""
+        # Bind the player that connects to this session's websocket client(s)
+        # This allows the player controller to auto-whitelist this (web)player
+        # without modifying the user's player_filter list
+        forwarding = (
+            self.webserver.forwarded_sendspin_connection(internal_ws, is_own_api_connection)
+            if is_own_api_connection
+            else contextlib.nullcontext()
+        )
+        try:
+            with forwarding:
+                await self._proxy_messages(client_ws, internal_ws, pending_msg)
+        finally:
+            if not internal_ws.closed:
+                await internal_ws.close()
+            if not client_ws.closed:
+                await client_ws.close()
 
     async def _proxy_messages(
         self,

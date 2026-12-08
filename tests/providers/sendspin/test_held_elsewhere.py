@@ -58,7 +58,7 @@ class _HeldServerApi:
     def __init__(self, *, encrypted: bool = True) -> None:
         self.pairing_store = InMemoryServerPairingStore()
         security = SimpleNamespace(psk_category=PskCategory.SENTINEL) if encrypted else None
-        self._client = SimpleNamespace(connection_security=security)
+        self._client = SimpleNamespace(connection_security=security, connection=None)
         self.dialed: list[str] = []
 
     def get_client_url(self, client_id: str) -> str:

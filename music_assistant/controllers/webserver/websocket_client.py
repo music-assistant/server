@@ -576,12 +576,12 @@ class WebsocketClientHandler:
 
     def _is_own_private_player(self, object_id: str | None) -> bool:
         """
-        Return whether the object is the private client player this connection announced.
+        Return whether the object is the private client player bound to this connection.
 
         Binding can happen before the sendspin player attaches, so its player is looked up
         whenever an event arrives, and the last one found is kept so the owner still
-        receives its player's removal event. A shared speaker announced as the client id
-        is not private and never counts, so it stays filtered.
+        receives its player's removal event. A bound player that is not private, such as a
+        shared speaker, never counts, so it stays filtered.
 
         :param object_id: The event's object id (a player or queue id), or None.
         """
@@ -620,7 +620,7 @@ class WebsocketClientHandler:
                 )
                 and event.object_id
                 and event.object_id not in player_filter
-                # the private client player this connection announced is always allowed
+                # the private client player bound to this connection is always allowed
                 and not own_private_player
             ):
                 return

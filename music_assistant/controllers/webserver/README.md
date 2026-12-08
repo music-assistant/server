@@ -474,6 +474,29 @@ Remote Client → WebRTC Data Channel → Gateway → Local WebSocket API
                                          └─ Message forwarding (bidirectional)
 ```
 
+### Browser and App Players
+
+The web player of the frontend and the local player of the mobile app are Sendspin clients that
+only reach the webserver. The webserver forwards their Sendspin connection to the built-in
+Sendspin server: the `/sendspin` route ([sendspin_proxy.py](sendspin_proxy.py)) for a direct or
+Ingress client, the `sendspin` data channel for a remote access session.
+
+Such a player belongs to the browser or app it runs in. Its own session may always use it, also
+when its user has a player filter or is a guest who listens in on a party. For that, the
+webserver binds the player to the API connections of the same browser or app:
+
+1. While it forwards a Sendspin connection, the webserver keeps its own connection to the
+   Sendspin server on record, together with what tells the API connections of that browser or
+   app: the access token on `/sendspin`, the Home Assistant user and browser key over Ingress,
+   the session over remote access.
+2. The Sendspin provider reports every client that connects to its server, with the socket
+   address it connected from.
+3. When that is the address a forwarded connection was dialed from, the player is bound to the
+   API connections on record for it.
+
+The binding follows the connection a player came in over, so a client that connects to the
+Sendspin server directly is bound to nothing.
+
 ## Security Considerations
 
 ### Authentication
@@ -489,7 +512,9 @@ Remote Client → WebRTC Data Channel → Gateway → Local WebSocket API
 
 - **Role-based access**: Each user holds one (builtin or custom) role, which grants its scopes
 - **Command-level enforcement**: API commands can require a specific scope
-- **Player filtering**: Users can be restricted to specific players. Which music sources a
+- **Player filtering**: Users can be restricted to specific players. The player of their own
+  browser or app is always available to them
+  ([Browser and App Players](#browser-and-app-players)). Which music sources a
   user may see is not set on the user: it follows from the owner and sharing on each source
   (`config/providers/set_access`)
 - **Token revocation**: Immediate WebSocket disconnect on token revocation
