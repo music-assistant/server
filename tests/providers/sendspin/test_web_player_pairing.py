@@ -31,6 +31,8 @@ _CLIENT_ID = b64url_encode(bytes(range(32)))
 _PAIRING_PSK = bytes(range(100, 100 + PSK_SIZE))
 _TOKEN = encode_psk_token(PSKPairingToken(client_id=_CLIENT_ID, pairing_psk=_PAIRING_PSK))
 
+pytestmark = pytest.mark.usefixtures("virtual_clock")
+
 
 class _FakePairingStore:
     """Pairing store stand-in answering only the pairing-record lookup."""
