@@ -57,7 +57,6 @@ def _fake_controller(source_id: str, target_player: MagicMock) -> MagicMock:
     fake._resolve_queue_id = lambda queue_id: queue_id
     fake.get = MagicMock(side_effect=lambda qid: source_queue if qid == source_id else target_queue)
     fake.stop = AsyncMock()
-    fake.load = AsyncMock()
     fake.resume = AsyncMock()
     fake.clear = MagicMock()
     fake.update_items = MagicMock()
@@ -110,7 +109,7 @@ async def test_transfer_queue_refuses_non_audio_target() -> None:
 
     fake.stop.assert_not_awaited()
     fake._clear.assert_not_called()
-    fake.load.assert_not_awaited()
+    fake.update_items.assert_not_called()
     fake.mass.players.cmd_ungroup.assert_not_awaited()
 
 
@@ -193,7 +192,6 @@ def _shuffle_controller(
         ),
     }
     fake.stop = AsyncMock()
-    fake.load = AsyncMock()
     fake.resume = AsyncMock()
     fake._clear = MagicMock()
     fake.update_items = MagicMock()
@@ -388,7 +386,6 @@ async def test_transfer_queue_resumes_a_replacement_for_a_missing_item_from_the_
     """
     fake = _shuffle_controller(source_shuffle_enabled=False)
     for name in (
-        "load",
         "update_items",
         "_resync_position",
         "index_by_id",
@@ -593,21 +590,24 @@ async def test_a_play_action_on_the_target_waits_for_the_whole_transfer() -> Non
     """
     A play action on the target does not run in the middle of a transfer onto it.
 
-    Without the lock, a play on the target while the transfer loads it would be replaced by
-    the transfer's own start.
+    Without the lock, a play on the target while the transfer stops the source would be
+    replaced by the transfer's own start.
     """
     fake = _shuffle_controller(source_shuffle_enabled=False)
     _with_real_locks(fake)
+    source_queue = fake.get("src")
+    source_queue.state = PlaybackState.PLAYING
+    source_queue.elapsed_time_last_updated = time.time()
     order: list[str] = []
-    loading = asyncio.Event()
+    stopping = asyncio.Event()
     release = asyncio.Event()
 
-    async def _load(*_args: object, **_kwargs: object) -> None:
-        loading.set()
+    async def _stop(_queue_id: str) -> None:
+        stopping.set()
         await release.wait()
         order.append("transfer")
 
-    fake.load = AsyncMock(side_effect=_load)
+    fake.stop = AsyncMock(side_effect=_stop)
 
     async def _play() -> None:
         order.append("play")
@@ -617,7 +617,7 @@ async def test_a_play_action_on_the_target_waits_for_the_whole_transfer() -> Non
             cast("PlayerQueuesController", fake), "src", "tgt", auto_play=False
         )
     )
-    await loading.wait()
+    await stopping.wait()
     play = asyncio.create_task(_play_action(cast("PlayerQueuesController", fake), "tgt", _play))
     for _ in range(5):
         await asyncio.sleep(0)
@@ -732,7 +732,7 @@ async def test_transfer_queue_reports_a_source_that_went_away_while_it_waited() 
 
     with pytest.raises(PlayerUnavailableError):
         await transfer
-    fake.load.assert_not_awaited()
+    fake.update_items.assert_not_called()
 
 
 async def test_transfer_queue_onto_the_same_player_keeps_a_play_action_waiting() -> None:
@@ -741,11 +741,11 @@ async def test_transfer_queue_onto_the_same_player_keeps_a_play_action_waiting()
     fake, _item = _playing_transfer(PlaybackState.IDLE, track)
     _with_real_locks(fake)
     order: list[str] = []
-    loading = asyncio.Event()
+    stopping = asyncio.Event()
     release = asyncio.Event()
 
-    async def _load(*_args: object, **_kwargs: object) -> None:
-        loading.set()
+    async def _stop(_queue_id: str) -> None:
+        stopping.set()
         await release.wait()
 
     async def _start(*_args: object) -> None:
@@ -754,14 +754,14 @@ async def test_transfer_queue_onto_the_same_player_keeps_a_play_action_waiting()
     async def _play() -> None:
         order.append("play")
 
-    fake.load = AsyncMock(side_effect=_load)
+    fake.stop = AsyncMock(side_effect=_stop)
     fake.play_index = AsyncMock(side_effect=_start)
     transfer = asyncio.create_task(
         PlayerQueuesController.transfer_queue(
             cast("PlayerQueuesController", fake), "src", "src", auto_play=True
         )
     )
-    await loading.wait()
+    await stopping.wait()
     play = asyncio.create_task(_play_action(cast("PlayerQueuesController", fake), "src", _play))
     for _ in range(5):
         await asyncio.sleep(0)
@@ -807,7 +807,7 @@ async def test_a_transfer_that_can_not_get_a_player_fails_as_busy_and_changes_no
     assert {qid: fake.get(qid).to_dict() for qid in ("src", "tgt")} == queues_before
     fake.stop.assert_not_awaited()
     fake._clear.assert_not_called()
-    fake.load.assert_not_awaited()
+    fake.update_items.assert_not_called()
     fake.play_index.assert_not_awaited()
     fake.mass.players.cmd_ungroup.assert_not_called()
 
@@ -852,7 +852,7 @@ async def test_a_transfer_powers_a_switched_off_target_on_before_it_takes_the_lo
             )
         fake.stop.assert_not_awaited()
         fake._clear.assert_not_called()
-        fake.load.assert_not_awaited()
+        fake.update_items.assert_not_called()
     assert locked_at_power_on == [False]
 
 
@@ -869,7 +869,7 @@ async def test_a_transfer_that_does_not_play_leaves_a_switched_off_target_off() 
     )
 
     fake.mass.players._power_on_switched_off_player.assert_not_awaited()
-    fake.load.assert_awaited_once()
+    fake.update_items.assert_called_once()
 
 
 @pytest.mark.parametrize("wait", ["starts up", "fails"])
@@ -934,7 +934,7 @@ async def test_a_transfer_starts_a_target_a_group_took_once_it_let_go_of_the_pla
     A target that a group took while the transfer held it is started once the transfer let go
     of both players, as a play action that takes the group's lock first.
 
-    :param taken: Whether a group takes the target while the transfer loads it.
+    :param taken: Whether a group takes the target while the transfer hands it the items.
     """
     track = Track(item_id="t1", provider="library", name="T1", provider_mappings=set())
     fake, item = _playing_transfer(PlaybackState.IDLE, track)
@@ -944,7 +944,7 @@ async def test_a_transfer_starts_a_target_a_group_took_once_it_let_go_of_the_pla
     fake.mass.players.holds_playback_owner_lock = players.holds_playback_owner_lock
     locked_at_start: list[bool] = []
 
-    async def _load(*_args: object, **_kwargs: object) -> None:
+    def _update_items(*_args: object) -> None:
         if taken:
             owners["tgt"] = "group"
 
@@ -953,7 +953,7 @@ async def test_a_transfer_starts_a_target_a_group_took_once_it_let_go_of_the_pla
             any(lock.locked() for lock in players._player_command_locks.values())
         )
 
-    fake.load = AsyncMock(side_effect=_load)
+    fake.update_items = MagicMock(side_effect=_update_items)
     fake.play_index = AsyncMock(side_effect=_start)
 
     await PlayerQueuesController.transfer_queue(cast("PlayerQueuesController", fake), "src", "tgt")
