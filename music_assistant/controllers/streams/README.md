@@ -547,6 +547,7 @@ A provider can report what plays in a live source or on a radio station with `Au
 
 ### Loudness Measurement
 - Produced by the `loudness_analysis` provider (`providers/loudness_analysis/`): FFmpeg `ebur128` over up to 10 minutes of PCM
+- An item is measured while it plays unless its music provider supplied its loudness or volume normalization does not apply to it (`StreamsAudio.volume_normalization_applies()`): switched off for the queue, the Disabled method, or a source that levels the audio itself. Under Measured loudness an item without a value plays unadjusted and is measured, so its next play uses the value
 - Stored as soon as 10 minutes are measured, or when an item played from its start ends cleanly. An episode or audiobook started anywhere else is stored only once 10 minutes are measured: any 10 minutes of spoken word or a station tell its loudness about as well as the whole
 - A radio station is measured again on every play, and each 10-minute measurement replaces the stored one: what a station sends changes from day to day
 - A ReplayGain tag (`write_replaygain_tags`) is written only once a play has read the file to its end. A long file whose play is stopped or seeked away after the measurement was stored keeps its measurement but gets no tag, as a stored measurement is not taken again
