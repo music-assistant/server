@@ -2174,22 +2174,25 @@ class TracksController(MediaControllerBase[Track]):
                     album,
                     overwrite_existing=overwrite,
                 )
-        if not overwrite and not disc_subtitle:
-            if existing_relation := await self.mass.music.database.get_row(
-                DB_TABLE_ALBUM_TRACKS, {"track_id": db_id, "album_id": int(db_album.item_id)}
-            ):
-                disc_subtitle = existing_relation["disc_subtitle"]
+        album_id = int(db_album.item_id)
+        existing_relation = await self.mass.music.database.get_row(
+            DB_TABLE_ALBUM_TRACKS, {"track_id": db_id, "album_id": album_id}
+        )
+        if not overwrite and not disc_subtitle and existing_relation:
+            disc_subtitle = existing_relation["disc_subtitle"]
         # write (or update) record in album_tracks table
         await self.mass.music.database.insert_or_replace(
             DB_TABLE_ALBUM_TRACKS,
             {
                 "track_id": db_id,
-                "album_id": int(db_album.item_id),
+                "album_id": album_id,
                 "disc_number": disc_number,
                 "disc_subtitle": disc_subtitle,
                 "track_number": track_number,
             },
         )
+        if existing_relation is None:
+            self.mass.music.albums.link_release_tracks_later(album_id)
 
     async def _set_track_artists(
         self,
