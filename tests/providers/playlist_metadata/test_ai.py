@@ -18,6 +18,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import ImageType
 from music_assistant_models.errors import (
     ActionUnavailable,
@@ -38,8 +39,12 @@ from music_assistant_models.unique_list import UniqueList
 from PIL import Image, ImageDraw
 
 from music_assistant.constants import CONF_LOG_LEVEL
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    user_auth_context,
+)
 from music_assistant.providers.playlist_metadata import PlaylistMetadataProvider
-from music_assistant.providers.playlist_metadata.ai import _fit_title, _format_template
+from music_assistant.providers.playlist_metadata.ai import KIND_COVER, _fit_title, _format_template
 from music_assistant.providers.playlist_metadata.ai_constants import (
     CONF_ACTION_PREVIEW,
     CONF_ACTION_REGENERATE,
@@ -704,6 +709,28 @@ async def test_changed_smart_playlist_rules_make_a_new_cover_and_description(
     assert _text_calls(provider) == 2
     assert playlist.image != first
     assert playlist.metadata.description == DESCRIPTION
+
+
+async def test_the_worker_reads_the_rules_as_the_server(
+    provider: PlaylistMetadataProvider,
+) -> None:
+    """Work a user's request queued is done for the whole home, not as that user."""
+    readers: list[User | None] = []
+
+    async def read_rules(_playlist_id: str) -> dict[str, Any]:
+        readers.append(get_current_user())
+        return SMART_RULES
+
+    _mass(provider).get_provider("smart_playlist").get_smart_playlist_rules = read_rules
+    playlist = _smart_playlist()
+    _register(provider, playlist)
+
+    with user_auth_context(User(user_id="user-a", username="a", role=UserRole.USER)):
+        provider._ai._enqueue(playlist, KIND_COVER)
+    await _settle(provider)
+
+    assert readers
+    assert all(reader is None for reader in readers)
 
 
 async def test_refresh_passes_do_not_overlap(provider: PlaylistMetadataProvider) -> None:
