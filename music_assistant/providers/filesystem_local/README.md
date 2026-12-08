@@ -62,9 +62,18 @@ too few gets nothing.
 The files of a matched folder are then read as if they carried the release in their tags, filling
 only what their tags lack: the album (the release title), its year, the album artists of the
 release with their MusicBrainz ids, the release group id, the release id only when no other
-edition fits as well, and the disc number, track number and recording id of the paired release
-track for a file without them. Titles and track artists stay as the files give them. The usual
-album parsing does the rest, so all files of the folder land on the same album.
+edition fits as well, and the title, disc number, track number and recording id of the paired
+release track for a file without them, with its release track id under the same condition as the
+release id. A title read from a file name gives way to the title of the release track.
+
+The track artists follow the credit of the paired release track (its own, else that of its
+recording), for a file without MusicBrainz artist ids. A file without artist tag takes the
+credited artists. An artist tag that names the credited artists one by one keeps its names, and
+one that is the credit written as one text ("Brian Eno & David Byrne", compared ignoring case,
+accents and punctuation) becomes the credited artists. Either way each artist gets its MusicBrainz
+id and sort name. A band such as "Earth, Wind & Fire" is credited as one artist and so stays one.
+An artist tag that says anything else stays as it is, without ids. The usual album parsing does
+the rest, so all files of the folder land on the same album.
 
 The outcome of a folder, a release or none, is stored with a fingerprint of the question (the
 search keys and the track of every file). It holds until the question changes; a folder without a
@@ -72,7 +81,8 @@ release is also asked again when "read all files again" runs. MusicBrainz is onl
 sync, at low priority, when the MusicBrainz provider is loaded and online metadata is enabled. A sync asks again for a folder whose question changed:
 one with a file it reads without an album tag, one a file went from, a matched one a file came
 to, and, after its walk, the folders of library tracks without an album that have no current
-outcome, which is how an existing library is recognised.
+outcome, which is how an existing library is recognised. A release stored without the titles and
+artists of its files stays valid, and is asked once more when a sync reads a file of its folder.
 When the outcome of a folder changes, all its files are read again in the same sync. When
 MusicBrainz cannot be asked, the folder keeps what it had, nothing is stored, asking stops for the
 rest of that sync and the folder is asked at the next one. Outside a sync only a stored outcome

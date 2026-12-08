@@ -608,13 +608,14 @@ class AlbumTracks:
             stored is not None
             and stored.question == fingerprint
             and (stored.release is not None or not ask_again)
+            # a release stored without the titles and artists of its files is asked once more
+            and not (stored.release is not None and stored.release.outdated)
         ):
             return stored.release
         release: FolderRelease | None = None
         if question:
             if (musicbrainz := self._musicbrainz()) is None:
-                await self._unsettle(folder, stored)
-                return None
+                return await self._not_asked(folder, stored, fingerprint)
             try:
                 release = await self._ask_musicbrainz(musicbrainz, question)
             except MUSICBRAINZ_ERRORS as err:
@@ -625,8 +626,7 @@ class AlbumTracks:
                         err,
                     )
                 self._musicbrainz_failed = True
-                await self._unsettle(folder, stored)
-                return None
+                return await self._not_asked(folder, stored, fingerprint)
             if release:
                 self._provider.logger.debug(
                     "The files of %s are the MusicBrainz release %s by %s",
@@ -730,6 +730,16 @@ class AlbumTracks:
             provider=provider.instance_id,
             category=CACHE_CATEGORY_FOLDER_RELEASES,
         )
+
+    async def _not_asked(
+        self, folder: str, stored: _StoredOutcome | None, fingerprint: str
+    ) -> FolderRelease | None:
+        """Return the release a folder keeps when MusicBrainz cannot be asked for its question."""
+        if stored is not None and stored.release is not None and stored.question == fingerprint:
+            # the release still answers this question, it only lacks what a new answer adds
+            return stored.release
+        await self._unsettle(folder, stored)
+        return None
 
     async def _unsettle(self, folder: str, stored: _StoredOutcome | None) -> None:
         """Mark the stored outcome of a folder whose question changed as not answered yet."""
