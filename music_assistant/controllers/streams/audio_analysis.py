@@ -153,6 +153,8 @@ if TYPE_CHECKING:
 class RelatedLoudnessBasis(StrEnum):
     """What a loudness estimate of an item is taken from."""
 
+    # a radio station's own loudness, measured on an earlier play
+    STATION = "station"
     ALBUM = "album"
     ARTIST = "artist"
     PODCAST = "podcast"
@@ -1207,10 +1209,11 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         Return a loudness estimate for an item from the loudness of related items.
 
         Meant for an item without a loudness value of its own. The first available basis
-        wins: the other tracks of its album, the tracks of its artists, the other episodes
-        of its podcast, the other items of its provider, all other items of its media type.
-        An estimate is the mean of a sample of at most RELATED_LOUDNESS_MAX_ROWS stored
-        values; the last two need RELATED_LOUDNESS_MIN_MEASUREMENTS items in it.
+        wins: for a radio station its own loudness from an earlier play, the other tracks
+        of its album, the tracks of its artists, the other episodes of its podcast, the
+        other items of its provider, all other items of its media type. An estimate is the
+        mean of a sample of at most RELATED_LOUDNESS_MAX_ROWS stored values; the last two
+        need RELATED_LOUDNESS_MIN_MEASUREMENTS items in it.
 
         :param streamdetails: The stream details of the item.
         :param media_item: The media item the stream details were made for.
@@ -1220,6 +1223,15 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             return None
         if (item_key := self._stream_item_key(streamdetails)) is None:
             return None
+        if streamdetails.media_type == MediaType.RADIO:
+            station = await self.get_audio_analysis(
+                streamdetails.item_id,
+                streamdetails.provider,
+                media_type=MediaType.RADIO,
+                priority=LOUDNESS_PROVIDER_PRIORITY,
+            )
+            if station is not None and station.loudness_integrated is not None:
+                return RelatedLoudness(station.loudness_integrated, RelatedLoudnessBasis.STATION, 1)
         related_keys = self._related_item_keys(item_key, media_item)
         for basis, min_items in (
             (RelatedLoudnessBasis.ALBUM, 1),

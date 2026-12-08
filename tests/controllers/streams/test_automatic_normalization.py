@@ -35,6 +35,7 @@ from music_assistant.controllers.streams.controller import (
     _volume_normalization_preference_options as audio_controller_options,
 )
 from music_assistant.controllers.streams.item_gain import GainStage, ItemGains
+from music_assistant.models.audio_analysis import AudioAnalysisData
 
 PCM_FORMAT = AudioFormat(
     content_type=ContentType.PCM_F32LE,
@@ -459,6 +460,75 @@ async def test_a_kept_gain_gives_way_to_another_method(harness: _Harness) -> Non
     harness.preference = VolumeNormalizationMode.FIXED_GAIN
 
     assert await harness.stream_filters(queue_item) == [f"volume={FIXED_GAIN_TRACKS}dB"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
+@pytest.mark.parametrize(
+    ("running", "expected_gain"),
+    [
+        # -14 - (-20) = +6 dB
+        pytest.param((-20.0, 45.0), 6.0, id="quieter today"),
+        # -14 - (-6) = -8 dB
+        pytest.param((-6.0, 45.0), -8.0, id="louder today"),
+    ],
+)
+async def test_a_station_under_automatic_starts_at_its_last_measurement_and_is_corrected(
+    harness: _Harness, running: tuple[float, float], expected_gain: float
+) -> None:
+    """A station's stored loudness is only where its gain starts, so this play can correct it."""
+    harness.mass.streams.audio_analysis.get_audio_analysis.return_value = AudioAnalysisData(
+        loudness_integrated=-10.0
+    )
+    harness.related.return_value = RelatedLoudness(-10.0, RelatedLoudnessBasis.STATION, 1)
+    queue_item = harness.item(MediaType.RADIO)
+
+    assert await harness.stream_filters(queue_item) == [LIMITER]
+    streamdetails = queue_item.streamdetails
+    assert streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC
+    assert streamdetails.loudness is None
+    assert harness.estimated_gain(queue_item) == -4.0
+
+    harness.mass.streams.audio_analysis.get_running_loudness.return_value = running
+    assert harness.gain_stage is not None
+    harness.gain_stage.apply(0, bytes(PCM_FORMAT.pcm_sample_size))
+
+    item_gain = harness.controller.item_gains.get(streamdetails)
+    assert item_gain is not None
+    assert item_gain.correction is not None
+    assert item_gain.correction.gain == expected_gain
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("media_type", "preference"),
+    [
+        pytest.param(
+            MediaType.RADIO, VolumeNormalizationMode.MEASUREMENT_ONLY, id="station, measured"
+        ),
+        pytest.param(
+            MediaType.RADIO, VolumeNormalizationMode.FALLBACK_FIXED_GAIN, id="station, fallback"
+        ),
+        pytest.param(MediaType.TRACK, VolumeNormalizationMode.FALLBACK_DYNAMIC, id="track"),
+    ],
+)
+async def test_a_stored_loudness_is_the_value_of_the_item_itself(
+    harness: _Harness, media_type: MediaType, preference: VolumeNormalizationMode
+) -> None:
+    """Apart from a station under Automatic, a stored loudness is applied as the item's own."""
+    harness.preference = preference
+    harness.mass.streams.audio_analysis.get_audio_analysis.return_value = AudioAnalysisData(
+        loudness_integrated=-10.0
+    )
+    queue_item = harness.item(media_type)
+
+    assert await harness.stream_filters(queue_item) == ["volume=-4.0dB"]
+    assert (
+        queue_item.streamdetails.volume_normalization_mode
+        == VolumeNormalizationMode.MEASUREMENT_ONLY
+    )
+    assert queue_item.streamdetails.loudness == -10.0
+    harness.related.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -32,7 +32,7 @@ from music_assistant.controllers.streams.audio_analysis import (
     RelatedLoudness,
     RelatedLoudnessBasis,
 )
-from music_assistant.controllers.streams.constants import AA_TABLE_RELATIONS
+from music_assistant.controllers.streams.constants import AA_TABLE_ANALYSIS, AA_TABLE_RELATIONS
 from music_assistant.models.audio_analysis import AudioAnalysisData
 from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
 from music_assistant.models.music_provider import MusicProvider
@@ -334,6 +334,60 @@ async def test_relation_walk_is_bounded(
     assert await _estimate(ctrl, FS) is None
     monkeypatch.setattr(audio_analysis_mod, "RELATED_LOUDNESS_MAX_RELATIONS", 30)
     assert await _estimate(ctrl, FS) == RelatedLoudness(-10.0, RelatedLoudnessBasis.MEDIA_TYPE, 20)
+
+
+async def _play_station(ctrl: AudioAnalysisController, item_id: str, loudness: float) -> None:
+    """Record the relations of a played station and store its measured loudness."""
+    await ctrl.set_related_items(_streamdetails(item_id, media_type=MediaType.RADIO), None)
+    await ctrl.set_audio_analysis(
+        item_id,
+        FS,
+        LOUDNESS_ANALYSIS_DOMAIN,
+        AudioAnalysisData(loudness_integrated=loudness),
+        media_type=MediaType.RADIO,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_station_starts_from_its_own_earlier_measurement(
+    ctrl: AudioAnalysisController,
+) -> None:
+    """A station's value from an earlier play wins, and a new measurement replaces it."""
+    for index in range(RELATED_LOUDNESS_MIN_MEASUREMENTS):
+        await _play_station(ctrl, f"r{index}", -20.0)
+    await _play_station(ctrl, "station", -10.0)
+    station = _streamdetails("station", media_type=MediaType.RADIO)
+
+    assert await ctrl.get_related_loudness(station, None) == RelatedLoudness(
+        -10.0, RelatedLoudnessBasis.STATION, 1
+    )
+
+    relations = await _relations(ctrl)
+    await _play_station(ctrl, "station", -12.0)
+
+    assert await ctrl.get_related_loudness(station, None) == RelatedLoudness(
+        -12.0, RelatedLoudnessBasis.STATION, 1
+    )
+    assert await _relations(ctrl) == relations
+    rows = await ctrl.database.get_rows(AA_TABLE_ANALYSIS, {"item_id": "station"})
+    assert len(rows) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_new_station_starts_from_the_other_stations(
+    ctrl: AudioAnalysisController,
+) -> None:
+    """A station never measured before gets the estimate of the other stations of its provider."""
+    for index in range(RELATED_LOUDNESS_MIN_MEASUREMENTS):
+        await _play_station(ctrl, f"r{index}", -20.0)
+    # a track that shares the station's id is no measurement of the station
+    await _play(ctrl, _track("station"), -5.0)
+    station = _streamdetails("station", media_type=MediaType.RADIO)
+    await ctrl.set_related_items(station, None)
+
+    assert await ctrl.get_related_loudness(station, None) == RelatedLoudness(
+        -20.0, RelatedLoudnessBasis.PROVIDER, RELATED_LOUDNESS_MIN_MEASUREMENTS
+    )
 
 
 async def _store_measured_without_relations(
