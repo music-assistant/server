@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -80,7 +80,7 @@ class _StatisticsBase(CoreController):
             user_ids.append(resolved.user_id)
         return user_ids
 
-    async def _refresh_item_references(self, items: list[ItemMapping]) -> None:
+    async def _refresh_item_references(self, items: Sequence[ItemMapping]) -> None:
         """Set current availability on historical item references and fill in missing artwork."""
         library_items: dict[MediaType, list[ItemMapping]] = {}
         provider_items: dict[MediaType, list[ItemMapping]] = {}
