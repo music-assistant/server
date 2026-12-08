@@ -15,6 +15,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 from zeroconf import ServiceStateChange
+from zeroconf.asyncio import AsyncServiceInfo
 
 from music_assistant.providers.yandex_station.provider import YandexStationProvider
 from music_assistant.providers.yandex_station.quasar import YandexQuasar
@@ -218,13 +219,16 @@ async def test_mdns_discovery_skips_link_local_addresses() -> None:
     provider.get_protocol = MagicMock(return_value=None)  # type: ignore[method-assign]
     provider._create_player = AsyncMock()  # type: ignore[method-assign]
 
-    info = MagicMock()
-    info.addresses = [
-        ipaddress.ip_address("169.254.69.248").packed,
-        ipaddress.ip_address("192.168.1.42").packed,
-    ]
-    info.port = 1961
-    info.properties = {b"deviceId": b"dev_mini3", b"platform": b"yandexmini_3_pro"}
+    info = AsyncServiceInfo(
+        "_yandexio._tcp.local.",
+        "Yandex-Mini._yandexio._tcp.local.",
+        addresses=[
+            ipaddress.ip_address("169.254.69.248").packed,
+            ipaddress.ip_address("192.168.1.42").packed,
+        ],
+        port=1961,
+        properties={b"deviceId": b"dev_mini3", b"platform": b"yandexmini_3_pro"},
+    )
 
     await provider.on_mdns_service_state_change(
         "Yandex-Mini._yandexio._tcp.local.",
@@ -236,3 +240,32 @@ async def test_mdns_discovery_skips_link_local_addresses() -> None:
     assert provider._create_player.await_args is not None
     _protocol_id, device_info = provider._create_player.await_args.args
     assert device_info["host"] == "192.168.1.42"
+
+
+async def test_mdns_discovery_falls_back_to_link_local_when_only_address() -> None:
+    """MDNS discovery falls back to a link-local address when no other address is advertised."""
+    provider = YandexStationProvider.__new__(YandexStationProvider)
+    provider._mdns_players = {}
+    provider._pending_discoveries = set()
+    provider._quasar = None
+    provider.get_protocol = MagicMock(return_value=None)  # type: ignore[method-assign]
+    provider._create_player = AsyncMock()  # type: ignore[method-assign]
+
+    info = AsyncServiceInfo(
+        "_yandexio._tcp.local.",
+        "Yandex-Mini._yandexio._tcp.local.",
+        addresses=[ipaddress.ip_address("169.254.69.248").packed],
+        port=1961,
+        properties={b"deviceId": b"dev_mini3", b"platform": b"yandexmini_3_pro"},
+    )
+
+    await provider.on_mdns_service_state_change(
+        "Yandex-Mini._yandexio._tcp.local.",
+        ServiceStateChange.Added,
+        info,
+    )
+
+    provider._create_player.assert_awaited_once()
+    assert provider._create_player.await_args is not None
+    _protocol_id, device_info = provider._create_player.await_args.args
+    assert device_info["host"] == "169.254.69.248"

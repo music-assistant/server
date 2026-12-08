@@ -24,6 +24,7 @@ from ya_passport_auth.ma import (
     KeySpec,
 )
 
+from music_assistant.helpers.util import get_primary_ip_address_from_zeroconf
 from music_assistant.models.player_provider import PlayerProvider
 
 from .constants import (
@@ -270,7 +271,7 @@ class YandexStationProvider(PlayerProvider):
 
             device_id = properties.get("deviceId", "")
             platform = properties.get("platform", "")
-            host = select_preferred_ip(info.addresses)
+            host = get_primary_ip_address_from_zeroconf(info) or select_preferred_ip(info.addresses)
             port = info.port or 0
 
             if not device_id or not port:
