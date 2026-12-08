@@ -6,6 +6,7 @@ import asyncio
 import logging
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
+from unittest.mock import Mock
 
 from aiosendspin.noise.keys import generate_psk, psk_id_for
 from aiosendspin.noise.trust_store import InMemoryServerPairingStore, ServerPairingRecord
@@ -93,6 +94,8 @@ def _make_provider(
     provider._refused_here = {}
     provider._unencrypted_clients = set()
     provider._multi_channel_speakers = {}
+    provider._bridge_receiver_pairer = Mock()
+    provider._bridge_receiver_keys = {}
     refreshed: list[str] = []
 
     async def _record_refresh(client_id: str) -> None:
