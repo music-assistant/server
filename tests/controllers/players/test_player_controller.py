@@ -387,8 +387,8 @@ def _set_play_media_override(mock_mass: MagicMock, value: bool) -> None:
     Configure get_player_value to return ``value`` for the play-media override key.
 
     Other keys keep the existing defaults from the shared fixture. Use this in
-    tests for ``play_media`` override behavior so the legacy/new branch is
-    selected deterministically.
+    tests for ``play_media`` override behavior so whether the play leaves the group
+    or goes to its leader is selected deterministically.
     """
     original = mock_mass.config.get_player_value.side_effect
 
@@ -459,7 +459,7 @@ class TestCacheInvalidationAfterGrouping:
         """
         A changed member list of a leader lets every player of its provider recalculate.
 
-        Regression test for: Stale can_group_with cache after grouping changes.
+        No player of the provider keeps a stale can_group_with cache.
         """
         controller = _controller(mock_mass)
         provider = MockProvider("test_provider", instance_id="test", mass=mock_mass)
@@ -572,10 +572,9 @@ class TestNativeSetMembersGuard:
         """
         Test that set_members is not called on a player without SET_MEMBERS support.
 
-        Regression test for: NotImplementedError raised from
-        _cleanup_player_memberships when removing a member from a native player
-        whose group membership is managed externally (e.g. a Google Cast group,
-        which never advertises SET_MEMBERS).
+        Removing a member from a native player whose group membership is managed
+        externally (e.g. a Google Cast group, which never advertises SET_MEMBERS)
+        raises no NotImplementedError from _cleanup_player_memberships.
         """
         controller = _controller(mock_mass)
         provider = MockProvider("test_provider", instance_id="test", mass=mock_mass)
@@ -1208,13 +1207,11 @@ class _ReportsSyncedTo(MockProtocol):
         return self.reported_synced_to
 
 
-class TestCmdUngroupNewBranches:
+class TestCmdUngroupOfGroupsAndStaticMembers:
     """
-    Regression tests for the post-refactor cmd_ungroup flow.
+    Tests for ``cmd_ungroup`` on a group player and on a static member.
 
-    The refactor changed two things:
-
-    - ``cmd_ungroup`` on a group player no longer calls ``cmd_set_members``
+    - ``cmd_ungroup`` on a group player does not call ``cmd_set_members``
       (which would hit the "Cannot remove static member" guard); instead it
       stops or powers off the group entirely.
     - ``cmd_ungroup`` on a static member of a group recurses to ungroup the
@@ -2133,12 +2130,12 @@ class _SessionedGroup(MockProtocol):
 
 class TestPlayMediaOverride:
     """
-    Tests for the new CONF_PLAY_MEDIA_OVERRIDES_GROUP behavior.
+    Tests for the CONF_PLAY_MEDIA_OVERRIDES_GROUP behavior.
 
     When a captured child player receives an explicit play_media command, the
     default behavior is to *release* it from the active group/sync and play
-    directly on the targeted player. The legacy behavior (forward to the
-    leader) is preserved via the per-player config opt-out.
+    directly on the targeted player. With the per-player config opt-out it is
+    forwarded to the leader instead.
     """
 
     @staticmethod
@@ -2191,7 +2188,7 @@ class TestPlayMediaOverride:
         media = MagicMock(uri="x", source_id="src")
         await controller.play_media("member", media)
 
-        # legacy behavior: redirected to the group leader
+        # opted out: redirected to the group leader
         assert played_on == ["g1"]
 
     @pytest.mark.asyncio

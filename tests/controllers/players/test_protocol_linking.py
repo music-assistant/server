@@ -263,8 +263,8 @@ class TestEnrichAndMatchIntegration:
     """
     Integration tests for the interaction between MAC enrichment and identifier matching.
 
-    These tests verify that Fix 3 (preserving original MAC when ARP resolves a
-    completely different address) works correctly with the identifier matching system.
+    These tests verify that the protocols of a device still match once ARP replaced the MAC
+    address one of them reports with the hardware address.
     """
 
     async def test_apple_device_sendspin_matches_via_airplay_id(self) -> None:
@@ -679,10 +679,9 @@ async def test_protocol_only_player_keeps_its_id_when_its_device_returns_with_ot
     """
     A device returns to its player by what is stored, whatever identifiers it reports then.
 
-    Regression test for music-assistant/support#5888: the id of a player of protocols was
-    derived from whichever identifiers were known when it was created, so a device that
-    came back with other identifiers got another id, which orphaned the entities API
-    consumers (such as the Home Assistant integration) bind to it.
+    API consumers (such as the Home Assistant integration) bind their entities to the id of
+    the player, so a device that comes back with other identifiers keeps that id
+    (music-assistant/support#5888).
     """
     airplay = await scenario.add_provider("airplay")
     # at first only its address is known
@@ -936,9 +935,8 @@ async def test_receivers_of_one_domain_on_one_host_are_one_player_each(
     """
     Receivers of one protocol on one host, sharing its IP address, stay a player each.
 
-    Also across a restart, each keeps its own player. Regression test for
-    https://github.com/music-assistant/support/issues/5266: three squeezelite instances
-    on one VM were combined into one player.
+    Also across a restart, each keeps its own player, as three squeezelite instances on one
+    VM do (https://github.com/music-assistant/support/issues/5266).
     """
     provider = await scenario.add_provider(domain)
     receivers = [

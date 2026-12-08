@@ -129,8 +129,8 @@ class TestCanGroupWith:
         )
         return sonos_player, sonos_player_b, sonos_airplay
 
-    def test_scenario_1_native_active_only_native_players(self) -> None:
-        """Test Scenario 1: Native playback active -> all protocols shown (new behavior)."""
+    def test_scenario_1_native_active_shows_native_players(self) -> None:
+        """Test Scenario 1: Native playback active -> all protocols shown."""
         server = _Server()
         sonos_player, sonos_player_b, _ = self._living_room(server)
         sonos_player.set_active_output_protocol("native")
@@ -139,14 +139,14 @@ class TestCanGroupWith:
         # Get can_group_with while native is active
         groupable = sonos_player.can_group_with
 
-        # NEW BEHAVIOR: Should show both native AND protocol players
+        # Should show both native AND protocol players
         # even when native protocol is active
         assert sonos_player_b.player_id in groupable  # Native Sonos player
         # Note: airplay_other is not attached, so it won't appear
         # But the logic should still allow showing AirPlay options if they were attached
 
     def test_scenario_2_protocol_active_hybrid_groups(self) -> None:
-        """Test Scenario 2: Protocol active -> show all protocols (new behavior)."""
+        """Test Scenario 2: Protocol active -> show all protocols."""
         server = _Server()
         sonos_player, sonos_player_b, _ = self._living_room(server)
         # Create another device with AirPlay
@@ -167,7 +167,7 @@ class TestCanGroupWith:
         # Get can_group_with while AirPlay is active
         groupable = sonos_player.can_group_with
 
-        # NEW BEHAVIOR: Should show ALL protocols + native players
+        # Should show ALL protocols + native players
         # regardless of which protocol is active
         assert sonos_player_b.player_id in groupable  # Native Sonos player
         assert wiim_player.player_id in groupable  # Via airplay_other protocol
