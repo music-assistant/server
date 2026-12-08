@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from music_assistant_models.errors import MusicAssistantError
+from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
 from music_assistant_models.media_items import Track
 
 from music_assistant.controllers.music.favorites import without_disliked_tracks
@@ -54,6 +54,7 @@ from music_assistant.controllers.player_queues.helpers import (
 )
 from music_assistant.controllers.player_queues.smart_fade_ordering import order_tracks
 from music_assistant.helpers.track_filter import track_filter
+from music_assistant.models.music_provider import provider_fetch_log_level
 
 if TYPE_CHECKING:
     from music_assistant_models.media_items import MediaItemType
@@ -315,7 +316,10 @@ class ManagedPool:
                 fill_mode = DynamicFillMode.TRACKS
                 source = materialized.get(uri)
                 if source is None:
-                    source = await self._materialize(media_item, counts[uri])
+                    if (source := await self._materialize(media_item, counts[uri])) is None:
+                        # the fetch failed: the source sits this round out and is fetched again
+                        # on the next refill
+                        continue
                     materialized[uri] = source
                 else:
                     source.multiplicity = counts[uri]
@@ -340,20 +344,28 @@ class ManagedPool:
             return [track for track in tracks if track.available]
         return []
 
-    async def _fetch_tracks(self, media_item: MediaItemType) -> list[Track]:
-        """Fetch a TRACKS source's own (playable) tracks, honoring the user's selection prefs."""
-        with suppress(MusicAssistantError):
+    async def _fetch_tracks(self, media_item: MediaItemType) -> list[Track] | None:
+        """Fetch a TRACKS source's own (playable) tracks per the user's prefs, None if it failed."""
+        try:
             tracks = await self.queues.get_tracks_for_playback(media_item)
-            return [
-                track for track in tracks if isinstance(track, Track) and can_be_enqueued(track)
-            ]
-        return []
+        except MusicAssistantError as err:
+            self.logger.log(
+                provider_fetch_log_level(err),
+                "Unable to fetch the tracks of %s for the managed pool: %s",
+                media_item.name,
+                err,
+            )
+            # a source that no longer exists has nothing left to play; any other failure
+            # (throttled, unreachable) leaves the source in place to be fetched again
+            return [] if isinstance(err, MediaNotFoundError) else None
+        return [track for track in tracks if isinstance(track, Track) and can_be_enqueued(track)]
 
     async def _materialize(
         self, media_item: MediaItemType, multiplicity: int
-    ) -> _MaterializedSource:
-        """Fetch a finite source's tracks once into a bounded deque for progressive dequeue."""
-        tracks = await self._fetch_tracks(media_item)
+    ) -> _MaterializedSource | None:
+        """Fetch a finite source's tracks once into a bounded deque, None when the fetch failed."""
+        if (tracks := await self._fetch_tracks(media_item)) is None:
+            return None
         return _MaterializedSource(
             media_item=media_item,
             multiplicity=multiplicity,
@@ -406,8 +418,11 @@ class ManagedPool:
 
     async def _page_in(self, mat: _MaterializedSource) -> None:
         """Pull the next as-yet-unseen tracks from a larger-than-cap source as its deque drains."""
+        if (tracks := await self._fetch_tracks(mat.media_item)) is None:
+            # paged in again on the next refill
+            return
         have = {track.item_id for track in mat.tracks}
-        for track in await self._fetch_tracks(mat.media_item):
+        for track in tracks:
             if len(mat.tracks) >= MANAGED_POOL_SOURCE_CAP:
                 break
             if track.item_id in mat.dispatched or track.item_id in have:
