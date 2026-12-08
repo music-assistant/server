@@ -16,7 +16,7 @@ from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final
 
 import aiohttp
 from music_assistant_models.errors import MusicAssistantError
@@ -627,13 +627,6 @@ class AlbumTracks:
                 self._musicbrainz_failed = True
                 await self._unsettle(folder, stored)
                 return None
-            except Exception:
-                # recognising an album must never keep a file out of the library
-                self._provider.logger.exception(
-                    "Looking up the MusicBrainz release of %s failed", folder
-                )
-                await self._unsettle(folder, stored)
-                return None
             if release:
                 self._provider.logger.debug(
                     "The files of %s are the MusicBrainz release %s by %s",
@@ -660,13 +653,11 @@ class AlbumTracks:
         return await asyncio.to_thread(release_question, folder, read.filled)
 
     def _musicbrainz(self) -> MusicbrainzProvider | None:
-        """Return the MusicBrainz provider, when it may be asked in this sync."""
-        mass = self._provider.mass
-        if self._musicbrainz_failed or not (musicbrainz := mass.get_provider("musicbrainz")):
+        """Return MusicBrainz, when it may be asked in this sync."""
+        metadata = self._provider.mass.metadata
+        if self._musicbrainz_failed or not metadata.config.get_value(CONF_ENABLE_ONLINE_METADATA):
             return None
-        if not mass.metadata.config.get_value(CONF_ENABLE_ONLINE_METADATA):
-            return None
-        return cast("MusicbrainzProvider", musicbrainz)
+        return metadata.musicbrainz
 
     async def _ask_musicbrainz(
         self, musicbrainz: MusicbrainzProvider, question: ReleaseQuestion

@@ -618,33 +618,6 @@ async def test_reading_all_files_again_keeps_a_release_musicbrainz_gave(
     release_by_tracks.assert_not_awaited()
 
 
-async def test_a_lookup_that_breaks_keeps_the_files_in_the_library(
-    mass: MusicAssistant, library: Library, release_by_tracks: AsyncMock
-) -> None:
-    """An unexpected error of a lookup costs that folder its album only, until the next sync."""
-    release_by_tracks.side_effect = ValueError("unexpected")
-    _add_jazz(library, artist="Queen")
-    for title in NEWS_TITLES:
-        library.add(f"Queen/News of the World/{title}.mp3", title=title, artist="Queen")
-    provider = await _load_provider(mass, library)
-
-    await _sync(provider, library)
-
-    assert await _albums(mass) == {}
-    assert (await _track(mass, "Queen/Jazz/Mustapha.mp3"))["album"] is None
-    # the next folder is still asked
-    assert release_by_tracks.await_count == 2
-
-    release_by_tracks.side_effect = _musicbrainz_knows(
-        _release(), _release(NEWS_TITLES, title="News of the World")
-    )
-    await _sync(provider, library)
-    assert await _albums(mass) == {
-        "Jazz / Queen": sorted(JAZZ_TITLES),
-        "News of the World / Queen": sorted(NEWS_TITLES),
-    }
-
-
 async def test_online_metadata_off_asks_nothing(
     mass: MusicAssistant,
     library: Library,

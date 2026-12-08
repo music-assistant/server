@@ -201,7 +201,6 @@ if TYPE_CHECKING:
     from music_assistant.helpers.playlists import PlaylistItem
     from music_assistant.mass import MusicAssistant
     from music_assistant.models import ProviderInstanceType
-    from music_assistant.providers.musicbrainz import MusicbrainzProvider
 
 
 isfile = wrap(os.path.isfile)
@@ -3608,7 +3607,7 @@ class LocalFileSystemProvider(MusicProvider):
         if not mbids or len(parsed_names) == len(mbids):
             return _from_tags()
 
-        mb_provider = cast("MusicbrainzProvider | None", self.mass.get_provider("musicbrainz"))
+        mb_provider = self.mass.metadata.musicbrainz
         if mb_provider is None:
             self.logger.warning(
                 "%s count (%d) doesn't match MBID count (%d) and MusicBrainz "
