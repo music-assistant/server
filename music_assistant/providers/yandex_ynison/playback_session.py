@@ -105,6 +105,8 @@ class PlaybackSession:
         self.session_id = None
         if self.owner_player_id == owner_player_id:
             self.owner_player_id = None
+            if not self.externally_paused:
+                self.consumer_player_id = None
 
     def capture(self) -> ClaimToken | None:
         """Return the current claim for a starting stream, or ``None`` without one."""
@@ -130,6 +132,8 @@ class PlaybackSession:
         """
         if token is not None and not self.lost(token):
             self.owner_player_id = None
+            if not self.externally_paused:
+                self.consumer_player_id = None
 
     def request_restart(self, at_ms: int, reason: RestartReason, *, grace: bool = True) -> None:
         """

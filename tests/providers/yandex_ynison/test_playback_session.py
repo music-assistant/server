@@ -51,6 +51,17 @@ def test_claim_and_stale_release(session: PlaybackSession) -> None:
 
     session.release("owner", "s2")
     assert _claim_of(session) == (None, None)
+    assert session.consumer_player_id is None
+
+
+def test_release_keeps_consumer_when_externally_paused(session: PlaybackSession) -> None:
+    """An external pause keeps the paused player as consumer for resume."""
+    session.claim("owner", "bridge", "s1")
+    session.pause_externally("owner")
+
+    session.release("owner", "s1")
+    assert _claim_of(session) == (None, None)
+    assert session.consumer_player_id == "owner"
 
 
 def test_capture_detects_superseding_session(session: PlaybackSession) -> None:

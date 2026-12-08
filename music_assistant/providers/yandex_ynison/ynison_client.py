@@ -587,8 +587,12 @@ class YnisonClient:
             self._status_baseline = StatusBaseline(
                 progress_ms, duration_ms, paused, time.monotonic(), None
             )
-            if self._unadopted_navigation is not None and self._navigation_status is not None:
-                # Later queue edits republish this status, not the navigation's.
+            if (
+                strict
+                and self._unadopted_navigation is not None
+                and self._navigation_status is not None
+            ):
+                # Later queue edits republish this explicit command status, not the navigation's.
                 self._navigation_status = {
                     **self._navigation_status,
                     "progress_ms": str(progress_ms),
@@ -767,6 +771,10 @@ class YnisonClient:
         # Settles once Ynison confirms our latest navigation, or another device takes over.
         return replace(self.navigation_baseline(), navigation_version=None)
 
+    def invalidate_playback_baseline(self) -> None:
+        """Invalidate in-flight navigation baselines after an explicit local seek."""
+        self._peer_status_revision += 1
+
     def is_current_playback(self, baseline: NavigationBaseline) -> bool:
         """
         Return whether navigation decided for ``baseline`` still applies.
@@ -844,6 +852,7 @@ class YnisonClient:
         *,
         items: list[dict[str, Any]] | None = None,
         expected_generation: int | None = None,
+        baseline: NavigationBaseline | None = None,
     ) -> None:
         """
         Publish ``index`` as the current item, optionally appending items first.
@@ -851,11 +860,17 @@ class YnisonClient:
         :param index: Original-list index of the new current item, counted in ``items``.
         :param items: Current playables followed by appended ones.
         :param expected_generation: Queue generation the edit was computed for.
-        :raises ResourceTemporarilyUnavailable: When the queue was replaced meanwhile.
+        :param baseline: Playback captured before an async refill; rejects the edit
+            when a peer or local command superseded that playback.
+        :raises ResourceTemporarilyUnavailable: When the queue or playback changed meanwhile.
         :raises YnisonSendError: When the edit could not be sent.
         """
 
         def mutate(player_state: dict[str, Any]) -> None:
+            if baseline is not None and not self._matches_baseline(
+                baseline, player_state.get("player_queue", {})
+            ):
+                raise ResourceTemporarilyUnavailable("Ynison playback changed before queue advance")
             set_index(player_state, index, device_id=self.device_id, items=items)
 
         await self.mutate_player_state(
@@ -1367,6 +1382,8 @@ class YnisonClient:
             if queue != current and _same_playback(queue, current):
                 # A peer option edit keeps the playback; it only replaces our queue base.
                 self._pending_queue = None
+                self._unadopted_navigation = None
+                self._navigation_status = None
             elif queue != current:
                 self._queue_lineage += 1
                 self._reset_pending_queue()

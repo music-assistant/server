@@ -41,12 +41,14 @@ from ya_passport_auth import SecretStr
 
 from music_assistant.controllers.streams.constants import STREAM_SLOT_PLAYBACK_WAIT_TIMEOUT
 from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
+from music_assistant.helpers.player import get_available_player
 from music_assistant.helpers.throttle_retry import (
     RequestPriority,
     ThrottlerManager,
     request_priority,
 )
-from music_assistant.models.plugin import PluginProvider, SourceControlValue
+from music_assistant.models.media_capabilities import SourceControlValue
+from music_assistant.models.plugin import PluginProvider
 
 from .auth import refresh_music_token
 from .constants import (
@@ -371,7 +373,7 @@ class YandexYnisonProvider(PluginProvider):
                     EventType.PLAYER_CONFIG_UPDATED,
                     EventType.PLAYER_UPDATED,
                 ),
-                id_filter=self._default_player_id,
+                id_filter=self._connected_player_id,
             )
         )
         # Initial check for matching provider
@@ -404,11 +406,9 @@ class YandexYnisonProvider(PluginProvider):
         """
         Return StreamDetails for streaming the Yandex Music Connect audio.
 
-        Side-effect-free: ownership is claimed in on_source_selected (which the
-        streams controller fires before this method on the actual stream
-        request). Keeping this idempotent means preload paths like
-        player_queues._load_item can fetch streamdetails without claiming the
-        source and blocking a subsequent cross-player handoff.
+        Side-effect-free: ownership is claimed in on_source_selected, which the
+        streams controller fires before this method on every stream request;
+        this method runs once per session.
         """
         if item_id != AUDIO_SOURCE_ID:
             raise MediaNotFoundError(f"Unknown AudioSource: {item_id}")
@@ -471,9 +471,9 @@ class YandexYnisonProvider(PluginProvider):
         playback = self._playback
         playback.begin_stream()
         # Capture the claim at stream start. The physical consumer may be a
-        # protocol bridge, while the claim names the user-facing owner. MA's
-        # `_load_item` preload path drives the generator BEFORE
-        # `on_source_selected`, so there may be no claim yet; such a stream is
+        # protocol bridge, while the claim names the user-facing owner. The
+        # streams controller fires `on_source_selected` before it opens this
+        # generator, so a claim is normally in force; if not, this stream is
         # never bound to a claim (`lost()` stays False) and never releases one.
         # A same-owner reconnect refreshes only the session id; it still
         # supersedes this stream, which then must not release the new claim.
@@ -500,8 +500,9 @@ class YandexYnisonProvider(PluginProvider):
                 # requests a new restart instead of being silently dropped.
                 playback.consume_restart()
                 track_id = self._ynison.state.current_track_id
+                track_index = self._ynison.state.current_index
                 playback.track_id = track_id
-                playback.index = self._ynison.state.current_index
+                playback.index = track_index
 
                 # `_pause_playback` requested the stop; finalize.
                 if self._ynison.state.is_paused:
@@ -587,6 +588,26 @@ class YandexYnisonProvider(PluginProvider):
                         # Our own Next left this item before its end; follow that
                         # navigation instead of advancing past the item it chose.
                         completion, baseline = NavigationOutcome.CHANGE, pending
+                    elif (
+                        completion == NavigationOutcome.SUPERSEDED
+                        and not playback.restart_requested()
+                        and not playback.stop_requested()
+                        and not playback.lost(token)
+                        and self._ynison is client
+                        and not client.state.is_paused
+                        and client.state.current_track_id == track_id
+                        and client.state.current_index == track_index
+                    ):
+                        # Nothing moved or restarted the finished item (e.g. a
+                        # reconnect during RADIO refill, a peer append, or a
+                        # small/settling peer status); retry completion once
+                        # against a fresh baseline instead of replaying it.
+                        baseline = client.navigation_baseline()
+                        completion = await self._signal_track_completion(baseline=baseline)
+                        if completion == NavigationOutcome.SUPERSEDED and (
+                            pending := client.pending_navigation_baseline()
+                        ):
+                            completion, baseline = NavigationOutcome.CHANGE, pending
                     if completion == NavigationOutcome.RESTART:
                         playback.request_restart(0, RestartReason.REPEAT, grace=False)
                     elif completion == NavigationOutcome.SUPERSEDED:
@@ -620,14 +641,14 @@ class YandexYnisonProvider(PluginProvider):
 
         # Check if manual player switching is allowed
         if not self._allow_player_switch:
-            locked_owner_id = self._default_player_id
+            locked_owner_id = self._connected_player_id
             if owner_player_id != locked_owner_id:
                 # Redirect to the configured target, but only once per
                 # idempotency window. Compare stable owner ids here: the
                 # physical consumer may be a bridge whose id differs from the
                 # configured owner and may already be `_active_player_id` on a
                 # repeated callback.
-                if self.mass.players.get_player(locked_owner_id) and self._idempotent(
+                if get_available_player(self.mass, locked_owner_id) and self._idempotent(
                     "source_redirect", locked_owner_id
                 ):
                     self.logger.debug(
@@ -668,8 +689,8 @@ class YandexYnisonProvider(PluginProvider):
                     err,
                 )
 
-        # Claim here, not in get_stream_details, so preload paths can fetch
-        # stream details without blocking a later cross-player handoff. The
+        # Claim here, not in get_stream_details, because this hook runs for
+        # every stream request, get_stream_details only once per session. The
         # session id lets on_source_unselected reject stale teardowns.
         self._playback.claim(owner_player_id, player_id, stream_session_id)
         self.logger.debug("Active player set to: %s", player_id)
@@ -1147,14 +1168,14 @@ class YandexYnisonProvider(PluginProvider):
         # Guard on the physical consumer (set immediately) rather than the
         # owner claim (set when the streams controller starts the request) to
         # prevent queuing redundant play_media calls during the ~5s gap.
-        if self._playback.consumer_player_id != target_player_id or needs_reselect:
+        switching_player = self._playback.consumer_player_id != target_player_id
+        if switching_player or needs_reselect:
             # Pre-fetch the upcoming track's real format BEFORE submitting
             # play_media so the AudioSource's provider_mapping carries the
             # right audio_format when the streams controller calls
             # get_stream_details(). Skip on same-track same-player resume —
             # the cached format is still correct for that case.
             upcoming = state.current_track_id
-            switching_player = self._playback.consumer_player_id != target_player_id
             self._playback.consumer_player_id = target_player_id
             if upcoming and (switching_player or upcoming != self._playback.track_id):
                 await self._prefetch_format_for_track(upcoming)
@@ -1181,9 +1202,9 @@ class YandexYnisonProvider(PluginProvider):
             self._playback.request_restart(state.progress_ms, RestartReason.TRACK_CHANGE)
             significant_change = True
         elif new_track and new_track == self._playback.track_id:
-            # Same-track resume after pause: explicitly seek to the Ynison position
-            # so the new stream starts at the right offset.
-            if needs_reselect:
+            # Same-track resume after pause or external stream drop: explicitly
+            # seek to the Ynison position so the new stream starts at the right offset.
+            if needs_reselect or switching_player:
                 self._playback.request_restart(state.progress_ms, RestartReason.RESUME)
                 significant_change = True
             # Detect seek: compare Ynison progress against our stream position.
@@ -1247,7 +1268,7 @@ class YandexYnisonProvider(PluginProvider):
         # during streaming, _sync_progress provides byte-accurate progress.
         if not self._playback.owner_player_id:
             progress = self._ynison.estimated_progress_ms() if self._ynison else state.progress_ms
-            meta.elapsed_time = progress // 1000
+            meta.elapsed_time = progress / 1000
             meta.elapsed_time_last_updated = time.time()
 
         # Extract track info from player state if available
@@ -1274,7 +1295,7 @@ class YandexYnisonProvider(PluginProvider):
         meta = self._stream_metadata
         if stream_details.duration:
             meta.duration = stream_details.duration
-            self._playback.duration_ms = stream_details.duration * 1000
+            self._playback.duration_ms = round(stream_details.duration * 1000)
             # Push the real duration to Ynison so the YM app shows
             # the correct value (we send duration_ms=0 on advance to
             # prevent stale propagation, so this corrects it).
@@ -1284,7 +1305,7 @@ class YandexYnisonProvider(PluginProvider):
                     duration_ms=self._playback.duration_ms,
                     paused=self._ynison.state.is_paused,
                 )
-        meta.elapsed_time = seek_ms // 1000 if seek_ms else 0
+        meta.elapsed_time = seek_ms / 1000 if seek_ms else 0
         meta.elapsed_time_last_updated = time.time()
         # Use `_active_player_id`, the physical player wrapping our stream (a
         # protocol bridge when present), rather than the source-session owner.
@@ -1313,7 +1334,7 @@ class YandexYnisonProvider(PluginProvider):
         # Update MA metadata
         meta = self._stream_metadata
         if meta:
-            meta.elapsed_time = elapsed_ms // 1000
+            meta.elapsed_time = elapsed_ms / 1000
             meta.elapsed_time_last_updated = time.time()
         if player_id:
             self.mass.players.trigger_player_update(player_id)
@@ -1328,7 +1349,7 @@ class YandexYnisonProvider(PluginProvider):
         Release the active player on external pause.
 
         ``cmd_stop`` is the only mechanism that flips ``PlaybackState``
-        to IDLE for an AudioSource queue item; ``cmd_pause`` and
+        to IDLE for a selected AudioSource; ``cmd_pause`` and
         ``queue.pause`` both short-circuit back to ``on_source_control``
         and leave MA's state untouched. Pattern matches upstream
         ``AriaCastReceiver._handle_playback_state_update``. Resume
@@ -1380,29 +1401,35 @@ class YandexYnisonProvider(PluginProvider):
         self.mass.call_later(1, self.mass.load_provider_config, self.config, task_id=task_id)
 
     @property
+    def _connected_player_id(self) -> str:
+        """Return the id the configured player answers to now, also after it was merged."""
+        return self.mass.players.resolve_player_id(self._default_player_id)
+
+    @property
     def _display_name(self) -> str:
         """Return the connected player's current or stored display name."""
-        if player := self.mass.players.get_player(self._default_player_id):
-            return str(player.display_name)
-        stored_name = self.mass.config.get_raw_player_config_value(
-            self._default_player_id, "name"
-        ) or self.mass.config.get_raw_player_config_value(self._default_player_id, "default_name")
+        player_id = self._connected_player_id
+        if player := self.mass.players.get_player(player_id):
+            return str(player.name)
+        stored_name = self.mass.config.get_player_value(
+            player_id, "name"
+        ) or self.mass.config.get_player_value(player_id, "default_name")
         return stored_name if isinstance(stored_name, str) and stored_name else DEFAULT_DISPLAY_NAME
 
     def _get_target_player_id(self) -> str | None:
         """Determine the target player ID for playback."""
-        # If there's an active player, validate it still exists
+        # If there's an active player, validate it is still available
         if self._playback.consumer_player_id:
-            if self.mass.players.get_player(self._playback.consumer_player_id):
+            if get_available_player(self.mass, self._playback.consumer_player_id):
                 return self._playback.consumer_player_id
             self._playback.consumer_player_id = None
 
         # The configured player is mandatory; never redirect to another player.
-        if self.mass.players.get_player(self._default_player_id):
-            return self._default_player_id
+        if get_available_player(self.mass, player_id := self._connected_player_id):
+            return player_id
 
         self.logger.warning(
-            "Configured default player '%s' no longer exists",
+            "Configured default player '%s' is not available",
             self._default_player_id,
         )
         return None
@@ -1623,9 +1650,10 @@ class YandexYnisonProvider(PluginProvider):
         if not player_id:
             return rate
         player = self.mass.players.get_player(player_id)
-        if player is None:
+        protocol = player.resolve_output_protocol() if player else None
+        if protocol is None:
             return rate
-        supported = [sr for sr, _ in player.get_supported_sample_rates()]
+        supported = [sr for sr, _ in protocol.get_supported_sample_rates()]
         if not supported or rate in supported:
             return rate
         return max((r for r in supported if r <= rate), default=min(supported))
@@ -2059,13 +2087,12 @@ class YandexYnisonProvider(PluginProvider):
                 return NavigationOutcome.SUPERSEDED
             expanded_next_index = len(playable_list)
             if expanded and expanded_next_index < len(expanded):
-                if await self._advance_queue_index(
+                return await self._advance_queue_index(
                     expanded_next_index,
                     expanded_list=expanded,
                     expected_generation=generation,
-                ):
-                    return NavigationOutcome.CHANGE
-                return NavigationOutcome.FAILED
+                    baseline=baseline,
+                )
             if expanded:
                 self.logger.warning(
                     "Expanded queue has %d items but next_index=%d — re-fetching",
@@ -2073,14 +2100,15 @@ class YandexYnisonProvider(PluginProvider):
                     expanded_next_index,
                 )
                 fresh = await self._replenish_radio_queue(entity_id, entity_type, expanded)
+                if self._ynison.queue_generation != generation:
+                    return NavigationOutcome.SUPERSEDED
                 if fresh and expanded_next_index < len(fresh):
-                    if await self._advance_queue_index(
+                    return await self._advance_queue_index(
                         expanded_next_index,
                         expanded_list=fresh,
                         expected_generation=generation,
-                    ):
-                        return NavigationOutcome.CHANGE
-                    return NavigationOutcome.FAILED
+                        baseline=baseline,
+                    )
                 self.logger.warning("Still cannot advance after re-fetch")
             else:
                 self.logger.warning(
@@ -2154,7 +2182,8 @@ class YandexYnisonProvider(PluginProvider):
         *,
         expanded_list: list[dict[str, Any]] | None = None,
         expected_generation: int | None = None,
-    ) -> bool:
+        baseline: NavigationBaseline | None = None,
+    ) -> NavigationOutcome:
         """
         Send update_player_state to advance the queue to next_index.
 
@@ -2165,23 +2194,29 @@ class YandexYnisonProvider(PluginProvider):
         disconnected (e.g. after a transient error).
         """
         if not (client := self._ynison) or not await self._wait_for_ynison_connection(client):
-            return False
+            return NavigationOutcome.FAILED
 
         # `strict=True`: a dropped queue-advance leaves `_wait_for_track_change`
         # spinning for its full 30 s timeout. Log and return — the next
         # reconnect-broadcast picks up our authored version block and resyncs.
         try:
             await client.go_to_index(
-                next_index, items=expanded_list, expected_generation=expected_generation
+                next_index,
+                items=expanded_list,
+                expected_generation=expected_generation,
+                baseline=baseline,
             )
-            return True
-        except YnisonSendError, ResourceTemporarilyUnavailable:
+            return NavigationOutcome.CHANGE
+        except ResourceTemporarilyUnavailable:
+            self.logger.info("Queue-advance superseded by a playback or queue change")
+            return NavigationOutcome.SUPERSEDED
+        except YnisonSendError:
             self.logger.warning(
-                "Queue-advance dropped (Ynison unavailable or queue superseded); "
+                "Queue-advance dropped (Ynison unavailable); "
                 "stream will stall until reconnect-broadcast resyncs",
                 exc_info=True,
             )
-            return False
+            return NavigationOutcome.FAILED
 
     async def _update_queue_list(
         self,
@@ -2218,8 +2253,11 @@ class YandexYnisonProvider(PluginProvider):
             queue = client.queue_snapshot()
             previous_index = YnisonQueueView(queue).previous_index()
             if previous_index is not None:
-                if not await self._advance_queue_index(
-                    previous_index, expected_generation=client.queue_generation
+                if (
+                    await self._advance_queue_index(
+                        previous_index, expected_generation=client.queue_generation
+                    )
+                    != NavigationOutcome.CHANGE
                 ):
                     raise PlayerCommandFailed("Ynison queue advance failed")
                 self._playback.duration_ms = 0
@@ -2243,6 +2281,8 @@ class YandexYnisonProvider(PluginProvider):
         except YnisonSendError as exc:
             # Local stream state must not drift past a send that never landed.
             raise PlayerCommandFailed("Ynison send failed") from exc
+        # Supersede any in-flight EOF completion awaiting recovery or the lock.
+        client.invalidate_playback_baseline()
         # Also trigger local stream restart so seek takes effect
         # immediately without waiting for the Ynison echo.
         self._playback.request_restart(seek_ms, RestartReason.SEEK)

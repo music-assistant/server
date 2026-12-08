@@ -3801,6 +3801,34 @@ class TestQueueCommands:
         assert sent["options"]["repeat_mode"] == "ALL"
         assert sent["shuffle_optional"]["playable_indices"][0] == 0
 
+    async def test_best_effort_progress_does_not_overwrite_pending_navigation_status(
+        self, client: YnisonClient
+    ) -> None:
+        """Old-decoder heartbeats must not replace a pending navigation's 0ms status."""
+        await client.advance_queue(natural=False, duration_ms=120000)
+        await client.report_status(progress_ms=90000, duration_ms=120000, paused=False)
+        await client.set_repeat_mode(RepeatMode.ALL)
+
+        last_payload = json.loads(self.mock_ws.send_str.call_args.args[0])
+        assert last_payload["update_player_state"]["player_state"]["status"]["progress_ms"] == "0"
+
+    async def test_peer_option_edit_clears_unadopted_navigation(self, client: YnisonClient) -> None:
+        """A local option edit after a peer option edit on index 0 must not look like Next."""
+        await client.advance_queue(natural=False, duration_ms=120000)
+        # Peer edits repeat mode while still on index 0.
+        peer_queue = deepcopy(client.state.player_state["player_queue"])
+        peer_queue["options"] = {"repeat_mode": "ALL"}
+        peer_queue["version"] = {"device_id": "peer", "version": "5", "timestamp_ms": "0"}
+        client._parse_state({"player_state": {"player_queue": peer_queue}})
+
+        # Local repeat edit now builds on index 0 under a newer version.
+        await client.set_repeat_mode(RepeatMode.OFF)
+        sent_queue = self._sent_queue()
+        client._parse_state({"player_state": {"player_queue": sent_queue}})
+
+        assert client.state.current_index == 0
+        assert client.state.current_item_navigated is False
+
 
 class TestStatusBaseline:
     """The newest server-known status and the questions asked of it."""
