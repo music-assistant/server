@@ -1164,7 +1164,7 @@ class AIArtwork:
         for img in playlist.metadata.images or []:
             if img.type != ImageType.THUMB or self.provider._is_our_image(img):
                 continue
-            if not await self._is_unservable(img):
+            if not await self.provider._is_unservable(img):
                 return True
         return False
 
@@ -1531,20 +1531,6 @@ class AIArtwork:
         if selected and str(selected) not in {option.value for option in options}:
             options.append(ConfigValueOption(str(selected)))
         return options
-
-    async def _is_unservable(self, img: MediaItemImage) -> bool:
-        """Return whether an image is a local file the built-in provider refuses to serve."""
-        if img.remotely_accessible:
-            return False
-        provider = self.mass.get_provider(img.provider)
-        if provider is None or provider.domain != BUILTIN_DOMAIN:
-            return False
-        # only built-in images are checked: it decides from the path alone, without reading
-        try:
-            await provider.resolve_image(img.path)
-        except FileNotFoundError:
-            return True
-        return False
 
     async def _refresh_playlist(self, playlist: Playlist) -> None:
         """Refresh the playlist's metadata, by reference so the refresh reads it as it is now."""
