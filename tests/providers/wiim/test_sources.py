@@ -278,3 +278,18 @@ def test_resolve_a_squeezelite_session_reports_squeezelite() -> None:
         )
         == SOURCE_SQUEEZELITE
     )
+
+
+def test_resolve_the_squeezelite_uri_marker_reports_squeezelite() -> None:
+    """A stream starting on the Squeezelite client shows URI "SQUEEZELITE" before any vendor."""
+    assert (
+        resolve_active_source(
+            play_mode="Network",
+            vendor=None,
+            uri="SQUEEZELITE",
+            own_hosts=OWN_HOSTS,
+            queue_id=QUEUE_ID,
+            queue_has_item=False,
+        )
+        == SOURCE_SQUEEZELITE
+    )

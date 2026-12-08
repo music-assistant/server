@@ -127,6 +127,8 @@ def resolve_active_source(
         return SOURCE_AIRPLAY
     if device_uri.startswith("spotify:"):
         return SOURCE_SPOTIFY
+    if device_uri.lower() == SOURCE_SQUEEZELITE:
+        return SOURCE_SQUEEZELITE
     # Our own stream beats the vendor: Music Assistant playing Tidal also reports vendor Tidal.
     if device_uri and (own_stream_uri or is_own_stream(device_uri, own_hosts)):
         return queue_id
