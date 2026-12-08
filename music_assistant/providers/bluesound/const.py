@@ -117,7 +117,7 @@ PLAYER_SOURCE_MAP = {
     ),
     SOURCE_LOCALMUSIC: PlayerSource(
         id=SOURCE_LOCALMUSIC,
-        name="Local Music",
+        name="Library",
         passive=True,
         can_play_pause=True,
         can_next_previous=True,

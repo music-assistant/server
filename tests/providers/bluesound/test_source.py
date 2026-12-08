@@ -77,13 +77,13 @@ def test_known_service_keeps_its_source(service: str) -> None:
 
 
 def test_library_source_allows_next_previous_and_seek() -> None:
-    """Native library playback is named Local Music and keeps next, previous and seek."""
+    """Native library playback is named Library and keeps next, previous and seek."""
     fake = _player()
 
     BluesoundPlayer._resolve_source(cast("BluesoundPlayer", fake))
 
     source = fake._attr_source_list[-1]
-    assert source.name == "Local Music"
+    assert source.name == "Library"
     assert source.passive is True
     assert source.can_next_previous is True
     assert source.can_seek is True
