@@ -959,7 +959,6 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         """
         queue_id = self._resolve_queue_id(queue_id)
         self._check_player_permission(queue_id)
-        queue = self._queue_data[queue_id].queue
         item_index = self.index_by_id(queue_id, queue_item_id)
         if item_index is None:
             raise InvalidDataError(f"Item {queue_item_id} not found in queue")
@@ -971,18 +970,8 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         queue_items = self._queue_data[queue_id].items
         queue_items = queue_items.copy()
 
-        if pos_shift == 0 and queue.state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
-            new_index = (boundary_index if boundary_index is not None else 0) + 1
-        elif pos_shift == 0:
-            new_index = boundary_index + 1 if boundary_index is not None else 0
-        else:
-            new_index = item_index + pos_shift
-        if boundary_index is not None:
-            lowest_index = boundary_index + 1
-        elif queue.ended:
-            lowest_index = 0
-        else:
-            lowest_index = queue.current_index or 0
+        lowest_index = boundary_index + 1 if boundary_index is not None else 0
+        new_index = lowest_index if pos_shift == 0 else item_index + pos_shift
         if new_index < lowest_index or new_index > len(queue_items):
             return
         # move the item in the list
@@ -3152,7 +3141,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             return queue.current_index
         # the player owns everything up to this index and keeps playing it whatever the
         # queue says, so it is out of bounds as both a source and a destination
-        return self.committed_index(queue_id) if queue.index_in_buffer is not None else None
+        return self.committed_index(queue_id)
 
     def _end_session(self, queue_data: PlayerQueueData, session_id: str) -> None:
         """

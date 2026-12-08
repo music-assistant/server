@@ -353,9 +353,19 @@ async def test_a_restored_queue_moves_and_removes_the_items_behind_the_current_o
         (PlaybackState.IDLE, False, None, False, 1),
         (PlaybackState.PAUSED, True, 2, False, 1),
         (PlaybackState.PLAYING, False, 2, False, 2),
+        (PlaybackState.PLAYING, False, None, False, 1),
+        (PlaybackState.PAUSED, False, None, False, 1),
         (PlaybackState.IDLE, False, None, True, None),
     ],
-    ids=["stopped", "restored", "fake paused", "playing", "ended"],
+    ids=[
+        "stopped",
+        "restored",
+        "fake paused",
+        "playing",
+        "playing, nothing buffered",
+        "paused, nothing buffered",
+        "ended",
+    ],
 )
 async def test_clients_get_the_current_item_as_locked_unless_the_player_holds_more(
     state: PlaybackState,
@@ -421,6 +431,44 @@ async def test_an_ended_queue_moves_to_the_end_and_removes_any_item(
 
     assert _order(ctrl) == expected_order
     assert ctrl._queue_data["q1"].queue.ended
+
+
+@pytest.mark.parametrize("state", [PlaybackState.PLAYING, PlaybackState.PAUSED])
+async def test_play_next_lands_behind_the_playing_track_with_nothing_buffered(
+    state: PlaybackState,
+) -> None:
+    """Before the player buffered anything, the track it plays is still the one it holds."""
+    ctrl = _controller(state=state, current_index=2, index_in_buffer=None)
+
+    ctrl.move_item("q1", _item_id_at(ctrl, 4), pos_shift=0)
+
+    assert _order(ctrl) == ["t0", "t1", "t2", "t4", "t3"]
+
+
+@pytest.mark.parametrize("command", ["move_item", "move_item_end"])
+@pytest.mark.parametrize("state", [PlaybackState.PLAYING, PlaybackState.PAUSED])
+async def test_moving_the_playing_track_is_refused_with_nothing_buffered(
+    state: PlaybackState, command: str
+) -> None:
+    """The track a player plays cannot be moved, also before it buffered anything."""
+    ctrl = _controller(state=state, current_index=2, index_in_buffer=None)
+
+    with pytest.raises(IndexError):
+        getattr(ctrl, command)("q1", _item_id_at(ctrl, 2))
+
+    assert _order(ctrl) == TRACKS
+
+
+@pytest.mark.parametrize("state", [PlaybackState.PLAYING, PlaybackState.PAUSED])
+async def test_removing_the_playing_track_is_ignored_with_nothing_buffered(
+    state: PlaybackState,
+) -> None:
+    """The track a player plays cannot be removed, also before it buffered anything."""
+    ctrl = _controller(state=state, current_index=2, index_in_buffer=None)
+
+    ctrl.delete_item("q1", _item_id_at(ctrl, 2))
+
+    assert _order(ctrl) == TRACKS
 
 
 async def test_play_next_on_a_queue_without_a_current_item_puts_the_item_first() -> None:
