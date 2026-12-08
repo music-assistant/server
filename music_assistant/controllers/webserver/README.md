@@ -85,7 +85,9 @@ A role is a named set of scopes. The builtin roles are defined in code (`ROLE_SC
 - `USER` - Standard access, including adding and managing their own music sources
 - `GUEST` - Read-only access, without player or queue control (used for the join-code
   sessions of the party plugin, the music quiz and cast dashboards; the party and quiz
-  commands a guest may run check guest access themselves)
+  commands a guest may run check guest access themselves). A guest's browser player plays and
+  shows what is playing, but its Sendspin connection is forwarded without the controls that its
+  account may not use.
 - `SERVICE` - Standard access plus player config, reading user accounts and impersonation,
   but no music sources of its own (used by the Home Assistant integration)
 
@@ -346,6 +348,10 @@ two kinds of handlers:
 
 When one of these channels or its local WebSocket closes, only that channel is torn down and
 the session stays up.
+
+A `sendspin` channel is bridged once the session's API channel is signed in, and the
+permissions of that user decide which controls its player gets. A channel that opens before
+the sign-in waits up to 10 seconds for it and is closed when it does not come.
 
 The client's own API channel has no fixed label: the **first** channel with a label the server
 does not recognise becomes the API channel (the frontend labels it `ma-api`) and is bridged to

@@ -30,7 +30,7 @@ class StreamingProtocol(IntEnum):
 
 
 class AirPlayRemoteCommand(StrEnum):
-    """Transport commands received from an AirPlay receiver."""
+    """Commands received from an AirPlay receiver."""
 
     PLAY = "play"
     PAUSE = "pause"
@@ -40,6 +40,8 @@ class AirPlayRemoteCommand(StrEnum):
     PREVIOUS = "previous"
     SEEK = "seek"
     SKIP = "skip"
+    SHUFFLE = "shuffle"
+    REPEAT = "repeat"
 
 
 class ClockReadiness(StrEnum):

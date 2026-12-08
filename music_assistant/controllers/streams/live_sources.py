@@ -782,7 +782,6 @@ class LiveSources:
             player,
             pcm_format,
             output_format,
-            PacingProfile.LOW_LATENCY,
             queue_id=session.player_id,
             session_id=session.playback_session_id,
         )

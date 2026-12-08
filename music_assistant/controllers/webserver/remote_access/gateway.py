@@ -177,7 +177,7 @@ class WebRTCGateway:
         key_pem: str,
         signaling_url: str = "wss://signaling.music-assistant.io/ws",
         local_ws_url: str = "ws://localhost:8095/ws",
-        sendspin_url_callback: Callable[[], str | None] | None = None,
+        sendspin_url_callback: Callable[[str], Awaitable[str | None]] | None = None,
         ice_servers: list[dict[str, Any]] | None = None,
         ice_servers_callback: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None,
         set_sendspin_player_callback: Callable[[str, str], None] | None = None,
@@ -191,8 +191,9 @@ class WebRTCGateway:
         :param key_pem: Private key (PEM) matching the DTLS certificate.
         :param signaling_url: WebSocket URL of the signaling server.
         :param local_ws_url: Same-host WebSocket URL of the Music Assistant API to bridge to.
-        :param sendspin_url_callback: Callback returning the internal Sendspin WebSocket URL
-            to bridge to, or None while no Sendspin server runs.
+        :param sendspin_url_callback: Callback returning, for a session id, the internal Sendspin
+            WebSocket URL to bridge that session to, or None when it is not to be bridged.
+            It may take a while to return, as it waits for the session to sign in.
         :param ice_servers: List of ICE server configurations (used at registration time).
         :param ice_servers_callback: Optional callback to fetch fresh ICE servers for each session.
         :param set_sendspin_player_callback: Callback to set sendspin player for a session.
@@ -998,10 +999,13 @@ class WebRTCGateway:
     async def _bridge_sendspin(
         self, session: WebRTCSession, served: _ServedChannel, channel: DataChannel
     ) -> None:
-        """Bridge a Sendspin data channel to the Sendspin server."""
-        sendspin_url = self._sendspin_url_callback() if self._sendspin_url_callback else None
+        """Bridge a Sendspin data channel to the Sendspin server, once its session is signed in."""
+        sendspin_url = (
+            await self._sendspin_url_callback(session.session_id)
+            if self._sendspin_url_callback
+            else None
+        )
         if sendspin_url is None:
-            self.logger.warning("No Sendspin server to connect session %s to", session.session_id)
             await self._close_channel(session, served)
             return
         await self._bridge_websocket(

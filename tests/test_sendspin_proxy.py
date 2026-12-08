@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
-from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
@@ -53,7 +53,7 @@ async def proxy_server() -> AsyncGenerator[_ProxyServer]:
     internal_app.router.add_get("/sendspin", internal_sendspin)
     async with TestServer(internal_app) as internal, aiohttp.ClientSession() as session:
         webserver = MagicMock()
-        webserver.internal_sendspin_url = str(internal.make_url("/sendspin"))
+        webserver.internal_sendspin_url_for_user.return_value = str(internal.make_url("/sendspin"))
         webserver.mass.http_session = session
         webserver.auth.authenticate_with_token = AsyncMock(return_value=_USER)
         proxy_app = web.Application()
@@ -97,14 +97,15 @@ async def test_proxy_dials_the_webserver_url(
     internal_url = "ws://127.0.0.1:8927/sendspin"
     mock_ws_response = AsyncMock(spec=web.WebSocketResponse)
     mock_ws_response.closed = False
-    mock_webserver.internal_sendspin_url = internal_url
+    mock_webserver.internal_sendspin_url_for_user.return_value = internal_url
 
     mock_internal_ws = AsyncMock()
     mock_internal_ws.closed = False
     mock_ws_connect = AsyncMock(return_value=mock_internal_ws)
+    authenticated_user = MagicMock()
 
     with (
-        patch.object(handler, "_authenticate", return_value=MagicMock()),
+        patch.object(handler, "_authenticate", return_value=authenticated_user),
         patch.object(handler, "_proxy_messages", new_callable=AsyncMock),
         patch("aiohttp.web.WebSocketResponse", return_value=mock_ws_response),
         patch.object(handler.mass, "http_session", create=True) as mock_session,
@@ -118,6 +119,8 @@ async def test_proxy_dials_the_webserver_url(
         await handler.handle_sendspin_proxy(request)
 
     mock_ws_connect.assert_awaited_once_with(internal_url)
+    # the authenticated user decides which roles the forwarded connection may activate
+    mock_webserver.internal_sendspin_url_for_user.assert_called_once_with(authenticated_user)
 
 
 class TestSendspinProxyRetry:
@@ -167,7 +170,7 @@ class TestSendspinProxyRetry:
         internal_url = "ws://127.0.0.1:8927/sendspin"
         mock_ws_response = AsyncMock(spec=web.WebSocketResponse)
         mock_ws_response.closed = False
-        type(mock_webserver).internal_sendspin_url = PropertyMock(side_effect=[None, internal_url])
+        mock_webserver.internal_sendspin_url_for_user.side_effect = [None, internal_url]
         mock_internal_ws = AsyncMock()
         mock_internal_ws.closed = False
         mock_ws_connect = AsyncMock(return_value=mock_internal_ws)
@@ -520,7 +523,7 @@ class TestSendspinProxyRefusals:
         """When no Sendspin server comes up during the retries the client is closed."""
         mock_ws_response = AsyncMock(spec=web.WebSocketResponse)
         mock_ws_response.closed = False
-        mock_webserver.internal_sendspin_url = None
+        mock_webserver.internal_sendspin_url_for_user.return_value = None
         mock_ws_connect = AsyncMock()
 
         with (

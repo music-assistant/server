@@ -1445,25 +1445,25 @@ class TestFirstFollowerJoinRestart:
         cast("AsyncMock", player._native_groups.set_members).side_effect = _join
 
     async def test_restart_on_first_join_seeks_to_pre_join_position(
-        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+        self,
+        mock_provider: MagicMock,
+        mock_wiim_device: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A TRANSITIONING report on the same uri during the join seeks to the anchor."""
         player = self._make_playing_leader(mock_provider, mock_wiim_device)
         self._restart_on_join(player, mock_wiim_device)
-        anchor_at = (
-            mock_provider.mass.players.get_active_queue.return_value.elapsed_time_last_updated
-        )
+        queue = mock_provider.mass.players.get_active_queue.return_value
+        # the stream restarts 7.5 s after the queue reported its position of 100 s
+        restarted_at = queue.elapsed_time_last_updated + 7.5
+        monkeypatch.setattr(time, "time", lambda: restarted_at)
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        play_index = mock_provider.mass.player_queues.play_index
-        play_index.assert_awaited_once()
-        queue_id, item_id = play_index.await_args.args
-        position = play_index.await_args.kwargs["seek_position"]
         assert player.player is not None
-        assert queue_id == player.player.player_id
-        assert item_id == "item1"
-        assert abs(position - (100 + time.time() - anchor_at)) <= 1
+        mock_provider.mass.player_queues.play_index.assert_awaited_once_with(
+            player.player.player_id, "item1", seek_position=107
+        )
         assert player._join_restart_watch is None
 
     async def test_join_without_restart_does_not_seek(

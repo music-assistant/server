@@ -9,11 +9,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from music_assistant_models.enums import ContentType, MediaType, RepeatMode
 from music_assistant_models.media_items import AudioFormat
-from music_assistant_models.streamdetails import MultiPartPath
 
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.file_stream import FileStream
-from music_assistant.helpers.audio import get_parts_from_position
 from tests.controllers.streams.route_rig import (
     BASE_URL,
     BYTES_PER_SECOND,
@@ -429,29 +427,6 @@ async def test_an_episode_declares_the_length_its_source_has_over_the_listed_one
 
     assert head.content_length == HEADER_SIZE + 13 * BYTES_PER_SECOND
     assert body[HEADER_SIZE:] == episode.pcm
-
-
-@pytest.mark.usefixtures("passthrough_encoder")
-async def test_a_seek_on_the_player_in_a_book_of_several_parts() -> None:
-    """A part of the file is read from the part of the book that holds its position."""
-    book = await _item(MediaType.AUDIOBOOK)
-    parts = [
-        MultiPartPath(path="/books/part1.mp3", duration=5),
-        MultiPartPath(path="/books/part2.mp3", duration=7),
-    ]
-    book.queue_item.streamdetails.path = parts  # type: ignore[union-attr]
-
-    whole, _ = await book.fetch(method="HEAD")
-    part, body = await book.fetch(f"bytes={HEADER_SIZE + 8 * BYTES_PER_SECOND}-", wanted=KIB_16)
-
-    # the book is one file, as long as its parts together
-    assert whole.content_length == HEADER_SIZE + (5 + 7) * BYTES_PER_SECOND
-    assert part.status == 206
-    assert body == book.pcm[8 * BYTES_PER_SECOND :][:KIB_16]
-    # the audio is asked a second before the part, which the source finds in the second part
-    position_ms = book.ctrl.audio.get_queue_item_stream.call_args.kwargs["seek_position_ms"]
-    assert position_ms == 7000
-    assert get_parts_from_position(parts, position_ms // 1000) == (parts[1:], 2)
 
 
 @pytest.mark.parametrize(

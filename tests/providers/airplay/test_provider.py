@@ -12,7 +12,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from music_assistant_models.enums import EventType, MediaType, PlaybackState
+from music_assistant_models.enums import EventType, MediaType, PlaybackState, RepeatMode
 from music_assistant_models.event import MassEvent
 from music_assistant_models.player import PlayerMedia, PlayerSource
 from music_assistant_models.player_queue import PlayerQueue
@@ -28,6 +28,7 @@ from music_assistant.providers.airplay.constants import (
     ClockReadiness,
     StreamingProtocol,
 )
+from music_assistant.providers.airplay.helpers import RemoteControls
 from music_assistant.providers.airplay.player import AirPlayPlayer
 from music_assistant.providers.airplay.provider import ENV_PYATV_DEBUG, AirPlayProvider
 from music_assistant.providers.airplay.stream import AirPlayStream
@@ -1619,6 +1620,20 @@ def test_remote_stop_is_acted_on_while_the_own_stream_starts() -> None:
     cast("MagicMock", prov.mass).players.cmd_stop.assert_called_once_with("plc43875e9e53a")
 
 
+def test_remote_shuffle_and_repeat_set_what_they_ask_for() -> None:
+    """A tap on shuffle or repeat sets the state it asks for on the player."""
+    prov, airplay_player = _remote_command_player(None)
+
+    prov.handle_remote_command(airplay_player, AirPlayRemoteCommand.SHUFFLE, shuffle_enabled=True)
+    prov.handle_remote_command(
+        airplay_player, AirPlayRemoteCommand.REPEAT, repeat_mode=RepeatMode.ONE
+    )
+
+    players = cast("MagicMock", prov.mass).players
+    players.cmd_shuffle.assert_called_once_with("plc43875e9e53a", shuffle_enabled=True)
+    players.cmd_repeat.assert_called_once_with("plc43875e9e53a", RepeatMode.ONE)
+
+
 def _playing_player(
     player_id: str, source: PlayerSource | None = None, current_media: PlayerMedia | None = None
 ) -> Any:
@@ -1633,6 +1648,13 @@ def _playing_player(
     )
 
 
+def _queue(items: int = 3, **state: Any) -> PlayerQueue:
+    """Return a queue that plays, holding the given number of items, in the given state."""
+    return PlayerQueue(
+        queue_id="queue", active=True, display_name="Queue", available=True, items=items, **state
+    )
+
+
 def test_receiver_offers_the_commands_of_the_sendspin_session() -> None:
     """A bridged device offers what the player its Sendspin session acts on can do."""
     prov, airplay_player = _remote_command_player("sendspin-session")
@@ -1643,10 +1665,9 @@ def test_receiver_offers_the_commands_of_the_sendspin_session() -> None:
     }.get
     players.get_active_queue.return_value = None
 
-    assert prov.get_remote_controls(airplay_player) == [
-        AirPlayRemoteCommand.PLAY,
-        AirPlayRemoteCommand.STOP,
-    ]
+    assert prov.get_remote_controls(airplay_player) == RemoteControls(
+        [AirPlayRemoteCommand.PLAY, AirPlayRemoteCommand.STOP]
+    )
 
 
 def test_a_speaker_offers_the_commands_of_its_set() -> None:
@@ -1658,14 +1679,16 @@ def test_a_speaker_offers_the_commands_of_its_set() -> None:
     players.get_player.side_effect = {
         "plc43875e9e53a": _playing_player("plc43875e9e53a", current_media=radio)
     }.get
-    players.get_active_queue.return_value = MagicMock(spec=PlayerQueue)
+    players.get_active_queue.return_value = _queue()
 
-    assert prov.get_remote_controls(speaker) == [
-        AirPlayRemoteCommand.PLAY,
-        AirPlayRemoteCommand.STOP,
-        AirPlayRemoteCommand.NEXT,
-        AirPlayRemoteCommand.PREVIOUS,
-    ]
+    assert prov.get_remote_controls(speaker) == RemoteControls(
+        [
+            AirPlayRemoteCommand.PLAY,
+            AirPlayRemoteCommand.STOP,
+            AirPlayRemoteCommand.NEXT,
+            AirPlayRemoteCommand.PREVIOUS,
+        ]
+    )
 
 
 def test_a_group_member_offers_the_commands_of_what_its_group_plays() -> None:
@@ -1679,18 +1702,99 @@ def test_a_group_member_offers_the_commands_of_what_its_group_plays() -> None:
         "plc43875e9e53a": member,
         "group": _playing_player("group", current_media=radio),
     }.get
-    players.get_active_queue.return_value = MagicMock(spec=PlayerQueue)
+    players.get_active_queue.return_value = _queue()
 
-    assert prov.get_remote_controls(airplay_player) == [
-        AirPlayRemoteCommand.PLAY,
-        AirPlayRemoteCommand.STOP,
-        AirPlayRemoteCommand.NEXT,
-        AirPlayRemoteCommand.PREVIOUS,
-    ]
+    assert prov.get_remote_controls(airplay_player) == RemoteControls(
+        [
+            AirPlayRemoteCommand.PLAY,
+            AirPlayRemoteCommand.STOP,
+            AirPlayRemoteCommand.NEXT,
+            AirPlayRemoteCommand.PREVIOUS,
+        ]
+    )
 
 
-async def test_a_player_update_refreshes_the_commands_of_receivers_that_play() -> None:
-    """After any player update, every receiver that plays is told the commands it can offer."""
+@pytest.mark.parametrize(
+    ("model", "commands"),
+    [
+        (
+            "Apple TV 4K",
+            [
+                AirPlayRemoteCommand.PLAY,
+                AirPlayRemoteCommand.STOP,
+                AirPlayRemoteCommand.NEXT,
+                AirPlayRemoteCommand.PREVIOUS,
+            ],
+        ),
+        ("HomeView", [AirPlayRemoteCommand.PLAY, AirPlayRemoteCommand.STOP]),
+    ],
+)
+def test_an_apple_tv_offers_next_and_previous_for_a_single_item(
+    model: str, commands: list[AirPlayRemoteCommand]
+) -> None:
+    """
+    An Apple TV offers next and previous also while its queue holds a single item.
+
+    Its own Now Playing panel keeps the first list for the whole session, also for what plays
+    later in it, while other receivers follow a change.
+    """
+    prov, airplay_player = _remote_command_player(None)
+    airplay_player.device_info.manufacturer = "Apple Inc."
+    airplay_player.device_info.model = model
+    radio = PlayerMedia(uri="library://radio/1", media_type=MediaType.RADIO)
+    players = cast("MagicMock", prov.mass).players
+    players.get_player.side_effect = {
+        "plc43875e9e53a": _playing_player("plc43875e9e53a", current_media=radio)
+    }.get
+    players.get_active_queue.return_value = _queue(items=1)
+
+    assert prov.get_remote_controls(airplay_player).commands == commands
+
+
+def test_a_receiver_shows_the_shuffle_and_repeat_of_the_queue() -> None:
+    """The shuffle and repeat buttons of a receiver show the state of the queue that plays."""
+    prov, airplay_player = _remote_command_player(None)
+    track = PlayerMedia(uri="library://track/1", media_type=MediaType.TRACK, duration=180)
+    players = cast("MagicMock", prov.mass).players
+    players.get_player.side_effect = {
+        "plc43875e9e53a": _playing_player("plc43875e9e53a", current_media=track)
+    }.get
+    players.get_active_queue.return_value = _queue(shuffle_enabled=True, repeat_mode=RepeatMode.ALL)
+
+    controls = prov.get_remote_controls(airplay_player)
+
+    assert controls.shuffle_enabled is True
+    assert controls.repeat_mode == RepeatMode.ALL
+
+
+@pytest.mark.parametrize("repeat_mode", [None, RepeatMode("sometimes")])
+def test_a_repeat_mode_a_source_does_not_name_shows_as_off(repeat_mode: RepeatMode | None) -> None:
+    """A state a source has not told, or a repeat mode Music Assistant cannot name, shows as off."""
+    prov, airplay_player = _remote_command_player(None)
+    app = PlayerSource(
+        id="source://app", name="App", can_shuffle=True, can_repeat=True, repeat_mode=repeat_mode
+    )
+    players = cast("MagicMock", prov.mass).players
+    players.get_player.side_effect = {"plc43875e9e53a": _playing_player("plc43875e9e53a", app)}.get
+    players.get_active_queue.return_value = None
+
+    assert prov.get_remote_controls(airplay_player) == RemoteControls(
+        [
+            AirPlayRemoteCommand.PLAY,
+            AirPlayRemoteCommand.STOP,
+            AirPlayRemoteCommand.SHUFFLE,
+            AirPlayRemoteCommand.REPEAT,
+        ],
+        shuffle_enabled=False,
+        repeat_mode=RepeatMode.OFF,
+    )
+
+
+@pytest.mark.parametrize("event_type", [EventType.PLAYER_UPDATED, EventType.QUEUE_UPDATED])
+async def test_a_player_or_queue_update_refreshes_the_controls_of_receivers_that_play(
+    event_type: EventType,
+) -> None:
+    """After any player or queue update, every receiver that plays is told its controls."""
     prov = _make_provider()
     playing, idle, speaker = MagicMock(), MagicMock(), MagicMock()
     for player, running in ((playing, True), (idle, False), (speaker, True)):
@@ -1699,7 +1803,7 @@ async def test_a_player_update_refreshes_the_commands_of_receivers_that_play() -
     prov._speakers = {"speaker": speaker}
 
     with patch.object(prov, "get_players", return_value=[playing, idle]):
-        await prov._on_player_updated(MassEvent(EventType.PLAYER_UPDATED, object_id="other"))
+        await prov._on_player_or_queue_updated(MassEvent(event_type, object_id="other"))
 
     playing.stream.send_remote_controls.assert_awaited_once_with()
     speaker.stream.send_remote_controls.assert_awaited_once_with()

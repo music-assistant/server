@@ -6,7 +6,7 @@ import contextlib
 import hashlib
 import json
 import logging
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -213,7 +213,9 @@ async def test_remote_access_gateway_uses_internal_sendspin_url(
     manager = _create_remote_access_manager()
     manager._remote_id = "TEST-REMOTE-ID"
     cast("Mock", manager.webserver).internal_base_url = "http://127.0.0.1:8095"
-    cast("Mock", manager.webserver).internal_sendspin_url = internal_url
+    cast("Mock", manager.webserver).internal_sendspin_url_for_webrtc_session = AsyncMock(
+        return_value=internal_url
+    )
 
     with (
         patch(
@@ -228,10 +230,12 @@ async def test_remote_access_gateway_uses_internal_sendspin_url(
 
     assert manager.gateway is not None
     assert manager.gateway._sendspin_url_callback is not None
-    assert manager.gateway._sendspin_url_callback() == internal_url
+    assert await manager.gateway._sendspin_url_callback("session-a") == internal_url
     # a Sendspin port change after the gateway started still reaches new sessions
-    cast("Mock", manager.webserver).internal_sendspin_url = moved_url
-    assert manager.gateway._sendspin_url_callback() == moved_url
+    cast(
+        "Mock", manager.webserver
+    ).internal_sendspin_url_for_webrtc_session.return_value = moved_url
+    assert await manager.gateway._sendspin_url_callback("session-a") == moved_url
 
 
 @pytest.mark.parametrize(
@@ -1279,12 +1283,17 @@ LOCAL_WS_URL = "ws://127.0.0.1:8095/ws"
 SENDSPIN_URL = "ws://127.0.0.1:8927/sendspin"
 
 
+async def _signed_in_sendspin_url(_session_id: str) -> str | None:
+    """Answer like the webserver does for a signed-in session."""
+    return SENDSPIN_URL
+
+
 def _routing_gateway(
     cert_pems: tuple[str, str],
     http_session: _FakeHttpSession,
     local_ws_url: str = LOCAL_WS_URL,
     set_sendspin_player_callback: Callable[[str, str], None] | None = None,
-    sendspin_url_callback: Callable[[], str | None] = lambda: SENDSPIN_URL,
+    sendspin_url_callback: Callable[[str], Awaitable[str | None]] = _signed_in_sendspin_url,
 ) -> WebRTCGateway:
     """Create a gateway whose local WebSockets are all served by the fake HTTP session."""
     cert_pem, key_pem = cert_pems
@@ -1303,12 +1312,19 @@ async def test_sendspin_channel_bridges_to_the_sendspin_server(cert_pems: tuple[
     """A sendspin channel reaches the internal sendspin server, web player id and all."""
     http_session = _FakeHttpSession()
     announced_players: list[tuple[str, str]] = []
+    url_session_ids: list[str] = []
+
+    async def _sendspin_url(session_id: str) -> str:
+        url_session_ids.append(session_id)
+        return SENDSPIN_URL
+
     gateway = _routing_gateway(
         cert_pems,
         http_session,
         set_sendspin_player_callback=lambda session_id, player_id: announced_players.append(
             (session_id, player_id)
         ),
+        sendspin_url_callback=_sendspin_url,
     )
     session, pc = _register_routed_session(gateway, "sendspin-session")
     channel = _FakeBidiChannel(label="sendspin")
@@ -1316,6 +1332,8 @@ async def test_sendspin_channel_bridges_to_the_sendspin_server(cert_pems: tuple[
     try:
         await _wait_for(lambda: SENDSPIN_URL in http_session.websockets)
         local_ws = http_session.websockets[SENDSPIN_URL]
+        # the url is resolved for this very session, so its signed-in user decides the roles
+        assert url_session_ids == ["sendspin-session"]
 
         # the first message announces the web player, and is forwarded verbatim
         auth = json.dumps({"type": "auth", "token": "t", "client_id": "web-player-1"})
@@ -1341,7 +1359,11 @@ async def test_sendspin_channel_dials_the_url_current_when_it_opens(
     moved_url = "ws://127.0.0.1:9027/sendspin"
     http_session = _FakeHttpSession()
     sendspin_url = SENDSPIN_URL
-    gateway = _routing_gateway(cert_pems, http_session, sendspin_url_callback=lambda: sendspin_url)
+
+    async def _current_sendspin_url(_session_id: str) -> str:
+        return sendspin_url
+
+    gateway = _routing_gateway(cert_pems, http_session, sendspin_url_callback=_current_sendspin_url)
     sendspin_url = moved_url
     _session, pc = _register_routed_session(gateway, "moved-sendspin-session")
     pc.offer_channel(_FakeBidiChannel(label="sendspin"))
@@ -1350,6 +1372,88 @@ async def test_sendspin_channel_dials_the_url_current_when_it_opens(
         assert SENDSPIN_URL not in http_session.websockets
     finally:
         await gateway._close_session("moved-sendspin-session")
+
+
+async def test_sendspin_channel_is_held_until_its_session_has_a_url(
+    cert_pems: tuple[str, str],
+) -> None:
+    """A sendspin channel reaches the Sendspin server only once its session got a URL."""
+    http_session = _FakeHttpSession()
+    signed_in = asyncio.Event()
+
+    async def _sendspin_url(_session_id: str) -> str:
+        await signed_in.wait()
+        return SENDSPIN_URL
+
+    gateway = _routing_gateway(cert_pems, http_session, sendspin_url_callback=_sendspin_url)
+    session, pc = _register_routed_session(gateway, "early-sendspin-session")
+    channel = _FakeBidiChannel(label="sendspin")
+    pc.offer_channel(channel)
+    try:
+        await _wait_for(lambda: "sendspin" in session.channels)
+        # what the client already sends stays on the channel until the bridge is up
+        channel.feed('{"type":"client/init"}')
+        await asyncio.sleep(0.1)
+        assert http_session.dialed == []
+        assert channel.closed is False
+
+        signed_in.set()
+        await _wait_for(lambda: SENDSPIN_URL in http_session.websockets)
+        local_ws = http_session.websockets[SENDSPIN_URL]
+        await _wait_for(lambda: local_ws.sent == ['{"type":"client/init"}'])
+    finally:
+        await gateway._close_session("early-sendspin-session")
+
+
+async def test_closing_the_session_ends_a_held_sendspin_channel(
+    cert_pems: tuple[str, str],
+) -> None:
+    """A sendspin channel still waiting for its URL goes away with its session."""
+    http_session = _FakeHttpSession()
+    signed_in = asyncio.Event()
+
+    async def _sendspin_url(_session_id: str) -> str:
+        await signed_in.wait()
+        return SENDSPIN_URL
+
+    gateway = _routing_gateway(cert_pems, http_session, sendspin_url_callback=_sendspin_url)
+    session, pc = _register_routed_session(gateway, "closing-sendspin-session")
+    pc.offer_channel(_FakeBidiChannel(label="sendspin"))
+    await _wait_for(lambda: "sendspin" in session.channels)
+
+    await gateway._close_session("closing-sendspin-session")
+    signed_in.set()
+    await asyncio.sleep(0.1)
+
+    assert http_session.dialed == []
+    assert not session.channels
+
+
+async def test_sendspin_channel_without_a_url_is_closed(cert_pems: tuple[str, str]) -> None:
+    """A sendspin channel whose session gets no URL is closed, and a later one is served."""
+    http_session = _FakeHttpSession()
+    sendspin_url: str | None = None
+
+    async def _sendspin_url(_session_id: str) -> str | None:
+        return sendspin_url
+
+    gateway = _routing_gateway(cert_pems, http_session, sendspin_url_callback=_sendspin_url)
+    session, pc = _register_routed_session(gateway, "refused-sendspin-session")
+    channel = _FakeBidiChannel(label="sendspin")
+    channel.feed('{"type":"client/init"}')
+    pc.offer_channel(channel)
+    try:
+        await _wait_for(lambda: channel.closed)
+        assert http_session.dialed == []
+        # a client only retries after a plain close, so nothing is sent on the channel
+        assert channel.sent == []
+        assert "sendspin" not in session.channels
+
+        sendspin_url = SENDSPIN_URL
+        pc.offer_channel(_FakeBidiChannel(label="sendspin"))
+        await _wait_for(lambda: SENDSPIN_URL in http_session.websockets)
+    finally:
+        await gateway._close_session("refused-sendspin-session")
 
 
 @pytest.mark.parametrize(

@@ -125,9 +125,14 @@ def _make_queue_item() -> MagicMock:
     return queue_item
 
 
-async def _stream(controller: StreamsAudio, queue_item: MagicMock, take: int | None = None) -> None:
+async def _stream(
+    controller: StreamsAudio,
+    queue_item: MagicMock,
+    take: int | None = None,
+    seek_position: int = 0,
+) -> None:
     """Consume the queue item stream, or only its first chunks when ``take`` is given."""
-    stream = controller.get_queue_item_stream(queue_item, PCM_FORMAT)
+    stream = controller.get_queue_item_stream(queue_item, PCM_FORMAT, seek_position=seek_position)
     received = 0
     async for _ in stream:
         received += 1
@@ -207,14 +212,44 @@ async def test_played_item_reports_one_start_and_one_end(
 async def test_later_streams_of_the_same_playback_report_no_start(
     audio: tuple[StreamsAudio, MagicMock],
 ) -> None:
-    """A seek or reconnect reuses the streamdetails and starts no second playback."""
+    """A reconnect or a seek reuses the streamdetails and starts no second playback."""
+    controller, provider = audio
+    queue_item = _make_queue_item()
+
+    await _stream(controller, queue_item, take=1)
+    await _stream(controller, queue_item)
+    await _stream(controller, queue_item, seek_position=1)
+
+    provider.on_stream_started.assert_awaited_once()
+    assert provider.on_streamed.await_count == 3
+
+
+async def test_a_stream_from_the_start_after_the_end_starts_a_new_playback(
+    audio: tuple[StreamsAudio, MagicMock],
+) -> None:
+    """An item that streamed to its end and plays from its start again, as on repeat, starts anew."""
     controller, provider = audio
     queue_item = _make_queue_item()
 
     await _stream(controller, queue_item)
     await _stream(controller, queue_item)
 
-    provider.on_stream_started.assert_awaited_once()
+    assert provider.on_stream_started.await_count == 2
+    assert provider.on_streamed.await_count == 2
+
+
+async def test_an_item_the_queue_starts_over_reports_a_new_start(
+    audio: tuple[StreamsAudio, MagicMock],
+) -> None:
+    """A playback the queue starts over from the item's start reports a new start."""
+    controller, provider = audio
+    queue_item = _make_queue_item()
+
+    await _stream(controller, queue_item, take=1)
+    controller.mark_new_playback(queue_item)
+    await _stream(controller, queue_item)
+
+    assert provider.on_stream_started.await_count == 2
     assert provider.on_streamed.await_count == 2
 
 
