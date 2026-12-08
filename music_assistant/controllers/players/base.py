@@ -267,7 +267,8 @@ class _PlayerControllerBase(CoreController):
         Return the player an id names: the one a protocol is attached to, or the player itself.
 
         For the ids protocols report, such as their group members: protocols of one
-        provider name each other by protocol id, a group names its members by player id.
+        provider name each other by protocol id, a ProtocolRole.VIRTUAL protocol (a group
+        player) names its members by player id.
 
         :param protocol_or_player_id: ID of an attached protocol or of a player, or one
             of the legacy ids of a player.
