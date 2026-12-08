@@ -4287,19 +4287,21 @@ class TestIdlePowerOff:
         return controller, player, protocol, power_off
 
     async def test_powers_off_once_stopped_for_the_configured_time(
-        self, mock_mass: MagicMock
+        self, mock_mass: MagicMock, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The power off follows the configured number of minutes after the player stopped."""
+        now = 1_000_000.0
+        monkeypatch.setattr(players_power, "time", SimpleNamespace(monotonic=lambda: now))
         controller, player, _protocol, power_off = self._setup(mock_mass)
 
         controller._check_idle_power_off(player)
         # the count starts when the player is first seen stopped
         assert ATTR_IDLE_SINCE in player.extra_data
-        player.extra_data[ATTR_IDLE_SINCE] = time.monotonic() - 30 * 60 + 5
+        player.extra_data[ATTR_IDLE_SINCE] = now - 30 * 60 + 5
         controller._check_idle_power_off(player)
         mock_mass.create_task.assert_not_called()
 
-        player.extra_data[ATTR_IDLE_SINCE] = time.monotonic() - 30 * 60
+        player.extra_data[ATTR_IDLE_SINCE] = now - 30 * 60
         controller._check_idle_power_off(player)
         mock_mass.create_task.assert_called_once()
         await mock_mass.create_task.call_args.args[0]
