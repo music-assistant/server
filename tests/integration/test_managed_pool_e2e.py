@@ -26,6 +26,7 @@ from music_assistant.controllers.player_queues.constants import (
     MANAGED_POOL_MAX,
     MANAGED_POOL_TARGET,
 )
+from music_assistant.helpers.provider_access import exact_provider
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.radio_playlist import radio_playlist_uri
@@ -460,3 +461,45 @@ async def test_failed_page_in_keeps_the_rest_of_a_large_source(
 
     assert sorted(played) == sorted(f"0_0_{i}" for i in range(20))
     assert not e2e_mass.player_queues.queue_data(queue_id).source_items
+
+
+@pytest.mark.asyncio
+async def test_not_found_while_its_service_is_not_loaded_keeps_source(
+    e2e_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A source reported not found while none of its services is loaded stays in the mix."""
+    queue_id = demo_players(e2e_mass)[0].player_id
+    test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
+    assert test_prov is not None
+    e2e_mass.player_queues.queue_data(queue_id).userid = TEST_USER
+
+    album = await test_prov.get_album("0_0")  # tracks 0_0_0 .. 0_0_19
+    sources = cast("list[MediaItemType]", [album])
+    e2e_mass.player_queues.queue_data(queue_id).source_items = sources
+    # what the library raises for an item whose services are not loaded
+    not_loaded = MediaNotFoundError(f"{album.name} is currently not available on any provider")
+    _fail_fetches(e2e_mass, monkeypatch, {1: not_loaded})
+    service_loaded = False
+    monkeypatch.setattr(
+        "music_assistant.controllers.player_queues.managed_pool.exact_provider",
+        lambda mass, instance_id: exact_provider(mass, instance_id) if service_loaded else None,
+    )
+    store_sources = MagicMock(wraps=e2e_mass.player_queues.store_sources)
+    monkeypatch.setattr(e2e_mass.player_queues, "store_sources", store_sources)
+
+    with caplog.at_level(logging.WARNING):
+        pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=True)
+
+    assert pool == []
+    assert e2e_mass.player_queues.queue_data(queue_id).source_items == sources
+    store_sources.assert_not_called()
+    assert any(
+        record.levelno == logging.WARNING and album.name in record.getMessage()
+        for record in caplog.records
+    )
+
+    # once its service is loaded again, the next refill brings the source's tracks in
+    service_loaded = True
+    pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=False)
+
+    assert sorted(track.item_id for track in pool) == sorted(f"0_0_{i}" for i in range(20))

@@ -30,6 +30,7 @@ share of the pool target, which the queue mixes into its upcoming items.
 
 from __future__ import annotations
 
+import logging
 import math
 from collections import deque
 from contextlib import suppress
@@ -53,8 +54,8 @@ from music_assistant.controllers.player_queues.helpers import (
     space_by_artist,
 )
 from music_assistant.controllers.player_queues.smart_fade_ordering import order_tracks
+from music_assistant.helpers.provider_access import exact_provider
 from music_assistant.helpers.track_filter import track_filter
-from music_assistant.models.music_provider import provider_fetch_log_level
 
 if TYPE_CHECKING:
     from music_assistant_models.media_items import MediaItemType
@@ -349,16 +350,25 @@ class ManagedPool:
         try:
             tracks = await self.queues.get_tracks_for_playback(media_item)
         except MusicAssistantError as err:
+            # "not found" means the source is gone only when a service that serves it is loaded
+            # to say so; any other failure (throttled, unreachable, its service not loaded)
+            # leaves the source in place to be fetched again
+            gone = isinstance(err, MediaNotFoundError) and self._has_loaded_service(media_item)
             self.logger.log(
-                provider_fetch_log_level(err),
+                logging.DEBUG if gone else logging.WARNING,
                 "Unable to fetch the tracks of %s for the managed pool: %s",
                 media_item.name,
                 err,
             )
-            # a source that no longer exists has nothing left to play; any other failure
-            # (throttled, unreachable) leaves the source in place to be fetched again
-            return [] if isinstance(err, MediaNotFoundError) else None
+            return [] if gone else None
         return [track for track in tracks if isinstance(track, Track) and can_be_enqueued(track)]
+
+    def _has_loaded_service(self, media_item: MediaItemType) -> bool:
+        """Return whether a service the source lives on is loaded, True when it names none."""
+        instances = {mapping.provider_instance for mapping in media_item.provider_mappings}
+        if media_item.provider != "library":
+            instances.add(media_item.provider)
+        return not instances or any(exact_provider(self.mass, instance) for instance in instances)
 
     async def _materialize(
         self, media_item: MediaItemType, multiplicity: int

@@ -402,9 +402,9 @@ Two distinct refill paths share the same "running low" trigger:
   sharing an artist (seam-aware against the current tail). A finite item added once offers its
   tracks heard within the song window after its fresh ones (never one played within the duplicate
   gap), so a small playlist keeps its share next to an endless source. A finite item leaves the
-  sources once it has played through or no longer exists; when its fetch fails (a throttled or
-  unreachable service) it stays and is fetched again on the next top-up. A "radio" is just a
-  dynamic playlist from the `radio_playlist` provider.
+  sources once it has played through or a loaded service that serves it no longer finds it; when
+  its fetch fails (its service throttled, unreachable or not loaded) it stays and is fetched again
+  on the next top-up. A "radio" is just a dynamic playlist from the `radio_playlist` provider.
 - **Autoplay** is the single "keep going" switch; what it appends is dispatched on the media type of
   the queue's last item, since that is the item the appended ones follow. Music continues with the
   per-queue configured mode, owned by `autoplay.py`: similar tracks (seeded from the enqueued items),
