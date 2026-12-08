@@ -681,13 +681,15 @@ class AlbumTracks:
         These are the folders with a release a file came to, changed in or went from, the
         folders with any outcome a file went from (the rest may be a release now), and, while
         MusicBrainz may be asked, the folders of library tracks without an album that have no
-        current outcome.
+        current outcome and the folders whose kept release is not answered yet.
         """
         removed_folders = {os.path.dirname(path) for path in removed}
-        without_album = (
-            await self._provider._folders_without_album() if self._musicbrainz() else set()
-        )
-        to_settle: set[str] = set()
+        without_album: set[str] = set()
+        unanswered: set[str] = set()
+        if self._musicbrainz():
+            without_album = await self._provider._folders_without_album()
+            unanswered = await self._folders_with_unanswered_release()
+        to_settle: set[str] = unanswered - self._releases.keys() - {""}
         for folder in (folders | without_album) - self._releases.keys() - {""}:
             await asyncio.sleep(0)
             stored = await self._stored_outcome(folder)
@@ -699,6 +701,14 @@ class AlbumTracks:
                 to_settle.add(folder)
         return to_settle
 
+    async def _folders_with_unanswered_release(self) -> set[str]:
+        """Return the folders whose kept release MusicBrainz is still to be asked for again."""
+        provider = self._provider
+        stored = await provider.cache.get_all(
+            provider=provider.instance_id, category=CACHE_CATEGORY_FOLDER_RELEASES
+        )
+        return await asyncio.to_thread(_folders_with_unanswered_release, stored)
+
     async def _stored_outcome(self, folder: str) -> _StoredOutcome | None:
         """Return the outcome stored for a folder, None when there is none or it is unreadable."""
         provider = self._provider
@@ -708,15 +718,7 @@ class AlbumTracks:
             category=CACHE_CATEGORY_FOLDER_RELEASES,
             allow_bypass=False,
         )
-        if not isinstance(stored, dict) or not isinstance(
-            question := stored.get("question"), str | None
-        ):
-            return None
-        if (release_data := stored.get("release")) is None:
-            return _StoredOutcome(question, None)
-        if (release := FolderRelease.from_cache(release_data)) is None:
-            return None
-        return _StoredOutcome(question, release)
+        return _outcome_from_cache(stored)
 
     async def _store_outcome(
         self, folder: str, question: str | None, release: FolderRelease | None
@@ -906,6 +908,31 @@ class _StoredOutcome:
     # None while the folder changed and could not be asked yet
     question: str | None
     release: FolderRelease | None
+
+
+def _outcome_from_cache(stored: object) -> _StoredOutcome | None:
+    """Return the outcome of a folder as stored in the cache, None when it is unreadable."""
+    if not isinstance(stored, dict) or not isinstance(
+        question := stored.get("question"), str | None
+    ):
+        return None
+    if (release_data := stored.get("release")) is None:
+        return _StoredOutcome(question, None)
+    if (release := FolderRelease.from_cache(release_data)) is None:
+        return None
+    # the release is kept until MusicBrainz is asked again for what its files lack
+    return _StoredOutcome(None if release.outdated else question, release)
+
+
+def _folders_with_unanswered_release(outcomes: Mapping[str, object]) -> set[str]:
+    """Return the folders of the stored outcomes with a release that is not answered yet."""
+    return {
+        folder
+        for folder, stored in outcomes.items()
+        if (outcome := _outcome_from_cache(stored)) is not None
+        and outcome.question is None
+        and outcome.release is not None
+    }
 
 
 def _from_cache(entry: object, folder: str) -> TrackSummary | None:

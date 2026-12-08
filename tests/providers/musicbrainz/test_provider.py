@@ -2047,6 +2047,24 @@ async def test_resolve_release_by_tracks_verifies_the_track_list() -> None:
     )
 
 
+def test_a_release_track_has_its_own_artist_credit() -> None:
+    """A track of a release lookup reads its credit, with the join phrase after each name."""
+    media = _tracklist_media(IN_RAINBOWS_TRACKS[:2])
+    media[0]["tracks"][0]["artist-credit"] = [
+        {**_credit("Brian Eno", "artist-eno"), "joinphrase": "—"},
+        _credit("David Byrne", "artist-byrne"),
+    ]
+
+    release = MusicBrainzRelease.from_raw(_release_lookup("rel-1", media=media))
+
+    credited, uncredited = release.media[0].tracks
+    assert [(credit.name, credit.joinphrase) for credit in credited.artist_credit] == [
+        ("Brian Eno", "—"),
+        ("David Byrne", ""),
+    ]
+    assert uncredited.artist_credit == []
+
+
 async def test_resolve_release_by_tracks_rejects_another_track_list() -> None:
     """The only album by the name is not taken when its track list is other tracks."""
     provider, get_data = _routed_provider(
