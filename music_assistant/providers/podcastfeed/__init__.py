@@ -14,6 +14,7 @@ from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING, Any
 
 import podcastparser
+from aiohttp import encode_basic_auth
 from aiohttp.client_exceptions import ClientError
 from music_assistant_models.enums import (
     ContentType,
@@ -33,6 +34,7 @@ from music_assistant_models.media_items import (
 )
 from music_assistant_models.streamdetails import StreamDetails
 
+from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME
 from music_assistant.controllers.cache import use_cache
 from music_assistant.helpers.podcast_parsers import (
     enrich_episode_chapters,
@@ -43,6 +45,7 @@ from music_assistant.helpers.podcast_parsers import (
     parse_podcast,
     parse_podcast_episode,
     refresh_cached_podcast,
+    resolve_login_protected_stream_url,
 )
 from music_assistant.models.music_provider import MusicProvider
 
@@ -72,6 +75,8 @@ class PodcastMusicprovider(MusicProvider):
     """Podcast RSS Feed Music Provider."""
 
     browse_group_translation_key = "rss_podcasts"
+    # Authorization header value for a feed behind a login
+    feed_authorization: str | None = None
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider."""
@@ -88,6 +93,11 @@ class PodcastMusicprovider(MusicProvider):
             raise MediaNotFoundError("The specified feed url cannot be used.")
 
         self.podcast_id = create_safe_string(self.feed_url.replace("http", ""))
+
+        username = self.get_setup_value(CONF_USERNAME)
+        if username:
+            password = self.get_setup_value(CONF_PASSWORD)
+            self.feed_authorization = encode_basic_auth(str(username), str(password or ""))
 
         try:
             self.parsed_podcast: dict[str, Any] = await self._cache_get_podcast()
@@ -130,6 +140,7 @@ class PodcastMusicprovider(MusicProvider):
             mass=self.mass,
             provider_instance_id=self.instance_id,
             feed_url=self.feed_url,
+            authorization=self.feed_authorization,
         )
         yield self._parse_podcast()
 
@@ -196,6 +207,7 @@ class PodcastMusicprovider(MusicProvider):
                 stream_url = get_stream_url_from_episode(episode=episode)
                 if stream_url is None:
                     raise MediaNotFoundError(f"Episode {item_id} has no playable stream")
+                stream_path, extra_input_args = await self._get_stream_source(stream_url)
                 return StreamDetails(
                     provider=self.instance_id,
                     item_id=item_id,
@@ -204,7 +216,8 @@ class PodcastMusicprovider(MusicProvider):
                     ),
                     media_type=MediaType.PODCAST_EPISODE,
                     stream_type=StreamType.HTTP,
-                    path=stream_url,
+                    path=stream_path,
+                    extra_input_args=extra_input_args,
                     can_seek=True,
                     allow_seek=True,
                 )
@@ -280,4 +293,20 @@ class PodcastMusicprovider(MusicProvider):
             mass=self.mass,
             provider_instance_id=self.instance_id,
             feed_url=self.feed_url,
+            authorization=self.feed_authorization,
         )
+
+    async def _get_stream_source(self, stream_url: str) -> tuple[str, list[str]]:
+        """
+        Return the url to stream an episode from and the ffmpeg input args it needs.
+
+        :param stream_url: The episode's enclosure url.
+        """
+        if self.feed_authorization is None:
+            return stream_url, []
+        stream_path, send_login = await resolve_login_protected_stream_url(
+            session=self.mass.http_session, url=stream_url, authorization=self.feed_authorization
+        )
+        if not send_login:
+            return stream_path, []
+        return stream_path, ["-headers", f"Authorization: {self.feed_authorization}\r\n"]
