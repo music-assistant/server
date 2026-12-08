@@ -2,9 +2,10 @@
 
 Acceptance scenarios of the players controller: what a client sees when a provider finds, loses
 or re-identifies a device, after a restart, when the user removes, merges or groups players, and
-what commands, outputs and volume do. They drive a real server only through what providers and
-clients use (register and unregister, reported state, `players/all`, events, queues, the config API),
-so they stay valid whatever the controller does inside.
+what commands, outputs and volume do. They drive a real server through what providers and clients
+use (register and unregister, reported state, `players/all`, events, queues, the config API), so
+they stay valid whatever the controller does inside, apart from the few internals named at the end
+of [The harness](#the-harness).
 
 ## The harness
 
@@ -119,8 +120,13 @@ What `Scenario._patch_environment()` patches:
 reads the server's `_tracked_timers` and the players controller's `_pending_protocol_evaluations`,
 `add_provider()` and `play()` call the private `config._create_provider_instance`, the end of the
 add-provider setup flow (which itself would import the real provider's setup module), and
-`saved_queue()` writes a pending save through the queue controller's private
-`_save_queue_to_cache`, as the controller's own shutdown does. Scenarios use none of these.
+`saved_queue()` writes a pending save through the queue controller's private `_save_queue_to_cache`,
+as the controller's own shutdown does. Scenarios also call `config._create_provider_instance` to
+load the music provider and the group providers, and some patch or read another internal of the
+controllers where no provider or client reaches: to stand in for the live source of a plugin or a
+dynamic playlist, to make a step slow (looking up what to play, loading a queue item), to restart
+playback after a config change, or to see what no client sees (the player locks and the waits for
+them, the members a group waits for, a stop that went out, the stored config).
 
 ## Example
 
