@@ -63,13 +63,6 @@ SIBLING = "single--account_z"
 THIRD_QUEUE_ID = "queue_c"
 
 
-@pytest.fixture
-def rig(rig: SlotRig) -> SlotRig:
-    """Return the shared rig with its provider listed among the server's providers."""
-    rig.mass.providers = [rig.provider]
-    return rig
-
-
 async def _turns() -> None:
     """Let everything that can run without waiting for time run."""
     for _ in range(10):
