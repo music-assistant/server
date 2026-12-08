@@ -1521,16 +1521,7 @@ def _group_volume(state: PlayerState, members: list[PlayerState]) -> int | None:
 
 
 def _group_volume_muted(state: PlayerState, members: list[PlayerState]) -> bool | None:
-    """
-    Return the group mute state.
-
-    If this player is a group player or syncgroup, this will return True if all (powered on)
-    child players in the group are muted, False if at least one is not muted, or None if
-    none of the players within the group support mute control.
-
-    If the player is not a group player or syncgroup, this will return the mute state of the
-    player itself (if set), or None if not supported.
-    """
+    """Return the mute state the members agree on, else None; without members the player's own."""
     if len(state.group_members) == 0:
         # player is not a group or syncgroup
         if state.mute_control == PLAYER_CONTROL_NONE:

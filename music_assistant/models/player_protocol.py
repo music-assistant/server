@@ -757,8 +757,9 @@ class PlayerProtocol(ABC):
         """
         Return the static group members for a player group.
 
-        For PlayerType.GROUP return the player_ids of members that must/can not be removed by
-        the user. For all other player types return an empty list.
+        For PlayerType.GROUP return the ids of members that must/can not be removed by the
+        user: player ids for a ProtocolRole.VIRTUAL protocol, else protocol ids.
+        For all other player types return an empty list.
         """
         return self._attr_static_group_members
 
@@ -859,10 +860,9 @@ class PlayerProtocol(ABC):
         """
         Return the (id of) the active source of the player.
 
-        Only required if the player supports PlayerFeature.SELECT_SOURCE.
-
         Set to None if the player is not currently playing a source or
-        the id of this protocol if it is currently playing a MA queue.
+        the id of this protocol if it is currently playing a MA queue,
+        else the id of the source it plays, such as one of its source_list.
         """
         return self._attr_active_source
 
@@ -937,7 +937,8 @@ class PlayerProtocol(ABC):
         Return the group members of the player.
 
         If there are other players synced/grouped with this player,
-        this should return the protocol id's of this provider synced to this player,
+        this should return the protocol id's of this provider synced to this player
+        (player ids for a ProtocolRole.VIRTUAL protocol),
         and this should include the protocol's own id (as first item in the list).
 
         If there are currently no group members, this should return an empty list.
@@ -978,6 +979,7 @@ class PlayerProtocol(ABC):
         Return the id's of players this player can group with.
 
         This should return set of protocol id's this player can group/sync with
+        (player ids for a ProtocolRole.VIRTUAL protocol)
         or just the provider's instance_id if all players can group with each other.
         """
         return self._attr_can_group_with
@@ -1427,7 +1429,7 @@ class PlayerProtocol(ABC):
 
         Will only be called if the PlayerFeature.SELECT_SOUND_MODE is supported.
 
-        :param source: The sound_mode(id) to select, as defined in the sound_mode_list.
+        :param sound_mode: The sound_mode(id) to select, as defined in the sound_mode_list.
         """
         raise NotImplementedError(
             "select_sound_mode needs to be implemented when PlayerFeature.SELECT_SOUND_MODE is set"
@@ -1443,7 +1445,7 @@ class PlayerProtocol(ABC):
         :param option_value: The new value of the PlayerOption
         """
         raise NotImplementedError(
-            "set_option needs to be implemented when PlayerFeature.Option is set"
+            "set_option needs to be implemented when PlayerFeature.OPTIONS is set"
         )
 
     async def set_members(
@@ -1457,8 +1459,10 @@ class PlayerProtocol(ABC):
         Group or ungroup the given child player(s) to/from this player.
         Will only be called if the PlayerFeature.SET_MEMBERS is supported.
 
-        :param player_ids_to_add: List of protocol id's to add to the group.
-        :param player_ids_to_remove: List of protocol id's to remove from the group.
+        :param player_ids_to_add: List of protocol id's to add to the group
+            (player ids for a ProtocolRole.VIRTUAL protocol).
+        :param player_ids_to_remove: List of protocol id's to remove from the group
+            (player ids for a ProtocolRole.VIRTUAL protocol).
         """
         raise NotImplementedError(
             "set_members needs to be implemented when PlayerFeature.SET_MEMBERS is set"
@@ -2009,8 +2013,9 @@ class PlayerProtocol(ABC):
         """
         Publish what the protocol reports through the state of its player.
 
-        This method should be called whenever a reported value changed. It does nothing
-        while the protocol is not attached to a player.
+        This method should be called whenever a reported value changed, also before the
+        protocol is attached to a player: it is then matched to its player again on what
+        it reports.
 
         :param force_update: If True, always recalculate the state, even when no
         (known) input changed. An update event still only fires when the

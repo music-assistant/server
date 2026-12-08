@@ -942,7 +942,7 @@ class Player:
     @property
     def initialized(self) -> asyncio.Event:
         """
-        Return if the player is initialized.
+        Return the event that is set once the player is initialized.
 
         Used by player controller to indicate that the player was published.
         """
@@ -1770,11 +1770,10 @@ class Player:
     @property
     def stop_called(self) -> bool:
         """
-        Return True if the STOP command was called on the player.
+        Return whether the player stopped since it last started playing.
 
-        This is used to differentiate between a user-initiated stop
-        and a natural end of playback (e.g. end of track/queue).
-        mainly for debugging/logging purposes by the streams controller.
+        True after a STOP command and after every change to idle, a natural end of
+        playback included, until the player plays again.
         """
         return self._stop_called
 
