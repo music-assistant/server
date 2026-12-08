@@ -204,8 +204,8 @@ class StateUpdatesMixin(_PlayerControllerBase):
                 if removed_player := self.get_player(_removed_player_id):
                     removed_player.refresh_state()
 
-        # detect when active_source changes to
-        # something external while we have a grouped protocol active
+        # detect when a player that renders over an output protocol takes on an external
+        # source, such as a member whose native sync leader switches to its TV input
         if ATTR_ACTIVE_SOURCE in changed_values:
             task_id = f"external_source_takeover_{player_id}"
             self.mass.call_later(
