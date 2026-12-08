@@ -1718,16 +1718,18 @@ async def test_a_speaker_that_is_unavailable_when_combined_is_taken_once_it_is_a
     )
 
 
-async def test_a_speaker_that_another_group_takes_comes_back_to_its_set(
+async def test_a_switch_on_a_speaker_moves_its_set_into_another_group(
     mass: MusicAssistant,
 ) -> None:
-    """A speaker that its switch moves to the group of another player is taken back at once."""
+    """A switch on one speaker moves the set with all its speakers into the group it picks."""
     sendspin = _sendspin(mass)
     player, _, _ = await _compose(mass, sendspin)
     set_protocol = _set_of(sendspin, player)
     await _add_speaker(sendspin, DEN, "Den")
+    den = sendspin.get_protocol(DEN)
     den_client = sendspin.server_api.get_client(DEN)
     left_client = sendspin.server_api.get_client(LEFT)
+    assert den is not None
     assert den_client is not None
     assert left_client is not None
     # a group that plays is a group its switch offers
@@ -1735,13 +1737,30 @@ async def test_a_speaker_that_another_group_takes_comes_back_to_its_set(
 
     await left_client.handle_switch_command()
 
-    await _wait_for(lambda: LEFT in _group_client_ids(set_protocol))
-    assert [client.client_id for client in den_client.group.clients] == [DEN]
-    assert sendspin.speaker_output(LEFT) == (
-        set_protocol.protocol_id,
-        SpeakerChannel.FRONT_LEFT,
-        False,
-    )
+    await _wait_for(lambda: den.group_members == [DEN, set_protocol.protocol_id])
+    # past the time a speaker in another group is followed
+    await asyncio.sleep(0.2)
+    assert _group_client_ids(set_protocol) == {DEN, set_protocol.protocol_id, LEFT, RIGHT}
+    assert mass.players.get_player(player.player_id).synced_to == _player_id(sendspin, DEN)  # type: ignore[union-attr]
+
+
+async def test_a_switch_on_a_speaker_of_a_set_that_plays_alone_keeps_the_set_together(
+    mass: MusicAssistant,
+) -> None:
+    """A set that plays in a group of its own stays there when one of its speakers switches."""
+    sendspin = _sendspin(mass)
+    player, _, _ = await _compose(mass, sendspin)
+    set_protocol = _set_of(sendspin, player)
+    left_client = sendspin.server_api.get_client(LEFT)
+    assert left_client is not None
+    set_group = set_protocol.api.group
+    set_group._set_playback_state(PlaybackStateType.PLAYING)
+
+    await left_client.handle_switch_command()
+
+    await asyncio.sleep(0.2)
+    assert set_protocol.api.group is set_group
+    assert _group_client_ids(set_protocol) == {set_protocol.protocol_id, LEFT, RIGHT}
 
 
 async def test_removing_a_disabled_set_gives_its_speakers_back(mass: MusicAssistant) -> None:
@@ -3321,6 +3340,28 @@ async def test_a_speaker_added_back_to_the_set_it_was_removed_from_is_forgotten(
     )
 
     assert _released(mass, sendspin) == {}
+
+
+async def test_a_speaker_removed_from_its_set_switches_without_it(
+    mass: MusicAssistant,
+) -> None:
+    """A speaker removed from a set moves alone when it switches, and the set stays."""
+    sendspin = _sendspin(mass)
+    player = await _compose_with_subwoofer(mass, sendspin)
+    set_protocol = _set_of(sendspin, player)
+    await mass.players.remove_multi_channel_speaker(player.player_id, 3)
+    await _wait_for_own_players(sendspin, SUB)
+    await _add_speaker(sendspin, DEN, "Den")
+    den_client = sendspin.server_api.get_client(DEN)
+    subwoofer = sendspin.server_api.get_client(SUB)
+    assert den_client is not None
+    assert subwoofer is not None
+    den_client.group._set_playback_state(PlaybackStateType.PLAYING)
+
+    await subwoofer.handle_switch_command()
+
+    assert subwoofer.group is den_client.group
+    assert _group_client_ids(set_protocol) == {set_protocol.protocol_id, LEFT, RIGHT}
 
 
 async def test_taking_a_set_apart_removes_its_group_from_its_speakers(

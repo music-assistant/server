@@ -234,6 +234,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         :param initial_hello: Optional hello payload of that client.
         """
         super().__init__(provider, protocol_id, initial_hello)
+        self.api.assigned_multichannel_group_id = group_id_of(protocol_id)
         self._attr_type = PlayerType.MULTI_CHANNEL
         self._speaker_listeners: dict[str, tuple[SendspinClient, Callable[[], None]]] = {}
         # levels and delays sent to a speaker that it has not reported back yet
@@ -816,6 +817,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         if client is None or self.player is None or provider.get_protocol(client_id) is not None:
             return
         self._listen_to(client)
+        client.assigned_multichannel_group_id = group_id_of(self.protocol_id)
         self._store_group(client_id)
         if not client.available or (client_id in self._left and not rejoin):
             return
@@ -921,10 +923,6 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
             # it came back by itself, such as through its switch
             async with self._take_lock:
                 await self._take_speaker(client_id, rejoin=True)
-        elif client.available and len(client.group.clients) > 1:
-            # another group took it, such as through its switch: it belongs to this player
-            async with self._take_lock:
-                await self._take_speaker(client_id)
         else:
             # it left, as unavailable or on its own: it comes back at the next playback start
             self._left.add(client_id)

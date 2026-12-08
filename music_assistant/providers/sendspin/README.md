@@ -472,8 +472,8 @@ their channels in order.
   that is unavailable when the set takes its speakers joins once it reports available again. One
   that leaves by itself, as it is unavailable or went to a group of its own, comes back at the
   next playback session, or when it moves back into the group by itself; its switch finds that
-  group also while the set is alone in it. One that the group of another player takes (its
-  switch) is taken back at once.
+  group also while the set is alone in it. The switch of a speaker in its set moves the whole
+  set, and in the group of another player the set follows that player as a member.
 - One volume: a level set on the set goes to every speaker, and a level a speaker reports itself
   goes to the others. A speaker that reports back a level the set sent changes nothing.
 - A speaker can be added to a set (`players/add_multi_channel_speaker`) and removed from it
