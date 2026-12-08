@@ -27,6 +27,9 @@ from music_assistant.helpers.webrtc_certificate import (
 )
 
 if TYPE_CHECKING:
+    from contextlib import AbstractContextManager
+
+    from aiohttp import ClientWebSocketResponse
     from music_assistant_models.event import MassEvent
 
     from music_assistant.controllers.webserver import WebserverController
@@ -243,8 +246,8 @@ class RemoteAccessManager:
             # Pass callback to get fresh ICE servers for each client connection
             # This ensures TURN credentials are always valid
             ice_servers_callback=self.get_ice_servers if ha_cloud_available else None,
-            # Pass callback to set sendspin player on websocket client
-            set_sendspin_player_callback=self.webserver.set_sendspin_player_for_webrtc_session,
+            # Pass callback to bind the player on a session's Sendspin channel to its API channel
+            sendspin_forwarding_callback=self._forwarded_sendspin_connection,
         )
 
         try:
@@ -265,6 +268,14 @@ class RemoteAccessManager:
         gateway = self.gateway
         await gateway.stop()
         self.gateway = None
+
+    def _forwarded_sendspin_connection(
+        self, session_id: str, forwarded_ws: ClientWebSocketResponse
+    ) -> AbstractContextManager[None]:
+        """Return what to hold while a session's Sendspin channel is forwarded over forwarded_ws."""
+        return self.webserver.forwarded_sendspin_connection(
+            forwarded_ws, lambda client: client.webrtc_session_id == session_id
+        )
 
     async def _on_providers_updated(self, event: MassEvent) -> None:
         """

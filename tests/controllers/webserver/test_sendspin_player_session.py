@@ -1,9 +1,9 @@
-"""Tests for binding a sendspin web player to the session that announced it."""
+"""Tests for binding a sendspin web player to the session it connected through."""
 
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -18,6 +18,8 @@ from music_assistant.controllers.webserver.controller import WebserverController
 from .conftest import _create_ws_client
 
 if TYPE_CHECKING:
+    from aiohttp import ClientWebSocketResponse
+
     from music_assistant.mass import MusicAssistant
 
 # Party guests all authenticate as this one shared account, each with its own token.
@@ -27,6 +29,9 @@ _HA_USER = User(user_id="ha_user", username="ha_user", role=UserRole.USER)
 _INGRESS_IP = "172.30.32.1"
 _SENDSPIN_URL = "ws://127.0.0.1:8927/sendspin"
 _SENDSPIN_URL_WITHOUT_CONTROLS = f"{_SENDSPIN_URL}?withhold_roles=controller"
+# Socket addresses the webserver dials the Sendspin server from, one per forwarded connection.
+_DIALED_FROM_A = ("127.0.0.1", 50001)
+_DIALED_FROM_B = ("127.0.0.1", 50002)
 
 
 @pytest.fixture
@@ -37,15 +42,23 @@ def sendspin_server(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-def test_web_player_is_bound_to_the_session_that_announced_it(
+def test_web_player_is_bound_to_the_session_it_connected_through(
     webserver: WebserverController,
 ) -> None:
     """A guest's web player lands only on its own session, not on every guest sharing the account."""
     guest_a = _create_ws_client(webserver, current_token="token-a", user=_GUEST_USER)
     guest_b = _create_ws_client(webserver, current_token="token-b", user=_GUEST_USER)
 
-    webserver.set_sendspin_player_for_token("token-a", "player-a")
-    webserver.set_sendspin_player_for_token("token-b", "player-b")
+    with (
+        webserver.forwarded_sendspin_connection(
+            _forwarded_ws(_DIALED_FROM_A), lambda client: client.matches_token("token-a")
+        ),
+        webserver.forwarded_sendspin_connection(
+            _forwarded_ws(_DIALED_FROM_B), lambda client: client.matches_token("token-b")
+        ),
+    ):
+        webserver.bind_forwarded_sendspin_player(_DIALED_FROM_A, "player-a")
+        webserver.bind_forwarded_sendspin_player(_DIALED_FROM_B, "player-b")
 
     assert guest_a._sendspin_player_id == "player-a"
     assert guest_b._sendspin_player_id == "player-b"
@@ -58,7 +71,10 @@ def test_web_player_reaches_every_session_sharing_a_token(
     tab_one = _create_ws_client(webserver, current_token="token-a", user=_GUEST_USER)
     tab_two = _create_ws_client(webserver, current_token="token-a", user=_GUEST_USER)
 
-    webserver.set_sendspin_player_for_token("token-a", "player-a")
+    with webserver.forwarded_sendspin_connection(
+        _forwarded_ws(_DIALED_FROM_A), lambda client: client.matches_token("token-a")
+    ):
+        webserver.bind_forwarded_sendspin_player(_DIALED_FROM_A, "player-a")
 
     assert tab_one._sendspin_player_id == "player-a"
     assert tab_two._sendspin_player_id == "player-a"
@@ -70,15 +86,18 @@ def test_unauthenticated_session_is_left_alone(webserver: WebserverController) -
     anonymous._authenticated_user = None
     anonymous._current_token = None
 
-    webserver.set_sendspin_player_for_token("token-a", "player-a")
+    with webserver.forwarded_sendspin_connection(
+        _forwarded_ws(_DIALED_FROM_A), lambda client: client.matches_token("token-a")
+    ):
+        webserver.bind_forwarded_sendspin_player(_DIALED_FROM_A, "player-a")
 
     assert anonymous._sendspin_player_id is None
 
 
-def test_web_player_is_bound_to_the_webrtc_session_that_announced_it(
+def test_web_player_is_bound_to_the_webrtc_session_it_connected_through(
     webserver: WebserverController,
 ) -> None:
-    """A player announced over the WebRTC gateway lands on the session that carries its id."""
+    """A player that connects over a WebRTC session lands on the API channel of that session."""
     gateway = _create_ws_client(
         webserver, current_token="token-a", user=_GUEST_USER, webrtc_session_id="session-a"
     )
@@ -86,13 +105,16 @@ def test_web_player_is_bound_to_the_webrtc_session_that_announced_it(
         webserver, current_token="token-b", user=_GUEST_USER, webrtc_session_id="session-b"
     )
 
-    webserver.set_sendspin_player_for_webrtc_session("session-a", "player-a")
+    with webserver.remote_access._forwarded_sendspin_connection(
+        "session-a", _forwarded_ws(_DIALED_FROM_A)
+    ):
+        webserver.bind_forwarded_sendspin_player(_DIALED_FROM_A, "player-a")
 
     assert gateway._sendspin_player_id == "player-a"
     assert other_gateway._sendspin_player_id is None
 
 
-def test_web_player_is_bound_to_the_ingress_browser_that_announced_it(
+def test_web_player_is_bound_to_the_ingress_browser_it_connected_through(
     webserver: WebserverController,
 ) -> None:
     """Over Ingress the browser's key decides, not the Home Assistant user it signed in as."""
@@ -100,7 +122,11 @@ def test_web_player_is_bound_to_the_ingress_browser_that_announced_it(
     browser_a_again = _create_ws_client(webserver, user=_HA_USER, request=_ingress_request("key-a"))
     browser_b = _create_ws_client(webserver, user=_HA_USER, request=_ingress_request("key-b"))
 
-    webserver.set_sendspin_player_for_ingress_client("ha-user", "key-a", "player-a")
+    with webserver.forwarded_sendspin_connection(
+        _forwarded_ws(_DIALED_FROM_A),
+        lambda client: client.matches_ingress_client("ha-user", "key-a"),
+    ):
+        webserver.bind_forwarded_sendspin_player(_DIALED_FROM_A, "player-a")
 
     assert browser_a._sendspin_player_id == "player-a"
     assert browser_a_again._sendspin_player_id == "player-a"
@@ -110,18 +136,22 @@ def test_web_player_is_bound_to_the_ingress_browser_that_announced_it(
 def test_ingress_client_key_of_another_user_is_not_matched(
     webserver: WebserverController,
 ) -> None:
-    """Another Home Assistant user can not claim a web player by presenting the same key."""
+    """The key of a browser only counts together with the Home Assistant user it signed in as."""
     other_user = _create_ws_client(
         webserver, user=_HA_USER, request=_ingress_request("key-a", ha_user_id="other-user")
     )
 
-    webserver.set_sendspin_player_for_ingress_client("ha-user", "key-a", "player-a")
+    with webserver.forwarded_sendspin_connection(
+        _forwarded_ws(_DIALED_FROM_A),
+        lambda client: client.matches_ingress_client("ha-user", "key-a"),
+    ):
+        webserver.bind_forwarded_sendspin_player(_DIALED_FROM_A, "player-a")
 
     assert other_user._sendspin_player_id is None
 
 
 def test_ingress_client_key_is_ignored_outside_ingress(webserver: WebserverController) -> None:
-    """A connection that did not come through Ingress can not claim a web player by its key."""
+    """A connection that did not come through Ingress is not matched on a browser key."""
     request = make_mocked_request(
         "GET",
         "/ws?ingress_client_key=key-a",
@@ -130,9 +160,68 @@ def test_ingress_client_key_is_ignored_outside_ingress(webserver: WebserverContr
     )
     direct = _create_ws_client(webserver, user=_HA_USER, request=request)
 
-    webserver.set_sendspin_player_for_ingress_client("ha-user", "key-a", "player-a")
+    with webserver.forwarded_sendspin_connection(
+        _forwarded_ws(_DIALED_FROM_A),
+        lambda client: client.matches_ingress_client("ha-user", "key-a"),
+    ):
+        webserver.bind_forwarded_sendspin_player(_DIALED_FROM_A, "player-a")
 
     assert direct._sendspin_player_id is None
+
+
+@pytest.mark.parametrize(
+    "connected_from",
+    [("127.0.0.1", 50009), ("192.168.1.50", _DIALED_FROM_A[1]), None],
+    ids=["other_port", "other_host", "unknown"],
+)
+def test_player_that_did_not_come_over_a_forwarded_connection_is_not_bound(
+    webserver: WebserverController, connected_from: tuple[str, int] | None
+) -> None:
+    """A player is bound only when it came in over a connection the webserver forwards."""
+    session = _create_ws_client(webserver, current_token="token-a", user=_GUEST_USER)
+
+    with webserver.forwarded_sendspin_connection(
+        _forwarded_ws(_DIALED_FROM_A), lambda client: client.matches_token("token-a")
+    ):
+        webserver.bind_forwarded_sendspin_player(connected_from, "player-a")
+
+    assert session._sendspin_player_id is None
+
+
+def test_player_is_not_bound_once_the_forwarded_connection_has_ended(
+    webserver: WebserverController,
+) -> None:
+    """The address of a forwarded connection only counts for as long as that connection lasts."""
+    session = _create_ws_client(webserver, current_token="token-a", user=_GUEST_USER)
+
+    with webserver.forwarded_sendspin_connection(
+        _forwarded_ws(_DIALED_FROM_A), lambda client: client.matches_token("token-a")
+    ):
+        pass
+    webserver.bind_forwarded_sendspin_player(_DIALED_FROM_A, "player-a")
+
+    assert session._sendspin_player_id is None
+
+
+def test_player_is_bound_over_an_ipv6_forwarded_connection(
+    webserver: WebserverController,
+) -> None:
+    """An IPv6 socket address, which holds more than a host and a port, is matched too."""
+    session = _create_ws_client(webserver, current_token="token-a", user=_GUEST_USER)
+    other = _create_ws_client(webserver, current_token="token-b", user=_GUEST_USER)
+
+    with (
+        webserver.forwarded_sendspin_connection(
+            _forwarded_ws(("::1", 50001, 0, 0)), lambda client: client.matches_token("token-a")
+        ),
+        webserver.forwarded_sendspin_connection(
+            _forwarded_ws(("::1", 50002, 0, 0)), lambda client: client.matches_token("token-b")
+        ),
+    ):
+        webserver.bind_forwarded_sendspin_player(("::1", 50001, 0, 0), "player-a")
+
+    assert session._sendspin_player_id == "player-a"
+    assert other._sendspin_player_id is None
 
 
 @pytest.mark.usefixtures("sendspin_server")
@@ -184,6 +273,17 @@ async def test_webrtc_session_gets_no_url_without_a_sendspin_server(
 
     async with asyncio.timeout(1):
         assert await webserver.internal_sendspin_url_for_webrtc_session("session-a") is None
+
+
+def _forwarded_ws(dialed_from: tuple[str | int, ...]) -> ClientWebSocketResponse:
+    """
+    Build the webserver's connection to the Sendspin server for a forwarded player.
+
+    :param dialed_from: The local socket address of that connection.
+    """
+    forwarded_ws = MagicMock()
+    forwarded_ws.get_extra_info.side_effect = {"sockname": dialed_from}.get
+    return cast("ClientWebSocketResponse", forwarded_ws)
 
 
 def _ingress_request(client_key: str, ha_user_id: str = "ha-user") -> web.Request:
