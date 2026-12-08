@@ -221,8 +221,8 @@ async def test_the_group_command_only_removes_group_players(scenario: Scenario) 
 
 
 @pytest.mark.parametrize("module", [sync_group, universal_group])
-def test_the_group_providers_still_offer_the_removal_of_groups(module: object) -> None:
-    """The providers of the groups a user creates keep advertising their removal."""
+def test_the_group_providers_offer_the_removal_of_groups(module: object) -> None:
+    """The providers of the groups a user creates advertise their removal."""
     features: set[ProviderFeature] = module.SUPPORTED_FEATURES  # type: ignore[attr-defined]
 
     assert ProviderFeature.REMOVE_GROUP_PLAYER in features

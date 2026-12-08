@@ -141,14 +141,14 @@ class TestCanGroupWithBasics:
         assert not player_b.available
         assert player_b.player_id not in player_a.can_group_with
 
-    def test_playing_players_with_different_source_excluded(
+    def test_playing_players_with_different_source_offered(
         self, controller: PlayerController
     ) -> None:
         """
-        Test that players playing different sources are NOT excluded (behavior changed).
+        Test that players playing different sources are NOT excluded.
 
-        Note: Previously, players with different active sources were excluded from grouping,
-        but this was removed as it was difficult to track reliably.
+        A different active source is no reason to leave a player out, as it is difficult to
+        track reliably.
         """
         provider = MockProvider(
             "test_provider", instance_id="test", mass=cast("MagicMock", controller.mass)
@@ -166,7 +166,7 @@ class TestCanGroupWithBasics:
         # Trigger state calculation
         _refresh(player_a, player_b)
 
-        # Player with different active source is now ALLOWED (behavior changed)
+        # Player with different active source is ALLOWED
         assert player_b.player_id in player_a.can_group_with
 
 
@@ -283,7 +283,7 @@ class TestCircularDependency:
         """
         Test that synced_to calculation doesn't cause circular dependency.
 
-        Regression test for: synced_to calling group_members causing infinite recursion.
+        A leader that lists itself among its members is synced to nothing, and its member to it.
         """
         provider = MockProvider(
             "test_provider", instance_id="test", mass=cast("MagicMock", controller.mass)
@@ -387,11 +387,11 @@ class TestProviderInstanceIdExpansion:
         assert leader.can_group_with == set()
 
 
-class TestFinalActiveGroupNewModel:
+class TestActiveGroupFromPowerAndSession:
     """
     The active_group derivation respects is_active_session and the powered signal.
 
-    Verifies the post-refactor contract:
+    Verifies the contract:
 
     - A group whose ``powered`` attribute is ``False`` (e.g. user explicitly
       pinned it off via Fake control) never captures its members.
@@ -438,7 +438,7 @@ class TestFinalActiveGroupNewModel:
 
     def test_dormant_group_does_not_capture_members(self, controller: PlayerController) -> None:
         """No power signal, no session → member's active_group is None."""
-        # explicitly "no opinion" on power (matches new default for groups); listed as a
+        # explicitly "no opinion" on power (the default for groups); listed as a
         # configured member, but no active session: is_active_session base default is False
         _group, member = self._group_of(controller, powered=None)
 
