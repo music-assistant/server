@@ -2,7 +2,19 @@
   "config_entries": {
     "feed_url": {
       "label": "RSS Feed URL"
+    },
+    "username": {
+      "label": "Username",
+      "description": "Only needed for a feed that asks for a login."
+    },
+    "password": {
+      "label": "Password",
+      "description": "Only needed for a feed that asks for a login."
     }
+  },
+  "errors": {
+    "login_in_feed_url": "Enter the username and password in their own fields, not in the feed URL.",
+    "username_has_colon": "The username cannot contain a colon."
   },
   "manifest": {
     "description": "Subscribe to and play any podcast via its RSS feed."
