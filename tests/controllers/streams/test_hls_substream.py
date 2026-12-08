@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import logging
 from types import TracebackType
-from typing import Self
+from typing import Any, Self, cast
 from unittest.mock import MagicMock
 
+import aiohttp
 import pytest
+from music_assistant_models.enums import ContentType, MediaType, StreamType
+from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.streamdetails import StreamDetails
 from yarl import URL
 
+from music_assistant.controllers.metadata.radio import RadioArtworkMixin
 from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.streams.radio import RadioStreams
+
+_LOGGER = logging.getLogger(__name__)
 
 MASTER_PLAYLIST = (
     "#EXTM3U\n"
@@ -46,13 +55,18 @@ class _FakeResponse:
         return self._raw_data
 
 
-def _streams_audio(raw_data: bytes, charset: str | None, real_url: str) -> StreamsAudio:
-    """Build a streams audio controller whose HTTP session serves the given playlist."""
+def _serving_mass(raw_data: bytes, charset: str | None, real_url: str) -> MagicMock:
+    """Return a server whose HTTP session serves the given playlist."""
     mass = MagicMock()
     mass.http_session_no_ssl.get = MagicMock(
         return_value=_FakeResponse(raw_data, charset, real_url)
     )
-    return StreamsAudio(mass)
+    return mass
+
+
+def _streams_audio(raw_data: bytes, charset: str | None, real_url: str) -> StreamsAudio:
+    """Build a streams audio controller whose HTTP session serves the given playlist."""
+    return StreamsAudio(_serving_mass(raw_data, charset, real_url))
 
 
 class TestGetHlsSubstream:
@@ -129,3 +143,191 @@ class TestGetHlsSubstream:
         )
         substream = await controller.get_hls_substream("https://radio.example.com/master.m3u8")
         assert substream.path == "https://forwarded.example.com/high.m3u8"
+
+
+def _playlist(durations: list[float], titles: list[str] | None = None) -> str:
+    """Return a media playlist with the given segment durations and titles."""
+    names = titles or [""] * len(durations)
+    entries = "".join(
+        f'#EXTINF:{duration},title="{name}"\nseg.aac\n'
+        for duration, name in zip(durations, names, strict=True)
+    )
+    return f"#EXTM3U\n#EXT-X-TARGETDURATION:{int(max(durations, default=0))}\n{entries}"
+
+
+class TestHlsRadioStart:
+    """An HLS radio stream starts behind live by time, from the real segment durations."""
+
+    @staticmethod
+    async def _start(playlist: str) -> tuple[int, float | None]:
+        radio = RadioStreams(
+            _serving_mass(playlist.encode(), None, "https://radio.example.com/a.m3u8"), _LOGGER
+        )
+        return await radio.get_hls_radio_start("https://radio.example.com/a")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("durations", "segments", "seconds"),
+        [
+            ([4.0] * 20, 6, 24.0),
+            ([6.0] * 20, 4, 24.0),
+            ([10.0] * 20, 3, 30.0),
+            ([16.0] * 20, 3, 48.0),
+            ([2.5] * 20, 10, 25.0),
+            ([10.0, 10.0, 10.0, 2.0, 2.0, 2.0], 5, 26.0),
+        ],
+        ids=["4s", "6s", "10s", "16s", "2.5s", "mixed"],
+    )
+    async def test_start_covers_the_seconds_with_the_real_durations(
+        self, durations: list[float], segments: int, seconds: float
+    ) -> None:
+        """Short segments start further back, and long ones stay at the default of ffmpeg."""
+        assert await self._start(_playlist(durations)) == (segments, seconds)
+
+    @pytest.mark.asyncio
+    async def test_segments_just_under_four_seconds_start_six_back(self) -> None:
+        """ARD stations use 3.98933 s segments, a seventh one would only add delay."""
+        segments, seconds = await self._start(_playlist([3.98933] * 20))
+
+        assert segments == 6
+        assert seconds == pytest.approx(23.93598)
+
+    @pytest.mark.asyncio
+    async def test_a_short_playlist_starts_at_its_first_segment(self) -> None:
+        """The start can't be further back than what the playlist holds."""
+        assert await self._start(_playlist([4.0, 4.0])) == (2, 8.0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "playlist",
+        ["#EXTM3U\n#EXT-X-TARGETDURATION:4\n", _playlist([0.0, 0.0, 0.0, 0.0, 0.0])],
+        ids=["no-segments", "no-durations"],
+    )
+    async def test_a_playlist_without_durations_keeps_the_default_start(
+        self, playlist: str
+    ) -> None:
+        """Without usable durations the start stays where it always was."""
+        assert await self._start(playlist) == (3, None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", [aiohttp.ClientError(), TimeoutError()])
+    async def test_a_failed_request_does_not_stop_the_stream(self, error: Exception) -> None:
+        """The playlist is only a hint, the stream starts without it."""
+        radio = RadioStreams(_serving_mass(b"", None, "https://radio.example.com/a.m3u8"), _LOGGER)
+        http_session: Any = radio.mass.http_session_no_ssl
+        http_session.get = MagicMock(side_effect=error)
+
+        assert await radio.get_hls_radio_start("https://radio.example.com/a") == (
+            3,
+            None,
+        )
+
+
+class _FakeTextResponse(_FakeResponse):
+    """A response that also answers the text of the playlist."""
+
+    async def text(self) -> str:
+        return self._raw_data.decode()
+
+
+class TestHlsRadioTitle:
+    """The title comes from the segment that plays now, not from the newest one."""
+
+    @staticmethod
+    async def _title(playlist: str, data: dict[str, Any]) -> str | None:
+        radio = RadioStreams(MagicMock(), _LOGGER)
+        response = _FakeTextResponse(playlist.encode(), None, "https://a.example")
+        http_session: Any = radio.mass.http_session_no_ssl
+        http_session.get = MagicMock(return_value=response)
+        radio._update_radio_stream_metadata = MagicMock()  # type: ignore[method-assign]
+        details = MagicMock(
+            data={"hls_media_playlist_url": "https://a.example", **data}, stream_title=None
+        )
+        await radio._update_hls_radio_metadata(details, 0)
+        return cast("str | None", details.stream_title)
+
+    @pytest.mark.asyncio
+    async def test_title_matches_how_far_the_stream_started_behind_live(self) -> None:
+        """A stream that started 12 seconds back plays the third newest of 4 second segments."""
+        playlist = _playlist([4.0] * 5, ["A", "B", "C", "D", "E"])
+
+        assert await self._title(playlist, {"hls_start_seconds": 12.0}) == "C"
+
+    @pytest.mark.asyncio
+    async def test_title_follows_a_playlist_that_grew_after_the_start(self) -> None:
+        """A stream that started on 2 segments stays 8 seconds behind, not at the oldest title."""
+        playlist = _playlist([4.0] * 6, ["A", "B", "C", "D", "E", "F"])
+
+        assert await self._title(playlist, {"hls_start_seconds": 8.0}) == "E"
+
+    @pytest.mark.asyncio
+    async def test_title_uses_the_real_durations(self) -> None:
+        """With unequal segments the position counts in seconds, not in segments."""
+        playlist = _playlist([10.0, 10.0, 10.0, 2.0, 2.0, 2.0], ["A", "B", "C", "D", "E", "F"])
+
+        assert await self._title(playlist, {"hls_start_seconds": 26.0}) == "B"
+
+    @pytest.mark.asyncio
+    async def test_a_short_playlist_uses_its_oldest_title(self) -> None:
+        """A start further back than the playlist holds uses what is there."""
+        playlist = _playlist([4.0, 4.0], ["A", "B"])
+
+        assert await self._title(playlist, {"hls_start_seconds": 24.0}) == "A"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("data", [{}, {"hls_start_seconds": None}], ids=["unset", "unknown"])
+    async def test_title_without_a_known_start_is_the_newest(self, data: dict[str, Any]) -> None:
+        """Without a known start the newest title is the only one to go by."""
+        assert await self._title(_playlist([4.0, 4.0], ["A", "B"]), data) == "B"
+
+    @pytest.mark.asyncio
+    async def test_title_and_artist_are_decoded(self) -> None:
+        """Entity-encoded EXTINF fields reach the player metadata decoded."""
+        radio = RadioStreams(MagicMock(), _LOGGER)
+        playlist = '#EXTM3U\n#EXTINF:4,title="I&apos;m Losing You",artist="John Lennon"\nseg.aac\n'
+        response = _FakeTextResponse(playlist.encode(), None, "https://a.example")
+        http_session: Any = radio.mass.http_session_no_ssl
+        http_session.get = MagicMock(return_value=response)
+        update = MagicMock()
+        radio._update_radio_stream_metadata = update  # type: ignore[method-assign]
+        details = MagicMock(data={"hls_media_playlist_url": "https://a.example"}, stream_title=None)
+
+        await radio._update_hls_radio_metadata(details, 0)
+
+        assert details.stream_title == "John Lennon - I'm Losing You"
+        assert update.call_args.kwargs["title"] == "I'm Losing You"
+        assert update.call_args.kwargs["artist"] == "John Lennon"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("artist", "title"),
+        [("Squier, Billy", "Rock Me Tonite"), ("Queen", "Bohemian Rhapsody (Official Video)")],
+    )
+    async def test_a_repeated_title_is_applied_once(self, artist: str, title: str) -> None:
+        """Polls that find the title of the poll before apply it once, also when shown tidied."""
+        radio = RadioStreams(MagicMock(), _LOGGER)
+        mass: Any = radio.mass
+        mass.metadata.normalize_radio_artist_name.side_effect = (
+            RadioArtworkMixin.normalize_radio_artist_name
+        )
+        mass.metadata.get_radio_stream_station_image.return_value = None
+        details = StreamDetails(
+            item_id="radio1",
+            provider="test",
+            audio_format=AudioFormat(content_type=ContentType.AAC),
+            media_type=MediaType.RADIO,
+            stream_type=StreamType.HLS,
+            path="https://a.example/master.m3u8",
+            data={"hls_media_playlist_url": "https://a.example"},
+            queue_id="queue1",
+        )
+
+        for poll_artist, poll_title in [(artist, title)] * 3 + [("Daft Punk", "One More Time")]:
+            playlist = f'#EXTM3U\n#EXTINF:4,title="{poll_title}",artist="{poll_artist}"\nseg.aac\n'
+            mass.http_session_no_ssl.get = MagicMock(
+                return_value=_FakeTextResponse(playlist.encode(), None, "https://a.example")
+            )
+            await radio._update_hls_radio_metadata(details, 0)
+
+        assert mass.player_queues.signal_update.call_count == 2
+        assert mass.call_later.call_count == 2

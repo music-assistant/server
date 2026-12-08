@@ -129,7 +129,7 @@ class SendspinLightBridge(ABC):
 
     def _on_external_stream_start(self, request: ExternalStreamStartRequest) -> None:
         """Handle playback dialing this client."""
-        self.logger.debug("Sendspin stream start request (%s)", request.connection_reason)
+        self.logger.debug("Sendspin stream start request")
 
     def _on_stream_start(self) -> None:  # noqa: B027
         """Handle stream start."""

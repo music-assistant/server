@@ -33,8 +33,9 @@ from music_assistant.constants import (
     CONF_VOLUME_NORMALIZATION_TRACKS,
 )
 from music_assistant.controllers.streams.constants import VOICE_OVER_RAMP
-from music_assistant.helpers.audio import parse_loudnorm
-from music_assistant.helpers.ffmpeg import get_ffmpeg_stream, tls_verify_args
+from music_assistant.helpers.audio import parse_ebur128_metrics
+from music_assistant.helpers.ffmpeg import get_ffmpeg_stream, tls_verify_args, user_agent_args
+from music_assistant.helpers.plugin_engines import resolve_ai_engine_setting
 from music_assistant.helpers.process import check_output
 from music_assistant.helpers.tags import async_parse_tags
 from music_assistant.helpers.tts import (
@@ -59,10 +60,12 @@ from .constants import (
     DEFAULT_TTS_LOUDNESS_BOOST,
     DEFERRED_PLACEHOLDERS,
     FALLBACK_TRACK_SECONDS,
+    LOUDNESS_GATE_LUFS,
     LOUDNESS_MEASURE_TIMEOUT,
     MIN_CLIP_MEDIA_LIFETIME,
     MIN_LOUDNESS_REFERENCE_SECONDS,
     NO_WEATHER_DATA_INSTRUCTION,
+    POST_ANALYSIS_ONSET_LEAD,
     POST_LOAD_TIMEOUT,
     POST_LYRICS_TIMEOUT,
     POST_MIN_HEAD_SECONDS,
@@ -460,8 +463,12 @@ class AIRadioRenderMixin:
             self.logger.warning(
                 "AI Radio clip %s (%s) failed to generate: %s", clip_id, queue_item.name, err
             )
+            # name the engine the setting resolves to (also when it follows the default),
+            # or the configured value when none does
+            selected = self.get_setup_value(CONF_AI_ENGINE)
+            engine = await resolve_ai_engine_setting(self.mass, selected)
             self._record_render_failure(
-                queue_item, f"AI engine '{self.get_setup_value(CONF_AI_ENGINE)}'"
+                queue_item, f"AI engine '{engine.uid if engine else selected}'"
             )
             raise MediaNotFoundError(f"AI Radio clip {clip_id} failed to generate") from err
         if max_chars > 0:
@@ -583,13 +590,15 @@ class AIRadioRenderMixin:
                 "-hide_banner",
                 "-nostats",
                 *tls_verify_args(path, verify_ssl),
+                *user_agent_args(path),
                 "-i",
                 path,
                 # measure behind speechnorm: it is what the gain is applied on top of, and it
                 # levels the clip itself, so the reading has to come from its output or the
-                # gain corrects for a level that no longer reaches it
+                # gain corrects for a level that no longer reaches it. the frame log goes to
+                # the verbose level so only the summary lands in the output
                 "-af",
-                f"{TTS_SPEECHNORM_FILTER},loudnorm=print_format=json",
+                f"{TTS_SPEECHNORM_FILTER},ebur128=framelog=verbose",
                 "-f",
                 "null",
                 "-",
@@ -601,7 +610,10 @@ class AIRadioRenderMixin:
         if returncode != 0:
             self.logger.debug("Could not measure AI Radio clip loudness: ffmpeg failed")
             return None
-        return parse_loudnorm(output)
+        loudness, _, _ = parse_ebur128_metrics(output.decode(errors="replace").splitlines())
+        # silence reads as the gate, which is a clip without a level rather than a level to
+        # correct against
+        return loudness if loudness is not None and loudness > LOUDNESS_GATE_LUFS else None
 
     async def _render_tts_media(
         self,
@@ -700,18 +712,16 @@ class AIRadioRenderMixin:
         if next_item is None or not isinstance(next_item.media_item, Track):
             self._post_skipped(queue_item.name, "no next track in the queue")
             return None
-        # the overlap is only mixed at a flow stream's boundary or between the item streams
-        # of a player that plays gapless; a show requires its boundaries mixed before its
-        # first play start, so its first clip already passes here
+        # the overlap is only mixed at a flow stream's boundary or by a player whose playback
+        # method mixes one track into the next. a group that picks its leader at the play
+        # start is not known yet: a leader that does not mix plays the break whole
         queue = self.mass.player_queues.get(queue_item.queue_id)
+        protocol = self.mass.player_queues.get_playback_protocol(queue_item.queue_id)
         if queue is None or not (
-            queue.flow_mode
-            or self.mass.streams.flow_mode_required(queue.queue_id)
-            or self.mass.streams.boundary_mix_required(queue.queue_id)
-            or self.mass.streams.mixes_item_boundaries(queue.queue_id)
+            queue.flow_mode or protocol is None or protocol.mixes_item_boundaries
         ):
             self._post_skipped(
-                next_item.name, "the player neither plays gapless nor streams in flow mode"
+                next_item.name, "the playback method of the player does not mix tracks"
             )
             return None
         # which copy of the track streams is only known once its stream details are
@@ -766,9 +776,28 @@ class AIRadioRenderMixin:
 
     async def _resolve_vocal_onset(self, queue_item: QueueItem) -> tuple[float | None, str]:
         """Return the second the track's vocal enters, and the reason when there is none."""
-        media_item = cast("Track", queue_item.media_item)
-        if (onset := await self._analysis_vocal_onset(queue_item)) is not None:
-            return onset, ""
+        # asked side by side, so the slower source alone bounds the wait
+        analysis, (lyrics, reason) = await asyncio.gather(
+            self._analysis_vocal_onset(queue_item),
+            self._lyric_vocal_onset(cast("Track", queue_item.media_item)),
+        )
+        self.logger.debug(
+            "AI Radio vocal onset for %s: analysis %s, lyrics %s",
+            queue_item.name,
+            "none" if analysis is None else f"{analysis:.1f}s",
+            "none" if lyrics is None else f"{lyrics:.1f}s",
+        )
+        if lyrics is None:
+            return analysis, "" if analysis is not None else reason
+        # both sources mostly err early: the analysis on a count-in or a burst in the intro,
+        # the lyrics on a credit or ad-lib line. The lyric onset leads, and the analysis
+        # replaces it only when it hears the voice clearly later.
+        if analysis is not None and analysis - lyrics > POST_ANALYSIS_ONSET_LEAD:
+            return analysis, ""
+        return lyrics, ""
+
+    async def _lyric_vocal_onset(self, media_item: Track) -> tuple[float | None, str]:
+        """Return the second the vocal enters per synced lyrics, and the reason when unknown."""
         if (onset := lyric_onset(media_item.metadata.lrc_lyrics)) is not None:
             return onset, ""
         try:

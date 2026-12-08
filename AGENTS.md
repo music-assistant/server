@@ -19,15 +19,25 @@ Flag it in review, and never write it yourself, when a change would:
 - decode protected audio outside what the user's own account is entitled to, or keep the
   decoded result rather than only playing it
 - call a service's API without throttling, or re-fetch what the cache already holds
+- walk a service's catalogue for one user action or background job: requests per album, track
+  or page of an artist's discography or a service listing, so the count grows with the
+  catalogue. Never build what a service has no endpoint for that way (an artist's tracks from
+  all of its albums), and cap catalogue listings (an artist's albums stop at 100 releases per
+  request; a listing loads the service's next page only when the user scrolls past its end,
+  at most 2 pages per request). Paging through the user's own library, through the throttler,
+  is fine
+- bypass a throttler, or keep sending requests while a service has asked us to wait
 - write decoded audio from a streaming provider to disk
 - bypass a subscription tier, regional availability, or a service's stated concurrent-stream
   limit (see `max_concurrent_streams` in `music_assistant/models/music_provider.py`)
 - add downloading, exporting, or archiving of provider audio, however it is framed
 
 Some guards in the codebase exist only for this reason and read as removable if you do not know
-that — the readrate pacing on the stream endpoints, and the filesystem-only restriction on
-background audio analysis. Leave them in place. `DEVELOPMENT.md` carries the same rules for
-provider authors.
+that — the readrate pacing on the stream endpoints, the filesystem-only restriction on
+background audio analysis, and the artist tracks listing that stays empty for a provider without
+an artist tracks endpoint. Leave them in place.
+[Rules for providers that stream](https://contributors.music-assistant.io/providers/streaming-rules/)
+carries the same rules for provider authors.
 
 ## Development Commands
 
@@ -37,9 +47,11 @@ provider authors.
 - `pytest tests/specific_test.py` - Run a specific test file
 - `pre-commit run --all-files` - Run all pre-commit hooks
 - `python -m music_assistant --log-level debug` - Run server locally (localhost:8095)
-- Requires ffmpeg v7.0+ and Python 3.14+ (see `.python-version` for the pinned runtime)
+- Requires ffmpeg v8.0+ and Python 3.14+ (see `.python-version` for the pinned runtime)
 
 Always run `pre-commit run --all-files` after a code change to ensure the new code adheres to the project standards.
+
+When the developer has the [end-to-end test lab](https://github.com/music-assistant/end-to-end-test-lab), its [`docs/pr-gate.md`](https://github.com/music-assistant/end-to-end-test-lab/blob/main/docs/pr-gate.md) maps the changed files to the lab runs a PR needs.
 
 ## Provider Development
 
@@ -75,6 +87,24 @@ Do **not** use Google-style (`Args:`) or bullet-style (`- param:`) docstrings.
 
 ### File structure
 Private methods should be at the bottom of the file, public at the top.
+
+### Naming
+
+Give functions, methods, variables and classes names that say what they do or hold, so a reader does not have to guess.
+
+### README files
+
+The longer explanation of how a controller or a provider works lives in a `README.md` in its folder: its layout, data model, lifecycle and the reasons behind the design, as they are now. It is not a list of methods and not a history of changes.
+
+A change that makes such a README wrong or incomplete updates it in the same PR. A new controller, or a provider whose design needs explaining, comes with one.
+
+## Event loop
+
+The server runs on one event loop, which also feeds audio to the players. Code that holds it for a few hundred milliseconds makes playback stutter, and the loop watchdog logs it.
+
+- A loop over a listing that can grow large (podcast episodes, a library, a long playlist) suspends in every round. An `await` that returns without suspending, such as a cache hit, does not count: add `await asyncio.sleep(0)`. This holds both for an async generator that builds the items and for code that reads all items of one.
+- Read a whole async listing with `collect_cooperatively` from `helpers/util.py`, not with `[x async for x in ...]`.
+- Blocking I/O and heavy CPU work run in a thread (`asyncio.to_thread`), never in a coroutine.
 
 ## Data changes need migrations
 
@@ -118,6 +148,7 @@ The ProviderMapping has this structure:
 
 - A media item itself also has an item_id and provider attribute. For an item that comes straight from the musicprovider itself (so not from the MA library) the provider attribute will be set to the instance_id of that provider.
 - Library items are identified by `item.provider == "library"` where `item.item_id` is the library DB ID
+- `item.provider == "library"` only says the item has a row in the database, not that it is in the user's library: the album and artists of a library track get a row too. Whether an item is in the library is the `in_library` flag on its provider mappings (and a liked item counts as in the library)
 - `provider_domain='library'` **never exists** in provider_mappings — library items don't have mappings to themselves
 - To resolve a provider item to its library equivalent, use: `await mass.music.<mediatype>.get_library_item_by_prov_id(item_id, provider_instance_id_or_domain)`
 - Never assume you can use `mapping.item_id` directly as a library DB ID — always use the resolution method above

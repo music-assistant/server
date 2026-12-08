@@ -195,6 +195,7 @@ class StorytelHelper:
         """Build the standard API headers used for Storytel requests."""
         headers: dict[str, str] = {
             "Accept": "application/json",
+            # TODO: check whether this can use MASS_USER_AGENT
             "User-Agent": "MusicAssistant-Storytel/1.0",
         }
         if self._auth:
@@ -896,7 +897,7 @@ class StorytelHelper:
             raise UnplayableMediaError(f"Failed to fetch stream details: {err}") from err
 
         mass_content_type: ContentType | None = parse_content_type(content_type)
-        content_duration_seconds: int = int(
+        content_duration_seconds: float = int(
             float(stream_headers.get("x-amz-meta-x-durationseconds", 0))
         )
         if content_duration_seconds == 0:

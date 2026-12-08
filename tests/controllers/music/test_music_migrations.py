@@ -25,6 +25,7 @@ from music_assistant.constants import (
     DEFAULT_GENRE_MAPPING,
 )
 from music_assistant.controllers.music import MusicController, migrations
+from music_assistant.controllers.music.constants import DB_SCHEMA_VERSION
 from music_assistant.controllers.music.favorites import PENDING_USER_ID
 from music_assistant.controllers.music.migrations import migrate_database
 from music_assistant.helpers.database import DatabaseConnection
@@ -47,6 +48,78 @@ MEDIA_TABLES = (
     "podcasts",
     "genres",
 )
+
+
+async def test_migration_adds_disc_subtitle_column_to_album_tracks(
+    database: DatabaseConnection,
+) -> None:
+    """A pre-75 database keeps its album track rows and gets an empty disc_subtitle column."""
+    await database.execute(
+        "CREATE TABLE album_tracks (track_id INTEGER, album_id INTEGER, "
+        "disc_number INTEGER, track_number INTEGER)"
+    )
+    await database.execute(
+        "INSERT INTO album_tracks (track_id, album_id, disc_number, track_number) VALUES (1, 2, 3, 4)"
+    )
+    mass = MagicMock()
+
+    # a second run must not fail on the column the first run added
+    for _ in range(2):
+        await migrate_database(
+            mass, database, MagicMock(), prev_version=74, create_tables=AsyncMock()
+        )
+
+    rows = await database.get_rows_from_query("SELECT * FROM album_tracks")
+    assert [dict(row) for row in rows] == [
+        {"track_id": 1, "album_id": 2, "disc_number": 3, "track_number": 4, "disc_subtitle": None}
+    ]
+
+
+async def test_disc_subtitle_migration_resets_multi_disc_file_checksums(
+    database: DatabaseConnection,
+) -> None:
+    """Only file tracks on albums with a second disc are re-read on the next sync."""
+    await database.execute(
+        "CREATE TABLE album_tracks (track_id INTEGER, album_id INTEGER, "
+        "disc_number INTEGER, track_number INTEGER)"
+    )
+    await database.execute(
+        "CREATE TABLE provider_mappings (media_type TEXT, item_id INTEGER, "
+        "provider_domain TEXT, provider_instance TEXT, provider_item_id TEXT, details TEXT)"
+    )
+    # album 1 has two discs, album 2 has one; track 1 is on both albums
+    for track_id, album_id, disc_number in ((1, 1, 1), (2, 1, 2), (1, 2, 1), (3, 2, 1)):
+        await database.execute(
+            "INSERT INTO album_tracks (track_id, album_id, disc_number, track_number) "
+            f"VALUES ({track_id}, {album_id}, {disc_number}, 1)"
+        )
+    mappings = (
+        ("track", 1, "filesystem_local"),
+        ("track", 2, "filesystem_smb"),
+        ("track", 3, "filesystem_local"),
+        ("track", 2, "spotify"),
+        ("album", 1, "filesystem_local"),
+    )
+    for media_type, item_id, domain in mappings:
+        await database.execute(
+            "INSERT INTO provider_mappings (media_type, item_id, provider_domain, "
+            "provider_instance, provider_item_id, details) "
+            f"VALUES ('{media_type}', {item_id}, '{domain}', '{domain}', "
+            f"'{media_type}{item_id}', 'checksum')"
+        )
+    mass = MagicMock()
+    await migrate_database(mass, database, MagicMock(), prev_version=74, create_tables=AsyncMock())
+    rows = await database.get_rows_from_query(
+        "SELECT media_type, item_id, provider_domain, details FROM provider_mappings", limit=0
+    )
+    assert {(r["media_type"], r["item_id"], r["provider_domain"]): r["details"] for r in rows} == {
+        ("track", 1, "filesystem_local"): None,
+        ("track", 2, "filesystem_smb"): None,
+        ("track", 3, "filesystem_local"): "checksum",
+        ("track", 2, "spotify"): "checksum",
+        ("album", 1, "filesystem_local"): "checksum",
+    }
+
 
 # the aliases the schema 69 step adds to the classical genre
 ADDED_CLASSICAL_ALIASES = (
@@ -191,7 +264,6 @@ async def test_migration_rebuilds_playlog_with_stale_unique_constraint(
     await database.commit()
 
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
     await migrate_database(
         mass,
         database,
@@ -256,7 +328,6 @@ async def test_migration_renames_current_playlog_and_keeps_unique_progress_state
     table_sql_before = (await database.get_rows_from_query(table_sql_query))[0]["sql"]
 
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
     await migrate_database(
         mass,
         database,
@@ -298,7 +369,6 @@ async def test_migration_retries_interrupted_playlog_rename(
     await database.commit()
 
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
     await migrate_database(
         mass,
         database,
@@ -329,6 +399,29 @@ async def test_migrate_database_rejects_too_old_schema() -> None:
         )
     # the guard fires before any schema work happens
     create_tables.assert_not_awaited()
+
+
+async def test_migration_keeps_the_cache(mass_minimal: MusicAssistant) -> None:
+    """A library migration leaves the cached data of the music services in place."""
+    await mass_minimal.cache.setup(await mass_minimal.config.get_core_config("cache"))
+    await mass_minimal.cache.set(key="playlist_page", data=["track"], provider="spotify--a")
+    music = MusicController(mass_minimal)
+    mass_minimal.music = music
+    await music._setup_database()
+    await music.database.insert_or_replace(
+        DB_TABLE_SETTINGS, {"key": "version", "value": str(DB_SCHEMA_VERSION - 1), "type": "str"}
+    )
+    await music.database.commit()
+    await music.database.close()
+
+    # setting up the database again triggers the migration
+    await music._setup_database()
+    version = await music.database.get_row(DB_TABLE_SETTINGS, {"key": "version"})
+    await music.database.close()
+
+    assert version is not None
+    assert version["value"] == str(DB_SCHEMA_VERSION)
+    assert await mass_minimal.cache.get(key="playlist_page", provider="spotify--a") == ["track"]
 
 
 async def test_migrate_database_backfills_external_id_lookup(
@@ -375,7 +468,6 @@ async def test_migrate_database_backfills_external_id_lookup(
     await music.database.close()
 
     # setting up the database again triggers the migration
-    mass_minimal.cache.clear = AsyncMock()  # type: ignore[method-assign]
     await music._setup_database()
 
     # the lookup table is backfilled from the external_ids JSON columns
@@ -431,7 +523,6 @@ async def test_migration_repairs_null_smart_fades_centroids(
     await database.commit()
 
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
     await migrate_database(
         mass,
         database,
@@ -463,7 +554,6 @@ async def test_migration_populates_fts_tables(database: DatabaseConnection) -> N
     await database.commit()
 
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
     await migrate_database(
         mass,
         database,
@@ -532,7 +622,6 @@ async def test_migration_rewrites_apple_music_artwork_to_tokens(
     await database.commit()
 
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
     await migrate_database(
         mass,
         database,
@@ -570,7 +659,6 @@ async def test_migration_strips_sound_effect_from_playlists(
     await database.commit()
 
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
     await migrate_database(
         mass,
         database,
@@ -617,7 +705,6 @@ async def test_migration_adds_columns_leapfrogged_by_the_stable_schema_version(
     await database.commit()
 
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
     await migrate_database(
         mass,
         database,
@@ -635,7 +722,6 @@ async def test_migration_adds_is_dynamic_column_to_radios(database: DatabaseConn
     assert "is_dynamic" not in await _table_columns(database, "radios")
 
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
     await migrate_database(
         mass,
         database,
@@ -652,7 +738,6 @@ async def test_migration_adds_access_column_to_playlists(database: DatabaseConne
     assert "access" not in await _table_columns(database, "playlists")
 
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
     for _ in range(2):
         await migrate_database(
             mass,
@@ -681,7 +766,6 @@ async def test_migration_drops_none_provider_mappings(database: DatabaseConnecti
     await database.commit()
 
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
     # a second pass must be a harmless no-op
     for _ in range(2):
         await migrate_database(
@@ -730,7 +814,6 @@ async def test_migration_parks_every_favorite_and_drops_the_column(
     """Favorites wait under the placeholder user; a second pass over the database changes nothing."""
     await _create_pre_61_favorites(database)
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
 
     for _ in range(2):
         await migrate_database(
@@ -760,7 +843,6 @@ async def test_migration_survives_a_favorite_without_a_modification_timestamp(
     await database.execute("INSERT INTO tracks (item_id, favorite) VALUES (1, 1), (2, 0)")
     await database.commit()
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
 
     await migrate_database(mass, database, MagicMock(), prev_version=60, create_tables=AsyncMock())
 
@@ -854,7 +936,6 @@ async def test_migration_drops_playlist_collages_and_system_playlist_artwork(
     collage_file.parent.mkdir()
     collage_file.write_bytes(b"jpg")
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
     mass.cache_path = str(tmp_path)
 
     await migrate_database(mass, database, MagicMock(), prev_version=61, create_tables=AsyncMock())
@@ -898,7 +979,6 @@ async def test_migration_clears_playlist_collages_from_the_playlog(
         )
     await database.commit()
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
     mass.cache_path = str(tmp_path)
 
     await migrate_database(mass, database, MagicMock(), prev_version=61, create_tables=AsyncMock())
@@ -956,7 +1036,6 @@ async def test_migration_drops_images_without_a_path(
         )
     await database.commit()
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
     mass.cache_path = str(tmp_path)
 
     await migrate_database(mass, database, MagicMock(), prev_version=62, create_tables=AsyncMock())
@@ -1059,7 +1138,6 @@ async def test_migration_moves_misplaced_classical_genre_aliases(
         )
     await database.commit()
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
 
     for _ in range(2):
         await migrate_database(
@@ -1097,7 +1175,6 @@ async def test_migration_survives_unparsable_classical_genre_aliases(
     )
     await database.commit()
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
 
     await migrate_database(mass, database, MagicMock(), prev_version=64, create_tables=AsyncMock())
 
@@ -1125,7 +1202,6 @@ async def test_migration_drops_stale_mappings_of_a_clean_classical_genre(
         )
     await database.commit()
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
 
     await migrate_database(mass, database, MagicMock(), prev_version=64, create_tables=AsyncMock())
 
@@ -1231,7 +1307,6 @@ async def test_migration_moves_more_classical_genre_aliases(
         )
     await database.commit()
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
 
     for _ in range(2):
         await migrate_database(
@@ -1274,7 +1349,6 @@ async def test_migration_survives_missing_genres_for_more_classical_aliases(
     await database.execute(f"INSERT INTO {DB_TABLE_GENRES} VALUES (2, 'soundtrack', '', NULL)")
     await database.commit()
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
 
     await migrate_database(mass, database, MagicMock(), prev_version=68, create_tables=AsyncMock())
 
@@ -1307,7 +1381,6 @@ async def test_migration_adds_is_endless_column_to_radios(
     assert "is_endless" not in await _table_columns(database, "radios")
 
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
     for _ in range(2):
         await migrate_database(
             mass,
@@ -1322,6 +1395,28 @@ async def test_migration_adds_is_endless_column_to_radios(
         "SELECT item_id, is_endless FROM radios ORDER BY item_id"
     )
     assert [(row["item_id"], row["is_endless"]) for row in rows] == [(1, 1), (2, 1)]
+
+
+@pytest.mark.parametrize("table_exists", [True, False])
+async def test_migration_adds_podcast_item_id_to_media_progress(
+    database: DatabaseConnection, table_exists: bool
+) -> None:
+    """A pre-74 database gets the column; a missing table or a second run does not fail."""
+    if table_exists:
+        await database.execute(
+            f"CREATE TABLE {DB_TABLE_MEDIA_PROGRESS}([item_id] TEXT NOT NULL, "
+            "[provider] TEXT NOT NULL, [media_type] TEXT NOT NULL)"
+        )
+        await database.commit()
+
+    mass = MagicMock()
+    for _ in range(2):
+        await migrate_database(
+            mass, database, MagicMock(), prev_version=73, create_tables=AsyncMock()
+        )
+
+    columns = await _table_columns(database, DB_TABLE_MEDIA_PROGRESS)
+    assert ("podcast_item_id" in columns) is table_exists
 
 
 async def test_migration_replaces_play_history_indexes(database: DatabaseConnection) -> None:
@@ -1342,7 +1437,6 @@ async def test_migration_replaces_play_history_indexes(database: DatabaseConnect
     await database.commit()
 
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
     for _ in range(2):
         await migrate_database(
             mass,
@@ -1404,7 +1498,6 @@ async def test_migration_drops_the_token_from_audiobookshelf_image_urls(
     await database.commit()
 
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
     for _ in range(2):
         await migrate_database(
             mass, database, MagicMock(), prev_version=67, create_tables=AsyncMock()
@@ -1530,7 +1623,6 @@ async def test_migration_moves_apple_music_station_playlists_to_radios(
     await database.commit()
 
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
     await migrate_database(mass, database, MagicMock(), prev_version=69, create_tables=AsyncMock())
     migrated = await _station_snapshot(database)
     await migrate_database(mass, database, MagicMock(), prev_version=69, create_tables=AsyncMock())
@@ -1566,3 +1658,177 @@ async def test_migration_moves_apple_music_station_playlists_to_radios(
             ("radio", str(radio_id), "library", radio_image),
             ("radio", "ra.111", "apple_music--abc", radio_image),
         ]
+
+
+async def test_migration_drops_remotely_accessible_opensubsonic_images(
+    database: DatabaseConnection,
+) -> None:
+    """
+    A pre-72 database loses the external site images opensubsonic stored for artists and albums.
+
+    Cover art served by the subsonic server, images of other providers and unparsable rows
+    stay, a played item forgets such an image and running the migration twice is harmless.
+    """
+    external = _image("thumb", "https://lastfm.example/a.png", "opensubsonic--a")
+    external["remotely_accessible"] = True
+    cover_art = _image("thumb", "ar-1", "opensubsonic--a")
+    other = _image("thumb", "https://lastfm.example/b.png", "spotify--b")
+    other["remotely_accessible"] = True
+    for table in ("artists", "albums"):
+        await database.execute(f"ALTER TABLE {table} ADD COLUMN metadata json")
+    for table in (DB_TABLE_MEDIA_PROGRESS, DB_TABLE_PLAY_HISTORY):
+        await database.execute(f"CREATE TABLE {table}([id] INTEGER PRIMARY KEY, [image] json)")
+    stored = {
+        ("artists", 1): serialize_to_json({"images": [external, cover_art, other]}),
+        ("artists", 2): 'not json "opensubsonic"',
+        ("albums", 1): serialize_to_json({"images": [external], "description": "x"}),
+        ("albums", 2): serialize_to_json({"images": [cover_art]}),
+    }
+    for (table, item_id), metadata in stored.items():
+        await database.execute(
+            f"INSERT INTO {table} (item_id, metadata) VALUES (:item_id, :metadata)",
+            {"item_id": item_id, "metadata": metadata},
+        )
+    for table in (DB_TABLE_MEDIA_PROGRESS, DB_TABLE_PLAY_HISTORY):
+        for row_id, image in ((1, external), (2, cover_art)):
+            await database.execute(
+                f"INSERT INTO {table} (id, image) VALUES (:id, :image)",
+                {"id": row_id, "image": serialize_to_json(image)},
+            )
+    await database.commit()
+
+    mass = MagicMock()
+    for _ in range(2):
+        await migrate_database(
+            mass, database, MagicMock(), prev_version=71, create_tables=AsyncMock()
+        )
+
+    artists = {
+        row["item_id"]: row["metadata"]
+        for row in await database.get_rows_from_query("SELECT item_id, metadata FROM artists")
+    }
+    assert json.loads(artists[1]) == {"images": [cover_art, other]}
+    assert artists[2] == stored[("artists", 2)]
+    albums = {
+        row["item_id"]: row["metadata"]
+        for row in await database.get_rows_from_query("SELECT item_id, metadata FROM albums")
+    }
+    assert json.loads(albums[1]) == {"images": [], "description": "x"}
+    assert albums[2] == stored[("albums", 2)]
+    for table in (DB_TABLE_MEDIA_PROGRESS, DB_TABLE_PLAY_HISTORY):
+        played = {
+            row["id"]: row["image"]
+            for row in await database.get_rows_from_query(f"SELECT id, image FROM {table}")
+        }
+        assert played[1] is None
+        assert json.loads(played[2]) == cover_art
+
+
+def _provider_config(raw_configs: dict[str, dict[str, Any]]) -> MagicMock:
+    """Return a config controller serving the given raw provider configs."""
+    config = MagicMock()
+    config.get = MagicMock(
+        side_effect=lambda key, default=None: raw_configs if key == "providers" else default
+    )
+    config.get_provider_setup_value = MagicMock(
+        side_effect=lambda instance, key, default=None: (
+            raw_configs[instance].get("setup_data", {}).get(key, default)
+        )
+    )
+    config.get_raw_provider_config_value = MagicMock(
+        side_effect=lambda instance, key, default=None: (
+            raw_configs[instance].get("values", {}).get(key, default)
+        )
+    )
+    return config
+
+
+async def test_migration_stores_the_lossless_format_of_spotify_tracks(
+    database: DatabaseConnection,
+) -> None:
+    """Only the track and album mappings of Spotify on soloist at lossless become FLAC."""
+    await database.execute(
+        "CREATE TABLE provider_mappings (media_type TEXT, item_id INTEGER, "
+        "provider_domain TEXT, provider_instance TEXT, provider_item_id TEXT, audio_format TEXT)"
+    )
+    ogg = serialize_to_json({"content_type": "ogg", "bit_rate": 320})
+    rows = (
+        ("track", "spotify--lossless"),
+        ("album", "spotify--lossless"),
+        ("audiobook", "spotify--lossless"),
+        ("track", "spotify--high"),
+        ("track", "spotify--librespot"),
+        ("track", "filesystem_local--files"),
+    )
+    for item_id, (media_type, instance) in enumerate(rows):
+        await database.insert(
+            DB_TABLE_PROVIDER_MAPPINGS,
+            {
+                "media_type": media_type,
+                "item_id": item_id,
+                "provider_domain": instance.split("--")[0],
+                "provider_instance": instance,
+                "provider_item_id": str(item_id),
+                "audio_format": ogg,
+            },
+        )
+    await database.commit()
+    mass = MagicMock()
+    # the lossless instance leaves the quality at its default
+    mass.config = _provider_config(
+        {
+            "spotify--lossless": {
+                "domain": "spotify",
+                "setup_data": {"playback_backend": "soloist"},
+            },
+            "spotify--high": {
+                "domain": "spotify",
+                "setup_data": {"playback_backend": "soloist"},
+                "values": {"audio_quality": "high"},
+            },
+            "spotify--librespot": {"domain": "spotify", "setup_data": {}},
+            "filesystem_local--files": {
+                "domain": "filesystem_local",
+                "setup_data": {"playback_backend": "soloist"},
+            },
+        }
+    )
+
+    for _ in range(2):
+        await migrate_database(
+            mass, database, MagicMock(), prev_version=75, create_tables=AsyncMock()
+        )
+
+    stored = {
+        (row["media_type"], row["provider_instance"]): json.loads(row["audio_format"])
+        for row in await database.get_rows_from_query(
+            "SELECT media_type, provider_instance, audio_format FROM provider_mappings", limit=0
+        )
+    }
+    flac = {
+        "content_type": "flac",
+        "codec_type": "flac",
+        "sample_rate": 44100,
+        "bit_depth": 16,
+        "channels": 2,
+    }
+    for key in (("track", "spotify--lossless"), ("album", "spotify--lossless")):
+        assert {k: stored[key].get(k) for k in flac} == flac
+    for key in (
+        ("audiobook", "spotify--lossless"),
+        ("track", "spotify--high"),
+        ("track", "spotify--librespot"),
+        ("track", "filesystem_local--files"),
+    ):
+        assert stored[key] == json.loads(ogg)
+
+
+async def test_lossless_spotify_migration_survives_an_unreadable_config(
+    database: DatabaseConnection,
+) -> None:
+    """A setup value that cannot be read leaves the stored formats as they are."""
+    mass = MagicMock()
+    mass.config = _provider_config({"spotify--x": {"domain": "spotify"}})
+    mass.config.get_provider_setup_value.side_effect = MusicAssistantError("decryption failed")
+
+    await migrate_database(mass, database, MagicMock(), prev_version=75, create_tables=AsyncMock())

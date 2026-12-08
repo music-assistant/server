@@ -27,13 +27,14 @@ from music_assistant_models.player import (
 )
 
 from music_assistant.constants import (
-    CONF_ENTRY_FLOW_MODE,
-    CONF_ENTRY_OUTPUT_CODEC_DEFAULT_MP3,
+    MASS_USER_AGENT,
+    PlaybackQuality,
     create_sample_rates_config_entry,
 )
 from music_assistant.helpers.upnp import AVTransport
 from music_assistant.helpers.util import format_ip_for_url
-from music_assistant.models.player import Player, PlayerMedia
+from music_assistant.models.player import PlayerMedia
+from music_assistant.models.player_protocol import PlayerProtocol
 
 from .client import RECONNECT_DELAY, STRING_ENCODING
 from .client.schema.enums import Key, PlayStatus, SourceStatus
@@ -47,35 +48,38 @@ from .const import (
     ACTION_OVERWRITE_PRESET_6,
     CONF_APP_KEY,
     IDLE_POLL_INTERVAL,
+    INPUT_SOURCES,
     PLAYBACK_POLL_INTERVAL,
     PLAYER_ID_PREFIX,
     PRESET_IDS,
+    SKIP_SETTLE_TIME,
     SOURCE_INVALID,
     SOURCE_STANDBY,
     UPNP_CONTROL_ENDPOINT,
     UPNP_PORT,
-    UPNP_USER_AGENT,
     PlayerOptionKeys,
 )
-from .helpers import extract_preset_id, source_id
+from .helpers import extract_preset_id, extract_skip_error, source_id
 
 if TYPE_CHECKING:
+    from music_assistant.models.player import Player
+
     from .client import SoundtouchDevice
     from .provider import BoseSoundTouchProvider
 
 
-class BoseSoundTouchPlayer(Player):
+class BoseSoundTouchPlayer(PlayerProtocol):
     """Bose SoundTouch player in Music Assistant."""
 
     def __init__(
         self,
         provider: BoseSoundTouchProvider,
-        player_id: str,
+        protocol_id: str,
         client: SoundtouchDevice,
         info: Info,
     ) -> None:
         """Initialize the Player."""
-        super().__init__(provider, player_id)
+        super().__init__(provider, protocol_id)
         self._client = client
         self._device_id = info.device_id
         # Native announcements require a Bose developer app key; when configured the
@@ -87,9 +91,10 @@ class BoseSoundTouchPlayer(Player):
         self._listener_task: asyncio.Task[None] | None = None
 
         self._supported_player_options: set[PlayerOptionKeys] = set()
+        self._skip_forwarded_at = 0.0
 
     async def setup(self, info: Info) -> None:
-        """Fetch initial state and start listening for device updates."""
+        """Fetch the initial state of the speaker."""
         self.set_static_attributes(info)
 
         # initial refresh no lock needed
@@ -108,6 +113,8 @@ class BoseSoundTouchPlayer(Player):
 
         self.update_state()
 
+    async def on_attach(self, player: Player) -> None:
+        """Listen to the updates the speaker pushes while the protocol is attached."""
         self._listener_task = self.mass.create_task(self._listen())
 
     def set_static_attributes(self, info: Info) -> None:
@@ -165,14 +172,14 @@ class BoseSoundTouchPlayer(Player):
         )
         self.update_state()
 
-    async def on_unload(self) -> None:
-        """Handle logic when the player is unloaded from the Player controller."""
+    async def on_detach(self) -> None:
+        """Handle logic when the protocol is detached from its player."""
         if self._listener_task:
             self._listener_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._listener_task
             self._listener_task = None
-        await super().on_unload()
+        await super().on_detach()
 
     # --- Player commands ---
 
@@ -214,16 +221,27 @@ class BoseSoundTouchPlayer(Player):
     async def play_media(self, media: PlayerMedia) -> None:
         """Play media."""
         async with self._update_lock:
-            media.uri = await self.provider.mass.streams.resolve_stream_url(self.player_id, media)
+            media.uri = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
             # clear any pending AVT state to avoid wedging on rapid play_media
             self.logger.debug("Starting to play %s.", media.title)
             await self.avt.stop()
             await self.avt.set_url(media)
             await self.avt.play()
+            self._attr_current_media = media
+            self._attr_elapsed_time = 0
+            self._attr_elapsed_time_last_updated = time.time()
             self._attr_poll_interval = PLAYBACK_POLL_INTERVAL
+        self.update_state()
 
     async def stop(self) -> None:
         """Stop command."""
+        if self._attr_active_source == self.protocol_id:
+            # the STOP key leaves the speaker in PAUSE_STATE on the old stream url; a UPnP
+            # Stop ends the stream, after which the speaker reports INVALID_SOURCE (idle)
+            await self.avt.stop()
+            self._attr_playback_state = PlaybackState.IDLE
+            self.update_state()
+            return
         await self._client.press_key(Key.STOP)
 
     async def pause(self) -> None:
@@ -279,7 +297,7 @@ class BoseSoundTouchPlayer(Player):
         def get_zone(player_ids: list[str]) -> Zone:
             members: list[ZoneMember] = []
             for player_id in player_ids:
-                player = self.mass.players.get_player(player_id)
+                player = self.provider.get_protocol(player_id)
                 if isinstance(player, BoseSoundTouchPlayer) and (ip_address := player.ip_address):
                     members.append(ZoneMember(ip=ip_address, mac=player.device_id))
             return Zone(
@@ -321,12 +339,18 @@ class BoseSoundTouchPlayer(Player):
         return self._client.session_config.ip
 
     @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality level to use when the user picked none."""
+        # by far the most consistent results with mp3. flac is flakier.
+        return PlaybackQuality.COMPRESSED
+
+    @property
     def avt(self) -> AVTransport:
         """UPnP AVTransport of the speaker."""
         return AVTransport(
             client=self.mass.http_session,
             ctrl_url=f"http://{format_ip_for_url(self.ip_address)}:{UPNP_PORT}/{UPNP_CONTROL_ENDPOINT}",
-            user_agent=UPNP_USER_AGENT,
+            user_agent=MASS_USER_AGENT,
             encoding=STRING_ENCODING,
         )
 
@@ -337,16 +361,13 @@ class BoseSoundTouchPlayer(Player):
         self.logger.debug("Address updated to %s for player %s", ip_address, self.name)
         self._client.session_config.ip = ip_address
         self._attr_device_info.add_identifier(IdentifierType.IP_ADDRESS, ip_address)
-        self.mass.players.trigger_player_update(self.player_id)
+        self.update_state()
 
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Get config entries."""
         base_entries = await super().get_config_entries()
 
         default_entries = [
-            # by far the most consistent results with mp3. flac is flakier.
-            CONF_ENTRY_OUTPUT_CODEC_DEFAULT_MP3,
-            CONF_ENTRY_FLOW_MODE,
             create_sample_rates_config_entry(max_sample_rate=192000, max_bit_depth=24),
         ]
 
@@ -433,6 +454,9 @@ class BoseSoundTouchPlayer(Player):
 
     async def _handle_update_message(self, message: str) -> None:
         """Handle a single websocket notification message."""
+        if (skip_key := extract_skip_error(message)) is not None:
+            await self._handle_remote_skip(skip_key)
+            return
         # a physical preset button press maps to the configured Music Assistant media;
         # the bulk "presetsUpdated" notification (which lists all presets) is not a press
         if (
@@ -472,15 +496,32 @@ class BoseSoundTouchPlayer(Player):
             )
             return
         self.logger.info("Preset %s pressed on %s, playing %s", preset_id, self.name, media_id)
-        player_id = self.player_id if self.synced_to is None else self.synced_to
+        if (player := self.player) is None:
+            return
+        queue_id = player.synced_to or player.player_id
         try:
-            await self.mass.player_queues.play_media(queue_id=player_id, media=media_id)
+            await self.mass.player_queues.play_media(queue_id=queue_id, media=media_id)
         except MediaNotFoundError:
             self.logger.error(
                 "Unable to play media for preset %s, as the media does not exist.", preset_id
             )
         except MusicAssistantError:
             self.logger.exception("Unable to play media for preset %s", preset_id)
+
+    async def _handle_remote_skip(self, skip_key: Key) -> None:
+        """Forward a NEXT/PREV press on the speaker's remote to the player in Music Assistant."""
+        if self._attr_active_source != self.protocol_id or (player := self.player) is None:
+            # a native source is playing; its own skip failure is not ours to handle
+            return
+        self.logger.debug("Remote %s pressed on %s, forwarding it", skip_key, self.name)
+        self._skip_forwarded_at = time.monotonic()
+        try:
+            if skip_key == Key.NEXT_TRACK:
+                await self.mass.players.cmd_next_track(player.player_id)
+            else:
+                await self.mass.players.cmd_previous_track(player.player_id)
+        except MusicAssistantError as err:
+            self.logger.warning("Unable to forward remote %s on %s: %s", skip_key, self.name, err)
 
     async def _refresh_volume(self) -> None:
         """Refresh volume state from the speaker."""
@@ -575,6 +616,7 @@ class BoseSoundTouchPlayer(Player):
                         id=source_id(source.source, source.source_account),
                         name=source.source_name,
                         passive=False,
+                        is_input=source.source in INPUT_SOURCES,
                         can_play_pause=True,
                         can_seek=False,
                         can_next_previous=True,
@@ -585,7 +627,7 @@ class BoseSoundTouchPlayer(Player):
         """Refresh multiroom zone (group) membership from the speaker."""
         zone = await self._client.get_zone()
         if zone.leader and zone.leader.mac == self._device_id and zone.members:
-            members = [self.player_id]
+            members = [self.protocol_id]
             members.extend(
                 f"{PLAYER_ID_PREFIX}{member_id}"
                 for member_id in [x.mac for x in zone.members]
@@ -600,6 +642,13 @@ class BoseSoundTouchPlayer(Player):
         source = (
             now_playing.content_item.source if now_playing.content_item is not None else None
         ) or now_playing.source
+        if (
+            source == SOURCE_INVALID
+            and time.monotonic() - self._skip_forwarded_at < SKIP_SETTLE_TIME
+        ):
+            # a failed skip on the remote drops the speaker's source while the queue
+            # already starts the next track: not a stop
+            return
         self._attr_powered = source != SOURCE_STANDBY
         if not self._attr_powered:
             self._attr_playback_state = PlaybackState.IDLE
@@ -618,7 +667,7 @@ class BoseSoundTouchPlayer(Player):
             self._attr_elapsed_time = float(now_playing.time_information.position)
             self._attr_elapsed_time_last_updated = time.time()
 
-        active_queue = self.mass.player_queues.get(self.player_id)
+        active_queue = self.mass.player_queues.get(self.player.player_id) if self.player else None
         if (
             active_queue
             and active_queue.current_item
@@ -627,7 +676,7 @@ class BoseSoundTouchPlayer(Player):
         ):
             # Music Assistant is the active source; audio is rendered via the linked
             # protocol and Music Assistant owns the metadata, so don't override it here.
-            self._attr_active_source = self.player_id
+            self._attr_active_source = self.protocol_id
             # resuming a paused UPnP stream plays a few seconds and then stalls,
             # so let Music Assistant stop and restart the stream at the position instead
             self._attr_supported_features.discard(PlayerFeature.PAUSE)

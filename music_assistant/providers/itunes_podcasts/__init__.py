@@ -22,7 +22,7 @@ from music_assistant_models.enums import (
     StreamType,
     TaskScheduleType,
 )
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
 from music_assistant_models.media_items import (
     AudioFormat,
     BrowseFolder,
@@ -249,7 +249,7 @@ class ITunesPodcastsProvider(MusicProvider):
         self, prov_episode_id: str
     ) -> tuple[str | None, list[MediaItemTranscriptCue] | None]:
         """Get the transcript for a podcast episode."""
-        podcast_id, guid_or_stream_url = prov_episode_id.split(" ")
+        podcast_id, guid_or_stream_url = prov_episode_id.split(" ", 1)
         podcast = await self._cache_get_podcast(podcast_id)
         return await get_episode_transcript(
             mass=self.mass,
@@ -257,6 +257,148 @@ class ITunesPodcastsProvider(MusicProvider):
             transcripts=find_episode_transcripts(
                 parsed_feed=podcast, guid_or_stream_url=guid_or_stream_url
             ),
+        )
+
+    async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
+        """
+        Get library podcasts.
+
+        We use get_library_podcasts to sync all feeds which have been added to the MA library
+        by the user via the search function. The provider itself does not offer a real library.
+
+        The item_id corresponds to the feed_url.
+        """
+        podcasts = await self.mass.music.podcasts.get_library_items_by_prov_id(
+            provider_instance=self.instance_id
+        )
+        for podcast in podcasts:
+            our_provider_mapping: ProviderMapping | None = None
+            for provider_mapping in podcast.provider_mappings:
+                if provider_mapping.provider_instance == self.instance_id:
+                    our_provider_mapping = provider_mapping
+                    break
+            if our_provider_mapping is None:
+                # We should never end up here.
+                self.logger.error("Podcast %s lacks a provider mapping.", podcast.name)
+                continue
+            feed_url = our_provider_mapping.item_id
+            parsed_podcast: dict[str, Any] | None = None
+            try:
+                parsed_podcast = await refresh_cached_podcast(
+                    mass=self.mass,
+                    provider_instance_id=self.instance_id,
+                    feed_url=feed_url,
+                    max_episodes=self.max_episodes,
+                    cache_expiration=self._get_cache_expiration(),
+                )
+                self.logger.debug("Synced podcast %s.", podcast.name)
+            except MediaNotFoundError, ProviderUnavailableError:
+                # If we are not able to refresh the podcast, we must prevent the sync
+                # from deleting the podcast from the library - that is both a breaking change
+                # (pre March 2026) and certainly not desired just because of some downtime.
+                self.logger.warning("Was unable to sync podcast %s (%s).", podcast.name, feed_url)
+                podcast.item_id = feed_url
+                podcast.provider_mappings = {our_provider_mapping}
+                yield podcast
+                continue
+
+            synced_podcast = parse_podcast(
+                feed_url=feed_url,
+                parsed_feed=parsed_podcast,
+                instance_id=self.instance_id,
+                domain=self.domain,
+            )
+            self._set_mapping_details(synced_podcast, our_provider_mapping.details)
+            yield synced_podcast
+
+    async def get_podcast(self, prov_podcast_id: str) -> Podcast:
+        """Get podcast."""
+        parsed = await self._cache_get_podcast(prov_podcast_id)
+
+        podcast = parse_podcast(
+            feed_url=prov_podcast_id,
+            parsed_feed=parsed,
+            instance_id=self.instance_id,
+            domain=self.domain,
+        )
+        # keep the stored iTunes id and genres, a refresh replaces the library mappings
+        library_item = await self.mass.music.podcasts.get_library_item_by_prov_id(
+            prov_podcast_id, self.instance_id
+        )
+        if library_item is None:
+            # adding a search result to the library fetches it again
+            self._set_mapping_details(podcast, self._search_result_details.get(prov_podcast_id))
+            return podcast
+        for mapping in library_item.provider_mappings:
+            if mapping.provider_instance == self.instance_id:
+                self._set_mapping_details(podcast, mapping.details)
+        return podcast
+
+    async def get_podcast_episodes(self, prov_podcast_id: str) -> AsyncGenerator[PodcastEpisode]:
+        """Get podcast episodes."""
+        podcast = await self._cache_get_podcast(prov_podcast_id)
+        podcast_cover = podcast.get("cover_url")
+        episodes = podcast.get("episodes", [])
+        positions = get_episode_positions(episodes)
+        for position, episode in zip(positions, episodes, strict=True):
+            if mass_episode := parse_podcast_episode(
+                episode=episode,
+                prov_podcast_id=prov_podcast_id,
+                position=position,
+                podcast_cover=podcast_cover,
+                podcast_name=podcast.get("title"),
+                domain=self.domain,
+                instance_id=self.instance_id,
+            ):
+                yield mass_episode
+
+    async def get_podcast_episode(self, prov_episode_id: str) -> PodcastEpisode:
+        """Get single podcast episode."""
+        podcast_id, guid_or_stream_url = prov_episode_id.split(" ", 1)
+        podcast = await self._cache_get_podcast(podcast_id)
+        podcast_cover = podcast.get("cover_url")
+        episodes = podcast.get("episodes", [])
+        positions = get_episode_positions(episodes)
+        for position, episode in zip(positions, episodes, strict=True):
+            mass_episode = parse_podcast_episode(
+                episode=episode,
+                prov_podcast_id=podcast_id,
+                position=position,
+                podcast_cover=podcast_cover,
+                podcast_name=podcast.get("title"),
+                domain=self.domain,
+                instance_id=self.instance_id,
+            )
+            if mass_episode is None:
+                continue
+            _, _guid_or_stream_url = mass_episode.item_id.split(" ", 1)
+            # this is enough, as internal
+            if guid_or_stream_url == _guid_or_stream_url:
+                await enrich_episode_chapters(
+                    session=self.mass.http_session,
+                    chapters_json_url=episode.get("chapters_json_url"),
+                    mass_episode=mass_episode,
+                )
+                return mass_episode
+        raise MediaNotFoundError("Episode not found")
+
+    async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
+        """Get streamdetails for item."""
+        podcast_id, guid_or_stream_url = item_id.split(" ", 1)
+        stream_url = await self._get_episode_stream_url(podcast_id, guid_or_stream_url)
+        if stream_url is None:
+            raise MediaNotFoundError
+        return StreamDetails(
+            provider=self.instance_id,
+            item_id=item_id,
+            audio_format=AudioFormat(
+                content_type=ContentType.try_parse(stream_url),
+            ),
+            media_type=MediaType.PODCAST_EPISODE,
+            stream_type=StreamType.HTTP,
+            path=stream_url,
+            can_seek=True,
+            allow_seek=True,
         )
 
     @use_cache(3600 * 24 * 7)  # Cache for 7 days
@@ -333,152 +475,10 @@ class ITunesPodcastsProvider(MusicProvider):
             podcast_list.append(podcast)
         return podcast_list
 
-    async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
-        """
-        Get library podcasts.
-
-        We use get_library_podcasts to sync all feeds which have been added to the MA library
-        by the user via the search function. The provider itself does not offer a real library.
-
-        The item_id corresponds to the feed_url.
-        """
-        podcasts = await self.mass.music.podcasts.get_library_items_by_prov_id(
-            provider_instance=self.instance_id
-        )
-        for podcast in podcasts:
-            our_provider_mapping: ProviderMapping | None = None
-            for provider_mapping in podcast.provider_mappings:
-                if provider_mapping.provider_instance == self.instance_id:
-                    our_provider_mapping = provider_mapping
-                    break
-            if our_provider_mapping is None:
-                # We should never end up here.
-                self.logger.error("Podcast %s lacks a provider mapping.", podcast.name)
-                continue
-            feed_url = our_provider_mapping.item_id
-            parsed_podcast: dict[str, Any] | None = None
-            try:
-                parsed_podcast = await refresh_cached_podcast(
-                    mass=self.mass,
-                    provider_instance_id=self.instance_id,
-                    feed_url=feed_url,
-                    max_episodes=self.max_episodes,
-                    cache_expiration=self._get_cache_expiration(),
-                )
-                self.logger.debug("Synced podcast %s.", podcast.name)
-            except MediaNotFoundError:
-                # If we are not able to refresh the podcast, we must prevent the sync
-                # from deleting the podcast from the library - that is both a breaking change
-                # (pre March 2026) and certainly not desired just because of some downtime.
-                self.logger.warning("Was unable to sync podcast %s (%s).", podcast.name, feed_url)
-                podcast.item_id = feed_url
-                podcast.provider_mappings = {our_provider_mapping}
-                yield podcast
-                continue
-
-            synced_podcast = parse_podcast(
-                feed_url=feed_url,
-                parsed_feed=parsed_podcast,
-                instance_id=self.instance_id,
-                domain=self.domain,
-            )
-            self._set_mapping_details(synced_podcast, our_provider_mapping.details)
-            yield synced_podcast
-
-    async def get_podcast(self, prov_podcast_id: str) -> Podcast:
-        """Get podcast."""
-        parsed = await self._cache_get_podcast(prov_podcast_id)
-
-        podcast = parse_podcast(
-            feed_url=prov_podcast_id,
-            parsed_feed=parsed,
-            instance_id=self.instance_id,
-            domain=self.domain,
-        )
-        # keep the stored iTunes id and genres, a refresh replaces the library mappings
-        library_item = await self.mass.music.podcasts.get_library_item_by_prov_id(
-            prov_podcast_id, self.instance_id
-        )
-        if library_item is None:
-            # adding a search result to the library fetches it again
-            self._set_mapping_details(podcast, self._search_result_details.get(prov_podcast_id))
-            return podcast
-        for mapping in library_item.provider_mappings:
-            if mapping.provider_instance == self.instance_id:
-                self._set_mapping_details(podcast, mapping.details)
-        return podcast
-
-    async def get_podcast_episodes(self, prov_podcast_id: str) -> AsyncGenerator[PodcastEpisode]:
-        """Get podcast episodes."""
-        podcast = await self._cache_get_podcast(prov_podcast_id)
-        podcast_cover = podcast.get("cover_url")
-        episodes = podcast.get("episodes", [])
-        positions = get_episode_positions(episodes)
-        for position, episode in zip(positions, episodes, strict=True):
-            if mass_episode := parse_podcast_episode(
-                episode=episode,
-                prov_podcast_id=prov_podcast_id,
-                position=position,
-                podcast_cover=podcast_cover,
-                podcast_name=podcast.get("title"),
-                domain=self.domain,
-                instance_id=self.instance_id,
-            ):
-                yield mass_episode
-
-    async def get_podcast_episode(self, prov_episode_id: str) -> PodcastEpisode:
-        """Get single podcast episode."""
-        podcast_id, guid_or_stream_url = prov_episode_id.split(" ")
-        podcast = await self._cache_get_podcast(podcast_id)
-        podcast_cover = podcast.get("cover_url")
-        episodes = podcast.get("episodes", [])
-        positions = get_episode_positions(episodes)
-        for position, episode in zip(positions, episodes, strict=True):
-            mass_episode = parse_podcast_episode(
-                episode=episode,
-                prov_podcast_id=podcast_id,
-                position=position,
-                podcast_cover=podcast_cover,
-                podcast_name=podcast.get("title"),
-                domain=self.domain,
-                instance_id=self.instance_id,
-            )
-            if mass_episode is None:
-                continue
-            _, _guid_or_stream_url = mass_episode.item_id.split(" ")
-            # this is enough, as internal
-            if guid_or_stream_url == _guid_or_stream_url:
-                await enrich_episode_chapters(
-                    session=self.mass.http_session,
-                    chapters_json_url=episode.get("chapters_json_url"),
-                    mass_episode=mass_episode,
-                )
-                return mass_episode
-        raise MediaNotFoundError("Episode not found")
-
     async def _get_episode_stream_url(self, podcast_id: str, guid_or_stream_url: str) -> str | None:
         parsed_podcast = await self._cache_get_podcast(podcast_id)
         return find_episode_stream_url(
             parsed_feed=parsed_podcast, guid_or_stream_url=guid_or_stream_url
-        )
-
-    async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
-        """Get streamdetails for item."""
-        podcast_id, guid_or_stream_url = item_id.split(" ")
-        stream_url = await self._get_episode_stream_url(podcast_id, guid_or_stream_url)
-        if stream_url is None:
-            raise MediaNotFoundError
-        return StreamDetails(
-            provider=self.instance_id,
-            item_id=item_id,
-            audio_format=AudioFormat(
-                content_type=ContentType.try_parse(stream_url),
-            ),
-            media_type=MediaType.PODCAST_EPISODE,
-            stream_type=StreamType.HTTP,
-            path=stream_url,
-            can_seek=True,
-            allow_seek=True,
         )
 
     async def _cache_get_podcast(self, prov_podcast_id: str) -> dict[str, Any]:

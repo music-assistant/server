@@ -7,13 +7,16 @@ import inspect
 import time
 from collections.abc import Coroutine
 from datetime import UTC, datetime, timedelta
+from types import MethodType
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 from async_upnp_client.profiles.dlna import TransportState
 from music_assistant_models.enums import PlaybackState, PlayerFeature
 
+from music_assistant.mass import MusicAssistant
+from music_assistant.models.player import PlayerMedia
 from music_assistant.providers.dlna.player import DLNAPlayer
 from tests.common import MockProvider
 
@@ -127,6 +130,423 @@ async def test_position_from_before_a_resume_is_not_extrapolated() -> None:
     assert player.elapsed_time_last_updated >= resumed_at
 
 
+class _Clock:
+    """Stand-in for the time module that the test moves forward by hand."""
+
+    def __init__(self, now: float) -> None:
+        self.now = now
+
+    def time(self) -> float:
+        return self.now
+
+
+def _mock_clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    """
+    Replace the clock of the player and of its base class by one moved forward by hand.
+
+    :param monkeypatch: The pytest monkeypatch fixture.
+    """
+    clock = _Clock(REPORTED_AT.timestamp() + 600)
+    monkeypatch.setattr("music_assistant.providers.dlna.player.time", clock)
+    monkeypatch.setattr("music_assistant.models.player_protocol.time", clock)
+    return clock
+
+
+def _stamp(clock: _Clock) -> datetime:
+    """
+    Return the current time of the mocked clock as a device position timestamp.
+
+    :param clock: The mocked clock.
+    """
+    return datetime.fromtimestamp(clock.now, UTC)
+
+
+async def _start(
+    monkeypatch: pytest.MonkeyPatch, media_position: float | None
+) -> tuple[DLNAPlayer, MagicMock, _Clock]:
+    """
+    Start playback on a mocked clock the way play_media does, and return the player.
+
+    :param monkeypatch: The pytest monkeypatch fixture.
+    :param media_position: The position the device reports.
+    """
+    clock = _mock_clock(monkeypatch)
+    device = _mock_device(
+        transport_state=TransportState.STOPPED,
+        media_position=media_position,
+        media_position_updated_at=REPORTED_AT,
+        async_update=AsyncMock(),
+    )
+    player = _player(device)
+    await player.set_dynamic_attributes()
+    # what play_media assumes until the device reports otherwise
+    player._attr_playback_state = PlaybackState.PLAYING
+    player._attr_elapsed_time = 0
+    player._attr_elapsed_time_last_updated = clock.now
+    device.transport_state = TransportState.PLAYING
+    if media_position is not None:
+        device.media_position_updated_at = _stamp(clock)
+    await player.set_dynamic_attributes()
+    return player, device, clock
+
+
+async def _set_state(player: DLNAPlayer, device: MagicMock, state: TransportState) -> None:
+    """
+    Let the device report a new transport state, which polls it first like the event does.
+
+    :param player: The player of the device.
+    :param device: The mocked device.
+    :param state: The transport state the device reports.
+    """
+    device.transport_state = state
+    await player.poll()
+    await player.set_dynamic_attributes()
+
+
+async def _send_avtransport_event(player: DLNAPlayer, name: str, value: Any) -> None:
+    """
+    Let the device send an AVTransport event with one state variable, and wait for its handling.
+
+    :param player: The player of the device.
+    :param name: The name of the state variable.
+    :param value: The value of the state variable.
+    """
+    tasks: list[Coroutine[Any, Any, Any]] = []
+    player.mass.create_task = lambda target, **_kwargs: tasks.append(target)  # type: ignore[assignment]
+    service = MagicMock()
+    service.service_id = "urn:upnp-org:serviceId:AVTransport"
+    state_variable = MagicMock()
+    state_variable.name = name
+    state_variable.value = value
+    player._handle_event(service, [state_variable])
+    for task in tasks:
+        await task
+
+
+@pytest.mark.parametrize("media_position", [0, None])
+async def test_resume_continues_on_a_device_that_does_not_advance_its_position(
+    monkeypatch: pytest.MonkeyPatch, media_position: int | None
+) -> None:
+    """
+    A resume continues from the pause on a device whose position does not move.
+
+    Some LinkPlay devices report 00:00:00 for as long as they play, others no position at
+    all, so what the device reports after a resume is no better than before the pause.
+    """
+    player, device, clock = await _start(monkeypatch, media_position)
+    clock.now += 12
+    await _set_state(player, device, TransportState.PAUSED_PLAYBACK)
+    clock.now += 90
+    await _set_state(player, device, TransportState.PLAYING)
+
+    assert player.elapsed_time == 12.0
+    assert player.elapsed_time_last_updated == clock.now
+
+    clock.now += 16
+    await _set_state(player, device, TransportState.PAUSED_PLAYBACK)
+    clock.now += 30
+    await _set_state(player, device, TransportState.PLAYING)
+    clock.now += 2
+
+    assert player.corrected_elapsed_time == 30.0
+
+
+async def test_placeholder_position_restamped_during_the_pause_is_ignored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An event that repeats 00:00:00 during the pause re-stamps it, which changes nothing."""
+    player, device, clock = await _start(monkeypatch, 0)
+    clock.now += 12
+    await _set_state(player, device, TransportState.PAUSED_PLAYBACK)
+    clock.now += 40
+    device.media_position_updated_at = _stamp(clock)
+    await player.set_dynamic_attributes()
+    clock.now += 50
+    await _set_state(player, device, TransportState.PLAYING)
+
+    assert player.elapsed_time == 12.0
+    assert player.elapsed_time_last_updated == clock.now
+
+
+async def test_normal_device_that_reports_late_after_play_media_is_followed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A device that was slow to start is not taken to be stuck at its first position."""
+    player, device, clock = await _start(monkeypatch, None)
+    clock.now += 9
+    device.media_position = 1
+    device.media_position_updated_at = _stamp(clock)
+    await _set_state(player, device, TransportState.PLAYING)
+
+    assert player.corrected_elapsed_time == 1.0
+
+    clock.now += 10
+    device.volume_level = 0.3
+    await player.set_dynamic_attributes()
+
+    assert player.corrected_elapsed_time == 11.0
+
+
+@pytest.mark.parametrize("media_position", [0, None])
+async def test_stop_starts_the_position_over(
+    monkeypatch: pytest.MonkeyPatch, media_position: int | None
+) -> None:
+    """Playback that starts over after a stop starts from 0, or the device's position, again."""
+    player, device, clock = await _start(monkeypatch, media_position)
+    clock.now += 12
+    await _set_state(player, device, TransportState.PAUSED_PLAYBACK)
+    await _set_state(player, device, TransportState.STOPPED)
+    clock.now += 5
+    await _set_state(player, device, TransportState.PLAYING)
+
+    assert player.elapsed_time == 0.0
+    assert player.elapsed_time_last_updated == clock.now
+
+
+async def test_next_track_starts_at_0_on_a_device_that_reports_no_position(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A track the device moves on to by itself starts at 0, not where the last one was."""
+    player, device, clock = await _start(monkeypatch, None)
+    clock.now += 60
+    device.current_track_uri = "http://192.168.1.10/next.mp3"
+    await player.set_dynamic_attributes()
+
+    assert player.elapsed_time == 0.0
+    assert player.elapsed_time_last_updated == clock.now
+
+
+async def test_next_track_starts_at_0_when_the_zero_position_keeps_its_timestamp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fixed 00:00:00 with an unchanged timestamp does not carry the last track's time over."""
+    player, device, clock = await _start(monkeypatch, 0)
+    clock.now += 60
+    device.current_track_uri = "http://192.168.1.10/next.mp3"
+    await player.set_dynamic_attributes()
+
+    assert player.corrected_elapsed_time == 0.0
+
+
+async def test_position_kept_from_before_a_stop_does_not_count_as_moving(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A stopped device that still reports its old position is not taken to advance.
+
+    Otherwise the 00:00:00 it reports once playing differs from that old position, and a
+    resume would start the elapsed time over again.
+    """
+    clock = _mock_clock(monkeypatch)
+    device = _mock_device(
+        transport_state=TransportState.STOPPED,
+        media_position=200,
+        media_position_updated_at=REPORTED_AT,
+        async_update=AsyncMock(),
+    )
+    player = _player(device)
+    await player.set_dynamic_attributes()
+    player._attr_playback_state = PlaybackState.PLAYING
+    player._attr_elapsed_time = 0
+    player._attr_elapsed_time_last_updated = clock.now
+    device.transport_state = TransportState.PLAYING
+    device.media_position = 0
+    device.media_position_updated_at = _stamp(clock)
+    await player.set_dynamic_attributes()
+    clock.now += 12
+    await _set_state(player, device, TransportState.PAUSED_PLAYBACK)
+    clock.now += 30
+    await _set_state(player, device, TransportState.PLAYING)
+
+    assert player.elapsed_time == 12.0
+    assert player.elapsed_time_last_updated == clock.now
+
+
+async def _play_media(player: DLNAPlayer, device: MagicMock) -> None:
+    """
+    Hand the device new media the way the queue does, without waiting for its events.
+
+    :param player: The player of the device.
+    :param device: The mocked device.
+    """
+    player.mass.streams.resolve_stream_url = AsyncMock(  # type: ignore[method-assign]
+        return_value="http://192.168.1.2:8097/flow/session/queue/item.flac"
+    )
+    player.mass.streams.stream_url_serves_as_file = MagicMock(  # type: ignore[method-assign]
+        return_value=False
+    )
+    for command in (
+        "async_stop",
+        "async_set_next_transport_uri",
+        "async_set_transport_uri",
+        "async_wait_for_can_play",
+    ):
+        setattr(device, command, AsyncMock())
+    device.async_play = AsyncMock()
+    with patch.object(DLNAPlayer, "update_state"):
+        await player.play_media(PlayerMedia(uri="library://track/1", title="Track"))
+    device.current_track_uri = player._attr_current_media.uri  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize("stopped_first", [True, False])
+async def test_new_media_does_not_start_where_the_device_was_last_polled(
+    monkeypatch: pytest.MonkeyPatch, stopped_first: bool
+) -> None:
+    """
+    New media starts at 0, not at the position the device had before it.
+
+    The device is only polled for its position while it plays or is paused, and its
+    transitioning state sends no poll, so until it plays it still holds the old position:
+    where it was paused before a stop, or where it was in the media it played before.
+    """
+    player, device, clock = await _start(monkeypatch, 0)
+    clock.now += 26
+    device.media_position = 26
+    device.media_position_updated_at = _stamp(clock)
+    await _set_state(player, device, TransportState.PAUSED_PLAYBACK)
+    if stopped_first:
+        clock.now += 30
+        await _set_state(player, device, TransportState.STOPPED)
+    clock.now += 1
+    await _play_media(player, device)
+    device.transport_state = TransportState.TRANSITIONING
+    await _send_avtransport_event(player, "TransportState", TransportState.TRANSITIONING)
+
+    assert player.corrected_elapsed_time == 0.0
+
+    async def _async_update(**_kwargs: Any) -> None:
+        """Answer the poll with the position of the new media."""
+        device.media_position = 0
+        device.media_position_updated_at = _stamp(clock)
+
+    device.async_update = _async_update
+    clock.now += 0.2
+    device.transport_state = TransportState.PLAYING
+    await _send_avtransport_event(player, "TransportState", TransportState.PLAYING)
+    clock.now += 2
+
+    assert player.corrected_elapsed_time == 2.0
+
+
+async def test_device_started_again_after_a_stop_does_not_start_where_it_was_paused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A device that is started again by itself after a stop does not resume the old position."""
+    player, device, clock = await _start(monkeypatch, 0)
+    clock.now += 26
+    device.media_position = 26
+    device.media_position_updated_at = _stamp(clock)
+    await _set_state(player, device, TransportState.PAUSED_PLAYBACK)
+    clock.now += 30
+    await _set_state(player, device, TransportState.STOPPED)
+    clock.now += 5
+    device.transport_state = TransportState.TRANSITIONING
+    await _send_avtransport_event(player, "TransportState", TransportState.TRANSITIONING)
+
+    assert player.corrected_elapsed_time == 0.0
+
+
+async def test_pause_noticed_late_follows_the_position_the_device_paused_at(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A device that reports where it paused keeps that position until it resumes.
+
+    MA's clock ran on until the pause was noticed, which must not make the device's
+    position look stuck once it is reported again.
+    """
+    player, device, clock = await _start(monkeypatch, 0)
+    clock.now += 70
+    device.media_position = 70
+    device.media_position_updated_at = _stamp(clock)
+    await player.set_dynamic_attributes()
+    # paused at 100 s, noticed 30 s later
+    clock.now += 60
+    device.media_position = 100
+    device.media_position_updated_at = _stamp(clock)
+    await _set_state(player, device, TransportState.PAUSED_PLAYBACK)
+
+    assert player.elapsed_time == 100.0
+
+    clock.now += 10
+    await _set_state(player, device, TransportState.PAUSED_PLAYBACK)
+
+    assert player.elapsed_time == 100.0
+    clock.now += 30
+    await _set_state(player, device, TransportState.PLAYING)
+
+    assert player.elapsed_time == 100.0
+    assert player.elapsed_time_last_updated == clock.now
+
+
+async def test_placeholder_position_restamped_while_playing_is_recognised(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A device that repeats 00:00:00 every few seconds while playing still pauses in place."""
+    player, device, clock = await _start(monkeypatch, 0)
+    for _ in range(3):
+        clock.now += 4
+        device.media_position_updated_at = _stamp(clock)
+        await player.set_dynamic_attributes()
+    await _set_state(player, device, TransportState.PAUSED_PLAYBACK)
+
+    assert player.elapsed_time == 12.0
+
+
+@pytest.mark.parametrize("pause", [False, True])
+async def test_normal_device_that_stalls_while_restamping_is_followed(
+    monkeypatch: pytest.MonkeyPatch, pause: bool
+) -> None:
+    """A device whose position advanced and then stalls (e.g. buffering) stays where it is."""
+    player, device, clock = await _start(monkeypatch, 0)
+    for position in (10, 20, 30):
+        clock.now += 10
+        device.media_position = position
+        device.media_position_updated_at = _stamp(clock)
+        await player.set_dynamic_attributes()
+    # the device re-sends 30 with a fresh timestamp while it buffers
+    for _ in range(3):
+        clock.now += 5
+        device.media_position_updated_at = _stamp(clock)
+        await _set_state(player, device, TransportState.PLAYING)
+
+    assert player.corrected_elapsed_time == 30.0
+    if pause:
+        await _set_state(player, device, TransportState.PAUSED_PLAYBACK)
+
+        assert player.elapsed_time == 30.0
+
+        clock.now += 20
+        await _set_state(player, device, TransportState.PLAYING)
+    clock.now += 3
+    device.media_position = 33
+    device.media_position_updated_at = _stamp(clock)
+    await _set_state(player, device, TransportState.PLAYING)
+
+    assert player.corrected_elapsed_time == 33.0
+
+
+async def test_placeholder_position_restamped_after_a_track_change_is_recognised(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A device that advanced on its last track and re-sends 00:00:00 on the next one."""
+    player, device, clock = await _start(monkeypatch, 0)
+    clock.now += 10
+    device.media_position = 10
+    device.media_position_updated_at = _stamp(clock)
+    await player.set_dynamic_attributes()
+    device.current_track_uri = "http://192.168.1.10/other.mp3"
+    device.media_position = 0
+    await player.set_dynamic_attributes()
+    for _ in range(3):
+        clock.now += 4
+        device.media_position_updated_at = _stamp(clock)
+        await player.set_dynamic_attributes()
+    await _set_state(player, device, TransportState.PAUSED_PLAYBACK)
+
+    assert player.elapsed_time == 12.0
+
+
 async def test_position_of_a_player_found_while_playing_keeps_its_own_anchor() -> None:
     """Without having seen playback start, the timestamp the device reports is all there is."""
     player = await _updated_player(media_position=200, media_position_updated_at=REPORTED_AT)
@@ -203,6 +623,38 @@ async def test_transport_state_event_polls_before_reading_the_position() -> None
     assert player.elapsed_time == 0.0
     assert player.elapsed_time_last_updated is not None
     assert player.elapsed_time_last_updated >= started_at
+
+
+async def test_track_change_event_polls_before_reading_the_position() -> None:
+    """A player that moves on to the next track by itself reports the position of that track."""
+    device = _mock_device(media_position=100, async_update=AsyncMock())
+    player = _player(device)
+    await player.set_dynamic_attributes()
+    device.media_position = 114
+    await player.set_dynamic_attributes()
+
+    async def _async_update(**_kwargs: Any) -> None:
+        """Answer the poll with the position of the new track."""
+        device.media_position = 0
+        device.media_position_updated_at = datetime.now(UTC)
+
+    device.async_update = _async_update
+    # the device holds the new uri when the event arrives, without a change of state
+    device.current_track_uri = "http://192.168.1.10/next.mp3"
+    await _send_avtransport_event(player, "CurrentTrackURI", device.current_track_uri)
+
+    assert player.elapsed_time == 0.0
+
+
+async def test_event_that_repeats_the_playing_track_does_not_poll() -> None:
+    """An event that repeats the uri of the track that plays does not poll the device."""
+    device = _mock_device(async_update=AsyncMock())
+    player = _player(device)
+    await player.set_dynamic_attributes()
+
+    await _send_avtransport_event(player, "CurrentTrackURI", device.current_track_uri)
+
+    device.async_update.assert_not_called()
 
 
 @pytest.mark.parametrize(("reported", "expected"), [(0.5, 50), (0.0, 0), (1.0, 100)])
@@ -364,6 +816,149 @@ async def test_transport_command_reads_the_new_state_back(
     assert player.current_media is not None
     assert player.current_media.title == "New Title"
     assert player.elapsed_time == 83.0
+
+
+@pytest.mark.parametrize(
+    ("command", "stops_on_pause", "state_before", "state_after", "expected"),
+    [
+        ("stop", False, TransportState.PLAYING, TransportState.STOPPED, PlaybackState.IDLE),
+        (
+            "pause",
+            False,
+            TransportState.PLAYING,
+            TransportState.PAUSED_PLAYBACK,
+            PlaybackState.PAUSED,
+        ),
+        ("pause", True, TransportState.PLAYING, TransportState.STOPPED, PlaybackState.IDLE),
+        (
+            "play",
+            False,
+            TransportState.PAUSED_PLAYBACK,
+            TransportState.PLAYING,
+            PlaybackState.PLAYING,
+        ),
+    ],
+)
+async def test_play_pause_and_stop_read_the_new_state_back(
+    command: str,
+    stops_on_pause: bool,
+    state_before: TransportState,
+    state_after: TransportState,
+    expected: PlaybackState,
+) -> None:
+    """
+    A subscribed device that sends no event for a play, pause or stop still reports its new state.
+
+    :param command: The command sent to the player.
+    :param stops_on_pause: Whether the player stops for a pause.
+    :param state_before: The transport state of the device before the command.
+    :param state_after: The transport state the command leaves the device in.
+    :param expected: The playback state the player reports after the command.
+    """
+    device = _mock_device(
+        transport_state=state_before,
+        can_stop=True,
+        can_pause=True,
+        async_stop=AsyncMock(),
+        async_pause=AsyncMock(),
+        async_play=AsyncMock(),
+    )
+
+    async def _async_update(do_ping: bool = True) -> None:
+        """Answer the poll like a subscribed device, which only reads its transport state on a ping."""
+        if do_ping:
+            device.transport_state = state_after
+
+    device.async_update = _async_update
+    player = _player(device)
+    await player.set_dynamic_attributes()
+    scheduled: list[tuple[float, Any]] = []
+
+    def _call_later(delay: float, target: Any, *_args: Any, **_kwargs: Any) -> None:
+        # the base player also schedules synchronous media callbacks, which are not polls
+        if inspect.iscoroutinefunction(target):
+            scheduled.append((delay, target))
+
+    player.mass.call_later = _call_later  # type: ignore[method-assign,assignment]
+
+    with patch.object(
+        DLNAPlayer, "stops_on_pause", new_callable=PropertyMock, return_value=stops_on_pause
+    ):
+        await getattr(player, command)()
+    assert scheduled
+    for delay, target in scheduled:
+        assert delay < player.poll_interval
+        await target()
+
+    assert player.playback_state == expected
+
+
+async def test_new_media_calls_off_the_state_read_back_of_the_command_before() -> None:
+    """A state read back after a stop does not show the renderer idle while it starts new media."""
+    device = _mock_device(can_stop=True, async_stop=AsyncMock())
+    player = _player(device)
+    mass = player.mass
+    mass.loop = asyncio.get_running_loop()
+    mass._tracked_timers = {}
+    mass.call_later = MethodType(MusicAssistant.call_later, mass)  # type: ignore[method-assign]
+    mass.cancel_timer = MethodType(MusicAssistant.cancel_timer, mass)  # type: ignore[method-assign]
+    player._refresh_state = AsyncMock()  # type: ignore[method-assign]
+
+    with patch("music_assistant.providers.dlna.player.COMMAND_REFRESH_DELAYS", (0.01, 0.02)):
+        await player.stop()
+        await _play_media(player, device)
+        create_task = mass.create_task = MagicMock()  # type: ignore[method-assign]
+        await asyncio.sleep(0.05)
+
+    create_task.assert_not_called()
+
+
+async def test_a_seek_on_the_device_reads_the_new_position_back() -> None:
+    """A renderer that asks for its file again after a seek of its own reports where it is."""
+    device = _mock_device(media_position=26)
+
+    async def _async_update(**_kwargs: Any) -> None:
+        """Answer the poll with the position the seek on the device went to."""
+        device.media_position = 60
+        device.media_position_updated_at = datetime.now(UTC)
+
+    device.async_update = _async_update
+    player = _player(device)
+    await player.set_dynamic_attributes()
+    scheduled: list[tuple[float, Any]] = []
+
+    def _call_later(delay: float, target: Any, *_args: Any, **_kwargs: Any) -> None:
+        # the base player also schedules synchronous media callbacks, which are not polls
+        if inspect.iscoroutinefunction(target):
+            scheduled.append((delay, target))
+
+    player.mass.call_later = _call_later  # type: ignore[method-assign,assignment]
+
+    player.on_file_requested_again()
+    assert scheduled
+    for delay, target in scheduled:
+        assert delay < player.poll_interval
+        await target()
+
+    assert player.elapsed_time == 60.0
+
+
+async def test_the_requests_of_one_seek_read_the_state_back_once() -> None:
+    """The requests a renderer sends for one seek give one pair of refreshes."""
+    player = _player(_mock_device())
+    mass = player.mass
+    mass.loop = asyncio.get_running_loop()
+    mass._tracked_timers = {}
+    mass.call_later = MethodType(MusicAssistant.call_later, mass)  # type: ignore[method-assign]
+    create_task = mass.create_task = MagicMock()  # type: ignore[method-assign]
+    player._refresh_state = AsyncMock()  # type: ignore[method-assign]
+
+    with patch("music_assistant.providers.dlna.player.COMMAND_REFRESH_DELAYS", (0.01, 0.02)):
+        for _ in range(3):
+            player.on_file_requested_again()
+        await asyncio.sleep(0.05)
+
+    assert create_task.call_count == 2
 
 
 async def test_pending_refresh_does_not_reconnect_an_unloaded_player() -> None:

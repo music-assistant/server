@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import logging
+import os
 import shutil
 import threading
 import uuid
@@ -100,7 +101,7 @@ class PulseCaptureServer:
     Lazily started on the first :meth:`acquire` and stopped again on the last
     :meth:`release` (reference-counted) — use :func:`get_pulse_capture_server`
     to obtain the shared per-process instance. The daemon loads only the native
-    protocol on a unix socket inside a private runtime dir under MA's cache dir;
+    protocol on a unix socket inside a private dir under MA's runtime dir;
     audio clients are pointed at it via :meth:`child_env` and their audio is
     captured through :class:`PipeSink` FIFOs.
 
@@ -114,12 +115,12 @@ class PulseCaptureServer:
         """
         Initialize the capture server (the daemon is not started yet).
 
-        :param mass: MusicAssistant instance, used for the private runtime dir
-            under its cache path.
+        :param mass: MusicAssistant instance, used for the private dir under its
+            runtime path.
         """
-        # only the cache path is kept: holding mass itself would pin the
+        # only the runtime path is kept: holding mass itself would pin the
         # WeakKeyDictionary registry entry (value -> key) forever
-        self._base_dir = Path(mass.cache_path) / "pulse_capture"
+        self._base_dir = Path(mass.runtime_path) / "pulse_capture"
         self._socket_path = self._base_dir / "native"
         self._config_path = self._base_dir / "pulse_capture.pa"
         self._lock = asyncio.Lock()
@@ -230,7 +231,7 @@ class PulseCaptureServer:
         # PA's .pa config and module argument parsers are space-delimited with no
         # escaping; refuse early with a clear error instead of mis-parsing later
         if " " in str(self._base_dir):
-            raise RuntimeError(f"cache path may not contain spaces: {self._base_dir}")
+            raise RuntimeError(f"runtime path may not contain spaces: {self._base_dir}")
 
         def _prepare() -> None:
             self._base_dir.mkdir(parents=True, exist_ok=True)
@@ -325,7 +326,7 @@ class PulseCaptureServer:
                 try:
                     async for line in proc.iter_stderr():
                         LOGGER.debug("pulseaudio: %s", line)
-                except Exception as err:
+                except Exception as err:  # noqa: BLE001 - the supervisor loop must keep running
                     LOGGER.debug("pulseaudio log reader stopped: %s", err)
                 await proc.close()
                 if self._proc is proc:
@@ -337,7 +338,7 @@ class PulseCaptureServer:
             await asyncio.sleep(backoff)
             try:
                 await self._launch_daemon()
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - the supervisor loop must keep running
                 backoff = min(backoff * 2, _RESTART_BACKOFF_MAX)
                 LOGGER.error("Failed to restart the PulseAudio capture daemon: %s", err)
                 continue
@@ -458,6 +459,17 @@ class PipeSink:
     async def resume(self) -> None:
         """Resume a suspended sink."""
         await self._set_suspended(False)
+
+    async def discard_unread_audio(self) -> int:
+        """
+        Throw away the audio waiting unread in the FIFO.
+
+        Call it only while nothing reads the FIFO, e.g. just before a new reader opens it:
+        it takes the audio a reader would get.
+
+        :return: The number of bytes thrown away.
+        """
+        return await asyncio.to_thread(_drain_fifo, self._fifo_path)
 
     async def unload(self) -> None:
         """
@@ -820,3 +832,20 @@ def _get_full_lib() -> ctypes.CDLL:
     if _full_lib is None:
         _full_lib = _load_full_lib()
     return _full_lib
+
+
+def _drain_fifo(fifo_path: Path) -> int:
+    """Read and drop whatever a FIFO holds right now, without waiting for more."""
+    try:
+        fd = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return 0
+    drained = 0
+    try:
+        while chunk := os.read(fd, 65536):
+            drained += len(chunk)
+    except BlockingIOError:
+        pass
+    finally:
+        os.close(fd)
+    return drained

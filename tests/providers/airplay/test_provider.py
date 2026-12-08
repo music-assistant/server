@@ -3,15 +3,23 @@
 import asyncio
 import logging
 import time
+from collections.abc import Coroutine
 from contextlib import AbstractContextManager
+from functools import partial
 from ipaddress import ip_address
-from typing import cast
+from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from music_assistant_models.enums import PlaybackState
+from music_assistant_models.enums import EventType, MediaType, PlaybackState, RepeatMode
+from music_assistant_models.event import MassEvent
+from music_assistant_models.player import PlayerMedia, PlayerSource
+from music_assistant_models.player_queue import PlayerQueue
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
+from music_assistant.controllers.players import PlayerController
+from music_assistant.helpers.timeline_clock import TimelineClock
 from music_assistant.providers.airplay.constants import (
     AIRPLAY_COLD_GROUP_START_LEAD_MS,
     PTP_DAEMON_WARN_BURST,
@@ -20,13 +28,9 @@ from music_assistant.providers.airplay.constants import (
     ClockReadiness,
     StreamingProtocol,
 )
-from music_assistant.providers.airplay.helpers import CLI_CLOCK_OFFSET_NS
+from music_assistant.providers.airplay.helpers import RemoteControls
 from music_assistant.providers.airplay.player import AirPlayPlayer
 from music_assistant.providers.airplay.provider import ENV_PYATV_DEBUG, AirPlayProvider
-from music_assistant.providers.airplay.sendspin_bridge import (
-    SendspinAirPlayBridge,
-    SendspinBridgeManager,
-)
 from music_assistant.providers.airplay.stream import AirPlayStream
 from music_assistant.providers.airplay.stream_session import AirPlayStreamSession
 from music_assistant.providers.airplay_receiver import airplay_receiver_ports
@@ -53,58 +57,49 @@ def _make_provider() -> AirPlayProvider:
     return prov
 
 
-def test_remote_pause_routes_to_sendspin_session() -> None:
-    """A bridged device pause targets the owning Sendspin session."""
+def _remote_command_player(bridge_target: str | None) -> tuple[AirPlayProvider, MagicMock]:
+    """Build a provider and a playing AirPlay protocol attached to a player."""
     prov = _make_provider()
-    players = cast("MagicMock", prov.mass.players)
-    manager = SendspinBridgeManager(prov)
-    prov._bridge_manager = manager
-
+    players = cast("MagicMock", prov.mass).players
+    players.get_playback_owner.side_effect = partial(PlayerController.get_playback_owner, players)
+    prov._bridge_manager = MagicMock()
+    prov._bridge_manager.get_transport_command_target.return_value = bridge_target
     airplay_player = MagicMock()
-    airplay_player.player_id = "apc43875e9e53a"
+    airplay_player.protocol_id = "apc43875e9e53a"
+    airplay_player.player.player_id = "plc43875e9e53a"
     airplay_player.playback_state = PlaybackState.PLAYING
+    airplay_player.owner = airplay_player
+    return prov, airplay_player
 
-    bridge = SendspinAirPlayBridge(prov, airplay_player, MagicMock())
-    bridge._bridge_client_id = "sendspin-bridge"
-    bridge._airplay_stream = airplay_player.stream = MagicMock()
-    manager._bridges[airplay_player.player_id] = bridge
 
-    bridge_player = MagicMock()
-    bridge_player.synced_to = "sendspin-leader"
-    bridge_player.protocol_parent_id = airplay_player.player_id
-    bridge_player.player_id = "sendspin-bridge"
-
-    sync_leader = MagicMock()
-    sync_leader.protocol_parent_id = "sendspin-session"
-    sync_leader.player_id = "sendspin-leader"
-    players.get_player.side_effect = {
-        "sendspin-bridge": bridge_player,
-        "sendspin-leader": sync_leader,
-    }.get
+def test_remote_pause_routes_to_sendspin_session() -> None:
+    """A bridged device pause targets the player the Sendspin bridge names."""
+    prov, airplay_player = _remote_command_player("sendspin-session")
 
     prov.handle_remote_command(airplay_player, AirPlayRemoteCommand.PAUSE)
 
-    players.cmd_pause.assert_called_once_with("sendspin-session")
+    bridge_manager = cast("MagicMock", prov._bridge_manager)
+    bridge_manager.get_transport_command_target.assert_called_once_with("apc43875e9e53a")
+    cast("MagicMock", prov.mass.players).cmd_pause.assert_called_once_with("sendspin-session")
 
 
 def test_remote_pause_keeps_normal_airplay_routing() -> None:
-    """An inactive bridge does not change normal AirPlay pause routing."""
-    prov = _make_provider()
-    players = cast("MagicMock", prov.mass.players)
-    manager = SendspinBridgeManager(prov)
-    prov._bridge_manager = manager
-    airplay_player = MagicMock()
-    airplay_player.player_id = "apc43875e9e53a"
-    airplay_player.playback_state = PlaybackState.PLAYING
-    airplay_player.stream = MagicMock()
-
-    bridge = SendspinAirPlayBridge(prov, airplay_player, MagicMock())
-    bridge._bridge_client_id = "sendspin-bridge"
-    manager._bridges[airplay_player.player_id] = bridge
+    """Without a bridge owning the stream, the pause targets the player of the protocol."""
+    prov, airplay_player = _remote_command_player(None)
 
     prov.handle_remote_command(airplay_player, AirPlayRemoteCommand.PAUSE)
 
-    players.cmd_pause.assert_called_once_with(airplay_player.player_id)
+    cast("MagicMock", prov.mass.players).cmd_pause.assert_called_once_with("plc43875e9e53a")
+
+
+def test_remote_command_of_an_unattached_protocol_is_dropped() -> None:
+    """A protocol without a player has nothing a command could address."""
+    prov, airplay_player = _remote_command_player(None)
+    airplay_player.player = None
+
+    prov.handle_remote_command(airplay_player, AirPlayRemoteCommand.PAUSE)
+
+    cast("MagicMock", prov.mass.players).cmd_pause.assert_not_called()
 
 
 async def test_unload_awaits_cancelled_ptp_stdout_reader() -> None:
@@ -132,6 +127,44 @@ async def test_unload_awaits_cancelled_ptp_stdout_reader() -> None:
     assert reader_task.cancelled()
 
 
+# --- DACP service ----------------------------------------------------------------
+
+
+def _dacp_provider() -> AirPlayProvider:
+    """Build a bare provider with a DACP id and a publish IP."""
+    prov = _make_provider()
+    prov.dacp_id = "AABBCCDD11223344"
+    prov.mass.streams.publish_ip = "192.168.1.10"
+    return prov
+
+
+async def test_dacp_service_is_announced_under_a_host_name_of_its_own() -> None:
+    """The DACP service points at a host name only MA answers for, carrying the publish IP."""
+    prov = _dacp_provider()
+
+    info = await prov._create_dacp_service_info(39831)
+
+    assert info.server == "ma-dacp-aabbccdd11223344.local."
+    assert info.parsed_addresses() == ["192.168.1.10"]
+    assert {record.name for record in info.dns_addresses()} == {info.server}
+
+
+async def test_dacp_service_keeps_its_name_port_and_txt_record() -> None:
+    """The DACP service is named after the DACP id and announces the DACP server port."""
+    prov = _dacp_provider()
+
+    info = await prov._create_dacp_service_info(39831)
+
+    assert info.name == "iTunes_Ctrl_AABBCCDD11223344._dacp._tcp.local."
+    assert info.port == 39831
+    assert info.decoded_properties == {
+        "txtvers": "1",
+        "Ver": "63B5E5C0C201542E",
+        "DbId": "63B5E5C0C201542E",
+        "OSsi": "0x1F5",
+    }
+
+
 # --- Shared PTP clock daemon: readiness signal ---------------------------------
 
 
@@ -141,6 +174,7 @@ def _ptp_provider() -> AirPlayProvider:
     prov.logger = logging.getLogger("test.airplay.provider")
     prov._ptp_daemon = None
     prov._ptp_daemon_ready = None
+    prov._speakers = {}
     return prov
 
 
@@ -164,6 +198,8 @@ async def test_ptp_daemon_spawn_advertises_dacp_identity() -> None:
     prov.dacp_id = "AABBCCDD11223344"
     prov.mass = MagicMock()
     prov.mass.streams.get_source_ip = AsyncMock(return_value=None)
+    prov.mass.timeline_clock = clock = TimelineClock()
+    clock.set_rate(857_000)
     # The spawn mirrors the live logger level into --debug flags; pin the
     # level so suite ordering (other tests raising verbosity) cannot leak
     # extra args into this assertion.
@@ -192,7 +228,9 @@ async def test_ptp_daemon_spawn_advertises_dacp_identity() -> None:
         "--dacp",
         "AABBCCDD11223344",
         "--clock-offset-ns",
-        str(CLI_CLOCK_OFFSET_NS),
+        str(clock.offset_ns + clock.unix_offset_ns),
+        "--clock-rate-ppb",
+        "857000",
     ]
 
 
@@ -481,6 +519,212 @@ async def test_ptp_daemon_bind_failure_degrades_without_restart() -> None:
     assert "CAP_NET_BIND_SERVICE" in warning.call_args.args[0]
 
 
+def _timeline_provider() -> tuple[AirPlayProvider, TimelineClock, list[asyncio.Task[None]]]:
+    """Build a bare provider registered on a timeline clock as its init does."""
+    prov = _ptp_provider()
+    prov.mass = MagicMock()
+    tasks: list[asyncio.Task[None]] = []
+
+    def _create_task(coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+        # eagerly started, as the server does
+        tasks.append(task := asyncio.Task(coro, eager_start=True))
+        return task
+
+    prov.mass.create_task.side_effect = _create_task
+    prov.get_players = MagicMock(return_value=[])  # type: ignore[method-assign]
+    prov._ptp_daemon_stop_requested = False
+    prov._ptp_daemon_stdout_task = None
+    prov.mass.timeline_clock = clock = TimelineClock()
+    prov._unsub_timeline_rate = clock.add_rate_listener(
+        prov._on_timeline_rate_changed, pinned=prov._has_running_streams
+    )
+    return prov, clock, tasks
+
+
+async def test_new_timeline_rate_restarts_the_running_ptp_daemon() -> None:
+    """A new rate of the timeline brings up a fresh daemon, which takes it on."""
+    prov, clock, tasks = _timeline_provider()
+    prov._ptp_daemon = daemon = _live_ptp_daemon()
+    daemon.close = AsyncMock()
+    prov._ptp_daemon_ready = ready = asyncio.Event()
+    ready.set()
+
+    with patch.object(prov, "_start_ptp_daemon", new_callable=AsyncMock) as start:
+        clock.set_rate(857_000)
+        # no stream may attach to the daemon on its way out
+        assert not ready.is_set()
+        await asyncio.gather(*tasks)
+
+    daemon.close.assert_awaited_once()
+    start.assert_awaited_once_with()
+    # the old daemon's monitor takes its exit for a wanted one
+    assert prov._ptp_daemon is None
+
+
+async def test_new_timeline_rate_leaves_a_stopped_ptp_daemon_alone() -> None:
+    """A daemon that is not running starts on the current timeline whenever it starts."""
+    prov, clock, tasks = _timeline_provider()
+
+    with patch.object(prov, "_start_ptp_daemon", new_callable=AsyncMock) as start:
+        clock.set_rate(857_000)
+        await asyncio.gather(*tasks)
+
+    start.assert_not_awaited()
+
+
+async def test_ptp_daemon_restart_stops_at_unload() -> None:
+    """A restart that the unload of the provider overtakes leaves no daemon behind."""
+    prov, _, _ = _timeline_provider()
+    prov._ptp_daemon = daemon = _live_ptp_daemon()
+
+    async def _close() -> None:
+        prov._ptp_daemon_stop_requested = True
+
+    daemon.close = AsyncMock(side_effect=_close)
+
+    with patch.object(prov, "_start_ptp_daemon", new_callable=AsyncMock) as start:
+        await prov._restart_ptp_daemon()
+
+    start.assert_not_awaited()
+
+
+async def test_unload_waits_for_a_running_ptp_daemon_restart() -> None:
+    """Unload returns only once a restart in flight is done, so no daemon outlives it."""
+    prov, clock, _ = _timeline_provider()
+    prov._dacp_server = MagicMock()
+    prov._dacp_server.__bool__.return_value = False
+    prov._dacp_info = MagicMock()
+    prov._dacp_info.__bool__.return_value = False
+    prov._ptp_daemon = daemon = _live_ptp_daemon()
+    release = asyncio.Event()
+    daemon.close = AsyncMock(side_effect=release.wait)
+
+    with patch.object(prov, "_start_ptp_daemon", new_callable=AsyncMock) as start:
+        # the restart runs up to closing the old daemon
+        clock.set_rate(857_000)
+        unload = asyncio.create_task(prov.unload())
+        await asyncio.sleep(0)
+        unloaded_early = unload.done()
+        release.set()
+        await unload
+
+    assert not unloaded_early
+    start.assert_not_awaited()
+
+
+def _spawning_provider() -> tuple[AirPlayProvider, TimelineClock]:
+    """Build a bare provider that spawns its PTP daemon on a timeline clock."""
+    prov = _ptp_provider()
+    prov.dacp_id = "AABBCCDD11223344"
+    prov.mass = MagicMock()
+    prov.mass.streams.get_source_ip = AsyncMock(return_value=None)
+    prov.mass.timeline_clock = clock = TimelineClock()
+    prov.logger.setLevel(logging.INFO)
+
+    def _consume_task(coro: object) -> MagicMock:
+        if asyncio.iscoroutine(coro):
+            coro.close()
+        return MagicMock()
+
+    prov.mass.create_task.side_effect = _consume_task
+    return prov, clock
+
+
+def _spawned_ptp_daemon() -> MagicMock:
+    """Build a process mock for a daemon the provider spawns."""
+    daemon = _live_ptp_daemon()
+    daemon.start = AsyncMock(return_value=None)
+    daemon.close = AsyncMock(return_value=None)
+    return daemon
+
+
+async def test_ptp_daemon_spawned_on_an_old_rate_starts_over() -> None:
+    """A new rate while the daemon spawns, with no daemon yet to restart, starts it over."""
+    prov, clock = _spawning_provider()
+    first, second = _spawned_ptp_daemon(), _spawned_ptp_daemon()
+
+    async def _keeper_applies_a_rate() -> None:
+        clock.set_rate(857_000)
+
+    first.start = AsyncMock(side_effect=_keeper_applies_a_rate)
+
+    with (
+        patch(
+            "music_assistant.providers.airplay.provider.get_cli_binary",
+            AsyncMock(return_value="/bin/cliairplay"),
+        ),
+        patch(
+            "music_assistant.providers.airplay.provider.AsyncProcess", side_effect=[first, second]
+        ) as process_cls,
+    ):
+        await prov._start_ptp_daemon()
+
+    first_args, second_args = (call.args[0] for call in process_cls.call_args_list)
+    assert first_args[first_args.index("--clock-rate-ppb") + 1] == "0"
+    assert second_args[second_args.index("--clock-rate-ppb") + 1] == "857000"
+    first.close.assert_awaited_once()
+    assert prov._ptp_daemon is second
+
+
+async def test_ptp_daemon_spawned_during_unload_is_closed() -> None:
+    """A daemon that the unload of the provider overtakes while it spawns is closed again."""
+    prov, _ = _spawning_provider()
+    daemon = _spawned_ptp_daemon()
+
+    async def _provider_unloads() -> None:
+        prov._ptp_daemon_stop_requested = True
+
+    daemon.start = AsyncMock(side_effect=_provider_unloads)
+
+    with (
+        patch(
+            "music_assistant.providers.airplay.provider.get_cli_binary",
+            AsyncMock(return_value="/bin/cliairplay"),
+        ),
+        patch("music_assistant.providers.airplay.provider.AsyncProcess", return_value=daemon),
+    ):
+        await prov._start_ptp_daemon()
+
+    daemon.close.assert_awaited_once()
+    assert prov._ptp_daemon is None
+    cast("MagicMock", prov.mass.create_task).assert_not_called()
+
+
+def test_running_stream_pins_the_timeline_rate() -> None:
+    """The rate of the timeline waits while a cliairplay stream process runs."""
+    prov, clock, _ = _timeline_provider()
+    player = MagicMock()
+    player.stream = MagicMock(running=True)
+    speaker = MagicMock()
+    speaker.stream = None
+    prov.get_players.return_value = [player]  # type: ignore[attr-defined]
+    prov._speakers = {"speaker": speaker}
+
+    pinned = [clock.rate_pinned]
+    player.stream.running = False
+    pinned.append(clock.rate_pinned)
+    speaker.stream = MagicMock(running=True)
+    pinned.append(clock.rate_pinned)
+
+    assert pinned == [True, False, True]
+
+
+async def test_unload_unregisters_from_the_timeline_clock() -> None:
+    """An unloaded provider no longer acts on, or holds back, a new rate."""
+    prov, clock, _ = _timeline_provider()
+    prov._dacp_server = MagicMock()
+    prov._dacp_server.__bool__.return_value = False
+    prov._dacp_info = MagicMock()
+    prov._dacp_info.__bool__.return_value = False
+    prov._speakers = {"speaker": MagicMock(stream=MagicMock(running=True))}
+
+    await prov.unload()
+
+    assert not clock.rate_pinned
+    clock.set_rate(857_000)
+    cast("MagicMock", prov.mass.create_task).assert_not_called()
+
+
 async def test_wait_ptp_daemon_ready_true_when_signalled() -> None:
     """wait_ptp_daemon_ready returns True once readiness has been signalled."""
     prov = _ptp_provider()
@@ -563,6 +807,7 @@ def _ap2_player() -> MagicMock:
     """Return a mock player that resolves to native AirPlay 2."""
     player = MagicMock()
     player.protocol = StreamingProtocol.AIRPLAY2
+    player.sync_offset_ms = 0
     return player
 
 
@@ -570,6 +815,7 @@ def _raop_player() -> MagicMock:
     """Return a mock player that resolves to legacy RAOP."""
     player = MagicMock()
     player.protocol = StreamingProtocol.RAOP
+    player.sync_offset_ms = 0
     return player
 
 
@@ -630,13 +876,13 @@ async def test_raop_session_resolves_ptp_for_first_ap2_late_joiner() -> None:
     """A deferred AP2 join still commits the session to the shared PTP clock."""
     prov = MagicMock()
     raop_player = _raop_player()
-    raop_player.player_id = "raop"
+    raop_player.protocol_id = "raop"
     raop_player.playback_state = PlaybackState.PLAYING
     raop_player.stream = MagicMock()
     raop_player.stream.running = True
     raop_player.stream.cumulative_shift_seconds = 0.0
     ap2_player = _ap2_player()
-    ap2_player.player_id = "airplay2"
+    ap2_player.protocol_id = "airplay2"
     ap2_player.stream = None
     session = _make_ptp_session(prov, [raop_player])
     pcm_format = cast("MagicMock", session.pcm_format)
@@ -713,7 +959,7 @@ async def test_session_start_calculates_anchor_after_ptp_resolution() -> None:
         player.stream.wait_audio_present = AsyncMock(return_value=True)
         player.stream.wait_clock_ready = AsyncMock(return_value=(ClockReadiness.UNREPORTED, 0))
         player.stream.start = AsyncMock(side_effect=_ack_commanded_instant)
-        player.config.get_value = MagicMock(return_value=0)
+        player.stream.buffered_route = False
     session = _make_ptp_session(prov, players)
     now = 100.0
 
@@ -726,7 +972,7 @@ async def test_session_start_calculates_anchor_after_ptp_resolution() -> None:
         patch.object(session, "_resolve_shared_ptp", new=_resolve_shared_ptp),
         patch(
             "music_assistant.providers.airplay.stream_session.cli_clock_time",
-            side_effect=lambda: now,
+            side_effect=lambda _clock: now,
         ),
         patch.object(session, "_start_client", new_callable=AsyncMock),
         patch.object(session, "_audio_streamer", new_callable=AsyncMock),
@@ -749,8 +995,8 @@ async def test_session_start_calculates_anchor_after_ptp_resolution() -> None:
 def _stream_player(*, ptp_daemon_ready: bool) -> MagicMock:
     """Build a minimal AirPlay player mock sufficient for _build_cli_args."""
     player = MagicMock()
-    player.player_id = "apaabbccddeeff"
-    player.display_name = "Player A"
+    player.protocol_id = "apaabbccddeeff"
+    player.name = "Player A"
     player.address = "192.168.1.50"
     player.protocol = StreamingProtocol.AIRPLAY2
     player.protocol_override = None
@@ -761,6 +1007,7 @@ def _stream_player(*, ptp_daemon_ready: bool) -> MagicMock:
     player.device_info.model = "Test1,1"
     player.logger = logging.getLogger("test.airplay.player")
     player.config.get_value = MagicMock(return_value=None)
+    player.device_password = None
     # Keep the arg build on its shortest path: no discovery records to expand.
     player.airplay_discovery_info = None
     player.raop_discovery_info = None
@@ -832,9 +1079,7 @@ def _receiver_filter_provider(
         stored_player_names = {RECEIVER_PLAYER_ID: "Garage"}
     live_player_names = live_player_names or {}
 
-    def get_raw_player_config_value(
-        player_id: str, key: str, default: object | None = None
-    ) -> object | None:
+    def get_player_value(player_id: str, key: str, default: object | None = None) -> object | None:
         if key == "name":
             return stored_player_names.get(player_id, default)
         return default
@@ -843,14 +1088,14 @@ def _receiver_filter_provider(
         if player_id not in live_player_names:
             return None
         player = MagicMock()
-        player.display_name = live_player_names[player_id]
+        player.name = live_player_names[player_id]
         return player
 
     prov = AirPlayProvider.__new__(AirPlayProvider)
     prov.mass = MagicMock()
     prov.logger = logging.getLogger("test.airplay.provider")
     prov.mass.config.get.return_value = provider_configs
-    prov.mass.config.get_raw_player_config_value.side_effect = get_raw_player_config_value
+    prov.mass.config.get_player_value.side_effect = get_player_value
     prov.mass.players.get_player.side_effect = get_player
     prov.mass.get_provider_instances.return_value = list(receiver_instances)
     return prov
@@ -1040,7 +1285,7 @@ async def test_setup_player_skips_own_receiver_before_service_lookup() -> None:
     prov = AirPlayProvider.__new__(AirPlayProvider)
     prov.mass = MagicMock()
     prov.logger = logging.getLogger("test.airplay.provider")
-    prov.mass.config.get_raw_player_config_value.return_value = True
+    prov.mass.players.wants_protocol.return_value = True
     prov._is_own_airplay_receiver = AsyncMock(return_value=True)  # type: ignore[method-assign]
     info = _discovery_info(["192.168.1.10"])
     info.type = "_raop._tcp.local."
@@ -1066,14 +1311,15 @@ async def test_setup_player_flags_shairport_on_this_host(
     prov = AirPlayProvider.__new__(AirPlayProvider)
     prov.mass = MagicMock()
     prov.logger = logging.getLogger("test.airplay.provider")
-    prov.mass.config.get_raw_player_config_value.side_effect = (
-        lambda _player_id, _key, default=None: default
-    )
+    prov.mass.config.get_protocol_value.side_effect = lambda _player_id, _key, default=None: default
     prov.mass.discovery.async_find_mdns_service = AsyncMock(return_value=None)
-    prov.mass.players.get_player.return_value = None
+    prov.mass.players.wants_protocol.return_value = True
+    prov.mass.players.get_protocol.return_value = None
     prov.mass.players.register = AsyncMock()
     prov._is_own_airplay_receiver = AsyncMock(return_value=False)  # type: ignore[method-assign]
     prov._bridge_manager = MagicMock(evaluate_bridge=AsyncMock())
+    prov._pair_records = {}
+    prov._pair_carriers = {}
     info = _discovery_info([address], properties={"am": model})
     info.type = "_airplay._tcp.local."
     info.ip_addresses_by_version.return_value = [ip_address(address)]
@@ -1087,20 +1333,110 @@ async def test_setup_player_flags_shairport_on_this_host(
     assert player_cls.call_args.kwargs["is_local_shairport"] is expected
 
 
+HOMEPOD_RAOP_NAME = "AA11BB22CC33@Office._raop._tcp.local."
+HOMEPOD_AIRPLAY_NAME = "Office (2)._airplay._tcp.local."
+SONOS_AIRPLAY_NAME = "Office._airplay._tcp.local."
+
+
+def _record(name: str, properties: dict[str, str]) -> MagicMock:
+    """
+    Build an mdns record of a device on 192.168.1.40.
+
+    :param name: The full service name of the record.
+    :param properties: The TXT properties of the record.
+    """
+    info = _discovery_info(["192.168.1.40"], properties=properties)
+    info.name = name
+    info.type = name.split(".", 1)[1]
+    info.async_request = AsyncMock(return_value=True)
+    return info
+
+
+@pytest.mark.parametrize(
+    ("by_name", "cached", "expected"),
+    [
+        # the name lookup finds the record of the device itself
+        ("homepod", ["sonos", "homepod"], "homepod"),
+        # the name lookup finds another device that took the name
+        ("sonos", ["sonos", "homepod"], "homepod"),
+        ("sonos", ["sonos"], None),
+        (None, ["sonos", "homepod"], "homepod"),
+    ],
+    ids=["own-record", "foreign-record", "foreign-record-own-missing", "nothing-by-name"],
+)
+async def test_raop_first_setup_takes_the_airplay_record_of_the_device_itself(
+    by_name: str | None, cached: list[str], expected: str | None
+) -> None:
+    """A device set up from its RAOP record never takes the _airplay record of another device."""
+    records = {
+        "homepod": _record(
+            HOMEPOD_AIRPLAY_NAME,
+            {"deviceid": "AA:11:BB:22:CC:33", "model": "AudioAccessory5,1"},
+        ),
+        "sonos": _record(
+            SONOS_AIRPLAY_NAME,
+            {"deviceid": "54:2A:1B:00:11:22", "manufacturer": "Sonos", "model": "Era 100"},
+        ),
+    }
+    raop_info = _record(HOMEPOD_RAOP_NAME, {"am": "AudioAccessory5,1"})
+    prov = AirPlayProvider.__new__(AirPlayProvider)
+    prov.mass = MagicMock()
+    prov.logger = logging.getLogger("test.airplay.provider")
+    prov.mass.config.get_protocol_value.side_effect = lambda _player_id, _key, default=None: default
+    prov.mass.discovery.async_find_mdns_service = AsyncMock(
+        return_value=records[by_name] if by_name else None
+    )
+    prov.mass.discovery.aiozc.zeroconf.cache.cache = {
+        "_airplay._tcp.local.": {},
+        **{records[key].name.lower(): {} for key in cached},
+    }
+    prov.mass.players.wants_protocol.return_value = True
+    prov.mass.players.get_protocol.return_value = None
+    prov.mass.players.register = AsyncMock()
+    prov._is_own_airplay_receiver = AsyncMock(return_value=False)  # type: ignore[method-assign]
+    prov._get_related_discovery_info = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    prov._companion_info_by_address = {}
+    prov._mrp_info_by_address = {}
+    prov._set_carriers = {}
+    prov._pair_records = {}
+    prov._pair_carriers = {}
+    prov._bridge_manager = MagicMock(evaluate_bridge=AsyncMock())
+    prov.dashboards = MagicMock()
+    cached_by_name = {record.name.lower(): record for record in records.values()}
+
+    with (
+        patch(
+            "music_assistant.providers.airplay.provider.AsyncServiceInfo",
+            side_effect=lambda _type, name: cached_by_name[name],
+        ),
+        patch(
+            "music_assistant.providers.airplay.provider.get_ip_addresses_from_zeroconf",
+            return_value=["192.168.1.40"],
+        ),
+        patch("music_assistant.providers.airplay.provider.AirPlayControlPlayer") as control_cls,
+        patch("music_assistant.providers.airplay.provider.GenericAirPlayPlayer") as generic_cls,
+    ):
+        await prov._setup_player("apaa11bb22cc33", "Office", raop_info)
+
+    generic_cls.assert_not_called()
+    kwargs = control_cls.call_args.kwargs
+    assert kwargs["airplay_discovery_info"] is (records[expected] if expected else None)
+    assert kwargs["raop_discovery_info"] is raop_info
+    assert (kwargs["manufacturer"], kwargs["model"]) == ("Apple", "HomePod Mini")
+
+
 def _password_marker_provider(
-    reviewed: bool, markers: dict[str, bool], player_type: str = "player"
+    reviewed: bool, markers: dict[str, bool], role: str = "audio"
 ) -> tuple[AirPlayProvider, MagicMock]:
-    """Build a provider whose stored configs hold the given password markers."""
+    """Build a provider whose stored protocol configs hold the given password markers."""
     prov = _make_provider()
     config = cast("MagicMock", prov.mass.config)
     config.get_raw_provider_config_value.return_value = reviewed
     config.get.return_value = {
-        player_id: {"player_id": player_id, "provider": INSTANCE_ID, "player_type": player_type}
-        for player_id in markers
-    } | {"other": {"player_id": "other", "provider": "sonos", "player_type": "player"}}
-    config.get_raw_player_config_value.side_effect = lambda player_id, _key, _default: markers[
-        player_id
-    ]
+        protocol_id: {"player_id": f"pl_{protocol_id}", "provider": INSTANCE_ID, "role": role}
+        for protocol_id in markers
+    } | {"other": {"player_id": "pl_other", "provider": "sonos", "role": "native"}}
+    config.get_protocol_value.side_effect = lambda protocol_id, _key, _default: markers[protocol_id]
     return prov, config
 
 
@@ -1112,30 +1448,21 @@ def test_stale_password_markers_are_dropped_once() -> None:
 
     prov._drop_unverified_password_markers()
 
-    config.set_raw_player_config_value.assert_called_once_with(
-        "ap_latched", "password_invalid", False
-    )
+    config.set_protocol_value.assert_called_once_with("ap_latched", "password_invalid", False)
     config.set_raw_provider_config_value.assert_called_once_with(
-        INSTANCE_ID, "password_markers_reviewed", True
+        INSTANCE_ID, "password_markers_reviewed_v2", True
     )
 
 
-def test_protocol_players_are_reviewed_too() -> None:
-    """
-    Every non-Apple receiver is registered as a protocol player.
-
-    Those are exactly the ones a password applies to, and the config controller's
-    own listing drops them, so the review has to read the stored configs itself.
-    """
+def test_native_protocols_are_reviewed_too() -> None:
+    """The review covers every stored AirPlay protocol, an Apple TV's native one included."""
     prov, config = _password_marker_provider(
-        reviewed=False, markers={"spb_latched": True}, player_type="protocol"
+        reviewed=False, markers={"spb_latched": True}, role="native"
     )
 
     prov._drop_unverified_password_markers()
 
-    config.set_raw_player_config_value.assert_called_once_with(
-        "spb_latched", "password_invalid", False
-    )
+    config.set_protocol_value.assert_called_once_with("spb_latched", "password_invalid", False)
 
 
 def test_password_markers_are_reviewed_only_on_the_first_load() -> None:
@@ -1149,8 +1476,20 @@ def test_password_markers_are_reviewed_only_on_the_first_load() -> None:
 
     prov._drop_unverified_password_markers()
 
-    config.set_raw_player_config_value.assert_not_called()
+    config.set_protocol_value.assert_not_called()
     config.get.assert_not_called()
+
+
+def test_markers_reviewed_by_an_earlier_release_are_reviewed_again() -> None:
+    """Markers written for a pairing refusal after the first review are dropped once more."""
+    prov, config = _password_marker_provider(reviewed=False, markers={"ap_latched": True})
+    config.get_raw_provider_config_value.side_effect = lambda _instance_id, key, _default: (
+        key == "password_markers_reviewed"
+    )
+
+    prov._drop_unverified_password_markers()
+
+    config.set_protocol_value.assert_called_once_with("ap_latched", "password_invalid", False)
 
 
 def test_a_failed_review_is_retried_on_the_next_load() -> None:
@@ -1161,7 +1500,7 @@ def test_a_failed_review_is_retried_on_the_next_load() -> None:
     which is the state this review exists to undo.
     """
     prov, config = _password_marker_provider(reviewed=False, markers={"ap_latched": True})
-    config.set_raw_player_config_value.side_effect = RuntimeError("config write failed")
+    config.set_protocol_value.side_effect = RuntimeError("config write failed")
 
     with pytest.raises(RuntimeError):
         prov._drop_unverified_password_markers()
@@ -1177,11 +1516,11 @@ def _compat_pin_provider(
     config = cast("MagicMock", prov.mass.config)
     config.get_raw_provider_config_value.return_value = reviewed
     config.get.return_value = {
-        player_id: {"player_id": player_id, "provider": INSTANCE_ID, "player_type": "player"}
-        for player_id in modes
-    } | {"other": {"player_id": "other", "provider": "sonos", "player_type": "player"}}
-    config.get_raw_player_config_value.side_effect = lambda player_id, _key, _default=None: modes[
-        player_id
+        protocol_id: {"player_id": f"pl_{protocol_id}", "provider": INSTANCE_ID, "role": "audio"}
+        for protocol_id in modes
+    } | {"other": {"player_id": "pl_other", "provider": "sonos", "role": "native"}}
+    config.get_protocol_value.side_effect = lambda protocol_id, _key, _default=None: modes[
+        protocol_id
     ]
     return prov, config
 
@@ -1200,9 +1539,7 @@ def test_stale_compat_pins_are_reset_once() -> None:
 
     prov._reset_auto_pinned_compat_modes()
 
-    config.set_raw_player_config_value.assert_called_once_with(
-        "ap_pinned", "streaming_mode", "auto"
-    )
+    config.set_protocol_value.assert_called_once_with("ap_pinned", "streaming_mode", "auto")
     config.set_raw_provider_config_value.assert_called_once_with(
         INSTANCE_ID, "compat_pins_reviewed", True
     )
@@ -1214,16 +1551,260 @@ def test_compat_pins_are_reset_only_on_the_first_load() -> None:
 
     prov._reset_auto_pinned_compat_modes()
 
-    config.set_raw_player_config_value.assert_not_called()
+    config.set_protocol_value.assert_not_called()
     config.get.assert_not_called()
 
 
 def test_a_failed_compat_pin_reset_is_retried_on_the_next_load() -> None:
     """A reset that dies part-way leaves nothing behind claiming it ran."""
     prov, config = _compat_pin_provider(reviewed=False, modes={"ap_pinned": "ap2_compat"})
-    config.set_raw_player_config_value.side_effect = RuntimeError("config write failed")
+    config.set_protocol_value.side_effect = RuntimeError("config write failed")
 
     with pytest.raises(RuntimeError):
         prov._reset_auto_pinned_compat_modes()
 
     config.set_raw_provider_config_value.assert_not_called()
+
+
+def test_a_remote_command_of_a_speaker_controls_its_set() -> None:
+    """A command a HomePod of a set reports acts on the player of the set."""
+    prov, airplay_set = _remote_command_player(None)
+    speaker = MagicMock(owner=airplay_set)
+    speaker.player = None
+
+    prov.handle_remote_command(speaker, AirPlayRemoteCommand.PAUSE)
+
+    bridge_manager = cast("MagicMock", prov._bridge_manager)
+    bridge_manager.get_transport_command_target.assert_called_once_with("apc43875e9e53a")
+    cast("MagicMock", prov.mass).players.cmd_pause.assert_called_once_with("plc43875e9e53a")
+
+
+@pytest.mark.parametrize(("interval_ms", "seconds"), [(30_000, 30), (-15_000, -15)])
+def test_remote_skip_skips_within_what_plays(interval_ms: int, seconds: int) -> None:
+    """A skip asked of the receiver skips on its player, in whole seconds."""
+    prov, airplay_player = _remote_command_player(None)
+
+    prov.handle_remote_command(airplay_player, AirPlayRemoteCommand.SKIP, interval_ms=interval_ms)
+
+    cast("MagicMock", prov.mass).players.cmd_skip.assert_called_once_with("plc43875e9e53a", seconds)
+
+
+@pytest.mark.parametrize(("position_ms", "seconds"), [(305_525, 306), (0, 0)])
+def test_remote_seek_goes_to_the_position_in_whole_seconds(position_ms: int, seconds: int) -> None:
+    """A scrub on the receiver seeks its player to that position, in whole seconds."""
+    prov, airplay_player = _remote_command_player(None)
+
+    prov.handle_remote_command(airplay_player, AirPlayRemoteCommand.SEEK, position_ms=position_ms)
+
+    cast("MagicMock", prov.mass).players.cmd_seek.assert_called_once_with("plc43875e9e53a", seconds)
+
+
+def test_remote_stop_stops_the_player() -> None:
+    """The stop button of the receiver stops its player."""
+    prov, airplay_player = _remote_command_player(None)
+    airplay_player.stream.start_pending = False
+
+    prov.handle_remote_command(airplay_player, AirPlayRemoteCommand.STOP)
+
+    cast("MagicMock", prov.mass).players.cmd_stop.assert_called_once_with("plc43875e9e53a")
+
+
+def test_remote_stop_is_acted_on_while_the_own_stream_starts() -> None:
+    """A stop is never taken for an echo, also not while the stream of Music Assistant starts."""
+    prov, airplay_player = _remote_command_player(None)
+    airplay_player.stream.running = True
+    airplay_player.stream.start_pending = True
+
+    prov.handle_remote_command(airplay_player, AirPlayRemoteCommand.STOP)
+
+    cast("MagicMock", prov.mass).players.cmd_stop.assert_called_once_with("plc43875e9e53a")
+
+
+def test_remote_shuffle_and_repeat_set_what_they_ask_for() -> None:
+    """A tap on shuffle or repeat sets the state it asks for on the player."""
+    prov, airplay_player = _remote_command_player(None)
+
+    prov.handle_remote_command(airplay_player, AirPlayRemoteCommand.SHUFFLE, shuffle_enabled=True)
+    prov.handle_remote_command(
+        airplay_player, AirPlayRemoteCommand.REPEAT, repeat_mode=RepeatMode.ONE
+    )
+
+    players = cast("MagicMock", prov.mass).players
+    players.cmd_shuffle.assert_called_once_with("plc43875e9e53a", shuffle_enabled=True)
+    players.cmd_repeat.assert_called_once_with("plc43875e9e53a", RepeatMode.ONE)
+
+
+def _playing_player(
+    player_id: str, source: PlayerSource | None = None, current_media: PlayerMedia | None = None
+) -> Any:
+    """Return a player that plays on its own: the given source, else its queue."""
+    return SimpleNamespace(
+        player_id=player_id,
+        synced_to=None,
+        active_group=None,
+        active_source=source.id if source else player_id,
+        source_list=[source] if source else [],
+        current_media=current_media,
+    )
+
+
+def _queue(items: int = 3, **state: Any) -> PlayerQueue:
+    """Return a queue that plays, holding the given number of items, in the given state."""
+    return PlayerQueue(
+        queue_id="queue", active=True, display_name="Queue", available=True, items=items, **state
+    )
+
+
+def test_receiver_offers_the_commands_of_the_sendspin_session() -> None:
+    """A bridged device offers what the player its Sendspin session acts on can do."""
+    prov, airplay_player = _remote_command_player("sendspin-session")
+    turntable = PlayerSource(id="source://turntable", name="Turntable")
+    players = cast("MagicMock", prov.mass).players
+    players.get_player.side_effect = {
+        "sendspin-session": _playing_player("sendspin-session", turntable)
+    }.get
+    players.get_active_queue.return_value = None
+
+    assert prov.get_remote_controls(airplay_player) == RemoteControls(
+        [AirPlayRemoteCommand.PLAY, AirPlayRemoteCommand.STOP]
+    )
+
+
+def test_a_speaker_offers_the_commands_of_its_set() -> None:
+    """A HomePod of a set offers the commands of what its set plays."""
+    prov, airplay_set = _remote_command_player(None)
+    speaker = MagicMock(owner=airplay_set)
+    radio = PlayerMedia(uri="library://radio/1", media_type=MediaType.RADIO)
+    players = cast("MagicMock", prov.mass).players
+    players.get_player.side_effect = {
+        "plc43875e9e53a": _playing_player("plc43875e9e53a", current_media=radio)
+    }.get
+    players.get_active_queue.return_value = _queue()
+
+    assert prov.get_remote_controls(speaker) == RemoteControls(
+        [
+            AirPlayRemoteCommand.PLAY,
+            AirPlayRemoteCommand.STOP,
+            AirPlayRemoteCommand.NEXT,
+            AirPlayRemoteCommand.PREVIOUS,
+        ]
+    )
+
+
+def test_a_group_member_offers_the_commands_of_what_its_group_plays() -> None:
+    """A member offers the commands of the media of its group, which its own follows later."""
+    prov, airplay_player = _remote_command_player(None)
+    radio = PlayerMedia(uri="library://radio/1", media_type=MediaType.RADIO)
+    member = _playing_player("plc43875e9e53a")
+    member.active_group = "group"
+    players = cast("MagicMock", prov.mass).players
+    players.get_player.side_effect = {
+        "plc43875e9e53a": member,
+        "group": _playing_player("group", current_media=radio),
+    }.get
+    players.get_active_queue.return_value = _queue()
+
+    assert prov.get_remote_controls(airplay_player) == RemoteControls(
+        [
+            AirPlayRemoteCommand.PLAY,
+            AirPlayRemoteCommand.STOP,
+            AirPlayRemoteCommand.NEXT,
+            AirPlayRemoteCommand.PREVIOUS,
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "commands"),
+    [
+        (
+            "Apple TV 4K",
+            [
+                AirPlayRemoteCommand.PLAY,
+                AirPlayRemoteCommand.STOP,
+                AirPlayRemoteCommand.NEXT,
+                AirPlayRemoteCommand.PREVIOUS,
+            ],
+        ),
+        ("HomeView", [AirPlayRemoteCommand.PLAY, AirPlayRemoteCommand.STOP]),
+    ],
+)
+def test_an_apple_tv_offers_next_and_previous_for_a_single_item(
+    model: str, commands: list[AirPlayRemoteCommand]
+) -> None:
+    """
+    An Apple TV offers next and previous also while its queue holds a single item.
+
+    Its own Now Playing panel keeps the first list for the whole session, also for what plays
+    later in it, while other receivers follow a change.
+    """
+    prov, airplay_player = _remote_command_player(None)
+    airplay_player.device_info.manufacturer = "Apple Inc."
+    airplay_player.device_info.model = model
+    radio = PlayerMedia(uri="library://radio/1", media_type=MediaType.RADIO)
+    players = cast("MagicMock", prov.mass).players
+    players.get_player.side_effect = {
+        "plc43875e9e53a": _playing_player("plc43875e9e53a", current_media=radio)
+    }.get
+    players.get_active_queue.return_value = _queue(items=1)
+
+    assert prov.get_remote_controls(airplay_player).commands == commands
+
+
+def test_a_receiver_shows_the_shuffle_and_repeat_of_the_queue() -> None:
+    """The shuffle and repeat buttons of a receiver show the state of the queue that plays."""
+    prov, airplay_player = _remote_command_player(None)
+    track = PlayerMedia(uri="library://track/1", media_type=MediaType.TRACK, duration=180)
+    players = cast("MagicMock", prov.mass).players
+    players.get_player.side_effect = {
+        "plc43875e9e53a": _playing_player("plc43875e9e53a", current_media=track)
+    }.get
+    players.get_active_queue.return_value = _queue(shuffle_enabled=True, repeat_mode=RepeatMode.ALL)
+
+    controls = prov.get_remote_controls(airplay_player)
+
+    assert controls.shuffle_enabled is True
+    assert controls.repeat_mode == RepeatMode.ALL
+
+
+@pytest.mark.parametrize("repeat_mode", [None, RepeatMode("sometimes")])
+def test_a_repeat_mode_a_source_does_not_name_shows_as_off(repeat_mode: RepeatMode | None) -> None:
+    """A state a source has not told, or a repeat mode Music Assistant cannot name, shows as off."""
+    prov, airplay_player = _remote_command_player(None)
+    app = PlayerSource(
+        id="source://app", name="App", can_shuffle=True, can_repeat=True, repeat_mode=repeat_mode
+    )
+    players = cast("MagicMock", prov.mass).players
+    players.get_player.side_effect = {"plc43875e9e53a": _playing_player("plc43875e9e53a", app)}.get
+    players.get_active_queue.return_value = None
+
+    assert prov.get_remote_controls(airplay_player) == RemoteControls(
+        [
+            AirPlayRemoteCommand.PLAY,
+            AirPlayRemoteCommand.STOP,
+            AirPlayRemoteCommand.SHUFFLE,
+            AirPlayRemoteCommand.REPEAT,
+        ],
+        shuffle_enabled=False,
+        repeat_mode=RepeatMode.OFF,
+    )
+
+
+@pytest.mark.parametrize("event_type", [EventType.PLAYER_UPDATED, EventType.QUEUE_UPDATED])
+async def test_a_player_or_queue_update_refreshes_the_controls_of_receivers_that_play(
+    event_type: EventType,
+) -> None:
+    """After any player or queue update, every receiver that plays is told its controls."""
+    prov = _make_provider()
+    playing, idle, speaker = MagicMock(), MagicMock(), MagicMock()
+    for player, running in ((playing, True), (idle, False), (speaker, True)):
+        player.stream.running = running
+        player.stream.send_remote_controls = AsyncMock()
+    prov._speakers = {"speaker": speaker}
+
+    with patch.object(prov, "get_players", return_value=[playing, idle]):
+        await prov._on_player_or_queue_updated(MassEvent(event_type, object_id="other"))
+
+    playing.stream.send_remote_controls.assert_awaited_once_with()
+    speaker.stream.send_remote_controls.assert_awaited_once_with()
+    idle.stream.send_remote_controls.assert_not_awaited()

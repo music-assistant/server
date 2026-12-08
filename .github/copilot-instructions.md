@@ -16,6 +16,18 @@ If the PR references an issue, read it before reviewing the diff. Then judge two
 
 Check whether `music_assistant/helpers/` already covers what new code does; providers are expected to use the shared helpers rather than reimplement. A music provider parsing PLS itself instead of calling `parse_pls` from `music_assistant.helpers.playlists` is a `[PROBLEM]`.
 
+## Event loop
+
+A loop over a listing that can grow large (podcast episodes, a library, a long playlist) with no suspending `await` in its body is a `[PROBLEM]`, whether it builds the items in an async generator or reads all items of one. An `await` that returns without suspending, such as a cache hit, does not count. The fix is `await asyncio.sleep(0)` per item, or `collect_cooperatively` from `music_assistant/helpers/util.py` to read a whole listing. The event loop section in `AGENTS.md` has the rule.
+
+## README files
+
+Controllers and several providers keep their architecture in a `README.md` next to the code. When a change touches such a folder, read its README: one that the change makes wrong or incomplete is a `[PROBLEM]`, and so is a new controller without one.
+
+## Requests to music services
+
+A change that walks a music service's catalogue for one user action or background job, with requests per album, track or page of an artist's discography or a service listing so the count grows with the catalogue, is `[CRITICAL]`. The same goes for building what a service has no endpoint for that way (an artist's tracks from all of its albums), a catalogue listing without a cap, and bypassing a throttler or sending requests while a service has asked us to wait. Paging through the user's own library, through the throttler, is fine. A provider without the endpoint does not offer the feature: `ProviderFeature.ARTIST_TRACKS` and `ProviderFeature.ARTIST_TOPTRACKS` are separate features. The usage policy in `AGENTS.md` has the rule.
+
 ## New providers
 
 When the PR adds files under `music_assistant/providers/`, the matching demo provider is the ground truth — it's the annotated template that encodes the required structure, lifecycle and config schema:

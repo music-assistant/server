@@ -15,12 +15,14 @@ from aiohttp import WSMsgType, web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import ContentType
+from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import HOMEASSISTANT_SYSTEM_USER
 from music_assistant.controllers.players.controller import PlayerController
 from music_assistant.controllers.players.helpers import handle_player_command
 from music_assistant.controllers.streams import live_announcements
+from music_assistant.controllers.streams.announcements import MAX_CLIP_SECONDS
 from music_assistant.controllers.streams.live_announcements import (
     LIVE_ANNOUNCEMENT_ROUTE,
     MAX_CLOSE_REASON_BYTES,
@@ -29,12 +31,21 @@ from music_assistant.controllers.streams.live_announcements import (
 )
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.audio import create_streaming_wave_header
-from tests.common import use_real_create_task
+from tests.common import (
+    MockProtocol,
+    MockProvider,
+    attach_mock,
+    hold_loop_clock,
+    mock_player_mass,
+    use_real_create_task,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
     from aiohttp import ClientWebSocketResponse
+
+    from music_assistant.models.player import Player
 
 PLAYER_ID = "player1"
 BASE_URL = "http://ma.local:8097"
@@ -82,6 +93,7 @@ async def harness_fixture() -> AsyncGenerator[Harness]:
         side_effect=lambda player_id: player if player_id == PLAYER_ID else None
     )
     mass.players.play_announcement = AsyncMock()
+    mass.players.get_power_on_wait = MagicMock(return_value=0)
     # the announcement is dispatched as a task, which must actually run
     use_real_create_task(mass)
     manager = LiveAnnouncementManager(mass, logging.getLogger("test.streams.live_announcements"))
@@ -185,6 +197,30 @@ async def test_the_renderer_is_served_the_finished_clip(harness: Harness) -> Non
 
 
 @pytest.mark.asyncio
+async def test_a_renderer_that_hangs_up_ends_its_stream(harness: Harness) -> None:
+    """A renderer that drops the connection mid-clip ends its stream without an error."""
+    served: list[list[bytes]] = []
+
+    async def _pull(_player_id: str, url: str, **_kwargs: Any) -> None:
+        request, writer = _stream_request(_session_id(url))
+        # the header goes out, and the renderer is gone at the first audio
+        writer.write.side_effect = [None, ConnectionResetError("Cannot write to closing transport")]
+        await harness.manager.serve_stream(request)
+        served.append(_written(writer))
+
+    harness.mass.players.play_announcement = AsyncMock(side_effect=_pull)
+
+    ws = await _start_speaking(harness.client)
+    assert await _reply(ws) == "started"
+    await ws.send_bytes(b"\x01\x02")
+    await ws.send_bytes(b"\x03\x04")
+    await ws.send_str('{"type": "stop"}')
+    assert await _reply(ws) == "finished"
+
+    assert served == [[create_streaming_wave_header(LIVE_FORMAT), b"\x01\x02"]]
+
+
+@pytest.mark.asyncio
 async def test_the_session_lives_as_long_as_the_announcement(harness: Harness) -> None:
     """The audio stays available for as long as the player is playing it."""
     blocked = _block_announcement(harness)
@@ -247,6 +283,33 @@ async def test_a_player_that_never_finishes_is_not_waited_on_forever(
 
 
 @pytest.mark.asyncio
+async def test_the_deadline_leaves_the_time_of_a_clip_after_a_power_on(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A player that takes its full time to start up still has the time to play the clip."""
+    startup_time = 130
+    harness.mass.players.get_power_on_wait = MagicMock(return_value=startup_time)
+    deadlines: list[float] = []
+    real_timeout = asyncio.timeout
+
+    def _timeout(seconds: float | None) -> asyncio.Timeout:
+        if seconds is not None:
+            deadlines.append(seconds)
+        return real_timeout(seconds)
+
+    monkeypatch.setattr(asyncio, "timeout", _timeout)
+
+    ws = await _start_speaking(harness.client)
+    assert await _reply(ws) == "started"
+    await ws.send_bytes(b"\x01\x02")
+    await ws.send_str('{"type": "stop"}')
+    assert await _reply(ws) == "finished"
+
+    harness.mass.players.get_power_on_wait.assert_called_once_with(PLAYER_ID)
+    assert startup_time + MAX_CLIP_SECONDS + 60 in deadlines
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("player_filter", [[], [PLAYER_ID]], ids=["no filter", "player allowed"])
 async def test_the_announcement_runs_as_the_user_that_spoke_it(
     harness: Harness, player_filter: list[str]
@@ -297,6 +360,7 @@ async def test_a_client_that_goes_silent_ends_its_own_clip(
 ) -> None:
     """Silence ends the clip on its own, so a client that stops sending is not left open."""
     monkeypatch.setattr(live_announcements, "IDLE_TIMEOUT", 0.05)
+    _hold_the_clock_until_audio_arrives(monkeypatch)
 
     ws = await _start_speaking(harness.client)
     assert await _reply(ws) == "started"
@@ -314,6 +378,7 @@ async def test_a_clip_that_keeps_going_is_cut_off(
     # with the idle timeout out of reach, only the wall clock bound can end this clip
     monkeypatch.setattr(live_announcements, "MAX_SESSION_SECONDS", 0.1)
     monkeypatch.setattr(live_announcements, "IDLE_TIMEOUT", 30)
+    _hold_the_clock_until_audio_arrives(monkeypatch)
 
     ws = await _start_speaking(harness.client)
     assert await _reply(ws) == "started"
@@ -503,6 +568,71 @@ async def test_an_unavailable_player_is_rejected(harness: Harness) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_player_switched_off_at_its_power_control_is_accepted(harness: Harness) -> None:
+    """A player that is switched off at its power control takes the clip: it is powered on."""
+    _switch_off(harness.player)
+
+    ws = await _start_speaking(harness.client)
+    assert await _reply(ws) == "started"
+    await ws.send_bytes(b"\x01\x02")
+    await ws.send_str('{"type": "stop"}')
+
+    assert await _reply(ws) == "finished"
+    harness.mass.players.play_announcement.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_power_on_that_fails_is_reported_and_not_as_finished(harness: Harness) -> None:
+    """A switched-off player that can not be reached once it started up is reported as such."""
+    _switch_off(harness.player)
+    harness.mass.players.play_announcement = AsyncMock(
+        side_effect=PlayerUnavailableError("Player Kitchen could not be reached")
+    )
+
+    ws = await _start_speaking(harness.client)
+    assert await _reply(ws) == "started"
+    await ws.send_bytes(b"\x01\x02")
+    await ws.send_str('{"type": "stop"}')
+
+    message = await asyncio.wait_for(ws.receive_json(), timeout=REPLY_TIMEOUT)
+    assert message == {"type": "error", "message": "Player Kitchen could not be reached"}
+    assert harness.manager.active_sessions == 0
+
+
+@pytest.mark.asyncio
+async def test_a_player_that_still_needs_setup_is_rejected(harness: Harness) -> None:
+    """A player whose device answers but still has to be set up can not take the clip."""
+    player, protocol = _device_player()
+    protocol._attr_needs_setup = True
+    player.update_state(signal_event=False, force_update=True)
+    harness.mass.players.get_player.side_effect = lambda _player_id: player
+
+    ws = await _start_speaking(harness.client)
+
+    assert await _close_code(ws) == REJECTED
+    harness.mass.players.play_announcement.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_player_that_needs_setup_once_the_clip_is_spoken_is_reported(
+    harness: Harness,
+) -> None:
+    """A player that lost its setup while the clip was spoken is reported, not announced on."""
+    player, protocol = _device_player()
+    harness.mass.players.get_player.side_effect = lambda _player_id: player
+    ws = await _start_speaking(harness.client)
+    assert await _reply(ws) == "started"
+
+    protocol._attr_needs_setup = True
+    player.update_state(signal_event=False, force_update=True)
+    await ws.send_bytes(b"\x01\x02")
+    await ws.send_str('{"type": "stop"}')
+
+    assert await _reply(ws) == "error"
+    harness.mass.players.play_announcement.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_a_long_rejection_reason_still_reaches_the_client(harness: Harness) -> None:
     """The reason quotes what the client sent, which must still fit in a close frame."""
     ws = await harness.client.ws_connect(LIVE_ANNOUNCEMENT_ROUTE)
@@ -550,10 +680,25 @@ def _player() -> MagicMock:
     """Return the player the tests announce on."""
     player = MagicMock()
     player.player_id = PLAYER_ID
-    player.display_name = "Kitchen"
+    player.name = "Kitchen"
     player.available = True
-    player.protocol_parent_id = None
+    player.offline_by_power_control = False
+    # a shared speaker: none of its protocols is the private client player of a user
+    player.attached_protocols = {}
     return player
+
+
+def _switch_off(player: MagicMock) -> None:
+    """Let a player be switched off at its power control: available, its device away."""
+    player.offline_by_power_control = True
+
+
+def _device_player() -> tuple[Player, MockProtocol]:
+    """Return a real player with the protocol of a device that is reachable and set up."""
+    provider = MockProvider("airplay", mass=mock_player_mass())
+    player, protocol = attach_mock(provider, "ap_kitchen", "Kitchen", player_id=PLAYER_ID)
+    player.update_state(signal_event=False, force_update=True)
+    return player, protocol
 
 
 def _announce_through_player_commands(harness: Harness) -> list[tuple[str, User | None]]:
@@ -609,6 +754,21 @@ def _serve_the_clip_when_announced(harness: Harness) -> list[list[bytes]]:
 
     harness.mass.players.play_announcement = AsyncMock(side_effect=_pull)
     return served
+
+
+def _hold_the_clock_until_audio_arrives(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hold the event loop's clock still until the first audio has reached the clip."""
+    arrived = False
+    write = LiveAnnouncementSession.write
+
+    async def _write(session: LiveAnnouncementSession, chunk: bytes) -> None:
+        nonlocal arrived
+        await write(session, chunk)
+        arrived = True
+
+    monkeypatch.setattr(LiveAnnouncementSession, "write", _write)
+    # a session arms its bounds before its audio arrives: a stall could end the clip without it
+    hold_loop_clock(monkeypatch, until=lambda: arrived)
 
 
 async def _wait(event: asyncio.Event) -> None:

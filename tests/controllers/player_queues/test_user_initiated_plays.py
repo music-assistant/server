@@ -58,7 +58,7 @@ def test_directly_enqueued_track_is_user_initiated() -> None:
 
 
 async def test_mark_album_played_is_user_initiated() -> None:
-    """Crediting an album play records it as a user-initiated play."""
+    """Crediting an album play records it as a user-initiated play of the track's user."""
     tracker = PlayerQueuesController.__new__(PlayerQueuesController)
     tracker.logger = Mock()
     mark = AsyncMock()
@@ -74,11 +74,12 @@ async def test_mark_album_played_is_user_initiated() -> None:
         album_type=AlbumType.ALBUM,
     )
     track = Track(item_id="t1", provider="library", name="T", provider_mappings=set())
-    data = cast("PlayerQueueData", Mock(userid="u1", queue=Mock(queue_id="q1")))
+    data = cast("PlayerQueueData", Mock(userid="owner", queue=Mock(queue_id="q1")))
 
-    await tracker._mark_album_played(album, track, data)
+    await tracker._mark_album_played(album, track, data, "u1")
 
     assert mark.call_args.kwargs["user_initiated"] is True
+    assert mark.call_args.kwargs["userid"] == "u1"
 
 
 def _resolver() -> tuple[MediaResolver, Mock]:
@@ -419,7 +420,8 @@ async def test_configured_add_default_feeds_a_dynamic_queue() -> None:
         is_dynamic=True,
     )
     ctrl = _play_media_controller(track, QueueOption.ADD.value)
-    ctrl._enter_dynamic_mode = AsyncMock()  # type: ignore[method-assign]
+    blend = AsyncMock()
+    ctrl._blend_into_tail = blend  # type: ignore[method-assign]
     queue_data = ctrl._queue_data["q1"]
     queue_data.source_items = [dynamic_playlist]
     queue_data.queue.is_dynamic = True
@@ -429,6 +431,7 @@ async def test_configured_add_default_feeds_a_dynamic_queue() -> None:
 
     await ctrl._handle_play_media("q1", track)
 
-    # expanding it into the queue would only have the pool rebuild discard those tracks again
+    # the pool mixes its tracks in as the source's share, so it is not expanded into the queue too
     cast("AsyncMock", ctrl._media_resolver._resolve_media_items).assert_not_called()
+    blend.assert_awaited_once_with("q1", [track])
     assert track in queue_data.source_items

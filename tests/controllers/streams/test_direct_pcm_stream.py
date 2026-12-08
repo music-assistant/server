@@ -8,7 +8,13 @@ from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
-from music_assistant_models.enums import ContentType, MediaType, StreamType
+from music_assistant_models.enums import (
+    ContentType,
+    CrossfadeMode,
+    MediaType,
+    PlayerFeature,
+    StreamType,
+)
 from music_assistant_models.errors import AudioError
 from music_assistant_models.media_items import AudioFormat, ItemMapping, Radio
 from music_assistant_models.player import PlayerMedia
@@ -67,6 +73,8 @@ def _controller(queue_item: QueueItem) -> tuple[StreamsController, dict[str, Any
         queue_id=QUEUE_ID, active=True, display_name="Player", available=True, items=1
     )
     mass.player_queues.get_item.return_value = queue_item
+    # the queue's player is no group that shares one stream with its members
+    mass.players.get_player.return_value.own_protocol.get_shared_stream.return_value = None
     controller = StreamsController(mass)
     call_kwargs: dict[str, Any] = {}
 
@@ -99,8 +107,8 @@ def test_single_item_stream_forwards_the_seek_position(seek_position: int) -> No
     assert call_kwargs["seek_position"] == seek_position
 
 
-def test_single_item_stream_never_mixes_a_declared_tail_overlap() -> None:
-    """A direct PCM stream of a single item plays a declared overlap as part of the item."""
+def test_single_item_stream_without_a_player_never_mixes_a_declared_tail_overlap() -> None:
+    """A direct PCM stream with no player to mix for plays a declared overlap as part of the item."""
     queue_item = _queue_item(0)
     assert queue_item.streamdetails is not None
     queue_item.streamdetails.tail_overlap = TailOverlap(duration=3.0, next_queue_item_id="item-2")
@@ -275,15 +283,15 @@ async def test_direct_radio_stream_is_served_only_once_the_overlay_mix_emits_aud
 
 
 @pytest.mark.parametrize(
-    ("requested_session", "marked"),
+    ("requested_session", "served"),
     [("session-2", True), ("session-1", False), (None, True)],
     ids=["current load", "superseded load", "no session named"],
 )
 @pytest.mark.asyncio
-async def test_direct_pcm_stream_marks_served_only_for_the_queue_current_load(
-    requested_session: str | None, marked: bool
+async def test_direct_pcm_stream_plays_only_for_the_queue_current_load(
+    requested_session: str | None, served: bool
 ) -> None:
-    """A stream left over from a superseded load serves nothing the current load should count."""
+    """A stream left over from a superseded load ends without audio and serves nothing."""
     controller = _pcm_stream_controller()
     cast("Any", controller.mass.player_queues.queue_data_or_none).return_value = SimpleNamespace(
         session_id="session-2"
@@ -292,8 +300,277 @@ async def test_direct_pcm_stream_marks_served_only_for_the_queue_current_load(
     media.queue_session_id = requested_session
 
     stream = controller.get_stream(media, PCM_FORMAT)
+    chunks = [chunk async for chunk in stream]
+
+    assert chunks == ([b"chunk-1", b"chunk-2"] if served else [])
+    mark_item_served = cast("MagicMock", controller.mass.player_queues.mark_item_served)
+    assert mark_item_served.called is served
+
+
+@pytest.mark.asyncio
+async def test_direct_pcm_stream_ends_once_its_session_is_replaced() -> None:
+    """A stream stops at the first chunk after the queue moved on to another session."""
+    controller = _pcm_stream_controller()
+    queue_data = SimpleNamespace(session_id="session-1")
+    cast("Any", controller.mass.player_queues.queue_data_or_none).return_value = queue_data
+    media = _media()
+    media.queue_session_id = "session-1"
+
+    stream = controller.get_stream(media, PCM_FORMAT)
     assert await anext(stream) == b"chunk-1"
+    queue_data.session_id = "session-2"
+
+    assert [chunk async for chunk in stream] == []
+
+
+def _gapless_player(*, supports_enqueue: bool) -> MagicMock:
+    """Build a player protocol that plays gapless and takes raw PCM without flow mode."""
+    player = MagicMock()
+    player.flow_mode = False
+    player.supported_features = {PlayerFeature.GAPLESS_PLAYBACK}
+    if supports_enqueue:
+        player.supported_features.add(PlayerFeature.ENQUEUE)
+    player.supports_feature.side_effect = player.supported_features.__contains__
+    return player
+
+
+@pytest.mark.asyncio
+async def test_direct_pcm_stream_crossfades_on_a_gapless_player() -> None:
+    """A gapless player gets the crossfade stream, which mixes the next item into the end."""
+    controller = _pcm_stream_controller()
+    cast("Any", controller.mass.players.get_output_protocol).return_value = _gapless_player(
+        supports_enqueue=True
+    )
+    cast("Any", controller.mass.player_queues.get).return_value = PlayerQueue(
+        queue_id=QUEUE_ID,
+        active=True,
+        display_name="Player",
+        available=True,
+        items=2,
+        crossfade_enabled=True,
+    )
+    cast("Any", controller.mass.config.get_raw_core_config_value).side_effect = (
+        lambda _domain, _key, default: default
+    )
+    queue_item = _queue_item(0)
+    assert queue_item.streamdetails is not None
+    queue_item.streamdetails.media_type = MediaType.TRACK
+    cast("Any", controller.mass.player_queues.get_item).return_value = queue_item
+    audio = cast("Any", controller.audio)
+    audio.fade_into_pending.return_value = False
+    audio.get_queue_item_stream_with_smartfade.side_effect = lambda **_kwargs: _pcm_chunks(
+        (b"mixed",)
+    )
+
+    stream = controller.get_stream(_media(), PCM_FORMAT, player_id=QUEUE_ID)
+
+    assert [chunk async for chunk in stream] == [b"mixed"]
+    smartfade_kwargs = audio.get_queue_item_stream_with_smartfade.call_args.kwargs
+    assert smartfade_kwargs["crossfade_mode"] != CrossfadeMode.DISABLED
+    audio.get_queue_item_stream.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("player_present", "gapless", "details_known", "fade_in_pending", "mixed_with"),
+    [
+        (True, True, True, False, CrossfadeMode.STANDARD_CROSSFADE),
+        (True, True, True, True, CrossfadeMode.STANDARD_CROSSFADE),
+        (True, False, True, False, None),
+        (True, False, True, True, CrossfadeMode.DISABLED),
+        (True, True, False, False, None),
+        (True, True, False, True, CrossfadeMode.DISABLED),
+        (False, True, True, False, None),
+        (False, True, True, True, None),
+    ],
+    ids=[
+        "gapless player",
+        "gapless player, fade into the item pending",
+        "player without gapless",
+        "player without gapless, fade into the item pending",
+        "no stream details",
+        "no stream details, fade into the item pending",
+        "no player",
+        "no player, fade into the item pending",
+    ],
+)
+def test_direct_pcm_stream_decides_the_mix_of_an_item(
+    player_present: bool,
+    gapless: bool,
+    details_known: bool,
+    fade_in_pending: bool,
+    mixed_with: CrossfadeMode | None,
+) -> None:
+    """An item is mixed when its player plays gapless or a fade into it waits, never without one."""
+    controller = _pcm_stream_controller()
+    cast("Any", controller).get_crossfade_mode = MagicMock(
+        return_value=CrossfadeMode.STANDARD_CROSSFADE
+    )
+    player = _gapless_player(supports_enqueue=True)
+    if not gapless:
+        player.supported_features.discard(PlayerFeature.GAPLESS_PLAYBACK)
+    cast("Any", controller.mass.players.get_output_protocol).return_value = player
+    queue_item = _queue_item(0)
+    assert queue_item.streamdetails is not None
+    queue_item.streamdetails.media_type = MediaType.TRACK
+    if not details_known:
+        queue_item.streamdetails = None
+    cast("Any", controller.mass.player_queues.get_item).return_value = queue_item
+    audio = cast("Any", controller.audio)
+    audio.fade_into_pending.return_value = fade_in_pending
+
+    controller.get_stream(_media(), PCM_FORMAT, player_id=QUEUE_ID if player_present else None)
+
+    audio.fade_into_pending.assert_called_once_with(QUEUE_ID, QUEUE_ITEM_ID)
+    smartfade = audio.get_queue_item_stream_with_smartfade
+    if mixed_with is None:
+        smartfade.assert_not_called()
+        audio.get_queue_item_stream.assert_called_once()
+    else:
+        assert smartfade.call_args.kwargs["crossfade_mode"] is mixed_with
+        audio.get_queue_item_stream.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("media_type", "overlay_mixed"),
+    [(MediaType.RADIO, True), (MediaType.TRACK, False)],
+    ids=["radio", "track"],
+)
+def test_direct_pcm_stream_mixes_the_overlay_into_a_radio_item_only(
+    media_type: MediaType, overlay_mixed: bool
+) -> None:
+    """The overlay of the queue rides on the stream of a radio item, not on that of a track."""
+    controller = _pcm_stream_controller()
+    cast("Any", controller.mass.player_queues.get).return_value = PlayerQueue(
+        queue_id=QUEUE_ID,
+        active=True,
+        display_name="Player",
+        available=True,
+        items=1,
+        overlay_enabled=True,
+        overlay_source=ItemMapping(
+            media_type=MediaType.SOUND_EFFECT, item_id="rain", provider="builtin", name="Rain"
+        ),
+    )
+    queue_item = _queue_item(0)
+    assert queue_item.streamdetails is not None
+    queue_item.streamdetails.media_type = media_type
+    cast("Any", controller.mass.player_queues.get_item).return_value = queue_item
+    cast("Any", controller.audio).fade_into_pending.return_value = False
+
+    controller.get_stream(_media(), PCM_FORMAT)
+
+    assert cast("Any", controller.audio).get_overlay_mixed_stream.called is overlay_mixed
+    update_item_context = cast("Any", controller.audio_processing).update_item_context
+    assert update_item_context.call_args.kwargs["queue_processing"].overlay_active is overlay_mixed
+
+
+@pytest.mark.parametrize("overlay_on", [True, False], ids=["overlay on", "overlay off"])
+@pytest.mark.asyncio
+async def test_direct_flow_stream_mixes_the_overlay_and_counts_as_an_output_stream(
+    overlay_on: bool,
+) -> None:
+    """The flow stream of a queue carries its overlay and registers as playing while it streams."""
+    controller = _pcm_stream_controller()
+    player = _gapless_player(supports_enqueue=True)
+    player.flow_mode = True
+    cast("Any", controller.mass.players.get_output_protocol).return_value = player
+    cast("Any", controller.mass.player_queues.get).return_value = PlayerQueue(
+        queue_id=QUEUE_ID,
+        active=True,
+        display_name="Player",
+        available=True,
+        items=1,
+        overlay_enabled=overlay_on,
+        overlay_source=ItemMapping(
+            media_type=MediaType.SOUND_EFFECT, item_id="rain", provider="builtin", name="Rain"
+        ),
+    )
+    audio = cast("Any", controller.audio)
+    audio.get_queue_flow_stream.side_effect = lambda **_kwargs: _pcm_chunks((b"flow",))
+    audio.get_overlay_mixed_stream.side_effect = lambda _queue, _audio, _fmt: _pcm_chunks(
+        (b"flow with overlay",)
+    )
+
+    stream = controller.get_stream(_media(), PCM_FORMAT, player_id=QUEUE_ID)
+    assert controller.output_stream_active() is False
+    chunk = await anext(stream)
+    assert controller.output_stream_active() is True
     await stream.aclose()
 
-    mark_item_served = cast("MagicMock", controller.mass.player_queues.mark_item_served)
-    assert mark_item_served.called is marked
+    assert chunk == (b"flow with overlay" if overlay_on else b"flow")
+    update_item_context = cast("Any", controller.audio_processing).update_item_context
+    assert update_item_context.call_args.kwargs["queue_processing"].overlay_active is overlay_on
+    assert controller.output_stream_active() is False
+
+
+def test_direct_pcm_stream_mixes_for_the_player_and_load_it_was_asked_for() -> None:
+    """The mixes of the item are made for the player and the load the stream was asked for."""
+    controller = _pcm_stream_controller()
+    cast("Any", controller.mass.players.get_output_protocol).return_value = _gapless_player(
+        supports_enqueue=True
+    )
+    audio = cast("Any", controller.audio)
+    audio.fade_into_pending.return_value = True
+    media = _media()
+    media.queue_session_id = "session-1"
+
+    controller.get_stream(media, PCM_FORMAT, player_id="sync-group")
+
+    smartfade_kwargs = audio.get_queue_item_stream_with_smartfade.call_args.kwargs
+    assert smartfade_kwargs["player_id"] == "sync-group"
+    assert smartfade_kwargs["session_id"] == "session-1"
+
+
+@pytest.mark.parametrize(
+    ("supports_enqueue", "loaded"),
+    [(True, True), (False, False)],
+    ids=["enqueue player", "player without enqueue"],
+)
+@pytest.mark.asyncio
+async def test_direct_pcm_stream_reports_the_item_loaded_to_an_enqueue_player(
+    supports_enqueue: bool, loaded: bool
+) -> None:
+    """Only a player that takes the next item gets it lined up from the first chunk on."""
+    controller = _pcm_stream_controller()
+    cast("Any", controller.mass.players.get_output_protocol).return_value = _gapless_player(
+        supports_enqueue=supports_enqueue
+    )
+    cast("Any", controller.audio).fade_into_pending.return_value = False
+    player_queues = cast("Any", controller.mass.player_queues)
+
+    stream = controller.get_stream(_media(), PCM_FORMAT, player_id=QUEUE_ID)
+    assert await anext(stream) == b"chunk-1"
+    assert await anext(stream) == b"chunk-2"
+    await stream.aclose()
+
+    if loaded:
+        player_queues.track_loaded_in_buffer.assert_called_once_with(
+            QUEUE_ID, QUEUE_ITEM_ID, faded_in=False
+        )
+    else:
+        player_queues.track_loaded_in_buffer.assert_not_called()
+    assert player_queues.mark_item_served.called is not loaded
+
+
+@pytest.mark.asyncio
+async def test_direct_pcm_stream_reports_a_faded_in_item_after_it_claimed_the_fade() -> None:
+    """The queue learns the item was faded into, though the stream claims the fade first."""
+    controller = _pcm_stream_controller()
+    cast("Any", controller.mass.players.get_output_protocol).return_value = _gapless_player(
+        supports_enqueue=True
+    )
+    audio = cast("Any", controller.audio)
+    audio.fade_into_pending.return_value = True
+
+    async def _claim_then_play(**_kwargs: object) -> AsyncGenerator[bytes]:
+        audio.fade_into_pending.return_value = False
+        yield b"mixed"
+
+    audio.get_queue_item_stream_with_smartfade.side_effect = _claim_then_play
+
+    stream = controller.get_stream(_media(), PCM_FORMAT, player_id=QUEUE_ID)
+    assert [chunk async for chunk in stream] == [b"mixed"]
+
+    cast("Any", controller.mass.player_queues).track_loaded_in_buffer.assert_called_once_with(
+        QUEUE_ID, QUEUE_ITEM_ID, faded_in=True
+    )

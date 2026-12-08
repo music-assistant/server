@@ -19,6 +19,7 @@ from onedrive_personal_sdk.models.items import (
     ItemParentReference,
 )
 
+from music_assistant.providers.filesystem_local import LocalFileSystemProvider
 from music_assistant.providers.filesystem_onedrive.provider import OneDriveFileSystemProvider
 
 _PARENT = ItemParentReference(drive_id="drive-1")
@@ -261,3 +262,14 @@ async def test_async_init_verifies_auth() -> None:
 
     with pytest.raises(LoginFailed):
         await provider.handle_async_init()
+
+
+async def test_options_match_local_files() -> None:
+    """The options are those of a Local files source."""
+    provider, mocks = _make_provider()
+    mocks.mass.config.get.return_value = {"content_type": "podcasts"}
+    mocks.mass.config.decrypt_string.side_effect = lambda value: value
+
+    entries = await provider.get_config_entries()
+
+    assert entries == await LocalFileSystemProvider.get_config_entries(provider)

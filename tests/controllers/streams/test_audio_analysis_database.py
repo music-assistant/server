@@ -6,10 +6,11 @@ import logging
 import os
 import pathlib
 import sqlite3
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from music_assistant_models.audio_analysis import AudioAnalysisCoverage
 from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.errors import ProviderUnavailableError
 from music_assistant_models.media_items import AudioFormat, ProviderMapping, Track
@@ -22,6 +23,7 @@ from music_assistant.constants import (
     DB_TABLE_SETTINGS,
 )
 from music_assistant.controllers.streams.audio_analysis import (
+    LOUDNESS_ANALYSIS_DOMAIN,
     PROVIDER_LOUDNESS_DOMAIN,
     SMART_FADES_ANALYSIS_DOMAIN,
     SONIC_ANALYSIS_DOMAIN,
@@ -291,6 +293,48 @@ async def test_delete_audio_analysis_removes_only_that_provider_key(
 
 
 @pytest.mark.asyncio
+async def test_delete_measured_loudness_keeps_other_analysis(
+    ctrl: AudioAnalysisController,
+) -> None:
+    """Only the measured loudness of the track goes, under its domain and its instance id."""
+    await ctrl.setup_database()
+    for item_id, provider, domain in (
+        ("t1", "filesystem_local", "loudness_analysis"),
+        ("t1", "fs--a", "loudness_analysis"),
+        ("t1", "fs--a", "provider_loudness"),
+        ("t1", "fs--a", "smart_fades"),
+        ("t2", "fs--a", "loudness_analysis"),
+    ):
+        for table, values in (
+            (AA_TABLE_ANALYSIS, {"header": "{}", "payload": b"", "analysis_version": 1}),
+            (AA_TABLE_FAILURES, {"reason": "never retry", "next_retry": None}),
+        ):
+            await ctrl.database.insert(
+                table,
+                {
+                    "media_type": "track",
+                    "item_id": item_id,
+                    "provider": provider,
+                    "aa_provider_domain": domain,
+                    **values,
+                },
+            )
+    mapping = ProviderMapping(
+        item_id="t1", provider_domain="filesystem_local", provider_instance="fs--a"
+    )
+
+    await ctrl.delete_measured_loudness([mapping])
+
+    for table in (AA_TABLE_ANALYSIS, AA_TABLE_FAILURES):
+        rows = await ctrl.database.get_rows(table, limit=0)
+        assert sorted((r["item_id"], r["provider"], r["aa_provider_domain"]) for r in rows) == [
+            ("t1", "fs--a", "provider_loudness"),
+            ("t1", "fs--a", "smart_fades"),
+            ("t2", "fs--a", "loudness_analysis"),
+        ]
+
+
+@pytest.mark.asyncio
 async def test_candidate_queries_read_library_keys_through_temp_table(
     ctrl: AudioAnalysisController, library_db: DatabaseConnection
 ) -> None:
@@ -340,6 +384,133 @@ async def test_candidate_queries_read_library_keys_through_temp_table(
         "SELECT * FROM temp.candidate_tracks", limit=0
     )
     assert leftover == []
+
+
+async def test_coverage_reads_analysis_rows_through_covering_indexes(
+    ctrl: AudioAnalysisController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Coverage counts never read the analysis records, which hold the large payloads."""
+    await ctrl.setup_database()
+    ctrl.mass.providers = [MagicMock(domain="filesystem_local", available=True)]  # type: ignore[misc]
+    ctrl.mass.get_provider = MagicMock(  # type: ignore[method-assign]
+        return_value=MagicMock(analysis_version=2, media_types=frozenset({MediaType.TRACK}))
+    )
+    database = ctrl.database
+    count_from_query = database.get_count_from_query
+    plan_steps: list[str] = []
+
+    async def explain_and_count(query: str, params: dict[str, Any] | None = None) -> int:
+        rows = await database.get_rows_from_query(f"EXPLAIN QUERY PLAN {query}", params, limit=0)
+        plan_steps.extend(row["detail"] for row in rows)
+        return await count_from_query(query, params)
+
+    monkeypatch.setattr(database, "get_count_from_query", explain_and_count)
+    await ctrl.get_coverage(SONIC_ANALYSIS_DOMAIN)
+
+    # the pending count aliases the analysis table as "an"
+    analysis_reads = [
+        step
+        for step in plan_steps
+        if step.split()[0] in ("SCAN", "SEARCH") and step.split()[1] in (AA_TABLE_ANALYSIS, "an")
+    ]
+    assert len(analysis_reads) == 3
+    assert all("COVERING INDEX" in step for step in analysis_reads), analysis_reads
+
+
+@pytest.mark.asyncio
+async def test_analysis_count_and_rows_hold_the_tracks_of_one_domain(
+    ctrl: AudioAnalysisController,
+) -> None:
+    """The analysis count and rows of a domain hold only that domain's track rows."""
+    await ctrl.setup_database()
+    for media_type, item_id, domain in (
+        ("track", "t1", SONIC_ANALYSIS_DOMAIN),
+        ("track", "t2", SONIC_ANALYSIS_DOMAIN),
+        ("track", "t3", SMART_FADES_ANALYSIS_DOMAIN),
+        ("podcast_episode", "e1", SONIC_ANALYSIS_DOMAIN),
+    ):
+        await ctrl.database.insert(
+            AA_TABLE_ANALYSIS,
+            {
+                "media_type": media_type,
+                "item_id": item_id,
+                "provider": "fs--a",
+                "aa_provider_domain": domain,
+                "header": "{}",
+                "payload": b"",
+            },
+        )
+    await ctrl.database.commit()
+
+    count = await ctrl.get_audio_analysis_count(SONIC_ANALYSIS_DOMAIN)
+    rows = [row async for row in ctrl.iter_audio_analysis_rows(SONIC_ANALYSIS_DOMAIN)]
+
+    assert count == 2
+    assert sorted(row["item_id"] for row in rows) == ["t1", "t2"]
+
+
+@pytest.mark.asyncio
+async def test_coverage_counts_analyzed_pending_and_stale_tracks(
+    ctrl: AudioAnalysisController, library_db: DatabaseConnection
+) -> None:
+    """Coverage counts rows of an older version or none as stale and their tracks as pending."""
+    await ctrl.setup_database()
+    ctrl.mass.providers = [MagicMock(domain="filesystem_local", available=True)]  # type: ignore[misc]
+    ctrl.mass.get_provider = MagicMock(  # type: ignore[method-assign]
+        return_value=MagicMock(analysis_version=5, media_types=frozenset({MediaType.TRACK}))
+    )
+    for item_id in ("t1", "t2", "t3", "t4", "t5", "t6"):
+        await library_db.insert(
+            DB_TABLE_PROVIDER_MAPPINGS,
+            {
+                "provider_item_id": item_id,
+                "provider_instance": "fs--a",
+                "provider_domain": "filesystem_local",
+                "media_type": "track",
+            },
+        )
+    await library_db.commit()
+    # t1 is analyzed at the current version, t2 at an older one, t3 at none and t5 and t6
+    # not at all; the rows of another domain and of an episode count for nothing
+    for media_type, item_id, domain, version in (
+        ("track", "t1", SONIC_ANALYSIS_DOMAIN, 5),
+        ("track", "t2", SONIC_ANALYSIS_DOMAIN, 4),
+        ("track", "t3", SONIC_ANALYSIS_DOMAIN, None),
+        ("track", "t1", SMART_FADES_ANALYSIS_DOMAIN, 1),
+        ("podcast_episode", "e1", SONIC_ANALYSIS_DOMAIN, None),
+    ):
+        await ctrl.database.insert(
+            AA_TABLE_ANALYSIS,
+            {
+                "media_type": media_type,
+                "item_id": item_id,
+                "provider": "fs--a",
+                "aa_provider_domain": domain,
+                "header": "{}",
+                "payload": b"",
+                "analysis_version": version,
+            },
+        )
+    # t4 failed at the current version and is not retried
+    await ctrl.database.insert(
+        AA_TABLE_FAILURES,
+        {
+            "media_type": "track",
+            "item_id": "t4",
+            "provider": "fs--a",
+            "aa_provider_domain": SONIC_ANALYSIS_DOMAIN,
+            "reason": "never retry",
+            "analysis_version": 5,
+            "next_retry": None,
+        },
+    )
+    await ctrl.database.commit()
+
+    coverage = await ctrl.get_coverage(SONIC_ANALYSIS_DOMAIN)
+
+    assert coverage == AudioAnalysisCoverage(
+        analyzed=3, pending=4, stale_version=2, analysis_version=5
+    )
 
 
 @pytest.mark.asyncio
@@ -579,7 +750,7 @@ async def test_tracks_audio_metadata_matches_single_track_lookup(
         (128.0, "D"),
         (None, "F# minor"),
         None,
-        None,
+        (90.0, None),
         None,
         None,
         (140.0, None),
@@ -587,6 +758,35 @@ async def test_tracks_audio_metadata_matches_single_track_lookup(
         (110.0, "A"),
         (128.0, "D"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_tracks_audio_metadata_energy_level_matches_single_track_lookup(
+    ctrl: AudioAnalysisController,
+) -> None:
+    """Both lookups take the loudness for the energy level from the first-listed provider."""
+    await _setup_metadata_fixture(ctrl)
+    domains = (SMART_FADES_ANALYSIS_DOMAIN, SONIC_ANALYSIS_DOMAIN, LOUDNESS_ANALYSIS_DOMAIN)
+    ctrl.mass.get_providers = MagicMock(  # type: ignore[method-assign]
+        return_value=[_aa_provider(domain) for domain in domains]
+    )
+    stored = [
+        (
+            SONIC_ANALYSIS_DOMAIN,
+            AudioAnalysisData(brightness=0.2, arousal=0.6, loudness_integrated=-30.0),
+        ),
+        (LOUDNESS_ANALYSIS_DOMAIN, AudioAnalysisData(loudness_integrated=-20.0)),
+        (PROVIDER_LOUDNESS_DOMAIN, AudioAnalysisData(loudness_integrated=-8.0)),
+    ]
+    for aa_domain, analysis in stored:
+        await ctrl.set_audio_analysis("e1", "fs--a", aa_domain, analysis)
+    tracks = [_track(("e1", "fs--a", ContentType.MP3))]
+
+    batched_result = await ctrl.get_tracks_audio_metadata(tracks)
+
+    assert batched_result == [await ctrl.get_track_audio_metadata(tracks[0])]
+    assert batched_result[0] is not None
+    assert batched_result[0].energy_level == 9
 
 
 @pytest.mark.asyncio

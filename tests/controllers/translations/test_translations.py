@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 import logging
+import re
 from contextlib import contextmanager
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
@@ -44,12 +47,14 @@ from scripts.build_translations import (
     _find_duplicate_keys,
     _flatten_into,
     _resolve_references,
+    build_translation_references,
     build_translations_source,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from pathlib import Path
+
+CONTROLLERS_PATH = Path(translations_module.__file__).parents[1]
 
 
 def _make_controller() -> TranslationController:
@@ -61,6 +66,9 @@ def _make_controller() -> TranslationController:
     ctrl._locale_files = {}
     ctrl._locale_locks = {}
     ctrl._available_locales = {SOURCE_LANGUAGE}
+    ctrl._provider_strings = {}
+    ctrl._references = {}
+    ctrl._provider_references = {}
     return ctrl
 
 
@@ -100,7 +108,7 @@ def test_namespaced_translation_key() -> None:
 
 def test_resolve_references_validated_and_omitted() -> None:
     """A reference reuses an existing string: its target is validated and the key is omitted."""
-    resolved = _resolve_references(
+    source, references = _resolve_references(
         {
             "common.media.recommendations.recommended_tracks.name": "Recommended tracks",
             "provider.deezer.media.recommendations.recommended_tracks.name": (
@@ -108,9 +116,14 @@ def test_resolve_references_validated_and_omitted() -> None:
             ),
         }
     )
-    # the shared (target) string stays; the referencing key is dropped (resolved via the fallback)
-    assert resolved == {
+    # the shared (target) string stays; the referencing key only maps to it
+    assert source == {
         "common.media.recommendations.recommended_tracks.name": "Recommended tracks",
+    }
+    assert references == {
+        "provider.deezer.media.recommendations.recommended_tracks.name": (
+            "common.media.recommendations.recommended_tracks.name"
+        ),
     }
 
 
@@ -251,6 +264,45 @@ def test_get_translation_name_bare_fallback() -> None:
     ctrl = _make_controller()
     ctrl._source = {"common.media.mixes": "Your Mixes"}
     assert ctrl.get_translation("provider.ytmusic.media.mixes.name") == "Your Mixes"
+
+
+def test_get_translation_follows_a_reference() -> None:
+    """A key that reuses another text resolves to that text, or else to a translation of its own."""
+    ctrl = _make_controller()
+    ctrl._source = {
+        "common.config_entries.email.label": "Email",
+        "common.config_entries.username.label": "Username",
+    }
+    ctrl._locales = {
+        "nl": {
+            "common.config_entries.email.label": "E-mail",
+            "common.config_entries.username.label": "Gebruikersnaam",
+            "provider.musicme.config_entries.username.label": "Gebruikersnaam",
+        },
+        "de": {"provider.musicme.config_entries.username.label": "E-Mail"},
+        "fr": {"common.config_entries.username.label": "Nom d'utilisateur"},
+    }
+    ctrl._references = {
+        "provider.musicme.config_entries.username.label": "common.config_entries.email.label"
+    }
+    key = "config_entries.username.label"
+    assert ctrl.get_translation(key, owner="musicme") == "Email"
+    assert ctrl.get_translation(key, "nl", owner="musicme--abc") == "E-mail"
+    assert ctrl.get_translation(key, "de", owner="musicme") == "E-Mail"
+    # an untranslated reference keeps the English text it reuses, not the key's common text
+    assert ctrl.get_translation(key, "fr", owner="musicme") == "Email"
+    # an owner without the reference keeps the common text of the key itself
+    assert ctrl.get_translation(key, owner="spotify") == "Username"
+
+
+def test_every_reference_resolves_to_its_target_text() -> None:
+    """Each referencing key of the built-in strings resolves to the text it reuses."""
+    ctrl = _make_controller()
+    ctrl._source = build_translations_source()
+    ctrl._references = build_translation_references()
+    assert ctrl._references
+    for key, target in ctrl._references.items():
+        assert ctrl.get_translation(key) == ctrl._source[target], key
 
 
 @pytest.mark.asyncio
@@ -712,6 +764,87 @@ def test_provider_specific_error_keys_resolve_with_params() -> None:
         assert arg in resolved, f"{key} did not fill its param: {resolved!r}"
 
 
+def _error_keys_of(package: str) -> list[tuple[str, str, str, int | None]]:
+    """
+    Return the namespace, key, place and argument count of every constant key a controller raises.
+
+    The namespace is the one its translation owner names, or common without an owner. The
+    argument count is None where the arguments are not written out at the raise.
+
+    :param package: The folder of the controller.
+    """
+    own = f"core.{package}"
+    owners = {
+        "self.translation_owner": own,
+        "translation_owner": own,
+        "self.mass.players.translation_owner": "core.players",
+        "self.players.translation_owner": "core.players",
+    }
+    # the players controller raises the refusals and steps of these with its own namespace,
+    # by keyword or at this position
+    players_owned = {"Refuse": None, "Ungroup": None, "_refuse": 2, "_refused": 1}
+    keys: list[tuple[str, str, str, int | None]] = []
+    for path in sorted((CONTROLLERS_PATH / package).glob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            keywords = {keyword.arg: keyword.value for keyword in node.keywords}
+            key = keywords.get("translation_key")
+            if (position := players_owned.get(name)) is not None and len(node.args) > position:
+                key = node.args[position]
+            if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+                continue
+            if name in players_owned:
+                namespace = "core.players"
+            elif (owner := keywords.get("translation_owner")) is None:
+                namespace = "common"
+            else:
+                namespace = owners[ast.unparse(owner)]
+            if position is not None:
+                # the arguments follow the key: as one tuple (_refuse) or one by one (_refused)
+                rest = node.args[position + 1 :]
+                args = rest[0] if name == "_refuse" and rest else ast.Tuple(elts=rest)
+            else:
+                args = keywords.get("translation_args", ast.Tuple(elts=[]))
+            count: int | None = None
+            if isinstance(args, ast.List | ast.Tuple) and not any(
+                isinstance(arg, ast.Starred) for arg in args.elts
+            ):
+                count = len(args.elts)
+            keys.append((namespace, key.value, f"{path.name}:{node.lineno}", count))
+    return keys
+
+
+@pytest.mark.parametrize("package", ["players", "player_queues"])
+def test_every_error_key_of_the_player_controllers_has_a_text(package: str) -> None:
+    """A key without a text shows the generic message of its error type instead of the reason."""
+    source = build_translations_source()
+    keys = _error_keys_of(package)
+
+    assert keys
+    missing = [
+        f"{place}: {namespace}.errors.{key}"
+        for namespace, key, place, _count in keys
+        if f"{namespace}.errors.{key}" not in source and f"common.errors.{key}" not in source
+    ]
+    assert not missing
+
+
+@pytest.mark.parametrize("package", ["players", "player_queues"])
+def test_every_error_text_of_the_player_controllers_gets_its_arguments(package: str) -> None:
+    """A text renders at each raise: it has a placeholder for every argument given, no more."""
+    source = build_translations_source()
+    misfits = []
+    for namespace, key, place, count in _error_keys_of(package):
+        text = source.get(f"{namespace}.errors.{key}") or source.get(f"common.errors.{key}", "")
+        placeholders = {int(index) for index in re.findall(r"\{(\d+)\}", text)}
+        if count is not None and placeholders != set(range(count)):
+            misfits.append(f"{place}: {key} gets {count} argument(s) for {text!r}")
+    assert not misfits
+
+
 def test_media_item_without_translation_key_is_untouched() -> None:
     """A media item with no translation_key keeps its in-code name even under a resolver."""
     ctrl = _nl_controller()
@@ -731,6 +864,7 @@ async def test_build_translations_matches_runtime_source() -> None:
     ctrl = _make_controller()
     await ctrl.setup(None)  # type: ignore[arg-type]  # scans the real repo authoring files
     assert ctrl._source == build_translations_source()
+    assert ctrl._references == build_translation_references()
 
 
 def test_media_names_are_keyed_by_media_type() -> None:

@@ -30,7 +30,7 @@ from music_assistant.controllers.streams.smart_fades.planner.policies import (
     default_policies,
 )
 from music_assistant.models.audio_analysis import AudioAnalysisData
-from tests.controllers.streams.smart_fades.conftest import _analysis_with_bands
+from tests.controllers.streams.smart_fades.planner_rig import analysis_with_bands
 
 LOGGER = logging.getLogger(__name__)
 # the outgoing buffer starts here for a 45 s buffer on a 240 s track
@@ -40,7 +40,7 @@ _T = np.arange(1800) * (240.0 / 1800)
 
 def _kicked(bpm: float = 120.0) -> AudioAnalysisData:
     """Build a 240 s track that kicks throughout."""
-    return _analysis_with_bands(0.5, 0.3, 0.3, 0.3, bpm=bpm)
+    return analysis_with_bands(0.5, 0.3, 0.3, 0.3, bpm=bpm)
 
 
 def _plain(bpm: float) -> AudioAnalysisData:
@@ -59,7 +59,7 @@ def _plain(bpm: float) -> AudioAnalysisData:
 
 def _beatless_intro() -> AudioAnalysisData:
     """Build a 122 BPM track without a kick for its first 40 s."""
-    return _analysis_with_bands(np.where(_T < 40.0, 0.02, 0.5), 0.3, 0.3, 0.3, bpm=122.0)
+    return analysis_with_bands(np.where(_T < 40.0, 0.02, 0.5), 0.3, 0.3, 0.3, bpm=122.0)
 
 
 def _plan(fade_out: AudioAnalysisData, fade_in: AudioAnalysisData) -> TransitionPlan:
@@ -142,21 +142,6 @@ class TestStretchScenarios:
         # the policy check on the unstretched build logs no rejected selection pass
         assert not any("candidates rejected" in r.getMessage() for r in caplog.records)
 
-    def test_an_unstretched_overlap_reaching_the_kick_keeps_the_ramp(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The ramped overlap ends where the incoming kick starts; unstretched it reaches it."""
-        out = _kicked()
-        inc = _analysis_with_bands(np.where(_T < 15.0, 0.02, 0.5), 0.3, 0.3, 0.3, bpm=128.0)
-
-        plan = _plan(out, inc)
-
-        assert plan.tempo_plan
-        # 16 s of outgoing input render in 15 s at 128/120; unstretched they last 16 s
-        assert plan.crossfade_duration == pytest.approx(15.0)
-        assert plan.fadein_trim_start == 0.0
-        assert plan == _plan_ramped_only(monkeypatch, out, inc)
-
     def test_two_kicks_keep_the_ramp(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Both decks kicking in the overlap keep the ramp."""
         out, inc = _kicked(), _kicked(122.0)
@@ -170,7 +155,7 @@ class TestStretchScenarios:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A kickless stretch window still ramps when both decks kick in the overlap."""
-        out = _analysis_with_bands(np.where((_T >= 210.0) & (_T < 222.0), 0.02, 0.5), 0.3, 0.3, 0.3)
+        out = analysis_with_bands(np.where((_T >= 210.0) & (_T < 222.0), 0.02, 0.5), 0.3, 0.3, 0.3)
         inc = _kicked(122.0)
 
         plan = _plan(out, inc)
@@ -187,7 +172,7 @@ class TestStretchScenarios:
         breakdown = (_T >= 8.0) & (_T < 30.0)
         # quiet voice bands, so the rolling intro may cut into the breakdown
         quiet = np.where(breakdown, 0.05, 0.3)
-        inc = _analysis_with_bands(np.where(breakdown, 0.02, 0.5), quiet, quiet, 0.3, bpm=122.0)
+        inc = analysis_with_bands(np.where(breakdown, 0.02, 0.5), quiet, quiet, 0.3, bpm=122.0)
 
         plan = _plan(_kicked(), inc)
 
@@ -195,6 +180,38 @@ class TestStretchScenarios:
         # 8 outgoing bars, the incoming groove entry at 29.5 s landing on the overlap end
         assert plan.crossfade_duration == pytest.approx(16.0)
         assert plan.fadein_trim_start == pytest.approx(13.77, abs=0.01)
+
+    def test_the_ramp_matches_the_beat_grids_not_the_stored_tempos(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Stored tempos biased against their grids still ramp to the grid ratio."""
+        out = dataclasses.replace(_kicked(125.0), bpm=124.956)
+        inc = dataclasses.replace(_kicked(124.0), bpm=124.182)
+
+        plan = _plan_ramped_only(monkeypatch, out, inc)
+
+        assert plan.style is TransitionStyle.BLEND
+        assert plan.tempo_plan.steps[-1][1] == pytest.approx(124.0 / 125.0, rel=3e-4)
+
+    def test_a_ragged_outro_past_the_mix_out_does_not_set_the_tempo(self) -> None:
+        """Beats wandering through a quiet outro leave the deck on the tempo that plays."""
+        outro = _T >= 228.0
+        out = analysis_with_bands(np.where(outro, 0.02, 0.5), 0.3, 0.3, 0.3, bpm=125.0)
+        steady = np.asarray(out.beats)[np.asarray(out.beats) < 228.0]
+        wandering = steady[-1] + np.cumsum(0.48 + 0.06 * np.sin(np.arange(1, 26) * 0.9))
+        beats = np.concatenate((steady, wandering))
+        out = dataclasses.replace(
+            out,
+            bpm=124.6,
+            beats=beats.tolist(),
+            downbeats=beats[::4].tolist(),
+            rms_energy=np.where(outro, 0.1, 0.5).astype(np.float32).tolist(),
+        )
+
+        ctx = build_transition_context(out, _kicked(124.0), 45.0, LOGGER)
+
+        assert ctx.default_anchor < 34.0
+        assert ctx.outgoing.bpm == pytest.approx(125.0, rel=2e-4)
 
 
 class TestBothDecksKick:
@@ -276,3 +293,53 @@ class TestDropUnneededStretch:
         assert not planner._both_decks_kick(ctx, unstretched.plan)
 
         assert planner._drop_unneeded_stretch(ramped, [(spec, ramped)], factory, ctx) is ramped
+
+    def test_an_unstretched_overlap_reaching_the_kick_keeps_the_ramp(self) -> None:
+        """
+        The ramped overlap ends before the incoming kick; unstretched it reaches it.
+
+        At 120 -> 125 BPM the ramped overlap is 13.44 s and the unstretched one 16 s, so a
+        kick entering at 14 s plays in the unstretched overlap only, and needs the ramp.
+        """
+        ctx = _kick_ctx(((0.0, 45.0),), ((14.0, 45.0),), in_bpm=125.0)
+        factory = CandidateFactory(ctx, LOGGER)
+        spec = CandidateSpec(tier=ctx.tier, bars=8, anchor_s=None, entry_s=None)
+        ramped = factory.build(spec)
+        unstretched = factory.build(spec, stretch=False)
+        assert ramped is not None
+        assert unstretched is not None
+        assert ramped.plan.tempo_plan
+        assert not planner._both_decks_kick(ctx, ramped.plan)
+        assert planner._both_decks_kick(ctx, unstretched.plan)
+
+        assert planner._drop_unneeded_stretch(ramped, [(spec, ramped)], factory, ctx) is ramped
+
+
+class TestRampLength:
+    """The tempo ramp lasts at least 10 s and changes the tempo by at most about 0.3 % a second."""
+
+    @pytest.mark.parametrize(
+        ("in_bpm", "ramp_seconds"),
+        [(123.0, 10.0), (127.0, 19.44)],
+        ids=["2.5 percent", "5.8 percent"],
+    )
+    def test_a_larger_gap_ramps_over_a_longer_window(
+        self, in_bpm: float, ramp_seconds: float
+    ) -> None:
+        """
+        The ramp ends before the crossfade start and begins its window length before it.
+
+        :param in_bpm: Tempo of the incoming track; the outgoing one plays at 120 BPM.
+        :param ramp_seconds: Expected ramp window in seconds.
+        """
+        ctx = build_transition_context(_plain(120.0), _plain(in_bpm), 45.0, LOGGER)
+        spec = CandidateSpec(tier=ctx.tier, bars=8, anchor_s=None, entry_s=None)
+        candidate = CandidateFactory(ctx, LOGGER).build(spec)
+
+        assert candidate is not None
+        plan = candidate.plan
+        steps = plan.tempo_plan.steps
+        crossfade_start = plan.fade_out_window - plan.crossfade_duration * steps[-1][1]
+        assert steps[-1][0] <= crossfade_start
+        # the crossfade snaps to the outgoing downbeat after the ramp: up to a bar (2 s) later
+        assert crossfade_start - steps[0][0] == pytest.approx(ramp_seconds, abs=2.0)

@@ -104,7 +104,7 @@ class RemoteAccessManager:
         """
         Get ICE servers for WebRTC connections.
 
-        Returns HA Cloud TURN servers if available, otherwise returns public STUN servers.
+        Returns HA Link TURN servers if available, otherwise returns public STUN servers.
         This method can be called regardless of whether remote access is enabled.
 
         :return: List of ICE server configurations.
@@ -116,7 +116,7 @@ class RemoteAccessManager:
             {"urls": "stun:stun.home-assistant.io:3478"},
         ]
 
-        # Try to get HA Cloud ICE servers
+        # Try to get HA Link ICE servers
         _, ice_servers = await self._get_ha_cloud_status()
         if ice_servers:
             return ice_servers
@@ -231,11 +231,6 @@ class RemoteAccessManager:
         mode = "optimized" if using_ha_cloud else "basic"
         self.logger.info("Starting remote access in %s mode", mode)
 
-        # resolved once, at gateway start: this follows the streams bind IP, while the socket
-        # behind it is only bound when the Sendspin provider loads, so the two can disagree
-        # either way and re-resolving per session would be no more reliable
-        sendspin_url = self.webserver.internal_sendspin_url
-
         gateway = WebRTCGateway(
             http_session=self.mass.http_session,
             remote_id=self._remote_id,
@@ -243,7 +238,7 @@ class RemoteAccessManager:
             key_pem=self._key_pem,
             signaling_url=SIGNALING_SERVER_URL,
             local_ws_url=local_ws_url,
-            sendspin_url=sendspin_url,
+            sendspin_url_callback=self.webserver.internal_sendspin_url_for_webrtc_session,
             ice_servers=ice_servers,
             # Pass callback to get fresh ICE servers for each client connection
             # This ensures TURN credentials are always valid
@@ -273,25 +268,25 @@ class RemoteAccessManager:
 
     async def _on_providers_updated(self, event: MassEvent) -> None:
         """
-        Handle providers updated event to detect HA Cloud status changes.
+        Handle providers updated event to detect HA Link status changes.
 
         :param event: The providers updated event.
         """
         if not self._enabled:
             return
 
-        # Check if HA Cloud status changed
+        # Check if HA Link status changed
         ha_cloud_available, ice_servers = await self._get_ha_cloud_status()
         new_using_ha_cloud = bool(ha_cloud_available and ice_servers)
 
         if new_using_ha_cloud != self._target_using_ha_cloud:
             self._target_using_ha_cloud = new_using_ha_cloud
-            self.logger.info("HA Cloud status changed, restarting remote access")
+            self.logger.info("HA Link status changed, restarting remote access")
             self._schedule_start()
 
     async def _get_ha_cloud_status(self) -> tuple[bool, list[dict[str, str]] | None]:
         """
-        Get Home Assistant Cloud status and ICE servers.
+        Get Home Assistant Link status and ICE servers.
 
         :return: Tuple of (ha_cloud_available, ice_servers).
         """
@@ -308,7 +303,7 @@ class RemoteAccessManager:
             active_subscription = result.get("active_subscription", False)
             if not (logged_in and active_subscription):
                 return False, None
-            # HA Cloud is available, get ICE servers
+            # HA Link is available, get ICE servers
             # The cloud/webrtc/ice_servers command was added in HA 2025.12.0b6
             if AwesomeVersion(hass_client.version) >= AwesomeVersion("2025.12.0b6"):
                 if ice_servers := await hass_client.send_command("cloud/webrtc/ice_servers"):
@@ -319,9 +314,9 @@ class RemoteAccessManager:
                     "(requires 2025.12.0b6 or later)",
                     hass_client.version,
                 )
-            self.logger.debug("HA Cloud available but no ICE servers returned")
+            self.logger.debug("HA Link available but no ICE servers returned")
         except Exception:
-            self.logger.exception("Error getting HA Cloud status")
+            self.logger.exception("Error getting HA Link status")
         return False, None
 
     def _register_api_commands(self) -> None:

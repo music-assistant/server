@@ -9,24 +9,30 @@ import os
 import socket
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncGenerator, Iterator
+from itertools import pairwise
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import ifaddr
 import pytest
-from music_assistant_models.enums import MediaType
+from music_assistant_models.auth import User, UserRole
+from music_assistant_models.enums import MediaType, ProviderTier, ProviderType
 from music_assistant_models.errors import ProviderUnavailableError
 from music_assistant_models.media_items import Album, ItemMapping, ProviderMapping, Track
+from music_assistant_models.provider import ProviderManifest
 
+from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.helpers import util
 from music_assistant.helpers.util import (
     TaskManager,
+    collect_cooperatively,
     detect_charset,
     get_folder_size,
     get_source_ip_for_target,
     guard_single_request,
     import_module_in_thread,
+    install_package,
     is_port_in_use,
     join_task,
     load_provider_module,
@@ -301,6 +307,19 @@ class TestImportModuleInThread:
         assert import_mock.call_count == 1
 
 
+def _sendspin_manifest(tier: ProviderTier = ProviderTier.CORE) -> ProviderManifest:
+    """Return a provider manifest with one pinned requirement that carries an extra."""
+    return ProviderManifest(
+        type=ProviderType.PLAYER,
+        domain="sendspin",
+        name="Sendspin",
+        description="",
+        codeowners=[],
+        tier=tier,
+        requirements=["aiosendspin[server]==6.1.1"],
+    )
+
+
 class TestLoadProviderModule:
     """load_provider_module verifies pinned requirements before importing the provider."""
 
@@ -321,7 +340,7 @@ class TestLoadProviderModule:
             patch("music_assistant.helpers.util.install_package") as install_mock,
             patch("music_assistant.helpers.util.importlib.import_module"),
         ):
-            await load_provider_module("sendspin", ["aiosendspin[server]==6.1.1"])
+            await load_provider_module(_sendspin_manifest())
         version_mock.assert_awaited_once_with("aiosendspin")
         install_mock.assert_not_awaited()
 
@@ -333,7 +352,7 @@ class TestLoadProviderModule:
             patch("music_assistant.helpers.util.install_package") as install_mock,
             patch("music_assistant.helpers.util.importlib.import_module"),
         ):
-            await load_provider_module("sendspin", ["aiosendspin[server]==6.1.1"])
+            await load_provider_module(_sendspin_manifest())
         install_mock.assert_awaited_once_with("aiosendspin[server]==6.1.1")
 
     @pytest.mark.asyncio
@@ -346,8 +365,8 @@ class TestLoadProviderModule:
             patch("music_assistant.helpers.util.install_package") as install_mock,
             patch("music_assistant.helpers.util.importlib.import_module"),
         ):
-            await load_provider_module("sendspin", ["aiosendspin[server]==6.1.1"])
-            await load_provider_module("sendspin", ["aiosendspin[server]==6.1.1"])
+            await load_provider_module(_sendspin_manifest())
+            await load_provider_module(_sendspin_manifest())
         version_mock.assert_awaited_once()
         install_mock.assert_not_awaited()
 
@@ -363,10 +382,66 @@ class TestLoadProviderModule:
             patch("music_assistant.helpers.util.importlib.import_module"),
         ):
             with pytest.raises(RuntimeError):
-                await load_provider_module("sendspin", ["aiosendspin[server]==6.1.1"])
+                await load_provider_module(_sendspin_manifest())
             install_mock.side_effect = None
-            await load_provider_module("sendspin", ["aiosendspin[server]==6.1.1"])
+            await load_provider_module(_sendspin_manifest())
         assert install_mock.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_community_requirement_not_installed(self) -> None:
+        """An outdated requirement of a community provider is left as it is."""
+        with (
+            patch(
+                "music_assistant.helpers.util.get_package_version", return_value="6.0.0"
+            ) as version_mock,
+            patch("music_assistant.helpers.util.install_package") as install_mock,
+            patch("music_assistant.helpers.util.importlib.import_module") as import_mock,
+        ):
+            module = await load_provider_module(_sendspin_manifest(ProviderTier.COMMUNITY))
+        assert module is import_mock.return_value
+        import_mock.assert_called_once_with(".sendspin", "music_assistant.providers")
+        version_mock.assert_not_awaited()
+        install_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_community_import_error_installs_nothing(self) -> None:
+        """A community provider that fails to import raises without an install attempt."""
+        with (
+            patch("music_assistant.helpers.util.install_package") as install_mock,
+            patch(
+                "music_assistant.helpers.util.importlib.import_module",
+                side_effect=ImportError("no module named aiosendspin"),
+            ) as import_mock,
+            pytest.raises(ImportError),
+        ):
+            await load_provider_module(_sendspin_manifest(ProviderTier.COMMUNITY))
+        assert import_mock.call_count == 1
+        install_mock.assert_not_awaited()
+
+
+class TestInstallPackage:
+    """Tests for install_package."""
+
+    @pytest.mark.asyncio
+    async def test_upgrade_targets_only_the_package(self) -> None:
+        """Upgrade passes the requirement name, without extras, to --upgrade-package."""
+        with patch(
+            "music_assistant.helpers.util.check_output", return_value=(0, b"")
+        ) as output_mock:
+            await install_package("yt-dlp[default]", upgrade=True)
+        args = list(output_mock.call_args.args)
+        assert args[args.index("--upgrade-package") + 1] == "yt-dlp"
+        assert args[-1] == "yt-dlp[default]"
+        assert "--upgrade" not in args
+
+    @pytest.mark.asyncio
+    async def test_no_upgrade_by_default(self) -> None:
+        """Without upgrade no upgrade flag is passed."""
+        with patch(
+            "music_assistant.helpers.util.check_output", return_value=(0, b"")
+        ) as output_mock:
+            await install_package("yt-dlp[default]")
+        assert "--upgrade-package" not in output_mock.call_args.args
 
 
 class TestGetIpAddresses:
@@ -814,6 +889,29 @@ class TestGuardSingleRequest:
         assert caller.calls == 1
 
     @pytest.mark.asyncio
+    async def test_callers_of_different_identities_do_not_share_a_request(
+        self, mass_minimal: MusicAssistant
+    ) -> None:
+        """A request resolves per user and role, so only the same identity joins one flight."""
+        caller = _GuardedCaller(mass_minimal)
+        users = [
+            User(user_id=name, username=name, role=role)
+            for name, role in (("a", UserRole.USER), ("a", UserRole.USER), ("b", UserRole.USER))
+        ]
+        # the same account after a role change is a different identity as well
+        users.append(User(user_id="a", username="a", role=UserRole.GUEST))
+
+        async def fetch_as(user: User) -> str:
+            set_current_user(user)
+            return await caller.fetch("123")
+
+        calls = [asyncio.create_task(fetch_as(user)) for user in users]
+        await asyncio.sleep(0)
+        assert caller.calls == 3
+        caller.release.set()
+        assert await asyncio.gather(*calls) == ["result-123"] * 4
+
+    @pytest.mark.asyncio
     async def test_failure_reaches_the_caller_without_being_logged(
         self, mass_minimal: MusicAssistant, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -1164,3 +1262,55 @@ def _provider_mapping(item_id: str) -> ProviderMapping:
 def test_is_disc_dir(name: str, expected: bool) -> None:
     """Only a recognized disc/volume naming pattern is treated as a disc subfolder."""
     assert util.is_disc_dir(name) is expected
+
+
+_V2_FLAGS = "fpu cx16 lahf_lm popcnt sse3 ssse3 sse4_1 sse4_2"
+_V2_FLAGS_WITH_PNI = "fpu cx16 lahf_lm popcnt pni ssse3 sse4_1 sse4_2"
+
+
+@pytest.mark.parametrize(
+    ("machine", "cpuinfo", "expected"),
+    [
+        ("x86_64", f"flags\t\t: {_V2_FLAGS}\n", False),
+        ("x86_64", f"flags\t\t: {_V2_FLAGS.replace(' sse4_2', '')}\n", True),
+        ("x86_64", f"flags\t\t: {_V2_FLAGS_WITH_PNI}\n", False),
+        ("aarch64", "flags\t\t: fpu\n", False),
+        ("x86_64", PermissionError(), False),
+    ],
+    ids=["all_v2_flags", "sse4_2_missing", "pni_as_sse3", "not_x86", "cpuinfo_unreadable"],
+)
+async def test_cpu_lacks_x86_64_v2(machine: str, cpuinfo: str | Exception, expected: bool) -> None:
+    """Only an x86_64 CPU whose flags are readable and miss x86-64-v2 is reported."""
+    with (
+        patch("music_assistant.helpers.util.platform.machine", return_value=machine),
+        patch.object(util, "Path") as path_mock,
+    ):
+        path_mock.return_value.read_text.side_effect = (
+            [cpuinfo] if isinstance(cpuinfo, str) else cpuinfo
+        )
+        assert await util.cpu_lacks_x86_64_v2() is expected
+
+
+async def test_collect_cooperatively_lets_other_tasks_run_between_items() -> None:
+    """All items come back in order, with other tasks running between them."""
+    turns = 0
+    turns_per_item: list[int] = []
+
+    async def _busy_task() -> None:
+        nonlocal turns
+        while True:
+            turns += 1
+            await asyncio.sleep(0)
+
+    async def _items() -> AsyncGenerator[int]:
+        # never suspends on its own, like a provider building its listing from memory
+        for item in range(5):
+            turns_per_item.append(turns)
+            yield item
+
+    busy_task = asyncio.create_task(_busy_task())
+    try:
+        assert await collect_cooperatively(_items()) == [0, 1, 2, 3, 4]
+    finally:
+        busy_task.cancel()
+    assert all(later > earlier for earlier, later in pairwise(turns_per_item)), turns_per_item

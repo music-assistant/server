@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from types import MethodType
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 from aiohttp import web
@@ -20,9 +19,13 @@ from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.models.music_provider import MusicProvider
+from tests.controllers.streams.route_rig import real_streams_controller
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Iterator
+    from collections.abc import AsyncGenerator
+
+# a wait of these tests ends only once nothing else can run, however busy the machine is
+pytestmark = pytest.mark.usefixtures("virtual_clock", "encoder_bypassed")
 
 QUEUE_ID = "q1"
 SESSION_ID = "sess1"
@@ -31,6 +34,13 @@ LIMITED = "limited--1"
 UNLIMITED = "local--1"
 # audio chunks every streamed track has
 CHUNKS = 3
+# the names the stream route's controller leaves a mock in these tests, and why
+ROUTE_STUBS = {
+    "get_crossfade_mode": "the queue has no crossfade",
+    "serves_as_file": "the speaker gets a stream, not a file",
+    "_queue_stream_requests.mark_served_to_end": "not exercised by these tests yet",
+    "_update_audio_processing_context": "not exercised by these tests yet",
+}
 
 
 class _Connection:
@@ -102,21 +112,15 @@ class _Harness:
 
         player = MagicMock()
         player.stop_called = False
-        player.get_config_value.return_value = "default"
+        player.requires_content_length = False
 
-        self.ctrl = MagicMock()
+        self.ctrl = real_streams_controller(MagicMock(), MagicMock(), ROUTE_STUBS)
         self.ctrl.logger = Mock()
         self.ctrl._log_request = Mock()
-        self.ctrl._raise_if_stale_item_request = Mock()
-        self.ctrl._open_item_streams = {}
-        self.ctrl._ended_item_streams = {}
         self.ctrl._active_output_streams = 0
-        # bind the real helpers: the mocked self would silently swallow them otherwise
-        for helper in ("_requested_item_ids", "_ended_item_ids", "_release_abandoned_item_sources"):
-            setattr(self.ctrl, helper, MethodType(getattr(StreamsController, helper), self.ctrl))
         self.ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
         self.ctrl.mass.player_queues = player_queues
-        self.ctrl.mass.players.get_player.return_value = player
+        self.ctrl.mass.players.get_output_protocol.return_value = player
         self.ctrl.mass.config.get_raw_core_config_value.return_value = 8
         self.ctrl.mass.create_task.side_effect = self._create_task
         pcm_format = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100)
@@ -127,6 +131,7 @@ class _Harness:
         self.ctrl.audio.get_stream_details = AsyncMock(side_effect=self._stream_details)
         self.ctrl.audio.get_queue_item_stream.side_effect = _source
         self.ctrl.audio.fade_into_pending.return_value = False
+        self.ctrl.serves_as_file.return_value = False
 
     def start(
         self, item_id: str, method: str = "GET", session_id: str = SESSION_ID
@@ -286,16 +291,6 @@ async def _stream_first_chunk(connection: _Connection) -> None:
     await connection.next_write()
     connection.deliver()
     await connection.next_write()
-
-
-@pytest.fixture(autouse=True)
-def _passthrough_encoder() -> Iterator[None]:
-    """Hand the item audio to the player as it comes, without an encoder in between."""
-    with patch(
-        "music_assistant.controllers.streams.controller.get_ffmpeg_stream",
-        side_effect=lambda audio_input, **_kwargs: audio_input,
-    ):
-        yield
 
 
 async def test_a_track_dropped_earlier_hands_its_slot_to_the_next_request() -> None:
@@ -598,7 +593,7 @@ async def test_a_track_asked_for_again_during_an_earlier_release_keeps_its_sourc
 
     assert f"release:{kept}" not in harness.calls
     _buffer(first if kept == "first" else second).clear.assert_not_awaited()
-    assert kept in harness.ctrl._ended_item_streams[QUEUE_ID][1]
+    assert kept in harness.ctrl._queue_stream_requests._ended_item_streams[QUEUE_ID][1]
     again_player.drop()
     await again
     await harness.settle()

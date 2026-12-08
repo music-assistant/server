@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from music_assistant_models.enums import AlbumType, RepeatMode
 from music_assistant_models.media_items import (
     Album,
+    AudioSource,
     ItemMapping,
     Playlist,
     ProviderMapping,
@@ -60,6 +63,22 @@ def _dynamic_playlist(item_id: str = "radio1") -> Playlist:
     )
     playlist.is_dynamic = True
     return playlist
+
+
+def _live_source() -> AudioSource:
+    """Build the live source of a plugin."""
+    return AudioSource(
+        item_id="main",
+        provider="spotify_connect--abc",
+        name="Spotify Connect",
+        provider_mappings={
+            ProviderMapping(
+                item_id="main",
+                provider_domain="spotify_connect",
+                provider_instance="spotify_connect--abc",
+            )
+        },
+    )
 
 
 def _queue(**kwargs: object) -> PlayerQueue:
@@ -208,11 +227,20 @@ def test_from_cache_legacy_without_toggle_overrides_yields_none() -> None:
     assert restored.crossfade_override is None
 
 
-def test_from_cache_keeps_settings_when_item_unreadable() -> None:
+@pytest.mark.parametrize(
+    "unreadable_item",
+    [
+        pytest.param({"sort_index": 0}, id="missing required fields"),
+        pytest.param(None, id="not a dict"),
+    ],
+)
+def test_from_cache_keeps_settings_when_item_unreadable(
+    unreadable_item: Any,
+) -> None:
     """One unreadable queue item is skipped without losing the other items or the settings."""
     queue = _queue(shuffle_enabled=True, crossfade_enabled=True)
     data = PlayerQueueData(queue=queue, items=[QueueItem.from_media_item("q1", _track("t1"))])
-    items_data = [*data.items_to_cache(), {"sort_index": 0}]  # 2nd entry misses required fields
+    items_data = [*data.items_to_cache(), unreadable_item]
 
     restored = PlayerQueueData.from_cache(data.to_cache(), items_data)
 
@@ -289,6 +317,44 @@ def test_from_cache_reads_legacy_flat_layout() -> None:
     assert restored.userid == "user-1"
 
 
+@pytest.mark.parametrize(
+    ("cached_user", "expected_userid"),
+    [
+        pytest.param({"userid": None}, None, id="anonymous item stays anonymous"),
+        pytest.param({"userid": "user-2"}, "user-2", id="item keeps its own user"),
+        pytest.param({}, "user-1", id="item cached without a user plays for the owner"),
+    ],
+)
+def test_cache_restores_the_user_of_each_item(
+    cached_user: dict[str, str | None], expected_userid: str | None
+) -> None:
+    """Items keep their user; ones cached before items carried a user get the queue's owner."""
+    data = _data_with_dynamic_source()
+    items_data = data.items_to_cache()
+    del items_data[0]["userid"]
+    items_data[0].update(cached_user)
+
+    restored = PlayerQueueData.from_cache(data.to_cache(), items_data)
+
+    assert restored.items[0].userid == expected_userid
+
+
+def test_a_live_source_in_a_stored_queue_is_restored_in_its_place_as_unavailable() -> None:
+    """A live source plays only when it is selected on a player, so the queue skips it."""
+    items = [
+        QueueItem.from_media_item("q1", _track("t1")),
+        QueueItem.from_media_item("q1", _live_source()),
+        QueueItem.from_media_item("q1", _track("t2")),
+    ]
+    data = PlayerQueueData(queue=_queue(current_index=2), items=items)
+
+    restored = PlayerQueueData.from_cache(data.to_cache(), data.items_to_cache())
+
+    assert [item.queue_item_id for item in restored.items] == [item.queue_item_id for item in items]
+    assert [item.available for item in restored.items] == [True, False, True]
+    assert restored.queue.current_index == 2
+
+
 def test_cache_significant_ignores_playback_progress() -> None:
     """Change detection ignores volatile playback-progress fields but catches real changes."""
     data = _data_with_dynamic_source()
@@ -305,3 +371,13 @@ def test_cache_significant_ignores_playback_progress() -> None:
         "queue": {**state["queue"], "shuffle_enabled": not state["queue"]["shuffle_enabled"]},
     }
     assert PlayerQueueData.cache_significant(shuffled) != PlayerQueueData.cache_significant(state)
+
+
+def test_crossfade_available_is_not_cached() -> None:
+    """Whether crossfade can be switched on is derived at runtime, so a restore starts from the default."""
+    data = PlayerQueueData(queue=_queue(crossfade_available=False))
+
+    state = data.to_cache()
+
+    assert "crossfade_available" not in state["queue"]
+    assert PlayerQueueData.from_cache(state, []).queue.crossfade_available is True

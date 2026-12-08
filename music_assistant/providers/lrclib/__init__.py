@@ -15,6 +15,7 @@ from music_assistant_models.enums import ConfigEntryType, ProviderFeature
 from music_assistant_models.errors import RateLimited, ResourceTemporarilyUnavailable
 from music_assistant_models.media_items import MediaItemMetadata, Track
 
+from music_assistant.constants import MASS_USER_AGENT
 from music_assistant.controllers.cache import use_cache
 from music_assistant.helpers.throttle_retry import (
     ThrottlerManager,
@@ -37,7 +38,6 @@ SUPPORTED_FEATURES = {
 
 CONF_API_URL = "api_url"
 DEFAULT_API_URL = "https://lrclib.net/api"
-USER_AGENT = "MusicAssistant (https://github.com/music-assistant/server)"
 
 
 async def setup(
@@ -76,13 +76,15 @@ class LrclibProvider(MetadataProvider):
         else:
             # Less strict throttling for custom API endpoint
             self.throttler = ThrottlerManager(rate_limit=1, period=1, low_priority_retry_attempts=1)
-            self.logger.debug("Using custom API endpoint: %s (throttling disabled)", self.api_url)
+            self.logger.debug(
+                "Using custom API endpoint: %s (throttling at 1 request per second)", self.api_url
+            )
 
     async def get_track_metadata(self, track: Track) -> MediaItemMetadata | None:
         """Retrieve synchronized lyrics for a track."""
-        if track.metadata and (track.metadata.lyrics or track.metadata.lrc_lyrics):
+        if track.metadata and track.metadata.lrc_lyrics:
             self.logger.debug(
-                "Lyrics already exist for %s, skipping LRCLIB lookup for this track.",
+                "Synchronized lyrics already exist for %s, skipping LRCLIB lookup for this track.",
                 track.name,
             )
             return None
@@ -94,7 +96,7 @@ class LrclibProvider(MetadataProvider):
         artist_name = track.artists[0].name
         album_name = track.album.name if track.album else ""
 
-        duration = track.duration or 0
+        duration = round(track.duration or 0)
 
         if not duration:
             self.logger.info("Skipping lyrics lookup for %s: No duration information", track.name)
@@ -157,7 +159,7 @@ class LrclibProvider(MetadataProvider):
     @throttle_with_retries
     async def _get_data(self, /, **params: Any) -> dict[str, Any] | None:
         """Get data from LRCLib API with throttling and retries."""
-        headers = {"User-Agent": USER_AGENT}
+        headers = {"User-Agent": MASS_USER_AGENT}
         try:
             async with self.mass.http_session.get(
                 f"{self.api_url}/get", params=params, headers=headers

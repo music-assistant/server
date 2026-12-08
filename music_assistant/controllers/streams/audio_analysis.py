@@ -17,15 +17,19 @@ import time
 from collections import defaultdict
 from collections.abc import AsyncGenerator, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from enum import StrEnum
+from functools import partial
 from itertools import batched
 from math import isfinite
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from music_assistant_models.audio_analysis import AudioAnalysisCoverage
 from music_assistant_models.auth import Scope
 from music_assistant_models.background_task import TaskSchedule
 from music_assistant_models.enums import ContentType, MediaType, ProviderType, StreamType
 from music_assistant_models.errors import ProviderUnavailableError
+from music_assistant_models.media_items import PodcastEpisode, Track
 
 from music_assistant.constants import (
     CONF_BACKGROUND_SCAN_CONCURRENCY,
@@ -45,6 +49,8 @@ from music_assistant.controllers.streams.audio_buffer import AudioBufferDiscarde
 from music_assistant.controllers.streams.constants import (
     AA_TABLE_ANALYSIS,
     AA_TABLE_FAILURES,
+    AA_TABLE_RELATIONS,
+    AA_TABLE_SETTINGS,
 )
 from music_assistant.controllers.streams.stream_sources import rank_provider_mappings
 from music_assistant.helpers.api import api_command
@@ -66,8 +72,13 @@ PROVIDER_LOUDNESS_DOMAIN = "provider_loudness"
 LOUDNESS_PROVIDER_PRIORITY = (PROVIDER_LOUDNESS_DOMAIN, LOUDNESS_ANALYSIS_DOMAIN)
 SMART_FADES_ANALYSIS_DOMAIN = "smart_fades"
 SONIC_ANALYSIS_DOMAIN = "sonic_analysis"
-# AA domains trusted for frontend-facing track data (bpm/key/waveform), authoritative first.
-TRACK_EXPORT_AA_PRIORITY = (SMART_FADES_ANALYSIS_DOMAIN, SONIC_ANALYSIS_DOMAIN)
+# AA domains trusted for frontend-facing track data (bpm/key/energy/waveform), authoritative
+# first. The loudness providers precede Sonic Analysis, whose loudness is an RMS approximation.
+TRACK_EXPORT_AA_PRIORITY = (
+    SMART_FADES_ANALYSIS_DOMAIN,
+    *LOUDNESS_PROVIDER_PRIORITY,
+    SONIC_ANALYSIS_DOMAIN,
+)
 BACKGROUND_SCAN_TASK_ID = "audio_analysis_background_scan"
 BACKGROUND_PER_TRACK_TIMEOUT_SECONDS = 300
 BACKGROUND_PER_TRACK_TIMEOUT_DURATION_MULTIPLIER = 1.5
@@ -96,6 +107,11 @@ ANALYSIS_MIN_COMPLETENESS_RATIO = 0.9
 # on the next track. Long enough that gaps between tracks/sessions don't thrash the reload.
 MODEL_IDLE_UNLOAD_SECONDS = 300
 MODEL_IDLE_CHECK_INTERVAL_SECONDS = 60
+# Seconds of a live source's audio held for its analysis while the providers work on earlier
+# audio; beyond it new audio is dropped, so a slow provider never holds up the source.
+LIVE_SOURCE_BACKLOG_SECONDS = 10
+# Seconds a provider gets to release its part of a live source's analysis when it ends.
+LIVE_SOURCE_CANCEL_TIMEOUT_SECONDS = 5.0
 
 # TEMP table on the analysis connection holding the library's filesystem track keys while a
 # candidate query runs; filled in batches of this size.
@@ -103,18 +119,56 @@ _CANDIDATE_TRACKS_TABLE = "candidate_tracks"
 _CANDIDATE_KEYS_BATCH_SIZE = 5000
 # Item ids per audio-metadata lookup query, well below SQLite's bound-variable limit.
 _AUDIO_METADATA_BATCH_SIZE = 500
+# Items a provider or media type estimate of the loudness needs in its sample.
+RELATED_LOUDNESS_MIN_MEASUREMENTS = 20
+# Joined analysis rows the estimate from related items reads at most (up to two per item).
+RELATED_LOUDNESS_MAX_ROWS = 200
+# Relation rows the estimate walks at most: many played items have no value, and a provider
+# or media type has a relation row for every item played from it.
+RELATED_LOUDNESS_MAX_RELATIONS = 2000
+# Key in the analysis settings table, set once the provider and media type relations of the
+# items measured before they were recorded have been written.
+RELATED_LOUDNESS_SEEDED_KEY = "related_loudness_seeded"
 
 LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.audio_analysis")
 
 if TYPE_CHECKING:
     from datetime import datetime
 
-    from music_assistant_models.media_items import AudioFormat, AudioMetadata, Track
-    from music_assistant_models.streamdetails import StreamDetails
+    from music_assistant_models.media_items import (
+        AudioFormat,
+        AudioMetadata,
+        AudioSource,
+        PlayableMediaItemType,
+        ProviderMapping,
+    )
+    from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
+    from music_assistant.controllers.players.audio_sources import AudioSourceSession
     from music_assistant.controllers.streams.audio_buffer import AudioBuffer
     from music_assistant.controllers.streams.controller import StreamsController
     from music_assistant.helpers.database import DatabaseConnection
+
+
+class RelatedLoudnessBasis(StrEnum):
+    """What a loudness estimate of an item is taken from."""
+
+    ALBUM = "album"
+    ARTIST = "artist"
+    PODCAST = "podcast"
+    PROVIDER = "provider"
+    MEDIA_TYPE = "media_type"
+
+
+@dataclasses.dataclass(frozen=True)
+class RelatedLoudness:
+    """A loudness estimate for an item from related audio measured on this install."""
+
+    # integrated loudness in LUFS
+    loudness: float
+    basis: RelatedLoudnessBasis
+    # number of items the estimate is the mean of
+    sample_count: int
 
 
 def _get_row_value(row: Mapping[str, Any], key: str) -> Any:
@@ -239,6 +293,45 @@ def _nice_analysis_worker() -> None:
         os.setpriority(os.PRIO_PROCESS, 0, ANALYSIS_THREAD_NICE)
 
 
+@dataclasses.dataclass
+class _LiveSourceAnalysis:
+    """The audio of a live source on its way to the analysis providers."""
+
+    source_session: AudioSourceSession
+    # the stream this analysis follows: what it recognises is shown for that stream only
+    playback_session_id: str
+    stream_session_id: str | None
+    # one second of audio per block, as the providers get it from a buffer
+    block_size: int
+    blocks: asyncio.Queue[bytes] = dataclasses.field(
+        default_factory=lambda: asyncio.Queue(maxsize=LIVE_SOURCE_BACKLOG_SECONDS)
+    )
+    pending: bytearray = dataclasses.field(default_factory=bytearray)
+    dropped_seconds: int = 0
+    # the metadata a provider reported that the source shows, and that provider
+    reported: StreamMetadata | None = None
+    reported_by: AudioAnalysisProvider | None = None
+
+
+@dataclasses.dataclass
+class _RadioAnalysis:
+    """The analysis of a radio station, shared by every buffer that plays it."""
+
+    session_key: str
+    # the playback buffers that play the station with their stream details, in joining order
+    buffers: dict[AudioBuffer, StreamDetails] = dataclasses.field(default_factory=dict)
+    # the buffer the reader reads, and the chunk it reads next
+    reading: AudioBuffer | None = None
+    cursor: int = 0
+    # set for good once the station sends metadata of its own
+    own_metadata: bool = False
+    # the recognised metadata shown and its provider, and the report shown next with the
+    # monotonic time at which the listener reaches the audio it came from
+    shown: StreamMetadata | None = None
+    shown_by: AudioAnalysisProvider | None = None
+    pending: tuple[StreamMetadata, AudioAnalysisProvider, float] | None = None
+
+
 class AudioAnalysisController(AudioAnalysisDatabaseMixin):
     """Controller that distributes PCM chunks to all registered AudioAnalysisProviders."""
 
@@ -272,6 +365,10 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         self._idle_unload_task: asyncio.Task[None] | None = None
         # In-flight provider finalizes: their session is already gone, but the models are not.
         self._finalize_tasks: set[asyncio.Task[None]] = set()
+        # Live source sessions by session key, from their start until their worker ends.
+        self._live_sources: dict[str, _LiveSourceAnalysis] = {}
+        # Radio sessions by station uri, from their start until their last buffer ends.
+        self._radio_analyses: dict[str, _RadioAnalysis] = {}
 
     def setup(self) -> None:
         """Register the nightly background scan task."""
@@ -294,12 +391,14 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                 tasks.append(self._idle_unload_task)
                 self._idle_unload_task = None
             for task in tasks:
-                if not task.done():
+                # a stopped live source worker is already releasing its session
+                if not task.done() and not task.cancelling():
                     task.cancel()
-            for session_key in list(self._active_sessions):
-                self._cancel_providers(session_key)
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
+            # the workers released their own sessions: what is left has no worker
+            for session_key in list(self._active_sessions):
+                self._cancel_providers(session_key)
             if self.analysis_executor is not None:
                 # A running CPU-bound thread can't be cancelled, so shut down without waiting on it.
                 self.analysis_executor.shutdown(wait=False, cancel_futures=True)
@@ -391,12 +490,18 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         """
         Start analysis session for a track across all providers.
 
+        A radio station has one session, which every buffer that plays the station joins.
+
         :param audio_buffer: The shared playback AudioBuffer the analysis reads PCM from.
         :param streamdetails: The stream details for the item being analyzed.
         """
         providers = self.providers
         if not providers:
             self.logger.debug("No audio analysis providers available")
+            return
+
+        if streamdetails.media_type == MediaType.RADIO:
+            await self._start_radio_analysis(audio_buffer, streamdetails, providers)
             return
 
         session_key = streamdetails.uri
@@ -437,6 +542,182 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
 
         audio_buffer.register_cancel_callback(_on_cancel)
 
+    def start_source_analysis(
+        self,
+        source_session: AudioSourceSession,
+        stream_session_id: str,
+        streamdetails: StreamDetails,
+        pcm_format: AudioFormat,
+    ) -> str | None:
+        """
+        Start offering the audio of a live source to the providers that may analyse it.
+
+        Returns the session key to pass to feed_source_analysis and stop_source_analysis, or
+        None when no provider analyses this source or the stream no longer serves it.
+        Nothing of the session is stored.
+
+        :param source_session: The live source session the stream plays.
+        :param stream_session_id: Token of the stream request the stream was opened with.
+        :param streamdetails: The stream details of the source.
+        :param pcm_format: PCM format of the audio that will be fed.
+        """
+        if (
+            self.mass.players.get_audio_source_session(source_session.player_id)
+            is not source_session
+            or source_session.stream_session_id != stream_session_id
+        ):
+            return None
+        providers = [
+            provider
+            for provider in self.providers
+            if self._is_offered(provider, streamdetails, source_session.source)
+        ]
+        if not providers:
+            return None
+        # one session per stream: the key of a buffer session (the uri) is not unique here,
+        # as a reconnect can open the next stream of a source before the last one ends
+        session_key = f"{streamdetails.uri}#{uuid4().hex[:8]}"
+        live = _LiveSourceAnalysis(
+            source_session=source_session,
+            playback_session_id=source_session.playback_session_id,
+            stream_session_id=stream_session_id,
+            block_size=pcm_format.pcm_sample_size,
+        )
+        self._live_sources[session_key] = live
+        worker = self.mass.create_task(
+            self._source_analysis_worker(session_key, live, streamdetails, pcm_format, providers)
+        )
+        if worker.done():
+            # every provider declined before the worker had to wait for anything
+            return None
+        self._workers[session_key] = worker
+        return session_key
+
+    def feed_source_analysis(self, session_key: str, pcm_chunk: bytes) -> None:
+        """
+        Hand audio of a live source to its analysis, without ever waiting for it.
+
+        Audio is dropped while the providers are too far behind.
+
+        :param session_key: The key start_source_analysis returned.
+        :param pcm_chunk: The next PCM audio of the source.
+        """
+        if (live := self._live_sources.get(session_key)) is None:
+            return
+        live.pending += pcm_chunk
+        while len(live.pending) >= live.block_size:
+            block = bytes(live.pending[: live.block_size])
+            del live.pending[: live.block_size]
+            try:
+                live.blocks.put_nowait(block)
+            except asyncio.QueueFull:
+                live.dropped_seconds += 1
+                if live.dropped_seconds == 1:
+                    self.logger.debug(
+                        "Analysis of %s falls behind the live source, dropping audio",
+                        session_key,
+                    )
+
+    def stop_source_analysis(self, session_key: str) -> None:
+        """
+        End the analysis of a live source when its stream ends.
+
+        :param session_key: The key start_source_analysis returned.
+        """
+        if self._live_sources.pop(session_key, None) is None:
+            # the worker already ended, or is releasing the session
+            return
+        if (worker := self._workers.get(session_key)) is not None:
+            worker.cancel()
+
+    def show_stream_metadata(
+        self,
+        provider: AudioAnalysisProvider,
+        session_key: str,
+        stream_metadata: StreamMetadata,
+    ) -> bool:
+        """
+        Show the metadata an analysis provider reported for the stream of a session.
+
+        Called by AudioAnalysisProvider.report_stream_metadata. A live source shows it right
+        away, a radio station once the listener reaches the audio it was recognised in. It is
+        withdrawn when the session ends or the provider leaves it.
+
+        Returns whether the report is accepted: not when the stream has metadata of its own,
+        for any other session, or from a provider no longer part of it.
+
+        :param provider: The reporting provider.
+        :param session_key: The analysis session the metadata is about.
+        :param stream_metadata: What plays right now.
+        """
+        if not self._takes_part(session_key, provider):
+            return False
+        if (live := self._live_sources.get(session_key)) is not None:
+            if not self.mass.players.show_analysis_metadata(
+                live.source_session,
+                live.playback_session_id,
+                live.stream_session_id,
+                stream_metadata,
+            ):
+                return False
+            live.reported = stream_metadata
+            live.reported_by = provider
+            return True
+        radio = next(
+            (radio for radio in self._radio_analyses.values() if radio.session_key == session_key),
+            None,
+        )
+        if radio is None or radio.reading is None or self._has_own_metadata(radio):
+            return False
+        lead = self._radio_lead(radio.reading, radio.cursor)
+        if stream_metadata.elapsed_time is not None:
+            stream_metadata = dataclasses.replace(
+                stream_metadata,
+                elapsed_time_last_updated=(stream_metadata.elapsed_time_last_updated or time.time())
+                + lead,
+            )
+        radio.pending = (stream_metadata, provider, time.monotonic() + lead)
+        return True
+
+    def shown_stream_metadata(self, streamdetails: StreamDetails) -> StreamMetadata | None:
+        """
+        Return the metadata to show for what a stream plays right now.
+
+        That is the stream's own metadata, or else, for a radio station, what an analysis
+        provider recognised in it while this stream plays the station.
+
+        :param streamdetails: The stream details of the playing item.
+        """
+        if streamdetails.stream_metadata is not None or streamdetails.media_type != MediaType.RADIO:
+            return streamdetails.stream_metadata
+        radio = self._radio_analyses.get(streamdetails.uri)
+        audio_buffer = streamdetails.buffer
+        if (
+            radio is None
+            or radio.shown is None
+            or audio_buffer not in radio.buffers
+            # an ended buffer stays joined until the reader gets to it
+            or audio_buffer.cancelled
+            or audio_buffer.eof
+            or self._has_own_metadata(radio)
+        ):
+            return None
+        return radio.shown
+
+    def release_provider(self, instance_id: str) -> None:
+        """
+        Remove an unloading provider from every running analysis session.
+
+        The running sessions send no further audio to this instance id, and do not finalize it.
+
+        :param instance_id: Instance id of the unloading audio analysis provider.
+        """
+        for session_key, provider_ids in list(self._active_sessions.items()):
+            provider_ids.discard(instance_id)
+            if not provider_ids:
+                # with no provider left, the session's reader stops at its next chunk
+                self._active_sessions.pop(session_key, None)
+
     async def set_audio_analysis(
         self,
         item_id: str,
@@ -464,10 +745,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             raise ValueError(
                 f"audio analysis for {item_id} contains a non-finite value in {field_name}"
             )
-        provider = self.mass.get_provider(provider_instance_id_or_domain)
-        if not isinstance(provider, MusicProvider):
+        prov_key = self._analysis_provider_key(provider_instance_id_or_domain)
+        if prov_key is None:
             return
-        prov_key = provider.domain if provider.is_streaming_provider else provider.instance_id
         header, payload = encode(analysis)
         await self.database.insert_or_replace(
             AA_TABLE_ANALYSIS,
@@ -513,14 +793,13 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         :param media_type: The media type of the item.
         """
         self._require_database()
-        provider = self.mass.get_provider(provider_instance_id_or_domain)
-        if not isinstance(provider, MusicProvider):
+        prov_key = self._analysis_provider_key(provider_instance_id_or_domain)
+        if prov_key is None:
             self.logger.debug(
                 "Skipping failure record for %s: not a loaded music provider",
                 provider_instance_id_or_domain,
             )
             return
-        prov_key = provider.domain if provider.is_streaming_provider else provider.instance_id
         await self.database.insert_or_replace(
             AA_TABLE_FAILURES,
             {
@@ -552,14 +831,13 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         :param media_type: The media type of the item.
         """
         self._require_database()
-        provider = self.mass.get_provider(provider_instance_id_or_domain)
-        if not isinstance(provider, MusicProvider):
+        prov_key = self._analysis_provider_key(provider_instance_id_or_domain)
+        if prov_key is None:
             self.logger.debug(
                 "Skipping failure clear for %s: not a loaded music provider",
                 provider_instance_id_or_domain,
             )
             return
-        prov_key = provider.domain if provider.is_streaming_provider else provider.instance_id
         await self.database.delete(
             AA_TABLE_FAILURES,
             {
@@ -579,16 +857,40 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         """
         Delete every AA provider's analysis and failure rows for one provider mapping.
 
+        The relations of the item (see set_related_items) are deleted with them.
+
         :param item_id: Provider-native item ID.
         :param provider_key: Stored music-provider key (domain or instance_id).
         :param media_type: The media type of the item.
         """
         self._require_database()
-        for table in (AA_TABLE_ANALYSIS, AA_TABLE_FAILURES):
+        for table in (AA_TABLE_ANALYSIS, AA_TABLE_FAILURES, AA_TABLE_RELATIONS):
             await self.database.delete(
                 table,
                 {"media_type": media_type.value, "item_id": item_id, "provider": provider_key},
             )
+
+    async def delete_measured_loudness(self, provider_mappings: Iterable[ProviderMapping]) -> None:
+        """
+        Delete the measured loudness of a track, keeping the loudness its tags or source supply.
+
+        :param provider_mappings: The provider mappings of the track.
+        """
+        if not self._database_ready:
+            return
+        for mapping in provider_mappings:
+            # analysis is stored under the domain or the instance id of the music source
+            for provider_key in {mapping.provider_domain, mapping.provider_instance}:
+                for table in (AA_TABLE_ANALYSIS, AA_TABLE_FAILURES):
+                    await self.database.delete(
+                        table,
+                        {
+                            "media_type": MediaType.TRACK.value,
+                            "item_id": mapping.item_id,
+                            "provider": provider_key,
+                            "aa_provider_domain": LOUDNESS_ANALYSIS_DOMAIN,
+                        },
+                    )
 
     async def get_audio_analysis(
         self,
@@ -651,7 +953,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
 
     async def get_track_audio_metadata(self, track: Track) -> AudioMetadata | None:
         """
-        Return AudioMetadata (bpm, musical key) for a track, or None when no analysis exists.
+        Return AudioMetadata (bpm, musical key, energy level) for a track, or None without analysis.
 
         Provider mappings are tried in the order playback would pick them; per field the
         Smart Fades AA provider is preferred over other AA providers.
@@ -671,7 +973,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         self, tracks: Sequence[Track]
     ) -> list[AudioMetadata | None]:
         """
-        Return AudioMetadata (bpm, musical key) for many tracks at once.
+        Return AudioMetadata (bpm, musical key, energy level) for many tracks at once.
 
         Each entry matches what get_track_audio_metadata returns for that track. Only the
         scalars are read from the stored headers, in a few queries instead of one per track.
@@ -714,7 +1016,10 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                 id_placeholders = ",".join(f":id{i}" for i in range(len(chunk)))
                 rows = await self.database.get_rows_from_query(
                     "SELECT item_id, json_extract(header, '$.bpm') AS bpm, "
-                    "json_extract(header, '$.key') AS key, json_extract(header, '$.mode') AS mode "
+                    "json_extract(header, '$.key') AS key, json_extract(header, '$.mode') AS mode, "
+                    "json_extract(header, '$.brightness') AS brightness, "
+                    "json_extract(header, '$.arousal') AS arousal, "
+                    "json_extract(header, '$.loudness_integrated') AS loudness_integrated "
                     f"FROM {AA_TABLE_ANALYSIS} "
                     "WHERE provider = :provider AND media_type = :media_type "
                     f"AND aa_provider_domain IN ({domain_placeholders}) "
@@ -731,9 +1036,12 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                 for row in rows:
                     analysis_by_key[(prov_key, row["item_id"])].update(
                         AudioAnalysisData(
-                            bpm=None if row["bpm"] is None else float(row["bpm"]),
+                            bpm=_float_or_none(row["bpm"]),
                             key=row["key"],
                             mode=row["mode"],
+                            brightness=_float_or_none(row["brightness"]),
+                            arousal=_float_or_none(row["arousal"]),
+                            loudness_integrated=_float_or_none(row["loudness_integrated"]),
                         )
                     )
 
@@ -838,6 +1146,157 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             media_type=media_type,
         )
 
+    def record_related_items(
+        self,
+        streamdetails: StreamDetails,
+        media_item: PlayableMediaItemType | None,
+    ) -> None:
+        """
+        Remember in the background which items a streamed item belongs to.
+
+        Returns at once and never raises; see set_related_items.
+
+        :param streamdetails: The stream details of the item.
+        :param media_item: The media item the stream details were made for.
+        """
+        # the write runs as a task of its own, which logs its errors, so a stream start
+        # never waits for the database nor fails on it
+        self.mass.create_task(self.set_related_items(streamdetails, media_item))
+
+    async def set_related_items(
+        self,
+        streamdetails: StreamDetails,
+        media_item: PlayableMediaItemType | None,
+    ) -> None:
+        """
+        Remember which items a streamed item belongs to.
+
+        Every item belongs to its provider and its media type; a track also to its album
+        and artists, a podcast episode to its podcast, when the media item carries them.
+        Used for the loudness estimate of related items (see get_related_loudness).
+
+        :param streamdetails: The stream details of the item.
+        :param media_item: The media item the stream details were made for.
+        """
+        if not self._database_ready:
+            return
+        if (item_key := self._stream_item_key(streamdetails)) is None:
+            return
+        media_type, item_id, provider = item_key
+        rows = [
+            {
+                "media_type": media_type.value,
+                "item_id": item_id,
+                "provider": provider,
+                "relation": relation.value,
+                "related_item_id": related_item_id,
+                "related_provider": related_provider,
+            }
+            for relation, related_item_id, related_provider in self._related_item_keys(
+                item_key, media_item
+            )
+        ]
+        await self.database.upsert_many(AA_TABLE_RELATIONS, rows)
+
+    async def get_related_loudness(
+        self,
+        streamdetails: StreamDetails,
+        media_item: PlayableMediaItemType | None,
+    ) -> RelatedLoudness | None:
+        """
+        Return a loudness estimate for an item from the loudness of related items.
+
+        Meant for an item without a loudness value of its own. The first available basis
+        wins: the other tracks of its album, the tracks of its artists, the other episodes
+        of its podcast, the other items of its provider, all other items of its media type.
+        An estimate is the mean of a sample of at most RELATED_LOUDNESS_MAX_ROWS stored
+        values; the last two need RELATED_LOUDNESS_MIN_MEASUREMENTS items in it.
+
+        :param streamdetails: The stream details of the item.
+        :param media_item: The media item the stream details were made for.
+        :returns: The estimate, or None when no basis is available.
+        """
+        if not self._database_ready:
+            return None
+        if (item_key := self._stream_item_key(streamdetails)) is None:
+            return None
+        related_keys = self._related_item_keys(item_key, media_item)
+        for basis, min_items in (
+            (RelatedLoudnessBasis.ALBUM, 1),
+            (RelatedLoudnessBasis.ARTIST, 1),
+            (RelatedLoudnessBasis.PODCAST, 1),
+            (RelatedLoudnessBasis.PROVIDER, RELATED_LOUDNESS_MIN_MEASUREMENTS),
+            (RelatedLoudnessBasis.MEDIA_TYPE, RELATED_LOUDNESS_MIN_MEASUREMENTS),
+        ):
+            keys = [(key[1], key[2]) for key in related_keys if key[0] == basis]
+            if not keys:
+                continue
+            estimate = await self._get_related_items_loudness(item_key, basis, keys)
+            if estimate is not None and estimate.sample_count >= min_items:
+                return estimate
+        return None
+
+    async def seed_related_loudness(self) -> None:
+        """
+        Record the provider and media type relations of the items measured so far, once.
+
+        Never raises: a seed that fails is logged, and the relations then fill by playing.
+        """
+        if not self._database_ready:
+            return
+        try:
+            if await self.database.get_row(AA_TABLE_SETTINGS, {"key": RELATED_LOUDNESS_SEEDED_KEY}):
+                return
+            domain_params = {
+                f"domain{i}": domain for i, domain in enumerate(LOUDNESS_PROVIDER_PRIORITY)
+            }
+            # reads only the unique index of the analysis table, never its rows
+            await self.database.execute(
+                f"INSERT OR IGNORE INTO {AA_TABLE_RELATIONS}"
+                "(media_type, item_id, provider, relation, related_item_id, related_provider) "
+                "WITH items AS (SELECT DISTINCT media_type, item_id, provider "
+                f"FROM {AA_TABLE_ANALYSIS} WHERE aa_provider_domain IN "
+                f"({','.join(f':{name}' for name in domain_params)})) "
+                "SELECT media_type, item_id, provider, :provider_relation, media_type, provider "
+                "FROM items UNION ALL "
+                "SELECT media_type, item_id, provider, :media_type_relation, media_type, '' "
+                "FROM items",
+                {
+                    **domain_params,
+                    "provider_relation": RelatedLoudnessBasis.PROVIDER.value,
+                    "media_type_relation": RelatedLoudnessBasis.MEDIA_TYPE.value,
+                },
+            )
+            await self.database.insert_or_replace(
+                AA_TABLE_SETTINGS,
+                {"key": RELATED_LOUDNESS_SEEDED_KEY, "value": "1", "type": "str"},
+            )
+        except Exception as err:  # noqa: BLE001 - a failed seed only means the relations fill by playing
+            self.logger.warning("Could not record the relations of measured items: %s", err)
+
+    def get_running_loudness(self, streamdetails: StreamDetails) -> tuple[float, float] | None:
+        """
+        Return the loudness of what the analysis of an item that plays has measured so far.
+
+        :param streamdetails: The stream details of the item.
+        :returns: The integrated loudness in LUFS and the seconds of audio it covers, or None
+            when no loudness measurement of the item runs.
+        """
+        if streamdetails.media_type == MediaType.RADIO:
+            radio = self._radio_analyses.get(streamdetails.uri)
+            session_key = radio.session_key if radio is not None else None
+        else:
+            session_key = streamdetails.uri
+        if session_key is None:
+            return None
+        for prov_id in self._active_sessions.get(session_key, ()):
+            provider = self.mass.get_provider(prov_id)
+            if isinstance(provider, AudioAnalysisProvider) and (
+                running := provider.running_loudness(session_key)
+            ):
+                return running
+        return None
+
     async def get_extra_data_for_album_tracks(
         self,
         track_item_ids: list[str],
@@ -855,12 +1314,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             return []
         if not track_item_ids:
             return []
-        provider = self.mass.get_provider(
-            provider_instance_id_or_domain, provider_type=MusicProvider
-        )
-        if provider is None:
+        prov_key = self._analysis_provider_key(provider_instance_id_or_domain)
+        if prov_key is None:
             return []
-        prov_key = provider.domain if provider.is_streaming_provider else provider.instance_id
 
         placeholders = ",".join(f":id{i}" for i in range(len(track_item_ids)))
         params: dict[str, Any] = {f"id{i}": tid for i, tid in enumerate(track_item_ids)}
@@ -905,10 +1361,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         :param media_type: The media type of the item.
         """
         self._require_database()
-        provider = self.mass.get_provider(provider_instance_id_or_domain)
-        if not isinstance(provider, MusicProvider):
+        prov_key = self._analysis_provider_key(provider_instance_id_or_domain)
+        if prov_key is None:
             return None
-        prov_key = provider.domain if provider.is_streaming_provider else provider.instance_id
         rows = await self.database.get_rows_from_query(
             f"SELECT analysis_version FROM {AA_TABLE_ANALYSIS} "
             "WHERE item_id = :item_id AND provider = :provider "
@@ -1073,6 +1528,10 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         )
         if provider is None:
             raise ProviderUnavailableError(f"{aa_domain} is not available")
+        if MediaType.TRACK not in provider.media_types:
+            return AudioAnalysisCoverage(
+                analyzed=0, pending=0, stale_version=0, analysis_version=provider.analysis_version
+            )
 
         analyzed = await self.get_audio_analysis_count(aa_domain)
         pending = await self._count_candidates_missing_analysis(
@@ -1157,7 +1616,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
 
     async def _run_background_scan(self) -> None:
         """Run the scan as decode-once-fan-out streaming over candidate tracks."""
-        providers = self.providers
+        providers = [p for p in self.providers if MediaType.TRACK in p.media_types]
         if not providers:
             return
 
@@ -1197,7 +1656,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
 
             try:
                 streamdetails = await music_prov.get_stream_details(item_id, MediaType.TRACK)
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - see the comment below
                 # Provider method with an open-ended failure surface; any failure
                 # just skips this scan candidate.
                 self.logger.debug("Skipping %s: stream details failed: %s", item_id, err)
@@ -1296,7 +1755,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                 BACKGROUND_SCAN_TASK_ID,
                 f"Timed out after {timeout_seconds}s: {session_key}",
             )
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - the background scan must go on with the next item
             self.logger.warning("Background analysis failed for %s: %s", session_key, err)
             self._cancel_providers(session_key)
             self.mass.tasks.add_task_failure(
@@ -1534,11 +1993,14 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         streamdetails: StreamDetails,
         audio_format: AudioFormat,
         providers: list[AudioAnalysisProvider],
+        source: AudioSource | None = None,
     ) -> set[str]:
         """Call start_analysis on each provider, returning IDs of those that accepted."""
         self._mark_analysis_activity()
         provider_ids: set[str] = set()
         for provider in providers:
+            if not self._is_offered(provider, streamdetails, source):
+                continue
             try:
                 if await provider.start_analysis(
                     session_id=session_key,
@@ -1546,7 +2008,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                     audio_format=audio_format,
                 ):
                     provider_ids.add(provider.instance_id)
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - see the comment below
                 # provider.start_analysis is provider-implemented; skip the one that
                 # fails to start and keep the rest of the session going.
                 self.logger.warning(
@@ -1554,29 +2016,56 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                 )
         return provider_ids
 
+    @staticmethod
+    def _is_offered(
+        provider: AudioAnalysisProvider,
+        streamdetails: StreamDetails,
+        source: AudioSource | None = None,
+    ) -> bool:
+        """
+        Return whether a provider may analyze the given stream.
+
+        :param provider: The audio analysis provider.
+        :param streamdetails: Stream details of the item being analyzed.
+        :param source: The live source the stream plays, for an audio source.
+        """
+        if streamdetails.media_type not in provider.media_types:
+            return False
+        if streamdetails.media_type == MediaType.AUDIO_SOURCE:
+            return source is not None and source.allow_audio_analysis
+        return True
+
     def _finalize_providers(self, session_key: str) -> None:
         """Finalize each provider in the session."""
-        provider_ids = self._active_sessions.pop(session_key, None)
-        if not provider_ids:
-            return
-        for provider_id in provider_ids:
-            provider = self.mass.get_provider(provider_id)
-            if provider and isinstance(provider, AudioAnalysisProvider) and provider.available:
-                # finalize runs the whole-track inference, long after the session was popped
-                # above, so track it: it is what keeps the models in use from here on.
-                task = self.mass.create_task(provider.finalize(session_key))
-                self._finalize_tasks.add(task)
-                task.add_done_callback(self._finalize_tasks.discard)
+        for provider_id in list(self._active_sessions.get(session_key, ())):
+            self._end_provider(session_key, provider_id, finalize=True)
+        self._active_sessions.pop(session_key, None)
 
     def _cancel_providers(self, session_key: str) -> None:
         """Cancel each provider in the session."""
-        provider_ids = self._active_sessions.pop(session_key, None)
-        if not provider_ids:
+        for provider_id in list(self._active_sessions.get(session_key, ())):
+            self._end_provider(session_key, provider_id, finalize=False)
+        self._active_sessions.pop(session_key, None)
+
+    def _end_provider(self, session_key: str, provider_id: str, finalize: bool) -> None:
+        """Take a provider out of a session, finalizing or cancelling its analysis."""
+        provider_ids = self._active_sessions.get(session_key)
+        if provider_ids is None or provider_id not in provider_ids:
             return
-        for provider_id in provider_ids:
-            provider = self.mass.get_provider(provider_id)
-            if provider and isinstance(provider, AudioAnalysisProvider) and provider.available:
-                self.mass.create_task(provider.cancel(session_key))
+        provider_ids.discard(provider_id)
+        if not provider_ids:
+            self._active_sessions.pop(session_key, None)
+        provider = self.mass.get_provider(provider_id)
+        if not (provider and isinstance(provider, AudioAnalysisProvider) and provider.available):
+            return
+        if finalize:
+            # finalize runs the whole-track inference, long after the provider left the
+            # session above, so track it: it is what keeps the models in use from here on.
+            task = self.mass.create_task(provider.finalize(session_key))
+            self._finalize_tasks.add(task)
+            task.add_done_callback(self._finalize_tasks.discard)
+        else:
+            self.mass.create_task(provider.cancel(session_key))
 
     def _evict_realtime_session(self, session_key: str) -> None:
         """Stop a realtime analysis worker and cancel its providers, freeing the session slot."""
@@ -1587,6 +2076,58 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         # Cancel providers directly: a task cancelled before it first runs has no finally to run.
         self._cancel_providers(session_key)
         self.logger.debug("Stopped realtime analysis session %s", session_key)
+
+    async def _start_radio_analysis(
+        self,
+        audio_buffer: AudioBuffer,
+        streamdetails: StreamDetails,
+        providers: list[AudioAnalysisProvider],
+    ) -> None:
+        """
+        Add a buffer of a radio station to its analysis, starting one when none runs.
+
+        :param audio_buffer: The playback buffer of the station.
+        :param streamdetails: The stream details of the station.
+        :param providers: The available analysis providers.
+        """
+        uri = streamdetails.uri
+        starting = uri not in self._radio_analyses
+        if starting:
+            # a key of its own, so the cancel of a stopped session never reaches a new one
+            self._radio_analyses[uri] = _RadioAnalysis(f"{uri}#{uuid4().hex[:8]}")
+        radio = self._radio_analyses[uri]
+        radio.buffers[audio_buffer] = streamdetails
+        audio_buffer.register_cancel_callback(
+            partial(self._leave_radio_analysis, uri, radio, audio_buffer)
+        )
+        if not starting:
+            return
+        session_key = radio.session_key
+        provider_ids = await self._start_analysis_on_providers(
+            session_key, streamdetails, audio_buffer.pcm_format, providers
+        )
+        if not provider_ids:
+            self.logger.debug("No providers accepted analysis for %s", session_key)
+            if self._radio_analyses.get(uri) is radio:
+                del self._radio_analyses[uri]
+            return
+        # radio sessions are not capped per queue: they last as long as their buffers
+        self._active_sessions[session_key] = provider_ids
+        worker = self.mass.create_task(self._radio_reader_worker(uri, radio))
+        if not worker.done():
+            # a station stopped while its providers started has nothing left to read
+            self._workers[session_key] = worker
+
+    def _leave_radio_analysis(
+        self, uri: str, radio: _RadioAnalysis, audio_buffer: AudioBuffer
+    ) -> None:
+        """Remove a torn-down buffer from the analysis of its station, ending it with the last."""
+        radio.buffers.pop(audio_buffer, None)
+        if radio.buffers:
+            return
+        if self._radio_analyses.get(uri) is radio:
+            del self._radio_analyses[uri]
+        self._evict_realtime_session(radio.session_key)
 
     def _mark_analysis_activity(self) -> None:
         """Record analysis activity and ensure the idle-model monitor is running."""
@@ -1614,7 +2155,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                 continue
             try:
                 await provider.unload_idle_models()
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - provider code, the other providers go on
                 self.logger.warning("Failed to unload models for %s: %s", provider.name, err)
 
     async def _distribute_chunk(
@@ -1633,68 +2174,82 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         provider_ids = self._active_sessions.get(session_key)
         if not provider_ids:
             return
+        await asyncio.gather(
+            *[
+                self._process_chunk(session_key, prov_id, pcm_data, max_interval)
+                for prov_id in provider_ids
+            ]
+        )
 
-        async def _process(prov_id: str) -> tuple[str, tuple[str, datetime | None] | None] | None:
-            try:
-                provider = self.mass.get_provider(prov_id)
-                if not (
-                    provider and isinstance(provider, AudioAnalysisProvider) and provider.available
-                ):
-                    return None
-                await asyncio.wait_for(
-                    provider.process_pcm_chunk(session_key, pcm_data),
-                    timeout=max_interval,
-                )
-            except TimeoutError:
-                sem = self.analysis_semaphore
-                contention = (
-                    f"{sem.in_flight}/{sem.capacity} permits in use, {sem.waiters} queued"
-                    if isinstance(sem, InstrumentedSemaphore)
-                    else "concurrency gauge unavailable"
-                )
-                self.logger.warning(
-                    "Provider %s timed out after %.1fs processing chunk for %s "
-                    "(%s, %d active sessions), removing from session",
-                    prov_id,
-                    max_interval,
-                    session_key,
-                    contention,
-                    len(self._active_sessions),
-                )
-                # a timeout tracks server load rather than the audio, so the track stays
-                # pending for the next run instead of being recorded against it
-                return prov_id, None
-            except AudioAnalysisError as err:
-                # the provider judged this track unanalyzable, so its own wording is what
-                # the user should see in the failures overview
-                self.logger.warning(
-                    "Provider %s failed analysis for %s: %s", prov_id, session_key, err.reason
-                )
-                return prov_id, (err.reason, err.retry_at)
-            except Exception as err:
-                # process_pcm_chunk is implemented by the provider (torch/numpy/ffmpeg), so evict
-                # the provider that fails on a chunk rather than crashing the session.
-                self.logger.warning("Error processing PCM chunk on provider %s: %s", prov_id, err)
-                return prov_id, (
-                    f"audio processing failed ({str(err) or type(err).__name__})",
-                    None,
-                )
-            return None
+    async def _process_chunk(
+        self,
+        session_key: str,
+        prov_id: str,
+        pcm_data: bytes,
+        max_interval: float,
+    ) -> None:
+        """
+        Hand a single PCM chunk to one provider of the session.
 
-        results = await asyncio.gather(*[_process(prov_id) for prov_id in provider_ids])
-        evicted = dict(result for result in results if result is not None)
-        if evicted:
-            for prov_id, failure in evicted.items():
-                provider = self.mass.get_provider(prov_id)
-                if provider and isinstance(provider, AudioAnalysisProvider) and provider.available:
-                    if failure is None:
-                        self.mass.create_task(provider.cancel(session_key))
-                    else:
-                        reason, retry_at = failure
-                        await provider.abort(session_key, reason, retry_at)
-            provider_ids.difference_update(evicted)
+        :param session_key: Active-session key for the dispatch.
+        :param prov_id: Instance id of the provider.
+        :param pcm_data: The 1-second PCM chunk to hand to the provider.
+        :param max_interval: Processing timeout; a provider exceeding it is evicted.
+        """
+        provider = self.mass.get_provider(prov_id)
+        if not (
+            isinstance(provider, AudioAnalysisProvider)
+            and provider.available
+            and self._takes_part(session_key, provider)
+        ):
+            return
+        failure: tuple[str, datetime | None] | None = None
+        try:
+            await asyncio.wait_for(
+                provider.process_pcm_chunk(session_key, pcm_data),
+                timeout=max_interval,
+            )
+            return
+        except TimeoutError:
+            sem = self.analysis_semaphore
+            contention = (
+                f"{sem.in_flight}/{sem.capacity} permits in use, {sem.waiters} queued"
+                if isinstance(sem, InstrumentedSemaphore)
+                else "concurrency gauge unavailable"
+            )
+            self.logger.warning(
+                "Provider %s timed out after %.1fs processing chunk for %s "
+                "(%s, %d active sessions), removing from session",
+                prov_id,
+                max_interval,
+                session_key,
+                contention,
+                len(self._active_sessions),
+            )
+            # a timeout tracks server load rather than the audio, so the track stays
+            # pending for the next run instead of being recorded against it
+        except AudioAnalysisError as err:
+            # the provider judged this track unanalyzable, so its own wording is what
+            # the user should see in the failures overview
+            self.logger.warning(
+                "Provider %s failed analysis for %s: %s", prov_id, session_key, err.reason
+            )
+            failure = (err.reason, err.retry_at)
+        except Exception as err:  # noqa: BLE001 - see the comment below
+            # process_pcm_chunk is implemented by the provider (torch/numpy/ffmpeg), so evict
+            # the provider that fails on a chunk rather than crashing the session.
+            self.logger.warning("Error processing PCM chunk on provider %s: %s", prov_id, err)
+            failure = (f"audio processing failed ({str(err) or type(err).__name__})", None)
+        if (provider_ids := self._active_sessions.get(session_key)) is not None:
+            provider_ids.discard(prov_id)
             if not provider_ids:
                 self._active_sessions.pop(session_key, None)
+        if provider.available:
+            if failure is None:
+                self.mass.create_task(provider.cancel(session_key))
+            else:
+                reason, retry_at = failure
+                await provider.abort(session_key, reason, retry_at)
 
     async def _buffer_reader_worker(
         self,
@@ -1705,21 +2260,60 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         """
         Read PCM straight from the shared playback buffer and distribute it to providers.
 
-        Reads at its own pace from the buffer's retained window. On clean end-of-stream the
-        providers are finalized, unless the source ended far short of the expected duration.
-        If the reader falls behind the played audio the buffer keeps (the chunk it needs has
-        been evicted) or the buffer is torn down first, the session is dropped.
+        Every provider reads at its own pace from the buffer's retained window, so a slow
+        provider never holds back another. On clean end-of-stream a provider is finalized,
+        unless the session started past the item's start or the source ended far short of
+        the expected duration. A provider that falls behind the played audio the buffer keeps
+        (the chunk it needs has been evicted) is dropped from the session, and so is every
+        provider when the buffer is torn down.
 
         :param session_key: Active-session key for this worker.
         :param audio_buffer: The shared playback buffer to read PCM from.
-        :param expected_duration: Expected track duration in seconds (None when unknown,
-            e.g. radio), used to discard sessions of streams that ended prematurely.
+        :param expected_duration: Expected track duration in seconds (None when unknown),
+            used to discard sessions of streams that ended prematurely.
         """
         start_chunk = audio_buffer.first_buffered_chunk
+        try:
+            # the session stays tracked until every reader is done, whatever another one does
+            results = await asyncio.gather(
+                *[
+                    self._provider_reader(
+                        session_key, prov_id, audio_buffer, start_chunk, expected_duration
+                    )
+                    for prov_id in self._active_sessions.get(session_key, ())
+                ],
+                return_exceptions=True,
+            )
+            for result in results:
+                if isinstance(result, Exception):
+                    self.logger.warning(
+                        "Analysis reader failed for %s: %s", session_key, result, exc_info=result
+                    )
+        finally:
+            self._workers.pop(session_key, None)
+            self._session_queues.pop(session_key, None)
+
+    async def _provider_reader(
+        self,
+        session_key: str,
+        prov_id: str,
+        audio_buffer: AudioBuffer,
+        start_chunk: int,
+        expected_duration: float | None,
+    ) -> None:
+        """
+        Feed one provider of a session from the playback buffer, then finalize or cancel it.
+
+        :param session_key: Active-session key of the session.
+        :param prov_id: Instance id of the provider.
+        :param audio_buffer: The shared playback buffer to read PCM from.
+        :param start_chunk: The chunk the session starts at.
+        :param expected_duration: Expected track duration in seconds (None when unknown).
+        """
         cursor = start_chunk
         completed = False
         try:
-            while session_key in self._active_sessions:
+            while prov_id in self._active_sessions.get(session_key, ()):
                 try:
                     chunk = await audio_buffer.read_chunk_for_analysis(cursor)
                 except AudioBufferEOF:
@@ -1727,25 +2321,28 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                     break
                 except AudioBufferDiscarded:
                     self.logger.debug(
-                        "Analysis fell behind the playback buffer for %s (chunk %d evicted); "
-                        "dropping session",
+                        "Analysis by %s fell behind the playback buffer for %s "
+                        "(chunk %d evicted); dropping it",
+                        prov_id,
                         session_key,
                         cursor,
                     )
                     break
-                except Exception as err:
+                except Exception as err:  # noqa: BLE001 - the source's own error ends only the analysis
                     self.logger.debug("Analysis read failed for %s: %s", session_key, err)
                     break
-                await self._distribute_chunk(
-                    session_key, chunk, max_interval=CHUNK_HANG_GUARD_SECONDS
+                await self._process_chunk(
+                    session_key, prov_id, chunk, max_interval=CHUNK_HANG_GUARD_SECONDS
                 )
                 cursor += 1
         finally:
-            self._workers.pop(session_key, None)
-            self._session_queues.pop(session_key, None)
             # one chunk equals one second of audio
             received_seconds = cursor - start_chunk
-            if (
+            if completed and start_chunk > 0:
+                # only part of the item was heard: a provider that stores at a cap of its
+                # own keeps that, nothing is stored at the end of the audio
+                completed = False
+            elif (
                 completed
                 and expected_duration
                 and received_seconds < expected_duration * ANALYSIS_MIN_COMPLETENESS_RATIO
@@ -1758,10 +2355,299 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                     session_key,
                 )
                 completed = False
+            self._end_provider(session_key, prov_id, finalize=completed)
+
+    async def _radio_reader_worker(self, uri: str, radio: _RadioAnalysis) -> None:
+        """
+        Read the PCM of a radio station from its buffers and distribute it to providers.
+
+        Reads one buffer at a time and goes on with another buffer of the station when it
+        ends or fails. Audio the reader fell behind on is skipped. What a provider recognised is
+        shown once the listener reaches it. Once no buffer is left, the providers are finalized
+        when the last buffer ended cleanly, and cancelled otherwise.
+
+        :param uri: The uri of the station.
+        :param radio: The analysis of the station.
+        """
+        session_key = radio.session_key
+        completed = False
+        skipped_seconds = 0
+        try:
+            while session_key in self._active_sessions:
+                if (audio_buffer := radio.reading) is None:
+                    audio_buffer = next((b for b in radio.buffers if not b.cancelled), None)
+                    if audio_buffer is None:
+                        break
+                    radio.reading = audio_buffer
+                    radio.cursor = audio_buffer.first_buffered_chunk
+                    completed = False
+                try:
+                    chunk = await audio_buffer.read_chunk_for_analysis(radio.cursor)
+                except AudioBufferEOF:
+                    completed = True
+                except AudioBufferDiscarded:
+                    if not audio_buffer.cancelled:
+                        # one chunk equals one second of audio
+                        skipped_seconds += audio_buffer.first_buffered_chunk - radio.cursor
+                        radio.cursor = audio_buffer.first_buffered_chunk
+                        continue
+                except Exception as err:  # noqa: BLE001 - the source's own error ends only the analysis
+                    self.logger.debug("Analysis read failed for %s: %s", session_key, err)
+                else:
+                    await self._distribute_chunk(session_key, chunk)
+                    radio.cursor += 1
+                    self._update_radio_metadata(radio)
+                    continue
+                # this buffer ended: the next pass goes on with another buffer of the station
+                radio.buffers.pop(audio_buffer, None)
+                radio.reading = None
+        finally:
+            self._workers.pop(session_key, None)
+            if self._radio_analyses.get(uri) is radio:
+                del self._radio_analyses[uri]
+            radio.pending = None
+            self._withdraw_radio_metadata(radio)
             if completed:
                 self._finalize_providers(session_key)
             else:
                 self._cancel_providers(session_key)
+            if skipped_seconds:
+                self.logger.debug(
+                    "Analysis of %s skipped %ds of the station it fell behind on",
+                    session_key,
+                    skipped_seconds,
+                )
+
+    async def _source_analysis_worker(
+        self,
+        session_key: str,
+        live: _LiveSourceAnalysis,
+        streamdetails: StreamDetails,
+        pcm_format: AudioFormat,
+        providers: list[AudioAnalysisProvider],
+    ) -> None:
+        """
+        Run the analysis of a live source until it may no longer be analysed.
+
+        That is when its stream ends, no provider is left or the source stops allowing it.
+
+        Owns everything of the session: on its way out it releases it at whatever stage
+        it was in.
+
+        :param session_key: Key of the live source session.
+        :param live: The live source session.
+        :param streamdetails: The stream details of the source.
+        :param pcm_format: PCM format of the fed audio.
+        :param providers: The providers offered this source.
+        """
+        try:
+            # every offered provider takes part until it declines, so one released while it
+            # starts (an unload or a reload) is not part of the analysis afterwards
+            self._active_sessions[session_key] = provider_ids = {p.instance_id for p in providers}
+            accepted = await self._start_analysis_on_providers(
+                session_key, streamdetails, pcm_format, providers, live.source_session.source
+            )
+            provider_ids.intersection_update(accepted)
+            while provider_ids and session_key in self._active_sessions:
+                block = await live.blocks.get()
+                if not live.source_session.source.allow_audio_analysis:
+                    # the plugin handed the session a source that no longer allows it
+                    break
+                await self._distribute_chunk(session_key, block)
+                if live.reported_by is not None and not self._takes_part(
+                    session_key, live.reported_by
+                ):
+                    self._withdraw_source_metadata(live)
+        finally:
+            self._live_sources.pop(session_key, None)
+            self._active_sessions.pop(session_key, None)
+            try:
+                self._withdraw_source_metadata(live)
+                # every offered provider, as one whose start was interrupted holds part of a session
+                for provider in providers:
+                    try:
+                        await asyncio.wait_for(
+                            provider.cancel(session_key), LIVE_SOURCE_CANCEL_TIMEOUT_SECONDS
+                        )
+                    except Exception as err:  # noqa: BLE001 - provider code, cleanup must reach every provider
+                        self.logger.warning(
+                            "Failed to cancel analysis on provider %s: %s",
+                            provider.name,
+                            str(err) or type(err).__name__,
+                        )
+            finally:
+                self._workers.pop(session_key, None)
+                if live.dropped_seconds:
+                    self.logger.debug(
+                        "Analysis of %s dropped %ds of the live source",
+                        session_key,
+                        live.dropped_seconds,
+                    )
+
+    def _takes_part(self, session_key: str, provider: AudioAnalysisProvider) -> bool:
+        """Return whether a provider instance is part of an analysis session right now."""
+        return not provider.unloading and provider.instance_id in self._active_sessions.get(
+            session_key, ()
+        )
+
+    def _has_own_metadata(self, radio: _RadioAnalysis) -> bool:
+        """Return whether a radio station sent metadata of its own during its analysis."""
+        if not radio.own_metadata:
+            radio.own_metadata = any(
+                streamdetails.stream_metadata is not None
+                for streamdetails in radio.buffers.values()
+            )
+        return radio.own_metadata
+
+    def _radio_lead(self, audio_buffer: AudioBuffer, cursor: int) -> float:
+        """Return the seconds until the listener of a buffer reaches a media second of it."""
+        position = (
+            audio_buffer.playback_position(audio_buffer) if audio_buffer.playback_position else None
+        )
+        if position is None:
+            # a lower bound: what the buffer holds is not played yet
+            return audio_buffer.seconds_available
+        return max(0.0, cursor - position)
+
+    def _update_radio_metadata(self, radio: _RadioAnalysis) -> None:
+        """Show the pending report of a radio station once due, and withdraw what no longer holds."""
+        session_key = radio.session_key
+        own_metadata = self._has_own_metadata(radio)
+        if radio.shown_by is not None and (
+            own_metadata or not self._takes_part(session_key, radio.shown_by)
+        ):
+            self._withdraw_radio_metadata(radio)
+        if radio.pending is None:
+            return
+        stream_metadata, provider, due = radio.pending
+        if own_metadata or not self._takes_part(session_key, provider):
+            radio.pending = None
+        elif time.monotonic() >= due:
+            radio.pending = None
+            radio.shown, radio.shown_by = stream_metadata, provider
+            self._update_radio_players(radio)
+
+    def _withdraw_radio_metadata(self, radio: _RadioAnalysis) -> None:
+        """Withdraw the recognised metadata a radio station shows."""
+        if radio.shown is None:
+            return
+        radio.shown = radio.shown_by = None
+        self._update_radio_players(radio)
+
+    def _update_radio_players(self, radio: _RadioAnalysis) -> None:
+        """Signal the players of every queue that plays a radio station to update."""
+        for streamdetails in radio.buffers.values():
+            if streamdetails.queue_id:
+                self.mass.players.trigger_player_update(streamdetails.queue_id)
+
+    def _withdraw_source_metadata(self, live: _LiveSourceAnalysis) -> None:
+        """Withdraw what the analysis of a live source reported, if the source still shows it."""
+        if live.reported is None:
+            return
+        self.mass.players.withdraw_analysis_metadata(live.source_session, live.reported)
+        live.reported = live.reported_by = None
+
+    def _stream_item_key(self, streamdetails: StreamDetails) -> tuple[MediaType, str, str] | None:
+        """Return the media type, item id and provider key analysis rows of a stream use."""
+        if (prov_key := self._analysis_provider_key(streamdetails.provider)) is None:
+            return None
+        return streamdetails.media_type, streamdetails.item_id, prov_key
+
+    def _related_item_keys(
+        self, item_key: tuple[MediaType, str, str], media_item: PlayableMediaItemType | None
+    ) -> list[tuple[RelatedLoudnessBasis, str, str]]:
+        """
+        Return the relation, item id and provider key of each item the given item belongs to.
+
+        :param item_key: Media type, item id and provider key of the item as it streams.
+        :param media_item: The media item to read the album, artists or podcast from.
+        """
+        media_type, _, provider = item_key
+        related: list[tuple[RelatedLoudnessBasis, Any]] = []
+        if media_type == MediaType.TRACK and isinstance(media_item, Track):
+            if media_item.album is not None:
+                related.append((RelatedLoudnessBasis.ALBUM, media_item.album))
+            related.extend((RelatedLoudnessBasis.ARTIST, artist) for artist in media_item.artists)
+        elif media_type == MediaType.PODCAST_EPISODE and isinstance(media_item, PodcastEpisode):
+            related.append((RelatedLoudnessBasis.PODCAST, media_item.podcast))
+        keys: list[tuple[RelatedLoudnessBasis, str, str]] = []
+        for relation, item in related:
+            # a library item keeps its library id; a provider item takes the key its
+            # analysis rows are stored under
+            if item.provider == "library":
+                prov_key: str | None = "library"
+            else:
+                prov_key = self._analysis_provider_key(item.provider)
+            if prov_key is not None and item.item_id:
+                keys.append((relation, item.item_id, prov_key))
+        # both carry the media type, so a provider estimate never mixes media types
+        keys.append((RelatedLoudnessBasis.PROVIDER, media_type.value, provider))
+        keys.append((RelatedLoudnessBasis.MEDIA_TYPE, media_type.value, ""))
+        return keys
+
+    async def _get_related_items_loudness(
+        self,
+        item_key: tuple[MediaType, str, str],
+        relation: RelatedLoudnessBasis,
+        related_keys: list[tuple[str, str]],
+    ) -> RelatedLoudness | None:
+        """
+        Return the mean loudness of the other items with the given relation, or None.
+
+        :param item_key: Media type, item id and provider key of the item itself.
+        :param relation: The relation the items share.
+        :param related_keys: Item id and provider key of each item they belong to.
+        """
+        if not (domains := self._loudness_domains()):
+            return None
+        params: dict[str, Any] = {
+            "relation": relation.value,
+            "media_type": item_key[0].value,
+            "item_id": item_key[1],
+            "provider": item_key[2],
+        }
+        related_values = []
+        for index, (related_item_id, related_provider) in enumerate(related_keys):
+            params[f"related_id{index}"] = related_item_id
+            params[f"related_prov{index}"] = related_provider
+            related_values.append(f"(:related_id{index}, :related_prov{index})")
+        domain_params = {f"domain{i}": domain for i, domain in enumerate(domains)}
+        # both limits bound the work: the relation rows walked (many have no value) and
+        # the joined rows read; a sample is enough for a mean
+        rows = await self.database.get_rows_from_query(
+            "SELECT DISTINCT a.media_type, a.item_id, a.provider, a.aa_provider_domain, "
+            "json_extract(a.header, '$.loudness_integrated') AS loudness "
+            f"FROM (SELECT media_type, item_id, provider FROM {AA_TABLE_RELATIONS} "
+            # a row value IN keeps the walk on the related index for several artists
+            "WHERE relation = :relation AND (related_item_id, related_provider) "
+            f"IN (VALUES {', '.join(related_values)}) "
+            "AND NOT (media_type = :media_type AND item_id = :item_id "
+            f"AND provider = :provider) LIMIT {RELATED_LOUDNESS_MAX_RELATIONS}) r "
+            f"JOIN {AA_TABLE_ANALYSIS} a "
+            "ON a.media_type = r.media_type AND a.item_id = r.item_id "
+            "AND a.provider = r.provider "
+            f"WHERE a.aa_provider_domain IN ({','.join(f':{name}' for name in domain_params)}) "
+            "AND json_valid(a.header)",
+            {**params, **domain_params},
+            limit=RELATED_LOUDNESS_MAX_ROWS,
+        )
+        values: dict[tuple[str, str, str], tuple[int, float]] = {}
+        for row in rows:
+            if row["loudness"] is None:
+                continue
+            key = (row["media_type"], row["item_id"], row["provider"])
+            rank = domains.index(row["aa_provider_domain"])
+            if key not in values or rank < values[key][0]:
+                values[key] = (rank, float(row["loudness"]))
+        if not values:
+            return None
+        loudness = sum(value for _, value in values.values()) / len(values)
+        return RelatedLoudness(loudness, relation, len(values))
+
+    def _loudness_domains(self) -> list[str]:
+        """Return the available AA domains that store loudness, the preferred one first."""
+        available = self._available_aa_domains()
+        return [domain for domain in LOUDNESS_PROVIDER_PRIORITY if domain in available]
 
     def _cpu_count(self) -> int:
         """Return the CPU core count available to this process (fallback 4 when unknown)."""
@@ -1799,3 +2685,8 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         return {
             p.domain for p in self.mass.get_providers(ProviderType.AUDIO_ANALYSIS) if p.available
         } | {PROVIDER_LOUDNESS_DOMAIN}
+
+
+def _float_or_none(value: Any) -> float | None:
+    """Return a stored JSON number as float, keeping None."""
+    return None if value is None else float(value)

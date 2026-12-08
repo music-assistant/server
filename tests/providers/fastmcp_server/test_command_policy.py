@@ -78,6 +78,19 @@ def test_direct_queue_deletes_require_only_the_delete_capability(command: str) -
     }
 
 
+@pytest.mark.parametrize("command", ["players/merge", "players/unlink_protocol"])
+def test_player_merge_and_unlink_need_what_a_player_removal_needs(command: str) -> None:
+    """Merging and unlinking change stored players, and a merge deletes one: as players/remove."""
+    removal = resolve_command_policy("players/remove", Scope.CONFIG_PLAYERS_WRITE, None)
+    decision = resolve_command_policy(command, Scope.CONFIG_PLAYERS_WRITE, None)
+
+    assert decision.required_capabilities == frozenset({str(Capability.CONFIG_WRITE_PLAYER)})
+    assert decision.required_capabilities == removal.required_capabilities
+    assert decision.annotations == removal.annotations
+    assert decision.annotations["destructiveHint"] is True
+    assert not decision.hard_denied
+
+
 def test_system_health_keeps_annotations_separate_from_capability() -> None:
     """Read-only behavior hints do not weaken a debug capability requirement."""
     decision = resolve_command_policy("fastmcp/debug/health", "system.read", profile=None)
@@ -262,7 +275,7 @@ def test_smart_playlist_reads_need_only_library_query(command: str) -> None:
 @pytest.mark.parametrize("command", ["party/skip", "party/add_to_queue", "party/boost_queue_item"])
 def test_party_playback_commands_respect_a_denied_playback_capability(command: str) -> None:
     """Party commands that skip or start playback need control:playback like core ones."""
-    decision = resolve_command_policy(command, Scope.QUEUES_CONTROL, None)
+    decision = resolve_command_policy(command, Scope.QUEUES_READ, None)
     snapshot = policy_snapshot(
         PolicyProfile.CUSTOM,
         {
@@ -283,8 +296,27 @@ def test_party_playback_commands_respect_a_denied_playback_capability(command: s
 )
 def test_party_playback_command_capabilities(command: str, capabilities: set[Capability]) -> None:
     """Queue-changing party commands keep edit:queue on top of playback control."""
-    decision = resolve_command_policy(command, Scope.QUEUES_CONTROL, None)
+    decision = resolve_command_policy(command, Scope.QUEUES_READ, None)
     assert decision.required_capabilities == frozenset(str(c) for c in capabilities)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "party/listen_in",
+        "party/stop_listen_in",
+        "party/can_listen_in",
+        "music_quiz/listen_in",
+        "music_quiz/stop_listen_in",
+        "music_quiz/can_listen_in",
+        "sendspin/pair_web_player",
+    ],
+)
+def test_guest_player_commands_need_player_control(command: str) -> None:
+    """Commands a guest reaches with a read scope still act on a player or the session."""
+    decision = resolve_command_policy(command, Scope.PLAYERS_READ, None)
+    assert decision.required_capabilities == frozenset({str(Capability.CONTROL_PLAYERS)})
+    assert decision.annotations["readOnlyHint"] is False
 
 
 def test_party_url_requires_system_admin() -> None:
@@ -379,9 +411,12 @@ def test_curated_destructive_profiles_do_not_claim_write() -> None:
     assert liars == []
 
 
-def test_save_as_playlist_requires_the_playlist_edit_capability() -> None:
-    """Saving a queue as a playlist creates library playlists, not queue edits."""
-    decision = resolve_command_policy("player_queues/save_as_playlist", "library.write", None)
+@pytest.mark.parametrize(
+    "command", ["player_queues/save_as_playlist", "player_queues/add_to_playlist"]
+)
+def test_queue_to_playlist_commands_require_the_playlist_edit_capability(command: str) -> None:
+    """Putting a queue into a playlist edits library playlists, not the queue."""
+    decision = resolve_command_policy(command, "library.write", None)
 
     assert decision.required_capabilities == frozenset({str(Capability.EDIT_PLAYLISTS)})
     assert decision.hard_denied is False
@@ -461,6 +496,7 @@ def test_system_command_families_require_system_admin(command: str) -> None:
         ("players/cmd/pause", "players.control", Capability.CONTROL_PLAYBACK),
         ("players/cmd/stop", "players.control", Capability.CONTROL_PLAYBACK),
         ("players/cmd/seek", "players.control", Capability.CONTROL_PLAYBACK),
+        ("players/cmd/skip", "players.control", Capability.CONTROL_PLAYBACK),
         ("players/cmd/shuffle", "players.control", Capability.CONTROL_PLAYBACK),
         ("players/cmd/repeat", "players.control", Capability.CONTROL_PLAYBACK),
         ("player_queues/skip", "queues.control", Capability.CONTROL_PLAYBACK),

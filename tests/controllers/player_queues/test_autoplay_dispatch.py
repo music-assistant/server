@@ -35,6 +35,11 @@ from music_assistant.controllers.player_queues.autoplay import AutoplayMode
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver
 from music_assistant.controllers.player_queues.playback_tracker import PlaybackTrackerMixin
 from music_assistant.controllers.player_queues.queue_loader import QueueLoaderMixin
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    set_current_user,
+    set_impersonated_user,
+)
 from music_assistant.helpers.collections import get_collection_item_id
 
 if TYPE_CHECKING:
@@ -251,14 +256,14 @@ async def test_audiobook_outside_the_library_has_no_successor() -> None:
 # --- dispatch on the queue's last item ---
 
 
-def _queue_item(media_item: PlayableMediaItemType) -> Any:
+def _queue_item(media_item: PlayableMediaItemType, userid: str | None = None) -> Any:
     """Build a queue item stand-in for the given media item."""
     return SimpleNamespace(
-        media_item=media_item, media_type=media_item.media_type, name=media_item.name
+        media_item=media_item, media_type=media_item.media_type, name=media_item.name, userid=userid
     )
 
 
-def _loader(*items: Any, seeds: list[Any] | None = None) -> Any:
+def _loader(*items: Any, seeds: list[Any] | None = None, userid: str | None = None) -> Any:
     """Build a queue loader stand-in holding a queue with the given items (autoplay on)."""
     loader = MagicMock()
     loader.get = MagicMock(
@@ -269,7 +274,7 @@ def _loader(*items: Any, seeds: list[Any] | None = None) -> Any:
             queue=loader.get.return_value,
             items=list(items),
             enqueued_media_items=seeds or [],
-            userid=None,
+            userid=userid,
         )
     }
     loader._fill_autoplay_music_tracks = AsyncMock()
@@ -364,6 +369,26 @@ async def test_autoplay_disabled_appends_nothing() -> None:
 
     loader._fill_autoplay_music_tracks.assert_not_awaited()
     loader._fill_autoplay_next_in_series.assert_not_awaited()
+
+
+async def test_autoplay_refill_runs_as_the_queue_owner_not_an_impersonated_user() -> None:
+    """A refill scheduled by a call impersonating another user still runs as the queue's owner."""
+    loader = _loader(_queue_item(_track()), seeds=[_track()])
+    loader._queue_data["q1"].userid = "owner"
+    owner = User(user_id="owner", username="owner", role=UserRole.USER)
+    loader.mass.webserver.auth.get_user = AsyncMock(return_value=owner)
+    acting_users: list[User | None] = []
+    loader._fill_autoplay_music_tracks = AsyncMock(
+        side_effect=lambda _queue_id: acting_users.append(get_current_user())
+    )
+    set_impersonated_user(User(user_id="other", username="other", role=UserRole.USER))
+    try:
+        await QueueLoaderMixin._fill_autoplay_tracks(loader, "q1")
+    finally:
+        set_impersonated_user(None)
+        set_current_user(None)
+
+    assert acting_users == [owner]
 
 
 @pytest.mark.parametrize("reregistered", [False, True])
@@ -476,19 +501,25 @@ async def test_music_refill_bails_when_the_queue_is_removed_mid_fetch(
 
 
 async def test_next_in_series_appends_the_successor() -> None:
-    """The resolved next episode is appended behind the queue's last item."""
+    """
+    The resolved next episode is appended behind the queue's last item.
+
+    It is looked up and enqueued for whom the previous one played, not for the queue's owner.
+    """
     podcast = _podcast()
-    last_item = _queue_item(_episode("ep1", 1, podcast))
-    loader = _loader(last_item)
+    last_item = _queue_item(_episode("ep1", 1, podcast), userid="user_1")
+    loader = _loader(last_item, userid="owner")
     loader._media_resolver.get_next_podcast_episode = AsyncMock(
         return_value=_episode("ep2", 2, podcast)
     )
 
     await QueueLoaderMixin._fill_autoplay_next_in_series(loader, "q1", last_item)
 
-    loader.load.assert_awaited_once()
+    loader._media_resolver.get_next_podcast_episode.assert_awaited_once_with(
+        last_item.media_item, userid="user_1"
+    )
     queue_items = loader.load.await_args.args[1]
-    assert [x.media_item.item_id for x in queue_items] == ["ep2"]
+    assert [(x.media_item.item_id, x.userid) for x in queue_items] == [("ep2", "user_1")]
 
 
 async def test_next_in_series_without_successor_appends_nothing() -> None:
@@ -533,7 +564,17 @@ def _tracker() -> Any:
     """Build a playback tracker stand-in for a single non-flow queue."""
     tracker = MagicMock()
     # the item the player stopped on ("i1" in the stop states) had its audio served
-    tracker._queue_data = {"q1": SimpleNamespace(flow_mode_stream_log=[], served_item_ids={"i1"})}
+    tracker._queue_data = {
+        "q1": SimpleNamespace(
+            flow_mode_stream_log=[],
+            served_item_ids={"i1": None},
+            sleep_timer_stopped_target=None,
+            halted_by_command=False,
+            started_session_id=None,
+            played_session_id=None,
+        )
+    }
+    tracker.mass.players.get_player.return_value.offline_by_power_control = False
     return tracker
 
 
@@ -717,6 +758,7 @@ async def test_the_end_of_queue_refill_skips_a_disliked_track() -> None:
     tracker.mass.music.favorites.disliked_track_keys = AsyncMock(
         return_value=(set(), {(MediaType.TRACK, "spotify--1", "disliked")})
     )
+    tracker.mass.music.favorites.in_disliked_genres = AsyncMock(return_value=set())
 
     loaded = await _refill_from_dynamic_source(
         tracker, _dynamic_playlist(), [_prov_track("disliked"), _prov_track("allowed")]

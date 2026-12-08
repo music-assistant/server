@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from music_assistant_models.errors import PlayerCommandFailed
 
+from music_assistant.constants import APPLICATION_NAME
 from music_assistant.helpers.process import AsyncProcess
 from music_assistant.helpers.util import format_ip_for_url
 
@@ -33,6 +34,16 @@ from .helpers import get_cli_binary
 
 # Timeout for the binary to complete the SRP exchange after the PIN is entered
 PAIR_SETUP_TIMEOUT = 60
+
+# Headers the receiver needs to show its PIN on /pair-pin-start: OS 27 receivers
+# refuse the request without HAP headers and only display the code when the
+# client names itself. Same values as the cliairplay binary sends.
+PAIR_PIN_START_HEADERS = {
+    "User-Agent": "AirPlay/670.6.2",
+    "X-Apple-HKP": "3",
+    "Content-Type": "application/octet-stream",
+    "X-Apple-Client-Name": APPLICATION_NAME,
+}
 
 # HAP error tag in the binary's pair-setup stderr lines ("... error tag: 3 (backoff ...)")
 HAP_ERROR_TAG_RE = re.compile(r"error tag: (\d+)")
@@ -147,6 +158,7 @@ class AirPlayPairing:
             # Request PIN to be shown on device
             async with self._session.post(
                 f"{self._base_url}/pair-pin-start",
+                headers=PAIR_PIN_START_HEADERS,
                 timeout=aiohttp.ClientTimeout(total=10),
             ) as resp:
                 if resp.status != 200:
@@ -205,6 +217,8 @@ class AirPlayPairing:
         args = [
             self._cli_binary,
             "--pair-setup",
+            "--client-name",
+            APPLICATION_NAME,
             "--port",
             str(self.port),
             "--dacp",
