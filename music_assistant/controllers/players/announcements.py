@@ -127,11 +127,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
             raise PlayerCommandFailed("A language can only be used to speak a message.")
         if url and not url.startswith("http"):
             raise PlayerCommandFailed("Only URLs are supported for announcements")
-        if (
-            pre_announce
-            and pre_announce_url
-            and not validate_announcement_chime_url(pre_announce_url)
-        ):
+        if pre_announce_url and not validate_announcement_chime_url(pre_announce_url):
             raise PlayerCommandFailed("Invalid pre-announce chime URL specified.")
         # a player switched off at its power control is powered on for the announcement (and
         # then stays on), before the lock is taken: waiting for it to start up takes far
