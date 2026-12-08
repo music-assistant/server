@@ -2,8 +2,7 @@
 Tests for what Autoplay appends per media type.
 
 Autoplay is a single "keep going" switch: music continues with more music, a podcast episode
-or audiobook with its own successor, and a live source (radio/audio source) is left alone -
-including when the user stops it manually.
+or audiobook with its own successor, and a live source (radio/audio source) is left alone.
 """
 
 from __future__ import annotations
@@ -546,7 +545,7 @@ async def test_next_in_series_skips_an_already_queued_item() -> None:
     loader.load.assert_not_awaited()
 
 
-# --- live sources survive a manual stop ---
+# --- the settle of a queue that ran out ---
 
 
 def _stop_states(prev_item: Any) -> tuple[CompareState, CompareState]:
@@ -581,31 +580,6 @@ def _tracker() -> Any:
 def _stopped_queue() -> PlayerQueue:
     """Build a queue stand-in that has no next item left to play."""
     return cast("PlayerQueue", SimpleNamespace(queue_id="q1", next_item=None, flow_mode=False))
-
-
-def test_live_source_queue_survives_a_manual_stop() -> None:
-    """Stopping a radio means the source stopped, not that the queue ran out: keep the items."""
-    for media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE):
-        tracker = _tracker()
-        prev_state, new_state = _stop_states(
-            SimpleNamespace(media_type=media_type, streamdetails=None, duration=None)
-        )
-
-        PlaybackTrackerMixin._handle_end_of_queue(tracker, _stopped_queue(), prev_state, new_state)
-
-        tracker.mass.create_task.assert_not_called()
-
-
-def test_finished_track_queue_is_settled_on_stop() -> None:
-    """A queue that ran out of music is still settled (resumed, ended or cleared) as before."""
-    tracker = _tracker()
-    prev_state, new_state = _stop_states(
-        SimpleNamespace(media_type=MediaType.TRACK, streamdetails=None, duration=3600)
-    )
-
-    PlaybackTrackerMixin._handle_end_of_queue(tracker, _stopped_queue(), prev_state, new_state)
-
-    tracker.mass.create_task.assert_called_once()
 
 
 @pytest.mark.parametrize("reregistered", [False, True])

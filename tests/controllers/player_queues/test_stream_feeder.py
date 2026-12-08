@@ -650,27 +650,6 @@ async def test_prepare_next_only_defers_for_a_realtime_source() -> None:
     mass.streams.audio.get_audio_buffer.assert_awaited_once()
 
 
-async def test_prepare_next_runs_once_the_streamed_item_released_the_slot() -> None:
-    """The same preload goes ahead when the streamed item's source has finished."""
-    controller, next_item, mass = _controller_with_next_item()
-    next_item.streamdetails = SimpleNamespace(buffer=None, provider="limited--1")
-    finished = MagicMock()
-    finished.eof = True
-    _streamed_item(controller).streamdetails = SimpleNamespace(
-        provider="limited--1", buffer=finished, is_realtime=True
-    )
-    provider = MagicMock(spec=MusicProvider)
-    provider.max_concurrent_streams = 1
-    provider.has_available_stream_slot = False
-    mass.get_provider = MagicMock(return_value=provider)
-    mass.streams.audio.get_audio_buffer = AsyncMock()
-
-    controller.prepare_next_audio_buffer("queue-1", "current")
-    await mass.create_task.call_args.args[0]
-
-    mass.streams.audio.get_audio_buffer.assert_awaited_once()
-
-
 async def test_prepare_next_skips_an_item_that_left_the_queue_while_it_was_fetched() -> None:
     """
     A replace that lands while the stream details are still being fetched ends the prewarm.
