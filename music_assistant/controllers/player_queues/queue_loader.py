@@ -18,6 +18,7 @@ from music_assistant_models.enums import (
     ArtistType,
     MediaType,
     PlaybackState,
+    ProviderType,
     QueueOption,
     RepeatMode,
     SleepTimerMode,
@@ -112,6 +113,7 @@ if TYPE_CHECKING:
         ResolvedItem,
     )
     from music_assistant.controllers.player_queues.state import PlayerQueueData
+    from music_assistant.models.plugin import PluginProvider
     from music_assistant.providers.radio_playlist import RadioPlaylistProvider
 
 
@@ -249,7 +251,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                         keep_played=False,
                         shuffle=shuffle,
                     )
-                await self.play_index(queue_id, 0)
+                await self._start_queue(queue_id, 0)
             return
         # handle next: add item(s) in the index next to the playing/loaded/buffered index
         if option == QueueOption.NEXT:
@@ -302,7 +304,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                     shuffle=shuffle,
                 )
             next_index = min(play_at_index, len(self._queue_data[queue_id].items) - 1)
-            await self.play_index(queue_id, next_index)
+            await self._start_queue(queue_id, next_index)
             return
         # handle add: add/append item(s) to the remaining queue items
         if option == QueueOption.ADD:
@@ -1574,7 +1576,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                 keep_played=option != QueueOption.REPLACE,
             )
             if start_playing:
-                await self.play_index(queue_id, insert_at)
+                await self._start_queue(queue_id, insert_at)
             else:
                 # give an idle/empty queue a current item without starting playback
                 self._ensure_current_index(queue_id)
@@ -1812,6 +1814,18 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         # the cancelled buffer stays attached: it marks the source as aborted for
         # the flow stream's accounting and fails is_valid() for any later reuse
         await audio_buffer.clear()
+
+    async def _start_queue(self, queue_id: str, start_index: int) -> None:
+        """Let every plugin prepare the newly enqueued media, then start playing it."""
+        for plugin in cast("list[PluginProvider]", self.mass.get_providers(ProviderType.PLUGIN)):
+            try:
+                await plugin.on_queue_start(queue_id, start_index)
+            except Exception:
+                # plugin code: a failing plugin must never block playback
+                self.logger.exception(
+                    "Plugin %s failed to prepare the start of queue %s", plugin.name, queue_id
+                )
+        await self.play_index(queue_id, start_index)
 
 
 def _track_keys(track: Track) -> set[tuple[str, str]]:
