@@ -1714,6 +1714,15 @@ class PlayerProtocol(ABC):
         """
         return False
 
+    @property
+    def left_group_by_itself(self) -> bool:
+        """
+        Return whether this protocol left its group by itself.
+
+        A group player does not add it back on its own: the next playback of the group does.
+        """
+        return False
+
     def lets_out_for_announcement(self, player_id: str) -> bool:
         """
         Return whether this group player plays on without a member while that plays an announcement.

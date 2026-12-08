@@ -11,7 +11,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 from functools import partial
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 from music_assistant_models.config_entries import PlayerConfig
@@ -5516,6 +5516,18 @@ class TestStaticMemberRejoin:
 
         mass.call_later.assert_not_called()
         rejoins.assert_called_with(_group_id(sgp))
+
+    def test_a_member_that_left_by_itself_is_not_rejoined(self) -> None:
+        """A member whose protocol left the group by itself stays out until grouped again."""
+        mass = _make_mock_mass()
+        sgp, leader, _display = _static_group_with_a_member_away(mass)
+
+        with patch.object(
+            _SessionProtocol, "left_group_by_itself", PropertyMock(return_value=True)
+        ):
+            sgp.on_group_member_updated(leader, {"volume_level": (10, 20)})
+
+        mass.call_later.assert_not_called()
 
     def test_a_member_this_group_holds_is_rejoined(self) -> None:
         """A member that names this group as its active group is still recovered."""
