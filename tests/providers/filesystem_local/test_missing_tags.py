@@ -32,7 +32,7 @@ def _track(
         track=number,
         compilation=False,
         has_album_artist=False,
-        has_title=True,
+        title="Track",
         folder=folder,
     )
 

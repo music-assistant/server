@@ -8,7 +8,10 @@ are subclasses that replace how a folder is listed and how a file is read.
 
 - `__init__.py`: the provider: the sync, and the parsing of tracks, albums and artists.
 - `missing_tags.py`: what the tags of a file leave out (album artist, album, artist), worked out
-  from the other files of its album and folder.
+  from the other files of its album and folder, and whether a folder of files without album tags
+  is a MusicBrainz release.
+- `folder_release.py`: the MusicBrainz release a folder is, as stored, and the gaps it fills in the
+  tags of its files.
 - `file_names.py`: the title, artist and track number the names of a folder's files give.
 - `cue.py`: CUE sheets, which split one audio file into tracks.
 - `helpers.py`: folder walking, path handling and the matching of folder names to albums and
@@ -44,6 +47,36 @@ gives it, so it lands on the very same album as its neighbours, with the same al
 album details; its disc and track number stay its own. Such a file never counts for the album
 artist below, whatever its own artist is. A folder of loose singles, or one whose files name two
 albums, gives no album, and neither does the root folder.
+
+A folder of music files of which none has an album tag is recognised as an album when MusicBrainz
+has a release whose whole track list is exactly the files of the folder. Only a folder other than
+the root and a disc folder, with at least two audio files, no CUE sheet and no unreadable file,
+asks. The folder name is only the search key, never the witness: the album name is the folder name
+without a year in front or behind and without the artist of an `Artist - Album` name. The artist is
+the main artist the files share; when they name none, the artist of the folder name, else the name
+of the parent folder (asked once more without an artist when that gives no match). Files of
+several main artists ask without an artist. Each file pairs with a release track by its title
+(its tag, else its file name), duration, disc and track number. A folder with one file too many or
+too few gets nothing.
+
+The files of a matched folder are then read as if they carried the release in their tags, filling
+only what their tags lack: the album (the release title), its year, the album artists of the
+release with their MusicBrainz ids, the release group id, the release id only when no other
+edition fits as well, and the disc number, track number and recording id of the paired release
+track for a file without them. Titles and track artists stay as the files give them. The usual
+album parsing does the rest, so all files of the folder land on the same album.
+
+The outcome of a folder, a release or none, is stored with a fingerprint of the question (the
+search keys and the track of every file). It holds until the question changes or "read all files
+again" runs; MusicBrainz is only asked during a sync, at low priority, when the MusicBrainz provider
+is loaded and online metadata is enabled. A sync asks again for a folder whose question changed:
+one with a file it reads without an album tag, one a file went from, a matched one a file came
+to, and, after its walk, the folders of library tracks without an album that have no current
+outcome, which is how an existing library is recognised.
+When the outcome of a folder changes, all its files are read again in the same sync. When
+MusicBrainz cannot be asked, the folder keeps what it had, nothing is stored, asking stops for the
+rest of that sync and the folder is asked at the next one. Outside a sync only a stored outcome
+counts.
 
 A music file without any artist (no artist tag, and none in its file name) takes the album artist
 of its album as its track artist, when that is one artist, not Various Artists, and the album's
