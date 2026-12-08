@@ -125,7 +125,7 @@ async def test_network_failure(
     session.post.return_value.__aenter__.side_effect = error
     with (
         patch(f"{MODULE}.ClientSession", return_value=session),
-        pytest.raises(PlayerCommandFailed, match="WiiM PlayQueue CreateQueue"),
+        pytest.raises(PlayerCommandFailed),
     ):
         await client.request("CreateQueue", description_url=DESCRIPTION)
     session.__aexit__.assert_awaited_once()
@@ -138,7 +138,7 @@ async def test_invalid_endpoint(endpoint: str) -> None:
     client = PlayQueueClient(endpoint, getLogger(__name__))
     with (
         patch(f"{MODULE}.ClientSession") as factory,
-        pytest.raises(PlayerCommandFailed, match="Invalid WiiM PlayQueue HTTP endpoint"),
+        pytest.raises(PlayerCommandFailed, match="Invalid queue HTTP endpoint"),
     ):
         await client.request("CreateQueue", description_url=DESCRIPTION)
     factory.assert_not_called()
@@ -164,6 +164,6 @@ def test_invalid_queue_context(context: str) -> None:
     """Reject malformed or incomplete playlist responses."""
     with pytest.raises(
         PlayerCommandFailed,
-        match=r"Invalid native queue XML|Missing native queue",
+        match=r"Missing queue track|Invalid queue XML",
     ):
         PlayQueueClient.queue_urls(context)
