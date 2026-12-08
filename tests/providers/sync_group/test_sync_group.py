@@ -1069,6 +1069,34 @@ class TestDynamicLeaderSwitch:
             player_ids_to_add=["sendspin_living_room"]
         )
 
+    async def test_dynamic_leader_switch_leaves_a_member_that_left_by_itself_out(self) -> None:
+        """A member that left the group by itself is not grouped again under the new leader."""
+        mass = _make_mock_mass()
+        sgp = _make_sync_group(mass)
+        old_leader = _make_member(mass, "old_leader", "sendspin")
+        bathroom = _make_member(mass, "bathroom", "sendspin")
+        den = _make_member(mass, "den", "sendspin")
+        session = _protocol(old_leader, "sendspin")
+        session._attr_group_members = ["sendspin_old_leader", "sendspin_bathroom"]
+        old_leader.state.group_members = UniqueList(["old_leader", "bathroom"])
+        for player in (old_leader, bathroom, den):
+            _protocol(player, "sendspin").set_members = AsyncMock()  # type: ignore[method-assign]
+        sgp.sync_leader = old_leader
+        sgp._attr_group_members = ["old_leader", "bathroom", "den"]
+
+        with (
+            patch.object(sgp, "update_state"),
+            patch.object(
+                _SessionProtocol,
+                "left_group_by_itself",
+                property(lambda protocol: protocol.protocol_id == "sendspin_den"),
+            ),
+        ):
+            await sgp._dynamic_leader_switch("old_leader")
+
+        assert sgp.sync_leader is bathroom
+        _member_changes(_protocol(bathroom, "sendspin")).assert_not_awaited()
+
     async def test_dynamic_leader_switch_follows_the_member_that_took_the_session_over(
         self,
     ) -> None:
