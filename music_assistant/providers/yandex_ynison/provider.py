@@ -668,16 +668,21 @@ class YandexYnisonProvider(PluginProvider):
                 # be changed to: raise ActionUnavailable(msg)
                 raise RuntimeError(msg)
 
-        # Stop a previous physical consumer when switching. A protocol bridge and
-        # its owner represent the same source session and must not stop each other.
+        # The stream is requested by the protocol that renders it; hold its player.
+        consumer = self.mass.players.get_player_by_protocol(player_id)
+        consumer_player_id = consumer.player_id if consumer else owner_player_id
+
+        # Stop a previous physical consumer when switching. The consuming player (a
+        # group member) and its owner represent the same source session and must not
+        # stop each other.
         if self._playback.consumer_player_id and self._playback.consumer_player_id not in (
-            player_id,
+            consumer_player_id,
             owner_player_id,
         ):
             prev_player_id = self._playback.consumer_player_id
             self.logger.info(
                 "Source selected on %s, stopping %s",
-                player_id,
+                consumer_player_id,
                 prev_player_id,
             )
             try:
@@ -692,8 +697,8 @@ class YandexYnisonProvider(PluginProvider):
         # Claim here, not in get_stream_details, because this hook runs for
         # every stream request, get_stream_details only once per session. The
         # session id lets on_source_unselected reject stale teardowns.
-        self._playback.claim(owner_player_id, player_id, stream_session_id)
-        self.logger.debug("Active player set to: %s", player_id)
+        self._playback.claim(owner_player_id, consumer_player_id, stream_session_id)
+        self.logger.debug("Active player set to: %s", consumer_player_id)
         self._publish_source_options(owner_player_id)
 
     async def on_source_unselected(

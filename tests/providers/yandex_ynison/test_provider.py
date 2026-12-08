@@ -155,6 +155,7 @@ def _make_mock_mass() -> MagicMock:
     # Players
     mass.players.all_players = MagicMock(return_value=[])
     mass.players.get_player = MagicMock(return_value=None)
+    mass.players.get_player_by_protocol = MagicMock(return_value=None)
     mass.players.resolve_player_id = MagicMock(side_effect=lambda player_id: player_id)
     mass.players.cmd_stop = AsyncMock()
     mass.players.cmd_pause = AsyncMock()
@@ -191,6 +192,22 @@ def _make_provider(player_id: str = "player1") -> YandexYnisonProvider:
     provider = YandexYnisonProvider(mass, manifest, config, {ProviderFeature.AUDIO_SOURCE})
     provider._credential_source = YandexMusicCredentialSource(mass, provider._ym_instance_id)
     return provider
+
+
+def _attach_protocols(provider: YandexYnisonProvider, protocols: dict[str, str]) -> None:
+    """
+    Attach protocol ids to players that the provider's players controller looks up.
+
+    :param provider: The provider whose mass gets the lookup of a protocol's player.
+    :param protocols: The player id each protocol id is attached to.
+    """
+    players = {player_id: MagicMock(player_id=player_id) for player_id in set(protocols.values())}
+
+    def _lookup(protocol_id: str) -> MagicMock | None:
+        player_id = protocols.get(protocol_id)
+        return players.get(player_id) if player_id is not None else None
+
+    _stub_attr(provider.mass.players, "get_player_by_protocol", MagicMock(side_effect=_lookup))
 
 
 # ------------------------------------------------------------------
@@ -459,6 +476,26 @@ class TestPlayerSelection:
 
         assert provider._get_target_player_id() is None
 
+    def test_specific_player_unavailable(self) -> None:
+        """Returns None when the configured player is registered but unavailable."""
+        provider = _make_provider("my-player")
+        player = MagicMock()
+        player.available = False
+        provider.mass.players.get_player.return_value = player  # type: ignore[attr-defined]
+
+        assert provider._get_target_player_id() is None
+
+    def test_unavailable_active_player_falls_back_to_configured_player(self) -> None:
+        """An active player that turned unavailable is dropped for the configured player."""
+        provider = _make_provider("my-player")
+        provider._playback.consumer_player_id = "active-one"
+        players = {"active-one": MagicMock(), "my-player": MagicMock()}
+        players["active-one"].available = False
+        provider.mass.players.get_player.side_effect = players.get  # type: ignore[attr-defined]
+
+        assert provider._get_target_player_id() == "my-player"
+        assert provider._playback.consumer_player_id is None
+
     def test_active_player_takes_priority(self) -> None:
         """Active player takes priority over auto selection."""
         provider = _make_provider()
@@ -503,6 +540,9 @@ class TestSourceSelection:
     async def test_bridge_selection_does_not_stop_its_own_queue_player(self) -> None:
         """Selecting a bridge consumer for the same owner must leave playback running."""
         provider = _make_provider()
+        _attach_protocols(
+            provider, {"base-player": "base-player", "spb_base-player": "base-player"}
+        )
         provider._playback.consumer_player_id = "base-player"
 
         await provider.on_source_selected(
@@ -513,8 +553,20 @@ class TestSourceSelection:
         )
 
         provider.mass.players.cmd_stop.assert_not_awaited()
-        assert provider._playback.consumer_player_id == "spb_base-player"
+        assert provider._playback.consumer_player_id == "base-player"
         assert provider._playback.owner_player_id == "base-player"
+
+    async def test_reselecting_the_group_member_that_consumes_does_not_stop_it(self) -> None:
+        """A new session of a group consumed by the same member leaves that member playing."""
+        provider = _make_provider()
+        _attach_protocols(provider, {"leaf_1": "pl_leaf_1"})
+        provider._playback.consumer_player_id = "pl_leaf_1"
+
+        await provider.on_source_selected("main", "leaf_1", "group_1", "session_2")
+
+        provider.mass.players.cmd_stop.assert_not_awaited()
+        assert provider._playback.consumer_player_id == "pl_leaf_1"
+        assert provider._playback.owner_player_id == "group_1"
 
     async def test_bridge_owner_is_allowed_when_player_switching_is_disabled(self) -> None:
         """A configured owner remains valid when its physical consumer is a bridge."""
@@ -532,6 +584,9 @@ class TestSourceSelection:
             {ProviderFeature.AUDIO_SOURCE},
         )
         mass.players.get_player.return_value = MagicMock()
+        _attach_protocols(
+            provider, {"base-player": "base-player", "spb_base-player": "base-player"}
+        )
 
         await provider.on_source_selected(
             "main",
@@ -547,7 +602,7 @@ class TestSourceSelection:
         )
 
         mass.player_queues.play_media.assert_not_awaited()
-        assert provider._playback.consumer_player_id == "spb_base-player"
+        assert provider._playback.consumer_player_id == "base-player"
         assert provider._playback.owner_player_id == "base-player"
         assert provider._playback.session_id == "session_2"
 
@@ -557,6 +612,7 @@ class TestSourceSelection:
         provider._playback.consumer_player_id = "old-player"
         provider.mass.players.cmd_stop = AsyncMock(side_effect=PlayerCommandFailed("stop failed"))
 
+        _attach_protocols(provider, {"new-player": "new-player"})
         await provider.on_source_selected("main", "new-player", "new-player", "session_1")
 
         assert provider._playback.consumer_player_id == "new-player"
@@ -570,6 +626,7 @@ class TestSourceSelection:
             side_effect=PlayerUnavailableError("old-player is gone")
         )
 
+        _attach_protocols(provider, {"new-player": "new-player"})
         await provider.on_source_selected("main", "new-player", "new-player", "session_1")
 
         assert provider._playback.consumer_player_id == "new-player"
@@ -5573,3 +5630,57 @@ class TestStableOnlySource:
         )
         assert not hasattr(provider, "_dynamic_task")
         assert provider._normalized_format.content_type == ContentType.PCM_S16LE
+
+
+# ------------------------------------------------------------------
+# A configured player that was merged into another one
+# ------------------------------------------------------------------
+
+
+def _merged_provider() -> YandexYnisonProvider:
+    """Create a provider whose configured player "player1" was merged into "player2"."""
+    mass = _make_mock_mass()
+    mass.players.resolve_player_id = MagicMock(
+        side_effect=lambda player_id: "player2" if player_id == "player1" else player_id
+    )
+    merged_into = MagicMock()
+    merged_into.player_id = "player2"
+    merged_into.name = "Kitchen"
+    merged_into.available = True
+    mass.players.get_player = MagicMock(
+        side_effect=lambda player_id: merged_into if player_id == "player2" else None
+    )
+    config = _make_mock_config({CONF_MASS_PLAYER_ID: "player1", CONF_ALLOW_PLAYER_SWITCH: False})
+    return YandexYnisonProvider(mass, _make_mock_manifest(), config, {ProviderFeature.AUDIO_SOURCE})
+
+
+class TestMergedConnectedPlayer:
+    """The configured player answers to another id once it was merged."""
+
+    async def test_locked_source_is_accepted_on_the_player_it_went_into(self) -> None:
+        """The player the configured one was merged into owns the source: no redirect."""
+        provider = _merged_provider()
+
+        await provider.on_source_selected("main", "player2", "player2", "session_1")
+
+        provider.mass.player_queues.play_media.assert_not_awaited()
+        assert provider._playback.consumer_player_id == "player2"
+
+    async def test_playback_targets_and_names_the_player_it_went_into(self) -> None:
+        """Playback goes to the merged player, which is advertised by its name."""
+        provider = _merged_provider()
+
+        assert provider._get_target_player_id() == "player2"
+        assert provider._display_name == "Kitchen"
+
+    async def test_renames_of_the_player_it_went_into_are_followed(self) -> None:
+        """The events of the player the configured one was merged into are watched."""
+        provider = _merged_provider()
+        _stub_attr(provider, "_resolve_token", AsyncMock(return_value=SecretStr("test-token")))
+
+        await provider.handle_async_init()
+
+        id_filters = [
+            call.kwargs.get("id_filter") for call in provider.mass.subscribe.call_args_list
+        ]
+        assert "player2" in id_filters
