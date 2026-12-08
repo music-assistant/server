@@ -469,6 +469,7 @@ their channels in order.
   back with the first main speaker. The silent client gets no pipeline and does not count for
   the sample rate of the session.
 - A speaker is away while it is disconnected, and while it is out of the group of its set. One
+  that is unavailable when the set takes its speakers joins once it reports available again. One
   that leaves by itself, as it is unavailable or went to a group of its own, comes back at the
   next playback session, or when it moves back into the group by itself; its switch finds that
   group also while the set is alone in it. One that the group of another player takes (its
