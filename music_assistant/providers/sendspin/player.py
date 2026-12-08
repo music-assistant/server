@@ -396,6 +396,11 @@ class SendspinBasePlayer(PlayerProtocol):
         self._attr_power_control = PLAYER_CONTROL_NONE
         self._refresh_client_info(sendspin_client, hello_payload=initial_hello)
 
+    @property
+    def left_group_by_itself(self) -> bool:
+        """Return whether the client left its group by itself and stays out until regrouped."""
+        return self.api.previous_group_id is not None
+
     def event_cb(self, client: SendspinClient, event: ClientEvent) -> None:
         """Event callback registered to the sendspin client."""
         match event:
