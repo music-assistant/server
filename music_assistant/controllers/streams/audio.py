@@ -3560,6 +3560,27 @@ class StreamsAudio:
             track, allowed, preferred
         )
 
+    def volume_normalization_applies(self, streamdetails: StreamDetails) -> bool:
+        """
+        Return whether volume normalization applies to a stream once its loudness is known.
+
+        Stream details that were not resolved for a queue, such as those of a background
+        scan, count as normalized.
+
+        :param streamdetails: The stream details of the item.
+        """
+        mode = streamdetails.volume_normalization_mode
+        if (
+            mode == VolumeNormalizationMode.DISABLED
+            and streamdetails.loudness is None
+            and streamdetails.queue_id is not None
+        ):
+            # Measured loudness plays an item without a value of its own unadjusted:
+            # resolve it as it will be once measured
+            measured = replace(streamdetails, loudness=streamdetails.target_loudness)
+            mode = self._resolve_normalization_mode(measured, streamdetails.queue_id)
+        return mode not in (VolumeNormalizationMode.DISABLED, VolumeNormalizationMode.SOURCE)
+
     # --- Private methods ---
 
     def _notify_provider_stream_started(
