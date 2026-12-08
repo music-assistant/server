@@ -306,11 +306,11 @@ class AlbumTracks:
         name = names.get(item.relative_path)
         return fields.filled_from(name) if name else fields
 
-    async def album_tags(self, item: FileSystemItem) -> AudioTags | None:
+    async def album_file(self, item: FileSystemItem) -> tuple[FileSystemItem, AudioTags] | None:
         """
-        Return the tags a music file without an album tag takes its album from, if any.
+        Return the file a music file without an album tag takes its album from, with its tags.
 
-        These are the tags of the file of its folder that `folder_album_file` gives.
+        That is the file of its folder that `folder_album_file` gives, if any.
 
         :param item: The audio file.
         """
@@ -330,7 +330,7 @@ class AlbumTracks:
                     "Skipping %s for the album of its folder: %s", path, err
                 )
                 return None
-        return folder.album_tags
+        return folder.files[path], folder.album_tags
 
     async def album_artist_for(
         self, track_path: str, track: TrackSummary, folder: str, include_subfolders: bool

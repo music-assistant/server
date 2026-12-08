@@ -3446,29 +3446,21 @@ class LocalFileSystemProvider(MusicProvider):
         if acoustid := tags.get("acoustid"):
             track.external_ids.add((ExternalID.ACOUSTID, acoustid))
 
-        # album, from the tags of the file or else from those of another file of its folder
-        album_tags = tags if tags.album else await self._album_tracks.album_tags(file_item)
+        # album, of the file itself or else that of another file of its folder
         album = track.album = (
             await self._parse_album(
                 track_path=file_item.relative_path,
-                track_tags=album_tags,
+                track_tags=tags,
                 track_created_at=file_item.created_at,
                 track_fields=fields,
-                album_from_folder=album_tags is not tags,
             )
-            if album_tags
-            else None
+            if tags.album
+            else await self._album_from_folder(file_item)
         )
 
         # track artist(s)
         track_artists = fields.artists
-        if (
-            not track_artists
-            and album
-            # an album artist from the file's own tag is no second witness
-            and not (tags.album and tags.album_artists)
-            and (folder_artist := artist_from_folder(album.artists))
-        ):
+        if not track_artists and album and (folder_artist := artist_from_folder(album.artists)):
             track_artists = (folder_artist,)
         resolved_track_artists = await self._resolve_artists_with_mbids(
             track_artists or (UNKNOWN_ARTIST,),
@@ -4151,14 +4143,12 @@ class LocalFileSystemProvider(MusicProvider):
         track_created_at: int | None = None,
         representative_track: str | None = None,
         track_fields: TrackFields | None = None,
-        album_from_folder: bool = False,
-    ) -> Album | None:
+    ) -> Album:
         """
         Parse Album metadata from Track tags.
 
         :param track_path: Path to the track file.
-        :param track_tags: Audio tags from the track, or from the file of its folder whose album
-            it takes.
+        :param track_tags: Audio tags from the track.
         :param track_created_at: Creation timestamp of the track file (Unix epoch).
         :param representative_track: The path to register for metadata-file change detection,
             when it differs from `track_path` itself (a CUE sheet's tracks are parsed from their
@@ -4167,8 +4157,6 @@ class LocalFileSystemProvider(MusicProvider):
             NFO or images change). Defaults to `track_path`.
         :param track_fields: The title, artists, disc and track of the track, when more than its
             tags hold them.
-        :param album_from_folder: The track takes its album from another file of its folder, which
-            only counts for an album a folder is tied to: None is returned for any other album.
         """
         assert track_tags.album
         representative_track = representative_track or track_path
@@ -4184,12 +4172,7 @@ class LocalFileSystemProvider(MusicProvider):
             track_dir,
             track_tags.album,
             exact_only=True,
-            # a track that takes its album from another file may name no artist of its own
-            album_artists=(
-                track_tags.album_artists
-                or track_fields.artists
-                or TrackFields.from_tags(track_tags).artists
-            ),
+            album_artists=track_tags.album_artists or track_fields.artists,
         )
         nfo_item: FileSystemItem | None = None
         nfo_root: dict[str, Any] | None = None
@@ -4212,8 +4195,6 @@ class LocalFileSystemProvider(MusicProvider):
                 album_dir, nfo_item, nfo_root = resolved
         if not album_dir:
             album_dir = get_album_dir(track_dir, track_tags.album, track_tags.album_sort)
-        if not album_dir and album_from_folder:
-            return None
 
         if album_dir and (
             cache := await self.cache.get(
@@ -4385,6 +4366,21 @@ class LocalFileSystemProvider(MusicProvider):
             expiration=120,
         )
         return album
+
+    async def _album_from_folder(self, file_item: FileSystemItem) -> Album | None:
+        """Return the album a file without an album tag takes from another file of its folder."""
+        if not (album_file := await self._album_tracks.album_file(file_item)):
+            return None
+        # the album as that file itself gives it, so both files land on the very same album
+        other_file, tags = album_file
+        album = await self._parse_album(
+            track_path=other_file.relative_path,
+            track_tags=tags,
+            track_created_at=other_file.created_at,
+            track_fields=await self._album_tracks.track_fields(other_file, tags),
+        )
+        # the folder is the second witness, so only an album tied to a folder counts
+        return album if any(mapping.url for mapping in album.provider_mappings) else None
 
     async def _get_local_images(
         self,

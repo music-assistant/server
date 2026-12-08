@@ -193,10 +193,10 @@ async def test_the_artist_needs_a_folder_named_after_it(
     )
 
 
-async def test_an_album_artist_of_the_file_itself_gives_no_artist(
+async def test_the_album_artist_tag_of_a_file_gives_its_artist(
     mass: MusicAssistant, library: Library
 ) -> None:
-    """A file's own album artist tag is no second witness for its track artist."""
+    """A file without an artist tag takes its own album artist tag, in that artist's folder."""
     library.add("Queen/Greatest Hits/1.mp3", album="Greatest Hits", albumartist="Queen", track="1")
     provider = await _load_provider(mass, library)
 
@@ -204,9 +204,46 @@ async def test_an_album_artist_of_the_file_itself_gives_no_artist(
 
     assert await _track(mass, "Queen/Greatest Hits/1.mp3") == (
         "Queen/Greatest Hits",
-        ["[unknown]"],
+        ["Queen"],
         1,
     )
+
+
+async def test_a_file_that_joins_an_album_leaves_its_album_artist_alone(
+    mass: MusicAssistant, library: Library
+) -> None:
+    """A file by another artist joins the album of its folder, which keeps its album artist."""
+    for number in (1, 2):
+        library.add(f"Queen/Jazz/{number}.mp3", artist="Queen", album="Jazz", track=str(number))
+    library.add("Queen/Jazz/David Bowie - Guest.mp3", title="")
+    provider = await _load_provider(mass, library)
+    await _sync(provider, library)
+    assert await _albums(mass) == {"Jazz / Queen": ["1", "2", "Guest"]}
+
+    # a tagged file that changes has the file without tags read again too
+    library.change("Queen/Jazz/1.mp3", title="One", artist="Queen", album="Jazz", track="1")
+    await _sync(provider, library)
+
+    assert await _albums(mass) == {"Jazz / Queen": ["2", "Guest", "One"]}
+    assert (await _track(mass, "Queen/Jazz/David Bowie - Guest.mp3"))[:2] == (
+        "Queen/Jazz",
+        ["David Bowie"],
+    )
+
+
+async def test_a_file_on_a_taken_track_number_makes_no_album_of_its_own(
+    mass: MusicAssistant, library: Library
+) -> None:
+    """A file by another artist on a track number of the album still joins that one album."""
+    for number in (1, 2):
+        library.add(f"Queen/Jazz/{number}.mp3", artist="Queen", album="Jazz", track=str(number))
+    library.add("Queen/Jazz/01 - ABBA - Waterloo.mp3", title="")
+    library.add("Queen/Jazz/02 - Slade - Run.mp3", title="")
+    provider = await _load_provider(mass, library)
+
+    await _sync(provider, library)
+
+    assert await _albums(mass) == {"Jazz / Queen": ["1", "2", "Run", "Waterloo"]}
 
 
 async def test_a_compilation_gives_no_artist(mass: MusicAssistant, library: Library) -> None:
@@ -259,7 +296,7 @@ async def test_files_without_album_or_artist_are_read_again_once(
 ) -> None:
     """The first sync after the update reads the files that may take their folder's album."""
     library.add("Singles/Waterloo.mp3", artist="ABBA")
-    with patch.object(AlbumTracks, "album_tags", new=AsyncMock(return_value=None)):
+    with patch.object(AlbumTracks, "album_file", new=AsyncMock(return_value=None)):
         provider = await _half_tagged_album(mass, library)
     assert await _track(mass, "Queen/Greatest Hits/03 - Bonus.mp3") == (None, ["[unknown]"], 0)
     mass.config.set_raw_provider_config_value(INSTANCE_ID, CONF_FOLDER_NAMES_REREAD_DUE, True)

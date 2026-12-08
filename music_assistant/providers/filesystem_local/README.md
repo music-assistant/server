@@ -39,15 +39,15 @@ hold:
    album is: by name (exact, a validated `album.nfo`, or relaxed). An album without a folder of
    its own (identified by album artist and name) does not count.
 
-The album is then parsed from the tags of one of those files (the first by path), so the file
-lands on the very same album as its neighbours, with the same album artist and album details; its
-disc and track number stay its own. A folder of loose singles, or one whose files name two albums,
-gives no album, and neither does the root folder.
+The file then takes the album of one of those files (the first by path) exactly as that file
+gives it, so it lands on the very same album as its neighbours, with the same album artist and
+album details; its disc and track number stay its own. Such a file never counts for the album
+artist below, whatever its own artist is. A folder of loose singles, or one whose files name two
+albums, gives no album, and neither does the root folder.
 
 A music file without any artist (no artist tag, and none in its file name) takes the album artist
-of its album as its track artist, when that is one artist, not Various Artists, that does not come
-from the file's own album artist tag, and the album's artist folder is named after it (the folder
-the album artist is matched to).
+of its album as its track artist, when that is one artist, not Various Artists, and the album's
+artist folder is named after it (the folder the album artist is matched to).
 
 A track without an album artist tag gets its album artist in this order:
 
