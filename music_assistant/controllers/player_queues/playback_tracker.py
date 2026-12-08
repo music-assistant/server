@@ -73,7 +73,7 @@ from music_assistant.models.player import Player
 from music_assistant.models.plugin import PluginProvider
 
 if TYPE_CHECKING:
-    from music_assistant_models.player_queue import PlayerQueue
+    from music_assistant_models.player_queue import PlayerQueue, PlayLogEntry
     from music_assistant_models.queue_item import QueueItem
 
     from music_assistant.controllers.player_queues.state import PlayerQueueData
@@ -188,6 +188,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         queue.items = len(self._queue_data[queue_id].items)
 
         was_paused = queue.state == PlaybackState.PAUSED
+        prev_flow_entry = queue_data.flow_log_entry_playing
         queue.state = (
             player.playback_state or PlaybackState.IDLE if queue.active else PlaybackState.IDLE
         )
@@ -226,7 +227,10 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         current_item_id = queue.current_item.queue_item_id if queue.current_item else None
         if queue.state == PlaybackState.PLAYING:
             current_elapsed = int(queue.corrected_elapsed_time)
-            if current_item_id != prev_item_id:
+            if current_item_id != prev_item_id or (
+                # a repeating item starts its next pass within the same flow stream
+                queue.flow_mode and queue_data.flow_log_entry_playing is not prev_flow_entry
+            ):
                 # new track started, reset the elapsed time tracker
                 last_playing_elapsed_time = current_elapsed
             else:
@@ -405,6 +409,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         played_time = 0.0
         queue_index: int | None = queue.current_index or 0
         track_time = 0.0
+        playing_entry: PlayLogEntry | None = None
         flow_log = queue_data.flow_mode_stream_log
         for log_index, play_log_entry in enumerate(flow_log):
             # seconds_streamed is bytes-derived stream-time, so the boundary check
@@ -439,6 +444,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             else:
                 # no more seconds left to divide, this is our track
                 # account for any seeking by adding the skipped/seeked seconds
+                playing_entry = play_log_entry
                 queue_index = self.index_by_id(queue.queue_id, play_log_entry.queue_item_id)
                 queue_item = self.get_item(queue.queue_id, queue_index)
                 if queue_item and queue_item.streamdetails:
@@ -464,6 +470,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             # if the player is not playing, we can't be sure that the elapsed time is correct
             # so we just return the queue index and the elapsed time
             return queue.current_index, queue.elapsed_time
+        queue_data.flow_log_entry_playing = playing_entry
         return queue_index, track_time
 
     def _get_flow_position(self, queue: PlayerQueue, player: Player) -> tuple[int | None, float]:

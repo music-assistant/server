@@ -114,6 +114,9 @@ class PlayerQueueData:
     session_id: str | None = None
     # per-item play log for the active flow-mode stream
     flow_mode_stream_log: list[PlayLogEntry] = field(default_factory=list)
+    # the play log entry the player's flow stream position was last found in; each pass of a
+    # repeating item has an entry of its own
+    flow_log_entry_playing: PlayLogEntry | None = None
     # queue_item_id most recently handed to the player as the next item
     next_item_id_enqueued: str | None = None
     # the player can still replace the next item it was handed, until shortly before it plays
