@@ -2250,7 +2250,14 @@ class StreamsController(CoreController):
         try:
             async with aclosing(
                 self._count_as_output_stream(
-                    self._encode_file(request, file, queue_item, player, offset)
+                    self._encode_file(
+                        request,
+                        file,
+                        queue_item,
+                        player,
+                        offset,
+                        continues_play_from_start=part.start == 0,
+                    )
                 )
             ) as audio_bytes:
                 async for chunk in audio_bytes:
@@ -2306,6 +2313,8 @@ class StreamsController(CoreController):
         queue_item: QueueItem,
         player: PlayerProtocol,
         offset: int,
+        *,
+        continues_play_from_start: bool,
     ) -> AsyncGenerator[bytes]:
         """
         Encode a file from an offset to the end of its audio.
@@ -2319,6 +2328,8 @@ class StreamsController(CoreController):
         :param queue_item: The queue item the file carries.
         :param player: The player that fetches the file.
         :param offset: Offset in the file of the first byte to deliver, past the header.
+        :param continues_play_from_start: Whether the encode continues a play of the file from
+            its start.
         """
         assert queue_item.streamdetails is not None
         if file.audio_end is not None and offset >= file.audio_end:
@@ -2329,7 +2340,12 @@ class StreamsController(CoreController):
         session_id = request.match_info["session_id"]
         start_ms, run_in = file.encode_start(offset)
         audio_input = self._part_audio_input(
-            file, queue_item, session_id, start_ms, lambda: is_connected(request)
+            file,
+            queue_item,
+            session_id,
+            start_ms,
+            lambda: is_connected(request),
+            continues_play_from_start=continues_play_from_start,
         )
         # the audio that is dropped comes on top of the burst, so it costs the player none
         burst = file.burst(offset) + run_in / file.byte_rate
@@ -3121,6 +3137,8 @@ class StreamsController(CoreController):
         session_id: str,
         start_ms: int,
         wanted: Callable[[], bool],
+        *,
+        continues_play_from_start: bool = False,
     ) -> AsyncGenerator[bytes]:
         """
         Return the audio of a queue item served in parts, as PCM, from a point in its stream.
@@ -3130,16 +3148,21 @@ class StreamsController(CoreController):
         :param session_id: The playback session the stream belongs to.
         :param start_ms: Milliseconds into the stream the audio starts at.
         :param wanted: Reports whether the audio is still wanted.
+        :param continues_play_from_start: Whether the audio continues a play of the stream from
+            its start.
         """
         assert queue_item.streamdetails is not None
         if stream.mix is not None:
             return stream.mix.read(start_ms * stream.pcm_format.pcm_sample_size // 1000, wanted)
+        start_position = int(queue_item.streamdetails.seek_position)
         return self.audio.get_queue_item_stream(
             queue_item=queue_item,
             pcm_format=stream.pcm_format,
-            seek_position_ms=int(queue_item.streamdetails.seek_position) * 1000 + start_ms,
+            seek_position_ms=start_position * 1000 + start_ms,
             session_id=session_id,
             consumer_connected=wanted,
+            # the stream of an item that starts at a position begins past the item's start
+            continues_play_from_start=continues_play_from_start and start_position == 0,
         )
 
     def _player_encode(  # noqa: PLR0913

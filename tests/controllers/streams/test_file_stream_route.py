@@ -6,7 +6,7 @@ import asyncio
 from contextlib import aclosing
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import aiohttp
 import numpy as np
@@ -17,6 +17,7 @@ from music_assistant_models.enums import (
     ContentType,
     CrossfadeMode,
     MediaType,
+    ProviderType,
     RepeatMode,
 )
 from music_assistant_models.errors import AudioError
@@ -25,6 +26,7 @@ from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.constants import DLNA_CONTENT_FEATURES, DLNA_CONTENT_FEATURES_FILE
 from music_assistant.controllers.streams import file_stream
+from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.file_stream import (
     HEAD_SIZE,
@@ -1266,6 +1268,74 @@ async def test_a_request_that_waits_after_the_start_leaves_the_file_to_a_newer_o
     await part_task
     assert bytes(part.body) == whole_file[100 * KIB_16 :]
     assert rig.encodes == 2
+
+
+@pytest.fixture
+def music_provider(rig: SingleItemRig) -> MagicMock:
+    """
+    Stream the track of the rig as the server streams a queue item, and return its provider.
+
+    The provider receives the start and end reports of every playback of the track.
+    """
+    audio = StreamsAudio(rig.ctrl.mass)
+    audio.get_audio_buffer = AsyncMock(return_value=rig.buffer)  # type: ignore[method-assign]
+    rig.ctrl.audio.get_queue_item_stream.side_effect = audio.get_queue_item_stream
+    rig.ctrl.mass.streams.audio_analysis.get_audio_analysis = AsyncMock(return_value=None)
+    provider = MagicMock()
+    provider.type = ProviderType.MUSIC
+    provider.instance_id = "local--1"
+    provider.available = True
+    # the start hook is looked up on the provider's class, like a real implementation
+    type(provider).on_stream_started = AsyncMock()
+    provider.on_streamed = AsyncMock()
+    rig.ctrl.mass.get_provider.return_value = provider
+    return provider
+
+
+@pytest.mark.usefixtures("unpaced_encoder")
+async def test_a_file_played_again_from_its_start_reports_a_new_start(
+    rig: SingleItemRig, music_provider: MagicMock
+) -> None:
+    """A repeat that gets the start of its file from memory starts a new playback all the same."""
+    await rig.decode()
+    # a real encoder reads the track to its end, which ends the first playback
+    await rig.fetch()
+    # a repeat of the track asks for the same file again
+    await rig.fetch()
+
+    # the start came from memory, so the stream of the repeat starts further on
+    assert rig.ctrl.audio.get_queue_item_stream.call_args.kwargs["seek_position_ms"] > 0
+    assert music_provider.on_stream_started.call_count == 2
+    assert music_provider.on_streamed.call_count == 2
+
+
+@pytest.mark.usefixtures("unpaced_encoder")
+async def test_a_seek_in_a_file_that_played_to_its_end_reports_no_new_start(
+    rig: SingleItemRig, music_provider: MagicMock
+) -> None:
+    """A part further on in the file goes on with the playback, and so does a probe of its start."""
+    await rig.decode()
+    await rig.fetch()
+    # a Sonos asks from the start before it seeks, and hangs up at once
+    await rig.fetch(wanted=KIB_16)
+    await rig.fetch(f"bytes={100 * KIB_16}-")
+
+    assert rig.encodes == 2
+    assert music_provider.on_stream_started.call_count == 1
+
+
+@pytest.mark.usefixtures("unpaced_encoder")
+async def test_a_file_from_a_position_played_from_its_start_again_reports_no_new_start(
+    rig: SingleItemRig, music_provider: MagicMock
+) -> None:
+    """A play from the start of a file from a position does not play the item from its start."""
+    rig.queue_item.streamdetails.seek_position = 5  # type: ignore[union-attr]
+    await rig.decode()
+    await rig.fetch()
+    await rig.fetch()
+
+    assert rig.encodes == 2
+    assert music_provider.on_stream_started.call_count == 1
 
 
 @pytest.fixture
