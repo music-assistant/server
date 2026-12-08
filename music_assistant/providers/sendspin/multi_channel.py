@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 from aiosendspin.models.player import MultichannelGroup, MultichannelSpeaker
 from aiosendspin.models.types import PlayerCommand
 from aiosendspin.server import VolumeChangedEvent
-from aiosendspin.server.events import ClientGroupChangedEvent
+from aiosendspin.server.events import ClientAvailabilityChangedEvent, ClientGroupChangedEvent
 from aiosendspin.server.roles.player.events import (
     MultichannelGroupChangedEvent,
     OutputDelayChangedEvent,
@@ -882,6 +882,16 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
             case MultichannelGroupChangedEvent():
                 # the record of this player wins over a group the speaker reports
                 self._store_group(client.client_id)
+            case ClientAvailabilityChangedEvent(available=True) if (
+                client.client_id not in self._joining
+                and client.previous_group_id is None
+                and not self.plays_with(client.client_id)
+            ):
+                # it was unavailable when this player took its speakers, so it never left
+                self.mass.create_task(
+                    self._join_speaker(client.client_id),
+                    task_id=f"sendspin_mc_available_{client.client_id}",
+                )
             case ClientGroupChangedEvent(new_group=group) if (
                 group is not self.api.group
                 or client.client_id in self._left
