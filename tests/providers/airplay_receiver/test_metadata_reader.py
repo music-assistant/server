@@ -232,3 +232,17 @@ async def test_reader_keeps_pipe_attached_across_restart(
         await _wait_for(lambda: updates[-1:] == [{"play_state": "stopped"}], timeout=5.0)
     finally:
         await reader.stop()
+
+
+async def test_stream_end_clears_previous_senders_metadata(pipe_path: str) -> None:
+    """A sender without metadata must not inherit the previous stream's title or cover."""
+    updates: list[dict[str, Any]] = []
+    reader = MetadataReader(pipe_path, logging.getLogger("test"), updates.append)
+    await reader._process_metadata_item("core", "minm", "Previous track")
+    await reader._process_metadata_item("ssnc", "PICT", b"cover")
+    await reader._process_metadata_item("ssnc", "pfls", None)
+    assert reader.cover_art_bytes == b"cover"
+    await reader._process_metadata_item("ssnc", "pend", None)
+    await reader._process_metadata_item("ssnc", "mden", None)
+    assert updates[-1] == {"stream_ended": True}
+    assert reader.cover_art_bytes is None

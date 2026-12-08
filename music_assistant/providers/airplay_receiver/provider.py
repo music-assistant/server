@@ -989,6 +989,9 @@ class AirPlayReceiverProvider(PluginProvider):
         if "metadata_start" in metadata:
             return
 
+        if "stream_ended" in metadata:
+            daemon.stream_metadata = StreamMetadata(title="")
+
         # Handle volume changes from AirPlay client
         if "volume" in metadata and daemon.in_use_by_player:
             self._handle_volume_change(daemon, metadata["volume"])

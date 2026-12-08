@@ -264,6 +264,14 @@ class MetadataReader:
                 VERBOSE_LOG_LEVEL, "Metadata: type=%s, code=%s, data=%s", item_type, code, data
             )
 
+        # A stream can end while the receiver stays active for another sender.
+        if item_type == "ssnc" and code == "pend":
+            self._current_metadata.clear()
+            self.cover_art_bytes = None
+            if self.on_metadata:
+                self.on_metadata({"stream_ended": True})
+            return
+
         # Handle metadata start/end markers
         if item_type == "ssnc" and code == "mdst":
             self._current_metadata = {}

@@ -217,6 +217,23 @@ async def test_player_removed_event_stops_daemon() -> None:
     assert not prov._daemons
 
 
+def test_stream_end_clears_the_active_players_metadata() -> None:
+    """An active receiver returns to the source name when its sender leaves."""
+    prov, mocks = _reconcile_provider(("p1",), {})
+    daemon = MagicMock(stop_called=False, in_use_by_player="p1", player_id="p1")
+    daemon.metadata_reader.cover_art_bytes = None
+    daemon.stream_metadata.title = "Old title"
+    daemon.stream_metadata.image_url = "old-cover"
+
+    prov._on_metadata_update(daemon, {"stream_ended": True})
+
+    assert daemon.stream_metadata.title == ""
+    assert daemon.stream_metadata.image_url is None
+    mocks.mass.players.update_source_metadata.assert_called_once_with(
+        "p1", "p1", prov.instance_id, daemon.stream_metadata
+    )
+
+
 async def test_receiver_of_a_merged_player_runs_once_under_its_stored_id() -> None:
     """A connected player merged before the load gets one receiver, on the player it went into."""
     prov, mocks = _reconcile_provider(
