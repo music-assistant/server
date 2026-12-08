@@ -1527,7 +1527,3 @@ async def test_leadership_transfer_runs_as_the_server(mock_mass: MagicMock) -> N
         "leader", "member", auto_play=False
     )
     assert acting_users == [None, None]
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])

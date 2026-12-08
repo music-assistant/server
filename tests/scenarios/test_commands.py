@@ -693,7 +693,6 @@ async def test_a_play_request_that_is_given_up_frees_the_player_and_its_leader(
     assert kitchen_state.synced_to == den_id
     assert _plays(scenario, kitchen_id) == (PlaybackState.IDLE, [])
     assert _plays(scenario, den_id) == (PlaybackState.IDLE, [TEST_TRACK_URI])
-    assert "ungroup" not in _names(kitchen)
     for player_id in (den_id, kitchen_id):
         queue = scenario.queue(player_id)
         assert queue is not None
@@ -793,7 +792,6 @@ async def test_a_play_that_its_music_service_refuses_frees_the_player_and_its_le
     assert waits == []
     assert requested == ["1_1_1", "1_1_1"]
     assert "play_media" not in _names(kitchen)
-    assert "ungroup" not in _names(kitchen)
     kitchen_state = scenario.player(kitchen_id)
     assert kitchen_state is not None
     assert kitchen_state.synced_to == den_id

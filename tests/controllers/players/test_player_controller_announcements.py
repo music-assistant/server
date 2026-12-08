@@ -880,7 +880,7 @@ class TestPlayAnnouncementMessage:
         _own(player).play_announcement = announce  # type: ignore[method-assign]
         return controller, announce
 
-    def _add_group(self, mock_mass: MagicMock, controller: PlayerController) -> Player:
+    def _add_group(self, mock_mass: MagicMock) -> Player:
         """Register a group player that holds the controller's player as its only member."""
         provider = MockProvider("test_provider", instance_id="test", mass=mock_mass)
         group, group_protocol = _attach(
@@ -1156,7 +1156,7 @@ class TestPlayAnnouncementMessage:
         announcements: dict[str, object] = {}
         use_real_create_task(mock_mass)
         controller, _announce = self._make_player(mock_mass, announcements)
-        self._add_group(mock_mass, controller)
+        self._add_group(mock_mass)
         engine = self._make_engine()
 
         with (
@@ -1183,7 +1183,7 @@ class TestPlayAnnouncementMessage:
         announcements: dict[str, object] = {}
         use_real_create_task(mock_mass)
         controller, announce = self._make_player(mock_mass, announcements)
-        self._add_group(mock_mass, controller)
+        self._add_group(mock_mass)
         fallback = AsyncMock()
         controller._play_announcement = fallback  # type: ignore[method-assign]
 
@@ -1200,7 +1200,7 @@ class TestPlayAnnouncementMessage:
         announcements: dict[str, object] = {}
         use_real_create_task(mock_mass)
         controller, announce = self._make_player(mock_mass, announcements)
-        group = self._add_group(mock_mass, controller)
+        group = self._add_group(mock_mass)
         fallback = AsyncMock()
         controller._play_announcement = fallback  # type: ignore[method-assign]
 
@@ -1224,7 +1224,7 @@ class TestPlayAnnouncementMessage:
         other_announce = AsyncMock()
         other_protocol.play_announcement = other_announce  # type: ignore[method-assign]
         _refresh(other_member)
-        group = self._add_group(mock_mass, controller)
+        group = self._add_group(mock_mass)
         _own(group)._attr_group_members = ["player_1", "player_2"]
         _refresh(group)
         fallback = AsyncMock()
@@ -1248,7 +1248,7 @@ class TestPlayAnnouncementMessage:
         controller, player, render = _announcing_player(mock_mass, announcements)
         announce = AsyncMock()
         _own(player).play_announcement = announce  # type: ignore[method-assign]
-        group = self._add_group(mock_mass, controller)
+        group = self._add_group(mock_mass)
         fallback = AsyncMock()
         controller._play_announcement = fallback  # type: ignore[method-assign]
 

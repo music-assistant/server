@@ -103,9 +103,9 @@ class TestCanGroupWith:
     """Tests for can_group_with property with three scenarios."""
 
     @staticmethod
-    def _living_room(server: _Server) -> tuple[Player, Player, MockProtocol]:
+    def _living_room(server: _Server) -> tuple[Player, Player]:
         """
-        Return a Sonos player with an AirPlay protocol, another Sonos player, and that protocol.
+        Return a Sonos player with an AirPlay protocol, and another Sonos player.
 
         :param server: The server.
         """
@@ -119,7 +119,7 @@ class TestCanGroupWith:
         }
         sonos_native._attr_can_group_with = {"sonos_456"}
         sonos_player_b, _ = attach_mock(sonos, "sonos_456", "Kitchen", identifiers=MAC_2)
-        sonos_airplay = _attach_audio(
+        _attach_audio(
             server,
             "airplay",
             "airplay_sonos",
@@ -127,12 +127,12 @@ class TestCanGroupWith:
             identifiers=MAC_1,
             can_group_with={"airplay_other"},
         )
-        return sonos_player, sonos_player_b, sonos_airplay
+        return sonos_player, sonos_player_b
 
     def test_scenario_1_native_active_shows_native_players(self) -> None:
         """Test Scenario 1: Native playback active -> all protocols shown."""
         server = _Server()
-        sonos_player, sonos_player_b, _ = self._living_room(server)
+        sonos_player, sonos_player_b = self._living_room(server)
         sonos_player.set_active_output_protocol("native")
         server.refresh()
 
@@ -148,7 +148,7 @@ class TestCanGroupWith:
     def test_scenario_2_protocol_active_hybrid_groups(self) -> None:
         """Test Scenario 2: Protocol active -> show all protocols."""
         server = _Server()
-        sonos_player, sonos_player_b, _ = self._living_room(server)
+        sonos_player, sonos_player_b = self._living_room(server)
         # Create another device with AirPlay
         wiim_player, _ = attach_mock(
             server.provider("sonos", "sonos_instance"), "wiim_789", "Bedroom", identifiers=MAC_3
@@ -175,7 +175,7 @@ class TestCanGroupWith:
     def test_scenario_3_no_active_output_all_protocols_shown(self) -> None:
         """Test Scenario 3: No active output -> show all compatible protocols + native."""
         server = _Server()
-        sonos_player, sonos_player_b, _ = self._living_room(server)
+        sonos_player, sonos_player_b = self._living_room(server)
         # DLNA does NOT support SET_MEMBERS
         _attach_audio(
             server,
