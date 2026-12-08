@@ -53,10 +53,27 @@ class HistoryMixin(_StatisticsBase):
         :param played_after_timestamp: Optional timestamp to filter items played after.
         :param offset: Number of matching items to skip.
         """
-        rows = await self._get_play_history_rows(limit, media_types, played_after_timestamp, offset)
+        user = get_current_user()
+        if not user:
+            return []
+        db_rows = await self._get_play_history_rows(
+            user.user_id, limit, media_types, played_after_timestamp, offset
+        )
+
         available_providers = ("library", *get_global_cache_value("available_providers", []))
+
         result = [
-            ItemMapping.from_dict(self._history_item_data(row, available_providers)) for row in rows
+            ItemMapping.from_dict(
+                {
+                    "item_id": db_row["item_id"],
+                    "provider": db_row["provider"],
+                    "media_type": db_row["media_type"],
+                    "name": db_row["name"],
+                    "image": json_loads(db_row["image"]) if db_row["image"] else None,
+                    "available": db_row["provider"] in available_providers,
+                }
+            )
+            for db_row in db_rows
         ]
         await self._refresh_item_references(result)
         return result
@@ -77,12 +94,22 @@ class HistoryMixin(_StatisticsBase):
         :param played_after_timestamp: Optional earliest timestamp, in Unix seconds.
         :param offset: Number of matching items to skip.
         """
-        rows = await self._get_play_history_rows(limit, media_types, played_after_timestamp, offset)
+        user = get_current_user()
+        if not user:
+            return []
+        rows = await self._get_play_history_rows(
+            user.user_id, limit, media_types, played_after_timestamp, offset
+        )
         available_providers = ("library", *get_global_cache_value("available_providers", []))
         result = [
             PlayHistoryItem.from_dict(
                 {
-                    **self._history_item_data(row, available_providers),
+                    "item_id": row["item_id"],
+                    "provider": row["provider"],
+                    "media_type": row["media_type"],
+                    "name": row["name"],
+                    "image": json_loads(row["image"]) if row["image"] else None,
+                    "available": row["provider"] in available_providers,
                     "event_id": row["id"],
                     "played_at": row["timestamp"],
                     "artists": json_loads(row["artists"]) if row["artists"] else [],
@@ -90,7 +117,8 @@ class HistoryMixin(_StatisticsBase):
             )
             for row in rows
         ]
-        await self._refresh_item_references(result)
+        item_references: list[ItemMapping] = list(result)
+        await self._refresh_item_references(item_references)
         return result
 
     @api_command("statistics/import_track_play", required_scope=Scope.LIBRARY_WRITE)
@@ -180,47 +208,38 @@ class HistoryMixin(_StatisticsBase):
 
     async def _get_play_history_rows(
         self,
+        user_id: str,
         limit: int,
         media_types: list[MediaType] | None,
         played_after_timestamp: int | None,
         offset: int,
     ) -> list[Mapping[str, Any]]:
-        """Return the current user's requested page of history rows."""
-        user = get_current_user()
-        if not user:
-            return []
+        """Return the requested page of history rows for a user."""
         if limit < 1:
             raise InvalidDataError("Play history limit must be at least 1")
         if offset < 0:
             raise InvalidDataError("Play history offset cannot be negative")
         limit = min(limit, MAX_STATISTICS_RESULT_LIMIT)
+
         if media_types is None:
             media_types = [*MediaType.ALL, MediaType.PODCAST_EPISODE]
         media_types_str = "(" + ",".join(f'"{x.value}"' for x in media_types) + ")"
+
         query = f"""
             SELECT *
             FROM {DB_TABLE_PLAY_HISTORY}
             WHERE userid = :user_id
                 AND media_type IN {media_types_str}
         """
-        params: dict[str, Any] = {"user_id": user.user_id}
+
+        params: dict[str, Any] = {"user_id": user_id}
+
         if played_after_timestamp is not None:
             query += " AND timestamp >= :played_after_timestamp"
             params["played_after_timestamp"] = played_after_timestamp
+
         query += " ORDER BY timestamp DESC, id DESC"
+
         return await self.mass.music.database.get_rows_from_query(
             query, params, limit=limit, offset=offset
         )
-
-    def _history_item_data(
-        self, row: Mapping[str, Any], available_providers: tuple[str, ...]
-    ) -> dict[str, Any]:
-        """Return the common media reference fields of a play history row."""
-        return {
-            "item_id": row["item_id"],
-            "provider": row["provider"],
-            "media_type": row["media_type"],
-            "name": row["name"],
-            "image": json_loads(row["image"]) if row["image"] else None,
-            "available": row["provider"] in available_providers,
-        }

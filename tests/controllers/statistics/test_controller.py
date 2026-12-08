@@ -141,6 +141,29 @@ async def test_history_events_include_timestamp_without_changing_existing_histor
     assert "played_at" not in old_history[0].to_dict()
 
 
+async def test_history_events_filter_and_paginate_independently(mass: MusicAssistant) -> None:
+    """Event history keeps the same filtering and pagination as the existing history."""
+    user = await mass.webserver.auth.create_user("history-event-filters")
+    other_user = await mass.webserver.auth.create_user("other-event-filters")
+    await _insert_plays(mass, user, ("2025-01-01T10:00:00", "2025-01-02T10:00:00"))
+    await _insert_plays(mass, other_user, ("2025-01-03T10:00:00",))
+    cutoff = int(datetime(2025, 1, 2, tzinfo=UTC).timestamp())
+
+    with _as_user(user):
+        events = await mass.statistics.get_play_history_events(
+            media_types=[MediaType.TRACK], played_after_timestamp=cutoff
+        )
+        older_page = await mass.statistics.get_play_history_events(limit=1, offset=1)
+        assert await mass.statistics.get_play_history_events(media_types=[MediaType.RADIO]) == []
+        with pytest.raises(InvalidDataError):
+            await mass.statistics.get_play_history_events(limit=0)
+        with pytest.raises(InvalidDataError):
+            await mass.statistics.get_play_history_events(offset=-1)
+
+    assert [event.item_id for event in events] == ["track-1"]
+    assert [event.item_id for event in older_page] == ["track-0"]
+
+
 async def test_import_history_preview_duplicates_and_user_isolation(mass: MusicAssistant) -> None:
     """Import only an explicitly confirmed play, and recognize exact provider matches."""
     user = await mass.webserver.auth.create_user("history-import")
