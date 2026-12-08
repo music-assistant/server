@@ -135,6 +135,7 @@ async def music(mass_minimal: MusicAssistant) -> AsyncGenerator[MusicController]
     mass_minimal.streams = MagicMock()
     mass_minimal.streams.audio_analysis.get_track_audio_metadata = AsyncMock(return_value=None)
     mass_minimal.metadata = MagicMock()
+    mass_minimal.metadata.mark_album_for_musicbrainz_link = AsyncMock()
     await mass_minimal.cache._setup_database()
     await controller._setup_database()
     mass_minimal._providers = {}

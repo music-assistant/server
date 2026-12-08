@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -101,6 +101,9 @@ def _enrichment(musicbrainz: MagicMock | None = None) -> MetadataEnrichmentMixin
     enrichment.language_changed = 0  # type: ignore[misc]
     enrichment.providers = []  # type: ignore[misc]
     enrichment.link_providers_via_musicbrainz = True  # type: ignore[misc]
+    enrichment._album_musicbrainz_lookup = MagicMock(  # type: ignore[method-assign]
+        return_value=nullcontext()
+    )
     # every music provider resolves to a stub, MusicBrainz only when it is loaded
     enrichment.mass.get_provider = MagicMock(
         side_effect=lambda domain, **_kwargs: (

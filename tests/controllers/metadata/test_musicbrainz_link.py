@@ -130,6 +130,8 @@ def _controller(
     ctrl = MetaDataController.__new__(MetaDataController)
     ctrl._corrupt_metadata_rows = {}
     ctrl._musicbrainz_link_summary = None
+    ctrl._albums_in_musicbrainz_lookup = set()
+    ctrl._albums_joined_during_lookup = set()
     ctrl.logger = Mock()
     ctrl.config = Mock()
     ctrl.config.get_value = lambda key, default=None: (

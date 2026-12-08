@@ -177,9 +177,11 @@ async def _add_spotify_album(mass: MusicAssistant, with_tracks: bool = True) -> 
     return album
 
 
-async def _add_spotify_tracks(mass: MusicAssistant, album: Album) -> None:
-    """Store the two tracks of the Spotify album."""
-    for number in (1, 2):
+async def _add_spotify_tracks(
+    mass: MusicAssistant, album: Album, numbers: tuple[int, ...] = (1, 2)
+) -> None:
+    """Store the given tracks of the Spotify album, both by default."""
+    for number in numbers:
         await mass.music.tracks.add_item_to_library(
             Track(
                 item_id="0",
@@ -195,10 +197,19 @@ async def _add_spotify_tracks(mass: MusicAssistant, album: Album) -> None:
         )
 
 
-async def _identify_album(mass: MusicAssistant, album: Album) -> None:
-    """Run the MusicBrainz step of an album's metadata refresh, resolving it to the release."""
+async def _identify_album(
+    mass: MusicAssistant, album: Album, resolve_release: AsyncMock | None = None
+) -> None:
+    """
+    Run the MusicBrainz step of an album's metadata refresh, resolving it to the release.
+
+    :param mass: The Music Assistant instance.
+    :param album: The library album.
+    :param resolve_release: The MusicBrainz release lookup, by default one answering the release.
+    """
+    resolve_release = resolve_release or AsyncMock(return_value=_release())
     with (
-        patch.object(MusicbrainzProvider, "resolve_release", AsyncMock(return_value=_release())),
+        patch.object(MusicbrainzProvider, "resolve_release", resolve_release),
         # the online metadata providers are not what is under test
         patch.object(MetaDataController, "providers", new_callable=PropertyMock, return_value=[]),
     ):
@@ -302,6 +313,86 @@ async def test_tracks_of_an_album_not_identified_leave_its_lookup_alone(
     await _add_spotify_tracks(mass, album)
 
     assert await _lookup_marker(mass, album) == 1
+
+
+@pytest.mark.parametrize("identified_before", [False, True])
+@pytest.mark.parametrize("entry_point", ["refresh", "link"])
+async def test_track_joining_during_the_album_lookup_is_linked_next_run(
+    mass: MusicAssistant, identified_before: bool, entry_point: str
+) -> None:
+    """A track joining an album while MusicBrainz looks the album up leaves it due."""
+    mass._providers[TIDAL_INSTANCE] = _TidalStub(mass)
+    album = await _add_spotify_album(mass, with_tracks=False)
+    await _add_spotify_tracks(mass, album, (1,))
+    if identified_before:
+        await _identify_album(mass, album)
+        album = await mass.music.albums.get_library_item(album.item_id)
+
+    async def _resolve_while_a_track_joins(*_args: object, **_kwargs: object) -> MusicBrainzRelease:
+        await _add_spotify_tracks(mass, album, (2,))
+        return _release()
+
+    resolve_release = AsyncMock(side_effect=_resolve_while_a_track_joins)
+    if entry_point == "refresh":
+        # the Tidal stub has no album details to refresh from
+        with patch.object(_TidalStub, "get_album", AsyncMock(side_effect=MediaNotFoundError)):
+            await _identify_album(mass, album, resolve_release)
+    else:
+        with patch.object(MusicbrainzProvider, "resolve_release", resolve_release):
+            await mass.metadata.link_item_to_musicbrainz(album)
+
+    resolve_release.assert_awaited_once()
+    assert await _lookup_marker(mass, album) is None
+    assert not mass.metadata._albums_in_musicbrainz_lookup
+    assert not mass.metadata._albums_joined_during_lookup
+    await _run_link_run(mass, AsyncMock(return_value=_release()))
+    tracks = sorted(
+        await mass.music.albums.get_library_album_tracks(album.item_id),
+        key=lambda x: x.track_number,
+    )
+    assert [track.mbid for track in tracks] == list(RECORDING_IDS)
+    assert await _lookup_marker(mass, album) is not None
+
+
+async def test_track_joining_during_a_lookup_that_finds_nothing_leaves_the_album_looked_up(
+    mass: MusicAssistant,
+) -> None:
+    """A track joining an album MusicBrainz does not know leaves the album looked up."""
+    album = await _add_spotify_album(mass, with_tracks=False)
+
+    async def _find_nothing_while_a_track_joins(*_args: object, **_kwargs: object) -> None:
+        await _add_spotify_tracks(mass, album, (1,))
+
+    with patch.object(
+        MusicbrainzProvider,
+        "resolve_release",
+        AsyncMock(side_effect=_find_nothing_while_a_track_joins),
+    ):
+        await mass.metadata.link_item_to_musicbrainz(album)
+
+    assert await _lookup_marker(mass, album) is not None
+
+
+async def test_failed_album_lookup_forgets_the_album(mass: MusicAssistant) -> None:
+    """An album lookup that fails after a track joined leaves no lookup record behind."""
+    album = await _add_spotify_album(mass, with_tracks=False)
+
+    async def _fail_while_a_track_joins(*_args: object, **_kwargs: object) -> None:
+        await _add_spotify_tracks(mass, album, (1,))
+        raise MediaNotFoundError("album removed meanwhile")
+
+    with (
+        patch.object(
+            MetaDataController,
+            "_link_album_to_musicbrainz",
+            AsyncMock(side_effect=_fail_while_a_track_joins),
+        ),
+        pytest.raises(MediaNotFoundError),
+    ):
+        await mass.metadata.link_item_to_musicbrainz(album)
+
+    assert not mass.metadata._albums_in_musicbrainz_lookup
+    assert not mass.metadata._albums_joined_during_lookup
 
 
 async def _lookup_marker(mass: MusicAssistant, album: Album) -> int | None:

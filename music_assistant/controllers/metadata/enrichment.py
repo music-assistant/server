@@ -69,6 +69,7 @@ from .constants import (
 if TYPE_CHECKING:
     import logging
     from collections.abc import Iterable, Sequence
+    from contextlib import AbstractAsyncContextManager
 
     from music_assistant_models.config_entries import CoreConfig
     from music_assistant_models.media_items import Audiobook, MediaItemType, Playlist, Podcast
@@ -115,9 +116,9 @@ class MetadataEnrichmentMixin:
     """
     Rich metadata enrichment functionality for the MetaDataController.
 
-    Expects to be mixed with a class providing ``mass``, ``logger``, ``config``
-    and the ``providers``, ``preferred_language``, ``language_changed`` and
-    ``link_providers_via_musicbrainz`` properties.
+    Expects to be mixed with a class providing ``mass``, ``logger``, ``config``,
+    ``_album_musicbrainz_lookup`` and the ``providers``, ``preferred_language``,
+    ``language_changed`` and ``link_providers_via_musicbrainz`` properties.
     """
 
     if TYPE_CHECKING:
@@ -136,6 +137,8 @@ class MetadataEnrichmentMixin:
 
         @property
         def link_providers_via_musicbrainz(self) -> bool: ...  # noqa: D102
+
+        def _album_musicbrainz_lookup(self, album: Album) -> AbstractAsyncContextManager[None]: ...
 
     @property
     def musicbrainz(self) -> MusicbrainzProvider | None:
@@ -556,70 +559,72 @@ class MetadataEnrichmentMixin:
                 if album.album_type == AlbumType.UNKNOWN:
                     album.album_type = prov_item.album_type
 
-        # identify the album on MusicBrainz before the metadata providers need its id
-        retry_soon = await self._link_album_to_musicbrainz(album, force_refresh=force_refresh)
+        # a track joining the album until it is stored leaves it due for the link run
+        async with self._album_musicbrainz_lookup(album):
+            # identify the album on MusicBrainz before the metadata providers need its id
+            retry_soon = await self._link_album_to_musicbrainz(album, force_refresh=force_refresh)
 
-        # don't merge online genres on top of source-supplied ones; propagation-derived
-        # genres also count as a local source so they survive metadata refreshes
-        prefer_local_genres = self.config.get_value(CONF_PREFER_LOCAL_GENRES) and (
-            bool(album.metadata.genres)
-            or await self.mass.music.genres.has_derived_genre_mappings(
-                MediaType.ALBUM, album.item_id
+            # don't merge online genres on top of source-supplied ones; propagation-derived
+            # genres also count as a local source so they survive metadata refreshes
+            prefer_local_genres = self.config.get_value(CONF_PREFER_LOCAL_GENRES) and (
+                bool(album.metadata.genres)
+                or await self.mass.music.genres.has_derived_genre_mappings(
+                    MediaType.ALBUM, album.item_id
+                )
             )
-        )
 
-        # collect metadata from all (online) [metadata] providers
-        # TODO: Utilize a global (cloud) cache for metadata lookups to save on API calls
-        if self.config.get_value(CONF_ENABLE_ONLINE_METADATA):
-            for provider in self.providers:
-                if ProviderFeature.ALBUM_METADATA not in provider.supported_features:
-                    continue
-                try:
-                    # a forced refresh asks the provider again, rather than reading a cached result
-                    async with self.mass.cache.handle_refresh(force_refresh):
-                        metadata = await provider.get_album_metadata(album)
-                except _TEMPORARY_ERRORS as err:
-                    retry_soon = True
-                    self.logger.debug(
-                        "Metadata for Album %s is not available from provider %s right now: %s",
-                        album.name,
-                        provider.name,
-                        err,
-                    )
-                    continue
-                except Exception as err:
-                    self.logger.warning(
-                        "Error fetching metadata for Album %s from provider %s: %s",
-                        album.name,
-                        provider.name,
-                        err,
-                        exc_info=err if self.logger.isEnabledFor(10) else None,
-                    )
-                    continue
-                if metadata:
-                    if prefer_local_genres:
-                        metadata = replace(metadata, genres=None)
-                    sources.append((_metadata_source_rank(provider), metadata))
-                    album.metadata.update(_without_description(metadata))
-                    self.logger.debug(
-                        "Fetched metadata for Album %s on provider %s",
-                        album.name,
-                        provider.name,
-                    )
-        if replacements := self._apply_fresh_values(
-            album.metadata,
-            sources,
-            _ALBUM_FIELDS,
-            self._replaces_stored_values(album, force_refresh, retry_soon or source_missing),
-            language_outdated,
-        ):
-            await self.mass.music.albums.replace_metadata(album.item_id, replacements)
-        # update final item in library database
-        # set timestamp, used to determine when this function was last called
-        album.metadata.last_refresh = _refresh_timestamp(
-            retry_soon, self.language_changed if language_outdated else 0
-        )
-        await self.mass.music.albums.update_item_in_library(album.item_id, album)
+            # collect metadata from all (online) [metadata] providers
+            # TODO: Utilize a global (cloud) cache for metadata lookups to save on API calls
+            if self.config.get_value(CONF_ENABLE_ONLINE_METADATA):
+                for provider in self.providers:
+                    if ProviderFeature.ALBUM_METADATA not in provider.supported_features:
+                        continue
+                    try:
+                        # a forced refresh asks the provider again, rather than reading a cached result
+                        async with self.mass.cache.handle_refresh(force_refresh):
+                            metadata = await provider.get_album_metadata(album)
+                    except _TEMPORARY_ERRORS as err:
+                        retry_soon = True
+                        self.logger.debug(
+                            "Metadata for Album %s is not available from provider %s right now: %s",
+                            album.name,
+                            provider.name,
+                            err,
+                        )
+                        continue
+                    except Exception as err:
+                        self.logger.warning(
+                            "Error fetching metadata for Album %s from provider %s: %s",
+                            album.name,
+                            provider.name,
+                            err,
+                            exc_info=err if self.logger.isEnabledFor(10) else None,
+                        )
+                        continue
+                    if metadata:
+                        if prefer_local_genres:
+                            metadata = replace(metadata, genres=None)
+                        sources.append((_metadata_source_rank(provider), metadata))
+                        album.metadata.update(_without_description(metadata))
+                        self.logger.debug(
+                            "Fetched metadata for Album %s on provider %s",
+                            album.name,
+                            provider.name,
+                        )
+            if replacements := self._apply_fresh_values(
+                album.metadata,
+                sources,
+                _ALBUM_FIELDS,
+                self._replaces_stored_values(album, force_refresh, retry_soon or source_missing),
+                language_outdated,
+            ):
+                await self.mass.music.albums.replace_metadata(album.item_id, replacements)
+            # update final item in library database
+            # set timestamp, used to determine when this function was last called
+            album.metadata.last_refresh = _refresh_timestamp(
+                retry_soon, self.language_changed if language_outdated else 0
+            )
+            await self.mass.music.albums.update_item_in_library(album.item_id, album)
 
     async def _update_track_metadata(  # noqa: PLR0915
         self, track: Track, force_refresh: bool = False

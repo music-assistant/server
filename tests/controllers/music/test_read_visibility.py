@@ -112,6 +112,7 @@ async def music(mass_minimal: MusicAssistant) -> AsyncGenerator[MusicController]
         side_effect=lambda tracks: [None] * len(tracks)
     )
     mass_minimal.metadata = MagicMock()
+    mass_minimal.metadata.mark_album_for_musicbrainz_link = AsyncMock()
     mass_minimal.webserver = MagicMock()
     mass_minimal.webserver.auth.get_user = AsyncMock(return_value=None)
     mass_minimal.webserver.auth.list_users = AsyncMock(return_value=[])
