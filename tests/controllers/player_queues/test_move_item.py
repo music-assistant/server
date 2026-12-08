@@ -62,6 +62,15 @@ def _controller(
     return ctrl
 
 
+def _ended_controller() -> Any:
+    """Build a bare controller whose queue "q1" played to its end, as `mark_ended` leaves it."""
+    ctrl = _controller(
+        state=PlaybackState.IDLE, current_index=len(TRACKS) - 1, index_in_buffer=None
+    )
+    ctrl._queue_data["q1"].queue.ended = True
+    return ctrl
+
+
 def _item_id_at(ctrl: Any, index: int) -> str:
     """Return the queue_item_id of the item sitting at the given index."""
     return cast("str", ctrl._queue_data["q1"].items[index].queue_item_id)
@@ -338,25 +347,80 @@ async def test_a_restored_queue_moves_and_removes_the_items_behind_the_current_o
 
 
 @pytest.mark.parametrize(
-    ("state", "fake_paused", "index_in_buffer", "expected"),
+    ("state", "fake_paused", "index_in_buffer", "ended", "expected"),
     [
-        (PlaybackState.IDLE, False, 2, 1),
-        (PlaybackState.IDLE, False, None, 1),
-        (PlaybackState.PAUSED, True, 2, 1),
-        (PlaybackState.PLAYING, False, 2, 2),
+        (PlaybackState.IDLE, False, 2, False, 1),
+        (PlaybackState.IDLE, False, None, False, 1),
+        (PlaybackState.PAUSED, True, 2, False, 1),
+        (PlaybackState.PLAYING, False, 2, False, 2),
+        (PlaybackState.IDLE, False, None, True, None),
     ],
-    ids=["stopped", "restored", "fake paused", "playing"],
+    ids=["stopped", "restored", "fake paused", "playing", "ended"],
 )
 async def test_clients_get_the_current_item_as_locked_unless_the_player_holds_more(
-    state: PlaybackState, fake_paused: bool, index_in_buffer: int | None, expected: int
+    state: PlaybackState,
+    fake_paused: bool,
+    index_in_buffer: int | None,
+    ended: bool,
+    expected: int | None,
 ) -> None:
     """Only a player that plays or holds a real pause owns the items it buffered ahead."""
     ctrl = _controller(state=state, current_index=1, index_in_buffer=index_in_buffer)
     ctrl.mass.players.get_player.return_value.fake_paused = fake_paused
+    ctrl._queue_data["q1"].queue.ended = ended
 
     PlayerQueuesController.signal_update(ctrl, "q1")
 
     assert ctrl._queue_data["q1"].queue.last_locked_index == expected
+
+
+@pytest.mark.parametrize(
+    ("index", "expected_order"),
+    [
+        (3, ["t3", "t0", "t1", "t2", "t4"]),
+        (4, ["t4", "t0", "t1", "t2", "t3"]),
+    ],
+    ids=["before the last item", "last item"],
+)
+async def test_play_next_on_an_ended_queue_puts_the_item_first(
+    index: int, expected_order: list[str]
+) -> None:
+    """An ended queue starts over from its first item, so that is where "next" is."""
+    ctrl = _ended_controller()
+
+    ctrl.move_item("q1", _item_id_at(ctrl, index), pos_shift=0)
+
+    assert _order(ctrl) == expected_order
+
+
+async def test_an_ended_queue_moves_its_last_item_towards_the_front() -> None:
+    """A relative move on an ended queue may land in front of the item it is parked on."""
+    ctrl = _ended_controller()
+
+    ctrl.move_item("q1", _item_id_at(ctrl, 4), pos_shift=-2)
+
+    assert _order(ctrl) == ["t0", "t1", "t4", "t2", "t3"]
+
+
+@pytest.mark.parametrize(
+    ("command", "index", "expected_order"),
+    [
+        ("move_item_end", 0, ["t1", "t2", "t3", "t4", "t0"]),
+        ("move_item_end", 3, ["t0", "t1", "t2", "t4", "t3"]),
+        ("delete_item", 3, ["t0", "t1", "t2", "t4"]),
+        ("delete_item", 4, ["t0", "t1", "t2", "t3"]),
+    ],
+)
+async def test_an_ended_queue_moves_to_the_end_and_removes_any_item(
+    command: str, index: int, expected_order: list[str]
+) -> None:
+    """An ended queue holds nothing, so even the last item it is parked on can be edited."""
+    ctrl = _ended_controller()
+
+    getattr(ctrl, command)("q1", _item_id_at(ctrl, index))
+
+    assert _order(ctrl) == expected_order
+    assert ctrl._queue_data["q1"].queue.ended
 
 
 async def test_play_next_on_a_queue_without_a_current_item_puts_the_item_first() -> None:

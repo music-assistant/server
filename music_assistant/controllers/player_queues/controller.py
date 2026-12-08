@@ -977,9 +977,12 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             new_index = boundary_index + 1 if boundary_index is not None else 0
         else:
             new_index = item_index + pos_shift
-        lowest_index = (
-            boundary_index + 1 if boundary_index is not None else (queue.current_index or 0)
-        )
+        if boundary_index is not None:
+            lowest_index = boundary_index + 1
+        elif queue.ended:
+            lowest_index = 0
+        else:
+            lowest_index = queue.current_index or 0
         if new_index < lowest_index or new_index > len(queue_items):
             return
         # move the item in the list
@@ -3136,6 +3139,9 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
     def _locked_index(self, queue_id: str) -> int | None:
         """Return the highest queue index that can no longer be moved or removed, if any."""
         queue = self._queue_data[queue_id].queue
+        if queue.ended:
+            # a queue that played to its end holds nothing and starts over from its first item
+            return None
         player = self.mass.players.get_player(queue_id)
         if (player is not None and player.fake_paused) or queue.state not in (
             PlaybackState.PLAYING,
