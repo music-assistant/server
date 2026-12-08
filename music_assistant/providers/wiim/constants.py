@@ -18,6 +18,7 @@ BACKEND_GENERIC = "generic"
 # Passive sources detected via current track URI
 SOURCE_AIRPLAY = "airplay"
 SOURCE_SPOTIFY = "spotify"
+SOURCE_SQUEEZELITE = "squeezelite"
 SOURCE_UNKNOWN = "unknown"
 SOURCE_NETWORK = "Network"
 

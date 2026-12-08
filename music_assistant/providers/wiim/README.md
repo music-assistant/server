@@ -126,6 +126,10 @@ of the app behind a session the device runs itself:
 - anything else the device plays: the service of its vendor (`tidal`, `qobuz`, `amazon`, `deezer`,
   `youtube`, `soundcloud`), because a session started in the vendor app (Tidal Connect, Qobuz) or
   pushed over DLNA reports no URI at all and only names its vendor;
+- a stream on the device's Squeezelite client (vendor `squeezelite`, no URI): `squeezelite`, the
+  protocol it plays on, as for AirPlay. Music Assistant streams there over its Squeezelite output
+  or Sendspin over Squeezelite; a sync group reads its leader's own report, where `external`
+  would count as a takeover and stop the group;
 - any other playback: `external`, or the service whose host the stream URL is on;
 - nothing loaded and no vendor: the queue id while the queue has an item, else `unknown`.
 

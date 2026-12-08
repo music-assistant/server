@@ -17,6 +17,7 @@ from .constants import (
     SOURCE_EXTERNAL,
     SOURCE_NETWORK,
     SOURCE_SPOTIFY,
+    SOURCE_SQUEEZELITE,
     SOURCE_UNKNOWN,
 )
 
@@ -31,6 +32,8 @@ VENDOR_TO_SOURCE_ID: dict[str, str] = {
     "airplay": SOURCE_AIRPLAY,
     "youtube": "youtube",
     "soundcloud": "soundcloud",
+    # the device's Squeezelite client, which Music Assistant streams to over Squeezelite or Sendspin
+    "squeezelite": SOURCE_SQUEEZELITE,
 }
 
 # Fallback when the device reports no vendor: match the stream URL against the service hosts.
