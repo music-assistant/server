@@ -237,9 +237,45 @@ async def test_play_next_on_a_paused_queue_respects_the_buffered_track() -> None
     assert _order(ctrl) == ["t0", "t1", "t2", "t4", "t3"]
 
 
-async def test_play_next_on_an_idle_queue_puts_the_item_first() -> None:
-    """On a queue that is not playing, the moved item takes the position that plays next."""
+async def test_play_next_on_an_idle_queue_lands_behind_the_current_item() -> None:
+    """On a queue that is not playing, the moved item goes right behind the current one."""
     ctrl = _controller(state=PlaybackState.IDLE, current_index=0, index_in_buffer=None)
+
+    ctrl.move_item("q1", _item_id_at(ctrl, 3), pos_shift=0)
+
+    assert _order(ctrl) == ["t0", "t3", "t1", "t2", "t4"]
+
+
+@pytest.mark.parametrize("index_in_buffer", [1, 2], ids=["current", "ahead"])
+async def test_play_next_on_a_stopped_queue_lands_behind_the_current_item(
+    index_in_buffer: int,
+) -> None:
+    """A stopped player holds nothing, so the track it buffered before the stop does not count."""
+    ctrl = _controller(state=PlaybackState.IDLE, current_index=1, index_in_buffer=index_in_buffer)
+    current_item_id = _item_id_at(ctrl, 1)
+
+    ctrl.move_item("q1", _item_id_at(ctrl, 4), pos_shift=0)
+
+    assert _order(ctrl) == ["t0", "t1", "t4", "t2", "t3"]
+    assert ctrl._queue_data["q1"].queue.current_index == 1
+    assert _item_id_at(ctrl, 1) == current_item_id
+
+
+async def test_play_next_on_a_stopped_queue_can_move_the_track_it_had_buffered() -> None:
+    """The track a player buffered before it was stopped can be moved like any other."""
+    ctrl = _controller(state=PlaybackState.IDLE, current_index=0, index_in_buffer=2)
+
+    ctrl.move_item("q1", _item_id_at(ctrl, 2), pos_shift=0)
+
+    assert _order(ctrl) == ["t0", "t2", "t1", "t3", "t4"]
+
+
+async def test_play_next_on_a_queue_without_a_current_item_puts_the_item_first() -> None:
+    """A queue with no current item starts at the front, so that is where the item goes."""
+    ctrl = _controller(state=PlaybackState.IDLE, index_in_buffer=None)
+    queue = ctrl._queue_data["q1"].queue
+    queue.current_index = None
+    queue.current_item = None
 
     ctrl.move_item("q1", _item_id_at(ctrl, 3), pos_shift=0)
 

@@ -967,12 +967,15 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             # a player that stopped for its pause holds nothing of the queue anymore: the queue
             # plays on from its current item
             boundary_index = queue.current_index
-        else:
+        elif queue.state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
             # the player owns everything up to this index and keeps playing it whatever the
             # queue says, so it is out of bounds as both a source and a destination
             boundary_index = (
                 self.committed_index(queue_id) if queue.index_in_buffer is not None else None
             )
+        else:
+            # a stopped player holds nothing of the queue, even when it buffered items before
+            boundary_index = None
         if boundary_index is not None and item_index <= boundary_index:
             msg = f"{item_index} is already played/buffered"
             raise IndexError(msg)
@@ -983,7 +986,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         if pos_shift == 0 and queue.state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
             new_index = (boundary_index if boundary_index is not None else 0) + 1
         elif pos_shift == 0:
-            new_index = queue.current_index or 0
+            new_index = queue.current_index + 1 if queue.current_index is not None else 0
         else:
             new_index = item_index + pos_shift
         lowest_index = (
