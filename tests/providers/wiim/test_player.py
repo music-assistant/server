@@ -2109,6 +2109,25 @@ class TestExternalSessionFromThePolledStatus:
         assert player._attr_active_source == owner.player_id
 
     @pytest.mark.asyncio
+    async def test_the_unknown_uri_placeholder_is_no_external_stream(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """The device reports URI "unknown" as a stream starts on its Squeezelite client."""
+        mock_provider.mass.player_queues.get = MagicMock(
+            return_value=MagicMock(current_item=MagicMock())
+        )
+        mock_wiim_device.play_mode = SOURCE_NETWORK
+        mock_wiim_device.current_media = MagicMock(uri="unknown")
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+        mock_wiim_device._player_properties = {"mode": "34", "vendor": ""}
+        player = self._make_player(mock_provider, mock_wiim_device)
+        owner = _attach(player)
+
+        player._update_ma_state_from_sdk_cache()
+
+        assert player._attr_active_source == owner.player_id
+
+    @pytest.mark.asyncio
     async def test_a_handover_in_flight_keeps_the_queue_despite_the_leftover_vendor(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
     ) -> None:

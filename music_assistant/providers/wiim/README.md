@@ -131,7 +131,8 @@ of the app behind a session the device runs itself:
   or Sendspin over Squeezelite; a sync group reads its leader's own report, where `external`
   would count as a takeover and stop the group;
 - any other playback: `external`, or the service whose host the stream URL is on;
-- nothing loaded and no vendor: the queue id while the queue has an item, else `unknown`.
+- nothing loaded (no URI, or the device's placeholder `unknown`) and no vendor: the queue id while
+  the queue has an item, else `unknown`.
 
 `sources.py` holds that resolution as a pure function. The play mode and the URI come from the SDK;
 the vendor and the track of an external session come from the player status the SDK polls
