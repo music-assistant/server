@@ -147,7 +147,8 @@ with AirPlay as its own protocol, a Cast receiver and a Home Assistant media pla
 shows the AirPlay icon, also while its AirPlay protocol is away. An icon the user picks replaces
 the default.
 
-- End-to-end: **yes**. Two receivers of different kinds on one host, and one receiver alone.
+- End-to-end: **possible with** one host that runs two receivers of different kinds, as for
+  APPEAR-2, and a Home Assistant media player.
 - Proven by: `test_identity.py::test_a_player_without_a_protocol_of_its_own_has_the_neutral_icon`
 
 ### APPEAR-9 · A player of an audio receiver alone takes the name the receiver reports
@@ -231,12 +232,12 @@ unavailable.
 ### AWAY-5 · A stop or a power off calls off a power on that waits for the start-up
 
 As in AWAY-4, the user powers on the Bathroom player. While the power on waits for the start-up
-time, the player shows as available and powered on. The user stops the player: the waiting power
-on fails as switched off, the plug stays on and the player keeps starting up, idle. When its
-start-up time is over it is on and idle if its device is back, and unavailable if the device
-never came. A power off of the Den speaker while a play waits for its start-up fails that play,
-switches its plug off again and leaves nothing of the start-up: a play seconds later switches the
-plug on again and waits a whole start-up time. So does a plug that someone switches off, and on
+time, the player shows as available and powered on. The user stops the player: the waiting power on
+fails as stopped while it was starting up, the plug stays on and the player keeps starting up, idle.
+When its start-up time is over it is on and idle if its device is back, and unavailable if the
+device never came. A power off of the Den speaker while a play waits for its start-up fails that
+play, switches its plug off again and leaves nothing of the start-up: a play seconds later switches
+the plug on again and waits a whole start-up time. So does a plug that someone switches off, and on
 again, in Home Assistant while the speaker starts up.
 
 - End-to-end: **possible with** a power control the lab can switch and a container that stays
@@ -302,9 +303,9 @@ shown, exposed and not private, while attached, while away and after a restart.
 
 As in AWAY-4, the Bathroom player is on a smart plug that is switched off. A user speaks a live
 announcement to it from the app. The player is accepted, and once the clip is spoken it is
-announced on the player, which switches the plug on and waits for the start-up time. The app is
-told that the clip played. When the player can not be reached after its start-up time, the app is
-told why, never that the clip played.
+announced on the player. The app is told that the clip played. When the announcement fails, such
+as for a player that can not be reached after its start-up time, the app is told why, never that
+the clip played.
 
 - End-to-end: **possible with** a power control the lab can switch, which stops and starts the
   container of a virtual player, and a client that speaks a live announcement.
@@ -315,8 +316,8 @@ told why, never that the clip played.
 ### AWAY-12 · A stop of the queue of a player that starts up goes to no device
 
 As in AWAY-4, the user plays music on the Bathroom player, which switches its plug on and waits
-for the start-up time. The user stops the queue of the player: the play fails as switched off, and
-nothing is sent to the player, whose device is not there to take a stop.
+for the start-up time. The user stops the queue of the player: the play fails as stopped while it
+was starting up, and nothing is sent to the player, whose device is not there to take a stop.
 
 - End-to-end: **possible with** a power control the lab can switch and a container that stays
   stopped.
@@ -444,9 +445,10 @@ Den's plug, which cuts its power, is switched off. Five seconds later, before it
 cut, the user switches the setting off, sets Den's power control to none or picks another plug
 that is on, or the plug goes with its provider: Den's protocols are not told that its power was
 cut, and a cut at the other plug counts from the moment that plug goes off. The same change while
-Den starts up for a play ends that play as switched off and leaves nothing of the start-up: with
-the setting off a new play starts at once, and with another plug, which is off, a new play
-switches that plug on and waits for a whole start-up time.
+Den starts up for a play ends that play and leaves nothing of the start-up: with the setting off
+the play fails as stopped while it was starting up and a new play starts at once, and with
+another plug, which is off, the play fails as switched off and a new play switches that plug on
+and waits for a whole start-up time.
 
 - End-to-end: **possible with** two power controls the lab can switch and a change of the player
   settings within the first seconds after the power is cut.
@@ -460,9 +462,9 @@ Den's plug, which cuts its power, is off, and Den's protocols were told that its
 The user switches the setting off, sets Den's power control to none or picks another plug, or the
 plug goes with its provider. Nothing tells the protocols any more when the power is back, so they
 are told at once and reach Den by themselves again. The same when the setting is switched off
-while Den starts up for a play, which fails as switched off, and after a power on of Den that
-failed because the plug did not answer: the power is still cut, and the protocols still told so,
-also when they were told while that power on was under way.
+while Den starts up for a play, which fails as stopped while it was starting up, and after a power
+on of Den that failed because the plug did not answer: the power is still cut, and the protocols
+still told so, also when they were told while that power on was under way.
 
 - End-to-end: **possible with** a power control the lab can switch, a speaker behind it whose
   provider lets go of it when its power is cut, and a change of the player settings while it is off.
@@ -746,8 +748,8 @@ as unavailable. The vendor protocol got the volume and the play; the twin got no
 
 ## A device that changes how it is identified
 
-A device can show up under another protocol, or its provider can change how it identifies it.
-The device keeps its player.
+A device can show up under another protocol, its provider can change how it identifies it, or a
+protocol can change its role. The device keeps its player.
 
 ### IDENT-1 · A device re-flashed to another firmware keeps its player
 
@@ -971,7 +973,7 @@ that connects afterwards is a player under its client id.
 ### RESTART-5 · The cleanup at start keeps every player of this version
 
 The start removes records that an older version stored, never one of this version. The players of
-a twin that is a control (found after its speaker, or kept by a merge), of the zones of a chassis,
+a twin that is a control (found before its speaker, or kept by a merge), of the zones of a chassis,
 and of a receiver the user moved to another zone keep their records at the start, and after a
 restart.
 
@@ -1020,8 +1022,9 @@ multi-channel player, also while its device is away, and it is stored as one.
 
 What goes when the user removes a provider, removes a player or disables one. Clients are told
 a player is removed, with no data besides its id, only when it is gone for good: removed or merged
-into another player (MERGE-3), or a browser player that was only seen (WEB-4); a device that goes
-away is no removal (AWAY-1), and neither is disabling a player (REMOVE-4).
+into another player (MERGE-3), a speaker that goes up in a set (SET-1), or a browser player that
+was only seen or whose queue was cleared (WEB-4, WEB-13); a device that goes away is no removal
+(AWAY-1), and neither is disabling a player (REMOVE-4).
 
 ### REMOVE-1 · A player outlives the removal of its vendor's provider on its other protocols
 
@@ -1122,8 +1125,8 @@ of Living. Clients are told once that Patio is removed. Its record, the records 
 its DSP and queue settings and its saved queue are gone; its plug gets no command and stays on.
 Its providers are not asked to look for it again, so no player comes back for it.
 
-- End-to-end: **possible with** a provider that reports the speakers of its sets, which none does
-  yet, and a stereo pair of it.
+- End-to-end: **possible with** a provider that reports the speakers of its sets (Sonos, WiiM or
+  AirPlay), and a stereo pair of it.
 - Proven by:
   - `test_speaker_sets.py::test_the_player_of_a_speaker_that_goes_up_in_a_set_is_removed_for_good`
   - `test_speaker_sets.py::test_the_providers_of_a_removed_speaker_do_not_look_for_it_again`
@@ -1131,10 +1134,11 @@ Its providers are not asked to look for it again, so no player comes back for it
 ### SET-2 · A speaker of a set that another provider finds again is a new player
 
 The provider reports the set of Living once more, which changes nothing. Then the AirPlay provider
-finds the receiver of Patio again: it becomes a new player of its own, which the user removes.
+finds the receiver of Patio again: it becomes a new player of its own, which is the user's to
+remove.
 
-- End-to-end: **possible with** a provider that reports the speakers of its sets, which none does
-  yet, and a stereo pair of it.
+- End-to-end: **possible with** a provider that reports the speakers of its sets (Sonos, WiiM or
+  AirPlay), and a stereo pair of it.
 - Proven by: `test_speaker_sets.py::test_a_speaker_of_a_set_that_another_provider_finds_again_is_a_new_player`
 
 ### SET-3 · A report that names nothing a set can hold removes nothing
@@ -1144,8 +1148,8 @@ names a player id instead of a protocol of a speaker, the protocol of the set it
 of a group or a protocol of another provider. Neither does a report that comes while the server
 shuts down.
 
-- End-to-end: **possible with** a provider that reports the speakers of its sets, which none does
-  yet, and a stereo pair of it.
+- End-to-end: **possible with** a provider that reports the speakers of its sets (Sonos, WiiM or
+  AirPlay), and a stereo pair of it.
 - Proven by: `test_speaker_sets.py::test_a_report_that_names_nothing_to_remove_removes_nothing`
 
 ### SET-4 · Two reports of a set at the same moment remove its speaker once
@@ -1153,8 +1157,8 @@ shuts down.
 Two reports of the set of Living come at the same moment, while the AirPlay receiver of Patio takes
 its time to detach. Clients are told once that Patio is removed.
 
-- End-to-end: **possible with** a provider that reports the speakers of its sets, which none does
-  yet, and a stereo pair of it.
+- End-to-end: **possible with** a provider that reports the speakers of its sets (Sonos, WiiM or
+  AirPlay), and a stereo pair of it.
 - Proven by: `test_speaker_sets.py::test_the_same_set_reported_twice_at_once_removes_its_speaker_once`
 
 ### SET-5 · A set can be reported while its protocol attaches
@@ -1162,8 +1166,8 @@ its time to detach. Clients are told once that Patio is removed.
 The Sonos provider reports the set of Living from the attach of the protocol of Living. Living
 attaches, and the player of Patio is removed.
 
-- End-to-end: **possible with** a provider that reports the speakers of its sets, which none does
-  yet, and a stereo pair of it.
+- End-to-end: **possible with** a provider that reports the speakers of its sets (Sonos, WiiM or
+  AirPlay), and a stereo pair of it.
 - Proven by: `test_speaker_sets.py::test_a_set_reported_while_its_protocol_attaches_removes_its_speaker`
 
 ## Browser and app players
@@ -1324,10 +1328,11 @@ While the browser is away, the player is hidden, exposed to Home Assistant and n
 
 ## Commands to a busy player
 
-Commands to one player run one at a time: a command waits for the one before it. Moving a queue
-to another player holds both players until the other one plays: a play, stop, resume, next,
-previous, seek or play of either queue waits for the move. A pause and a clear of a queue take no
-lock and do not wait.
+Playback commands to one player run one at a time: a command waits for the one before it. A
+volume command has a lock of its own and does not wait for a play. Moving a queue to another
+player holds both players until the other one plays, but not while a switched-off player starts
+up for it (BUSY-7): a play, a play of a queue item, stop, resume, next, previous or seek of either
+queue waits for the move. A pause and a clear of a queue take no lock and do not wait.
 
 ### BUSY-1 · A command waits for the command that holds the player
 
@@ -1420,13 +1425,13 @@ by then, but a play on Den sent meanwhile waits until Kitchen plays, and then pl
 
 ### BUSY-10 · A hand-over whose new leader joins another group meanwhile still completes
 
-Den leads Kitchen and Office, plays its own queue and leaves its group: its queue moves to
-Kitchen, the new leader, which takes 40 s to regroup Office, or to start the queue. Meanwhile
-Kitchen joins Patio's group. The hand-over still completes, and Den is idle with an empty queue.
-When Kitchen joined during the regroup, it leaves Patio's group again, leads Office and plays the
-moved queue. When it joined during the start, Kitchen's speaker plays the moved queue while
-Kitchen is listed in Patio's group. That is a limit, not the intended end: Kitchen plays its own
-queue while it is listed as a member of Patio's group.
+Den leads Kitchen and Office, plays its own queue and leaves its group: its queue moves to Kitchen,
+the new leader, which takes 40 s to regroup Office, or to start the queue. Meanwhile Kitchen joins
+Patio's group. The hand-over still completes, and Den is idle with an empty queue. When Kitchen
+joined during the regroup, it leaves Patio's group again, leads Office and plays the moved queue.
+When it joined during the start, Kitchen's speaker plays the moved queue while clients see Kitchen
+idle in Patio's group, with Office still following it. That is a limit, not the intended end:
+Kitchen plays its own queue while it is listed as a member of Patio's group.
 
 - End-to-end: **no**: it needs a device that takes that long over a command.
 - Proven by: `test_commands.py::test_a_hand_over_whose_new_leader_joins_another_group_meanwhile_completes`
@@ -1730,8 +1735,9 @@ When their start-up time is over, Downstairs starts once, on all three.
 Downstairs, a sync group with a fixed member list or a universal group, holds music in its queue
 and Den's plug is switched off. A play, a resume or a play of an item of its queue, sent to the
 queue or to the player, switches the plug on and starts Downstairs on all members once Den has
-started up. So does a power on of Downstairs when it has a power control of its own, and a
-queue that is transferred to it from Bedroom, which plays on until then.
+started up. So does a queue that is transferred to it from Bedroom, which plays on until then. A
+power on of Downstairs when it has a power control of its own switches the plug on as well, and
+Downstairs is on once Den has started up.
 
 - End-to-end: **possible with** a power control the lab can switch, which stops and starts the
   container of a virtual player.
@@ -1746,7 +1752,7 @@ The user plays Downstairs, which switches Den's plug on, but Den's device does n
 Nothing plays while Den's start-up time runs. Then it is logged once that Den is left out of
 Downstairs, and Downstairs starts on Kitchen and Office. Den, whose plug is on by then, shows as
 unavailable. With the plug switched off again, a later play of Downstairs switches it on and waits
-once more.
+once more, when Downstairs is a sync group with a fixed member list or a universal group.
 
 - End-to-end: **possible with** a power control the lab can switch and a container that stays
   stopped.
@@ -1765,9 +1771,9 @@ all three once Den has started up.
 ### GROUP-26 · A stop of the group calls off the start that waits
 
 The user plays Downstairs, which switches Den's plug on and waits. The user stops Downstairs,
-pauses it or powers it off, through the player or its queue; Downstairs itself still reads as
-off. The play fails as unavailable and nothing starts, also not on Kitchen and Office. Den's plug
-stays on and Den keeps starting up: once it has started up, Den is idle and in no group.
+pauses it or powers it off, through the player or its queue. The play fails as unavailable and
+nothing starts, also not on Kitchen and Office. Den's plug stays on and Den keeps starting up:
+once it has started up, Den is idle and in no group.
 
 - End-to-end: **possible with** a power control the lab can switch, which stops and starts the
   container of a virtual player.
@@ -1816,11 +1822,11 @@ command and is in no group. Its plug stays on.
 
 ### GROUP-31 · A queue that plays on by itself switches no member on
 
-Downstairs, a sync group or a universal group with a fixed member list, played its queue out on
-Kitchen, Office and Den. Someone switches Den's plug off. The queue then plays on without a
-command: music is added to it, its dynamic source hands back new tracks, or a track was added
-behind its flow stream. Downstairs plays on Kitchen and Office without waiting, and Den's plug
-stays off.
+Downstairs, a sync group with a fixed member list or a universal group, played its queue out on
+Kitchen, Office and Den. Someone switches off Den's plug, which here is a plain switch. The queue
+then plays on without a command: music is added to it, its dynamic source hands back new tracks, or
+a track was added behind its flow stream. Downstairs plays on Kitchen and Office without waiting,
+and Den's plug stays off.
 
 - End-to-end: **possible with** a power control the lab can switch, which stops and starts the
   container of a virtual player.
@@ -1856,8 +1862,8 @@ switched on, is over. The plug is not switched a second time.
 ### GROUP-34 · An announcement to a group switches no member on
 
 Den's plug is switched off, and Downstairs is idle, plays or is paused on Kitchen and Office. An
-announcement to Downstairs plays on Kitchen and Office: Den's plug stays off and nothing waits
-for Den, also not when Downstairs plays on afterwards. The same holds for an announcement to
+announcement to Downstairs is done without waiting for Den: Den's plug stays off and Den gets no
+command, also when Downstairs played before the clip. The same holds for an announcement to
 Kitchen alone while Downstairs plays: Kitchen leaves Downstairs for the clip, and the restore
 that follows switches nothing on.
 
@@ -2327,8 +2333,9 @@ A play on Downstairs during the wait fails instead of waiting along; a later one
 Downstairs plays with Kitchen leading over AirPlay, and Office following Kitchen on their own
 protocol. Kitchen leaves the group: it first lets Office go and then stops its AirPlay receiver, as
 a device can be silent for long on a group command right after that stop. Downstairs plays on, on
-Office, two seconds later. The same order applies when both leave at once. When Kitchen plays on the
-protocol Office follows it on, it stops first and lets Office go then.
+Office, two seconds later. When both leave at once, both are free at once and Kitchen's AirPlay
+receiver is stopped. When Kitchen plays on the protocol Office follows it on, it stops first and
+lets Office go then.
 
 - End-to-end: **possible with** two speakers that group on their own protocol and have an AirPlay
   receiver.
@@ -2426,7 +2433,7 @@ Lounge leads Study over AirPlay and the user stops the group: Lounge keeps its A
 as its output, for the group. Once the user takes Study out, neither of them names its AirPlay
 receiver as its output. Study, a WiiM speaker, plays along with the Sendspin speaker Den on its
 Sendspin client; once it leaves Den's group, it no longer names that client as its output. Volume
-and mute of both go to their own protocol again.
+and mute of both go to their own protocol.
 
 - End-to-end: **possible with** two virtual players of different kinds that each also run an
   AirPlay receiver on their host, and a WiiM speaker with a Sendspin bridge next to a Sendspin
@@ -2485,14 +2492,15 @@ to the own protocol.
   - `tests/controllers/players/test_routing.py::test_volume_goes_to_the_output_that_renders_and_only_it_reports_back`
   - `tests/controllers/players/test_routing.py::test_native_protocol_owns_the_volume_while_nothing_else_renders`
 
-### VOLUME-3 · A player whose own protocol can not be reached keeps its level
+### VOLUME-3 · A player whose own protocol can not be reached keeps its level, or a lower one
 
 Kitchen's own protocol can no longer be reached. The player stays available, controlled through
-its AirPlay receiver, and keeps level 30 and its mute, whatever takes the control meanwhile.
-Nothing is sent to the receiver until it plays: then it gets the player's level first, and never
-a level above what the device was left at. Volume and mute commands go to the receiver. Once the
-own protocol can be reached again, it has the controls back at its own level, and gets no
-command.
+its AirPlay receiver, and keeps level 30 and its mute, whatever takes the control meanwhile. Only
+a lower level that the output reports, as a device turned down at its buttons does, is taken
+over: the player shows it and plays at it. Nothing is sent to the receiver until it plays: then
+it gets the player's level first, and never a level above what the device was left at. Volume and
+mute commands go to the receiver. Once the own protocol can be reached again, it has the controls
+back at its own level, and gets no command.
 
 - End-to-end: **possible with** a native player whose control connection the lab can cut while
   its AirPlay receiver stays up.
@@ -2686,7 +2694,7 @@ it played and is as slow to start.
 The Kitchen speaker plays the last track of its queue out, as one flow stream or track by
 track. The queue is taken for ended 5 s later, also when a stop arrives in those 5 s. A queue
 that was started from a dynamic playlist plays the track that playlist hands back instead. A
-sleep timer that stops the speaker at the end of the last track ends the queue at once.
+sleep timer that stops the speaker at the end of the last track ends the queue too.
 
 - End-to-end: **possible with** a check of the lab that lets a queue play out and reads it 6 s
   later.
@@ -2884,10 +2892,10 @@ examples a Spotify Connect session plays on the Kitchen speaker, which has no pa
 
 ### SOURCE-1 · A live source that pauses leaves its player paused
 
-Spotify is paused, in its app or on the Kitchen player. The speaker is silent at once, and clients
-see the player go from playing to paused, never idle in between, with the song and the source it
-had. A speaker that can stay connected while it waits is held instead of stopped. The Office speaker
-that plays along with Kitchen over AirPlay shows as paused as well, for as long as Kitchen does.
+Spotify is paused in its app. The speaker is silent at once, and clients see the player go from
+playing to paused, never idle in between, with the song and the source it had. A speaker that can
+stay connected while it waits is held instead of stopped. The Office speaker that plays along with
+Kitchen over AirPlay shows as paused as well, for as long as Kitchen does.
 
 - End-to-end: **possible with** a Spotify Connect session in the lab that can be paused.
 - Proven by:
@@ -2900,8 +2908,8 @@ that plays along with Kitchen over AirPlay shows as paused as well, for as long 
 Spotify is paused on the Kitchen player and the user presses play there. The command goes to
 Spotify, which plays on: clients see the player go from paused to playing, never idle in between.
 Playback goes on past the pause timeout of that pause, also when the speaker is slow to start and
-the pause timeout falls meanwhile. A speaker that never gets to play is idle after the pause timeout,
-counted from the resume, and so is one whose stream ends after the resume. When Spotify pauses again
+the pause timeout falls meanwhile. A speaker that never gets to play is idle a pause timeout after
+the resume, and one whose stream ends after the resume is idle at once. When Spotify pauses again
 before the speaker plays, the start is stopped and the player stays paused.
 
 - End-to-end: **possible with** a Spotify Connect session in the lab that can be paused, for the rest
@@ -2916,8 +2924,7 @@ before the speaker plays, the start is stopped and the player stays paused.
 ### SOURCE-3 · A paused live source goes idle at the pause timeout and can still be resumed
 
 Spotify stays paused on the Kitchen player. After the pause timeout of 30 s the player is idle, as
-it is after the pause of its queue. It keeps the source and the song, and play still resumes
-Spotify.
+it is after the pause of its queue. It keeps the source, and play still resumes Spotify.
 
 - End-to-end: **possible with** a Spotify Connect session in the lab that can be paused.
 - Proven by:
@@ -2927,7 +2934,8 @@ Spotify.
 
 Spotify is paused on the Kitchen player. The user stops the player, within the pause timeout or
 after it, Spotify itself ends the session, or it plays on on the Office player: the Kitchen player
-is idle and back on its own queue. A stop by the user also ends the session of Spotify.
+is idle, and after a stop or the move it is back on its own queue. A stop by the user also ends the
+session of Spotify.
 
 - End-to-end: **possible with** a Spotify Connect session in the lab that can be paused.
 - Proven by:
@@ -2939,7 +2947,7 @@ is idle and back on its own queue. A stop by the user also ends the session of S
 
 Spotify is paused on the Kitchen player. Music played on its queue starts at once and takes the
 place of Spotify. An announcement plays without waiting for the player to go idle and leaves
-Spotify on it: the player is idle after the clip, and play resumes Spotify. When the Kitchen player
+Spotify on it: the player is idle after the clip, still on Spotify. When the Kitchen player
 joins the Office player and that plays, it plays along, also past the pause timeout. So does a
 speaker that plays something of its own by then.
 
