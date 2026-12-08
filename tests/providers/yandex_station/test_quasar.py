@@ -10,9 +10,13 @@ the context-manager protocol is exercised on every endpoint.
 
 from __future__ import annotations
 
+import ipaddress
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+from zeroconf import ServiceStateChange
+
+from music_assistant.providers.yandex_station.provider import YandexStationProvider
 from music_assistant.providers.yandex_station.quasar import YandexQuasar
 
 
@@ -154,3 +158,81 @@ async def test_devices_cache_is_per_instance() -> None:
     assert devices_q1 is not None
     assert devices_q1[0]["id"] == "d1"
     assert q2.devices is None
+
+
+async def test_get_local_speakers_skips_link_local_addresses() -> None:
+    """Prefer a LAN IPv4 address over link-local (169.254.x.x / fe80::) addresses."""
+    session = MagicMock(name="YandexSession")
+    resp = _ctx_response(
+        {
+            "devices": [
+                {
+                    "id": "dev_mini3",
+                    "name": "Mini 3 Pro",
+                    "platform": "yandexmini_3_pro",
+                    "networkInfo": {
+                        "ip_addresses": ["169.254.69.248", "192.168.1.42"],
+                        "external_port": 1961,
+                    },
+                },
+                {
+                    "id": "dev_v6_first",
+                    "name": "Midi",
+                    "platform": "yandexmidi",
+                    "networkInfo": {
+                        "ip_addresses": ["fe80::1", "192.168.1.43"],
+                        "external_port": 1961,
+                    },
+                },
+                {
+                    "id": "dev_only_ll",
+                    "name": "Fallback",
+                    "platform": "yandexmini",
+                    "networkInfo": {
+                        "ip_addresses": ["169.254.10.20"],
+                        "external_port": 1961,
+                    },
+                },
+            ]
+        }
+    )
+    session.get = AsyncMock(return_value=resp)
+
+    quasar = YandexQuasar(session)
+    result = await quasar.get_local_speakers()
+
+    by_id = {d["device_id"]: d["host"] for d in result}
+    assert by_id == {
+        "dev_mini3": "192.168.1.42",
+        "dev_v6_first": "192.168.1.43",
+        "dev_only_ll": "169.254.10.20",
+    }
+
+
+async def test_mdns_discovery_skips_link_local_addresses() -> None:
+    """MDNS discovery prefers a non-link-local IPv4 address over 169.254.x.x."""
+    provider = YandexStationProvider.__new__(YandexStationProvider)
+    provider._mdns_players = {}
+    provider._pending_discoveries = set()
+    provider._quasar = None
+    provider.get_protocol = MagicMock(return_value=None)  # type: ignore[method-assign]
+    provider._create_player = AsyncMock()  # type: ignore[method-assign]
+
+    info = MagicMock()
+    info.addresses = [
+        ipaddress.ip_address("169.254.69.248").packed,
+        ipaddress.ip_address("192.168.1.42").packed,
+    ]
+    info.port = 1961
+    info.properties = {b"deviceId": b"dev_mini3", b"platform": b"yandexmini_3_pro"}
+
+    await provider.on_mdns_service_state_change(
+        "Yandex-Mini._yandexio._tcp.local.",
+        ServiceStateChange.Added,
+        info,
+    )
+
+    provider._create_player.assert_awaited_once()
+    assert provider._create_player.await_args is not None
+    _protocol_id, device_info = provider._create_player.await_args.args
+    assert device_info["host"] == "192.168.1.42"
