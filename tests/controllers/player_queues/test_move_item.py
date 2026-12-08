@@ -270,6 +270,95 @@ async def test_play_next_on_a_stopped_queue_can_move_the_track_it_had_buffered()
     assert _order(ctrl) == ["t0", "t2", "t1", "t3", "t4"]
 
 
+@pytest.mark.parametrize(
+    ("command", "expected_order"),
+    [
+        ("move_item_end", ["t0", "t1", "t3", "t4", "t2"]),
+        ("delete_item", ["t0", "t1", "t3", "t4"]),
+    ],
+)
+async def test_a_stopped_queue_can_move_or_remove_the_track_it_had_buffered(
+    command: str, expected_order: list[str]
+) -> None:
+    """Moving to the end and removing work on the track buffered before the stop too."""
+    ctrl = _controller(state=PlaybackState.IDLE, current_index=0, index_in_buffer=2)
+
+    getattr(ctrl, command)("q1", _item_id_at(ctrl, 2))
+
+    assert _order(ctrl) == expected_order
+
+
+@pytest.mark.parametrize("index", [1, 2], ids=["played", "current"])
+@pytest.mark.parametrize("command", ["move_item", "move_item_end"])
+async def test_a_restored_queue_refuses_moving_the_current_item_or_one_before_it(
+    command: str, index: int
+) -> None:
+    """A queue that is not playing resumes from its current item, so that item stays put."""
+    ctrl = _controller(state=PlaybackState.IDLE, current_index=2, index_in_buffer=None)
+
+    with pytest.raises(IndexError):
+        getattr(ctrl, command)("q1", _item_id_at(ctrl, index))
+
+    assert _order(ctrl) == TRACKS
+
+
+@pytest.mark.parametrize("index", [1, 2], ids=["played", "current"])
+async def test_a_restored_queue_ignores_removing_the_current_item_or_one_before_it(
+    index: int,
+) -> None:
+    """A queue that is not playing keeps its current item and the items before it."""
+    ctrl = _controller(state=PlaybackState.IDLE, current_index=2, index_in_buffer=None)
+
+    ctrl.delete_item("q1", _item_id_at(ctrl, index))
+
+    assert _order(ctrl) == TRACKS
+
+
+@pytest.mark.parametrize(
+    ("command", "index", "expected_order"),
+    [
+        ("move_item", 4, ["t0", "t1", "t2", "t4", "t3"]),
+        ("move_item_end", 3, ["t0", "t1", "t2", "t4", "t3"]),
+        ("delete_item", 3, ["t0", "t1", "t2", "t4"]),
+    ],
+)
+async def test_a_restored_queue_moves_and_removes_the_items_behind_the_current_one(
+    command: str, index: int, expected_order: list[str]
+) -> None:
+    """Everything behind the current item of a queue that is not playing is free to edit."""
+    ctrl = _controller(state=PlaybackState.IDLE, current_index=2, index_in_buffer=None)
+    item_id = _item_id_at(ctrl, index)
+
+    if command == "move_item":
+        ctrl.move_item("q1", item_id, pos_shift=0)
+    else:
+        getattr(ctrl, command)("q1", item_id)
+
+    assert _order(ctrl) == expected_order
+
+
+@pytest.mark.parametrize(
+    ("state", "fake_paused", "index_in_buffer", "expected"),
+    [
+        (PlaybackState.IDLE, False, 2, 1),
+        (PlaybackState.IDLE, False, None, 1),
+        (PlaybackState.PAUSED, True, 2, 1),
+        (PlaybackState.PLAYING, False, 2, 2),
+    ],
+    ids=["stopped", "restored", "fake paused", "playing"],
+)
+async def test_clients_get_the_current_item_as_locked_unless_the_player_holds_more(
+    state: PlaybackState, fake_paused: bool, index_in_buffer: int | None, expected: int
+) -> None:
+    """Only a player that plays or holds a real pause owns the items it buffered ahead."""
+    ctrl = _controller(state=state, current_index=1, index_in_buffer=index_in_buffer)
+    ctrl.mass.players.get_player.return_value.fake_paused = fake_paused
+
+    PlayerQueuesController.signal_update(ctrl, "q1")
+
+    assert ctrl._queue_data["q1"].queue.last_locked_index == expected
+
+
 async def test_play_next_on_a_queue_without_a_current_item_puts_the_item_first() -> None:
     """A queue with no current item starts at the front, so that is where the item goes."""
     ctrl = _controller(state=PlaybackState.IDLE, index_in_buffer=None)
