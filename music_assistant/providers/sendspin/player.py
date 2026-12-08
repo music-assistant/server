@@ -2193,10 +2193,10 @@ class SendspinPlayer(SendspinBasePlayer):
             if duration := _known_duration(media):
                 position_ms = min(position_ms, round(duration * 1000))
             if abs(position_ms - published_ms) > POSITION_JUMP_THRESHOLD * 1000:
+                # Joins a send already in flight, which reads the position once its lookups end.
                 self.mass.create_task(
                     self.send_current_media_metadata(),
                     task_id=f"sendspin_metadata_{self.protocol_id}",
-                    abort_existing=True,
                 )
 
     async def send_current_media_metadata(self) -> None:
