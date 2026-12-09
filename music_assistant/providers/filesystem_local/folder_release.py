@@ -1,4 +1,4 @@
-"""The MusicBrainz release a folder of music files without album tags is, and what it fills in."""
+"""The MusicBrainz release the music files of an album in a folder are, and what it fills in."""
 
 from __future__ import annotations
 
@@ -103,7 +103,7 @@ class ReleaseFile(DataClassDictMixin):
 
 @dataclass(frozen=True)
 class FolderRelease(DataClassDictMixin):
-    """The MusicBrainz release whose whole track list is the files of a folder."""
+    """The MusicBrainz release whose whole track list is the files of an album in a folder."""
 
     album: str
     artists: list[ReleaseArtist]
@@ -118,7 +118,7 @@ class FolderRelease(DataClassDictMixin):
     @classmethod
     def from_match(cls, match: ReleaseMatch, filenames: Sequence[str]) -> FolderRelease:
         """
-        Return what the files of a folder take from the release MusicBrainz matched them to.
+        Return what the files of an album take from the release MusicBrainz matched them to.
 
         :param match: The release and the release track of each file.
         :param filenames: The names of the files, in the order of the tracks of the match.
@@ -161,7 +161,7 @@ class FolderRelease(DataClassDictMixin):
         return any(release_file.title is None for release_file in self.files.values())
 
     def fill(
-        self, filename: str, tags: AudioTags, fields: TrackFields
+        self, filename: str, tags: AudioTags, fields: TrackFields, album_from_folder: bool = False
     ) -> tuple[AudioTags, TrackFields]:
         """
         Return the tags and fields of a file with what they lack taken from the release.
@@ -174,9 +174,13 @@ class FolderRelease(DataClassDictMixin):
         :param filename: The name of the file.
         :param tags: The tags of the file.
         :param fields: The title, artists, disc and track of the file, from its tags and name.
+        :param album_from_folder: Whether the file takes its album from another file of its
+            folder, so the release gives it no album.
         """
         own = self.files.get(filename)
-        added: dict[str, Any] = {"album": self.album}
+        added: dict[str, Any] = {}
+        if not tags.album and not album_from_folder:
+            added["album"] = self.album
         if self.artists and not tags.album_artists:
             names = [artist.name for artist in self.artists]
             added["albumartists" if len(names) > 1 else "albumartist"] = (

@@ -853,15 +853,12 @@ class LocalFileSystemProvider(MusicProvider):
                     for item, prev_checksum in items_to_process:
                         await tm.create_task_with_limit(_process(item, prev_checksum))
                 # an album without album artist tags follows the files it has now: its other
-                # files are read again as changed (a first sync has none to read again)
-                if (
-                    self.media_content_type == "music"
-                    and prev_filenames
-                    and not self._reread_all_files
-                    and (
-                        files_to_read_again := await self._album_tracks.files_to_read_again(
-                            set() if scan_errors.incomplete else prev_filenames - cur_filenames
-                        )
+                # files are read again as changed (a first sync, and one that read all files,
+                # only read again the files of an album whose release changed)
+                if self.media_content_type == "music" and (
+                    files_to_read_again := await self._album_tracks.files_to_read_again(
+                        set() if scan_errors.incomplete else prev_filenames - cur_filenames,
+                        releases_only=not prev_filenames or self._reread_all_files,
                     )
                 ):
                     await self._drop_stale_album_artist_caches()
@@ -3428,11 +3425,11 @@ class LocalFileSystemProvider(MusicProvider):
         """Parse full track details from file tags (implementation, see :meth:`_parse_track`)."""
         # ruff: noqa: PLR0915
         fields = await self._album_tracks.track_fields(file_item, tags)
-        if not tags.album and (
-            release := await self._album_tracks.folder_release(file_item.relative_parent_path)
-        ):
-            # parsed as if the file carried the release in its tags
-            tags, fields = release.fill(file_item.filename, tags, fields)
+        album_file = None if tags.album else await self._album_tracks.album_file(file_item)
+        # parsed as if the file carried the release of its album in its tags
+        tags, fields = await self._album_tracks.fill_from_release(
+            file_item, tags, fields, album_file
+        )
         name, version = parse_title_and_version(fields.title or tags.title, tags.version)
         track = Track(
             item_id=file_item.relative_path,
@@ -3474,16 +3471,17 @@ class LocalFileSystemProvider(MusicProvider):
             track.external_ids.add((ExternalID.ACOUSTID, acoustid))
 
         # album, of the file itself or else that of another file of its folder
-        album = track.album = (
-            await self._parse_album(
+        album: Album | None = None
+        if tags.album:
+            album = await self._parse_album(
                 track_path=file_item.relative_path,
                 track_tags=tags,
                 track_created_at=file_item.created_at,
                 track_fields=fields,
             )
-            if tags.album
-            else await self._album_from_folder(file_item)
-        )
+        elif album_file:
+            album = await self._album_from_folder(*album_file)
+        track.album = album
 
         # track artist(s)
         track_artists = fields.artists
@@ -4394,17 +4392,21 @@ class LocalFileSystemProvider(MusicProvider):
         )
         return album
 
-    async def _album_from_folder(self, file_item: FileSystemItem) -> Album | None:
-        """Return the album a file without an album tag takes from another file of its folder."""
-        if not (album_file := await self._album_tracks.album_file(file_item)):
-            return None
+    async def _album_from_folder(self, other_file: FileSystemItem, tags: AudioTags) -> Album | None:
+        """
+        Return the album a file without an album tag takes from another file of its folder.
+
+        :param other_file: The file of its folder it takes the album from.
+        :param tags: The tags of that file.
+        """
         # the album as that file itself gives it, so both files land on the very same album
-        other_file, tags = album_file
+        fields = await self._album_tracks.track_fields(other_file, tags)
+        tags, fields = await self._album_tracks.fill_from_release(other_file, tags, fields)
         album = await self._parse_album(
             track_path=other_file.relative_path,
             track_tags=tags,
             track_created_at=other_file.created_at,
-            track_fields=await self._album_tracks.track_fields(other_file, tags),
+            track_fields=fields,
         )
         # the folder is the second witness, so only an album tied to a folder counts
         return album if any(mapping.url for mapping in album.provider_mappings) else None
