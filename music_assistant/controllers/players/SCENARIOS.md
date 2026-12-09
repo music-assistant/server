@@ -17,6 +17,9 @@ Each entry has an id, the rule in one line, the journey in a few sentences, and 
 - **Proven by** names the tests, as `file::test` within
   [tests/scenarios](../../../tests/scenarios), or with their full path when they live elsewhere.
 
+An entry that covers several cases of one rule tells the journey once and lists the cases in a
+table.
+
 "The lab" in the end-to-end lines is the end-to-end test lab, music-assistant/end-to-end-test-lab.
 
 The devices and rooms in the examples are made up: Kitchen, Office, Den, Living, Patio, and so on.
@@ -358,25 +361,22 @@ before a play starts.
 - End-to-end: **possible with** a power control the lab can switch while the server is down.
 - Proven by: `test_power_control.py::test_a_server_start_takes_a_plug_that_is_off_as_a_power_cut`
 
-### AWAY-20 · A plug that is switched on again right away lets no start-up time run
+### AWAY-20 · A plug that reads off for a moment lets no start-up time run and does not stop the music
 
-Den's plug, which cuts its power, reads off and on again within seconds, as Home Assistant
-reports a plug while it reloads. Den shows as powered off for that moment. Back on, it does not
-start up: play starts at once and does not switch the plug, and its protocols are told nothing.
+Den's plug, which cuts its power, reads off for some seconds, as Home Assistant reports a plug
+while it reloads. Den shows as powered off for that moment. Back on, it does not start up: no
+start-up time runs and its protocols are told nothing.
 
-- End-to-end: **possible with** a power control the lab can switch.
-- Proven by: `test_power_control.py::test_a_plug_switched_on_again_right_away_lets_no_startup_time_run`
+| When the plug reads off, Den | The plug reads on again | Then |
+|---|---|---|
+| is idle | within seconds | Play starts at once and does not switch the plug. |
+| plays its queue, and shows as idle for that moment | within 15 s | Den shows as playing again: its queue was not stopped and the device got no command. |
 
-### AWAY-27 · A plug that reads off for a moment does not stop the music
-
-Den plays its queue when its plug, which cuts its power, reads off for some seconds, as Home
-Assistant reports a plug while it reloads. For that moment Den shows as powered off and idle. Back
-on within 15 s, Den shows as playing again: its queue was not stopped, the device got no command,
-its protocols are told nothing and no start-up time runs.
-
-- End-to-end: **possible with** a power control whose Home Assistant integration the lab can
-  reload while the speaker plays.
-- Proven by: `test_power_control.py::test_a_plug_that_reads_off_for_a_moment_does_not_stop_the_music`
+- End-to-end: **possible with** a power control the lab can switch; for Den playing its queue, a
+  power control whose Home Assistant integration the lab can reload while the speaker plays.
+- Proven by:
+  - `test_power_control.py::test_a_plug_switched_on_again_right_away_lets_no_startup_time_run`
+  - `test_power_control.py::test_a_plug_that_reads_off_for_a_moment_does_not_stop_the_music`
 
 ### AWAY-28 · The protocols of a speaker are told of a power cut and of the power being back
 
@@ -401,16 +401,17 @@ AirPlay receiver is back and its Sonos protocol is not, Den plays through the re
   stopped.
 - Proven by: `test_power_control.py::test_a_speaker_that_is_not_back_after_its_startup_time_fails_the_play_with_a_hint`
 
-### AWAY-5 · A stop or a power off calls off a power on that waits for the start-up
+### AWAY-5 · A stop or a power off calls off a power on or a play that waits for the start-up
 
-As in AWAY-4, the user powers on the Bathroom player. While the power on waits for the start-up
-time, the player shows as available and powered on. The user stops the player: the waiting power on
-fails as stopped while it was starting up, the plug stays on and the player keeps starting up, idle.
-When its start-up time is over it is on and idle if its device is back, and unavailable if the
-device never came. A power off of the Den speaker while a play waits for its start-up fails that
-play, switches its plug off again and leaves nothing of the start-up: a play seconds later switches
-the plug on again and waits a whole start-up time. So does a plug that someone switches off, and on
-again, in Home Assistant while the speaker starts up.
+As in AWAY-4 for the Bathroom player, a power on or a play switches the plug of a speaker on and
+waits for the start-up time. Something calls that wait off while the speaker starts up:
+
+| What waits | Called off by | Then |
+|---|---|---|
+| The user powers on the Bathroom player, which shows as available and powered on meanwhile | The user stops the player | The waiting power on fails as stopped while it was starting up, the plug stays on and the player keeps starting up, idle. When its start-up time is over it is on and idle if its device is back, and unavailable if the device never came. |
+| The user plays music on the Bathroom player | The user stops the queue of the player | The play fails as stopped while it was starting up, and nothing is sent to the player, whose device is not there to take a stop. |
+| A play on the Den speaker | A power off of Den | It fails that play, switches its plug off again and leaves nothing of the start-up: a play seconds later switches the plug on again and waits a whole start-up time. |
+| A play on the Den speaker | Someone switches the plug off in Home Assistant | The play fails as switched off and nothing is left of the start-up: with the plug switched on again seconds later, a play waits a whole start-up time. |
 
 - End-to-end: **possible with** a power control the lab can switch and a container that stays
   stopped.
@@ -418,16 +419,7 @@ again, in Home Assistant while the speaker starts up.
   - `test_player_memory.py::test_a_stop_calls_off_a_power_on_that_waits_for_the_startup`
   - `test_power_control.py::test_a_power_off_during_the_startup_switches_the_plug_off_again`
   - `test_power_control.py::test_a_plug_switched_off_during_the_startup_ends_the_play_that_waits`
-
-### AWAY-12 · A stop of the queue of a player that starts up goes to no device
-
-As in AWAY-4, the user plays music on the Bathroom player, which switches its plug on and waits
-for the start-up time. The user stops the queue of the player: the play fails as stopped while it
-was starting up, and nothing is sent to the player, whose device is not there to take a stop.
-
-- End-to-end: **possible with** a power control the lab can switch and a container that stays
-  stopped.
-- Proven by: `test_availability.py::test_a_stop_of_a_queue_whose_player_waits_for_its_device_goes_to_no_device`
+  - `test_availability.py::test_a_stop_of_a_queue_whose_player_waits_for_its_device_goes_to_no_device`
 
 ### AWAY-32 · A change of the power setting ends what was kept about the power of the speaker
 
