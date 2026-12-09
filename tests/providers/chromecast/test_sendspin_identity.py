@@ -54,8 +54,12 @@ def _with_sendspin(
 
 
 async def _settle() -> None:
+    """Run the tasks the bridge started to completion, including its sends to the Cast app."""
+    current = asyncio.current_task()
     for _ in range(10):
         await asyncio.sleep(0)
+        if pending := asyncio.all_tasks() - {current}:
+            await asyncio.wait(pending)
 
 
 async def _start_with_running_app(bridge: SendspinChromecastBridge) -> None:
