@@ -127,7 +127,8 @@ For every new minor version `X.Y`:
    the provider versions on the new channel; dispatch it to start right away. A pull
    request on `dev` that moves a provider out of the server needs this channel once
    `X.(Y-1).0` is out (`scripts/check_moved_providers.py`), so it waits until the channel
-   is added.
+   is added. The daily **Moved providers** workflow lists such a provider in its issue once
+   the new channel offers it.
 2. **Before the stable release:** open `https://catalog.music-assistant.io/v1/X.Y.json`
    (for example `v1/2.11.json`) and `v1/beta.json`; until now both channels run in the beta
    image. Release `X.Y.0` only when `v1/X.Y.json` loads, its `channel` is `X.Y`, and

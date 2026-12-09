@@ -1,0 +1,52 @@
+name: Moved providers
+
+# Keeps one issue that lists the providers the community catalog is ready to take over from the
+# server, and mentions the core team when one becomes ready (scripts/moved_providers_issue.py). The
+# issue is written with the bot's token, not GITHUB_TOKEN, so the team mention can notify.
+
+on:  # yamllint disable-line rule:truthy
+  schedule:
+    # Off the round minutes, where GitHub's scheduler is busiest and delays or drops runs.
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: moved-providers
+  cancel-in-progress: false
+
+jobs:
+  issue:
+    name: Update the issue
+    if: github.repository == 'music-assistant/server' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check out code from GitHub
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: ".python-version"
+
+      - name: Create a token for the issue
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: server
+          permission-issues: write
+
+      - name: Update the issue
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python -m scripts.moved_providers_issue
