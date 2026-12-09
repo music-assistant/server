@@ -908,7 +908,8 @@ async def test_an_announcement_does_not_take_the_source_off_the_player() -> None
     controller.get_player = MagicMock(return_value=_player)
     _player.play_media = AsyncMock()
 
-    with suppress(Exception):
+    # the player has no output to play on, which ends the command after the source is kept
+    with pytest.raises(PlayerCommandFailed, match="has no available output protocols"):
         await controller._handle_play_media(
             PLAYER_ID,
             PlayerMedia(uri="http://x/announce.mp3", media_type=MediaType.ANNOUNCEMENT),

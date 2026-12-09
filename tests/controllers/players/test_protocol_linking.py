@@ -33,6 +33,9 @@ KITCHEN_ADDRESS = {IdentifierType.IP_ADDRESS: "192.168.1.20"}
 DEN = {IdentifierType.MAC_ADDRESS: "54:78:C9:E6:0D:B0", IdentifierType.IP_ADDRESS: "192.168.1.30"}
 STUDY = {IdentifierType.MAC_ADDRESS: "54:78:C9:E6:0D:C0", IdentifierType.IP_ADDRESS: "192.168.1.40"}
 PLAYER_EVENTS = (EventType.PLAYER_ADDED, EventType.PLAYER_REMOVED)
+# the private MAC address the AirPlay protocol of an Apple TV reports, and its hardware one
+APPLE_TV_PRIVATE_MAC = "62:E5:97:45:93:D3"
+APPLE_TV_HARDWARE_MAC = "C0:95:6D:51:34:E0"
 
 
 def _server() -> tuple[PlayerController, MagicMock]:
@@ -257,103 +260,6 @@ class TestEnrichPlayerIdentifiers:
 
         # IP should be normalized to IPv4
         assert protocol.device_info.identifiers[IdentifierType.IP_ADDRESS] == "192.168.1.100"
-
-
-class TestEnrichAndMatchIntegration:
-    """
-    Integration tests for the interaction between MAC enrichment and identifier matching.
-
-    These tests verify that the protocols of a device still match once ARP replaced the MAC
-    address one of them reports with the hardware address.
-    """
-
-    async def test_apple_device_sendspin_matches_via_airplay_id(self) -> None:
-        """
-        Test the full Apple device scenario end-to-end.
-
-        1. AirPlay protocol reports private MAC 62:E5:97:45:93:D3
-        2. ARP resolves to hardware MAC C0:95:6D:51:34:E0 (always used)
-        3. Sendspin bridge matches via AIRPLAY_ID, not MAC
-        """
-        controller, mass = _server()
-        # Apple TV: its own protocol is AirPlay
-        airplay = MockProtocol(
-            MockProvider("airplay", mass=mass),
-            "ap62e5974593d3",
-            "Apple TV",
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "62:E5:97:45:93:D3",
-                IdentifierType.AIRPLAY_ID: "62:E5:97:45:93:D3",
-                IdentifierType.IP_ADDRESS: "192.168.1.200",
-            },
-        )
-
-        # ARP enrichment replaces MAC with hardware truth
-        with patch(
-            "music_assistant.helpers.util.resolve_real_mac_address",
-            new_callable=AsyncMock,
-            return_value="C0:95:6D:51:34:E0",
-        ):
-            await enrich_device_mac_address(airplay.device_info)
-
-        # MAC replaced with ARP result
-        assert airplay.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "C0:95:6D:51:34:E0"
-
-        # Sendspin bridge with AIRPLAY_ID (how Sendspin actually matches)
-        sendspin = MockProtocol(
-            MockProvider("sendspin", mass=mass),
-            "spb_62e5974593d3",
-            "Apple TV (Sendspin)",
-            ProtocolRole.AUDIO,
-            identifiers={IdentifierType.AIRPLAY_ID: "62:E5:97:45:93:D3"},
-        )
-
-        # Identifiers match via AIRPLAY_ID
-        assert identifiers_match(
-            controller._identity_of(airplay), controller._identity_of(sendspin)
-        )
-
-    async def test_wiim_device_mac_replaced_still_matches(self) -> None:
-        """
-        Test that WiiM devices match after ARP enrichment.
-
-        WiiM AirPlay reports 56:78:C9:E6:0D:A0 (locally administered), ARP resolves to
-        54:78:C9:E6:0D:A0 (hardware). The MAC is always replaced with the ARP result.
-        """
-        controller, mass = _server()
-        airplay = MockProtocol(
-            MockProvider("airplay", mass=mass),
-            "ap_5678c9e60da0",
-            "WiiM Pro (AirPlay)",
-            ProtocolRole.AUDIO,
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "56:78:C9:E6:0D:A0",
-                IdentifierType.IP_ADDRESS: "192.168.1.50",
-            },
-        )
-
-        # ARP resolves MAC that differs only in locally-administered bit
-        with patch(
-            "music_assistant.helpers.util.resolve_real_mac_address",
-            new_callable=AsyncMock,
-            return_value="54:78:C9:E6:0D:A0",
-        ):
-            await enrich_device_mac_address(airplay.device_info)
-
-        # MAC should be replaced (only bit difference)
-        assert airplay.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "54:78:C9:E6:0D:A0"
-
-        # DLNA protocol also reports hardware MAC
-        dlna = MockProtocol(
-            MockProvider("dlna", mass=mass),
-            "dlna_5478c9e60da0",
-            "WiiM Pro (DLNA)",
-            ProtocolRole.AUDIO,
-            identifiers={IdentifierType.MAC_ADDRESS: "54:78:C9:E6:0D:A0"},
-        )
-
-        # Should match by MAC
-        assert identifiers_match(controller._identity_of(airplay), controller._identity_of(dlna))
 
 
 class TestMultiMACMatching:
@@ -1114,6 +1020,58 @@ async def test_restored_player_is_recognised_by_what_its_protocols_reported(
         state.device_info.identifiers[IdentifierType.MAC_ADDRESS]
         == KITCHEN[IdentifierType.MAC_ADDRESS]
     )
+
+
+async def test_protocols_reporting_either_mac_address_of_a_device_join_its_player(
+    scenario: Scenario,
+) -> None:
+    """
+    A device whose reported MAC address ARP resolves to another is found by both addresses.
+
+    After a restart the player shows the resolved address, also while ARP finds none.
+    """
+    scenario.arp["192.168.1.60"] = APPLE_TV_HARDWARE_MAC
+    airplay = await scenario.add_provider("airplay")
+    dlna = await scenario.add_provider("dlna")
+    sendspin = await scenario.add_provider("sendspin")
+    apple_tv = airplay.protocol(
+        "ap_tv",
+        "Apple TV",
+        role="audio",
+        identifiers={
+            IdentifierType.MAC_ADDRESS: APPLE_TV_PRIVATE_MAC,
+            IdentifierType.IP_ADDRESS: "192.168.1.60",
+        },
+    )
+    by_hardware_mac = dlna.protocol(
+        "dlna_tv",
+        "Apple TV",
+        role="audio",
+        identifiers={IdentifierType.MAC_ADDRESS: APPLE_TV_HARDWARE_MAC},
+    )
+    by_private_mac = sendspin.protocol(
+        "sendspin_tv",
+        "Apple TV",
+        role="audio",
+        identifiers={IdentifierType.MAC_ADDRESS: APPLE_TV_PRIVATE_MAC},
+    )
+    for protocol in (apple_tv, by_hardware_mac, by_private_mac):
+        await scenario.register(protocol)
+    await scenario.advance(15)
+    await scenario.idle()
+
+    player_id = scenario.player_of(apple_tv)
+    assert player_id is not None
+    assert scenario.player_of(by_hardware_mac) == player_id
+    assert scenario.player_of(by_private_mac) == player_id
+
+    scenario.arp.clear()
+    await scenario.restart()
+    await scenario.idle()
+
+    state = scenario.player(player_id)
+    assert state is not None
+    assert state.device_info.identifiers[IdentifierType.MAC_ADDRESS] == APPLE_TV_HARDWARE_MAC
 
 
 # Protocols that ride on another protocol

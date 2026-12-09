@@ -2698,10 +2698,11 @@ class TestAnnouncementInPlace:
                 await started.wait()
             assert controller._player_command_locks["playback_g1"].locked()
             # the join goes on to the lock of the member, which the clip holds
+            waits = record_lock_waits(controller)
             locking_group.release.set()
             for _ in range(10):
                 await asyncio.sleep(0)
-            assert not join.done()
+            assert waits == ["playback_m1"]
             finish.set()
             async with asyncio.timeout(2):
                 await asyncio.gather(join, announcement)

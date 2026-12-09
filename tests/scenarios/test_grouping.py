@@ -97,12 +97,12 @@ def _active_output(scenario: Scenario, player_id: str) -> str | None:
 
 def _grouping_commands(protocol: FakeProtocol) -> list[tuple[object, ...]]:
     """Return the grouping commands a protocol received, in order."""
-    return [command for command in protocol.commands if command[0] in ("set_members", "ungroup")]
+    return [command for command in protocol.commands if command[0] == "set_members"]
 
 
 def _grouping_timeline(scenario: Scenario) -> list[tuple[str, tuple[object, ...]]]:
     """Return the grouping commands all devices received, in order, with the protocol id."""
-    return [entry for entry in scenario.timeline if entry[1][0] in ("set_members", "ungroup")]
+    return [entry for entry in scenario.timeline if entry[1][0] == "set_members"]
 
 
 async def test_speakers_of_one_make_group_on_their_own_protocol(scenario: Scenario) -> None:

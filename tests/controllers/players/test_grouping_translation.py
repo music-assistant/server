@@ -1617,7 +1617,6 @@ class TestPreferNativeGrouping:
         assert parent.own_protocol is not None
         parent.own_protocol._attr_can_group_with = set()  # does not accept the cross-backend child
         # the parent groups natively: its own protocol says so, as the selector was told
-        assert parent.own_protocol is not None
         parent.own_protocol._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
         _protocol_members, native_members, _, _ = _grouping(controller, parent, [child.player_id])
 

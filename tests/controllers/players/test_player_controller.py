@@ -2031,10 +2031,12 @@ class TestExternalPowerOffEndsTheQueue:
         _refresh(player)
 
         async with controller.get_player_lock("p1", PlayerLockPurpose.PLAYBACK):
+            waits = record_lock_waits(controller)
             stopper = asyncio.create_task(controller._stop_queue_on_external_power_off("p1"))
             # let the stop run up to the lock it has to wait for
             for _ in range(5):
                 await asyncio.sleep(0)
+            assert waits == ["playback_p1"]
             queue_stop.assert_not_awaited()
             # the power on lands before it hands the lock over
             protocol._attr_powered = True
@@ -2189,8 +2191,10 @@ class TestPlayMediaOverride:
         media = MagicMock(uri="x", source_id="src")
         with patch.object(controller, "_release_player_for_play_media") as release:
             async with _lock_held_elsewhere(controller, "member"):
+                waits = record_lock_waits(controller)
                 play = asyncio.create_task(controller.play_media("member", media))
                 await _yield_to_loop()
+                assert waits == ["playback_member"]
                 # the group takes the player while the command waits for the player's lock
                 protocol._attr_group_members = ["member"]
                 _refresh(group, member)
@@ -4347,8 +4351,10 @@ class TestIdlePowerOff:
         controller._check_idle_power_off(player)
 
         async with _lock_held_elsewhere(controller, "player_1"):
+            waits = record_lock_waits(controller)
             power_off_task = asyncio.create_task(mock_mass.create_task.call_args.args[0])
             await _yield_to_loop()
+            assert waits == ["playback_player_1"]
             protocol._attr_playback_state = PlaybackState.PLAYING
             _refresh(player)
         await power_off_task
@@ -4364,8 +4370,10 @@ class TestIdlePowerOff:
         controller._check_idle_power_off(player)
 
         async with _lock_held_elsewhere(controller, "player_1"):
+            waits = record_lock_waits(controller)
             power_off_task = asyncio.create_task(mock_mass.create_task.call_args.args[0])
             await _yield_to_loop()
+            assert waits == ["playback_player_1"]
             controller.signal_player_state_update(
                 player, {"playback_state": (PlaybackState.IDLE, PlaybackState.PLAYING)}
             )
