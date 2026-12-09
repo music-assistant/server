@@ -30,6 +30,7 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 
+from music_assistant.constants import CONF_PROVIDERS
 from music_assistant.helpers.aiohttp_client import encoded_request_url
 from music_assistant.helpers.external_ids import normalize_external_id
 from music_assistant.helpers.uri import BUILTIN_URL_SCHEMES
@@ -737,8 +738,16 @@ def _resolve_provider_mappings(item: PlaylistItem, mass: MusicAssistant) -> set[
         if not prov:
             prov = mass.get_provider(prov_info.domain)
             # item ids can differ per instance, so don't move this one onto an
-            # instance that has its own line in this entry
-            if prov and prov.instance_id in loaded_instances:
+            # instance that has its own line in this entry. A file-based source's
+            # paths exist only on its own instance, so another one stands in only
+            # when it is the single configured source of that domain.
+            if prov and (
+                prov.instance_id in loaded_instances
+                or (
+                    not getattr(prov, "is_streaming_provider", True)
+                    and _count_configured_sources(mass, prov.domain) > 1
+                )
+            ):
                 prov = None
         audio_format = AudioFormat(
             content_type=ContentType.try_parse(prov_info.content_type),
@@ -756,6 +765,13 @@ def _resolve_provider_mappings(item: PlaylistItem, mass: MusicAssistant) -> set[
             )
         )
     return provider_mappings
+
+
+def _count_configured_sources(mass: MusicAssistant, domain: str) -> int:
+    """Return how many provider instances of the domain are configured, loaded or not."""
+    return sum(
+        conf.get("domain") == domain for conf in mass.config.get(CONF_PROVIDERS, {}).values()
+    )
 
 
 def _builtin_fallback_mappings(path: str, mass: MusicAssistant) -> set[ProviderMapping]:
