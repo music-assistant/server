@@ -72,6 +72,8 @@ def mock_wiim_device() -> MagicMock:
     device.async_play = AsyncMock()
     device.async_pause = AsyncMock()
     device.async_stop = AsyncMock()
+    device.async_next = AsyncMock()
+    device.async_previous = AsyncMock()
     device.async_set_volume = AsyncMock()
     device.async_set_mute = AsyncMock()
     device.async_set_play_mode = AsyncMock()
@@ -880,6 +882,28 @@ class TestErrorHandling:
         )
         player.update_state = MagicMock()  # type: ignore[misc,method-assign]
         await player.pause()
+        assert player._attr_available is True
+        player.update_state.assert_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("command", "device_command"),
+        [("next_track", "async_next"), ("previous_track", "async_previous")],
+    )
+    async def test_skip_error_refreshes_state(
+        self,
+        mock_provider: MagicMock,
+        mock_wiim_device: MagicMock,
+        command: str,
+        device_command: str,
+    ) -> None:
+        """Skip command error should refresh state without marking unavailable."""
+        getattr(mock_wiim_device, device_command).side_effect = WiimDeviceException("timeout")
+        player = _wiim_player(
+            provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device
+        )
+        player.update_state = MagicMock()  # type: ignore[misc,method-assign]
+        await getattr(player, command)()
         assert player._attr_available is True
         player.update_state.assert_called()
 
