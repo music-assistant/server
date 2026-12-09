@@ -1,11 +1,12 @@
 """
 Shared base for the Player Queues controller and its logic mixins.
 
-The controller's loading, playback-tracking and stream-feeding logic is split across mixins
-(see queue_loader/playback_tracker/stream_feeder). They operate on the controller's own per-queue
-records and call back into its core operations. This base declares that shared surface - the
-per-queue state, the stateful helper services and the core-operation signatures - so each mixin
-type-checks on its own while the real implementations live on PlayerQueuesController.
+The controller's loading, playback-tracking, stream-feeding and stream-end logic is split across
+mixins (see queue_loader/playback_tracker/stream_feeder/stream_end). They operate on the
+controller's own per-queue records and call back into its core operations. This base declares that
+shared surface - the per-queue state, the stateful helper services and the core-operation
+signatures - so each mixin type-checks on its own while the real implementations live on
+PlayerQueuesController.
 """
 
 from __future__ import annotations
@@ -51,6 +52,7 @@ class _PlayerQueuesBase(CoreController):
     if TYPE_CHECKING:
         # core operations implemented on PlayerQueuesController
         def get(self, queue_id: str) -> PlayerQueue | None: ...
+        def queue_data_or_none(self, queue_id: str) -> PlayerQueueData | None: ...
         def get_item(
             self, queue_id: str, item_id_or_index: int | str | None
         ) -> QueueItem | None: ...

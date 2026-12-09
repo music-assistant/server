@@ -689,13 +689,13 @@ resume-position lookups → seek/resume.
 ```
 player_queues/
 ├── __init__.py     # package entry point; documents purpose + loose coupling; re-exports PlayerQueuesController
-├── controller.py   # PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeederMixin):
-│                   #   the public face — in-memory state, the API commands and inter-controller event
-│                   #   hooks, the core load/items/signal-update/persistence primitives and transport
-│                   #   commands (starting an item, seek, sleep timer, pause watcher, lost-stream
-│                   #   restart, stream slot reservations); the mixins below carry the loading/tracking/
-│                   #   feeding logic, the stateful helper services the rest
-├── base.py         # _PlayerQueuesBase(CoreController): the shared base the three logic mixins extend;
+├── controller.py   # PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeederMixin,
+│                   #   StreamEndMixin): the public face — in-memory state, the API commands and
+│                   #   inter-controller event hooks, the core load/items/signal-update/persistence
+│                   #   primitives and transport commands (starting an item, seek, sleep timer, pause
+│                   #   watcher, stream slot reservations); the mixins below carry the loading/tracking/
+│                   #   feeding/stream-end logic, the stateful helper services the rest
+├── base.py         # _PlayerQueuesBase(CoreController): the shared base the four logic mixins extend;
 │                   #   declares the per-queue state, the helper services and the core-op signatures
 │                   #   so each mixin type-checks on its own
 ├── config.py       # the config entries: the global defaults of the core module and the per-queue
@@ -721,6 +721,10 @@ player_queues/
 ├── stream_feeder.py # StreamFeederMixin: enqueues the next item on the player, preloads/prepares its
 │                   #   audio buffer, releases a queue's audio when it stops or is cleared, and hands
 │                   #   a provider's stream slot over between queues
+├── stream_end.py   # StreamEndMixin: the queue's side of the end or loss of its stream — resumes a
+│                   #   queue that got new items after its flow stream was fully generated, tells a
+│                   #   stream that ended from one its player lost, and restarts a queue whose player
+│                   #   lost its stream
 ├── state.py        # PlayerQueueData: the complete server-side per-queue record (the wire PlayerQueue
 │                   #   snapshot + items, source/enqueued media, user, stream-session + runtime fields)
 │                   #   and its cache (de)serialization; SleepTimerTarget and QueueSnapshot
@@ -737,7 +741,7 @@ player_queues/
 ```
 
 The package shape follows from `controller.py`'s size: the supporting constants, the config schema
-and the stateless helper layer are split into their own modules. The three logic mixins operate on
+and the stateless helper layer are split into their own modules. The four logic mixins operate on
 the controller's own per-queue state directly, over the shared `_PlayerQueuesBase`. The stateful
 helper services (`MediaResolver`, `Autoplay`, `SmartShuffle`, `ManagedPool`) are composition objects
 instead: each is constructed with the controller and calls back into its public methods
