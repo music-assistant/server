@@ -35,7 +35,14 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     set_current_user,
 )
-from tests.common import MockProtocol, MockProvider, as_user, attach_mock, use_real_create_task
+from tests.common import (
+    MockProtocol,
+    MockProvider,
+    as_user,
+    attach_mock,
+    record_lock_waits,
+    use_real_create_task,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine
@@ -683,12 +690,13 @@ class TestGroupAndMemberLockOrder:
         try:
             # the join holds the group's lock and is parked inside set_members
             await group.entered.wait()
+            waits = record_lock_waits(controller)
             task = asyncio.create_task(command)
             # let the command get as far as it can before the join continues
             for _ in range(10):
                 await asyncio.sleep(0)
             # the command is parked on the group's lock, which the join still holds
-            assert not task.done()
+            assert waits == ["playback_g1"]
             assert controller._player_command_locks["playback_g1"].locked()
             group.release.set()
             # the join now wants the member's lock: a deadlock never resolves,
@@ -956,13 +964,14 @@ class TestGroupAndMemberLockOrder:
                 await announcing.wait()
             # the member plays the clip on its own, so the command passes its first check
             assert member.active_group != "g1"
+            waits = record_lock_waits(controller)
             task = asyncio.create_task(commands[command]())
             if command == "play":
                 await asyncio.wait_for(task, timeout=1)
             else:
                 for _ in range(20):
                     await asyncio.sleep(0)
-                assert not task.done()
+                assert waits == ["playback_member"]
             finish.set()
             async with asyncio.timeout(5):
                 await announcement
