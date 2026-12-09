@@ -34,6 +34,9 @@ from scripts.check_moved_providers import (
 
 TEAM = "@music-assistant/core"
 TITLE = "Providers ready to move to the community catalog"
+# the author of the issue as gh names it: the bot whose token the workflow uses
+AUTHOR = "app/musicassistant-bot"
+ISSUE_FIELDS = "number,title,author,body"
 README_URL = (
     "https://github.com/music-assistant/server/blob/dev/"
     "music_assistant/controllers/community_catalog/README.md#moved-providers"
@@ -65,9 +68,9 @@ class GitHub:
         self.dry_run = dry_run
 
     def find_issue(self) -> Issue | None:
-        """Return the open issue that lists the ready providers, if there is one."""
-        output = subprocess.run(
-            ["gh", "issue", "list", "--state", "open", "--limit", "1000", "--json", "number,body"],  # noqa: S607
+        """Return the open issue of the bot that lists the ready providers, if there is one."""
+        output = subprocess.run(  # noqa: S603
+            ["gh", "issue", "list", "--state", "open", "--limit", "1000", "--json", ISSUE_FIELDS],  # noqa: S607
             stdout=subprocess.PIPE,
             text=True,
             check=True,
@@ -77,7 +80,9 @@ class GitHub:
             (
                 Issue(issue["number"], issue["body"])
                 for issue in json.loads(output)
-                if _MARKER.search(issue["body"])
+                if issue["title"] == TITLE
+                and issue["author"]["login"] == AUTHOR
+                and _MARKER.search(issue["body"])
             ),
             None,
         )
@@ -151,11 +156,12 @@ def sync_issue(github: GitHub, ready: list[ReadyProvider]) -> None:
         return
     if issue.body == body:
         return
-    github.edit_issue(issue.number, body)
+    # the comment goes first: the body records what was announced, so a failed comment is retried
     listed = _listed_domains(issue.body)
     if new := [provider.domain for provider in ready if provider.domain not in listed]:
         domains = _join(f"`{domain}`" for domain in new)
         github.comment(issue.number, f"{TEAM} {domains} can move out of the server now.")
+    github.edit_issue(issue.number, body)
 
 
 def issue_body(ready: list[ReadyProvider]) -> str:

@@ -11,6 +11,7 @@ import pytest
 from scripts import moved_providers_issue as issue_script
 from scripts.check_moved_providers import LookupFailedError, ReadyProvider
 from scripts.moved_providers_issue import (
+    AUTHOR,
     CLOSING_COMMENT,
     TEAM,
     TITLE,
@@ -20,7 +21,12 @@ from scripts.moved_providers_issue import (
 )
 
 CHANNELS = ("nightly", "beta", "2.11")
-UNRELATED = {"number": 3, "body": "Jellyfin is looking for a maintainer"}
+UNRELATED = {
+    "number": 3,
+    "title": "Jellyfin is looking for a maintainer",
+    "author": {"login": "someone"},
+    "body": "Jellyfin is looking for a maintainer",
+}
 
 
 class FakeGh:
@@ -30,7 +36,7 @@ class FakeGh:
         """
         Initialize the answers.
 
-        :param issues: The open issues, with their number and body.
+        :param issues: The open issues, with their number, title, author and body.
         """
         self.issues = issues
         self.commands: list[list[str]] = []
@@ -61,8 +67,13 @@ def _gh(monkeypatch: pytest.MonkeyPatch, *issues: dict[str, Any]) -> FakeGh:
 
 
 def _listing(*domains: str, number: int = 7, version: str = "1.0.0") -> dict[str, Any]:
-    """Return the open issue as it lists the given providers."""
-    return {"number": number, "body": issue_body(_ready(*domains, version=version))}
+    """Return the open issue of the bot as it lists the given providers."""
+    return {
+        "number": number,
+        "title": TITLE,
+        "author": {"login": AUTHOR},
+        "body": issue_body(_ready(*domains, version=version)),
+    }
 
 
 def test_nothing_happens_without_a_ready_provider_or_an_issue(
@@ -105,6 +116,22 @@ def test_an_unchanged_list_changes_nothing(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 @pytest.mark.parametrize(
+    "copy",
+    [{"author": {"login": "someone"}}, {"title": "Re: providers ready to move"}],
+    ids=["another author", "another title"],
+)
+def test_an_issue_with_a_copied_marker_is_left_alone(
+    monkeypatch: pytest.MonkeyPatch, copy: dict[str, Any]
+) -> None:
+    """Only the bot's issue with its title counts, so a copy of its body is never changed."""
+    gh = _gh(monkeypatch, {**_listing("old_music"), **copy})
+
+    sync_issue(GitHub(), [])
+
+    assert gh.writes == []
+
+
+@pytest.mark.parametrize(
     ("listed", "ready"),
     [
         # a newer version passed
@@ -125,19 +152,40 @@ def test_a_changed_list_updates_the_issue_quietly(
 
 
 def test_a_newly_ready_provider_is_announced(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A provider that becomes ready updates the body and mentions the core team in one comment."""
+    """A provider that becomes ready is announced in one comment, then the body lists it."""
     gh = _gh(monkeypatch, _listing("old_music"))
     ready = _ready("new_music", "old_music", "other_music")
 
     sync_issue(GitHub(), ready)
 
     assert gh.writes == [
-        (["issue", "edit", "7", "--body-file", "-"], issue_body(ready)),
         (
             ["issue", "comment", "7", "--body-file", "-"],
             f"{TEAM} `new_music` and `other_music` can move out of the server now.",
         ),
+        (["issue", "edit", "7", "--body-file", "-"], issue_body(ready)),
     ]
+
+
+def test_a_failed_announcement_is_tried_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When the comment fails, the body still lists the old providers, so the next run announces."""
+    gh = _gh(monkeypatch, _listing("old_music"))
+    ready = _ready("new_music", "old_music")
+
+    def refuse_comments(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if args[1:3] == ["issue", "comment"]:
+            raise subprocess.CalledProcessError(1, args)
+        return gh.run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", refuse_comments)
+    with pytest.raises(subprocess.CalledProcessError):
+        sync_issue(GitHub(), ready)
+    assert gh.writes == []
+
+    monkeypatch.setattr(subprocess, "run", gh.run)
+    sync_issue(GitHub(), ready)
+
+    assert [write[0][1] for write in gh.writes] == ["comment", "edit"]
 
 
 def test_the_issue_closes_when_no_provider_is_ready(monkeypatch: pytest.MonkeyPatch) -> None:
