@@ -70,20 +70,6 @@ class _NoFlowModeProtocol(PlayerProtocol):
         return False
 
 
-class _MSXProtocol(PlayerProtocol):
-    """A protocol that declares what the MSX bridge of the community catalog declares."""
-
-    @property
-    def playback_methods(self) -> set[PlaybackMethod]:
-        """Return track by track and the continuous stream."""
-        return {PlaybackMethod.TRACK_BY_TRACK, PlaybackMethod.CONTINUOUS}
-
-    @property
-    def default_playback_method(self) -> PlaybackMethod:
-        """Return track by track."""
-        return PlaybackMethod.TRACK_BY_TRACK
-
-
 def _protocol(
     protocol_class: type[PlayerProtocol],
     stored: Any = None,
@@ -185,11 +171,6 @@ def _airplay(stored: Any = None) -> Any:
             {PlaybackMethod.TRACK_BY_TRACK, PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS},
             PlaybackMethod.CONTINUOUS,
         ),
-        (
-            _protocol(_MSXProtocol, features=NO_QUEUE_FEATURES),
-            {PlaybackMethod.TRACK_BY_TRACK, PlaybackMethod.CONTINUOUS},
-            PlaybackMethod.TRACK_BY_TRACK,
-        ),
         (_universal_group(), {PlaybackMethod.CONTINUOUS}, PlaybackMethod.CONTINUOUS),
         (_sync_group(True), {PlaybackMethod.CONTINUOUS}, PlaybackMethod.CONTINUOUS),
         (
@@ -209,7 +190,6 @@ def _airplay(stored: Any = None) -> Any:
         "outside_provider_requires_flow_mode",
         "outside_provider_requires_no_flow_mode",
         "raumfeld",
-        "msx_bridge",
         "universal_group",
         "sync_group_leader_in_flow_mode",
         "sync_group_leader_track_by_track",
@@ -448,17 +428,6 @@ def test_flow_mode_follows_the_playback_method(stored: str | None, flow_mode: bo
     assert _protocol(PlayerProtocol, stored, QUEUE_FEATURES).flow_mode is flow_mode
 
 
-@pytest.mark.parametrize(
-    ("stored", "flow_mode"),
-    [("continuous", True), ("track_by_track", False), (None, False), ("player_queue", False)],
-)
-def test_msx_bridge_plays_track_by_track_unless_the_stream_is_picked(
-    stored: str | None, flow_mode: bool
-) -> None:
-    """The MSX bridge never gets its next track handed over, so that method falls back."""
-    assert _protocol(_MSXProtocol, stored, NO_QUEUE_FEATURES).flow_mode is flow_mode
-
-
 # (kind of protocol, a factory of it with a stored playback method, whether it required flow
 # mode, whether it showed the flow mode switch, the default of that switch, the provider domain
 # of its record)
@@ -480,14 +449,6 @@ _KINDS: list[tuple[str, Any, bool, bool, bool, str]] = [
         "heos",
     ),
     ("raumfeld", _raumfeld, False, True, True, "raumfeld"),
-    (
-        "msx_bridge",
-        lambda stored: _protocol(_MSXProtocol, stored, NO_QUEUE_FEATURES),
-        False,
-        True,
-        False,
-        "msx_bridge",
-    ),
     (
         "sendspin_legacy_clients_allowed",
         lambda stored: _protocol(PlayerProtocol, stored, NO_QUEUE_FEATURES),

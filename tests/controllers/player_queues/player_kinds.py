@@ -2,10 +2,10 @@
 Protocols that stand for each kind of player a queue plays on.
 
 They are the real protocol classes where a provider declares how it plays a queue (AirPlay, DLNA,
-the groups), a protocol that declares what the MSX bridge of the community catalog declares, and a
-protocol that declares nothing but its features for the others, as those providers do. What a
-queue reads of them (the playback method, the wait at the end of an item, the protocol that
-renders a group) then comes from the code that ships.
+the groups), a protocol of a player that asks for each next track itself, and a protocol that
+declares nothing but its features for the others, as those providers do. What a queue reads of
+them (the playback method, the wait at the end of an item, the protocol that renders a group)
+then comes from the code that ships.
 """
 
 from __future__ import annotations
@@ -91,8 +91,8 @@ def dlna_renderer() -> Any:
     return _protocol(DLNAPlayer, GAPLESS_QUEUE_FEATURES)
 
 
-def msx_tv() -> Any:
-    """Return a TV of the MSX bridge, whose app asks for each next track itself."""
+def asks_for_its_next_track() -> Any:
+    """Return a player that plays track by track and asks for each next track itself."""
     return _protocol(RequestsNextItemProtocol, {PlayerFeature.PLAY_MEDIA, PlayerFeature.PAUSE})
 
 
