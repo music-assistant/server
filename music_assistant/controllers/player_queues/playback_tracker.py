@@ -7,8 +7,6 @@ detects track changes and end-of-queue, drives the playback-progress reports (an
 its own; it reads and mutates the controller's `PlayerQueueData` records via its owning controller.
 """
 
-# ruff: noqa: PLR0915  -- the player-state reconciliation methods are large state machines by nature
-
 from __future__ import annotations
 
 import asyncio
@@ -38,7 +36,6 @@ from music_assistant_models.media_items import (
 from music_assistant_models.playback_progress_report import MediaItemPlaybackProgressReport
 
 from music_assistant.constants import (
-    ATTR_ANNOUNCEMENT_IN_PROGRESS,
     PLAYBACK_REPORT_INTERVAL_SECONDS,
     VERBOSE_LOG_LEVEL,
     PlaybackMethod,
@@ -171,7 +168,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             )
         return True
 
-    def _update_queue_from_player(
+    def _update_queue_from_player(  # noqa: PLR0915
         self,
         player: Player,
     ) -> None:
@@ -587,7 +584,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         # only a queue this server has can be evidence; anything else is unknown media
         return next((x for x in candidates if x and x in self._queue_data), None)
 
-    def _handle_end_of_queue(  # noqa: C901
+    def _handle_end_of_queue(  # noqa: C901, PLR0915
         self, queue: PlayerQueue, prev_state: CompareState, new_state: CompareState
     ) -> None:
         """Advance or settle a queue whose player went idle at the end of an item."""
@@ -955,10 +952,6 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         target = queue_data.sleep_timer_target
         if target is None:
             return
-        queue_player = self.mass.players.get_player(queue_id)
-        if queue_player and queue_player.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS):
-            # an announcement takes the player and resumes the queue, which re-pins the target
-            return
         if not queue.active:
             # another source took the player, there is nothing left to stop
             self._clear_sleep_timer(queue_id)
@@ -1025,7 +1018,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             return
         self._update_player_sleep_timer(queue)
 
-    def _handle_playback_progress_report(
+    def _handle_playback_progress_report(  # noqa: PLR0915
         self,
         queue: PlayerQueue,
         prev_state: CompareState,

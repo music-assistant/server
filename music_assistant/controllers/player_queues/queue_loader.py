@@ -6,7 +6,6 @@ media item into the queue, resumes from the play-log when the queue is empty, co
 index, and refills the queue (dynamic managed-pool fill and autoplay fill). Owns no per-queue state;
 it is mixed into the controller and reads/mutates the controller's `PlayerQueueData` records.
 """
-# ruff: noqa: PLR0915
 
 from __future__ import annotations
 
@@ -164,7 +163,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                 enqueued_items[index] = track
         self.signal_update(queue_id, items_changed=True)
 
-    async def _enqueue_with_option(
+    async def _enqueue_with_option(  # noqa: PLR0915
         self,
         queue_id: str,
         queue_items: list[QueueItem],
@@ -977,7 +976,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         await self.load(queue_id, queue_items, insert_at_index=len(queue_data.items) + 1)
 
     @handle_play_action(switched_off=SwitchedOffAction.RUN)
-    async def _handle_play_media(  # noqa: C901, PLR0912
+    async def _handle_play_media(  # noqa: C901, PLR0912, PLR0915
         self,
         queue_id: str,
         media: MediaItemType | ItemMapping | str | list[MediaItemType | ItemMapping | str],
