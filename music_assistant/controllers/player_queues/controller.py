@@ -91,6 +91,7 @@ from music_assistant.controllers.player_queues.constants import (
     PAUSE_TIMEOUT_RANGE,
     PLAYBACK_START_TIMEOUT,
     PLAYED_OUT_MARGIN,
+    QUEUE_CACHE_EXPIRATION,
     QUEUE_CACHE_SAVE_DELAY,
     QUEUE_SHUTDOWN_STOP_TIMEOUT,
     SKIP_END_MARGIN,
@@ -1759,6 +1760,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             )
             # Reset to clean state on failure
             queue_data = None
+        restored = queue_data is not None
         if queue_data is None:
             queue_data = PlayerQueueData(
                 queue=PlayerQueue(
@@ -1775,6 +1777,10 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             # the player was removed while its queue was restored
             return
         self._queue_data[queue_id] = queue_data
+        if restored:
+            # write both rows again so their expiration restarts, also for a queue that never changes
+            queue_data.items_cache_dirty = True
+            self._schedule_queue_save(queue_id)
         # always call update to calculate state etc
         self.on_player_update(player, {})
         self.mass.signal_event(EventType.QUEUE_ADDED, object_id=queue_id, data=queue_data.queue)
@@ -2649,12 +2655,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         self.mass.players.trigger_player_update(queue_id)
         # persist the (settings-bearing) queue state, debounced so a burst of updates or the
         # per-track updates during playback collapse into a single cache write
-        self.mass.call_later(
-            QUEUE_CACHE_SAVE_DELAY,
-            self._save_queue_to_cache,
-            queue_id,
-            task_id=f"save_queue_cache_{queue_id}",
-        )
+        self._schedule_queue_save(queue_id)
 
     def committed_index(self, queue_id: str) -> int | None:
         """Return the highest queue index the player holds, or None if it holds none."""
@@ -2924,14 +2925,23 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             translation_args=[queue.display_name, protocol.display_name],
         )
 
+    def _schedule_queue_save(self, queue_id: str) -> None:
+        """Schedule the debounced write of the queue's state (and changed items) to the cache."""
+        self.mass.call_later(
+            QUEUE_CACHE_SAVE_DELAY,
+            self._save_queue_to_cache,
+            queue_id,
+            task_id=f"save_queue_cache_{queue_id}",
+        )
+
     async def _save_queue_to_cache(self, queue_id: str) -> None:
         """Persist the queue's state (and its items when changed) to the cache."""
         if (queue_data := self._queue_data.get(queue_id)) is None:
             return
         try:
-            # persistent so a cache clear/reset does not wipe the user's queues; the default
-            # expiration still applies but is refreshed on every write. Skip the state write when its
-            # persist-worthy content is unchanged (i.e. only playback progress advanced).
+            # persistent and kept for years, so neither a cache clear/reset nor the cache's clean-up
+            # wipes the user's queues. Skip the state write when its persist-worthy content is
+            # unchanged (i.e. only playback progress advanced).
             state = queue_data.to_cache()
             significant = queue_data.cache_significant(state)
             if significant != queue_data.last_saved_state:
@@ -2940,6 +2950,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                     data=state,
                     provider=self.domain,
                     category=CACHE_CATEGORY_PLAYER_QUEUE_STATE,
+                    expiration=QUEUE_CACHE_EXPIRATION,
                     persistent=True,
                 )
                 queue_data.last_saved_state = significant
@@ -2950,6 +2961,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                     data=queue_data.items_to_cache(),
                     provider=self.domain,
                     category=CACHE_CATEGORY_PLAYER_QUEUE_ITEMS,
+                    expiration=QUEUE_CACHE_EXPIRATION,
                     persistent=True,
                 )
                 queue_data.items_cache_dirty = False

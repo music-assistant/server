@@ -155,9 +155,10 @@ picks, and the current stream session's id, flow play-log and next-enqueued item
 its own. Durable state is persisted to the cache controller under two categories — queue state (a
 versioned envelope: the `PlayerQueue` snapshot plus the enqueued/source media and the owning user)
 and queue items — keyed by `queue_id`, with this controller's domain as the provider. Writes are
-debounced and marked persistent, and each category is written only when its content actually changed:
-the items list only when the items change, and the state only when its persist-worthy content changes
-(volatile playback-progress fields such as elapsed time are ignored), so neither is re-serialized on
+debounced, marked persistent and kept for years; both rows are written once after a restore, and after
+that each category only when its content actually changed: the items list only when the items change,
+and the state only when its persist-worthy content changes (volatile playback-progress fields such as
+elapsed time are ignored), so neither is re-serialized on
 every state tick. Restore is resilient — the queue's settings survive even if some media items no
 longer deserialize, and an incompatible cache-format version is discarded rather than misread. A
 live source plays when it is selected on a player, never from a queue, so one that a stored queue

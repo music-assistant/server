@@ -133,6 +133,8 @@ ORDERED_MEDIA_TYPES = (
 
 CACHE_CATEGORY_PLAYER_QUEUE_STATE = 0
 CACHE_CATEGORY_PLAYER_QUEUE_ITEMS = 1
+# the saved state and items of a queue are user data, not a disposable cache: keep them for years
+QUEUE_CACHE_EXPIRATION = 86400 * 3650
 
 # A play command is only complete once the player actually reports playback: several player
 # implementations return from play_media as soon as the start command is out while the device
