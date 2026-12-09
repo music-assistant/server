@@ -696,7 +696,8 @@ class WiimPlayer(PlayerProtocol):
             return
 
         media = self.device.current_media
-        device_uri = media.uri if media and media.uri else ""
+        # "unknown" is the device's placeholder for no URI, as in its track fields
+        device_uri = media.uri if media and media.uri and media.uri != "unknown" else ""
         play_mode = self.device.play_mode
         polled_status = self._polled_player_status()
         session_vendor = self._external_session_vendor(device_uri, polled_status.get("vendor"))

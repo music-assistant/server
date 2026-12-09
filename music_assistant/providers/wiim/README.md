@@ -126,8 +126,13 @@ of the app behind a session the device runs itself:
 - anything else the device plays: the service of its vendor (`tidal`, `qobuz`, `amazon`, `deezer`,
   `youtube`, `soundcloud`), because a session started in the vendor app (Tidal Connect, Qobuz) or
   pushed over DLNA reports no URI at all and only names its vendor;
+- a stream on the device's Squeezelite client (URI `SQUEEZELITE` as it starts, then vendor
+  `squeezelite` and no URI): `squeezelite`, the protocol it plays on, as for AirPlay. Music
+  Assistant streams there over its Squeezelite output or Sendspin over Squeezelite; a sync group
+  reads its leader's own report, where `external` would count as a takeover and stop the group;
 - any other playback: `external`, or the service whose host the stream URL is on;
-- nothing loaded and no vendor: the queue id while the queue has an item, else `unknown`.
+- nothing loaded (no URI, or the device's placeholder `unknown`) and no vendor: the queue id while
+  the queue has an item, else `unknown`.
 
 `sources.py` holds that resolution as a pure function. The play mode and the URI come from the SDK;
 the vendor and the track of an external session come from the player status the SDK polls
