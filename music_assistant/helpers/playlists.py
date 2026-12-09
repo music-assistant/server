@@ -737,10 +737,8 @@ def _resolve_provider_mappings(item: PlaylistItem, mass: MusicAssistant) -> set[
             prov = mass.get_provider(prov_info.instance_id)
         if not prov:
             prov = mass.get_provider(prov_info.domain)
-            # item ids can differ per instance, so don't move this one onto an
-            # instance that has its own line in this entry. A file-based source's
-            # paths exist only on its own instance, so another one stands in only
-            # when it is the single configured source of that domain.
+            # item ids can differ per instance, so don't move this one onto an instance that
+            # has its own line in this entry, nor onto another file source unless it is the only one
             if prov and (
                 prov.instance_id in loaded_instances
                 or (
