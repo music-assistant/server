@@ -17,6 +17,9 @@ Each entry has an id, the rule in one line, the journey in a few sentences, and 
 - **Proven by** names the tests, as `file::test` within
   [tests/scenarios](../../../tests/scenarios), or with their full path when they live elsewhere.
 
+An entry that covers several cases of one rule tells the journey once and lists the cases in a
+table.
+
 "The lab" in the end-to-end lines is the end-to-end test lab, music-assistant/end-to-end-test-lab.
 
 The devices and rooms in the examples are made up: Kitchen, Office, Den, Living, Patio, and so on.
@@ -2636,30 +2639,24 @@ It is stopped 5 s in. The playlist is not asked for more tracks, and the speaker
   stopped on the last track of its queue.
 - Proven by: `test_stopped_queue.py::test_a_stop_does_not_refill_a_queue_from_its_dynamic_source`
 
-### PAUSE-3 · A paused queue that is stopped at the pause timeout is not ended
+### PAUSE-3 · A queue paused through the server or at its speaker is stopped at the pause timeout and not ended
 
-A speaker with a pause of its own is paused 5 s into the last track of its queue and stays
-paused. After the pause timeout of 30 s the server stops it, once. The queue is idle on that
-track at 5 s, and a resume plays the track on from there.
+A speaker with a pause of its own plays its queue and is paused 5 s in.
 
-- End-to-end: **possible with** a player of the lab that has a pause of its own and plays in flow
-  mode, paused for longer than the pause timeout.
+| The speaker | After the pause timeout of 30 s |
+|---|---|
+| is paused through the server, in the last track of its queue, and stays paused | The server stops it, once. The queue is idle on that track at 5 s, and a resume plays the track on from there. |
+| is paused at the device itself, by its own app or a remote | The server stops it, and a resume plays the track on from where it was paused. |
+| is paused through the server, plays on at the device and is paused there later | The server stops it, and a resume plays the track on from where it was paused at the device. |
+| is paused at the device, and its queue plays on there within the pause timeout | It is not stopped. |
+| is taken over, before or during the pause, by another source, such as Spotify, that is paused there | The source is not stopped. |
+
+- End-to-end: **possible with** a player of the lab that has a pause of its own, paused for longer
+  than the pause timeout: one that plays in flow mode for a pause through the server, one that can
+  be paused at the device for a pause there.
 - Proven by:
   - `test_paused_queue.py::test_a_paused_queue_that_is_stopped_at_the_pause_timeout_is_not_ended`
   - `test_paused_queue.py::test_a_pause_command_is_watched_once`
-
-### PAUSE-14 · A queue paused at its speaker is stopped at the pause timeout
-
-A speaker with a pause of its own plays its queue and is paused 5 s in at the device itself, by
-its own app or a remote. After the pause timeout of 30 s the server stops it, as it stops a queue
-paused through the server, and a resume plays the track on from where it was paused. That is
-also so when the queue was paused through the server and played on at the device before. A queue
-that plays on at the device within the pause timeout is not stopped. Neither is another source,
-such as Spotify, that took the speaker over, before or during the pause, and is paused there.
-
-- End-to-end: **possible with** a player of the lab that has a pause of its own and can be paused
-  at the device, paused for longer than the pause timeout.
-- Proven by:
   - `test_paused_queue.py::test_a_pause_at_the_speaker_stops_its_queue_at_the_pause_timeout`
   - `test_paused_queue.py::test_a_queue_stopped_after_a_pause_at_the_speaker_resumes_from_that_pause`
   - `test_paused_queue.py::test_a_queue_played_on_at_the_speaker_within_the_pause_timeout_is_not_stopped`
@@ -2814,29 +2811,22 @@ counts from the first.
   - `test_queue_paused_by_a_stop.py::test_a_queue_paused_with_a_stop_shows_as_paused_until_the_pause_timeout`
   - `test_queue_paused_by_a_stop.py::test_a_second_pause_does_not_lengthen_the_pause`
 
-### PAUSE-2 · A queue paused on a player that can not pause plays on from there
+### PAUSE-2 · Play on a queue paused on a player that can not pause plays on from its pause
 
-The Kitchen speaker is paused 5 s into the last track of its queue and resumed 4.5 s, 5 s, 5.5 s
-or 40 s later: while it shows as paused, or once it is idle after the pause timeout. The track
-plays on from 5 s. Once it has played to its end, the queue is taken for ended after 5 s as any
-other.
+The Kitchen speaker is paused 5 s into a track of its queue and resumed: the user presses play.
 
-- End-to-end: **yes**. The `elapsed_tracks_pause` check of the lab on its Sendspin player, which
-  resumes 5 s after the pause.
-- Proven by: `test_paused_queue.py::test_a_queue_paused_on_a_player_that_can_not_pause_plays_on_from_there`
+| The play | Then |
+|---|---|
+| comes while the speaker shows as paused, or once it is idle after the pause timeout: 4.5 s, 5 s, 5.5 s or 40 s after the pause | The track plays on from 5 s. Within the pause timeout, clients see the player and its queue go from paused to playing, never idle in between, and the pause timeout no longer counts. In the last track of the queue, once the track has played to its end, the queue is taken for ended after 5 s as any other. |
+| comes on a speaker that is slow to start, and the pause timeout falls meanwhile | Clients see the player go from paused to playing, never idle in between, and the pause timeout no longer counts. |
+| is taken by the speaker, which never plays | The player is idle a pause timeout after the play. |
+| is followed by a pause before the speaker plays | The pause stops the speaker again: the player stays paused, and a play after that plays the track on from 5 s. |
 
-### PAUSE-17 · Play on a queue paused on a player that can not pause plays on from its pause
-
-The Kitchen speaker is paused 5 s into a track of its queue, and the user presses play within the
-pause timeout. The track plays on from 5 s, and clients see the player and its queue go from
-paused to playing, never idle in between; the pause timeout no longer counts. That is also so
-when the speaker is slow to start and the pause timeout falls meanwhile. A speaker that takes the
-play and never plays is idle a pause timeout after the play. A pause before the speaker plays
-stops it again: the player stays paused, and a play after that plays the track on from 5 s.
-
-- End-to-end: **possible with** a check of the lab that presses play on its paused Sendspin
-  player, for the rest a speaker that is slow to start.
+- End-to-end: **yes** for a play 5 s after the pause: the `elapsed_tracks_pause` check of the lab
+  on its Sendspin player, which resumes 5 s after the pause; **possible with** a check of the lab
+  that presses play on its paused Sendspin player, for the rest a speaker that is slow to start.
 - Proven by:
+  - `test_paused_queue.py::test_a_queue_paused_on_a_player_that_can_not_pause_plays_on_from_there`
   - `test_queue_paused_by_a_stop.py::test_play_on_a_queue_paused_with_a_stop_plays_on_from_the_pause`
   - `test_queue_paused_by_a_stop.py::test_a_resume_shortly_before_the_pause_timeout_plays_on`
   - `test_queue_paused_by_a_stop.py::test_a_resume_that_never_plays_leaves_its_player_idle`
