@@ -34,6 +34,7 @@ from music_assistant.controllers.player_queues.controller import PlayerQueuesCon
 from music_assistant.controllers.player_queues.helpers import CompareState
 from music_assistant.controllers.player_queues.state import PlayerQueueData, SleepTimerTarget
 from music_assistant.controllers.players import PlayerController
+from music_assistant.controllers.players.announcements import _RestorePoint
 from music_assistant.controllers.players.helpers import AnnounceData
 
 QUEUE_ID = "player_1"
@@ -173,15 +174,19 @@ async def _prepare(announcements: PlayerController, player: Any, prev_state: Pla
     """Free up the player for an announcement, as the default announcement does."""
     await announcements._prepare_for_announcement(
         player,
-        volume_level=None,
-        prev_state=prev_state,
-        prev_synced_to=None,
-        prev_group=None,
-        lending_group=None,
-        prev_members=[],
-        prev_media_name=None,
-        prev_volumes={},
-        prev_muted=set(),
+        _RestorePoint(
+            state=prev_state,
+            power=True,
+            synced_to=None,
+            group=None,
+            lending_group=None,
+            members=[],
+            source=None,
+            media=None,
+            media_name=None,
+            restore_playback=False,
+        ),
+        None,
     )
 
 
