@@ -780,28 +780,6 @@ class Player:
         output_protocol = self.resolve_output_protocol()
         return output_protocol.flow_mode if output_protocol else True
 
-    @property
-    def supports_enqueue(self) -> bool:
-        """
-        Return if the player supports enqueueing tracks.
-
-        This considers the active output protocol's capabilities if one is active.
-        If an audio protocol is active, checks that protocol's ENQUEUE feature.
-        Otherwise checks the native protocol's ENQUEUE feature.
-        """
-        return self._check_feature_with_active_protocol(PlayerFeature.ENQUEUE)
-
-    @property
-    def supports_gapless(self) -> bool:
-        """
-        Return if the player supports gapless playback.
-
-        This considers the active output protocol's capabilities if one is active.
-        If an audio protocol is active, checks that protocol's GAPLESS_PLAYBACK feature.
-        Otherwise checks the native protocol's GAPLESS_PLAYBACK feature.
-        """
-        return self._check_feature_with_active_protocol(PlayerFeature.GAPLESS_PLAYBACK)
-
     # Protocol-related properties and helpers
 
     @cached_property
@@ -813,11 +791,6 @@ class Player:
         whose device went offline is left out.
         """
         return {output.protocol_domain for output in self._output_protocols if output.available}
-
-    @property
-    def linked_output_protocols(self) -> list[LinkedOutputProtocol]:
-        """Return the attached audio protocols as output options, most preferred first."""
-        return self._linked_protocols
 
     def set_active_output_protocol(self, protocol_id: str | None) -> None:
         """
@@ -1878,26 +1851,6 @@ class Player:
         # a player that only exists while its device is connected has no config to keep it in
         with suppress(KeyError):
             self.mass.config.set_player_value(self.player_id, CONF_LAST_SEEN, now)
-
-    def _check_feature_with_active_protocol(self, feature: PlayerFeature) -> bool:
-        """
-        Check if a feature is supported considering the active output protocol.
-
-        If an active output protocol is set (and not native), checks that audio
-        protocol's features. Otherwise checks the native protocol's features.
-
-        :param feature: The PlayerFeature to check.
-        :return: True if the feature is supported by the active or the native protocol.
-        """
-        # If active output protocol is set and not native, check that protocol's features
-        if (
-            self._active_output_protocol
-            and self._active_output_protocol != "native"
-            and (protocol := self._protocols.get(self._active_output_protocol))
-        ):
-            return feature in protocol.supported_features
-        # Otherwise check the native protocol's features
-        return self._own_supports(feature)
 
     def _stored_control_conf(self, conf_key: str, feature: PlayerFeature) -> ConfigValueType:
         """

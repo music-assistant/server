@@ -550,7 +550,6 @@ def _player_view(players: _PlayerControllerBase, player: Player) -> PlayerView:
         player_id=player.player_id,
         name=player.name,
         type=player.type,
-        listed=state.available and state.enabled,
         iterated=state.available and state.enabled and player.initialized.is_set(),
         available_for_playback=player.available_for_playback,
         powered=state.powered,
