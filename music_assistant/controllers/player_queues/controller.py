@@ -1301,25 +1301,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         if next_index is None:
             self._set_transitioning(queue_id, False)
             return
-
-        # immediately update current item so UI shows the new track right away
-        queue.current_index = next_index
-        queue.current_item = self.get_item(queue_id, next_index)
-        queue.elapsed_time = 0
-        queue.elapsed_time_last_updated = time.time()
-        self.signal_update(queue_id)
-        if queue_player := self.mass.players.get_player(queue_id, True):
-            queue_player.update_state()
-
-        # debounce rapid next button presses using call_later
-        self.mass.call_later(
-            1,
-            self._move_to_index,
-            queue_id,
-            next_index,
-            starts_player,
-            task_id=f"queue_play_index_{queue_id}",
-        )
+        self._step_to_index(queue_id, queue, next_index, starts_player)
 
     @api_command(
         "player_queues/previous",
@@ -1345,25 +1327,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         # restart current track if elapsed > 5s, otherwise go to previous
         if queue.corrected_elapsed_time < 5:
             prev_index = max(current_index - 1, 0)
-
-        # immediately update current item so UI shows the new track right away
-        queue.current_index = prev_index
-        queue.current_item = self.get_item(queue_id, prev_index)
-        queue.elapsed_time = 0
-        queue.elapsed_time_last_updated = time.time()
-        self.signal_update(queue_id)
-        if queue_player := self.mass.players.get_player(queue_id, True):
-            queue_player.update_state()
-
-        # debounce rapid previous button presses using call_later
-        self.mass.call_later(
-            1,
-            self._move_to_index,
-            queue_id,
-            prev_index,
-            starts_player,
-            task_id=f"queue_play_index_{queue_id}",
-        )
+        self._step_to_index(queue_id, queue, prev_index, starts_player)
 
     @api_command(
         "player_queues/skip",
@@ -3208,6 +3172,29 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                 # owns none of what is here, and taking it down would hit playback that
                 # started while this stop was still waiting on the device
                 self._end_session(queue_data, session_id)
+
+    def _step_to_index(
+        self, queue_id: str, queue: PlayerQueue, index: int, starts_player: bool
+    ) -> None:
+        """Show the item at the index as current at once and move there after a short debounce."""
+        # immediately update current item so UI shows the new track right away
+        queue.current_index = index
+        queue.current_item = self.get_item(queue_id, index)
+        queue.elapsed_time = 0
+        queue.elapsed_time_last_updated = time.time()
+        self.signal_update(queue_id)
+        if queue_player := self.mass.players.get_player(queue_id, True):
+            queue_player.update_state()
+
+        # debounce rapid next/previous button presses using call_later
+        self.mass.call_later(
+            1,
+            self._move_to_index,
+            queue_id,
+            index,
+            starts_player,
+            task_id=f"queue_play_index_{queue_id}",
+        )
 
     def _get_active_queue(self, queue_id: str) -> PlayerQueue:
         """Return the queue, or raise when it is not active."""
