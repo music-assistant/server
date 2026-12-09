@@ -6,7 +6,7 @@
   "description": "Makes a Music Assistant player appear as a device in the Yandex Music app via the Ynison protocol.",
   "codeowners": ["@trudenboy"],
   "provides": ["audio_source"],
-  "requirements": ["ya-passport-auth[ma]==2.2.0", "grpcio==1.86.0", "protobuf==6.33.6"],
+  "requirements": ["ya-passport-auth[ma]==2.2.0"],
   "depends_on": "yandex_music",
   "documentation": "https://music-assistant.io/plugins/yandex-ynison/",
   "multi_instance": true

@@ -24,7 +24,6 @@ from music_assistant.providers.yandex_ynison.constants import (
     DEVICE_TYPE_WEB,
     YNISON_ORIGIN,
 )
-from music_assistant.providers.yandex_ynison.grpc_transport import YnisonRejectedError
 from music_assistant.providers.yandex_ynison.ynison_client import (
     StatusBaseline,
     YnisonClient,
@@ -1010,6 +1009,47 @@ class TestReportStatus:
         ):
             await client.report_status(90000, 200000, paused=True, strict=True)
 
+    async def test_wait_connected_unblocks_immediately_on_disconnect(
+        self, client: YnisonClient
+    ) -> None:
+        """disconnect() wakes wait_connected without waiting for the full timeout."""
+        client._connected = False
+        client._ws = None
+
+        async def do_disconnect() -> None:
+            await asyncio.sleep(0.01)
+            await client.disconnect()
+
+        task = asyncio.create_task(do_disconnect())
+        start = time.monotonic()
+        assert await client.wait_connected(5.0) is False
+        assert time.monotonic() - start < 1.0
+        await task
+
+    async def test_mutate_player_state_waits_for_reconnect(self, client: YnisonClient) -> None:
+        """mutate_player_state waits for reconnect before sending strictly."""
+        client._connected = False
+        client._ws = None
+        client.state.player_state = {
+            "player_queue": {
+                "current_playable_index": 0,
+                "playable_list": [{"playable_id": "a"}, {"playable_id": "b"}],
+            }
+        }
+
+        async def reconnect() -> None:
+            await asyncio.sleep(0.02)
+            client._ws = self.mock_ws
+            client._connected = True
+
+        task = asyncio.create_task(reconnect())
+        version = await client.mutate_player_state(
+            lambda ps: ps["player_queue"].__setitem__("current_playable_index", 1)
+        )
+        assert version is not None
+        self.mock_ws.send_str.assert_awaited_once()
+        await task
+
 
 # ------------------------------------------------------------------
 # generate_device_id
@@ -1303,7 +1343,7 @@ class TestDisconnectReconnectCancellation:
 
 
 class TestMessageBuildingMethods:
-    """Tests for sync_state_from_eov, update_player_state, send_full_state."""
+    """Tests for update_player_state and send_full_state."""
 
     @pytest.fixture(autouse=True)
     def _setup_ws(self, client: YnisonClient) -> None:
@@ -1312,17 +1352,6 @@ class TestMessageBuildingMethods:
         self.mock_ws.closed = False
         client._ws = self.mock_ws
         client._connected = True
-
-    async def test_sync_state_from_eov(self, client: YnisonClient) -> None:
-        """sync_state_from_eov builds correct message structure."""
-        await client.sync_state_from_eov(actual_queue_id="q123")
-        call_data = json.loads(self.mock_ws.send_str.call_args[0][0])
-        assert call_data["sync_state_from_eov"]["actual_queue_id"] == "q123"
-        assert "rid" in call_data
-        assert call_data["activity_interception_type"] == "DO_NOT_INTERCEPT_BY_DEFAULT"
-        # Ynison expects string-typed timestamps (integers cause 500s)
-        assert isinstance(call_data["player_action_timestamp_ms"], str)
-        assert call_data["player_action_timestamp_ms"].isdigit()
 
     async def test_update_player_state(self, client: YnisonClient) -> None:
         """update_player_state builds correct message and logs queue info."""
@@ -1469,6 +1498,59 @@ class TestGetRedirectTicket:
         assert ticket == "ticket-abc"
         assert sid == 42
         mock_ws.close.assert_awaited_once()
+
+    @pytest.mark.parametrize("raw_sid", ["", None, "not-an-int"])
+    async def test_non_numeric_session_id_defaults_to_zero(
+        self, client: YnisonClient, raw_sid: Any
+    ) -> None:
+        """Empty or non-numeric session_id in redirector payload falls back to 0."""
+        mock_msg = MagicMock()
+        mock_msg.type = aiohttp.WSMsgType.TEXT
+        mock_msg.data = json.dumps(
+            {
+                "host": "ynison-node.yandex.net",
+                "redirect_ticket": "ticket-abc",
+                "session_id": raw_sid,
+            }
+        )
+        mock_ws = AsyncMock()
+        mock_ws.receive = AsyncMock(return_value=mock_msg)
+        mock_ws.close = AsyncMock()
+        mock_session = AsyncMock()
+        mock_session.ws_connect = AsyncMock(return_value=mock_ws)
+        client._session = mock_session
+
+        _host, _ticket, sid = await client._get_redirect_ticket()
+        assert sid == 0
+
+    async def test_connect_state_cancels_previous_message_task(self, client: YnisonClient) -> None:
+        """_connect_state cancels any prior _message_task before spawning a new one."""
+        old_loop_cancelled = False
+
+        async def old_loop() -> None:
+            nonlocal old_loop_cancelled
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                old_loop_cancelled = True
+                raise
+
+        old_task = asyncio.create_task(old_loop())
+        await asyncio.sleep(0)
+        client._message_task = old_task
+
+        new_ws = AsyncMock()
+        new_ws.closed = False
+        new_ws.send_str = AsyncMock()
+        mock_session = AsyncMock()
+        mock_session.ws_connect = AsyncMock(return_value=new_ws)
+        client._session = mock_session
+
+        with patch.object(client, "_message_loop", new_callable=AsyncMock):
+            await client._connect_state("node.ynison", "ticket", 42)
+            assert old_loop_cancelled is True
+            assert old_task.cancelled() or old_task.done()
+            await client.disconnect()
 
     @pytest.mark.parametrize(
         ("redirect_extra", "heartbeat"),
@@ -3856,91 +3938,3 @@ class TestStatusBaseline:
     def test_unreadable_status_has_no_baseline(self) -> None:
         """A status with a non-numeric position cannot anchor deduplication."""
         assert StatusBaseline.from_status({"progress_ms": "x"}, anchor=0.0) is None
-
-
-# ------------------------------------------------------------------
-# Experimental gRPC transport
-# ------------------------------------------------------------------
-
-
-class TestGrpcTransport:
-    """The client drives the gRPC transport like the WebSocket one."""
-
-    def _client(self) -> YnisonClient:
-        return YnisonClient(
-            token=SecretStr("test-token"),
-            device_info=YnisonDeviceInfo(device_id="test-device-id", title="T"),
-            on_state_update=AsyncMock(),
-            logger=MagicMock(),
-            transport="grpc",
-            accept_language="ru-RU",
-        )
-
-    async def test_redirect_go_away_holds_the_next_dial(self) -> None:
-        """A go-away on the gRPC redirector waits the server window before redialling."""
-        client = self._client()
-        client._external_session = AsyncMock(closed=False)
-        rejection = YnisonRejectedError(
-            {
-                "details": {
-                    "ynison-error-code": "500140000",
-                    "ynison-go-away-for-seconds": "43200",
-                },
-                "grpc_code": 14,
-                "message": "Ynison service is temporary unavailable.",
-            }
-        )
-        sleeps: list[float] = []
-
-        async def record_sleep(delay: float) -> None:
-            sleeps.append(delay)
-            client._stop_event.set()
-
-        with (
-            patch(
-                "music_assistant.providers.yandex_ynison.ynison_client.redirect",
-                AsyncMock(side_effect=rejection),
-            ),
-            patch(SLEEP_PATH, new_callable=AsyncMock, side_effect=record_sleep),
-        ):
-            await client.connect()
-            assert client._reconnect_task is not None
-            await client._reconnect_task
-
-        assert sleeps == [43200.0]
-
-    async def test_state_stream_uses_grpc_socket_with_ticket(self) -> None:
-        """The state connection opens a gRPC stream carrying the redirect ticket."""
-        client = self._client()
-        client._external_session = AsyncMock(closed=False)
-        socket = AsyncMock()
-        socket.closed = False
-        redirect_data = {
-            "host": "node.ynison",
-            "redirect_ticket": "ticket",
-            "session_id": "42",
-            "keep_alive_params": {"keep_alive_time_seconds": 20},
-        }
-
-        with (
-            patch(
-                "music_assistant.providers.yandex_ynison.ynison_client.redirect",
-                AsyncMock(return_value=redirect_data),
-            ),
-            patch(
-                "music_assistant.providers.yandex_ynison.ynison_client.GrpcStateSocket",
-                return_value=socket,
-            ) as factory,
-            patch.object(client, "_message_loop", new_callable=AsyncMock),
-        ):
-            await client.connect()
-
-        host, metadata = factory.call_args.args
-        assert host == "node.ynison"
-        assert ("ynison-redirect-ticket", "ticket") in metadata
-        assert ("ynison-session-id", "42") in metadata
-        assert factory.call_args.kwargs["keepalive_s"] == 20.0
-        socket.open.assert_awaited_once()
-        sent = [json.loads(call.args[0]) for call in socket.send_str.await_args_list]
-        assert "update_full_state" in sent[0]
-        await client.disconnect()

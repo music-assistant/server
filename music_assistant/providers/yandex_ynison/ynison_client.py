@@ -13,7 +13,6 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -22,6 +21,8 @@ from music_assistant_models.errors import (
     MusicAssistantError,
     ResourceTemporarilyUnavailable,
 )
+
+from music_assistant.helpers.datetime import from_utc_timestamp
 
 if TYPE_CHECKING:
     from music_assistant_models.enums import RepeatMode
@@ -35,8 +36,6 @@ from .constants import (
     RECONNECT_IDLE_DELAY,
     STATUS_DEDUP_WINDOW_MS,
     STRICT_SEND_WAIT,
-    TRANSPORT_GRPC,
-    TRANSPORT_WEBSOCKET,
     WS_CONNECT_TIMEOUT,
     WS_HEARTBEAT,
     WS_MIN_HEARTBEAT,
@@ -46,15 +45,10 @@ from .constants import (
     YNISON_REDIRECT_URL,
     YNISON_STATE_PATH,
 )
-from .grpc_transport import GrpcStateSocket, YnisonRejectedError, build_metadata, redirect
 from .queue_model import (
     NavigationOutcome,
-    add_last,
-    add_next,
     make_version_block,
-    move,
     plan_navigation,
-    remove_at,
     replace_items,
     set_index,
     set_repeat,
@@ -90,7 +84,7 @@ def _stringify_version(version: Any) -> None:
 
 def _local_time(epoch: float) -> str:
     """Format a wall-clock time for log messages in the server's local zone."""
-    return datetime.fromtimestamp(epoch, tz=UTC).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    return from_utc_timestamp(epoch).astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _same_playback(queue: dict[str, Any], current: dict[str, Any] | None) -> bool:
@@ -357,8 +351,6 @@ class YnisonClient:
         logger: logging.Logger,
         http_session: aiohttp.ClientSession | None = None,
         on_auth_failure: AuthRefreshCallback | None = None,
-        transport: str = TRANSPORT_WEBSOCKET,
-        accept_language: str = "en",
         capabilities: YnisonDeviceCapabilities | None = None,
         volume: int = 0,
     ) -> None:
@@ -373,9 +365,6 @@ class YnisonClient:
         :param on_auth_failure: Optional callback invoked on auth failure during
             reconnect. Should return a fresh SecretStr token. If not provided or
             if the callback raises, reconnect proceeds with the current token.
-        :param transport: ``websocket`` (gateway) or ``grpc`` (experimental
-            native transport used by the official mobile apps).
-        :param accept_language: Preferred content language sent over gRPC.
         :param capabilities: Capabilities advertised during registration.
         :param volume: Initial volume level (0..100).
         """
@@ -384,16 +373,12 @@ class YnisonClient:
         self._capabilities = capabilities or YnisonDeviceCapabilities()
         self._volume = max(0, min(100, volume))
         self._volume_version: dict[str, Any] | None = None
-        self._session_id: int | None = None
         self._on_state_update = on_state_update
         self._logger = logger
         self._external_session = http_session
         self._on_auth_failure = on_auth_failure
-        self._transport = transport
-        self._accept_language = accept_language
-        self._last_session_id: int | None = None
 
-        self._ws: aiohttp.ClientWebSocketResponse | GrpcStateSocket | None = None
+        self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._session: aiohttp.ClientSession | None = None
         self._send_lock = asyncio.Lock()
         self._pending_queue: dict[str, Any] | None = None
@@ -410,7 +395,8 @@ class YnisonClient:
         self._message_task: asyncio.Task[None] | None = None
         self._reconnect_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
-        self._connected = False
+        self._connected_flag = False
+        self._connected_event = asyncio.Event()
         self._has_connected_once = False
         self._policy = ReconnectPolicy(RECONNECT_DELAYS, RECONNECT_IDLE_DELAY)
         self._heartbeat = WS_HEARTBEAT
@@ -449,16 +435,6 @@ class YnisonClient:
         return self._device_info.device_id
 
     @property
-    def volume(self) -> int:
-        """Return the last volume level known for this device (0..100)."""
-        return self._volume
-
-    @property
-    def session_id(self) -> int | None:
-        """Return the Ynison session id assigned by the redirector."""
-        return self._session_id or self._last_session_id
-
-    @property
     def queue_generation(self) -> int:
         """Return the generation invalidated by peer replacement or reconnect."""
         return self._queue_epoch
@@ -478,6 +454,7 @@ class YnisonClient:
         Raise authentication failures without a callback; retry transient errors.
         """
         self._stop_event.clear()
+        self._connected = False
         if self._external_session and self._external_session.closed:
             raise ResourceTemporarilyUnavailable("Provided http_session is closed")
         # ma-allow: MA001 standalone fallback only; the provider always passes mass.http_session
@@ -492,12 +469,6 @@ class YnisonClient:
         except asyncio.CancelledError:
             await self.disconnect()
             raise
-        except YnisonRejectedError as err:
-            self._connected = False
-            await self._close_socket()
-            await self._close_session()
-            self._apply_error_frame(err.error_info)
-            self._schedule_reconnect()
         except (LoginFailed, aiohttp.ClientError, OSError, TimeoutError) as exc:
             if isinstance(exc, LoginFailed) and self._on_auth_failure is None:
                 await self.disconnect()
@@ -515,6 +486,7 @@ class YnisonClient:
         """Gracefully disconnect from Ynison."""
         self._stop_event.set()
         self._connected = False
+        self._connected_event.set()
         self._reset_pending_queue()
 
         if self._message_task and not self._message_task.done():
@@ -543,9 +515,20 @@ class YnisonClient:
         """
         deadline = time.monotonic() + timeout
         while not self._channel_ready():
-            if self._stop_event.is_set() or time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if self._stop_event.is_set() or remaining <= 0:
                 return False
-            await asyncio.sleep(0.05)
+            if not self._connected_flag:
+                self._connected_event.clear()
+                if self._stop_event.is_set():
+                    return False
+                try:
+                    await asyncio.wait_for(self._connected_event.wait(), timeout=remaining)
+                except TimeoutError:
+                    return False
+            else:
+                # Test harnesses may set `_connected = True` just before assigning `_ws`.
+                await asyncio.sleep(min(0.01, remaining))
         return True
 
     async def report_status(
@@ -710,60 +693,6 @@ class YnisonClient:
             self._volume_version = deepcopy(version_block)
         return sent
 
-    async def update_volume(self, volume: int, device_id: str | None = None) -> None:
-        """
-        Publish the deprecated scalar volume update.
-
-        Kept for protocol completeness; new code should use
-        :meth:`update_volume_info`.
-
-        :param volume: New volume level (0..100).
-        :param device_id: Target device id, or this device when omitted.
-        """
-        level = max(0, min(100, volume))
-        msg = {
-            "update_volume": {
-                "volume": level / 100,
-                "device_id": device_id or self.device_id,
-            },
-            **self._message_meta(),
-        }
-        if await self._send(msg):
-            self._volume = level
-
-    async def update_player_queue_inject(
-        self,
-        playing_status: dict[str, Any],
-        playable: dict[str, Any],
-        *,
-        version: dict[str, Any] | None = None,
-        strict: bool = False,
-    ) -> bool:
-        """
-        Publish the state of an injected queue entity (Alice shot, ad, preroll).
-
-        :param playing_status: Complete playing-status object for the entity.
-        :param playable: Injected playable object.
-        :param version: Version block for the injection, or ``None`` for a new
-            block authored by this device.
-        :param strict: Raise :class:`YnisonSendError` when the send fails.
-        :return: ``True`` when the request was sent.
-        """
-        msg = {
-            "update_player_queue_inject": {
-                "player_queue_inject": {
-                    "playing_status": playing_status,
-                    "playable": playable,
-                    "version": version or make_version_block(self.device_id),
-                },
-            },
-            **self._message_meta(),
-        }
-        self._logger.info(
-            "→ update_player_queue_inject: type=%s", playable.get("playable_type", "")
-        )
-        return await self._send(msg, strict=strict)
-
     async def update_session_params(self, mute_events_if_passive: bool = True) -> None:
         """
         Configure session params on the Ynison server.
@@ -783,25 +712,6 @@ class YnisonClient:
         self._logger.info(
             "→ update_session_params: mute_events_if_passive=%s", mute_events_if_passive
         )
-        await self._send(msg)
-
-    async def sync_state_from_eov(self, actual_queue_id: str = "") -> None:
-        """
-        Request queue sync from the EOV (Unified Playback Queue) backend.
-
-        Asks the Ynison server to refresh the queue from the central EOV service.
-        Only works when this device is the active player. If the EOV queue
-        differs from actual_queue_id, the server broadcasts the updated state.
-
-        :param actual_queue_id: Current queue ID (empty string forces refresh).
-        """
-        msg = {
-            "sync_state_from_eov": {
-                "actual_queue_id": actual_queue_id,
-            },
-            **self._message_meta(),
-        }
-        self._logger.info("→ sync_state_from_eov: queue_id=%r", actual_queue_id)
         await self._send(msg)
 
     async def update_player_state(
@@ -847,6 +757,8 @@ class YnisonClient:
         :return: Version of the published queue, or ``None`` when nothing was sent.
         """
         requested_epoch = self._queue_epoch if expected_generation is None else expected_generation
+        if not self._channel_ready():
+            await self.wait_connected(STRICT_SEND_WAIT)
         async with self._send_lock:
             if requested_epoch != self._queue_epoch:
                 raise ResourceTemporarilyUnavailable("Ynison queue changed before command was sent")
@@ -1079,74 +991,12 @@ class YnisonClient:
 
         await self.mutate_player_state(mutate)
 
-    async def add_next_playables(self, playables: list[dict[str, Any]]) -> int | None:
-        """
-        Insert playables directly after the current item.
-
-        :param playables: Playable objects to insert.
-        :return: Published queue version, or ``None`` when nothing was sent.
-        :raises ResourceTemporarilyUnavailable: When the queue was replaced meanwhile.
-        :raises YnisonSendError: When the edit could not be sent.
-        """
-
-        def mutate(player_state: dict[str, Any]) -> None:
-            add_next(player_state, playables)
-
-        return await self.mutate_player_state(mutate)
-
-    async def add_last_playables(self, playables: list[dict[str, Any]]) -> int | None:
-        """
-        Append playables to the end of the queue.
-
-        :param playables: Playable objects to append.
-        :return: Published queue version, or ``None`` when nothing was sent.
-        :raises ResourceTemporarilyUnavailable: When the queue was replaced meanwhile.
-        :raises YnisonSendError: When the edit could not be sent.
-        """
-
-        def mutate(player_state: dict[str, Any]) -> None:
-            add_last(player_state, playables)
-
-        return await self.mutate_player_state(mutate)
-
-    async def remove_at(self, position: int) -> int | None:
-        """
-        Remove the playable at an original-list position.
-
-        :param position: Original-list index to remove.
-        :return: Published queue version, or ``None`` when nothing was sent.
-        :raises ResourceTemporarilyUnavailable: When the queue was replaced meanwhile.
-        :raises YnisonSendError: When the edit could not be sent.
-        """
-
-        def mutate(player_state: dict[str, Any]) -> None:
-            remove_at(player_state, position)
-
-        return await self.mutate_player_state(mutate)
-
-    async def move(self, source: int, destination: int) -> int | None:
-        """
-        Move one playable to another original-list position.
-
-        :param source: Original-list index to move.
-        :param destination: Target index in the resulting playable list.
-        :return: Published queue version, or ``None`` when nothing was sent.
-        :raises ResourceTemporarilyUnavailable: When the queue was replaced meanwhile.
-        :raises YnisonSendError: When the edit could not be sent.
-        """
-
-        def mutate(player_state: dict[str, Any]) -> None:
-            move(player_state, source, destination)
-
-        return await self.mutate_player_state(mutate)
-
     async def send_full_state(
         self,
         player_state: dict[str, Any] | None = None,
         *,
         is_currently_active: bool = False,
         intercept_if_no_one_active: bool = False,
-        sync_eov_queue_id: str | None = None,
         strict: bool = False,
     ) -> bool:
         """
@@ -1156,8 +1006,6 @@ class YnisonClient:
         :param is_currently_active: Whether this device currently plays audio.
         :param intercept_if_no_one_active: Ask Ynison to make this device active
             when no other device is active.
-        :param sync_eov_queue_id: Queue id for an embedded EOV sync request, or
-            ``None`` to omit it.
         :param strict: Raise :class:`YnisonSendError` when the send fails.
         :return: ``True`` when the request was sent.
         """
@@ -1167,10 +1015,6 @@ class YnisonClient:
             "device": self._build_device_dict(),
             "is_currently_active": is_currently_active,
         }
-        if sync_eov_queue_id is not None:
-            full_state["sync_state_from_eov_optional"] = {
-                "actual_queue_id": sync_eov_queue_id,
-            }
         msg = {
             "update_full_state": full_state,
             **self._message_meta(
@@ -1218,6 +1062,18 @@ class YnisonClient:
             and self._navigation_version == baseline.navigation_version
             and self._peer_status_revision == baseline.peer_status_revision
         )
+
+    @property
+    def _connected(self) -> bool:
+        return self._connected_flag
+
+    @_connected.setter
+    def _connected(self, value: bool) -> None:
+        self._connected_flag = value
+        if value:
+            self._connected_event.set()
+        else:
+            self._connected_event.clear()
 
     def _channel_ready(self) -> bool:
         """Return whether the state WebSocket can accept a message."""
@@ -1369,14 +1225,17 @@ class YnisonClient:
         """
         if self._session is None:
             raise RuntimeError("HTTP session not initialized — call connect() first")
-        if self._transport == TRANSPORT_GRPC:
-            data = await redirect(self._grpc_metadata(session_id=self._last_session_id))
-        else:
-            data = await self._ws_redirect()
+        data = await self._ws_redirect()
 
         host = data.get("host", "")
         ticket = data.get("redirect_ticket", "")
-        session_id = int(data.get("session_id", 0))
+        raw_session_id = data.get("session_id")
+        try:
+            session_id = (
+                int(raw_session_id) if raw_session_id is not None and raw_session_id != "" else 0
+            )
+        except ValueError, TypeError:
+            session_id = 0
         keepalive = data.get("keep_alive_params")
         interval = (
             parse_seconds(keepalive.get("keep_alive_time_seconds"))
@@ -1388,7 +1247,6 @@ class YnisonClient:
 
         if not host or not ticket:
             raise LoginFailed("Redirector response missing host or ticket")
-        self._last_session_id = session_id
 
         self._logger.debug("Ynison redirect: host=%s, session_id=%d", host, session_id)
         return host, ticket, session_id
@@ -1398,26 +1256,26 @@ class YnisonClient:
         if self._session is None:
             raise RuntimeError("HTTP session not initialized — call connect() first")
         self._reset_pending_queue()
-        if self._transport == TRANSPORT_GRPC:
-            socket = GrpcStateSocket(
-                host,
-                self._grpc_metadata(redirect_ticket=ticket, session_id=session_id),
-                keepalive_s=self._heartbeat,
+        if (
+            self._message_task is not None
+            and not self._message_task.done()
+            and self._message_task is not asyncio.current_task()
+        ):
+            self._message_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._message_task
+        await self._close_socket()
+        url = f"wss://{host}{YNISON_STATE_PATH}"
+        headers = self._build_headers(redirect_ticket=ticket, session_id=session_id)
+        ws_timeout = aiohttp.ClientWSTimeout(ws_close=WS_CONNECT_TIMEOUT)
+        try:
+            self._ws = await self._session.ws_connect(
+                url, headers=headers, timeout=ws_timeout, heartbeat=self._heartbeat
             )
-            await socket.open()
-            self._ws = socket
-        else:
-            url = f"wss://{host}{YNISON_STATE_PATH}"
-            headers = self._build_headers(redirect_ticket=ticket, session_id=session_id)
-            ws_timeout = aiohttp.ClientWSTimeout(ws_close=WS_CONNECT_TIMEOUT)
-            try:
-                self._ws = await self._session.ws_connect(
-                    url, headers=headers, timeout=ws_timeout, heartbeat=self._heartbeat
-                )
-            except aiohttp.WSServerHandshakeError as err:
-                if err.status in (401, 403):
-                    raise LoginFailed("Ynison authentication failed — invalid token") from err
-                raise
+        except aiohttp.WSServerHandshakeError as err:
+            if err.status in (401, 403):
+                raise LoginFailed("Ynison authentication failed — invalid token") from err
+            raise
         self._connected = True
         self._logger.info("Connected to Ynison state service at %s", host)
 
@@ -1435,10 +1293,7 @@ class YnisonClient:
         await self.send_full_state()
         # Best-effort: ask the server not to forward peer events while we
         # are passive. Failure is non-fatal — we just receive more events.
-        try:
-            await self.update_session_params(mute_events_if_passive=True)
-        except aiohttp.ClientError, OSError, TimeoutError:
-            self._logger.debug("update_session_params failed", exc_info=True)
+        await self.update_session_params(mute_events_if_passive=True)
 
         self._has_connected_once = True
 
@@ -1636,17 +1491,11 @@ class YnisonClient:
         return True
 
     def _adopt_own_device(self, devices: list[dict[str, Any]]) -> None:
-        """Record the server's view of this device's volume and session."""
+        """Record the server's view of this device's volume."""
         for device in devices:
             info = device.get("info")
             if not isinstance(info, dict) or info.get("device_id") != self.device_id:
                 continue
-            session = device.get("session")
-            if isinstance(session, dict):
-                session_id = session.get("id")
-                if isinstance(session_id, (str, int)) and not isinstance(session_id, bool):
-                    with suppress(ValueError):
-                        self._session_id = int(session_id)
             volume_info = device.get("volume_info")
             if not isinstance(volume_info, dict):
                 continue
@@ -1787,8 +1636,6 @@ class YnisonClient:
                         self._logger.warning("Token refresh permanently failed", exc_info=True)
             except asyncio.CancelledError:
                 return
-            except YnisonRejectedError as err:
-                self._apply_error_frame(err.error_info)
             except aiohttp.ClientError, OSError, TimeoutError, ResourceTemporarilyUnavailable:
                 self._policy.on_transport_failure()
                 self._logger.warning("Ynison reconnect attempt %d failed", attempt, exc_info=True)
@@ -1813,22 +1660,6 @@ class YnisonClient:
         finally:
             await ws.close()
         return data
-
-    def _grpc_metadata(
-        self, *, redirect_ticket: str | None = None, session_id: int | None = None
-    ) -> list[tuple[str, str]]:
-        """Return gRPC call metadata for this device."""
-        info = self._device_info
-        return build_metadata(
-            self._token.get_secret(),
-            info.device_id,
-            info.type,
-            info.app_name,
-            info.app_version,
-            accept_language=self._accept_language,
-            redirect_ticket=redirect_ticket,
-            session_id=session_id,
-        )
 
     async def _close_socket(self) -> None:
         """Close and forget the state WebSocket."""

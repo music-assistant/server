@@ -12,6 +12,7 @@ from types import MethodType
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
 from music_assistant_models.config_entries import PlayerConfig
 from music_assistant_models.enums import (
@@ -5928,3 +5929,265 @@ class TestVolumeSync:
         await provider._apply_device_volume(state, True)
 
         provider.mass.players.cmd_volume_set.assert_not_awaited()
+
+    async def test_peer_volume_clears_last_volume_sent_for_return_trip(self) -> None:
+        """Peer volume change lets the player later return to the previously sent level."""
+        provider = _make_provider()
+        provider._playback.owner_player_id = "player1"
+        provider._last_volume_sent = 40
+        player = MagicMock()
+        player.volume_level = 40
+        provider.mass.players.get_player.return_value = player
+        provider._ynison = MagicMock()
+        provider._ynison.update_volume_info = AsyncMock(return_value=True)
+        state = YnisonState(
+            active_device_id=provider._device_id,
+            devices=[
+                {
+                    "info": {"device_id": provider._device_id},
+                    "volume_info": {"volume": 0.7, "version": {"device_id": "phone"}},
+                }
+            ],
+        )
+
+        await provider._apply_device_volume(state, True)
+        assert provider._last_volume_applied == 70
+        assert provider._last_volume_sent is None
+
+        await provider.on_volume_change(AUDIO_SOURCE_ID, 40)
+        provider._ynison.update_volume_info.assert_awaited_once_with(40)
+
+    async def test_volume_authored_by_our_device_id_is_ignored(self) -> None:
+        """Our own volume_info echo is ignored by version.device_id even if level differs."""
+        provider = _make_provider()
+        provider._playback.owner_player_id = "player1"
+        state = YnisonState(
+            active_device_id=provider._device_id,
+            devices=[
+                {
+                    "info": {"device_id": provider._device_id},
+                    "volume_info": {
+                        "volume": 0.55,
+                        "version": {"device_id": provider._device_id},
+                    },
+                }
+            ],
+        )
+
+        await provider._apply_device_volume(state, True)
+
+        provider.mass.players.cmd_volume_set.assert_not_awaited()
+
+    def test_clear_active_player_resets_volume_tracking(self) -> None:
+        """Clearing active playback resets cached sent/applied volume watermarks."""
+        provider = _make_provider()
+        provider._last_volume_sent = 40
+        provider._last_volume_applied = 70
+
+        provider._clear_active_player()
+
+        assert provider._last_volume_sent is None
+        assert provider._last_volume_applied is None
+
+    async def test_handle_async_init_uses_resolved_connected_player_volume(self) -> None:
+        """Initial Ynison volume is read from the resolved connected player id."""
+        provider = _make_provider()
+        provider._default_player_id = "alias_id"
+        provider.mass.players.resolve_player_id.side_effect = None
+        provider.mass.players.resolve_player_id.return_value = "resolved_id"
+        player = MagicMock()
+        player.volume_level = 63
+        provider.mass.players.get_player.side_effect = lambda pid: (
+            player if pid == "resolved_id" else None
+        )
+        provider._resolve_token = AsyncMock(return_value=SecretStr("tok"))
+
+        with patch("music_assistant.providers.yandex_ynison.provider.YnisonClient") as client_cls:
+            instance = MagicMock()
+            instance.connect = AsyncMock()
+            client_cls.return_value = instance
+            await provider.handle_async_init()
+
+        assert client_cls.call_args.kwargs["volume"] == 63
+
+
+class TestAuditHardening:
+    """Regression tests for RADIO, stream cache, play_media recovery and metadata."""
+
+    async def test_wave_queue_session_id_and_batch_id_used_on_replenish(self) -> None:
+        """WaveQueue session_id targets get_rotor_station_tracks and attaches batch_id."""
+        provider = _make_provider()
+        state = _make_ynison_state(
+            current_playable_index=0,
+            playable_list=[{"playable_id": "t1", "from": "radio-src"}],
+        )
+        state.player_state["player_queue"].update(
+            {
+                "entity_id": "user:onyourwave",
+                "entity_type": "RADIO",
+                "queue": {
+                    "wave_queue": {
+                        "entity_options": {"wave_entity_optional": {"session_id": "wave-sess-123"}}
+                    }
+                },
+            }
+        )
+        provider._ynison = _mock_ynison(state)
+        track = MagicMock(id="t2", title="Next", albums=[], cover_uri=None)
+        provider._yandex_provider = MagicMock()
+        provider._yandex_provider.get_rotor_station_tracks = AsyncMock(
+            return_value=([track], "batch-99")
+        )
+
+        expanded = await provider._replenish_radio_queue(
+            "user:onyourwave", "RADIO", state.player_state["player_queue"]["playable_list"]
+        )
+
+        provider._yandex_provider.get_rotor_station_tracks.assert_awaited_once_with(
+            "wave-sess-123", queue="t1"
+        )
+        assert expanded is not None
+        assert expanded[1]["track_info"] == {"batch_id_optional": "batch-99"}
+
+    async def test_failed_prefetch_task_falls_back_to_direct_replenish(self) -> None:
+        """An exception inside in-flight prefetch falls back to direct replenishment."""
+        provider = _make_provider()
+        state = _make_ynison_state(
+            current_playable_index=0,
+            playable_list=[{"playable_id": "t1", "from": "radio-src"}],
+        )
+        state.player_state["player_queue"].update(
+            {"entity_id": "user:wave", "entity_type": "RADIO"}
+        )
+        mock_ynison = _mock_ynison(state)
+        provider._ynison = mock_ynison
+
+        async def broken_prefetch() -> None:
+            raise aiohttp.ClientError("network glitch")
+
+        provider._prefetch_task = asyncio.create_task(broken_prefetch())
+        track = MagicMock(id="t2", title="Fallback", albums=[], cover_uri=None)
+        provider._yandex_provider = MagicMock()
+        provider._yandex_provider.get_rotor_station_tracks = AsyncMock(
+            return_value=([track], "batch-fallback")
+        )
+
+        outcome = await provider._complete_track()
+
+        assert outcome == "change"
+        provider._yandex_provider.get_rotor_station_tracks.assert_awaited_once()
+
+    async def test_complete_track_advances_via_fresh_snapshot_after_prefetch(self) -> None:
+        """When in-flight prefetch already pushed items into Ynison, completion advances directly."""
+        provider = _make_provider()
+        state = _make_ynison_state(
+            current_playable_index=0,
+            playable_list=[{"playable_id": "t1", "from": "radio-src"}],
+        )
+        state.player_state["player_queue"].update(
+            {"entity_id": "user:wave", "entity_type": "RADIO"}
+        )
+        mock_ynison = _mock_ynison(state)
+        provider._ynison = mock_ynison
+
+        async def push_prefetch() -> None:
+            await asyncio.sleep(0)
+            state.player_state["player_queue"]["playable_list"] = [
+                {"playable_id": "t1"},
+                {"playable_id": "t2"},
+            ]
+            provider._prefetched_list = [{"playable_id": "t1"}, {"playable_id": "t2"}]
+            provider._prefetched_queue_generation = mock_ynison.queue_generation
+
+        provider._prefetch_task = asyncio.create_task(push_prefetch())
+        provider._yandex_provider = MagicMock()
+        provider._yandex_provider.get_rotor_station_tracks = AsyncMock()
+
+        outcome = await provider._complete_track()
+
+        assert outcome == "change"
+        provider._yandex_provider.get_rotor_station_tracks.assert_not_awaited()
+        sent = mock_ynison.update_player_state.call_args.kwargs["player_state"]
+        assert sent["player_queue"]["current_playable_index"] == 1
+
+    async def test_stream_track_invalidates_cache_on_transport_error(self) -> None:
+        """A streaming ClientError invalidates the cached StreamDetails and propagates."""
+        provider = _make_provider()
+        ym_provider = MagicMock(instance_id="yandex_music--1", available=True)
+
+        class _Slot:
+            async def __aenter__(self) -> None:
+                return None
+
+            async def __aexit__(self, *_args: object) -> None:
+                return None
+
+        ym_provider.acquire_stream_slot.return_value = _Slot()
+
+        async def empty_raw() -> Any:
+            if False:
+                yield b""
+
+        async def failing_ffmpeg(*_args: Any, **_kwargs: Any) -> Any:
+            raise aiohttp.ClientError("cdn expired")
+            yield b""
+
+        stream_details = MagicMock(
+            provider="yandex_music--1",
+            audio_format=AudioFormat(content_type=ContentType.FLAC),
+            duration=0,
+            expiration=60,
+            data={},
+        )
+        stream_details.to_dict.return_value = {"provider": "yandex_music--1"}
+        ym_provider.get_stream_details = AsyncMock(return_value=stream_details)
+        ym_provider.get_audio_stream.return_value = empty_raw()
+        provider._yandex_provider = ym_provider
+        provider._invalidate_stream_cache = AsyncMock()
+
+        with (
+            patch(
+                "music_assistant.providers.yandex_ynison.provider.get_ffmpeg_stream",
+                side_effect=failing_ffmpeg,
+            ),
+            pytest.raises(aiohttp.ClientError),
+        ):
+            async for _chunk in provider._stream_track("t1"):
+                pass
+
+        provider._invalidate_stream_cache.assert_awaited_once_with("t1", "yandex_music--1")
+
+    async def test_activate_playback_clears_consumer_on_play_media_failure(self) -> None:
+        """A failed play_media task rolls back consumer_player_id when unclaimed."""
+        provider = _make_provider()
+        player = MagicMock(player_id="player1", name="Player 1")
+        provider.mass.players.get_player.return_value = player
+        provider.mass.create_task = lambda coro, **_kw: asyncio.create_task(coro)
+        provider.mass.player_queues.play_media = AsyncMock(
+            side_effect=PlayerCommandFailed("player offline")
+        )
+        provider._ynison = _mock_ynison(
+            _make_ynison_state(
+                playable_list=[{"playable_id": "t1"}], device_id=provider._device_id
+            ),
+            device_id=provider._device_id,
+        )
+
+        await provider._activate_playback(provider._ynison.state)
+        assert provider._playback.consumer_player_id == "player1"
+        await asyncio.sleep(0)
+        assert provider._playback.consumer_player_id is None
+
+    def test_update_metadata_preserves_fractional_duration_and_clears_stale_title(self) -> None:
+        """_update_metadata stores fractional duration and resets stale title when empty."""
+        provider = _make_provider()
+        provider._stream_metadata.title = "Previous Track"
+        provider._playback.duration_ms = 12345
+        state = _make_ynison_state(
+            playable_list=[{"playable_id": "t1", "title": ""}],
+        )
+
+        provider._update_metadata(state)
+
+        assert provider._stream_metadata.duration == 12.345
+        assert provider._stream_metadata.title == f"Yandex Music Connect | {provider._display_name}"

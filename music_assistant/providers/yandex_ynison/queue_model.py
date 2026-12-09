@@ -49,17 +49,11 @@ def make_version_block(device_id: str) -> dict[str, Any]:
     }
 
 
-def insert_shuffle_indices(
-    order: list[int], position: int, count: int, *, after_current: int | None = None
-) -> list[int]:
-    """Return a shuffle permutation after inserting original-list positions."""
+def insert_shuffle_indices(order: list[int], position: int, count: int) -> list[int]:
+    """Return a shuffle permutation after appending original-list positions."""
     shifted = [index + count if index >= position else index for index in order]
     inserted = list(range(position, position + count))
-    if after_current is None:
-        return [*shifted, *inserted]
-    shifted_current = after_current + count if after_current >= position else after_current
-    logical_position = shifted.index(shifted_current) + 1
-    return [*shifted[:logical_position], *inserted, *shifted[logical_position:]]
+    return [*shifted, *inserted]
 
 
 class YnisonQueueView:
@@ -219,126 +213,6 @@ def replace_items(player_state: dict[str, Any], items: list[dict[str, Any]]) -> 
     return dropped
 
 
-def add_next(player_state: dict[str, Any], playables: Sequence[dict[str, Any]]) -> None:
-    """
-    Insert playables directly after the current item.
-
-    :param player_state: Complete player state to edit in place.
-    :param playables: Playable objects to insert.
-    """
-    _insert_playables(player_state, playables, after_current=True)
-
-
-def add_last(player_state: dict[str, Any], playables: Sequence[dict[str, Any]]) -> None:
-    """
-    Append playables to the end of the queue.
-
-    :param player_state: Complete player state to edit in place.
-    :param playables: Playable objects to append.
-    """
-    _insert_playables(player_state, playables, after_current=False)
-
-
-def remove_at(player_state: dict[str, Any], position: int) -> None:
-    """
-    Remove one playable and keep the current item valid.
-
-    :param player_state: Complete player state to edit in place.
-    :param position: Original-list index to remove.
-    :raises IndexError: When the position is outside the playable list.
-    """
-    queue = dict(player_state["player_queue"])
-    playables = list(queue.get("playable_list") or [])
-    if position < 0 or position >= len(playables):
-        raise IndexError("Ynison queue position out of range")
-    playables.pop(position)
-    queue["playable_list"] = playables
-    current = queue.get("current_playable_index", -1)
-    if isinstance(current, int) and not isinstance(current, bool):
-        if current == position:
-            current = min(position, len(playables) - 1)
-        elif current > position:
-            current -= 1
-        queue["current_playable_index"] = current
-    shuffle = queue.get("shuffle_optional")
-    if isinstance(shuffle, dict) and isinstance(shuffle.get("playable_indices"), list):
-        order = [index for index in shuffle["playable_indices"] if index != position]
-        queue["shuffle_optional"] = {
-            "playable_indices": [index - 1 if index > position else index for index in order]
-        }
-    player_state["player_queue"] = queue
-
-
-def move(player_state: dict[str, Any], source: int, destination: int) -> None:
-    """
-    Move one playable to another original-list position.
-
-    :param player_state: Complete player state to edit in place.
-    :param source: Original-list index to move.
-    :param destination: Target index in the resulting playable list.
-    :raises IndexError: When the source position is outside the playable list.
-    """
-    queue = dict(player_state["player_queue"])
-    playables = list(queue.get("playable_list") or [])
-    if source < 0 or source >= len(playables):
-        raise IndexError("Ynison queue source position out of range")
-    destination = max(0, min(destination, len(playables) - 1))
-    item = playables.pop(source)
-    playables.insert(destination, item)
-    queue["playable_list"] = playables
-    current = queue.get("current_playable_index", -1)
-    if isinstance(current, int) and not isinstance(current, bool):
-        if current == source:
-            current = destination
-        elif source < current <= destination:
-            current -= 1
-        elif destination <= current < source:
-            current += 1
-        queue["current_playable_index"] = current
-    shuffle = queue.get("shuffle_optional")
-    if isinstance(shuffle, dict) and isinstance(shuffle.get("playable_indices"), list):
-        order = list(shuffle["playable_indices"])
-        if source in order:
-            order.remove(source)
-            if destination in order:
-                order.insert(order.index(destination), source)
-            elif playables:
-                order.append(source)
-        queue["shuffle_optional"] = {"playable_indices": order}
-    player_state["player_queue"] = queue
-
-
-def _insert_playables(
-    player_state: dict[str, Any],
-    playables: Sequence[dict[str, Any]],
-    *,
-    after_current: bool,
-) -> None:
-    """Insert playables into the legacy queue and update its shuffle mapping."""
-    if not playables:
-        return
-    queue = dict(player_state["player_queue"])
-    items = list(queue.get("playable_list") or [])
-    current = queue.get("current_playable_index", -1)
-    position = (
-        current + 1 if after_current and isinstance(current, int) and current >= 0 else len(items)
-    )
-    items[position:position] = list(playables)
-    queue["playable_list"] = items
-    shuffle = queue.get("shuffle_optional")
-    if isinstance(shuffle, dict) and isinstance(shuffle.get("playable_indices"), list):
-        order = list(shuffle["playable_indices"])
-        shifted = [index + len(playables) if index >= position else index for index in order]
-        inserted = list(range(position, position + len(playables)))
-        if after_current and current in order:
-            insert_at = shifted.index(current) + 1
-            shifted = [*shifted[:insert_at], *inserted, *shifted[insert_at:]]
-        else:
-            shifted = [*shifted, *inserted]
-        queue["shuffle_optional"] = {"playable_indices": shifted}
-    player_state["player_queue"] = queue
-
-
 def set_repeat(player_state: dict[str, Any], mode: RepeatMode) -> None:
     """
     Publish a Music Assistant repeat mode in a player state.
@@ -373,25 +247,52 @@ def set_shuffle(
     player_state["player_queue"] = queue
 
 
-def radio_items(tracks: Sequence[Any], origin: str) -> list[dict[str, Any]]:
+def radio_session_id(queue: Mapping[str, Any]) -> str | None:
+    """
+    Extract the rotor/wave session identifier from a Ynison player queue.
+
+    :param queue: Ynison ``player_queue`` payload.
+    :return: Wave session id when present and non-empty, otherwise ``None``.
+    """
+    inner = queue.get("queue")
+    if not isinstance(inner, Mapping):
+        return None
+    wave = inner.get("wave_queue")
+    if not isinstance(wave, Mapping):
+        return None
+    options = wave.get("entity_options")
+    if not isinstance(options, Mapping):
+        return None
+    wave_entity = options.get("wave_entity_optional")
+    if not isinstance(wave_entity, Mapping):
+        return None
+    session_id = wave_entity.get("session_id")
+    return session_id if isinstance(session_id, str) and session_id else None
+
+
+def radio_items(
+    tracks: Sequence[Any], origin: str, *, batch_id: str | None = None
+) -> list[dict[str, Any]]:
     """
     Map rotor tracks to Ynison playables.
 
     :param tracks: Track objects returned by the rotor API.
     :param origin: ``from`` value of the queue the items join.
+    :param batch_id: Optional rotor batch identifier attached to ``track_info``.
     """
     items: list[dict[str, Any]] = []
     for track in tracks:
         albums = getattr(track, "albums", None)
         album_id = str(albums[0].id) if albums and albums[0].id else ""
-        items.append(
-            {
-                "playable_id": str(track.id),
-                "album_id_optional": album_id,
-                "playable_type": "TRACK",
-                "from": origin,
-                "title": track.title or "",
-                "cover_url_optional": getattr(track, "cover_uri", None) or "",
-            }
-        )
+        item: dict[str, Any] = {
+            "playable_id": str(track.id),
+            "album_id_optional": album_id,
+            "playable_type": "TRACK",
+            "from": origin,
+            "title": track.title or "",
+            "cover_url_optional": getattr(track, "cover_uri", None) or "",
+        }
+        if batch_id:
+            item["track_info"] = {"batch_id_optional": batch_id}
+        items.append(item)
     return items
