@@ -26,7 +26,6 @@ from music_assistant_models.enums import (
     ProtocolRole,
     QueueOption,
     RepeatMode,
-    SleepTimerMode,
     SortDirection,
     SortField,
 )
@@ -93,7 +92,6 @@ from music_assistant.controllers.player_queues.helpers import (
     committed_index,
     get_current_playback_speed,
     get_playback_speed,
-    get_sleep_timer_stop_position,
     handle_play_action,
     is_dynamic_source,
     is_finite_radio,
@@ -104,11 +102,11 @@ from music_assistant.controllers.player_queues.managed_pool import ManagedPool
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver
 from music_assistant.controllers.player_queues.playback_tracker import PlaybackTrackerMixin
 from music_assistant.controllers.player_queues.queue_loader import QueueLoaderMixin
+from music_assistant.controllers.player_queues.sleep_timer import QueueSleepTimerMixin
 from music_assistant.controllers.player_queues.smart_shuffle import SmartShuffle
 from music_assistant.controllers.player_queues.state import (
     PlayerQueueData,
     QueueSnapshot,
-    SleepTimerTarget,
 )
 from music_assistant.controllers.player_queues.stream_end import StreamEndMixin
 from music_assistant.controllers.player_queues.stream_feeder import StreamFeederMixin
@@ -283,7 +281,7 @@ async def _resolve_audio_source_request(
 
 
 class PlayerQueuesController(
-    QueueLoaderMixin, PlaybackTrackerMixin, StreamFeederMixin, StreamEndMixin
+    QueueLoaderMixin, PlaybackTrackerMixin, StreamFeederMixin, StreamEndMixin, QueueSleepTimerMixin
 ):
     """
     Controller holding all logic to enqueue music for players.
@@ -293,6 +291,7 @@ class PlayerQueuesController(
     - playback_tracker.py: following what the player plays, up to the end of the queue
     - stream_feeder.py: handing the next item to the player and preparing its audio
     - stream_end.py: the end or loss of a queue's stream, as the streams controller reports it
+    - sleep_timer.py: stopping the queue at the end of the item or chapter a sleep timer waits for
     The class itself keeps the per-queue records, the stateful helper services, the commands, and
     the callbacks of the streams controller (a queue's audio and stream slots).
     """
@@ -773,46 +772,6 @@ class PlayerQueuesController(
             # immediately instead of after the player's audio buffer drains
             with self.mass.players.without_member_power_on():
                 await self.resume(queue_id)
-
-    def set_sleep_timer_target(self, queue_id: str, mode: SleepTimerMode) -> float | None:
-        """
-        Stop the queue at the end of the item or chapter it plays now.
-
-        Returns the estimated unix (utc) timestamp of the stop, None while paused.
-
-        :param queue_id: The queue to stop.
-        :param mode: END_OF_ITEM or END_OF_CHAPTER.
-        """
-        queue = self.get(queue_id)
-        if (
-            queue is None
-            or not queue.active
-            or queue.ended
-            or queue.current_item is None
-            or queue.state not in (PlaybackState.PLAYING, PlaybackState.PAUSED)
-        ):
-            msg = f"Sleep timer mode {mode} needs an item playing from the player's queue"
-            raise InvalidDataError(msg)
-        stop_position = get_sleep_timer_stop_position(
-            mode, queue.current_item, self._item_position(queue)
-        )
-        if stop_position is None:
-            msg = f"Sleep timer mode {mode} needs an item with a known duration"
-            raise InvalidDataError(msg)
-        self._queue_data[queue_id].sleep_timer_target = SleepTimerTarget(
-            mode, queue.current_item.queue_item_id, stop_position
-        )
-        self.release_unneeded_audio(queue_id)
-        return self._update_player_sleep_timer(queue)
-
-    def drop_sleep_timer_target(self, queue_id: str) -> None:
-        """
-        Forget the point a sleep timer stops the queue at, so it advances on its own again.
-
-        :param queue_id: The queue whose sleep timer target to drop.
-        """
-        if self._forget_sleep_timer_target(queue_id):
-            self.update_next_item_on_player(queue_id)
 
     # Two timebases are used in this controller when variable playback speed is in
     # effect (atempo applied server-side):
@@ -3426,93 +3385,6 @@ class PlayerQueuesController(
             prev_state["last_playing_elapsed_time"] = position
         self._repin_sleep_timer(queue.queue_id)
         await protocol.seek(position - int(current_item.streamdetails.seek_position))
-
-    def _sleep_timer_expires_at(self, queue: PlayerQueue) -> float | None:
-        """Estimate when the sleep timer stops the queue, None while it does not play."""
-        target = self._queue_data[queue.queue_id].sleep_timer_target
-        if (
-            target is None
-            or queue.state != PlaybackState.PLAYING
-            or queue.current_item is None
-            or queue.current_item.queue_item_id != target.queue_item_id
-        ):
-            return None
-        remaining = (target.stop_position - self._item_position(queue)) / queue.playback_speed
-        return time.time() + max(0.0, remaining)
-
-    def _repin_sleep_timer(self, queue_id: str) -> None:
-        """Move the point a sleep timer stops at to the end of the item or chapter now playing."""
-        queue_data = self._queue_data[queue_id]
-        queue = queue_data.queue
-        target = queue_data.sleep_timer_target
-        if target is None:
-            return
-        if (
-            queue.current_item is None
-            or (
-                stop_position := get_sleep_timer_stop_position(
-                    target.mode, queue.current_item, queue.corrected_elapsed_time
-                )
-            )
-            is None
-        ):
-            # what plays now has no end to stop at
-            self._clear_sleep_timer(queue_id)
-            return
-        queue_data.sleep_timer_target = SleepTimerTarget(
-            target.mode, queue.current_item.queue_item_id, stop_position
-        )
-        self.release_unneeded_audio(queue_id)
-        self._update_player_sleep_timer(queue)
-
-    def _update_player_sleep_timer(self, queue: PlayerQueue) -> float | None:
-        """Show the queue's sleep timer target on its player, returns the estimated stop."""
-        target = self._queue_data[queue.queue_id].sleep_timer_target
-        if target is None:
-            return None
-        mode = target.mode
-        item = self.get_item(queue.queue_id, target.queue_item_id)
-        if mode == SleepTimerMode.END_OF_CHAPTER and not (
-            item and item.media_item and item.media_item.metadata.chapters
-        ):
-            # an item without chapters stops at its end; the target keeps the chapter mode for
-            # the next item it moves to
-            mode = SleepTimerMode.END_OF_ITEM
-        expires_at = self._sleep_timer_expires_at(queue)
-        self.mass.players.update_sleep_timer(queue.queue_id, mode, expires_at)
-        return expires_at
-
-    def _forget_sleep_timer_target(self, queue_id: str) -> bool:
-        """Drop the sleep timer target and give the queue its next item back, False if none."""
-        queue_data = self._queue_data.get(queue_id)
-        if queue_data is None or queue_data.sleep_timer_target is None:
-            return False
-        queue_data.sleep_timer_target = None
-        queue = queue_data.queue
-        if queue.current_index is not None:
-            queue.next_item = self.get_next_item(queue_id, queue.current_index)
-        return True
-
-    def _clear_sleep_timer(self, queue_id: str) -> None:
-        """Clear a sleep timer that stops at a point in the queue, on the queue and its player."""
-        if not self._forget_sleep_timer_target(queue_id):
-            return
-        # the player itself, not its sync leader: the queue's player is the one with the timer
-        if (player := self.mass.players.get_player(queue_id)) is not None:
-            self.mass.players.reset_sleep_timer(player)
-
-    def _stop_for_sleep_timer(self, queue_id: str) -> None:
-        """Stop the queue at the point its sleep timer waited for."""
-        # cleared first: with its next item back, the stop reads as a stop and not as the end
-        # of the queue, which would settle or resume it
-        target = self._queue_data[queue_id].sleep_timer_target
-        self._clear_sleep_timer(queue_id)
-        # on the last item there is no next item to give back, so the end of queue check
-        # must know this stop ends playback
-        self._queue_data[queue_id].sleep_timer_stopped_target = target
-        # with its next item back, a flow stream that ran out must not resume the queue
-        self.mass.cancel_task(f"queue_buffer_completed_{queue_id}")
-        self.mass.create_task(self._handle_stop(queue_id))
 
     def _clear(self, queue_id: str, skip_stop: bool = False) -> None:
         """Drop the queue's items and playback position, leaving user settings untouched."""
