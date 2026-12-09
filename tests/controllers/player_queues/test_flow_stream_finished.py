@@ -230,7 +230,7 @@ async def test_queue_resumes_items_added_while_a_long_buffer_plays_out() -> None
     PlayerQueuesController.queue_buffer_completed(
         cast("PlayerQueuesController", fake), "q", queue_exhausted=True
     )
-    with patch("music_assistant.controllers.player_queues.controller.asyncio.sleep", _sleep):
+    with patch("music_assistant.controllers.player_queues.stream_end.asyncio.sleep", _sleep):
         await scheduled[0]
 
     fake.play_index.assert_awaited_once_with("q", 1)
