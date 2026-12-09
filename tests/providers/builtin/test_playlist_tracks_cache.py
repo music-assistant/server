@@ -54,7 +54,7 @@ def _entry(*instance_ids: str) -> PlaylistItem:
 
 @pytest.mark.parametrize(
     ("instance_ids", "expiration"),
-    [((SHARE_ID,), 300), ((LOCAL_ID, SHARE_ID), 300), ((LOCAL_ID,), 3600 * 24)],
+    [((SHARE_ID,), 300), ((LOCAL_ID, SHARE_ID), 3600 * 24), ((LOCAL_ID,), 3600 * 24)],
     ids=["source-down", "one-of-two-sources-down", "source-up"],
 )
 async def test_entry_of_an_unloaded_file_source_stays_on_its_own_source(

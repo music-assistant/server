@@ -2016,11 +2016,9 @@ class BuiltinProvider(MusicProvider):
         resolved = await asyncio.gather(*tasks)
         result = [item for item in resolved if item is not None]
 
-        # a page built while one of its sources is down is kept briefly, so it heals once
-        # the source is back
-        all_available = all(
-            item.available and all(pm.available for pm in item.provider_mappings) for item in result
-        )
+        # a page with an entry that cannot play at all is kept briefly, so it heals once
+        # its source is back
+        all_available = all(item.available for item in result)
         await self.mass.cache.set(
             key=cache_key,
             data=result,
