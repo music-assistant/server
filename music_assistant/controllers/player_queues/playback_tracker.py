@@ -47,7 +47,6 @@ from music_assistant.controllers.player_queues.constants import (
     FLOW_STARTED_OVER_POSITION,
     PLAYED_TO_END_MARGIN,
     REFILL_DELAY,
-    SLEEP_TIMER_NATURAL_END_MARGIN,
     TRACK_BY_TRACK_ADVANCE_DELAY,
 )
 from music_assistant.controllers.player_queues.helpers import (
@@ -933,87 +932,6 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         if protocol.playback_method is PlaybackMethod.PLAYER_QUEUE:
             return protocol.end_of_item_advance_delay
         return None
-
-    def _handle_sleep_timer(
-        self, queue: PlayerQueue, prev_state: CompareState, new_state: CompareState
-    ) -> None:
-        """Stop the queue once it reaches the point its sleep timer waits for."""
-        queue_id = queue.queue_id
-        queue_data = self._queue_data[queue_id]
-        if (
-            new_state["state"] == PlaybackState.PLAYING
-            and prev_state["state"] != PlaybackState.PLAYING
-        ):
-            # playing again: a stop a sleep timer made before no longer ends the queue
-            queue_data.sleep_timer_stopped_target = None
-        target = queue_data.sleep_timer_target
-        if target is None:
-            return
-        if not queue.active:
-            # another source took the player, there is nothing left to stop
-            self._clear_sleep_timer(queue_id)
-            return
-        if new_state["state"] == PlaybackState.IDLE:
-            if prev_state["state"] != PlaybackState.PLAYING or queue_data.halted_by_command:
-                # an idle paused player (a pause timeout), or a pause made with a stop on a
-                # player that cannot pause, still stops at the target once resumed
-                self._update_player_sleep_timer(queue)
-                return
-            if (
-                prev_state["current_item_id"] == target.queue_item_id
-                and prev_state["last_playing_elapsed_time"]
-                >= target.stop_position - SLEEP_TIMER_NATURAL_END_MARGIN
-            ) or (
-                # audio that ends before its stated duration runs the flow stream out early
-                queue.flow_mode
-                and queue_data.session_id is not None
-                and queue_data.flow_queue_exhausted == queue_data.session_id
-            ):
-                # the player ran out of audio at the target: the queue feeds nothing past it
-                self._stop_for_sleep_timer(queue_id)
-            else:
-                # the player stopped on its own before the target: a plain stop keeps its place
-                self._clear_sleep_timer(queue_id)
-            return
-        current_item_id = new_state["current_item_id"]
-        if current_item_id is None or (
-            current_item_id != target.queue_item_id
-            and current_item_id == prev_state["current_item_id"]
-        ):
-            # between items, or a report that lags behind a switch: the next one names the item
-            return
-        # a player that holds its next item, or the target as its own repeat, moves on from the
-        # end of the target on its own
-        left_target = prev_state["current_item_id"] == target.queue_item_id
-        left_target_end = (
-            left_target
-            and prev_state["last_playing_elapsed_time"]
-            >= target.stop_position - SLEEP_TIMER_NATURAL_END_MARGIN
-        )
-        if current_item_id != target.queue_item_id:
-            # the item handed to the player ahead of time follows the target's real end, which
-            # can come well before its stated duration
-            if left_target_end or (
-                left_target and current_item_id == queue_data.next_item_id_enqueued
-            ):
-                self._stop_for_sleep_timer(queue_id)
-            else:
-                # a skip on the device: stop at the end of what plays now
-                self._repin_sleep_timer(queue_id)
-            return
-        # the position jumped back to the start: the player started the target over. A short
-        # target also passes the end margin during ordinary playback, which only moves forward
-        started_over = (
-            left_target_end
-            and queue.corrected_elapsed_time < SLEEP_TIMER_NATURAL_END_MARGIN
-            and queue.corrected_elapsed_time < prev_state["last_playing_elapsed_time"] - 1
-        )
-        if new_state["state"] == PlaybackState.PLAYING and (
-            queue.corrected_elapsed_time >= target.stop_position or started_over
-        ):
-            self._stop_for_sleep_timer(queue_id)
-            return
-        self._update_player_sleep_timer(queue)
 
     def _handle_playback_progress_report(  # noqa: PLR0915
         self,

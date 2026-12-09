@@ -1,12 +1,12 @@
 """
 Shared base for the Player Queues controller and its logic mixins.
 
-The controller's loading, playback-tracking, stream-feeding and stream-end logic is split across
-mixins (see queue_loader/playback_tracker/stream_feeder/stream_end). They operate on the
-controller's own per-queue records and call back into its core operations. This base declares that
-shared surface - the per-queue state, the stateful helper services and the core-operation
-signatures - so each mixin type-checks on its own while the real implementations live on
-PlayerQueuesController.
+The controller's loading, playback-tracking, stream-feeding, stream-end and sleep timer logic is
+split across mixins (see queue_loader/playback_tracker/stream_feeder/stream_end/sleep_timer). They
+operate on the controller's own per-queue records and call back into its core operations. This base
+declares that shared surface - the per-queue state, the stateful helper services and the
+core-operation signatures - so each mixin type-checks on its own while the real implementations
+live on PlayerQueuesController.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from music_assistant_models.queue_item import QueueItem
 
     from music_assistant.controllers.player_queues.autoplay import Autoplay
+    from music_assistant.controllers.player_queues.helpers import CompareState
     from music_assistant.controllers.player_queues.managed_pool import ManagedPool
     from music_assistant.controllers.player_queues.media_resolver import MediaResolver
     from music_assistant.controllers.player_queues.smart_shuffle import SmartShuffle
@@ -99,14 +100,15 @@ class _PlayerQueuesBase(CoreController):
         async def _handle_stop(
             self, queue_id: str, keep_sleep_timer: bool = False, pause: bool = False
         ) -> None: ...
-        def _clear_sleep_timer(self, queue_id: str) -> None: ...
         def _end_stream_slot_reservations(
             self, queue_id: str, unneeded_only: bool = False
         ) -> None: ...
         def _repin_sleep_timer(self, queue_id: str) -> None: ...
-        def _stop_for_sleep_timer(self, queue_id: str) -> None: ...
-        def _update_player_sleep_timer(self, queue: PlayerQueue) -> float | None: ...
+        def _handle_sleep_timer(
+            self, queue: PlayerQueue, prev_state: CompareState, new_state: CompareState
+        ) -> None: ...
         def _set_transitioning(self, queue_id: str, value: bool) -> None: ...
+        def _item_position(self, queue: PlayerQueue) -> float: ...
         def _schedule_autoplay_fill(self, queue_id: str) -> None: ...
         def _drop_pending_step(self, queue_id: str) -> None: ...
         def _show_play_action(
