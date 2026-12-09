@@ -11,13 +11,15 @@ import copy
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+
 from music_assistant.controllers.player_queues.constants import (
     CACHE_CATEGORY_PLAYER_QUEUE_ITEMS,
     CACHE_CATEGORY_PLAYER_QUEUE_STATE,
 )
 from music_assistant.controllers.player_queues.controller import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
-from tests.controllers.player_queues.saved_queue_rows import ITEMS_2_11, STATE_2_11
+from tests.controllers.player_queues.saved_queue_rows import ITEMS_2_11, STATE_CURRENT
 
 QUEUE_ID = "p1"
 
@@ -57,6 +59,28 @@ async def test_a_settings_change_writes_only_the_state() -> None:
     written = _written(cache_set)
     assert list(written) == [CACHE_CATEGORY_PLAYER_QUEUE_STATE]
     assert written[CACHE_CATEGORY_PLAYER_QUEUE_STATE]["queue"]["shuffle_enabled"] is False
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "written_value"),
+    [
+        pytest.param("play_next_item_ids", {"item_1"}, ["item_1"], id="play next picks"),
+        pytest.param("fade_ordered_until", "item_1", "item_1", id="fade order"),
+    ],
+)
+async def test_a_changed_pick_or_fade_order_writes_only_the_state(
+    key: str, value: Any, written_value: Any
+) -> None:
+    """A changed play next pick or Smart Fades batch end writes the state row with it."""
+    ctrl, cache_set = await _saved_controller()
+    setattr(ctrl._queue_data[QUEUE_ID], key, value)
+    ctrl.signal_update(QUEUE_ID)
+
+    await ctrl._save_queue_to_cache(QUEUE_ID)
+
+    written = _written(cache_set)
+    assert list(written) == [CACHE_CATEGORY_PLAYER_QUEUE_STATE]
+    assert written[CACHE_CATEGORY_PLAYER_QUEUE_STATE][key] == written_value
 
 
 async def test_an_items_change_writes_the_items_once() -> None:
@@ -103,7 +127,7 @@ async def _saved_controller() -> tuple[PlayerQueuesController, AsyncMock]:
     ctrl.mass.cache.set = AsyncMock()
     ctrl.logger = MagicMock()
     ctrl.is_smart_shuffle_active = MagicMock(return_value=False)  # type: ignore[method-assign]
-    queue_data = PlayerQueueData.from_cache(copy.deepcopy(STATE_2_11), copy.deepcopy(ITEMS_2_11))
+    queue_data = PlayerQueueData.from_cache(copy.deepcopy(STATE_CURRENT), copy.deepcopy(ITEMS_2_11))
     queue_data.items_cache_dirty = True
     ctrl._queue_data = {QUEUE_ID: queue_data}
     await ctrl._save_queue_to_cache(QUEUE_ID)
