@@ -55,6 +55,7 @@ from music_assistant.controllers.player_queues.helpers import (
     build_queue_item,
     find_dynamic_source,
     get_current_playback_speed,
+    get_playback_speed,
     is_running_low,
     origin_for,
     played_from_album,
@@ -455,11 +456,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 # stream-time within this entry, scaled to media-time using the
                 # speed of the entry we broke on (queue.current_item may still be
                 # the previous entry during a transition)
-                entry_speed = (
-                    float(queue_item.extra_attributes.get("playback_speed") or 1.0)
-                    if queue_item
-                    else 1.0
-                )
+                entry_speed = get_playback_speed(queue_item)
                 stream_pos_in_item = elapsed_time_queue_total - played_time
                 track_time = track_sec_skipped + stream_pos_in_item * entry_speed
                 break
@@ -1158,9 +1155,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                     userid=item_to_report.userid,
                     queue_id=queue.queue_id,
                     user_initiated=self._is_user_initiated_play(queue_data, media_item),
-                    playback_speed=float(
-                        item_to_report.extra_attributes.get("playback_speed") or 1.0
-                    )
+                    playback_speed=get_playback_speed(item_to_report)
                     if item_to_report.media_type in (MediaType.AUDIOBOOK, MediaType.PODCAST_EPISODE)
                     else None,
                 )

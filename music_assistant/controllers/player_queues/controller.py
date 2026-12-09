@@ -95,6 +95,7 @@ from music_assistant.controllers.player_queues.constants import (
 from music_assistant.controllers.player_queues.helpers import (
     committed_index,
     get_current_playback_speed,
+    get_playback_speed,
     get_sleep_timer_stop_position,
     handle_play_action,
     is_dynamic_source,
@@ -870,7 +871,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                 translation_owner=self.translation_owner,
                 translation_args=[queue_item.name],
             )
-        current_speed = float(queue_item.extra_attributes.get("playback_speed") or 1.0)
+        current_speed = get_playback_speed(queue_item)
         if abs(current_speed - speed) < 0.001:
             return  # no change
         # use extra_attributes of the queue item to store the playback speed

@@ -413,11 +413,16 @@ def order_albums(albums: list[Album], order: ArtistOrder) -> list[Album]:
     return random.sample(albums, len(albums))
 
 
+def get_playback_speed(queue_item: QueueItem | None) -> float:
+    """Return the playback_speed of a queue item (1.0 if unset or no item)."""
+    if queue_item is None:
+        return 1.0
+    return float(queue_item.extra_attributes.get("playback_speed") or 1.0)
+
+
 def get_current_playback_speed(queue: PlayerQueue) -> float:
     """Return the playback_speed of the queue's current item (1.0 if unset)."""
-    if queue.current_item is None:
-        return 1.0
-    return float(queue.current_item.extra_attributes.get("playback_speed") or 1.0)
+    return get_playback_speed(queue.current_item)
 
 
 def is_running_low(queue: PlayerQueue) -> bool:
