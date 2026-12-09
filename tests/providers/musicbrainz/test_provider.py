@@ -1573,14 +1573,18 @@ async def test_resolve_release_by_barcode_rejects_another_album_and_stops_after_
     assert _requested(get_data) == ["release?query", "release/rel-1", "release/rel-2"]
 
 
-async def test_resolve_release_by_barcode_of_one_album_ignores_title_and_artist() -> None:
-    """A barcode whose releases are all one album is taken however the album names itself."""
+async def test_resolve_release_by_barcode_of_one_album_needs_title_or_any_artist() -> None:
+    """A barcode whose releases are one album is taken when any credited artist is the album's."""
+    artist_credit = [_radiohead_credit(), _credit("Nigel Godrich", "artist-godrich")]
     candidates = {"count": 2, "releases": [_edition("rel-1"), _edition("rel-2", country="GB")]}
     provider, get_data = _routed_provider(
-        {"release?query": candidates, "release/rel-1": _release_lookup("rel-1")}
+        {
+            "release?query": candidates,
+            "release/rel-1": _release_lookup("rel-1", **{"artist-credit": artist_credit}),
+        }
     )
     album = _album_item(
-        name="Radiohead: In Rainbows (Live)",
+        name="Radiohead: In Rainbows",
         artist="Nigel Godrich",
         external_ids={(ExternalID.BARCODE, BARCODE)},
     )
@@ -1590,6 +1594,24 @@ async def test_resolve_release_by_barcode_of_one_album_ignores_title_and_artist(
     assert release is not None
     assert release.id == "rel-1"
     assert _requested(get_data) == ["release?query", "release/rel-1"]
+
+
+async def test_resolve_release_by_barcode_of_one_album_rejects_another_title_and_artist() -> None:
+    """A barcode whose releases are one album is still refused when neither title nor artist fit."""
+    candidates = {"count": 2, "releases": [_edition("rel-1"), _edition("rel-2", country="GB")]}
+    provider, get_data = _routed_provider(
+        {
+            "release?query": candidates,
+            "release/rel-1": _release_lookup("rel-1"),
+            "release/rel-2": _release_lookup("rel-2"),
+        }
+    )
+    album = _album_item(
+        name="OK Computer", artist="Muse", external_ids={(ExternalID.BARCODE, BARCODE)}
+    )
+
+    assert await provider.resolve_release(album) is None
+    assert _requested(get_data) == ["release?query", "release/rel-1", "release/rel-2"]
 
 
 async def test_resolve_release_tries_at_most_three_barcodes() -> None:
