@@ -22,6 +22,7 @@ from music_assistant_models.enums import (
     MediaType,
     PlaylistMatchPolicy,
     ProviderFeature,
+    ProviderType,
     SortField,
     StreamType,
 )
@@ -1954,6 +1955,14 @@ class BuiltinProvider(MusicProvider):
             cache_checksum = str(stat.st_mtime_ns)
         except OSError:
             cache_checksum = "0"
+        # entries resolve against the music sources that are up, so a source loading or
+        # going down builds the page again
+        music_sources = sorted(
+            prov.instance_id
+            for prov in self.mass.providers
+            if prov.type == ProviderType.MUSIC and prov.available
+        )
+        cache_checksum = f"{cache_checksum}|{','.join(music_sources)}"
 
         cache_key = f"playlist_tracks.{prov_playlist_id}.{page}"
         cached = await self.mass.cache.get(
@@ -2016,13 +2025,10 @@ class BuiltinProvider(MusicProvider):
         resolved = await asyncio.gather(*tasks)
         result = [item for item in resolved if item is not None]
 
-        # a page with an entry that cannot play at all is kept briefly, so it heals once
-        # its source is back
-        all_available = all(item.available for item in result)
         await self.mass.cache.set(
             key=cache_key,
             data=result,
-            expiration=3600 * 24 if all_available else 300,
+            expiration=3600 * 24,
             provider=self.instance_id,
             checksum=cache_checksum,
             category=CACHE_CATEGORY_PLAYLISTS,
