@@ -29,7 +29,6 @@ from music_assistant.providers.fully_kiosk.player import FullyKioskPlayer
 from music_assistant.providers.hass_players.player import HomeAssistantPlayer
 from music_assistant.providers.heos.player import HeosPlayer
 from music_assistant.providers.mpd.player import MPDPlayer
-from music_assistant.providers.msx_bridge.player import MSXPlayer
 from music_assistant.providers.musiccast.player import MusicCastPlayer
 from music_assistant.providers.raumfeld.player import RaumfeldPlayer
 from music_assistant.providers.roku_media_assistant.player import MediaAssistantPlayer
@@ -69,6 +68,20 @@ class _NoFlowModeProtocol(PlayerProtocol):
     def requires_flow_mode(self) -> bool:
         """Return that it needs no flow mode."""
         return False
+
+
+class _MSXProtocol(PlayerProtocol):
+    """A protocol that declares what the MSX bridge of the community catalog declares."""
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return track by track and the continuous stream."""
+        return {PlaybackMethod.TRACK_BY_TRACK, PlaybackMethod.CONTINUOUS}
+
+    @property
+    def default_playback_method(self) -> PlaybackMethod:
+        """Return track by track."""
+        return PlaybackMethod.TRACK_BY_TRACK
 
 
 def _protocol(
@@ -173,7 +186,7 @@ def _airplay(stored: Any = None) -> Any:
             PlaybackMethod.CONTINUOUS,
         ),
         (
-            _protocol(MSXPlayer, features=NO_QUEUE_FEATURES),
+            _protocol(_MSXProtocol, features=NO_QUEUE_FEATURES),
             {PlaybackMethod.TRACK_BY_TRACK, PlaybackMethod.CONTINUOUS},
             PlaybackMethod.TRACK_BY_TRACK,
         ),
@@ -278,9 +291,6 @@ _SHIPPING: list[Any] = [
         HeosPlayer, NO_QUEUE_FEATURES, {TRACK_BY_TRACK, CONTINUOUS}, CONTINUOUS, id="heos"
     ),
     pytest.param(MPDPlayer, NO_QUEUE_FEATURES, {TRACK_BY_TRACK, CONTINUOUS}, CONTINUOUS, id="mpd"),
-    pytest.param(
-        MSXPlayer, NO_QUEUE_FEATURES, {TRACK_BY_TRACK, CONTINUOUS}, TRACK_BY_TRACK, id="msx_bridge"
-    ),
     pytest.param(
         MusicCastPlayer,
         QUEUE_FEATURES,
@@ -446,7 +456,7 @@ def test_msx_bridge_plays_track_by_track_unless_the_stream_is_picked(
     stored: str | None, flow_mode: bool
 ) -> None:
     """The MSX bridge never gets its next track handed over, so that method falls back."""
-    assert _protocol(MSXPlayer, stored, NO_QUEUE_FEATURES).flow_mode is flow_mode
+    assert _protocol(_MSXProtocol, stored, NO_QUEUE_FEATURES).flow_mode is flow_mode
 
 
 # (kind of protocol, a factory of it with a stored playback method, whether it required flow
@@ -472,7 +482,7 @@ _KINDS: list[tuple[str, Any, bool, bool, bool, str]] = [
     ("raumfeld", _raumfeld, False, True, True, "raumfeld"),
     (
         "msx_bridge",
-        lambda stored: _protocol(MSXPlayer, stored, NO_QUEUE_FEATURES),
+        lambda stored: _protocol(_MSXProtocol, stored, NO_QUEUE_FEATURES),
         False,
         True,
         False,
