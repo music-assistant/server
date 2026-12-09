@@ -111,6 +111,10 @@ class AudioSourceSessions:
     - Committing a source's move between players once its stream is claimed
     - Receiving the live metadata the owning plugin pushes about the source
     - Showing what audio analysis recognised in the source while the plugin reports nothing
+
+    A provider reads the session of its source with ``get`` and reports to it with
+    ``update_metadata``, ``update_options`` and ``refresh``. The other methods are for the
+    players and streams controllers.
     """
 
     def __init__(self, mass: MusicAssistant) -> None:

@@ -831,10 +831,10 @@ An audio source ([audio_sources.py](audio_sources.py)) is a live source of a pro
 provider type can deliver them by mixing in `AudioSourceMixin`
 (`music_assistant/models/media_capabilities.py`). The session per player lives in
 `AudioSourceSessions` ([audio_source_sessions.py](audio_source_sessions.py)), reached as
-`mass.players.audio_sources`: only it reads and writes the sessions, and a provider reports what
-its source plays to it. The controller starts and ends a session as it selects and releases the
-source, and passes the transport commands for it to the provider that owns it; the queue keeps its
-items and goes inactive meanwhile.
+`mass.players.audio_sources`: it alone keeps which session is on which player, and a provider
+reports what its source plays to it. The controller starts and ends a session as it selects and
+releases the source, and passes the transport commands for it to the provider that owns it; the
+queue keeps its items and goes inactive meanwhile.
 
 #### A Fake Pause
 
