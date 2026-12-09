@@ -674,7 +674,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         seconds_played = int(prev_state["last_playing_elapsed_time"])
         # debounce this a bit to make sure we're not settling the queue by accident
         # only settle if the last track was played to near completion (within 5 seconds of end)
-        if seconds_played >= (duration or 3600) - 5:
+        if seconds_played >= (duration or 3600) - END_OF_ITEM_MARGIN:
             self.mass.create_task(
                 self._settle_or_resume_delayed(
                     queue, queue_data, prev_item, session_id, sleep_timer_stopped_target
