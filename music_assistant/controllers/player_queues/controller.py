@@ -3945,13 +3945,22 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         with self.mass.players.without_member_power_on():
             await self.play_index(queue_id, index)
 
-    async def _play_index(  # noqa: PLR0915
+    async def _play_index(
         self,
         queue_id: str,
         index: int | str,
         seek_position: int | None,
         fade_in: bool,
     ) -> None:
+        """
+        Start playback of the queue at an item, or at the first playable item after it.
+
+        :param queue_id: The id of the queue.
+        :param index: The index or the queue item id of the item to start at.
+        :param seek_position: The position in seconds to start the item at; None starts it at
+            its resume point, if it has one.
+        :param fade_in: Whether to fade in the item that was asked for.
+        """
         # cancel any pending play_index calls for this queue to prevent conflicts
         self._drop_pending_step(queue_id)
         # we set a flag to notify the update logic that we're transitioning to a new track
@@ -3973,53 +3982,11 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                     raise InvalidDataError(f"Item {index} not found in queue")
                 index = temp_index
             # At this point index is guaranteed to be int
-            queue.index_in_buffer = index
-            # a new load owns nothing yet, so what the old one fetched says nothing about it
-            queue_data.last_served_item_id = None
-            queue_data.next_item_replaceable = False
-            # a player still playing (or paused on) an item will report once more on it, so that
-            # one stays served; the rest of the old load is never heard from again, and an idle
-            # player has nothing left that could be
-            prev_state = queue_data.prev_state
-            playing_item_id = (
-                prev_state["current_item_id"]
-                if prev_state is not None
-                and prev_state["state"] in (PlaybackState.PLAYING, PlaybackState.PAUSED)
-                else None
-            )
-            queue_data.served_item_ids = {
-                item_id: session_id
-                for item_id, session_id in queue_data.served_item_ids.items()
-                if item_id == playing_item_id
-            }
-            loading_item = self.get_item(queue_id, index)
-            loading_item_id = loading_item.queue_item_id if loading_item else None
-            if not seek_position and queue_data.last_counted_play == loading_item_id:
-                # started over, so its next end is another play of it
-                queue_data.last_counted_play = None
-            queue_data.flow_mode_stream_log = []
-            queue_data.flow_buffer_completed = None
-            queue_data.flow_queue_exhausted = None
-            queue_data.sleep_timer_stopped_target = None
-            queue_data.halted_by_command = False
+            self._reset_load_state(queue_id, queue_data, index, seek_position)
             target_player = self.mass.players.get_player(queue_id)
             if target_player is None:
                 raise PlayerUnavailableError(f"Player {queue_id} is not available")
-            queue_data.next_item_id_enqueued = None
-            # a boundary the outgoing session mixed ahead of playback leads into an item
-            # this start leaves behind
-            self.mass.streams.audio.clear_crossfade_handover(queue_id)
-            # always update session id when we start a new playback session
-            session_id = shortuuid.random(length=8)
-            queue_data.session_id = queue_data.started_session_id = session_id
-            self.release_unneeded_audio(queue_id)
-            # a stream slot that is kept for the queue on a provider it does not go on with
-            # from here, as after a replace, is free to everyone again
-            self._end_stream_slot_reservations(queue_id, unneeded_only=True)
-            self.mass.streams.audio_processing.start_session(
-                queue_id,
-                queue_data.session_id,
-            )
+            session_id = self._open_session(queue_id, queue_data)
             # handle resume point of audiobook(chapter) or podcast(episode)
             if seek_position is None:
                 seek_position = (
@@ -4045,100 +4012,9 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
 
             # try to load the item, retry with next item if it fails
             requested_index = index
-            attempts = 0
-            refilled = False
-            loaded_item: QueueItem | None = None
-            while attempts < _MAX_LOAD_ATTEMPTS:
-                queue_item = self.get_item(queue_id, index)
-                if not queue_item:
-                    break
-                err: MediaNotFoundError | AudioError | None = None
-                if queue_item.available:
-                    try:
-                        await self._load_item(
-                            queue_item,
-                            is_start=True,
-                            seek_position=seek_position if index == requested_index else 0,
-                            fade_in=fade_in if index == requested_index else False,
-                        )
-                        queue.current_index = index
-                        queue.current_item = queue_item
-                        # playback is under way, so the queue is no longer sitting at its end
-                        queue.ended = False
-                        # reset the elapsed clock together with the item switch (like
-                        # next/previous do), so queue updates signaled before the player
-                        # reports position don't carry the previous item's elapsed_time
-                        # or playback speed
-                        queue.elapsed_time = seek_position if index == requested_index else 0
-                        queue.elapsed_time_last_updated = time.time()
-                        # playing again ends the hold of an announcement
-                        queue_data.announcement_position = None
-                        queue.playback_speed = get_current_playback_speed(queue)
-                        self._repin_sleep_timer(queue_id)
-                        if (prev_state := queue_data.prev_state) and prev_state[
-                            "current_item_id"
-                        ] == queue_item.queue_item_id:
-                            # a seek within the item must not keep its position from before
-                            prev_state["last_playing_elapsed_time"] = int(queue.elapsed_time)
-                        loaded_item = queue_item
-                        break
-                    except (
-                        MediaNotFoundError,
-                        AudioError,
-                        ResourceTemporarilyUnavailable,
-                        RetriesExhausted,
-                    ) as load_err:
-                        if isinstance(
-                            load_err,
-                            (
-                                ProviderStreamLimitError,
-                                RadioStreamRefusedError,
-                                ResourceTemporarilyUnavailable,
-                                RetriesExhausted,
-                            ),
-                        ):
-                            # the requested item is playable, its provider is just at capacity,
-                            # asked us to back off or the radio station refused us: report that
-                            # instead of silently advancing to another item
-                            self.logger.error("%s", load_err)
-                            await self._end_failed_start(queue_data)
-                            raise
-                        err = load_err
-                        attempts += 1
-                        # Only MediaNotFoundError (item unreachable) is persistent;
-                        # keep AudioError items available so a retry can resurface
-                        # the same actionable error.
-                        if isinstance(err, MediaNotFoundError):
-                            queue_item.available = False
-                next_index = self._get_next_index(queue_id, index, allow_repeat=False)
-                if next_index is None and queue.is_dynamic and not refilled:
-                    refilled = True
-                    await self._fill_dynamic_tracks(queue_id)
-                    next_index = self._get_next_index(queue_id, index, allow_repeat=False)
-                    # the refilled items get their own budget
-                    attempts = 0
-                if next_index is None:
-                    # Surface an AudioError's own (actionable) message;
-                    # MediaNotFoundError gets the generic wording.
-                    if isinstance(err, AudioError) and str(err):
-                        msg = str(err)
-                    else:
-                        msg = f"Playback failed for {queue_item.name} - no more tracks available"
-                    self.logger.error(msg)
-                    await self._end_failed_start(queue_data)
-                    raise MediaNotFoundError(msg) from err
-                self.logger.warning(
-                    "Skipping unplayable item %s: %s",
-                    queue_item.name,
-                    err or "marked unavailable",
-                )
-                index = next_index
-                # the item being tried is the one the player is about to fetch
-                queue.index_in_buffer = index
-            if loaded_item is None:
-                await self._end_failed_start(queue_data)
-                raise MediaNotFoundError("No playable item found to start playback")
-            queue_item = loaded_item
+            index, queue_item = await self._load_start_item(
+                queue_id, queue_data, requested_index, seek_position, fade_in
+            )
             # from its start the item plays anew; a start further in is a seek or a resume of
             # the playback it was in
             if index != requested_index or not seek_position:
@@ -4176,6 +4052,184 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         finally:
             self._set_transitioning(queue_id, False)
             play_action.close()
+
+    def _reset_load_state(
+        self, queue_id: str, queue_data: PlayerQueueData, index: int, seek_position: int | None
+    ) -> None:
+        """Reset what the queue tracks of its current load, for a start at the given index."""
+        queue = queue_data.queue
+        queue.index_in_buffer = index
+        # a new load owns nothing yet, so what the old one fetched says nothing about it
+        queue_data.last_served_item_id = None
+        queue_data.next_item_replaceable = False
+        # a player still playing (or paused on) an item will report once more on it, so that
+        # one stays served; the rest of the old load is never heard from again, and an idle
+        # player has nothing left that could be
+        prev_state = queue_data.prev_state
+        playing_item_id = (
+            prev_state["current_item_id"]
+            if prev_state is not None
+            and prev_state["state"] in (PlaybackState.PLAYING, PlaybackState.PAUSED)
+            else None
+        )
+        queue_data.served_item_ids = {
+            item_id: session_id
+            for item_id, session_id in queue_data.served_item_ids.items()
+            if item_id == playing_item_id
+        }
+        loading_item = self.get_item(queue_id, index)
+        loading_item_id = loading_item.queue_item_id if loading_item else None
+        if not seek_position and queue_data.last_counted_play == loading_item_id:
+            # started over, so its next end is another play of it
+            queue_data.last_counted_play = None
+        queue_data.flow_mode_stream_log = []
+        queue_data.flow_buffer_completed = None
+        queue_data.flow_queue_exhausted = None
+        queue_data.sleep_timer_stopped_target = None
+        queue_data.halted_by_command = False
+
+    def _open_session(self, queue_id: str, queue_data: PlayerQueueData) -> str:
+        """Start a new playback session of the queue and return its id."""
+        queue_data.next_item_id_enqueued = None
+        # a boundary the outgoing session mixed ahead of playback leads into an item
+        # this start leaves behind
+        self.mass.streams.audio.clear_crossfade_handover(queue_id)
+        # always update session id when we start a new playback session
+        session_id = shortuuid.random(length=8)
+        queue_data.session_id = queue_data.started_session_id = session_id
+        self.release_unneeded_audio(queue_id)
+        # a stream slot that is kept for the queue on a provider it does not go on with
+        # from here, as after a replace, is free to everyone again
+        self._end_stream_slot_reservations(queue_id, unneeded_only=True)
+        self.mass.streams.audio_processing.start_session(
+            queue_id,
+            queue_data.session_id,
+        )
+        return session_id
+
+    async def _load_start_item(
+        self,
+        queue_id: str,
+        queue_data: PlayerQueueData,
+        requested_index: int,
+        seek_position: int,
+        fade_in: bool,
+    ) -> tuple[int, QueueItem]:
+        """Load the item to start at, or the first playable one after it; return its index and item."""
+        queue = queue_data.queue
+        index = requested_index
+        attempts = 0
+        refilled = False
+        loaded_item: QueueItem | None = None
+        while attempts < _MAX_LOAD_ATTEMPTS:
+            queue_item = self.get_item(queue_id, index)
+            if not queue_item:
+                break
+            err: MediaNotFoundError | AudioError | None = None
+            if queue_item.available:
+                try:
+                    await self._load_item(
+                        queue_item,
+                        is_start=True,
+                        seek_position=seek_position if index == requested_index else 0,
+                        fade_in=fade_in if index == requested_index else False,
+                    )
+                    self._make_start_item_current(
+                        queue_id,
+                        queue_data,
+                        index,
+                        queue_item,
+                        seek_position if index == requested_index else 0,
+                    )
+                    loaded_item = queue_item
+                    break
+                except (
+                    MediaNotFoundError,
+                    AudioError,
+                    ResourceTemporarilyUnavailable,
+                    RetriesExhausted,
+                ) as load_err:
+                    if isinstance(
+                        load_err,
+                        (
+                            ProviderStreamLimitError,
+                            RadioStreamRefusedError,
+                            ResourceTemporarilyUnavailable,
+                            RetriesExhausted,
+                        ),
+                    ):
+                        # the requested item is playable, its provider is just at capacity,
+                        # asked us to back off or the radio station refused us: report that
+                        # instead of silently advancing to another item
+                        self.logger.error("%s", load_err)
+                        await self._end_failed_start(queue_data)
+                        raise
+                    err = load_err
+                    attempts += 1
+                    # Only MediaNotFoundError (item unreachable) is persistent;
+                    # keep AudioError items available so a retry can resurface
+                    # the same actionable error.
+                    if isinstance(err, MediaNotFoundError):
+                        queue_item.available = False
+            next_index = self._get_next_index(queue_id, index, allow_repeat=False)
+            if next_index is None and queue.is_dynamic and not refilled:
+                refilled = True
+                await self._fill_dynamic_tracks(queue_id)
+                next_index = self._get_next_index(queue_id, index, allow_repeat=False)
+                # the refilled items get their own budget
+                attempts = 0
+            if next_index is None:
+                # Surface an AudioError's own (actionable) message;
+                # MediaNotFoundError gets the generic wording.
+                if isinstance(err, AudioError) and str(err):
+                    msg = str(err)
+                else:
+                    msg = f"Playback failed for {queue_item.name} - no more tracks available"
+                self.logger.error(msg)
+                await self._end_failed_start(queue_data)
+                raise MediaNotFoundError(msg) from err
+            self.logger.warning(
+                "Skipping unplayable item %s: %s",
+                queue_item.name,
+                err or "marked unavailable",
+            )
+            index = next_index
+            # the item being tried is the one the player is about to fetch
+            queue.index_in_buffer = index
+        if loaded_item is None:
+            await self._end_failed_start(queue_data)
+            raise MediaNotFoundError("No playable item found to start playback")
+        return index, loaded_item
+
+    def _make_start_item_current(
+        self,
+        queue_id: str,
+        queue_data: PlayerQueueData,
+        index: int,
+        queue_item: QueueItem,
+        elapsed_time: int,
+    ) -> None:
+        """Make the loaded start item the current item of the queue, at the given position."""
+        queue = queue_data.queue
+        queue.current_index = index
+        queue.current_item = queue_item
+        # playback is under way, so the queue is no longer sitting at its end
+        queue.ended = False
+        # reset the elapsed clock together with the item switch (like
+        # next/previous do), so queue updates signaled before the player
+        # reports position don't carry the previous item's elapsed_time
+        # or playback speed
+        queue.elapsed_time = elapsed_time
+        queue.elapsed_time_last_updated = time.time()
+        # playing again ends the hold of an announcement
+        queue_data.announcement_position = None
+        queue.playback_speed = get_current_playback_speed(queue)
+        self._repin_sleep_timer(queue_id)
+        if (prev_state := queue_data.prev_state) and prev_state[
+            "current_item_id"
+        ] == queue_item.queue_item_id:
+            # a seek within the item must not keep its position from before
+            prev_state["last_playing_elapsed_time"] = int(queue.elapsed_time)
 
     async def _only_enqueues_by_default(
         self,
