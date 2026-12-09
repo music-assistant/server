@@ -322,9 +322,9 @@ on as well (AWAY-25).
 Den's plug, which cuts its power, is off. Play switches the plug on, and Den shows as available,
 powered on and idle. Its device is back on the network within seconds, but nothing is sent to it
 until the start-up time of the player is over, counted from the moment the plug was switched on:
-30 s, or the time the user set. Then Den plays, once, through its Sonos protocol. Play media sent
-to the player does the same when its device has dropped off the network, instead of failing as
-unavailable.
+30 s, or the time the user set. Then Den plays, once, through its Sonos protocol. Play media on
+the Bathroom player of AWAY-4, whose device has dropped off the network, also switches the plug
+on, waits for the start-up time and plays, instead of failing as unavailable.
 
 - End-to-end: **possible with** a power control the lab can switch, which stops and starts the
   container of a virtual player.
@@ -1932,7 +1932,7 @@ it switches Den's plug on and waits, and Downstairs starts on all three once Den
 |---|---|---|
 | holds music in its queue, and Den's plug is switched off | a play, a resume or a play of an item of its queue, sent to the queue or to the player, or a queue that is transferred to it from Bedroom | after a transfer, Bedroom plays on until Downstairs starts |
 | plays on Kitchen and Office: Den's plug refused to switch on when it started, and works again by now | a play of other music on it, a play or a resume of its queue or a play of another item of it, or a transfer of the queue of Bedroom to it | Kitchen and Office play on until Downstairs starts again |
-| plays on Kitchen and Office as in the row above, but only reads as playing: Kitchen plays something of its own instead, or, for a sync group, Kitchen and Office play the track out, so its queue does not play | a resume of its queue | — |
+| started without Den as in the row above and still reads as playing while its queue does not play: Kitchen plays something of its own instead, or, for a sync group, Kitchen and Office play the track out | a resume of its queue | — |
 
 A power on of Downstairs when it has a power control of its own switches the plug on as well, and
 Downstairs is on once Den has started up. A sync group whose members can change let Den go when
@@ -2757,9 +2757,10 @@ and its queue are idle there and the sleep timer is ended; the queue still is id
 and play still plays the track on from 5 s. A second pause meanwhile sends the speaker nothing,
 and the pause timeout still counts from the first.
 
-- End-to-end: **yes** for the queue paused on its last track: the `elapsed_tracks_pause` check of
-  the lab on its Sendspin player; **possible with** a check of the lab that follows its Sendspin
-  player and its queue through a pause that lasts longer than the pause timeout, for the rest.
+- End-to-end: **yes** for the first seconds of a pause on the last track of its queue: the
+  `elapsed_tracks_pause` check of the lab on its Sendspin player, which resumes 5 s after the
+  pause; **possible with** a check of the lab that follows its Sendspin player and its queue
+  through a pause that lasts longer than the pause timeout, for the rest.
 - Proven by:
   - `test_paused_queue.py::test_a_pause_on_a_player_that_can_not_pause_is_not_the_end_of_its_queue`
   - `test_queue_paused_by_a_stop.py::test_a_queue_paused_with_a_stop_shows_as_paused_until_the_pause_timeout`
