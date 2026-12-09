@@ -658,7 +658,7 @@ What a command does with such a player is part of the command (`SwitchedOffActio
 | Command | What it does with a switched-off player |
 |---|---|
 | Play, resume, play media, select source | Powers it on first |
-| Stop, pause | Calls off a power on under way, and otherwise does nothing |
+| Stop, pause, pause of an audio source (`pause_audio_source`) | Calls off a power on under way, and otherwise does nothing |
 | Volume, mute, ungroup | Does nothing |
 | Power, play/pause, group, announcements | Handles it itself; an announcement to one switched-off player powers that player on |
 | Every other command | Is refused |
@@ -952,16 +952,30 @@ calls off a registration of it that still waits for the lock.
 
 ### Lock Ordering
 
-A group player locks its members from under its own lock (forming, dissolving and member changes
-all go through the leader), so **a command that needs both locks must take the group's lock
-first**.
+Three rules keep two commands from waiting for each other. Check a new lock acquisition against
+them; the cases below are where the code applies them.
+
+1. **The owner before the player.** A group player locks its members from under its own lock
+   (forming, dissolving and member changes all go through the leader), so a command that needs
+   the playback lock of a player and that of its owner (`get_playback_owner`: its sync leader, or
+   the group holding that leader or the player) must take the owner's first, and never waits for
+   the owner's lock while it holds the player's. The other order deadlocks against any concurrent
+   command on that group.
+2. **Re-entrant within one task only.** Nested acquisitions within one task are re-entrant, so
+   locking the group up front costs nothing further down the call chain. Work that a holder hands
+   to tasks of its own and waits for never waits for a lock the holder has: when a group command
+   fans out to its members in tasks of their own (a group announcement), those tasks take the
+   member's lock only, and a universal group plays a member whose lock the calling command holds
+   (a play action on that member's own queue) in the command's own task.
+3. **The group's volume before the member's.** Setting or stepping the volume of a group holds
+   the group volume lock of the group player or sync leader, and takes the volume lock of each
+   member under it (`_set_member_volume`), the sync leader's own included. A volume set or mute
+   command on a group player holds that player's volume lock and goes on as the group command,
+   which locks each member the same way. Group volume is a purpose of its own because a sync
+   leader is a member of its own group.
 
 A command that locks a member and only then reaches the group, such as a power off that detaches
-the player from its group, takes the group's lock up front. The other order deadlocks against any
-concurrent command on that group. Nested acquisitions within one task are re-entrant, so locking
-the group up front costs nothing further down the call chain. The re-entrancy is per task: when a
-group command fans out to its members in tasks of their own (a group announcement), those tasks
-take the member's lock only.
+the player from its group, takes the group's lock up front.
 
 A command that waits for a player to start up holds no lock meanwhile: a power on of a player that
 is switched off at its power control, and that of the members of a group that is started or of the
@@ -972,16 +986,21 @@ A command holds the lock of the player it works on, and of no player it only pas
 - A command that works on the player under its group uses `get_group_and_player_lock`. It takes
   the lock of the group holding the player (following the same redirect as `cmd_set_members`),
   then the player's own, and holds both from the release of the group to the command on the
-  player. A power off, an announcement that does not play in place, a source selection, a member
-  change on a player under a static group, a play media that takes the player out of its group and
-  the queue play actions use it.
+  player. A power off, the idle power off, an announcement that does not play in place, a source
+  selection, a member change on a player under a static group, a play media that takes the player
+  out of its group, the queue play actions and the resume that applies a changed DSP setting use
+  it, and so does the queue controller where it stops, resumes or moves on a queue by itself.
 - An announcement that plays in place leaves the player in its group and holds the player's lock
   alone. When the player has lost that route by the time the audio is ready, the announcement lets
   go of that lock first and then takes the group's and the player's as above.
-- A playback command that is redirected to the owner (stop, play, resume, and play media with the
-  override off) works on the owner and holds the owner's lock alone. The owner's handler locks
-  each member it works on itself; a universal group plays each member in a task of its own, which
-  takes that member's lock.
+- A playback command that is redirected to the owner (stop, play, resume, play media with the
+  override off, and the pause of an audio source, `pause_audio_source`) works on the owner and
+  holds the owner's lock alone. The owner's handler locks each member it works on itself; a
+  universal group plays each member in a task of its own, which takes that member's lock.
+- A command that works on the player alone holds the player's lock alone: a power on, enqueuing
+  the next item (also the queue's own hand-over of its next item), the end of a fake pause, the
+  stop of the queue of a player switched off from outside, and a source that its provider gives
+  up (`deselect_source`).
 - A queue transfer works on two players and uses `get_playback_locks`, which holds each of them
   the way `get_group_and_player_lock` does. It holds the source's and the target's player from
   before it reads either queue until the target plays. A queue play action on either player
@@ -1026,9 +1045,6 @@ Group changes nobody issued as a command:
   free (`get_player_lock_if_free`), then the leader's, then each member's only when it is free. It
   holds them while it adds the members. A busy group is left as it is and a busy member is left
   out; the leader's next report tries again.
-- Work that a handler hands to tasks of its own and waits for never waits for a lock its caller
-  holds: a universal group plays a member whose lock the calling command holds (a play action on
-  that member's own queue) in the command's own task.
 - A change that comes from a device itself (speakers grouped in the vendor's app) holds no lock of
   ours. A command notices the new owner at its next check; a wait for that owner's lock ends in a
   busy error at the timeout, never in running without the lock.
