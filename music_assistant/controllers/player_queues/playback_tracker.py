@@ -145,21 +145,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 if current_item and current_index is not None
                 else None
             )
-
-            # convert player's stream-time to media-time and add seek offset (non-flow only;
-            # flow mode already returns media-time from _get_flow_position above)
-            speed = get_current_playback_speed(queue)
-            if not queue.flow_mode:
-                elapsed_time *= speed
-                if (
-                    current_item
-                    and current_item.streamdetails
-                    and current_item.streamdetails.seek_position
-                ):
-                    elapsed_time += current_item.streamdetails.seek_position
-            queue.elapsed_time = elapsed_time
-            queue.elapsed_time_last_updated = time.time()
-            queue.playback_speed = speed
+            self._set_position_from_player(queue, elapsed_time)
 
         elif not queue.current_item and queue.current_index is not None:
             current_index = queue.current_index
@@ -170,6 +156,23 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 else None
             )
         return True
+
+    def _set_position_from_player(self, queue: PlayerQueue, elapsed_time: float) -> None:
+        """Set the position in the current item from the player's elapsed time (flow: media-time)."""
+        # convert player's stream-time to media-time and add seek offset (non-flow only;
+        # flow mode already returns media-time from _get_flow_position)
+        speed = get_current_playback_speed(queue)
+        if not queue.flow_mode:
+            elapsed_time *= speed
+            if (
+                (current_item := queue.current_item)
+                and current_item.streamdetails
+                and current_item.streamdetails.seek_position
+            ):
+                elapsed_time += current_item.streamdetails.seek_position
+        queue.elapsed_time = elapsed_time
+        queue.elapsed_time_last_updated = time.time()
+        queue.playback_speed = speed
 
     def _update_queue_from_player(
         self,
