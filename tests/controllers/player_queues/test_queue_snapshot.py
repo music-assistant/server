@@ -231,6 +231,20 @@ async def test_restore_puts_back_the_content_a_takeover_replaced() -> None:
     assert queue_data.prev_state is None
 
 
+async def test_restore_puts_back_the_play_next_picks() -> None:
+    """The items a play next placed are its picks again after the restore."""
+    ctrl = _controller()
+    queue_data = ctrl._queue_data[QUEUE_ID]
+    picked = queue_data.items[2].queue_item_id
+    queue_data.play_next_item_ids = {picked}
+    snapshot = ctrl.snapshot(QUEUE_ID)
+    _take_over_like_a_quiz(ctrl)
+
+    await ctrl.restore(QUEUE_ID, snapshot)
+
+    assert queue_data.play_next_item_ids == {picked}
+
+
 async def test_restore_keeps_its_position_when_the_stopped_player_reports_late() -> None:
     """A report of the replaced flow stream that lands after the restore leaves its position."""
     ctrl = _controller()

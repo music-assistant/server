@@ -2237,8 +2237,8 @@ class PlayerQueuesController(
         Return a copy of the queue's content, detached from the live queue, for `restore`.
 
         The content is the items, the position (including where the current item was in its
-        playback), shuffle, the dynamic sources, the autoplay seeds, the credited albums and the
-        user the queue plays for. The queue's settings are not part of it.
+        playback), shuffle, the dynamic sources, the autoplay seeds, the credited albums, the
+        play-next picks and the user the queue plays for. The queue's settings are not part of it.
 
         :param queue_id: The queue to copy.
         """
@@ -2292,6 +2292,7 @@ class PlayerQueuesController(
         queue_data.credited_albums = set(saved.credited_albums)
         queue_data.userid = saved.userid
         queue_data.fade_ordered_until = saved.fade_ordered_until
+        queue_data.play_next_item_ids = set(saved.play_next_item_ids)
         # the tracker's last state and flow stream describe the replaced content: left in place,
         # a late report of the stopped player is read against the restored items
         queue_data.prev_state = None
