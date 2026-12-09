@@ -1112,6 +1112,44 @@ class TestPlayAnnouncementMessage:
                 "player_1", url="http://test/clip.mp3", message="hello"
             )
 
+    @pytest.mark.parametrize("pre_announce", [None, False, True])
+    async def test_a_chime_url_that_is_not_an_http_audio_url_is_rejected(
+        self, mock_mass: MagicMock, pre_announce: bool | None
+    ) -> None:
+        """A chime url must be an http(s) audio url, whether or not pre_announce is given."""
+        announcements: dict[str, object] = {}
+        controller, _announce = self._make_player(mock_mass, announcements)
+
+        with pytest.raises(PlayerCommandFailed, match="Invalid pre-announce chime URL"):
+            await controller.play_announcement(
+                "player_1",
+                url="http://test/tts/clip.mp3",
+                pre_announce=pre_announce,
+                pre_announce_url="/config/chime.mp3",
+            )
+        mock_mass.streams.announcement_renderer.register.assert_not_called()
+
+    @pytest.mark.parametrize("chime_url", ["https://test/chime.mp3", ANNOUNCE_ALERT_FILE])
+    async def test_an_http_audio_url_or_the_builtin_chime_is_accepted(
+        self, mock_mass: MagicMock, chime_url: str
+    ) -> None:
+        """An http(s) audio url or the built-in chime plays as the chime."""
+        announcements: dict[str, object] = {}
+        controller, _announce = self._make_player(mock_mass, announcements)
+        mock_mass.config.get_player_value = MagicMock(
+            side_effect=lambda _player_id, key, default=None: (
+                True if key == CONF_ENTRY_TTS_PRE_ANNOUNCE.key else default
+            )
+        )
+
+        await controller.play_announcement(
+            "player_1", url="http://test/tts/clip.mp3", pre_announce_url=chime_url
+        )
+
+        registered = mock_mass.streams.announcement_renderer.register.call_args.args[1]
+        assert registered["pre_announce"] is True
+        assert registered["pre_announce_url"] == chime_url
+
     async def test_unknown_engine_is_rejected(self, mock_mass: MagicMock) -> None:
         """A message naming an engine that does not exist fails instead of using another."""
         announcements: dict[str, object] = {}

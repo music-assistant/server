@@ -606,6 +606,7 @@ class PlaybackMixin(_PlayerControllerBase):
         player is not currently playing anything or if the currently playing media
         can not be resolved to a media item.
         """
+        self.check_player_access(player_id)
         player = self._get_player_with_redirect(player_id)
         mass_queue = self.get_active_queue(player)
         # a favorite set from a player belongs to the user the current item plays for; a

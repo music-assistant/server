@@ -4880,6 +4880,37 @@ class TestAddCurrentlyPlayingToFavorites:
         assert acting_users == [expected]
 
     @pytest.mark.parametrize(
+        "allowed", [True, False], ids=["player-in-filter", "player-not-in-filter"]
+    )
+    async def test_player_access(self, mock_mass: MagicMock, allowed: bool) -> None:
+        """
+        Test that only a user who may use the player adds what plays on it.
+
+        :param mock_mass: The mocked MusicAssistant instance.
+        :param allowed: Whether the player is in the player filter of the user.
+        """
+        controller = _controller(mock_mass)
+        provider = MockProvider("test_provider", instance_id="test_prov", mass=mock_mass)
+        player, _ = _attach(provider, "player1", "Player 1")
+        _refresh(player)
+        queue = MagicMock(queue_id="player1")
+        queue.current_item.media_item.media_type = MediaType.TRACK
+        mock_mass.music.add_item_to_favorites = AsyncMock()
+
+        with (
+            _restricted_user(["player1" if allowed else "kitchen"]),
+            patch.object(controller, "get_active_queue", return_value=queue),
+            patch.object(players_playback, "resolve_queue_item_user", AsyncMock(return_value=None)),
+        ):
+            if allowed:
+                await controller.add_currently_playing_to_favorites("player1")
+            else:
+                with pytest.raises(InsufficientPermissions):
+                    await controller.add_currently_playing_to_favorites("player1")
+
+        assert mock_mass.music.add_item_to_favorites.await_count == (1 if allowed else 0)
+
+    @pytest.mark.parametrize(
         ("media_type", "translation_key"),
         [(None, "nothing_playing"), (MediaType.RADIO, "favorite_track_unknown")],
         ids=["nothing-playing", "radio-without-track-info"],
