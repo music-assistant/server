@@ -477,13 +477,16 @@ class TestCacheInvalidationAfterGrouping:
         _refresh(leader, member, other)
         assert "member" in other.can_group_with
         controller.trigger_player_update = MagicMock()  # type: ignore[method-assign]
+        controller._schedule_grouping_update = MagicMock()  # type: ignore[method-assign]
 
         await controller._handle_set_members(leader, player_ids_to_add=["member"])
         # the provider reports the new group
         leader.update_state()
 
         assert leader.group_members == ["leader", "member"]
-        refreshed = {c.args[0] for c in controller.trigger_player_update.call_args_list}
+        refreshed = {
+            c.args[0].player_id for c in controller._schedule_grouping_update.call_args_list
+        }
         assert {"member", "other"} <= refreshed
 
 
@@ -4146,15 +4149,16 @@ class TestOfflinePowerControl:
         controller, player, protocol, _control = self._setup(mock_mass)
         protocol._attr_available = True
         _refresh(player)
-        _attach(cast("MockProvider", protocol.provider), "peer", "Peer")
+        peer, _ = _attach(cast("MockProvider", protocol.provider), "peer", "Peer")
         controller.trigger_player_update = MagicMock()  # type: ignore[method-assign]
+        controller._schedule_grouping_update = MagicMock()  # type: ignore[method-assign]
         controller._forward_state_update = MagicMock()  # type: ignore[method-assign]
 
         protocol._attr_available = False
         player.update_state()
 
         assert player.available is True
-        controller.trigger_player_update.assert_any_call("peer", debounce_delay=2)
+        controller._schedule_grouping_update.assert_any_call(peer)
 
     def _announce_through_the_default_flow(
         self, controller: PlayerController, mock_mass: MagicMock, steps: list[str]

@@ -480,9 +480,7 @@ class StateUpdatesMixin(_PlayerControllerBase):
         for protocol in player.attached_protocols.values():
             for related in self.iter_protocols(protocol.provider.instance_id):
                 if related.player is not None and related.player is not player:
-                    self.trigger_player_update(
-                        related.player.player_id, debounce_delay=GROUPING_UPDATE_DELAY
-                    )
+                    self._schedule_grouping_update(related.player)
 
     def _dispatch_state_update_subscribers(
         self, player: Player, changed_values: dict[str, tuple[Any, Any]]
@@ -569,4 +567,17 @@ class StateUpdatesMixin(_PlayerControllerBase):
             return
 
         for player in self.iter_players(return_unavailable=True, return_disabled=False):
-            self.trigger_player_update(player.player_id, debounce_delay=GROUPING_UPDATE_DELAY)
+            self._schedule_grouping_update(player)
+
+    def _schedule_grouping_update(self, player: Player) -> None:
+        """Recalculate the state of a player once a burst of grouping changes is over."""
+        if self.mass.closing:
+            return
+        # a timer of its own, so a pending quick update of the player still runs on time;
+        # a quick update in between clears the dirty mark, hence the refresh when it runs
+        player.mark_state_dirty()
+        self.mass.call_later(
+            GROUPING_UPDATE_DELAY,
+            player.refresh_state,
+            task_id=f"player_grouping_update_{player.player_id}",
+        )
