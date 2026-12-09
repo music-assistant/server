@@ -23,6 +23,7 @@ from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 from music_assistant.constants import EXTERNAL_ID_PROVIDER
 from music_assistant.controllers.player_queues.constants import (
     PLAY_REQUEST_RESOLVE_TIMEOUT,
+    RUNNING_LOW_ITEMS,
     ArtistOrder,
 )
 from music_assistant.controllers.players.constants import SwitchedOffAction
@@ -417,6 +418,13 @@ def get_current_playback_speed(queue: PlayerQueue) -> float:
     if queue.current_item is None:
         return 1.0
     return float(queue.current_item.extra_attributes.get("playback_speed") or 1.0)
+
+
+def is_running_low(queue: PlayerQueue) -> bool:
+    """Return True when the queue has few items left from its current item onward."""
+    return (
+        queue.current_index is not None and (queue.items - queue.current_index) < RUNNING_LOW_ITEMS
+    )
 
 
 def get_sleep_timer_stop_position(

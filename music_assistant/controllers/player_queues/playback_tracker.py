@@ -46,6 +46,7 @@ from music_assistant.controllers.player_queues.constants import (
     END_OF_ITEM_MARGIN,
     FLOW_STARTED_OVER_POSITION,
     PLAYED_TO_END_MARGIN,
+    REFILL_DELAY,
     SLEEP_TIMER_NATURAL_END_MARGIN,
     TRACK_BY_TRACK_ADVANCE_DELAY,
 )
@@ -54,6 +55,7 @@ from music_assistant.controllers.player_queues.helpers import (
     build_queue_item,
     find_dynamic_source,
     get_current_playback_speed,
+    is_running_low,
     origin_for,
     played_from_album,
 )
@@ -359,18 +361,16 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         # Smart Fades ordering ahead of playback
         if "current_item_id" in changed_keys:
             self.release_unneeded_audio(queue_id)
-            running_low = (
-                queue.current_index is not None and (queue.items - queue.current_index) < 5
-            )
-            if queue.is_dynamic and running_low:
+            if queue.is_dynamic and is_running_low(queue):
                 # a dynamic queue tops up its bounded managed pool from its (dynamic + finite) sources
                 task_id = f"fill_dynamic_tracks_{queue_id}"
-                self.mass.call_later(5, self._fill_dynamic_tracks, queue_id, task_id=task_id)
-            elif queue.autoplay_enabled and running_low:
+                self.mass.call_later(
+                    REFILL_DELAY, self._fill_dynamic_tracks, queue_id, task_id=task_id
+                )
+            else:
                 # autoplay appends whatever continues the queue's last item (more music, the
                 # next podcast episode/audiobook, or nothing at all)
-                task_id = f"fill_autoplay_tracks_{queue_id}"
-                self.mass.call_later(5, self._fill_autoplay_tracks, queue_id, task_id=task_id)
+                self._schedule_autoplay_fill(queue_id)
             if queue.shuffle_enabled:
                 self._smart_shuffle.schedule_next_batch(queue)
 

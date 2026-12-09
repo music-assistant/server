@@ -88,6 +88,7 @@ from music_assistant.controllers.player_queues.constants import (
     QUEUE_CACHE_EXPIRATION,
     QUEUE_CACHE_SAVE_DELAY,
     QUEUE_SHUTDOWN_STOP_TIMEOUT,
+    REFILL_DELAY,
     SKIP_END_MARGIN,
     SOURCE_FAILURE_LIMIT,
 )
@@ -98,6 +99,7 @@ from music_assistant.controllers.player_queues.helpers import (
     handle_play_action,
     is_dynamic_source,
     is_finite_radio,
+    is_running_low,
     play_request_deadline,
 )
 from music_assistant.controllers.player_queues.managed_pool import ManagedPool
@@ -3888,14 +3890,11 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         """Schedule a near-end autoplay refill when the queue qualifies."""
         queue = self._queue_data[queue_id].queue
         # Dynamic queues manage their own refills, so this only schedules linear autoplay queues.
-        if (
-            queue.autoplay_enabled
-            and not queue.is_dynamic
-            and queue.current_index is not None
-            and (queue.items - queue.current_index) < 5
-        ):
+        if queue.autoplay_enabled and not queue.is_dynamic and is_running_low(queue):
             task_id = f"fill_autoplay_tracks_{queue_id}"
-            self.mass.call_later(5, self._fill_autoplay_tracks, queue_id, task_id=task_id)
+            self.mass.call_later(
+                REFILL_DELAY, self._fill_autoplay_tracks, queue_id, task_id=task_id
+            )
 
     def _resolve_default_toggles(self, queue_data: PlayerQueueData) -> None:
         """Set the queue's effective autoplay/crossfade from their override or the global default."""
