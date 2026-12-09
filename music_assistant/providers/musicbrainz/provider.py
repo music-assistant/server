@@ -1257,10 +1257,14 @@ class MusicbrainzProvider(MetadataProvider):
         # regional variants of one product share its barcode; the official worldwide
         # digital one is the edition the streaming services carry
         candidates.sort(key=_edition_rank)
+        # a release group holds the editions of one album, so a barcode found in only one
+        # names the album whatever its title and credits; only a barcode shared by
+        # different albums needs the title and artist to tell them apart
+        one_album = len({candidate.release_group.id for candidate in candidates}) == 1
         for candidate in candidates[:MAX_BARCODE_DETAIL_FETCHES]:
             with suppress(InvalidDataError):
                 release = await self.get_release_details(candidate.id)
-                if release_matches_album(release, album):
+                if one_album or release_matches_album(release, album):
                     return release
         return None
 
