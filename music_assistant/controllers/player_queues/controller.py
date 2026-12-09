@@ -86,7 +86,6 @@ from music_assistant.controllers.player_queues.constants import (
     QUEUE_SHUTDOWN_STOP_TIMEOUT,
     REFILL_DELAY,
     SKIP_END_MARGIN,
-    SOURCE_FAILURE_LIMIT,
 )
 from music_assistant.controllers.player_queues.helpers import (
     committed_index,
@@ -110,6 +109,7 @@ from music_assistant.controllers.player_queues.state import (
 )
 from music_assistant.controllers.player_queues.stream_end import StreamEndMixin
 from music_assistant.controllers.player_queues.stream_feeder import StreamFeederMixin
+from music_assistant.controllers.player_queues.stream_slots import StreamSlotsMixin
 from music_assistant.controllers.players.constants import SwitchedOffAction
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
@@ -119,7 +119,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 from music_assistant.helpers.uri import parse_uri
-from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
+from music_assistant.models.music_provider import ProviderStreamLimitError
 from music_assistant.models.player import Player, PlayerMedia
 
 if TYPE_CHECKING:
@@ -137,7 +137,6 @@ if TYPE_CHECKING:
     from music_assistant import MusicAssistant
     from music_assistant.constants import PlaylistPlayableItem
     from music_assistant.controllers.music.recency import RecencyWindows
-    from music_assistant.controllers.streams.audio_buffer import AudioBuffer
     from music_assistant.helpers.json import SerializableType
     from music_assistant.models.player import Player
     from music_assistant.models.player_protocol import PlayerProtocol
@@ -281,7 +280,12 @@ async def _resolve_audio_source_request(
 
 
 class PlayerQueuesController(
-    QueueLoaderMixin, PlaybackTrackerMixin, StreamFeederMixin, StreamEndMixin, QueueSleepTimerMixin
+    QueueLoaderMixin,
+    PlaybackTrackerMixin,
+    StreamFeederMixin,
+    StreamEndMixin,
+    QueueSleepTimerMixin,
+    StreamSlotsMixin,
 ):
     """
     Controller holding all logic to enqueue music for players.
@@ -292,8 +296,9 @@ class PlayerQueuesController(
     - stream_feeder.py: handing the next item to the player and preparing its audio
     - stream_end.py: the end or loss of a queue's stream, as the streams controller reports it
     - sleep_timer.py: stopping the queue at the end of the item or chapter a sleep timer waits for
+    - stream_slots.py: the audio a queue holds and the provider stream slots that come with it
     The class itself keeps the per-queue records, the stateful helper services, the commands, and
-    the callbacks of the streams controller (a queue's audio and stream slots).
+    the callbacks of the streams controller about the items it streams.
     """
 
     # removes the listener for saved player configs, set while the controller runs
@@ -2137,122 +2142,6 @@ class PlayerQueuesController(
             ):
                 queue_data.failed_source_items.clear()
 
-    def register_audio_buffer(self, queue_item: QueueItem, audio_buffer: AudioBuffer) -> None:
-        """
-        Record an audio buffer that was made for an item of a queue.
-
-        The buffer gets to know the queue it was made for, and that queue keeps it on record
-        for as long as it holds audio.
-
-        :param queue_item: The queue item the buffer was made for.
-        :param audio_buffer: The buffer, before its source starts to fill it.
-        """
-        audio_buffer.queue_id = queue_item.queue_id
-        queue_data = self._queue_data[queue_item.queue_id]
-        self._audio_buffers(queue_data).append(audio_buffer)
-
-    def wants_audio(self, queue_item: QueueItem) -> bool:
-        """
-        Return whether its queue wants audio for the given item.
-
-        It does while its playback session plays the item now or next, or a stream of that
-        session decided to play it.
-
-        :param queue_item: The queue item to check, on the queue it belongs to.
-        """
-        return self.plays_now_or_next(queue_item) or self.mass.streams.audio.item_claimed(
-            queue_item
-        )
-
-    def audio_in_scope(self, queue_item: QueueItem, audio_buffer: AudioBuffer) -> bool:
-        """
-        Return whether a buffer that nobody reads is within the scope of its item's queue.
-
-        It is while it is the buffer of its item and the queue wants audio for that item, or
-        it holds all of the audio of the item before the one the player fetches.
-
-        :param queue_item: The queue item the buffer was made for.
-        :param audio_buffer: The buffer.
-        """
-        streamdetails = queue_item.streamdetails
-        if streamdetails is None or streamdetails.buffer is not audio_buffer:
-            # another buffer took its place on the item
-            return False
-        if self.wants_audio(queue_item):
-            return True
-        return audio_buffer.eof and not audio_buffer.has_error and self._played_before(queue_item)
-
-    def release_unneeded_audio(self, queue_id: str) -> None:
-        """
-        Release the audio a queue has on record that left its scope and that nobody reads.
-
-        :param queue_id: The queue whose audio to go through.
-        """
-        if (queue_data := self._queue_data.get(queue_id)) is None:
-            return
-        for audio_buffer in self._audio_buffers(queue_data):
-            audio_buffer.release_if_unneeded()
-
-    def keeps_stream_slot(self, audio_buffer: AudioBuffer, provider_instance: str) -> bool:
-        """
-        Return whether a stream slot stays reserved for a queue when a buffer gives it back.
-
-        It does when the source of the buffer delivers at playback pace and the playback
-        session of its queue goes on with that provider: the track its player fetches or a
-        start is loading, the one after it, or one a stream of that session decided to
-        play still gets audio from there. A queue that is paused, or was told to pause or
-        to stop, keeps nothing, unless its own play action runs: that action plays its track.
-
-        :param audio_buffer: The buffer whose source gives its slot back.
-        :param provider_instance: The provider instance the slot is of.
-        """
-        queue_id = audio_buffer.queue_id
-        if not audio_buffer.is_realtime or queue_id is None:
-            return False
-        return self._goes_on_with_provider(queue_id, provider_instance, audio_buffer)
-
-    async def release_failed_item_source(self, queue_id: str, queue_item_id: str) -> None:
-        """
-        Cancel the still-filling source of an item the player gave up on.
-
-        A player that gives up on a track moves on to another one by itself, while the
-        dropped track's source keeps filling its buffer and holds the provider stream slot
-        that other track needs. Safe to call for any item: only a source that still holds
-        a capped provider slot is cancelled.
-
-        :param queue_id: The queue the item belongs to.
-        :param queue_item_id: The queue item id the player gave up on.
-        """
-        if (queue_item := self.get_item(queue_id, queue_item_id)) is None:
-            return
-        await self._abort_source_buffer(queue_item)
-
-    def report_source_failure(self, queue_item: QueueItem, session_id: str | None = None) -> None:
-        """
-        Record that the source of a queue item failed to deliver its audio.
-
-        The queue stops once SOURCE_FAILURE_LIMIT of its items in a row failed, without audio
-        of an item reaching the player in between.
-
-        :param queue_item: The queue item whose source failed.
-        :param session_id: The playback session the audio was for, or None for the one that
-            plays now. The failure of a session that no longer plays is not counted.
-        """
-        queue_data = self._queue_data.get(queue_item.queue_id)
-        if (
-            queue_data is None
-            or queue_data.session_id is None
-            or session_id not in (None, queue_data.session_id)
-        ):
-            return
-        queue_data.failed_source_items.add(queue_item.queue_item_id)
-        if len(queue_data.failed_source_items) < SOURCE_FAILURE_LIMIT:
-            return
-        self.mass.create_task(
-            self._stop_for_failed_sources(queue_item.queue_id, queue_data.session_id),
-            task_id=f"stop_for_failed_sources_{queue_item.queue_id}",
-        )
-
     # Main queue manipulation methods
 
     async def load(
@@ -3067,140 +2956,6 @@ class PlayerQueuesController(
         # would end on the device, so only the session this start opened is let go
         if queue_data.session_id is not None:
             self._end_session(queue_data, queue_data.session_id)
-
-    async def _stop_for_failed_sources(self, queue_id: str, session_id: str) -> None:
-        """
-        Stop a queue whose items got no audio, unless a command took it over meanwhile.
-
-        :param queue_id: The queue to stop.
-        :param session_id: The playback session the items failed in.
-        """
-        async with self.mass.players.get_group_and_player_lock(queue_id):
-            queue_data = self._queue_data.get(queue_id)
-            # a command that held or waited for the lock (stop, next, play) went first
-            if queue_data is None or queue_data.session_id != session_id:
-                return
-            self.logger.warning(
-                "Stopped %s: %s tracks in a row got no audio from their source",
-                queue_data.queue.display_name,
-                len(queue_data.failed_source_items),
-            )
-            await self._handle_stop(queue_id)
-
-    def _release_queue_audio(self, queue_id: str, queue_data: PlayerQueueData) -> None:
-        """
-        Release the audio buffers that are held for the items of a queue.
-
-        :param queue_id: Id of the queue.
-        :param queue_data: The data of that queue.
-        """
-        self.mass.streams.audio.clear_crossfade_handover(queue_id)
-        self.mass.streams.release_queue_streams(queue_id, None)
-        for item in queue_data.items:
-            if (streamdetails := item.streamdetails) and (buffer := streamdetails.buffer):
-                streamdetails.buffer = None
-                self.mass.create_task(buffer.clear())
-
-    def _end_stream_slot_reservations(self, queue_id: str, unneeded_only: bool = False) -> None:
-        """
-        End the reservation of a stream slot the given queue has on any music provider.
-
-        :param queue_id: The queue whose reservations to end.
-        :param unneeded_only: Leave the reservation on a provider the queue goes on with.
-        """
-        for provider in self.mass.providers:
-            if (
-                not isinstance(provider, MusicProvider)
-                or queue_id not in provider.stream_slot_reservations
-            ):
-                continue
-            if unneeded_only and self._goes_on_with_provider(queue_id, provider.instance_id):
-                continue
-            provider.end_stream_slot_reservation(queue_id)
-
-    def _goes_on_with_provider(
-        self, queue_id: str, provider_instance: str, given_up: AudioBuffer | None = None
-    ) -> bool:
-        """
-        Return whether the playback session of a queue goes on with a music provider.
-
-        :param queue_id: The queue to check.
-        :param provider_instance: The provider instance to check for.
-        :param given_up: A buffer whose source ends, which is no audio to go on with.
-        """
-        queue_data = self._queue_data.get(queue_id)
-        if queue_data is None or queue_data.session_id is None:
-            return False
-        queue = queue_data.queue
-        if not queue_data.own_play_action and (
-            queue_data.halted_by_command or queue.state == PlaybackState.PAUSED
-        ):
-            # a paused queue hands its slot over to a queue that starts, and one that was
-            # told to pause does so before its player has reported it. A queue in the middle
-            # of its own play action goes on to the track it plays, also when a pause comes in
-            return False
-        items: list[QueueItem | None] = list(self.mass.streams.audio.claimed_items(queue_id))
-        # where the queue goes on, not where its player still is: a start points the
-        # buffered position at the track it loads before it stops the source in its way
-        position = (
-            queue.index_in_buffer if queue.index_in_buffer is not None else queue.current_index
-        )
-        if position is not None:
-            items += [self.get_item(queue_id, position), self.get_next_item(queue_id, position)]
-        for item in items:
-            if item is None:
-                continue
-            if (streamdetails := item.streamdetails) is None:
-                # its source is not chosen yet: it can turn out to be this provider when the
-                # provider can stream one of the item's copies, or when its copies are not known
-                media_item = item.media_item
-                if media_item is None or any(
-                    provider.instance_id == provider_instance
-                    for _mapping, provider in self.mass.streams.audio.get_stream_candidates(
-                        media_item.provider_mappings, None
-                    )
-                ):
-                    return True
-                continue
-            if streamdetails.provider != provider_instance:
-                continue
-            buffer = streamdetails.buffer
-            # the track a source was for only counts once its buffer was taken off it
-            # (a seek, a restart); another track counts until all of its audio arrived
-            if buffer is None or (buffer is not given_up and not buffer.eof):
-                return True
-        return False
-
-    def _audio_buffers(self, queue_data: PlayerQueueData) -> list[AudioBuffer]:
-        """
-        Return the buffers on a queue's record that still hold audio.
-
-        Buffers that were cleared are dropped from the record.
-
-        :param queue_data: The data of the queue.
-        """
-        # a buffer that was cleared stays cancelled, so it is of no use any more
-        queue_data.audio_buffers = [
-            audio_buffer for audio_buffer in queue_data.audio_buffers if not audio_buffer.cancelled
-        ]
-        return queue_data.audio_buffers
-
-    def _played_before(self, queue_item: QueueItem) -> bool:
-        """
-        Return whether the item sits right before the item its queue's player fetches.
-
-        :param queue_item: The queue item to check, on the queue it belongs to.
-        """
-        queue_data = self._queue_data.get(queue_item.queue_id)
-        if queue_data is None or queue_data.session_id is None:
-            return False
-        queue = queue_data.queue
-        position = (
-            queue.index_in_buffer if queue.index_in_buffer is not None else queue.current_index
-        )
-        if position is None or not 0 < position <= len(queue_data.items):
-            return False
-        return queue_data.items[position - 1].queue_item_id == queue_item.queue_item_id
 
     def _cancel_pending_playback(self, queue_id: str) -> None:
         """Cancel the queue's pending play_index, preload, enqueue-next and prewarm work."""
