@@ -126,8 +126,6 @@ class StateUpdatesMixin(_PlayerControllerBase):
         self,
         player: Player,
         changed_values: dict[str, tuple[Any, Any]],
-        force_update: bool = False,
-        skip_forward: bool = False,
         media_position_jumped: bool = False,
     ) -> None:
         """
@@ -153,7 +151,7 @@ class StateUpdatesMixin(_PlayerControllerBase):
         # only anchor keys represents a position correction rather than a regular
         # state change.
         non_anchor_keys = changed_values.keys() - POSITION_ANCHOR_KEYS
-        if len(non_anchor_keys) == 0 and not force_update:
+        if len(non_anchor_keys) == 0:
             if not media_position_jumped:
                 # anchor adoption without a significant corrected-position change
                 return
@@ -259,8 +257,7 @@ class StateUpdatesMixin(_PlayerControllerBase):
                 EventType.PLAYER_CONFIG_UPDATED, object_id=player_id, data=player.config
             )
 
-        if not skip_forward or force_update:
-            self._forward_state_update(player, changed_values)
+        self._forward_state_update(player, changed_values)
 
         # trigger update of all players in a provider if group related fields changed
         # this ensures that calculated fields like can_group_with are updated on all players

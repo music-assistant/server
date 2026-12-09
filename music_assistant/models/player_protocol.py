@@ -35,7 +35,7 @@ from music_assistant_models.enums import (
     PlayerType,
     ProtocolRole,
 )
-from music_assistant_models.errors import ActionUnavailable, UnsupportedFeaturedException
+from music_assistant_models.errors import ActionUnavailable
 from music_assistant_models.player import (
     DeviceInfo,
     OutputProtocol,
@@ -1674,23 +1674,6 @@ class PlayerProtocol(ABC):
         self._attr_active_source = None
         self._attr_current_media = None
 
-    async def group_with(self, target_protocol_id: str) -> None:
-        """
-        Handle GROUP_WITH command on the player.
-
-        Group this player to the given syncleader/target.
-        Will only be called if the PlayerFeature.SET_MEMBERS is supported.
-
-        :param target_protocol_id: protocol id of the target player / sync leader.
-        """
-        # convenience helper method
-        # no need to implement unless your player/provider has an optimized way to execute this
-        # default implementation will simply call set_members
-        # to add the target player to the group.
-        target = self.provider.get_protocol(target_protocol_id, raise_unavailable=True)
-        assert target  # for type checking
-        await target.set_members(player_ids_to_add=[self.protocol_id])
-
     async def ungroup(self) -> None:
         """
         Handle UNGROUP command on the player.
@@ -2124,14 +2107,6 @@ class PlayerProtocol(ABC):
     def supports_feature(self, feature: PlayerFeature) -> bool:
         """Return True if this player supports the given feature."""
         return feature in self.supported_features
-
-    @final
-    def check_feature(self, feature: PlayerFeature) -> None:
-        """Check if this player supports the given feature."""
-        if not self.supports_feature(feature):
-            raise UnsupportedFeaturedException(
-                f"Player {self.display_name} does not support feature {feature.name}"
-            )
 
     def __hash__(self) -> int:
         """Return a hash of the protocol object."""
