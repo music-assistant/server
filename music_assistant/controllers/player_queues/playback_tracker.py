@@ -72,6 +72,7 @@ from music_assistant.models.player import Player
 from music_assistant.models.plugin import PluginProvider
 
 if TYPE_CHECKING:
+    from music_assistant_models.media_items import PlayableMediaItemType
     from music_assistant_models.player_queue import PlayerQueue, PlayLogEntry
     from music_assistant_models.queue_item import QueueItem
 
@@ -954,7 +955,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             return protocol.end_of_item_advance_delay
         return None
 
-    def _handle_playback_progress_report(  # noqa: PLR0915
+    def _handle_playback_progress_report(
         self,
         queue: PlayerQueue,
         prev_state: CompareState,
@@ -976,22 +977,9 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         if prev_item_id is None and cur_item_id is None:
             return
 
-        if prev_item_id is not None and prev_item_id != cur_item_id:
-            # we have a new item, so we need report the previous one
-            is_current_item = False
-            item_to_report = prev_state["current_item"]
-            seconds_played = int(prev_state["last_playing_elapsed_time"])
-        else:
-            # report on current item
-            is_current_item = True
-            item_to_report = self.get_item(queue.queue_id, cur_item_id) or new_state["current_item"]
-            if new_state["state"] == PlaybackState.PLAYING:
-                seconds_played = int(new_state["elapsed_time"])
-            else:
-                # a player may reset its position on pause/stop, never report less than it played
-                seconds_played = max(
-                    int(new_state["elapsed_time"]), int(new_state["last_playing_elapsed_time"])
-                )
+        is_current_item, item_to_report, seconds_played = self._pick_item_to_report(
+            queue, prev_state, new_state, prev_item_id, cur_item_id
+        )
 
         if not item_to_report:
             return  # guard against invalid items
@@ -1012,6 +1000,134 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             # whatever position the player reports for it
             return
 
+        duration, record_play, fully_played, percentage_played = self._judge_play(
+            queue_data,
+            item_to_report,
+            is_current_item,
+            seconds_played,
+            prev_state,
+            new_state,
+            record_play,
+        )
+
+        is_playing = is_current_item and queue.state == PlaybackState.PLAYING
+
+        if record_play and self.logger.isEnabledFor(VERBOSE_LOG_LEVEL):
+            self.logger.debug(
+                "%s %s '%s' (%s) - Fully played: %s - Progress: %s (%s/%ss)",
+                queue.display_name,
+                "is playing" if is_playing else "played",
+                item_to_report.name,
+                item_to_report.uri,
+                fully_played,
+                f"{percentage_played}%",
+                seconds_played,
+                duration,
+            )
+        # add entry to playlog - this also handles resume of podcasts/audiobooks
+        if record_play and self._should_mark_played(
+            queue.queue_id, item_to_report.queue_item_id, fully_played, is_playing
+        ):
+            self._record_play(
+                queue,
+                queue_data,
+                item_to_report,
+                media_item,
+                fully_played,
+                seconds_played,
+                is_playing,
+            )
+
+        album: Album | ItemMapping | None = getattr(media_item, "album", None)
+        artists: list[Artist | ItemMapping] = getattr(media_item, "artists", [])
+        artists_names = [a.name for a in artists]
+        report = MediaItemPlaybackProgressReport(
+            uri=media_item.uri,
+            media_type=media_item.media_type,
+            name=media_item.name,
+            version=getattr(media_item, "version", None),
+            artist=(
+                getattr(media_item, "artist_str", None) or artists_names[0]
+                if artists_names
+                else None
+            ),
+            artists=artists_names,
+            artist_mbids=[a.mbid for a in artists if a.mbid] if artists else None,
+            album=album.name if album else None,
+            album_mbid=album.mbid if album else None,
+            album_artist=(album.artist_str if isinstance(album, Album) else None),
+            album_artist_mbids=(
+                [a.mbid for a in album.artists if a.mbid] if isinstance(album, Album) else None
+            ),
+            image_url=(
+                self.mass.metadata.get_image_url(
+                    item_to_report.media_item.image, prefer_proxy=False
+                )
+                if item_to_report.media_item.image
+                else None
+            ),
+            duration=duration,
+            mbid=(getattr(media_item, "mbid", None)),
+            seconds_played=seconds_played,
+            fully_played=fully_played,
+            is_playing=is_playing,
+            userid=item_to_report.userid,
+            player_id=queue.queue_id,
+        )
+        if record_play:
+            # signal 'media item played' event for external clients (e.g. Home Assistant);
+            # scrobbler plugins receive the same report through their own hook
+            self.mass.signal_event(
+                EventType.MEDIA_ITEM_PLAYED,
+                object_id=media_item.uri,
+                data=report,
+            )
+            self._report_to_scrobblers(report)
+        state = (
+            queue.state
+            if is_current_item and queue.state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
+            else PlaybackState.IDLE
+        )
+        self._report_to_streaming_provider(item_to_report, report, state)
+
+    def _pick_item_to_report(
+        self,
+        queue: PlayerQueue,
+        prev_state: CompareState,
+        new_state: CompareState,
+        prev_item_id: str | None,
+        cur_item_id: str | None,
+    ) -> tuple[bool, QueueItem | None, int]:
+        """Return whether the report is on the current item, the item and its position."""
+        if prev_item_id is not None and prev_item_id != cur_item_id:
+            # we have a new item, so we need report the previous one
+            is_current_item = False
+            item_to_report = prev_state["current_item"]
+            seconds_played = int(prev_state["last_playing_elapsed_time"])
+        else:
+            # report on current item
+            is_current_item = True
+            item_to_report = self.get_item(queue.queue_id, cur_item_id) or new_state["current_item"]
+            if new_state["state"] == PlaybackState.PLAYING:
+                seconds_played = int(new_state["elapsed_time"])
+            else:
+                # a player may reset its position on pause/stop, never report less than it played
+                seconds_played = max(
+                    int(new_state["elapsed_time"]), int(new_state["last_playing_elapsed_time"])
+                )
+        return is_current_item, item_to_report, seconds_played
+
+    def _judge_play(
+        self,
+        queue_data: PlayerQueueData,
+        item_to_report: QueueItem,
+        is_current_item: bool,
+        seconds_played: int,
+        prev_state: CompareState,
+        new_state: CompareState,
+        record_play: bool,
+    ) -> tuple[float, bool, bool, int]:
+        """Return the length, record play, fully played and percentage played for the item."""
         # a preloaded item is only probed once it actually streams
         self._apply_probed_duration(item_to_report)
 
@@ -1066,102 +1182,44 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             fully_played = percentage_played >= 90
         else:
             fully_played = seconds_played >= duration - 10
+        return duration, record_play, fully_played, percentage_played
 
-        is_playing = is_current_item and queue.state == PlaybackState.PLAYING
-
-        if record_play and self.logger.isEnabledFor(VERBOSE_LOG_LEVEL):
-            self.logger.debug(
-                "%s %s '%s' (%s) - Fully played: %s - Progress: %s (%s/%ss)",
-                queue.display_name,
-                "is playing" if is_playing else "played",
-                item_to_report.name,
-                item_to_report.uri,
-                fully_played,
-                f"{percentage_played}%",
-                seconds_played,
-                duration,
+    def _record_play(
+        self,
+        queue: PlayerQueue,
+        queue_data: PlayerQueueData,
+        item_to_report: QueueItem,
+        media_item: PlayableMediaItemType,
+        fully_played: bool,
+        seconds_played: int,
+        is_playing: bool,
+    ) -> None:
+        """Add the play to the playlog, keep a book or episode resume point, credit its album."""
+        self.mass.create_task(
+            self.mass.music.mark_item_played(
+                media_item,
+                fully_played=fully_played,
+                seconds_played=seconds_played,
+                is_playing=is_playing,
+                userid=item_to_report.userid,
+                queue_id=queue.queue_id,
+                user_initiated=self._is_user_initiated_play(queue_data, media_item),
+                playback_speed=get_playback_speed(item_to_report)
+                if item_to_report.media_type in (MediaType.AUDIOBOOK, MediaType.PODCAST_EPISODE)
+                else None,
             )
-        # add entry to playlog - this also handles resume of podcasts/audiobooks
-        if record_play and self._should_mark_played(
-            queue.queue_id, item_to_report.queue_item_id, fully_played, is_playing
-        ):
-            self.mass.create_task(
-                self.mass.music.mark_item_played(
-                    media_item,
-                    fully_played=fully_played,
-                    seconds_played=seconds_played,
-                    is_playing=is_playing,
-                    userid=item_to_report.userid,
-                    queue_id=queue.queue_id,
-                    user_initiated=self._is_user_initiated_play(queue_data, media_item),
-                    playback_speed=get_playback_speed(item_to_report)
-                    if item_to_report.media_type in (MediaType.AUDIOBOOK, MediaType.PODCAST_EPISODE)
-                    else None,
-                )
-            )
-            if not is_playing and isinstance(media_item, Audiobook | PodcastEpisode):
-                # a later pass over the queue resumes from this, not from the enqueue-time bookmark
-                media_item.fully_played = fully_played
-                media_item.resume_position_ms = 0 if fully_played else seconds_played * 1000
-            if fully_played and not is_playing:
-                if credit_album := self._claim_album_credit(queue_data, item_to_report):
-                    self.mass.create_task(
-                        self._mark_album_played(
-                            credit_album, media_item, queue_data, item_to_report.userid
-                        )
+        )
+        if not is_playing and isinstance(media_item, Audiobook | PodcastEpisode):
+            # a later pass over the queue resumes from this, not from the enqueue-time bookmark
+            media_item.fully_played = fully_played
+            media_item.resume_position_ms = 0 if fully_played else seconds_played * 1000
+        if fully_played and not is_playing:
+            if credit_album := self._claim_album_credit(queue_data, item_to_report):
+                self.mass.create_task(
+                    self._mark_album_played(
+                        credit_album, media_item, queue_data, item_to_report.userid
                     )
-
-        album: Album | ItemMapping | None = getattr(media_item, "album", None)
-        artists: list[Artist | ItemMapping] = getattr(media_item, "artists", [])
-        artists_names = [a.name for a in artists]
-        report = MediaItemPlaybackProgressReport(
-            uri=media_item.uri,
-            media_type=media_item.media_type,
-            name=media_item.name,
-            version=getattr(media_item, "version", None),
-            artist=(
-                getattr(media_item, "artist_str", None) or artists_names[0]
-                if artists_names
-                else None
-            ),
-            artists=artists_names,
-            artist_mbids=[a.mbid for a in artists if a.mbid] if artists else None,
-            album=album.name if album else None,
-            album_mbid=album.mbid if album else None,
-            album_artist=(album.artist_str if isinstance(album, Album) else None),
-            album_artist_mbids=(
-                [a.mbid for a in album.artists if a.mbid] if isinstance(album, Album) else None
-            ),
-            image_url=(
-                self.mass.metadata.get_image_url(
-                    item_to_report.media_item.image, prefer_proxy=False
                 )
-                if item_to_report.media_item.image
-                else None
-            ),
-            duration=duration,
-            mbid=(getattr(media_item, "mbid", None)),
-            seconds_played=seconds_played,
-            fully_played=fully_played,
-            is_playing=is_playing,
-            userid=item_to_report.userid,
-            player_id=queue.queue_id,
-        )
-        if record_play:
-            # signal 'media item played' event for external clients (e.g. Home Assistant);
-            # scrobbler plugins receive the same report through their own hook
-            self.mass.signal_event(
-                EventType.MEDIA_ITEM_PLAYED,
-                object_id=media_item.uri,
-                data=report,
-            )
-            self._report_to_scrobblers(report)
-        state = (
-            queue.state
-            if is_current_item and queue.state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
-            else PlaybackState.IDLE
-        )
-        self._report_to_streaming_provider(item_to_report, report, state)
 
     def _report_to_scrobblers(self, report: MediaItemPlaybackProgressReport) -> None:
         """Hand a playback progress report to every loaded scrobbler plugin."""
