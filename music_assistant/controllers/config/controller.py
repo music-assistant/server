@@ -19,6 +19,7 @@ from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.constants import (
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED,
+    CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED,
     CONF_ENCRYPTION_KEY,
     CONF_ENCRYPTION_KEY_MIGRATED,
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
@@ -345,6 +346,8 @@ class ConfigController(
         self._data[CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED] = True
         # and one Sendspin output per player, with what a Cast bridge leaves off marked
         self._data[CONF_SENDSPIN_ONE_OUTPUT_MIGRATED] = True
+        # and the static delays of its Cast speakers for the current Sendspin Cast receiver
+        self._data[CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED] = True
         # and only sets Smart Fades up automatically on its recommended hardware
         self._data[CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED] = True
         # and has no Local files albums built by an earlier album artist rule

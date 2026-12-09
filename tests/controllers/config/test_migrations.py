@@ -14,6 +14,7 @@ from music_assistant.constants import (
     CONF_AI_DEFAULT_ENGINES_MIGRATED,
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED,
     CONF_APPLE_MUSIC_SYNC_SCHEDULE_MIGRATED,
+    CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED,
     CONF_EMBY_ALBUM_ARTISTS_HEAL_MIGRATED,
     CONF_EMBY_ALBUM_ARTISTS_HEAL_PENDING,
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
@@ -34,6 +35,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_artist_catalogue_selection,
     _migrate_bluesound_http_profile,
     _migrate_bose_soundtouch_presets,
+    _migrate_cast_sendspin_static_delays,
     _migrate_drop_click_actions,
     _migrate_drop_derived_protocol_output_channels,
     _migrate_drop_fixed_content_length,
@@ -2314,6 +2316,81 @@ async def test_migrate_negates_the_airplay_sync_adjust_of_a_config_from_before_t
     assert protocols["ap_sonos"]["values"]["sync_adjust"] == -40
     assert protocols["sq_amp"]["values"]["sync_adjust"] == 30
     assert not [record for record in data["players"].values() if "sync_adjust" in record["values"]]
+    stored = deepcopy(data)
+    assert await migrate(data) is False
+    assert data == stored
+
+
+def _sendspin_output(carrier_id: str, **values: Any) -> dict[str, Any]:
+    """Return a stored Sendspin output that rides on the given protocol."""
+    return {"provider": "sendspin", "values": {"underlying_player_id": carrier_id, **values}}
+
+
+def test_migrate_cast_sendspin_static_delays_lowers_cast_delays_once() -> None:
+    """Every stored delay of a Sendspin output for a Cast protocol drops by 200, not below 0."""
+    data: dict[str, Any] = {
+        "player_protocols": {
+            "cast_a": {"provider": "chromecast--x1", "values": {}},
+            "cast_b": {"provider": "chromecast--x1", "values": {}},
+            "ap_a": {"provider": "airplay--x1", "values": {}},
+            "spb_cast": _sendspin_output(
+                "cast_a", sendspin_static_delay=350, sendspin_bridge_static_delays={"ap_a": 80}
+            ),
+            "spb_low": _sendspin_output("cast_b", sendspin_static_delay=150),
+            "spb_ap": _sendspin_output(
+                "ap_a", sendspin_static_delay=120, sendspin_bridge_static_delays={"cast_a": 330}
+            ),
+            "spb_zero": _sendspin_output("cast_a", sendspin_static_delay=0),
+            "spb_text": _sendspin_output("cast_a", sendspin_static_delay="350"),
+            "spb_gone": _sendspin_output("removed_cast", sendspin_static_delay=350),
+            "web_player": {"provider": "sendspin", "values": {"sendspin_static_delay": 190}},
+        },
+    }
+    expected = deepcopy(data)
+    protocols = expected["player_protocols"]
+    protocols["spb_cast"]["values"]["sendspin_static_delay"] = 150
+    protocols["spb_low"]["values"]["sendspin_static_delay"] = 0
+    protocols["spb_ap"]["values"]["sendspin_bridge_static_delays"]["cast_a"] = 130
+    expected[CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED] = True
+
+    assert _migrate_cast_sendspin_static_delays(data) is True
+    assert data == expected
+
+    # the marker makes a second run a no-op
+    assert _migrate_cast_sendspin_static_delays(data) is False
+    assert data == expected
+
+
+def test_migrate_cast_sendspin_static_delays_claims_the_marker_without_cast() -> None:
+    """A config without Cast is marked too, so a Cast delay stored later is kept."""
+    data: dict[str, Any] = {"players": "broken", "player_protocols": None}
+
+    assert _migrate_cast_sendspin_static_delays(data) is True
+    assert data[CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED] is True
+
+
+async def test_migrate_lowers_the_cast_sendspin_delay_of_a_config_from_before_the_split() -> None:
+    """A config from before the split gets the delay of its Cast bridge lowered once."""
+    cast_id = "4303fe8a-25f5-61cc-44ce-8f8087a26204"
+    data: dict[str, Any] = {
+        "players": {
+            cast_id: {"provider": "chromecast--x1", "player_type": "player", "values": {}},
+            "spb_388b590ab143": {
+                "provider": "sendspin",
+                "player_type": "protocol",
+                "values": {
+                    "protocol_parent_id": cast_id,
+                    "underlying_player_id": cast_id,
+                    "sendspin_static_delay": 335,
+                },
+            },
+        }
+    }
+
+    assert await migrate(data) is True
+
+    output = data["player_protocols"]["spb_388b590ab143"]
+    assert output["values"]["sendspin_static_delay"] == 135
     stored = deepcopy(data)
     assert await migrate(data) is False
     assert data == stored
