@@ -1865,18 +1865,8 @@ class Player:
             return None
         return conf
 
-    def _resolve_control(self, feature: PlayerFeature, conf_key: str) -> str:
-        """
-        Resolve the control a volume or mute command goes to right now.
-
-        Without a selection in the config that is the native protocol while it can be
-        reached, else the active output, else any available protocol with the feature.
-        With "follow protocol" selected, the active output comes first while it plays or is
-        paused.
-
-        :param feature: The feature the control has to support.
-        :param conf_key: Config key holding the control selection.
-        """
+    def _configured_control(self, feature: PlayerFeature, conf_key: str) -> str | None:
+        """Return the control the stored selection decides on, or None when it leaves it open."""
         conf = self._stored_control_conf(conf_key, feature)
         if conf and conf in (PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_FAKE, PLAYER_CONTROL_NONE):
             # the control type is explicitly set in the config, use that
@@ -1892,6 +1882,22 @@ class Player:
             # without a selection the own protocol keeps the control, also while another
             # output renders
             return PLAYER_CONTROL_NATIVE
+        return None
+
+    def _resolve_control(self, feature: PlayerFeature, conf_key: str) -> str:
+        """
+        Resolve the control a volume or mute command goes to right now.
+
+        Without a selection in the config that is the native protocol while it can be
+        reached, else the active output, else any available protocol with the feature.
+        With "follow protocol" selected, the active output comes first while it plays or is
+        paused.
+
+        :param feature: The feature the control has to support.
+        :param conf_key: Config key holding the control selection.
+        """
+        if (control := self._configured_control(feature, conf_key)) is not None:
+            return control
         # handle auto-select logic if not explicitly set in config
         active_protocol = self._active_output_protocol
         if (
@@ -1952,20 +1958,10 @@ class Player:
         self, feature: PlayerFeature, conf_key: str, output_protocol_id: str
     ) -> str:
         """Resolve the control owning the given feature for one specific output."""
-        conf = self._stored_control_conf(conf_key, feature)
-        if conf and conf in (PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_FAKE, PLAYER_CONTROL_NONE):
-            return str(conf)
-        if conf and conf not in (PLAYER_CONTROL_PROTOCOL, "auto"):
-            # An explicitly configured control is a statement about the device as a whole,
-            # so it stays in charge no matter which of its interfaces renders the audio.
-            if (protocol := self._commandable_protocol(str(conf))) and protocol.available:
-                return protocol.protocol_id
-            if _control := self.mass.players.get_player_control(str(conf)):
-                return _control.id
-        if not conf and self._own_controls(feature):
-            # without a selection the own protocol keeps the control, also while another
-            # output renders
-            return PLAYER_CONTROL_NATIVE
+        # An explicitly configured control is a statement about the device as a whole,
+        # so it stays in charge no matter which of its interfaces renders the audio.
+        if (control := self._configured_control(feature, conf_key)) is not None:
+            return control
         # Availability is not checked - the named output is the one about to render.
         if (
             output_protocol_id != "native"
