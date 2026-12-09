@@ -2280,8 +2280,10 @@ __all__ = [
     "AnnouncementFeature",
     "Delivery",
     "DeviceInfo",
+    "NativeAnnouncementUnavailable",
     "PlayableFormat",
     "PlayerMedia",
     "PlayerProtocol",
     "PlayerSource",
+    "playable_formats_for",
 ]

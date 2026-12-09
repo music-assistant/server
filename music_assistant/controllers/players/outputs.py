@@ -16,12 +16,11 @@ from music_assistant_models.enums import PlaybackState, PlayerFeature
 from music_assistant_models.errors import PlayerCommandFailed, PlayerUnavailableError
 
 from music_assistant.constants import CONF_PREFERRED_OUTPUT_PROTOCOL, VERBOSE_LOG_LEVEL
-from music_assistant.controllers.players.grouping_plan import first_grouped_protocol
 from music_assistant.models.player import Player
 
 from .base import _PlayerControllerBase
 from .grouping import apply_group_change
-from .grouping_plan import ChangeKind, GroupChange
+from .grouping_plan import ChangeKind, GroupChange, first_grouped_protocol
 
 if TYPE_CHECKING:
     from music_assistant_models.player import OutputProtocol
