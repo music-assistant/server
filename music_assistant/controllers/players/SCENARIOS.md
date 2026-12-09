@@ -1922,21 +1922,30 @@ When their start-up time is over, Downstairs starts once, on all three.
   container of a virtual player, and a third player of one kind.
 - Proven by: `test_group_power_on.py::test_a_group_waits_for_its_switched_off_members_and_starts_once`
 
-### GROUP-23 · Every command that starts a group waits for its members
+### GROUP-23 · Every command that starts a group waits for its members, also while the group plays
 
-Downstairs, a sync group with a fixed member list or a universal group, holds music in its queue
-and Den's plug is switched off. A play, a resume or a play of an item of its queue, sent to the
-queue or to the player, switches the plug on and starts Downstairs on all members once Den has
-started up. So does a queue that is transferred to it from Bedroom, which plays on until then. A
-power on of Downstairs when it has a power control of its own switches the plug on as well, and
-Downstairs is on once Den has started up.
+Downstairs is a sync group with a fixed member list or a universal group. A command that starts
+it switches Den's plug on and waits, and Downstairs starts on all three once Den has started up.
+
+| Downstairs | A command that starts it | Meanwhile |
+|---|---|---|
+| holds music in its queue, and Den's plug is switched off | a play, a resume or a play of an item of its queue, sent to the queue or to the player, or a queue that is transferred to it from Bedroom | after a transfer, Bedroom plays on until Downstairs starts |
+| plays on Kitchen and Office: Den's plug refused to switch on when it started, and works again by now | a play of other music on it, a play or a resume of its queue or a play of another item of it, or a transfer of the queue of Bedroom to it | Kitchen and Office play on until Downstairs starts again |
+
+A power on of Downstairs when it has a power control of its own switches the plug on as well, and
+Downstairs is on once Den has started up. A sync group whose members can change let Den go when
+it started without it: while it plays it has no member to switch on, and Den is a member again
+once it has stopped (GROUP-24).
 
 - End-to-end: **possible with** a power control the lab can switch, which stops and starts the
-  container of a virtual player.
+  container of a virtual player; for a group that plays, a power control the lab can switch and
+  can make refuse.
 - Proven by:
   - `test_group_power_on.py::test_every_command_that_starts_a_group_waits_for_its_members`
   - `test_group_power_on.py::test_a_group_that_is_powered_on_waits_for_its_members`
   - `test_group_power_on.py::test_a_queue_that_is_transferred_to_a_group_waits_for_its_members`
+  - `test_group_power_on.py::test_a_start_of_a_group_that_plays_waits_for_its_members`
+  - `test_group_power_on.py::test_a_queue_that_is_transferred_to_a_group_that_plays_waits_for_its_members`
 
 ### GROUP-33 · A group that is played again waits for what is left of a start-up
 
@@ -1949,21 +1958,6 @@ switched on, is over. The plug is not switched a second time.
 - End-to-end: **possible with** a power control the lab can switch, which stops and starts the
   container of a virtual player.
 - Proven by: `test_group_power_on.py::test_a_new_start_after_a_stop_waits_for_what_is_left_of_the_startup`
-
-### GROUP-37 · A start of a group that plays already waits for its members too
-
-Downstairs, a sync group with a fixed member list or a universal group, plays on Kitchen and
-Office: Den's plug refused to switch on when it started, and works again by now. The user plays
-other music on Downstairs, plays or resumes its queue or plays another item of it, or transfers
-the queue of Bedroom to it: Den's plug is switched on and the command waits, while Kitchen and
-Office play on. Once Den has started up, Downstairs starts again, on all three. A sync group
-whose members can change let Den go when it started without it: while it plays it has no member
-to switch on, and Den is a member again once it has stopped (GROUP-25).
-
-- End-to-end: **possible with** a power control the lab can switch and can make refuse.
-- Proven by:
-  - `test_group_power_on.py::test_a_start_of_a_group_that_plays_waits_for_its_members`
-  - `test_group_power_on.py::test_a_queue_that_is_transferred_to_a_group_that_plays_waits_for_its_members`
 
 ### GROUP-38 · A group that only reads as playing is started on all its members
 
@@ -1998,7 +1992,7 @@ plays yet. A next and a previous return at once and show the other track, a seek
 of them holds a player meanwhile. Once Den has started up, Downstairs plays that track, or from
 that position, on all three. A second next while the first one waits moves the queue on once
 more: the plug is switched once and Downstairs starts once, with the last track. A sync group
-whose members can change has no member to switch on while it is paused (GROUP-37). Den, when it
+whose members can change has no member to switch on while it is paused (GROUP-23). Den, when it
 is in no group and switched off, refuses a next, a previous and a seek.
 
 - End-to-end: **possible with** a power control the lab can switch and can make refuse.
@@ -2034,27 +2028,21 @@ once, on all three.
   switched off long enough for its reconnect to back off.
 - Proven by: `test_power_control.py::test_a_start_tells_the_protocols_of_a_member_that_its_power_is_back`
 
-### GROUP-24 · A member that is not back after its start-up time is left out
+### GROUP-24 · A member that is not back after its start-up time, or whose power control refuses, is left out
 
-The user plays Downstairs, which switches Den's plug on, but Den's device does not come back.
-Nothing plays while Den's start-up time runs. Then it is logged once that Den is left out of
-Downstairs, and Downstairs starts on Kitchen and Office. Den, whose plug is on by then, shows as
-unavailable. With the plug switched off again, a later play of Downstairs switches it on and waits
-once more.
+Den's plug is switched off, and the user plays Downstairs. It is logged once that Den is left out
+of Downstairs, and Downstairs starts on Kitchen and Office.
+
+| What goes wrong | Downstairs starts on Kitchen and Office | Afterwards |
+|---|---|---|
+| The play switches Den's plug on, but Den's device does not come back | when Den's start-up time is over: nothing plays while it runs | Den, whose plug is on by then, shows as unavailable. With the plug switched off again, a later play of Downstairs switches it on and waits once more. |
+| Den's plug does not answer | at once | The plug works again and the user plays Downstairs once more: the plug is switched on, and Downstairs starts on all three once Den has started up. |
 
 - End-to-end: **possible with** a power control the lab can switch and a container that stays
-  stopped.
-- Proven by: `test_group_power_on.py::test_a_member_that_does_not_come_online_is_left_out`
-
-### GROUP-25 · A power control that refuses leaves the member out
-
-Den's plug is switched off and does not answer. The user plays Downstairs: it starts on Kitchen
-and Office at once, and it is logged once that Den is left out of Downstairs. The plug works
-again and the user plays Downstairs once more: the plug is switched on, and Downstairs starts on
-all three once Den has started up.
-
-- End-to-end: **possible with** a power control that refuses a command.
-- Proven by: `test_group_power_on.py::test_a_power_control_that_refuses_leaves_the_member_out`
+  stopped; for a plug that does not answer, a power control that refuses a command.
+- Proven by:
+  - `test_group_power_on.py::test_a_member_that_does_not_come_online_is_left_out`
+  - `test_group_power_on.py::test_a_power_control_that_refuses_leaves_the_member_out`
 
 ### GROUP-65 · A group none of whose members can play fails to start
 
@@ -2183,35 +2171,25 @@ is still paused, and it is stopped when the pause timeout has passed since that 
   - `test_group_power_on.py::test_a_paused_group_that_nobody_plays_is_stopped_at_the_pause_timeout`
   - `test_group_power_on.py::test_a_play_of_a_paused_group_that_is_called_off_leaves_the_pause_timeout_in_force`
 
-### GROUP-28 · A switched-off speaker that is added is waited for and added once
+### GROUP-28 · A switched-off speaker that is added is waited for and added once, unless it is not back or the addition is ended
 
 Kitchen leads Office, or the sync group or universal group Downstairs of the two plays. Den's
 plug is switched off. The user adds Den, with either command that groups players: the plug is
 switched on and the command waits, while Kitchen and Office play on and get no command for Den.
-Once Den has started up, Den is added once and plays along.
+
+| While the command waits | What happens |
+|---|---|
+| Den starts up | Once Den has started up, Den is added once and plays along. |
+| Den's device does not come back | When Den's start-up time is over it is logged once that Den is left out of Kitchen or Downstairs, which plays on. Den is not added. |
+| The user removes Den again, or stops Kitchen or Downstairs | The addition ends at once and adds nothing. When Den has started up, it gets no command and is in no group. Its plug stays on. |
 
 - End-to-end: **possible with** a power control the lab can switch, which stops and starts the
-  container of a virtual player, and a third player of one kind.
-- Proven by: `test_group_power_on.py::test_a_switched_off_speaker_that_is_added_is_waited_for_and_added_once`
-
-### GROUP-29 · A speaker that is added and is not back after its start-up time is left out
-
-As in GROUP-28, but Den's device does not come back. When Den's start-up time is over it is
-logged once that Den is left out of Kitchen or Downstairs, which plays on. Den is not added.
-
-- End-to-end: **possible with** a power control the lab can switch and a container that stays
-  stopped.
-- Proven by: `test_group_power_on.py::test_a_speaker_that_is_added_and_does_not_come_online_is_left_out`
-
-### GROUP-30 · An addition that waits for a speaker can be ended
-
-As in GROUP-28, while the command waits for Den. The user removes Den again, or stops Kitchen or
-Downstairs: the addition ends at once and adds nothing. When Den has started up, it gets no
-command and is in no group. Its plug stays on.
-
-- End-to-end: **possible with** a power control the lab can switch, which stops and starts the
-  container of a virtual player, and a third player of one kind.
-- Proven by: `test_group_power_on.py::test_an_addition_that_waits_for_a_speaker_can_be_ended`
+  container of a virtual player, and a third player of one kind; for a device that does not come
+  back, a power control the lab can switch and a container that stays stopped.
+- Proven by:
+  - `test_group_power_on.py::test_a_switched_off_speaker_that_is_added_is_waited_for_and_added_once`
+  - `test_group_power_on.py::test_a_speaker_that_is_added_and_does_not_come_online_is_left_out`
+  - `test_group_power_on.py::test_an_addition_that_waits_for_a_speaker_can_be_ended`
 
 ### GROUP-31 · A queue that plays on by itself switches no member on
 
@@ -2247,7 +2225,7 @@ previous, a seek and a skip move within what plays: Den's plug stays off, nothin
 Downstairs plays on. Neither does the server switch Den on when it restarts Downstairs for a
 changed setting of the player or of its queue, or for changed DSP settings while Downstairs plays
 something that is not of its queue. Every other start of Downstairs switches the plug on
-(GROUP-37).
+(GROUP-23).
 
 - End-to-end: **possible with** a power control the lab can switch and can make refuse.
 - Proven by:
