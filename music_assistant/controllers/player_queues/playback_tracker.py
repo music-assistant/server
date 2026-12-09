@@ -170,7 +170,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             )
         return True
 
-    def _update_queue_from_player(  # noqa: PLR0915
+    def _update_queue_from_player(
         self,
         player: Player,
     ) -> None:
@@ -206,60 +206,12 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         output_player_ids = self._get_output_player_ids(player)
 
         # basic throttle: do not send state changed events if queue did not actually change
-        prev_state: CompareState = self._queue_data[queue_id].prev_state or CompareState(
-            queue_id=queue_id,
-            state=PlaybackState.IDLE,
-            current_item_id=None,
-            next_item_id=None,
-            current_item=None,
-            elapsed_time=0,
-            last_playing_elapsed_time=0,
-            stream_title=None,
-            codec_type=None,
-            output_player_ids=None,
+        prev_state = self._previous_compare_state(queue_id)
+        last_playing_elapsed_time = _last_playing_elapsed_time(
+            queue, queue_data, prev_state, prev_flow_entry
         )
-        # update last_playing_elapsed_time only when the player is actively playing
-        # use corrected_elapsed_time which accounts for time since last update
-        # this preserves the last known elapsed time when transitioning to idle/paused
-        prev_playing_elapsed = prev_state["last_playing_elapsed_time"]
-        prev_item_id = prev_state["current_item_id"]
-        current_item_id = queue.current_item.queue_item_id if queue.current_item else None
-        if queue.state == PlaybackState.PLAYING:
-            current_elapsed = int(queue.corrected_elapsed_time)
-            if current_item_id != prev_item_id or (
-                # a repeating item starts its next pass within the same flow stream
-                queue.flow_mode and queue_data.flow_log_entry_playing is not prev_flow_entry
-            ):
-                # new track started, reset the elapsed time tracker
-                last_playing_elapsed_time = current_elapsed
-            else:
-                # same track, use the max of current and previous to handle timing issues
-                last_playing_elapsed_time = max(current_elapsed, prev_playing_elapsed)
-        elif current_item_id != prev_item_id:
-            # the item changed while not playing (e.g. a position correction into another
-            # track): the previous item's position is no resume position for this one
-            last_playing_elapsed_time = int(queue.elapsed_time)
-        else:
-            last_playing_elapsed_time = prev_playing_elapsed
-        new_state = CompareState(
-            queue_id=queue_id,
-            state=queue.state,
-            current_item_id=queue.current_item.queue_item_id if queue.current_item else None,
-            next_item_id=queue.next_item.queue_item_id if queue.next_item else None,
-            current_item=queue.current_item,
-            elapsed_time=int(queue.elapsed_time),
-            last_playing_elapsed_time=last_playing_elapsed_time,
-            stream_title=(
-                queue.current_item.streamdetails.stream_title
-                if queue.current_item and queue.current_item.streamdetails
-                else None
-            ),
-            codec_type=(
-                queue.current_item.streamdetails.audio_format.codec_type
-                if queue.current_item and queue.current_item.streamdetails
-                else None
-            ),
-            output_player_ids=sorted(output_player_ids),
+        new_state = _new_compare_state(
+            queue_id, queue, last_playing_elapsed_time, output_player_ids
         )
         changed_keys = get_changed_keys(dict(prev_state), dict(new_state))
         with suppress(KeyError):
@@ -279,59 +231,10 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         if len(changed_keys) == 0:
             return
 
-        # signal update and store state
-        send_update = True
-        if changed_keys == {"elapsed_time"}:
-            # only elapsed time changed, do not send full queue update
-            send_update = False
-            prev_time = prev_state.get("elapsed_time") or 0
-            cur_time = new_state.get("elapsed_time") or 0
-            if abs(cur_time - prev_time) > 2:
-                # send dedicated event for time updates when seeking
-                self.mass.signal_event(
-                    EventType.QUEUE_TIME_UPDATED,
-                    object_id=queue_id,
-                    data=queue.elapsed_time,
-                )
-                # also signal update to the player itself so it can update its current_media
-                self.mass.players.trigger_player_update(queue_id)
-
-        processing_update_sent = False
-        if "output_player_ids" in changed_keys:
-            processing_update_sent = self.mass.streams.audio_processing.retain_outputs(
-                queue_id,
-                output_player_ids,
-            )
-        if send_update and not processing_update_sent:
-            self.signal_update(queue_id)
-
-        # handle updating stream_metadata if needed
-        if (
-            queue.current_item
-            and (streamdetails := queue.current_item.streamdetails)
-            and streamdetails.stream_metadata_update_callback
-            and apply_heard_inband_title(streamdetails, queue.corrected_elapsed_time)
-        ):
-            # the listener reached a new song, the provider shows it now
-            streamdetails.stream_metadata_last_updated = None
-        if (
-            queue.current_item
-            and (streamdetails := queue.current_item.streamdetails)
-            and streamdetails.stream_metadata_update_callback
-            and (
-                streamdetails.stream_metadata_last_updated is None
-                or (
-                    time.time() - streamdetails.stream_metadata_last_updated
-                    >= streamdetails.stream_metadata_update_interval
-                )
-            )
-        ):
-            streamdetails.stream_metadata_last_updated = time.time()
-            self.mass.create_task(
-                streamdetails.stream_metadata_update_callback(
-                    streamdetails, int(queue.corrected_elapsed_time)
-                )
-            )
+        self._signal_queue_changes(
+            queue_id, queue, prev_state, new_state, changed_keys, output_player_ids
+        )
+        self._refresh_stream_metadata(queue)
 
         # handle sending a playback progress report
         # we do this every 30 seconds or when the state changes
@@ -360,19 +263,102 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         # refill the queue (dynamic mode or autoplay) when running low on tracks, and keep the
         # Smart Fades ordering ahead of playback
         if "current_item_id" in changed_keys:
-            self.release_unneeded_audio(queue_id)
-            if queue.is_dynamic and is_running_low(queue):
-                # a dynamic queue tops up its bounded managed pool from its (dynamic + finite) sources
-                task_id = f"fill_dynamic_tracks_{queue_id}"
-                self.mass.call_later(
-                    REFILL_DELAY, self._fill_dynamic_tracks, queue_id, task_id=task_id
+            self._refill_after_item_change(queue_id, queue)
+
+    def _previous_compare_state(self, queue_id: str) -> CompareState:
+        """Return the queue state stored at the previous update, or an idle one."""
+        return self._queue_data[queue_id].prev_state or CompareState(
+            queue_id=queue_id,
+            state=PlaybackState.IDLE,
+            current_item_id=None,
+            next_item_id=None,
+            current_item=None,
+            elapsed_time=0,
+            last_playing_elapsed_time=0,
+            stream_title=None,
+            codec_type=None,
+            output_player_ids=None,
+        )
+
+    def _signal_queue_changes(
+        self,
+        queue_id: str,
+        queue: PlayerQueue,
+        prev_state: CompareState,
+        new_state: CompareState,
+        changed_keys: set[str],
+        output_player_ids: set[str],
+    ) -> None:
+        """Tell listeners and the audio processing what changed in the queue state."""
+        # signal update and store state
+        send_update = True
+        if changed_keys == {"elapsed_time"}:
+            # only elapsed time changed, do not send full queue update
+            send_update = False
+            prev_time = prev_state.get("elapsed_time") or 0
+            cur_time = new_state.get("elapsed_time") or 0
+            if abs(cur_time - prev_time) > 2:
+                # send dedicated event for time updates when seeking
+                self.mass.signal_event(
+                    EventType.QUEUE_TIME_UPDATED,
+                    object_id=queue_id,
+                    data=queue.elapsed_time,
                 )
-            else:
-                # autoplay appends whatever continues the queue's last item (more music, the
-                # next podcast episode/audiobook, or nothing at all)
-                self._schedule_autoplay_fill(queue_id)
-            if queue.shuffle_enabled:
-                self._smart_shuffle.schedule_next_batch(queue)
+                # also signal update to the player itself so it can update its current_media
+                self.mass.players.trigger_player_update(queue_id)
+
+        processing_update_sent = False
+        if "output_player_ids" in changed_keys:
+            processing_update_sent = self.mass.streams.audio_processing.retain_outputs(
+                queue_id,
+                output_player_ids,
+            )
+        if send_update and not processing_update_sent:
+            self.signal_update(queue_id)
+
+    def _refresh_stream_metadata(self, queue: PlayerQueue) -> None:
+        """Apply a heard in-band title and ask the provider for fresh stream metadata when due."""
+        # handle updating stream_metadata if needed
+        if (
+            queue.current_item
+            and (streamdetails := queue.current_item.streamdetails)
+            and streamdetails.stream_metadata_update_callback
+            and apply_heard_inband_title(streamdetails, queue.corrected_elapsed_time)
+        ):
+            # the listener reached a new song, the provider shows it now
+            streamdetails.stream_metadata_last_updated = None
+        if (
+            queue.current_item
+            and (streamdetails := queue.current_item.streamdetails)
+            and streamdetails.stream_metadata_update_callback
+            and (
+                streamdetails.stream_metadata_last_updated is None
+                or (
+                    time.time() - streamdetails.stream_metadata_last_updated
+                    >= streamdetails.stream_metadata_update_interval
+                )
+            )
+        ):
+            streamdetails.stream_metadata_last_updated = time.time()
+            self.mass.create_task(
+                streamdetails.stream_metadata_update_callback(
+                    streamdetails, int(queue.corrected_elapsed_time)
+                )
+            )
+
+    def _refill_after_item_change(self, queue_id: str, queue: PlayerQueue) -> None:
+        """Release unneeded audio, refill a queue running low, keep its shuffle order ahead."""
+        self.release_unneeded_audio(queue_id)
+        if queue.is_dynamic and is_running_low(queue):
+            # a dynamic queue tops up its bounded managed pool from its (dynamic + finite) sources
+            task_id = f"fill_dynamic_tracks_{queue_id}"
+            self.mass.call_later(REFILL_DELAY, self._fill_dynamic_tracks, queue_id, task_id=task_id)
+        else:
+            # autoplay appends whatever continues the queue's last item (more music, the
+            # next podcast episode/audiobook, or nothing at all)
+            self._schedule_autoplay_fill(queue_id)
+        if queue.shuffle_enabled:
+            self._smart_shuffle.schedule_next_batch(queue)
 
     def _get_output_player_ids(self, player: Player) -> set[str]:
         """Return destination player IDs represented in the processing chain."""
@@ -1255,3 +1241,65 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         if not fully_played and queue_data.last_counted_play == queue_item_id:
             queue_data.last_counted_play = None
         return True
+
+
+def _last_playing_elapsed_time(
+    queue: PlayerQueue,
+    queue_data: PlayerQueueData,
+    prev_state: CompareState,
+    prev_flow_entry: PlayLogEntry | None,
+) -> int:
+    """Return the position in the current item the queue last played at."""
+    # update last_playing_elapsed_time only when the player is actively playing
+    # use corrected_elapsed_time which accounts for time since last update
+    # this preserves the last known elapsed time when transitioning to idle/paused
+    prev_playing_elapsed = prev_state["last_playing_elapsed_time"]
+    prev_item_id = prev_state["current_item_id"]
+    current_item_id = queue.current_item.queue_item_id if queue.current_item else None
+    if queue.state == PlaybackState.PLAYING:
+        current_elapsed = int(queue.corrected_elapsed_time)
+        if current_item_id != prev_item_id or (
+            # a repeating item starts its next pass within the same flow stream
+            queue.flow_mode and queue_data.flow_log_entry_playing is not prev_flow_entry
+        ):
+            # new track started, reset the elapsed time tracker
+            last_playing_elapsed_time = current_elapsed
+        else:
+            # same track, use the max of current and previous to handle timing issues
+            last_playing_elapsed_time = max(current_elapsed, prev_playing_elapsed)
+    elif current_item_id != prev_item_id:
+        # the item changed while not playing (e.g. a position correction into another
+        # track): the previous item's position is no resume position for this one
+        last_playing_elapsed_time = int(queue.elapsed_time)
+    else:
+        last_playing_elapsed_time = prev_playing_elapsed
+    return last_playing_elapsed_time
+
+
+def _new_compare_state(
+    queue_id: str,
+    queue: PlayerQueue,
+    last_playing_elapsed_time: int,
+    output_player_ids: set[str],
+) -> CompareState:
+    """Return the state of the queue to compare the next update against."""
+    return CompareState(
+        queue_id=queue_id,
+        state=queue.state,
+        current_item_id=queue.current_item.queue_item_id if queue.current_item else None,
+        next_item_id=queue.next_item.queue_item_id if queue.next_item else None,
+        current_item=queue.current_item,
+        elapsed_time=int(queue.elapsed_time),
+        last_playing_elapsed_time=last_playing_elapsed_time,
+        stream_title=(
+            queue.current_item.streamdetails.stream_title
+            if queue.current_item and queue.current_item.streamdetails
+            else None
+        ),
+        codec_type=(
+            queue.current_item.streamdetails.audio_format.codec_type
+            if queue.current_item and queue.current_item.streamdetails
+            else None
+        ),
+        output_player_ids=sorted(output_player_ids),
+    )
