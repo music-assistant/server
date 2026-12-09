@@ -592,17 +592,28 @@ members.
 
 ### Power
 
+#### The Power Control
+
 The power control of a player ([power.py](power.py)) is the one the user picked: native, a fake
 control that only keeps the state in Music Assistant (kept across restarts, except for a group),
 none, or an external power control (a `PlayerControl`, such as a smart plug another provider
 registers). Without a choice it is native when the own protocol supports power, else none.
 
+#### A Control That Cuts the Power
+
 An external power control is a plain switch unless the user says that it cuts the power of the
-player itself, as a smart plug does (`power_control_cuts_power`, offered with the start-up time
-`power_on_startup_time` once an external control is the power control of the player, never for a
-group player). As a plain switch it changes nothing else about the player: the player is
-available while one of its protocols reaches its device, and a power on switches the control on
-and waits up to 15 seconds (`POWER_ON_REPORT_TIMEOUT`) for it to report on.
+player itself, as a smart plug does (`power_control_cuts_power`). As a plain switch it changes
+nothing else about the player: the player is available while one of its protocols reaches its
+device, and a power on switches the control on and waits up to `POWER_ON_REPORT_TIMEOUT` for it to
+report on. The settings and timings of an external control:
+
+| Key | What it is | Value |
+|---|---|---|
+| `power_control_cuts_power` | The setting that the control cuts the power of the player, offered once an external control is the power control of the player, never for a group player | Off unless the user sets it |
+| `power_on_startup_time` | The start-up time of the player, offered with `power_control_cuts_power` | 30 seconds unless the user sets another |
+| `POWER_ON_REPORT_TIMEOUT` | The wait of a power on for a plain switch to report on | 15 seconds |
+| `EXTERNAL_POWER_OFF_STOP_DELAY` | The wait before a control that reads off counts as a power cut | 15 seconds |
+| `POWER_RESTORE_TIMEOUT` | The time the protocols get once the power is cut or the start-up time is over | 10 seconds |
 
 A player whose power control cuts its power is off, starting up or on
 (`Player.offline_by_power_control` is true while it is off or starting up):
@@ -615,14 +626,17 @@ A player whose power control cuts its power is off, starting up or on
 
 What its protocols read does not count while it is off or starting up: an AirPlay receiver can
 read available for minutes after the power was cut, and a device that still boots can be found
-long before it plays. The start-up time (30 seconds unless the user sets another) runs from the
-moment the controller switches the control on, or from the report of the control that it came on
-when it was switched on elsewhere, and does not start over while it runs. It only follows a power
-cut. Home Assistant reports an entity that is unavailable for a moment as off, so a control that
-reads off counts as a cut once it has stayed off for `EXTERNAL_POWER_OFF_STOP_DELAY`, at once when
-the controller switched it off itself or the player was still starting up, and also when it reads
-off since before the server started. A control that comes back on sooner cut nothing: the player
-shows as off for that moment, no start-up time runs and what it played plays on.
+long before it plays.
+
+The start-up time runs from the moment the controller switches the control on, or from the report
+of the control that it came on when it was switched on elsewhere, and does not start over while it
+runs. It only follows a power cut.
+
+Home Assistant reports an entity that is unavailable for a moment as off, so a control that reads
+off counts as a cut once it has stayed off for `EXTERNAL_POWER_OFF_STOP_DELAY`, at once when the
+controller switched it off itself or the player was still starting up, and also when it reads off
+since before the server started. A control that comes back on sooner cut nothing: the player shows
+as off for that moment, no start-up time runs and what it played plays on.
 
 The protocols of the player are told (`_tell_protocols`): `on_power_cut` when the power counts as
 cut, and `on_power_restored` when the start-up time is over, so a protocol can drop its connection
@@ -630,87 +644,110 @@ and connect again without waiting for its own detection or reconnect. They get
 `POWER_RESTORE_TIMEOUT` for it, as does a protocol that is still attaching. Then the player is on,
 and plays through any protocol that reaches its device.
 
-A player that is off or starting up is published as available, so a client can still power it on
-or play to it. What a command does with it is part of the command (`SwitchedOffAction`): play,
-resume, play media and select source power it on first; stop and pause call off a power on under
-way and otherwise do nothing; volume, mute and ungroup do nothing; power, play/pause, group and
-announcements handle it themselves; every other command is refused. A power on
-(`_power_on_switched_off_player`) switches the control on, unless the player starts up already,
-and waits for the rest of the start-up time. When no protocol can play by then, or one is still
-attaching, the command fails with the hint to raise the start-up time, and the player reads
-unavailable until a protocol reaches its device. A stop or a pause fails the commands that wait
-and leaves the control on: the start-up time runs on, and a later command waits for what is left
-of it. A switch-on that fails, or whose command is cancelled, ends the start-up only while the
-control still reads off, and the power is then cut as it was; once the control reads on, the
-start-up time runs on. A power off fails them too, switches the control off and ends the
-start-up. So does a change of the power control of the player, or of the setting that says it
-cuts its power: what
-the controller kept belongs to the control the player had (`_drop_power_state`), so a start-up
-time that runs ends, and a control that read off is no longer waited for to count as a cut.
-Protocols that were told of a power cut are then told that the power is back, as they are when
-the control itself goes away: nothing else tells them any more, so each `on_power_cut` is
-followed by an `on_power_restored`.
+#### Commands to a Switched-Off Player
 
-Such a player is the one case of a player that is available and can not play yet. Code outside the
-controller reads the published `available` of another player to decide whether that player may
+A player that is off or starting up is published as available, so a client can still power it on
+or play to it: it is the one case of a player that is available and can not play yet. Code outside
+the controller reads the published `available` of another player to decide whether that player may
 take part, as a client does, and `offline_by_power_control` next to it where it has to know that
 the device is there now. It never switches the player on through its protocol or its control: the
 controller does that.
 
+What a command does with such a player is part of the command (`SwitchedOffAction`):
+
+| Command | What it does with a switched-off player |
+|---|---|
+| Play, resume, play media, select source | Powers it on first |
+| Stop, pause | Calls off a power on under way, and otherwise does nothing |
+| Volume, mute, ungroup | Does nothing |
+| Power, play/pause, group, announcements | Handles it itself; an announcement to one switched-off player powers that player on |
+| Every other command | Is refused |
+
+A power on (`_power_on_switched_off_player`) switches the control on, unless the player starts up
+already, and waits for the rest of the start-up time. When no protocol can play by then, or one is
+still attaching, the command fails with the hint to raise the start-up time, and the player reads
+unavailable until a protocol reaches its device.
+
+A stop or a pause fails the commands that wait and leaves the control on: the start-up time runs
+on, and a later command waits for what is left of it. A switch-on that fails, or whose command is
+cancelled, ends the start-up only while the control still reads off, and the power is then cut as
+it was; once the control reads on, the start-up time runs on.
+
+A power off fails the commands that wait too, switches the control off and ends the start-up. So
+does a change of the power control of the player, or of the setting that says it cuts its power:
+what the controller kept belongs to the control the player had (`_drop_power_state`), so a start-up
+time that runs ends, and a control that read off is no longer waited for to count as a cut.
+Protocols that were told of a power cut are then told that the power is back, as they are when the
+control itself goes away: nothing else tells them any more, so each `on_power_cut` is followed by
+an `on_power_restored`.
+
+#### Groups with Switched-Off Members
+
 A command that starts a group player waits for the members that are switched off at their power
-control: a play, a resume, a play of an item or of media on its queue, a play or a power on of
-the group player, a selection of a source that plays, a next, a previous, a seek or a skip on a
-group player that does not play, a play on a member that goes to its group, and a queue transfer
-that plays on it. Before it takes any lock it powers those members on and waits until they have
-started up, all at once and each for its own start-up time (`_power_on_members`). Then it runs as it
-does for a group whose members are on, so the group starts once, on all of them. `cmd_set_members`
-does the same for the players it adds to a leader or a group. The user who sends the command
-needs access to the group player (or the leader), not to each member.
+control:
+
+- a play, a resume, or a play of an item or of media on its queue;
+- a play or a power on of the group player;
+- a selection of a source that plays;
+- a next, a previous, a seek or a skip on a group player that does not play;
+- a play on a member that goes to its group;
+- a queue transfer that plays on it.
+
+Before it takes any lock it powers those members on and waits until they have started up, all at
+once and each for its own start-up time (`_power_on_members`). Then it runs as it does for a group
+whose members are on, so the group starts once, on all of them. `cmd_set_members` does the same for
+the players it adds to a leader or a group. The user who sends the command needs access to the
+group player (or the leader), not to each member.
 
 A group player does not play, for a next, a previous, a seek or a skip, when its queue does not
 read as playing at the moment the command arrives (`PlayerQueue.state`). A next and a previous
 still return at once: the move to the other item, which they put off for a second, waits for the
 members. Further presses meanwhile join that wait, so the group starts once, with the last item,
 and a wait that is called off ends that move without an error. A start that arrives before that
-move has played takes its place (`_drop_pending_step`): the move is dropped while its wait goes
-on, the start waits for the same members, and a resume or a play then starts the item the queue
-was moved to, from its beginning.
+move has played takes its place (`_drop_pending_step` of the queue controller): the move is dropped
+while its wait goes on, and the start waits for the same members.
 
 A member that no protocol reaches after its start-up time, or whose control fails to switch it on,
 is left out with one warning that names the member and the group, and the group starts on the
-others (a sync
-group that forms without a member also logs that, as it does for any member it can not reach).
-When no member can play, the command fails as it does for any group without a member that can
-play.
+others (a sync group that forms without a member also logs that, as it does for any member it can
+not reach). When no member can play, the command fails as it does for any group without a member
+that can play.
+
+Only such a command switches a member on; nothing does because a state changed. These leave the
+members as they are:
+
+- a play on a group player that plays already, which is ignored, as on any player;
+- a next, a previous, a seek or a skip on a group player that plays;
+- a selection of a queue as its source, which starts nothing;
+- what a command runs under the lock of the group;
+- playback that the server continues by itself (`without_member_power_on`): the next items of a
+  queue that played out and a restart of what plays for a changed setting.
+
+Every other command that starts the group waits for its members also while the group plays, and
+what it plays goes on meanwhile.
+
+#### Calling Off the Wait for Members
 
 A stop, a pause or a power off of the group calls that wait off (`_cancel_member_power_ons`), also
 that of a member whose playback the group owns, and a power off of a group that still reads as off
-while it waits. The command that waits fails as unavailable and starts nothing, also
-not on the members that are on. The power controls stay on, and a member that has started up
-afterwards stays idle (a sync group with a fixed member list that is formed takes a returning
-member back, as it does without this). Stopping the leader or group that a player is added to ends
-the addition the same way, and removing that player from it ends the wait for that player alone. A
-new start right after that waits for what is left of the start-up time of such a member, without
-switching its control once more.
+while it waits. The command that waits fails as unavailable and starts nothing, also not on the
+members that are on. The power controls stay on. Stopping the leader or group that a player is
+added to ends the addition the same way, and removing that player from it ends the wait for that
+player alone. A new start right after that waits for what is left of the start-up time of such a
+member, without switching its control once more.
 
-Three stops the server sends by itself do not call a wait off: while a command still waits for
-players to start up before it acts on a player (`_has_waiting_start`), the pause timeout of a
-queue does not stop the paused queue of that player and counts again from the end of the wait,
-the end of a fake pause of that player waits another pause timeout, and the stop that follows a
-power off outside of Music Assistant looks again once the wait is over. A sleep timer that ends is a
-stop the user asked for and calls the wait off, and so does the stop that frees a stream slot for
-another queue.
+Three stops the server sends by itself do not call a wait off. While a command still waits for
+players to start up before it acts on a player (`_has_waiting_start`):
 
-Only such a command switches a member on; nothing does because a state changed. A play on a group
-player that plays already is ignored, as on any player, and switches nothing on. Neither does a
-next, a previous, a seek or a skip on a group player that plays, nor a selection of a queue as its
-source, which starts nothing. Every other command that starts the group waits for its members also
-while the group plays, and what it plays goes on meanwhile. What a command runs under the lock of
-the group leaves the members as they are, and so does playback that the server continues by itself
-(`without_member_power_on`): the next items of a queue that played out and a restart of what plays
-for a changed setting. An announcement to a group switches no member on either, also not when it
-resumes the group afterwards: it plays on the members that are on. An announcement to one
-switched-off player powers that player on.
+- the pause timeout of a queue does not stop the paused queue of that player, and counts again
+  from the end of the wait;
+- the end of a fake pause of that player waits another pause timeout;
+- the stop that follows a power off outside of Music Assistant looks again once the wait is over.
+
+A sleep timer that ends is a stop the user asked for and calls the wait off, and so does the stop
+that frees a stream slot for another queue.
+
+#### Power Off from Outside and Idle Power Off
 
 A player whose power is turned off outside of Music Assistant while it plays its own queue has that
 queue stopped shortly after; a group member leaves its group instead. A player with an idle power
@@ -718,80 +755,119 @@ off time is powered off once it was available, powered on and stopped for that l
 announcement that plays, a start-up time that still runs, or a start that powered the player on
 and still waits for another one, holds that off.
 
+#### Known Limits
+
+- A resume or a play that takes the place of a next or a previous on a group player that still
+  waits for its members starts the item the queue was moved to, from its beginning.
+- A member that has started up after its wait was called off stays idle (a sync group with a fixed
+  member list that is formed takes a returning member back, as it does without this).
+- An announcement to a group switches no member on, also not when it resumes the group afterwards:
+  it plays on the members that are on.
+
 ### Sleep Timer, Announcements and Audio Sources
 
-- **Sleep timer** ([sleep_timer.py](sleep_timer.py)): held by the owner of the playback of the
-  player it is set on. A timer for a duration is kept by that player and stops it when it expires; a
-  timer to the end of the item or chapter is kept by its queue.
-- **Announcements** ([announcements.py](announcements.py)): played natively by the own protocol when
-  it supports that, else by the output that plays, by the output that its active output rides on
-  (a bridge), or by any audio protocol while the player is not playing.
-  Without such a protocol the controller plays the announcement as media and restores what the
-  player did before. It does that too when the native route would ignore a requested volume, as
-  long as it can set and restore that volume itself: the player has a volume control and a known
-  level. And when a protocol turns out unable to play the announcement natively after all: it raises
+#### Sleep Timer
+
+The sleep timer ([sleep_timer.py](sleep_timer.py)) is held by the owner of the playback of the
+player it is set on. A timer for a duration is kept by that player and stops it when it expires; a
+timer to the end of the item or chapter is kept by its queue.
+
+#### Announcements
+
+An announcement ([announcements.py](announcements.py)) is played natively by the own protocol when
+it supports that, else by the output that plays, by the output that its active output rides on (a
+bridge), or by any audio protocol while the player is not playing. The controller plays the
+announcement as media instead, and restores what the player did before:
+
+- without such a protocol;
+- when the native route would ignore a requested volume, as long as it can set and restore that
+  volume itself: the player has a volume control and a known level;
+- when a protocol turns out unable to play the announcement natively after all: it raises
   `NativeAnnouncementUnavailable` before anything of it is heard, and the announcement is played as
-  media instead, from the audio that is rendered already, by the group when none of its members
-  played it. A protocol that plays its own clip, such as Sonos, applies the announcement volume
-  itself when it handles the volume of the player, and the volume control of the player is not
-  changed for it: that control (a receiver behind a Home Assistant entity, say) may serve other
-  sources as well. On a player whose volume another device handles, or on a device with a static
-  volume (such as a fixed line-out), such a protocol plays the clip at the level it plays at, and
-  the player adjusts no volume for announcements by default. AirPlay and Sendspin mix the clip
-  into what they play and set its level through the volume control of the player themselves.
-  An announcement to a player plays on that player alone, also when it is a member of a group
-  or leads others: played as media, it takes the player out of its group, or the members off the
-  leader, for the clip and puts them back afterwards. A group with fixed members keeps such a
-  player as its member and plays on without it when it can (`lets_out_for_announcement` on the
-  group: a sync group for a member that follows its leader, a universal group while another member
-  plays its stream); otherwise the group stops for the clip and plays again afterwards. An
-  announcement to a group player plays on all
-  its members: it goes to each member when they can start it together, else the group plays it as
-  media. Starting together comes first there: the members play it through protocols of one
-  provider, the first one in the order the first member prefers that all of them can start it in
-  step through, also when the own protocol of a member would play an announcement on the member
-  itself. An announcement holds the player (and its group) for as long as it plays. One
-  that plays in place (natively and lined up with other players, see
-  `AnnouncementFeature.COORDINATES_START`) leaves the player in its group and holds that player
-  alone, so announcements to several members of one group play at the same time. A player whose
-  music stops for an announcement played as media stays published as playing, with its queue at the
-  position the music stopped at, until the music plays again.
-  Play, pause, play/pause, next and previous commands received during an announcement on the
-  player or its playback owner are discarded rather than waiting to act on the music afterwards.
-  The task restoring playback after the announcement may still issue these commands. Volume
-  and stop keep their normal handling.
-- **Audio sources** ([audio_sources.py](audio_sources.py)): a live source of a provider (an
-  `AudioSource`, such as Spotify Connect) plays on a player independently of its queue. Any
-  provider type can deliver them by mixing in `AudioSourceMixin`
-  (`music_assistant/models/media_capabilities.py`). The controller keeps the session per player
-  and passes the transport commands for it to the provider that owns it; the queue keeps its
-  items and goes inactive meanwhile. A source that pauses upstream ends its stream: its provider
-  has the player silenced (`PlayerProtocol.hold`) and shown as paused with `pause_audio_source`,
-  and plays on by selecting the source again. This fake pause (`Player.fake_paused`) is the
-  player's: it shows over an idle output and ends when the player plays again, is stopped, loses
-  the source, or after the pause timeout of the queues. The members of a group and the players
-  synced to a leader show the fake pause of their group or leader, and a sync group keeps its
-  members meanwhile. The session outlives it. The same fake pause shows the pause of the player's
-  own queue on a player that can not pause, or whose output would stop for it
-  (`PlayerProtocol.stops_on_pause`): the queue is stopped with its session, the output silenced
-  with `hold`, and play starts the queue again from where it was paused. A source carries
-  its own name and the player it belongs to, and clients get them separately to show that player
-  on a second line: every entry of a source list has the source's own name, and names that player in
+  media from the audio that is rendered already, by the group when none of its members played it.
+
+A protocol that plays its own clip, such as Sonos, applies the announcement volume itself when it
+handles the volume of the player, and the volume control of the player is not changed for it: that
+control (a receiver behind a Home Assistant entity, say) may serve other sources as well. On a
+player whose volume another device handles, or on a device with a static volume (such as a fixed
+line-out), such a protocol plays the clip at the level it plays at, and the player adjusts no
+volume for announcements by default. AirPlay and Sendspin mix the clip into what they play and set
+its level through the volume control of the player themselves.
+
+An announcement to a player plays on that player alone, also when it is a member of a group or
+leads others: played as media, it takes the player out of its group, or the members off the
+leader, for the clip and puts them back afterwards. A group with fixed members keeps such a player
+as its member and plays on without it when it can (`lets_out_for_announcement` on the group: a sync
+group for a member that follows its leader, a universal group while another member plays its
+stream); otherwise the group stops for the clip and plays again afterwards.
+
+An announcement to a group player plays on all its members: it goes to each member when they can
+start it together, else the group plays it as media. Starting together comes first there: the
+members play it through protocols of one provider, the first one in the order the first member
+prefers that all of them can start it in step through, also when the own protocol of a member
+would play an announcement on the member itself.
+
+An announcement holds the player (and its group) for as long as it plays. One that plays in place
+(natively and lined up with other players, see `AnnouncementFeature.COORDINATES_START`) leaves the
+player in its group and holds that player alone, so announcements to several members of one group
+play at the same time. A player whose music stops for an announcement played as media stays
+published as playing, with its queue at the position the music stopped at, until the music plays
+again.
+
+Play, pause, play/pause, next and previous commands received during an announcement on the player
+or its playback owner are discarded rather than waiting to act on the music afterwards. The task
+restoring playback after the announcement may still issue these commands. Volume and stop keep
+their normal handling.
+
+#### Audio Sources
+
+An audio source ([audio_sources.py](audio_sources.py)) is a live source of a provider (an
+`AudioSource`, such as Spotify Connect) that plays on a player independently of its queue. Any
+provider type can deliver them by mixing in `AudioSourceMixin`
+(`music_assistant/models/media_capabilities.py`). The controller keeps the session per player and
+passes the transport commands for it to the provider that owns it; the queue keeps its items and
+goes inactive meanwhile.
+
+#### A Fake Pause
+
+A source that pauses upstream ends its stream: its provider has the player silenced
+(`PlayerProtocol.hold`) and shown as paused with `pause_audio_source`, and plays on by selecting
+the source again. This fake pause (`Player.fake_paused`) is the player's: it shows over an idle
+output and ends when the player plays again, is stopped, loses the source, or after the pause
+timeout of the queues. The members of a group and the players synced to a leader show the fake
+pause of their group or leader, and a sync group keeps its members meanwhile. The session of the
+source outlives the fake pause.
+
+The same fake pause shows the pause of the player's own queue on a player that can not pause, or
+whose output would stop for it (`PlayerProtocol.stops_on_pause`): the queue is stopped with its
+session, the output silenced with `hold`, and play starts the queue again from where it was paused.
+
+#### Source Names
+
+A source carries its own name and the player it belongs to, and clients get them separately to show
+that player on a second line:
+
+- every entry of a source list has the source's own name, and names that player in
   `owner_player_id` where it is another player than the one listing it and not a player that is
-  only an input (`get_audio_source_shown_owner`). The list of live sources, which belongs to no
-  player, names the player of every source. What the player shows as playing has the source's
-  name as its title and that player on the line below while the source reports no title or artist.
-  An input a speaker offers from another speaker of its system, such as the line-in of another
-  Sonos speaker, names that player in `owner_player_id` of its source list entry as well. Where one
-  string has to do, in log lines, error messages and the `icy-name` header of its stream,
-  `get_audio_source_name` puts the name of that player after the source's by the same rule.
-- **An app from outside**: an app Music Assistant did not start can play on an audio protocol of the
-  player, such as a stream cast from a phone to its Chromecast receiver. The player shows it unless
-  an audio protocol is its active output, its own protocol plays (a paused player keeps its place
-  until the app plays), it is synced or in a group, or it has a live source session. The playback
-  state, position, media, source and its entry in the source list then come from that protocol,
-  the pause, seek and next and previous it supports are added to the features of the player, the
-  transport commands go to it, and it is the protocol marked `active`.
+  only an input (`get_audio_source_shown_owner`);
+- an input a speaker offers from another speaker of its system, such as the line-in of another
+  Sonos speaker, names that player in `owner_player_id` of its source list entry as well;
+- the list of live sources, which belongs to no player, names the player of every source;
+- what the player shows as playing has the source's name as its title and that player on the line
+  below while the source reports no title or artist.
+
+Where one string has to do, in log lines, error messages and the `icy-name` header of its stream,
+`get_audio_source_name` puts the name of that player after the source's by the same rule.
+
+#### An App from Outside
+
+An app Music Assistant did not start can play on an audio protocol of the player, such as a stream
+cast from a phone to its Chromecast receiver. The player shows it unless an audio protocol is its
+active output, its own protocol plays (a paused player keeps its place until the app plays), it is
+synced or in a group, or it has a live source session. The playback state, position, media, source
+and its entry in the source list then come from that protocol, the pause, seek and next and
+previous it supports are added to the features of the player, the transport commands go to it, and
+it is the protocol marked `active`.
 
 ## Grouping
 
