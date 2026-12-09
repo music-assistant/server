@@ -1090,6 +1090,7 @@
   "core.player_queues.errors.playback_speed_not_supported": "The playback speed can only be changed for audiobooks and podcasts.",
   "core.player_queues.errors.player_cannot_play_audio": "{0} can not play audio.",
   "core.player_queues.errors.player_queue_empty": "The queue of {0} is empty.",
+  "core.player_queues.errors.queue_item_not_editable": "This item was already played, is playing or is lined up next on {0}, so it can not be moved or removed anymore.",
   "core.player_queues.errors.queue_not_active": "{0} is not playing from its queue.",
   "core.player_queues.errors.seek_past_end": "That position is past the end of {0}.",
   "core.player_queues.manifest.description": "Configuration of the core player queue management module",

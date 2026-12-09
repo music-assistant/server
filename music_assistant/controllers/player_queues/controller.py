@@ -965,8 +965,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             raise InvalidDataError(f"Item {queue_item_id} not found in queue")
         boundary_index = self._locked_index(queue_id)
         if boundary_index is not None and item_index <= boundary_index:
-            msg = f"{item_index} is already played/buffered"
-            raise IndexError(msg)
+            raise self._locked_item_error(queue_id)
 
         queue_items = self._queue_data[queue_id].items
         queue_items = queue_items.copy()
@@ -998,8 +997,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             raise InvalidDataError(f"Item {queue_item_id} not found in queue")
         boundary_index = self._locked_index(queue_id)
         if boundary_index is not None and item_index <= boundary_index:
-            msg = f"{item_index} is already played/buffered"
-            raise IndexError(msg)
+            raise self._locked_item_error(queue_id)
 
         queue_items = self._queue_data[queue_id].items
         if item_index == (len(queue_items) - 1):
@@ -1029,10 +1027,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             item_index = item_id_or_index
         boundary_index = self._locked_index(queue_id)
         if boundary_index is not None and item_index <= boundary_index:
-            # ignore request if track already loaded in the buffer
-            # the frontend should guard so this is just in case
-            self.logger.warning("delete requested for item already loaded in buffer")
-            return
+            raise self._locked_item_error(queue_id)
         queue_items = self._queue_data[queue_id].items.copy()
         queue_items.pop(item_index)
         self.update_items(queue_id, queue_items)
@@ -3174,6 +3169,17 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         # the player owns everything up to this index and keeps playing it whatever the
         # queue says, so it is out of bounds as both a source and a destination
         return self.committed_index(queue_id)
+
+    def _locked_item_error(self, queue_id: str) -> InvalidCommand:
+        """Return the error for a move or a removal of an item that can no longer be edited."""
+        display_name = self._queue_data[queue_id].queue.display_name
+        return InvalidCommand(
+            f"An item that was already played, is playing or is lined up next on {display_name} "
+            "can not be moved or removed anymore",
+            translation_key="queue_item_not_editable",
+            translation_owner=self.translation_owner,
+            translation_args=[display_name],
+        )
 
     def _end_session(self, queue_data: PlayerQueueData, session_id: str) -> None:
         """

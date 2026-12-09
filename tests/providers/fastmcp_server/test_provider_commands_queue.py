@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.errors import InvalidCommand, InvalidDataError
 
 from music_assistant.providers.fastmcp_server.commands.queue import remove_items_safe
 
@@ -48,11 +48,12 @@ async def test_safe_remove_deletes_a_buffered_row_the_player_can_still_replace()
     mass.player_queues.delete_item.assert_called_once_with("q1", "replaceable")
 
 
-async def test_safe_remove_reclassifies_silently_ignored_delete() -> None:
-    """A row MA leaves behind is reported as buffered, never falsely removed."""
+async def test_safe_remove_reports_a_refused_delete_as_buffered() -> None:
+    """A row MA refuses to delete is reported as buffered, never falsely removed."""
     mass = MagicMock()
     mass.player_queues.get.return_value = SimpleNamespace(current_index=0, last_locked_index=0)
-    mass.player_queues.index_by_id.side_effect = [4, 4]
+    mass.player_queues.index_by_id.return_value = 4
+    mass.player_queues.delete_item.side_effect = InvalidCommand("already lined up")
 
     result = await remove_items_safe(mass, "q1", ["racing"])
 
