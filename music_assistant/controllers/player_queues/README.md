@@ -140,6 +140,13 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   shuffles that block. A chosen start item stays first when any option but *add* shuffles its
   batch. Switching shuffle on reshuffles the play-next picks with the rest of the upcoming items,
   so the queue stops keeping them in front.
+- **Shuffle off restores the order the queue would have without shuffle.** Switching shuffle on
+  records the order the queue is in, as each item's `sort_index`, and switching it off sorts the
+  upcoming items on it; what played stays where it is. A move made while shuffle is on is undone
+  with it. Items that enter a shuffled queue get the place `load` would give them without
+  shuffle: the items of a *next* or a *play* stay in front of what was still to play, and those
+  of an *add*, a refill or Autoplay go behind everything, in the order they were handed in. A
+  transfer and a snapshot take the numbers along with the items.
 
 ## State and Persistence
 
