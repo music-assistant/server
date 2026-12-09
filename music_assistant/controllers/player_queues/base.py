@@ -1,12 +1,12 @@
 """
 Shared base for the Player Queues controller and its logic mixins.
 
-The controller's loading, playback-tracking, stream-feeding, stream-end and sleep timer logic is
-split across mixins (see queue_loader/playback_tracker/stream_feeder/stream_end/sleep_timer). They
-operate on the controller's own per-queue records and call back into its core operations. This base
-declares that shared surface - the per-queue state, the stateful helper services and the
-core-operation signatures - so each mixin type-checks on its own while the real implementations
-live on PlayerQueuesController.
+The controller's loading, playback-tracking, stream-feeding, stream-end, sleep timer and stream
+slot logic is split across mixins (see queue_loader/playback_tracker/stream_feeder/stream_end/
+sleep_timer/stream_slots). They operate on the controller's own per-queue records and call back into
+its core operations. This base declares that shared surface - the per-queue state, the stateful
+helper services and the core-operation signatures - so each mixin type-checks on its own while the
+real implementations live on PlayerQueuesController.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from music_assistant.controllers.player_queues.media_resolver import MediaResolver
     from music_assistant.controllers.player_queues.smart_shuffle import SmartShuffle
     from music_assistant.controllers.player_queues.state import PlayerQueueData
+    from music_assistant.models.music_provider import MusicProvider
     from music_assistant.models.player import Player, PlayerMedia
     from music_assistant.models.player_protocol import PlayerProtocol
 
@@ -60,6 +61,7 @@ class _PlayerQueuesBase(CoreController):
         def committed_index(self, queue_id: str) -> int | None: ...
         def index_by_id(self, queue_id: str, queue_item_id: str) -> int | None: ...
         def get_next_item(self, queue_id: str, cur_index: int | str) -> QueueItem | None: ...
+        def plays_now_or_next(self, queue_item: QueueItem) -> bool: ...
         def mark_ended(self, queue_id: str) -> None: ...
         def signal_update(self, queue_id: str, items_changed: bool = False) -> None: ...
         def on_player_update(
@@ -97,6 +99,12 @@ class _PlayerQueuesBase(CoreController):
             seek_position: int = 0,
             fade_in: bool = False,
         ) -> None: ...
+        async def _abort_source_buffer(
+            self,
+            item: QueueItem,
+            started_item: QueueItem | None = None,
+            only_when_saturated: bool = False,
+        ) -> None: ...
         async def _handle_stop(
             self, queue_id: str, keep_sleep_timer: bool = False, pause: bool = False
         ) -> None: ...
@@ -119,6 +127,9 @@ class _PlayerQueuesBase(CoreController):
         async def _cleanup_queue_audio_data(
             self, queue_id: str, session_id: str | None = None
         ) -> None: ...
+        def _single_source_slot_holder(
+            self, streamed_item: QueueItem, next_item: QueueItem
+        ) -> MusicProvider | None: ...
         async def _apply_shuffle(
             self, queue_id: str, option: QueueOption, shuffle: bool | None
         ) -> None: ...

@@ -51,7 +51,7 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
-import music_assistant.controllers.player_queues.stream_feeder as feeder_mod
+import music_assistant.controllers.player_queues.stream_slots as slots_mod
 import music_assistant.controllers.streams.audio as audio_mod
 from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS
 from music_assistant.controllers.player_queues import PlayerQueuesController
@@ -254,7 +254,7 @@ class _Rig:
 @pytest.fixture
 def rig(monkeypatch: pytest.MonkeyPatch) -> _Rig:
     """Build the rig with every music source open to the queues' playback."""
-    for module in (audio_mod, feeder_mod):
+    for module in (audio_mod, slots_mod):
         monkeypatch.setattr(
             module, "playback_sources", AsyncMock(return_value=PlaybackSources(None, []))
         )
@@ -973,7 +973,7 @@ async def test_a_free_account_the_user_may_not_use_does_not_keep_a_play_going(
 
     with (
         patch.object(
-            feeder_mod, "playback_sources_for", return_value=PlaybackSources([INSTANCE], [])
+            slots_mod, "playback_sources_for", return_value=PlaybackSources([INSTANCE], [])
         ),
         pytest.raises(ProviderStreamHeldError),
     ):
@@ -1138,7 +1138,7 @@ async def test_a_playing_borrower_without_another_free_source_stops_and_keeps_it
                 await stack.enter_async_context(second.acquire_stream_slot(0))
         if other_source == "not-theirs":
             monkeypatch.setattr(
-                feeder_mod,
+                slots_mod,
                 "playback_sources",
                 AsyncMock(return_value=PlaybackSources([INSTANCE], [])),
             )
