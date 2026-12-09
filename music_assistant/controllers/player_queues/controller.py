@@ -59,6 +59,7 @@ from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
     ATTR_DEVICE_PLAYBACK_STATE,
     ATTR_PLAY_ACTION_IN_PROGRESS,
+    CONF_ENTRY_PLAY_MEDIA_OVERRIDES_GROUP,
     CONF_PLAY_MEDIA_OVERRIDES_GROUP,
     MASS_LOGO_ONLINE,
     PLAYLIST_MEDIA_TYPES,
@@ -3075,7 +3076,9 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             return queue_id, option
         if option in (QueueOption.PLAY, QueueOption.REPLACE) and bool(
             self.mass.config.get_player_value(
-                player.player_id, CONF_PLAY_MEDIA_OVERRIDES_GROUP, True
+                player.player_id,
+                CONF_PLAY_MEDIA_OVERRIDES_GROUP,
+                CONF_ENTRY_PLAY_MEDIA_OVERRIDES_GROUP.default_value,
             )
         ):
             return queue_id, option
