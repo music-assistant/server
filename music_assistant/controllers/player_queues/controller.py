@@ -1791,7 +1791,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             # are let go of
             await start()
 
-    # Interaction with player
+    # Interaction with the players controller
 
     async def on_player_register(self, player: Player) -> None:
         """Register PlayerQueue for given player/queue id."""
@@ -2076,6 +2076,8 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                 ),
                 task_id=f"purge_saved_queue_{queue_id}_{category}",
             )
+
+    # Interaction with the streams controller
 
     async def load_next_queue_item(
         self,
@@ -2702,7 +2704,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         )
         self.signal_update(queue_id)
 
-    # Helper methods
+    # Lookups and helpers for other controllers and providers
 
     def get_item(self, queue_id: str, item_id_or_index: int | str | None) -> QueueItem | None:
         """Get queue item by index or item_id."""
