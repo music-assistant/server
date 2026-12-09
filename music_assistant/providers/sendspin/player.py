@@ -2314,6 +2314,8 @@ class SendspinPlayer(SendspinBasePlayer):
             # a new level applies to the stream that plays, which a restart would only cut off
             quality_entry = create_playback_quality_config_entry(self)
             quality_entry.requires_reload = False
+            # a bridge takes uncompressed audio only: the protocol it rides on sets the quality
+            quality_entry.hidden = isinstance(player_role, BridgePlayerRole)
             entries.append(quality_entry)
         entries.append(_CROSSFADE_DIFFERENT_SAMPLE_RATES_HIDDEN)
 
