@@ -59,6 +59,7 @@ from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
     ATTR_DEVICE_PLAYBACK_STATE,
     ATTR_PLAY_ACTION_IN_PROGRESS,
+    CONF_ENTRY_PLAY_MEDIA_OVERRIDES_GROUP,
     CONF_PLAY_MEDIA_OVERRIDES_GROUP,
     MASS_LOGO_ONLINE,
     PLAYLIST_MEDIA_TYPES,
@@ -88,16 +89,19 @@ from music_assistant.controllers.player_queues.constants import (
     QUEUE_CACHE_EXPIRATION,
     QUEUE_CACHE_SAVE_DELAY,
     QUEUE_SHUTDOWN_STOP_TIMEOUT,
+    REFILL_DELAY,
     SKIP_END_MARGIN,
     SOURCE_FAILURE_LIMIT,
 )
 from music_assistant.controllers.player_queues.helpers import (
     committed_index,
     get_current_playback_speed,
+    get_playback_speed,
     get_sleep_timer_stop_position,
     handle_play_action,
     is_dynamic_source,
     is_finite_radio,
+    is_running_low,
     play_request_deadline,
 )
 from music_assistant.controllers.player_queues.managed_pool import ManagedPool
@@ -868,7 +872,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                 translation_owner=self.translation_owner,
                 translation_args=[queue_item.name],
             )
-        current_speed = float(queue_item.extra_attributes.get("playback_speed") or 1.0)
+        current_speed = get_playback_speed(queue_item)
         if abs(current_speed - speed) < 0.001:
             return  # no change
         # use extra_attributes of the queue item to store the playback speed
@@ -1289,13 +1293,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         :param queue_id: queue_id of the queue to handle the command.
         """
         self._check_player_permission(queue_id)
-        if (queue := self.get(queue_id)) is None or not queue.active:
-            raise InvalidCommand(
-                f"Queue {queue_id} is not active",
-                translation_key="queue_not_active",
-                translation_owner=self.translation_owner,
-                translation_args=[queue.display_name if queue else queue_id],
-            )
+        queue = self._require_active_queue(queue_id)
         starts_player = queue.state != PlaybackState.PLAYING
         self._set_transitioning(queue_id, True)
         idx = self._queue_data[queue_id].queue.current_index
@@ -1307,25 +1305,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         if next_index is None:
             self._set_transitioning(queue_id, False)
             return
-
-        # immediately update current item so UI shows the new track right away
-        queue.current_index = next_index
-        queue.current_item = self.get_item(queue_id, next_index)
-        queue.elapsed_time = 0
-        queue.elapsed_time_last_updated = time.time()
-        self.signal_update(queue_id)
-        if queue_player := self.mass.players.get_player(queue_id, True):
-            queue_player.update_state()
-
-        # debounce rapid next button presses using call_later
-        self.mass.call_later(
-            1,
-            self._move_to_index,
-            queue_id,
-            next_index,
-            starts_player,
-            task_id=f"queue_play_index_{queue_id}",
-        )
+        self._step_to_index(queue_id, queue, next_index, starts_player)
 
     @api_command(
         "player_queues/previous",
@@ -1340,13 +1320,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         :param queue_id: queue_id of the queue to handle the command.
         """
         self._check_player_permission(queue_id)
-        if (queue := self.get(queue_id)) is None or not queue.active:
-            raise InvalidCommand(
-                f"Queue {queue_id} is not active",
-                translation_key="queue_not_active",
-                translation_owner=self.translation_owner,
-                translation_args=[queue.display_name if queue else queue_id],
-            )
+        queue = self._require_active_queue(queue_id)
         starts_player = queue.state != PlaybackState.PLAYING
         self._set_transitioning(queue_id, True)
         current_index = self._queue_data[queue_id].queue.current_index
@@ -1357,25 +1331,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         # restart current track if elapsed > 5s, otherwise go to previous
         if queue.corrected_elapsed_time < 5:
             prev_index = max(current_index - 1, 0)
-
-        # immediately update current item so UI shows the new track right away
-        queue.current_index = prev_index
-        queue.current_item = self.get_item(queue_id, prev_index)
-        queue.elapsed_time = 0
-        queue.elapsed_time_last_updated = time.time()
-        self.signal_update(queue_id)
-        if queue_player := self.mass.players.get_player(queue_id, True):
-            queue_player.update_state()
-
-        # debounce rapid previous button presses using call_later
-        self.mass.call_later(
-            1,
-            self._move_to_index,
-            queue_id,
-            prev_index,
-            starts_player,
-            task_id=f"queue_play_index_{queue_id}",
-        )
+        self._step_to_index(queue_id, queue, prev_index, starts_player)
 
     @api_command(
         "player_queues/skip",
@@ -1393,13 +1349,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         """
         queue_id = self._resolve_queue_id(queue_id)
         self._check_player_permission(queue_id)
-        if (queue := self.get(queue_id)) is None or not queue.active:
-            raise InvalidCommand(
-                f"Queue {queue_id} is not active",
-                translation_key="queue_not_active",
-                translation_owner=self.translation_owner,
-                translation_args=[queue.display_name if queue else queue_id],
-            )
+        queue = self._require_active_queue(queue_id)
         if (current_item := queue.current_item) is None:
             raise InvalidCommand(
                 f"Queue {queue.display_name} has no item(s) loaded.",
@@ -1442,13 +1392,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         :param position: position in seconds to seek to in the current playing item.
         """
         self._check_player_permission(queue_id)
-        if (queue := self.get(queue_id)) is None or not queue.active:
-            raise InvalidCommand(
-                f"Queue {queue_id} is not active",
-                translation_key="queue_not_active",
-                translation_owner=self.translation_owner,
-                translation_args=[queue.display_name if queue else queue_id],
-            )
+        queue = self._require_active_queue(queue_id)
         queue_player = self.mass.players.get_player(queue_id, True)
         if queue_player is None:
             raise PlayerUnavailableError(f"Player {queue_id} is not available")
@@ -3132,7 +3076,9 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             return queue_id, option
         if option in (QueueOption.PLAY, QueueOption.REPLACE) and bool(
             self.mass.config.get_player_value(
-                player.player_id, CONF_PLAY_MEDIA_OVERRIDES_GROUP, True
+                player.player_id,
+                CONF_PLAY_MEDIA_OVERRIDES_GROUP,
+                CONF_ENTRY_PLAY_MEDIA_OVERRIDES_GROUP.default_value,
             )
         ):
             return queue_id, option
@@ -3232,6 +3178,40 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                 # owns none of what is here, and taking it down would hit playback that
                 # started while this stop was still waiting on the device
                 self._end_session(queue_data, session_id)
+
+    def _step_to_index(
+        self, queue_id: str, queue: PlayerQueue, index: int, starts_player: bool
+    ) -> None:
+        """Show the item at the index as current at once and move there after a short debounce."""
+        # immediately update current item so UI shows the new track right away
+        queue.current_index = index
+        queue.current_item = self.get_item(queue_id, index)
+        queue.elapsed_time = 0
+        queue.elapsed_time_last_updated = time.time()
+        self.signal_update(queue_id)
+        if queue_player := self.mass.players.get_player(queue_id, True):
+            queue_player.update_state()
+
+        # debounce rapid next/previous button presses using call_later
+        self.mass.call_later(
+            1,
+            self._move_to_index,
+            queue_id,
+            index,
+            starts_player,
+            task_id=f"queue_play_index_{queue_id}",
+        )
+
+    def _require_active_queue(self, queue_id: str) -> PlayerQueue:
+        """Return the queue, raising InvalidCommand when it is not active."""
+        if (queue := self.get(queue_id)) is None or not queue.active:
+            raise InvalidCommand(
+                f"Queue {queue_id} is not active",
+                translation_key="queue_not_active",
+                translation_owner=self.translation_owner,
+                translation_args=[queue.display_name if queue else queue_id],
+            )
+        return queue
 
     def _item_position(self, queue: PlayerQueue) -> float:
         """
@@ -3914,14 +3894,11 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         """Schedule a near-end autoplay refill when the queue qualifies."""
         queue = self._queue_data[queue_id].queue
         # Dynamic queues manage their own refills, so this only schedules linear autoplay queues.
-        if (
-            queue.autoplay_enabled
-            and not queue.is_dynamic
-            and queue.current_index is not None
-            and (queue.items - queue.current_index) < 5
-        ):
+        if queue.autoplay_enabled and not queue.is_dynamic and is_running_low(queue):
             task_id = f"fill_autoplay_tracks_{queue_id}"
-            self.mass.call_later(5, self._fill_autoplay_tracks, queue_id, task_id=task_id)
+            self.mass.call_later(
+                REFILL_DELAY, self._fill_autoplay_tracks, queue_id, task_id=task_id
+            )
 
     def _resolve_default_toggles(self, queue_data: PlayerQueueData) -> None:
         """Set the queue's effective autoplay/crossfade from their override or the global default."""

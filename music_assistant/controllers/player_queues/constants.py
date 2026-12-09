@@ -115,6 +115,11 @@ MANAGED_POOL_MAX = 50
 # deque drains, so a huge playlist or a bulk manual enqueue can't balloon internal state.
 MANAGED_POOL_SOURCE_CAP = 250
 
+# A queue runs low once fewer than this many items are left, counting its current item, and is
+# topped up this many seconds later.
+RUNNING_LOW_ITEMS = 5
+REFILL_DELAY = 5
+
 # Media types that are not a pool of tracks to shuffle: an album is sequenced by its artist, a
 # podcast or audiobook only makes sense front to back, and a radio station is a single endless
 # stream. Starting one of these plays it as it comes, switching the queue's shuffle off with it,
