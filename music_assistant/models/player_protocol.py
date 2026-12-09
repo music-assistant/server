@@ -1614,11 +1614,9 @@ class PlayerProtocol(ABC):
         for callback in callbacks:
             try:
                 callback()
-            except Exception as err:  # noqa: BLE001 - one failing callback must not stop the others
-                self.logger.error(
-                    "Error calling on_detach callback for protocol %s: %s",
-                    self.protocol_id,
-                    err,
+            except Exception:  # one failing callback must not stop the others
+                self.logger.exception(
+                    "Error calling on_detach callback for protocol %s", self.protocol_id
                 )
 
     async def on_remove(self) -> None:
