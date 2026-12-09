@@ -25,7 +25,7 @@ from .constants import MULTICHANNEL_RECHECK_INTERVAL
 from .dashboard import ChromecastDashboards
 from .helpers import ChromecastInfo, without_ipv6_host_services
 from .player import ChromecastPlayer
-from .sendspin_bridge import SendspinBridgeManager
+from .sendspin_bridge import PairingTokenLogFilter, SendspinBridgeManager
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigEntry, ProviderConfig
@@ -74,6 +74,9 @@ class ChromecastProvider(PlayerProvider):
         self.bridge_manager = SendspinBridgeManager(self)
         self.dashboards = ChromecastDashboards(self)
         self._set_pychromecast_log_level()
+        # pychromecast logs every message it receives in full at debug level
+        self._pairing_token_filter = PairingTokenLogFilter()
+        logging.getLogger("pychromecast.socket_client").addFilter(self._pairing_token_filter)
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider."""
@@ -117,6 +120,8 @@ class ChromecastProvider(PlayerProvider):
                 self._discovery_running = False
 
             await self.mass.loop.run_in_executor(None, stop_discovery)
+
+        logging.getLogger("pychromecast.socket_client").removeFilter(self._pairing_token_filter)
 
     async def update_config(self, config: ProviderConfig, changed_keys: set[str]) -> None:
         """Handle logic when the config is updated."""
