@@ -960,20 +960,10 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         """
         queue_id = self._resolve_queue_id(queue_id)
         self._check_player_permission(queue_id)
-        queue = self._queue_data[queue_id].queue
         item_index = self.index_by_id(queue_id, queue_item_id)
         if item_index is None:
             raise InvalidDataError(f"Item {queue_item_id} not found in queue")
-        if (player := self.mass.players.get_player(queue_id)) is not None and player.fake_paused:
-            # a player that stopped for its pause holds nothing of the queue anymore: the queue
-            # plays on from its current item
-            boundary_index = queue.current_index
-        else:
-            # the player owns everything up to this index and keeps playing it whatever the
-            # queue says, so it is out of bounds as both a source and a destination
-            boundary_index = (
-                self.committed_index(queue_id) if queue.index_in_buffer is not None else None
-            )
+        boundary_index = self._locked_index(queue_id)
         if boundary_index is not None and item_index <= boundary_index:
             msg = f"{item_index} is already played/buffered"
             raise IndexError(msg)
@@ -981,15 +971,8 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         queue_items = self._queue_data[queue_id].items
         queue_items = queue_items.copy()
 
-        if pos_shift == 0 and queue.state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
-            new_index = (boundary_index if boundary_index is not None else 0) + 1
-        elif pos_shift == 0:
-            new_index = queue.current_index or 0
-        else:
-            new_index = item_index + pos_shift
-        lowest_index = (
-            boundary_index + 1 if boundary_index is not None else (queue.current_index or 0)
-        )
+        lowest_index = boundary_index + 1 if boundary_index is not None else 0
+        new_index = lowest_index if pos_shift == 0 else item_index + pos_shift
         if new_index < lowest_index or new_index > len(queue_items):
             return
         # move the item in the list
@@ -1010,13 +993,10 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         """
         queue_id = self._resolve_queue_id(queue_id)
         self._check_player_permission(queue_id)
-        queue = self._queue_data[queue_id].queue
         item_index = self.index_by_id(queue_id, queue_item_id)
         if item_index is None:
             raise InvalidDataError(f"Item {queue_item_id} not found in queue")
-        boundary_index = (
-            self.committed_index(queue_id) if queue.index_in_buffer is not None else None
-        )
+        boundary_index = self._locked_index(queue_id)
         if boundary_index is not None and item_index <= boundary_index:
             msg = f"{item_index} is already played/buffered"
             raise IndexError(msg)
@@ -1047,10 +1027,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                 raise InvalidDataError(f"Item {item_id_or_index} not found in queue")
         else:
             item_index = item_id_or_index
-        queue = self._queue_data[queue_id].queue
-        boundary_index = (
-            self.committed_index(queue_id) if queue.index_in_buffer is not None else None
-        )
+        boundary_index = self._locked_index(queue_id)
         if boundary_index is not None and item_index <= boundary_index:
             # ignore request if track already loaded in the buffer
             # the frontend should guard so this is just in case
@@ -2642,9 +2619,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         # resolves to, so refresh the derived flag with every signaled update
         queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
         # clients may only move or remove the items after this index
-        queue.last_locked_index = (
-            self.committed_index(queue_id) if queue.index_in_buffer is not None else None
-        )
+        queue.last_locked_index = self._locked_index(queue_id)
         if items_changed:
             queue_data.items_cache_dirty = True
             self.mass.signal_event(EventType.QUEUE_ITEMS_UPDATED, object_id=queue_id, data=queue)
@@ -3161,6 +3136,28 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         if queue_data is not None and queue_data.announcement_position is not None:
             return queue_data.announcement_position
         return queue.corrected_elapsed_time
+
+    def _locked_index(self, queue_id: str) -> int | None:
+        """Return the highest queue index that can no longer be moved or removed, if any."""
+        queue_data = self._queue_data[queue_id]
+        queue = queue_data.queue
+        if queue_data.transitioning:
+            # a start already holds the item it loads, before the queue moves onto it or plays
+            return self.committed_index(queue_id)
+        if queue.ended:
+            # a queue that played to its end holds nothing and starts over from its first item
+            return None
+        player = self.mass.players.get_player(queue_id)
+        if (player is not None and player.fake_paused) or queue.state not in (
+            PlaybackState.PLAYING,
+            PlaybackState.PAUSED,
+        ):
+            # a stopped player (also one that stopped for its pause) holds nothing of the queue
+            # anymore: the queue plays on from its current item
+            return queue.current_index
+        # the player owns everything up to this index and keeps playing it whatever the
+        # queue says, so it is out of bounds as both a source and a destination
+        return self.committed_index(queue_id)
 
     def _end_session(self, queue_data: PlayerQueueData, session_id: str) -> None:
         """
