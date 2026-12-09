@@ -34,7 +34,7 @@ def _fake_controller(queue: MagicMock) -> MagicMock:
 
     fake = MagicMock()
     data = PlayerQueueData(queue=cast("PlayerQueue", queue))
-    # session_id is server-side state on the record now, not on the wire queue
+    # session_id is server-side state on the record, not on the wire queue
     data.session_id = queue.session_id
     fake._queue_data = {queue.queue_id: data}
     fake.get = MagicMock(

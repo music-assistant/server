@@ -143,7 +143,8 @@ class ManagedPool:
         Build (or top up) the managed pool and return the tracks to add.
 
         :param queue_id: The queue to fill.
-        :param is_initial: True when seeding a fresh pool, False when topping up an existing one.
+        :param is_initial: True seeds a full batch from the finite sources only, which the server
+            never does; False tops the pool up to its target from all of its sources.
         :param preceding_items: The queue items the tracks will be placed behind, which the batch
             is sized and deduped against. Defaults to all of the queue's items.
         """
@@ -151,8 +152,8 @@ class ManagedPool:
             # the queue was removed while this background refill was starting up
             return []
         queue = queue_data.queue
-        # the initial fill skips dynamic playlists (each seeds its own first batch directly); a
-        # top-up folds them in so all sources are mixed, weighted and recency-gated together
+        # a top-up folds the dynamic playlists in so all sources are mixed, weighted and
+        # recency-gated together; the initial fill, which only the tests run, skips them
         sources, snapshot, windows = await self._gather(
             queue_id, queue_data.userid, include_dynamic=not is_initial
         )
@@ -286,8 +287,8 @@ class ManagedPool:
         Group the queue's source items into dynamic sources and fetch each one's candidates.
 
         :param queue_id: The queue being filled.
-        :param include_dynamic: Whether to include dynamic sources; skipped on the initial
-            fill, where each dynamic source seeds its own first batch directly.
+        :param include_dynamic: Whether to include dynamic sources; the initial fill, which only
+            the tests run, skips them.
         :param uris: Collect only the sources with these uris; None collects all of them.
         """
         if (queue_data := self.queues.queue_data_or_none(queue_id)) is None:

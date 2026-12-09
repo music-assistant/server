@@ -353,7 +353,7 @@ def test_only_a_player_paused_on_an_ended_stream_has_lost_it(
 
 
 async def test_a_playing_queue_keeps_its_slot(rig: _Rig) -> None:
-    """Only a paused queue gives up its slot; a start elsewhere waits for it as before."""
+    """Only a paused queue gives up its slot; a start elsewhere waits for it."""
     playing_item = rig.add_queue(PAUSED_QUEUE, PlaybackState.PLAYING)
     playing_buffer = await rig.fill(playing_item)
     starting_item = rig.add_queue(STARTING_QUEUE, PlaybackState.IDLE)
@@ -582,7 +582,7 @@ async def test_an_item_resuming_from_its_own_buffer_is_not_refused(rig: _Rig) ->
 
 
 async def test_a_provider_with_more_than_one_slot_keeps_the_wait(rig: _Rig) -> None:
-    """One realtime holder says nothing about the other slots, so the start waits as before."""
+    """One realtime holder says nothing about the other slots, so the start waits for one."""
     rig.provider = _provider(_TwoStreamProvider)
     first_buffer = await rig.fill(rig.add_queue(PAUSED_QUEUE, PlaybackState.PLAYING, realtime=True))
     second_buffer = await rig.fill(rig.add_queue("office", PlaybackState.PLAYING, realtime=True))

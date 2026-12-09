@@ -1,4 +1,4 @@
-"""Regression tests for delayed next-track enqueueing in the player queue stream feeder."""
+"""Tests for handing the next item to the player and preparing its audio."""
 
 from __future__ import annotations
 
@@ -302,7 +302,7 @@ async def test_a_stale_handover_hands_over_the_item_that_follows_now() -> None:
         "universal group",
     ],
 )
-async def test_every_kind_of_player_that_ships_is_handed_its_next_track_as_before(
+async def test_every_kind_of_player_that_ships_is_handed_its_next_track_by_kind(
     player_kind: Callable[[], Any], flow_mode: bool, hands_over: bool
 ) -> None:
     """A player that plays from its own queue gets its next track, a continuous stream does not."""
