@@ -27,7 +27,7 @@ dependencies = [
   "getmac==0.9.6",
   "hass-client==1.4.1",
   "mashumaro==3.22",
-  "music-assistant-models==1.1.260",
+  "music-assistant-models==1.1.261",
   "music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.393/music_assistant_frontend-2.17.393-py3-none-any.whl#sha256=e3aeea03ef994f317063ae7326845be47f7c67ae3b8bdae1f6e31249d1e9e86f",
   "mutagen==1.48.1",
   "orjson==3.11.6",
