@@ -1293,7 +1293,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         :param queue_id: queue_id of the queue to handle the command.
         """
         self._check_player_permission(queue_id)
-        queue = self._get_active_queue(queue_id)
+        queue = self._require_active_queue(queue_id)
         starts_player = queue.state != PlaybackState.PLAYING
         self._set_transitioning(queue_id, True)
         idx = self._queue_data[queue_id].queue.current_index
@@ -1320,7 +1320,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         :param queue_id: queue_id of the queue to handle the command.
         """
         self._check_player_permission(queue_id)
-        queue = self._get_active_queue(queue_id)
+        queue = self._require_active_queue(queue_id)
         starts_player = queue.state != PlaybackState.PLAYING
         self._set_transitioning(queue_id, True)
         current_index = self._queue_data[queue_id].queue.current_index
@@ -1349,7 +1349,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         """
         queue_id = self._resolve_queue_id(queue_id)
         self._check_player_permission(queue_id)
-        queue = self._get_active_queue(queue_id)
+        queue = self._require_active_queue(queue_id)
         if (current_item := queue.current_item) is None:
             raise InvalidCommand(
                 f"Queue {queue.display_name} has no item(s) loaded.",
@@ -1392,7 +1392,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         :param position: position in seconds to seek to in the current playing item.
         """
         self._check_player_permission(queue_id)
-        queue = self._get_active_queue(queue_id)
+        queue = self._require_active_queue(queue_id)
         queue_player = self.mass.players.get_player(queue_id, True)
         if queue_player is None:
             raise PlayerUnavailableError(f"Player {queue_id} is not available")
@@ -3202,8 +3202,8 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             task_id=f"queue_play_index_{queue_id}",
         )
 
-    def _get_active_queue(self, queue_id: str) -> PlayerQueue:
-        """Return the queue, or raise when it is not active."""
+    def _require_active_queue(self, queue_id: str) -> PlayerQueue:
+        """Return the queue, raising InvalidCommand when it is not active."""
         if (queue := self.get(queue_id)) is None or not queue.active:
             raise InvalidCommand(
                 f"Queue {queue_id} is not active",
