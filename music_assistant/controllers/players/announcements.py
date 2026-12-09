@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from functools import partial
 from math import ceil
 from typing import TYPE_CHECKING, cast
 
@@ -134,6 +135,16 @@ class AnnouncementsMixin(_PlayerControllerBase):
         # longer than other commands wait for the lock
         player = await self._power_on_switched_off_player(player.player_id)
         announce_data: AnnounceData | None = None
+        build_announce_data = partial(
+            self._build_announce_data,
+            player_id,
+            url,
+            message,
+            tts_engine,
+            language,
+            pre_announce,
+            pre_announce_url,
+        )
         skip_native = False
         renderer = self.mass.streams.announcement_renderer
         # the audio of an announcement that was first tried in place
@@ -145,15 +156,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 # together. A spoken message is rendered under the lock, which keeps
                 # announcements to one player in the order requested.
                 async with self.get_player_lock(player.player_id, PlayerLockPurpose.PLAYBACK):
-                    announce_data = await self._build_announce_data(
-                        player_id,
-                        url,
-                        message,
-                        tts_engine,
-                        language,
-                        pre_announce,
-                        pre_announce_url,
-                    )
+                    announce_data = await build_announce_data()
                     # kept, so the path below plays the audio that is rendered already
                     tried_render = renderer.acquire(announce_data)
                     try:
@@ -177,15 +180,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
             # requested.
             async with self.get_group_and_player_lock(player.player_id):
                 if announce_data is None:
-                    announce_data = await self._build_announce_data(
-                        player_id,
-                        url,
-                        message,
-                        tts_engine,
-                        language,
-                        pre_announce,
-                        pre_announce_url,
-                    )
+                    announce_data = await build_announce_data()
                 await self._run_announcement(
                     player, announce_data, volume_level, skip_native=skip_native
                 )
@@ -329,23 +324,9 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 # through its own (synchronized) stream instead.
                 members = self._members_announcing_in_step(player, volume_level)
                 if members is not None:
-                    # forward the request to each individual player, with the output that
-                    # was picked for it
-                    member_data = announce_data.copy()
-                    member_data["group_player_id"] = player.player_id
-                    skipped: set[str] = set()
-                    async with TaskManager(self.mass) as tg:
-                        for member, member_announce_player in members:
-                            tg.create_task(
-                                self._run_member_announcement(
-                                    member,
-                                    member_announce_player,
-                                    member_data.copy(),
-                                    volume_level,
-                                    skipped,
-                                )
-                            )
-                    if not members or len(skipped) < len(members):
+                    if await self._announce_through_members(
+                        player, members, announce_data, volume_level
+                    ):
                         return True
                     # no member played it after all, so the group plays it through its
                     # own stream
@@ -412,19 +393,58 @@ class AnnouncementsMixin(_PlayerControllerBase):
             await self._play_announcement(player, announcement, volume_level)
             return True
         finally:
-            # Cleared after restore finishes: a resume during the announcement still needs the
-            # position the queue was stopped at while this is set.
-            player.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = False
-            held_queue_id = player.extra_data.pop(ATTR_ANNOUNCEMENT_HELD_QUEUE, None)
-            if held_queue_id is not None:
-                self._release_held_queue(player, held_queue_id)
-            if held_queue_id != player.player_id:
-                # the queue of the player followed its player again too, held or not
-                self.mass.player_queues.release_after_announcement(player.player_id)
-            # the idle power off counts from here, also after a native announcement that
-            # leaves the playback state as it was
-            player.extra_data.pop(ATTR_IDLE_SINCE, None)
-            await self.mass.streams.announcement_renderer.unregister(player.player_id, render)
+            await self._end_announcement(player, render)
+
+    async def _announce_through_members(
+        self,
+        group_player: Player,
+        members: list[tuple[Player, PlayerProtocol]],
+        announce_data: AnnounceData,
+        volume_level: int | None,
+    ) -> bool:
+        """
+        Play a group's announcement on each of its members, through the protocol picked for it.
+
+        :param group_player: The group player the announcement is played on.
+        :param members: The members with the protocol each plays the announcement through,
+            see _members_announcing_in_step.
+        :param announce_data: The announcement to play.
+        :param volume_level: Optional volume level override for the announcement.
+        :return: Whether a member played it; False when none did, so the group still has to.
+        """
+        # forward the request to each individual player, with the output that
+        # was picked for it
+        member_data = announce_data.copy()
+        member_data["group_player_id"] = group_player.player_id
+        skipped: set[str] = set()
+        async with TaskManager(self.mass) as tg:
+            for member, member_announce_player in members:
+                tg.create_task(
+                    self._run_member_announcement(
+                        member,
+                        member_announce_player,
+                        member_data.copy(),
+                        volume_level,
+                        skipped,
+                    )
+                )
+        return not members or len(skipped) < len(members)
+
+    async def _end_announcement(self, player: Player, render: AnnouncementRender) -> None:
+        """Release what an announcement held on the player, also when it failed."""
+        # Cleared after restore finishes: a resume during the announcement still needs the
+        # position the queue was stopped at while this is set.
+        player.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = False
+        held_queue_id = player.extra_data.pop(ATTR_ANNOUNCEMENT_HELD_QUEUE, None)
+        if held_queue_id is not None:
+            self._release_held_queue(player, held_queue_id)
+        if held_queue_id != player.player_id:
+            # the queue of the player followed its player again too, held or not
+            self.mass.player_queues.release_after_announcement(player.player_id)
+        # the idle power off counts from here, also after a native announcement that
+        # leaves the playback state as it was
+        player.extra_data.pop(ATTR_IDLE_SINCE, None)
+        await self.mass.streams.announcement_renderer.unregister(player.player_id, render)
 
     async def _run_member_announcement(
         self,
