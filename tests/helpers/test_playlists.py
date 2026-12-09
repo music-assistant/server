@@ -6,7 +6,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp import client_exceptions
-from music_assistant_models.enums import ContentType, ExternalID, ImageType, MediaType
+from music_assistant_models.enums import (
+    ContentType,
+    ExternalID,
+    ImageType,
+    MediaType,
+    ProviderType,
+)
 from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.media_items import (
     Album,
@@ -1785,7 +1791,12 @@ def test_construct_unloaded_instance_falls_back_to_another_instance_of_the_domai
 ) -> None:
     """A file source's path moves to another instance only when that is the single one."""
     loaded_id, unloaded_id = f"{domain}--local", f"{domain}--share"
-    loaded = MagicMock(domain=domain, instance_id=loaded_id, is_streaming_provider=streaming)
+    loaded = MagicMock(
+        domain=domain,
+        instance_id=loaded_id,
+        type=ProviderType.MUSIC,
+        is_streaming_provider=streaming,
+    )
     mass = MagicMock()
     mass.get_provider.side_effect = lambda ref: loaded if ref in (domain, loaded_id) else None
     configured_ids = [loaded_id, unloaded_id][:configured]

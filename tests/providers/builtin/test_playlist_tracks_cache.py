@@ -7,7 +7,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import MediaType, ProviderType
 from music_assistant_models.media_items import Track
 
 from music_assistant.helpers.playlists import PlaylistItem, ProviderMappingInfo, generate_m3u
@@ -25,7 +25,12 @@ def _make_provider(tmp_path: Path) -> BuiltinProvider:
     provider.logger = MagicMock()
     provider.config = MagicMock(instance_id="builtin")
     provider._playlist_locks = {}
-    local = MagicMock(domain="filesystem_local", instance_id=LOCAL_ID, is_streaming_provider=False)
+    local = MagicMock(
+        domain="filesystem_local",
+        instance_id=LOCAL_ID,
+        type=ProviderType.MUSIC,
+        is_streaming_provider=False,
+    )
     cast("Any", provider.mass.get_provider).side_effect = lambda ref: (
         local if ref in ("filesystem_local", LOCAL_ID) else None
     )

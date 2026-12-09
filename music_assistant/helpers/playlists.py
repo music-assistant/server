@@ -7,11 +7,17 @@ import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 from urllib.parse import urlparse
 
 from aiohttp import ClientTimeout, client_exceptions
-from music_assistant_models.enums import ContentType, ExternalID, ImageType, MediaType
+from music_assistant_models.enums import (
+    ContentType,
+    ExternalID,
+    ImageType,
+    MediaType,
+    ProviderType,
+)
 from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.helpers import create_uri
 from music_assistant_models.media_items import (
@@ -40,6 +46,7 @@ if TYPE_CHECKING:
     from aiohttp import StreamReader
 
     from music_assistant.mass import MusicAssistant
+    from music_assistant.models.music_provider import MusicProvider
 
 
 LOGGER = logging.getLogger(__name__)
@@ -742,7 +749,8 @@ def _resolve_provider_mappings(item: PlaylistItem, mass: MusicAssistant) -> set[
             if prov and (
                 prov.instance_id in loaded_instances
                 or (
-                    not getattr(prov, "is_streaming_provider", True)
+                    prov.type == ProviderType.MUSIC
+                    and not cast("MusicProvider", prov).is_streaming_provider
                     and _count_configured_sources(mass, prov.domain) > 1
                 )
             ):
