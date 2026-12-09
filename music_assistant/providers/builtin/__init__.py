@@ -1927,11 +1927,13 @@ class BuiltinProvider(MusicProvider):
         if media_type == MediaType.SOUND_EFFECT:
             return media_item
         media_controller = self.mass.music.get_controller(media_type)
-        for prov_info in item.providers:
+        # the entry's own instances first: another instance of the domain can hold
+        # a different track under the same item id
+        lookups = [(p.item_id, p.instance_id) for p in item.providers if p.instance_id]
+        lookups += [(p.item_id, p.domain) for p in item.providers]
+        for item_id, prov_ref in lookups:
             try:
-                library_item = await media_controller.get_library_item_by_prov_id(
-                    prov_info.item_id, prov_info.domain
-                )
+                library_item = await media_controller.get_library_item_by_prov_id(item_id, prov_ref)
                 if library_item is not None:
                     return library_item
             except InvalidDataError, KeyError, NotImplementedError:
@@ -2014,8 +2016,11 @@ class BuiltinProvider(MusicProvider):
         resolved = await asyncio.gather(*tasks)
         result = [item for item in resolved if item is not None]
 
-        # a page built while a source is down is kept briefly, so it heals once the source is back
-        all_available = all(item.available for item in result)
+        # a page built while one of its sources is down is kept briefly, so it heals once
+        # the source is back
+        all_available = all(
+            item.available and all(pm.available for pm in item.provider_mappings) for item in result
+        )
         await self.mass.cache.set(
             key=cache_key,
             data=result,
