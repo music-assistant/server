@@ -336,7 +336,6 @@ async def test_repeating_queue_is_transferred_with_locked_autoplay_override() ->
     queues.resume = AsyncMock()
     queues.update_items = MagicMock()
     queues._clear = MagicMock()
-    queues._notify_audio_source_transferred = AsyncMock()
 
     await PlayerQueuesController.transfer_queue(queues, "src", "tgt", auto_play=False)
 
