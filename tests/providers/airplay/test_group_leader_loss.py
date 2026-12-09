@@ -241,7 +241,7 @@ async def _play_group(
     await scenario.play(group.player_id)
     await scenario.idle()
     assert _led_by(group) is _player_of(protocols[0])
-    assert _members(scenario, group) == [_player_of(x).name for x in protocols]
+    assert _members(scenario, group) == sorted(_player_of(x).name for x in protocols)
     assert _state(group) == PlaybackState.PLAYING
     return group
 
@@ -800,6 +800,90 @@ async def test_a_pair_that_loses_a_speaker_hands_the_group_over_as_a_whole(
         assert carrier_process.closed
         await scenario.advance(AFTER_REJOIN)
         assert _members(scenario, group) == ["Loft", "Player B", "Player C"]
+        await _stop(scenario, group)
+
+
+async def test_a_pair_that_loses_a_speaker_leaves_an_ad_hoc_group_as_a_whole(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """A stereo pair in an ad-hoc group leaves it with both speakers, and comes back."""
+    with patch.object(
+        AirPlayControlPlayer, "_connect_control_services", AsyncMock(return_value=False)
+    ):
+        for record in (
+            _pair_homepod(FIRST_HOMEPOD_ID, 0),
+            _pair_homepod(SECOND_PAIR_HOMEPOD_ID, 1),
+        ):
+            await _announce(scenario, provider, record)
+        pair = provider.get_player("apaabbcc003301")
+        assert pair is not None
+        b, c = await _receivers(scenario, provider, "BC")
+        leader = _player_of(b)
+        await scenario.mass.players.cmd_set_members(
+            leader.player_id, player_ids_to_add=[_player_of(x).player_id for x in (pair, c)]
+        )
+        await scenario.settle()
+        await scenario.play(leader.player_id)
+        await scenario.idle()
+        assert _members(scenario, leader) == ["Loft", "Player B", "Player C"]
+        (speaker,) = pair.speakers
+        carrier_process = _cli(pair)
+        remaining = [_cli(b), _cli(c)]
+
+        _cli(speaker).end()
+        await scenario.settle()
+
+        queue = scenario.queue(leader.player_id)
+        assert queue is not None
+        assert queue.state == PlaybackState.PLAYING
+        assert _members(scenario, leader) == ["Player B", "Player C"]
+        assert carrier_process.closed
+        assert [x.playback_state for x in (pair, speaker)] == [PlaybackState.IDLE] * 2
+        assert not any(process.closed for process in remaining)
+        await scenario.advance(AFTER_REJOIN)
+        assert _members(scenario, leader) == ["Loft", "Player B", "Player C"]
+        assert [x.playback_state for x in (pair, speaker)] == [PlaybackState.PLAYING] * 2
+        assert [_cli(b), _cli(c)] == remaining
+        assert not any(process.closed for process in remaining)
+        await scenario.command(scenario.mass.players.cmd_stop(leader.player_id))
+        await scenario.idle()
+
+
+async def test_a_pair_that_loses_a_speaker_leaves_a_sync_group_as_a_whole(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """A stereo pair in a sync group leaves it with both speakers, and comes back."""
+    with patch.object(
+        AirPlayControlPlayer, "_connect_control_services", AsyncMock(return_value=False)
+    ):
+        for record in (
+            _pair_homepod(FIRST_HOMEPOD_ID, 0),
+            _pair_homepod(SECOND_PAIR_HOMEPOD_ID, 1),
+        ):
+            await _announce(scenario, provider, record)
+        pair = provider.get_player("apaabbcc003301")
+        assert pair is not None
+        b, c = await _receivers(scenario, provider, "BC")
+        group = await _play_group(scenario, [b, pair, c])
+        (speaker,) = pair.speakers
+        carrier_process = _cli(pair)
+        remaining = [_cli(b), _cli(c)]
+
+        _cli(speaker).end()
+        await scenario.settle()
+
+        assert _state(group) == PlaybackState.PLAYING
+        assert _led_by(group) is _player_of(b)
+        assert b.group_members == [b.protocol_id, c.protocol_id]
+        assert carrier_process.closed
+        assert [x.playback_state for x in (pair, speaker)] == [PlaybackState.IDLE] * 2
+        assert not any(process.closed for process in remaining)
+        await scenario.advance(AFTER_REJOIN)
+        assert set(b.group_members) == {b.protocol_id, c.protocol_id, pair.protocol_id}
+        assert _members(scenario, group) == ["Loft", "Player B", "Player C"]
+        assert [x.playback_state for x in (pair, speaker)] == [PlaybackState.PLAYING] * 2
+        assert [_cli(b), _cli(c)] == remaining
+        assert not any(process.closed for process in remaining)
         await _stop(scenario, group)
 
 

@@ -1114,6 +1114,7 @@ class AirPlayStream:
         # the ungroup below mutates the group state (create_task
         # starts eagerly).
         was_leader = bool(owner.group_members)
+        plays_alone = not was_leader and not owner.synced_to
         group_id = owner.player.active_group if owner.player else None
         if owner.synced_to:
             rejoin_candidates = [owner.synced_to]
@@ -1155,12 +1156,7 @@ class AirPlayStream:
                 owner.schedule_group_rejoin(rejoin_candidates, group_id, after=leaving)
             else:
                 owner.schedule_group_rejoin(rejoin_candidates, group_id)
-        if (
-            (owner is not player or player.speakers)
-            and not was_leader
-            and not owner.synced_to
-            and (session := self.session)
-        ):
+        if (owner is not player or player.speakers) and plays_alone and (session := self.session):
             # a set plays on all of its speakers or not at all
             self.mass.create_task(session.stop())
         return was_leader
