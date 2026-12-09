@@ -192,34 +192,6 @@
         "replace": "Replace the queue"
       }
     },
-    "default_enqueue_option_audiobook": {
-      "label": "Default enqueue option for Audiobook item(s).",
-      "options": {
-        "play": "Play (and keep queue)",
-        "replace": "Play (and replace queue)"
-      }
-    },
-    "default_enqueue_option_podcast": {
-      "label": "Default enqueue option for Podcast item(s).",
-      "options": {
-        "play": "Play (and keep queue)",
-        "replace": "Play (and replace queue)"
-      }
-    },
-    "default_enqueue_option_podcast_episode": {
-      "label": "Default enqueue option for Podcast-episode item(s).",
-      "options": {
-        "play": "Play (and keep queue)",
-        "replace": "Play (and replace queue)"
-      }
-    },
-    "default_enqueue_option_folder": {
-      "label": "Default enqueue option for Folder item(s).",
-      "options": {
-        "play": "Play (and keep queue)",
-        "replace": "Play (and replace queue)"
-      }
-    },
     "default_play_action_album_track": {
       "label": "Playing a track from an album",
       "description": "Choose whether the album continues after the track you picked, or only that track is played.",
