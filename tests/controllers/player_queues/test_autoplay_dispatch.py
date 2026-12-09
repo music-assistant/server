@@ -7,6 +7,7 @@ or audiobook with its own successor, and a live source (radio/audio source) is l
 
 from __future__ import annotations
 
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -574,6 +575,15 @@ def _tracker() -> Any:
         )
     }
     tracker.mass.players.get_player.return_value.offline_by_power_control = False
+    # the end of queue handling runs its steps as methods of the tracker
+    for name in (
+        "_handle_idle_with_next_item",
+        "_settle_or_resume_delayed",
+        "_continue_from_dynamic_source",
+        "_still_at_its_end",
+        "_switched_off",
+    ):
+        setattr(tracker, name, partial(getattr(PlaybackTrackerMixin, name), tracker))
     return tracker
 
 

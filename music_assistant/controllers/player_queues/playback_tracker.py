@@ -75,7 +75,7 @@ if TYPE_CHECKING:
     from music_assistant_models.player_queue import PlayerQueue, PlayLogEntry
     from music_assistant_models.queue_item import QueueItem
 
-    from music_assistant.controllers.player_queues.state import PlayerQueueData
+    from music_assistant.controllers.player_queues.state import PlayerQueueData, SleepTimerTarget
 
 
 # media types that never put a queue in the ended state: a live source has no natural end,
@@ -566,7 +566,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         # only a queue this server has can be evidence; anything else is unknown media
         return next((x for x in candidates if x and x in self._queue_data), None)
 
-    def _handle_end_of_queue(  # noqa: C901, PLR0915
+    def _handle_end_of_queue(
         self, queue: PlayerQueue, prev_state: CompareState, new_state: CompareState
     ) -> None:
         """Advance or settle a queue whose player went idle at the end of an item."""
@@ -583,25 +583,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             # a pause or a stop is not the end of the queue; the stop of a sleep timer is handled
             # below, as it ends playback at the point the timer waited for
             return
-        # check if no more items in the queue (next_item should be None at end of queue)
-        if queue.next_item is not None:
-            if (
-                sleep_timer_stopped_target is not None
-                and (stopped_item := queue.current_item) is not None
-                and stopped_item.queue_item_id == sleep_timer_stopped_target.queue_item_id
-                and sleep_timer_stopped_target.stop_position >= (stopped_item.duration or 0)
-                and (next_index := self.index_by_id(queue.queue_id, queue.next_item.queue_item_id))
-                is not None
-            ):
-                # the sleep timer stopped at the end of the item: playing on starts the next one
-                queue.current_index = next_index
-                queue.current_item = queue.next_item
-                queue.next_item = self.get_next_item(queue.queue_id, next_index)
-                queue.elapsed_time = 0
-                queue.elapsed_time_last_updated = time.time()
-                queue.resume_pos = 0
-            elif sleep_timer_stopped_target is None:
-                self._schedule_end_of_item_advance(queue, prev_state)
+        if self._handle_idle_with_next_item(queue, prev_state, sleep_timer_stopped_target):
             return
         # check if we had a previous item playing
         if prev_state["current_item_id"] is None:
@@ -617,129 +599,16 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             # it was switched off, so it did not reach the end of the queue either
             return
 
-        # retrieve prev_item here so it's available in the _settle_or_resume_delayed closure
+        # retrieve prev_item here so it's available to _settle_or_resume_delayed
         # regardless of which code path (flow mode or non-flow mode) creates the task
         prev_item = prev_state["current_item"]
 
         if prev_item is not None and prev_item.media_type in UNENDABLE_MEDIA_TYPES:
             return
 
-        def _switched_off() -> bool:
-            # a player switched off meanwhile is not powered on again to continue playback
-            player = self.mass.players.get_player(queue.queue_id)
-            return player is not None and player.offline_by_power_control
-
         # the check belongs to the playback that went idle here, which is not the session that
         # started last when a play started before its player was seen idle
         session_id = queue_data.played_session_id
-
-        async def _still_at_its_end() -> bool:
-            # a command that holds the player (a play action that starts the queue, a stop) is
-            # done first; a player that stays busy keeps its queue as it is
-            try:
-                async with self.mass.players.get_group_and_player_lock(queue.queue_id):
-                    pass
-            except ResourceBusyError:
-                return False
-            if self._queue_data.get(queue.queue_id) is not queue_data:
-                # the queue was removed or re-registered
-                return False
-            if queue.state != PlaybackState.IDLE:
-                return False
-            if queue_data.started_session_id != session_id:
-                # a play started since, which has the queue also while its player does not
-                # report that it plays yet, and when a stop ended it before that
-                return False
-            return not _switched_off()
-
-        async def _settle_or_resume_delayed() -> None:
-            if sleep_timer_stopped_target is not None:
-                # the sleep timer ended playback here: nothing resumes or refills the queue
-                self._finish_queue(queue, prev_item)
-                return
-            for _ in range(5):
-                await asyncio.sleep(1)
-                if not await _still_at_its_end():
-                    return
-                if queue.next_item is not None:
-                    return
-                # check the actual queue items list for newly added items
-                # queue.next_item may be stale as it's only updated during PLAYING/PAUSED
-                if queue.current_index is not None and (
-                    next_item := self.get_next_item(queue.queue_id, queue.current_index)
-                ):
-                    next_index = self.index_by_id(queue.queue_id, next_item.queue_item_id)
-                    if next_index is not None:
-                        self.logger.info(
-                            "Items added to queue while idle, resuming playback for %s",
-                            queue.display_name,
-                        )
-                        with self.mass.players.without_member_power_on():
-                            await self.play_index(queue.queue_id, next_index)
-                    return
-            # If the queue was started from a dynamic source, fetch fresh tracks and continue.
-            dynamic_source = find_dynamic_source(queue_data)
-            if dynamic_source is not None:
-                try:
-                    # Restore the queue owner's user context so provider filters and
-                    # per-user logic (e.g. smart playlist dedup) are respected during
-                    # this background refill, mirroring _fill_dynamic_tracks.
-                    playback_user = (
-                        await self.mass.webserver.auth.get_user(queue_data.userid)
-                        if queue_data.userid
-                        else None
-                    )
-                    set_current_user(playback_user)
-                    # the refill runs as the owner, not as a user the scheduling call impersonated
-                    set_impersonated_user(None)
-                    dynamic_tracks = await self._media_resolver.get_dynamic_source_tracks(
-                        dynamic_source
-                    )
-                    dynamic_tracks = await without_disliked_tracks(
-                        self.mass, queue_data.userid, dynamic_tracks
-                    )
-                    if not await _still_at_its_end():
-                        return
-                    if dynamic_tracks:
-                        queue_items = [
-                            build_queue_item(
-                                queue.queue_id,
-                                x,
-                                userid=queue_data.userid,
-                                origin=origin_for(dynamic_source, x),
-                            )
-                            for x in dynamic_tracks
-                            if x.available
-                        ]
-                        if queue_items:
-                            cur_index = queue.current_index or 0
-                            await self.load(
-                                queue.queue_id,
-                                queue_items,
-                                insert_at_index=cur_index + 1,
-                                keep_remaining=False,
-                                keep_played=True,
-                                shuffle=False,
-                            )
-                            if queue.current_index is not None and (
-                                next_item := self.get_next_item(queue.queue_id, queue.current_index)
-                            ):
-                                next_index = self.index_by_id(
-                                    queue.queue_id, next_item.queue_item_id
-                                )
-                                if next_index is not None:
-                                    with self.mass.players.without_member_power_on():
-                                        await self.play_index(queue.queue_id, next_index)
-                                    return
-                except MusicAssistantError as err:
-                    self.logger.warning(
-                        "Failed to refresh dynamic source %s for queue %s: %s",
-                        getattr(dynamic_source, "name", repr(dynamic_source)),
-                        queue.display_name,
-                        err,
-                    )
-            if await _still_at_its_end():
-                self._finish_queue(queue, prev_item)
 
         # all checks passed, we stopped playback at the last (or single) track of the queue
         # now determine if the item was fully played before settling/resuming
@@ -759,7 +628,9 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 ):
                     return
                 self.mass.create_task(
-                    _settle_or_resume_delayed(),
+                    self._settle_or_resume_delayed(
+                        queue, queue_data, prev_item, session_id, sleep_timer_stopped_target
+                    ),
                     task_name=f"settle_or_resume_{queue.queue_id}",
                     task_id=f"settle_or_resume_{queue.queue_id}",
                     abort_existing=True,
@@ -774,7 +645,9 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         else:
             # No current item means player has already cleared it, safe to settle the queue
             self.mass.create_task(
-                _settle_or_resume_delayed(),
+                self._settle_or_resume_delayed(
+                    queue, queue_data, prev_item, session_id, sleep_timer_stopped_target
+                ),
                 task_name=f"settle_or_resume_{queue.queue_id}",
                 task_id=f"settle_or_resume_{queue.queue_id}",
                 abort_existing=True,
@@ -788,11 +661,173 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         # only settle if the last track was played to near completion (within 5 seconds of end)
         if seconds_played >= (duration or 3600) - 5:
             self.mass.create_task(
-                _settle_or_resume_delayed(),
+                self._settle_or_resume_delayed(
+                    queue, queue_data, prev_item, session_id, sleep_timer_stopped_target
+                ),
                 task_name=f"settle_or_resume_{queue.queue_id}",
                 task_id=f"settle_or_resume_{queue.queue_id}",
                 abort_existing=True,
             )
+
+    def _handle_idle_with_next_item(
+        self,
+        queue: PlayerQueue,
+        prev_state: CompareState,
+        sleep_timer_stopped_target: SleepTimerTarget | None,
+    ) -> bool:
+        """Handle an idle player whose queue still has a next item; False when it has none."""
+        # check if no more items in the queue (next_item should be None at end of queue)
+        if queue.next_item is not None:
+            if (
+                sleep_timer_stopped_target is not None
+                and (stopped_item := queue.current_item) is not None
+                and stopped_item.queue_item_id == sleep_timer_stopped_target.queue_item_id
+                and sleep_timer_stopped_target.stop_position >= (stopped_item.duration or 0)
+                and (next_index := self.index_by_id(queue.queue_id, queue.next_item.queue_item_id))
+                is not None
+            ):
+                # the sleep timer stopped at the end of the item: playing on starts the next one
+                queue.current_index = next_index
+                queue.current_item = queue.next_item
+                queue.next_item = self.get_next_item(queue.queue_id, next_index)
+                queue.elapsed_time = 0
+                queue.elapsed_time_last_updated = time.time()
+                queue.resume_pos = 0
+            elif sleep_timer_stopped_target is None:
+                self._schedule_end_of_item_advance(queue, prev_state)
+            return True
+        return False
+
+    async def _settle_or_resume_delayed(
+        self,
+        queue: PlayerQueue,
+        queue_data: PlayerQueueData,
+        prev_item: QueueItem | None,
+        session_id: str | None,
+        sleep_timer_stopped_target: SleepTimerTarget | None,
+    ) -> None:
+        """Play on when items arrived or a dynamic source refills the ended queue, else end it."""
+        if sleep_timer_stopped_target is not None:
+            # the sleep timer ended playback here: nothing resumes or refills the queue
+            self._finish_queue(queue, prev_item)
+            return
+        for _ in range(5):
+            await asyncio.sleep(1)
+            if not await self._still_at_its_end(queue, queue_data, session_id):
+                return
+            if queue.next_item is not None:
+                return
+            # check the actual queue items list for newly added items
+            # queue.next_item may be stale as it's only updated during PLAYING/PAUSED
+            if queue.current_index is not None and (
+                next_item := self.get_next_item(queue.queue_id, queue.current_index)
+            ):
+                next_index = self.index_by_id(queue.queue_id, next_item.queue_item_id)
+                if next_index is not None:
+                    self.logger.info(
+                        "Items added to queue while idle, resuming playback for %s",
+                        queue.display_name,
+                    )
+                    with self.mass.players.without_member_power_on():
+                        await self.play_index(queue.queue_id, next_index)
+                return
+        if await self._continue_from_dynamic_source(queue, queue_data, session_id):
+            return
+        if await self._still_at_its_end(queue, queue_data, session_id):
+            self._finish_queue(queue, prev_item)
+
+    async def _continue_from_dynamic_source(
+        self, queue: PlayerQueue, queue_data: PlayerQueueData, session_id: str | None
+    ) -> bool:
+        """Play on from the queue's dynamic source; False when the queue still has to settle."""
+        # If the queue was started from a dynamic source, fetch fresh tracks and continue.
+        dynamic_source = find_dynamic_source(queue_data)
+        if dynamic_source is not None:
+            try:
+                # Restore the queue owner's user context so provider filters and
+                # per-user logic (e.g. smart playlist dedup) are respected during
+                # this background refill, mirroring _fill_dynamic_tracks.
+                playback_user = (
+                    await self.mass.webserver.auth.get_user(queue_data.userid)
+                    if queue_data.userid
+                    else None
+                )
+                set_current_user(playback_user)
+                # the refill runs as the owner, not as a user the scheduling call impersonated
+                set_impersonated_user(None)
+                dynamic_tracks = await self._media_resolver.get_dynamic_source_tracks(
+                    dynamic_source
+                )
+                dynamic_tracks = await without_disliked_tracks(
+                    self.mass, queue_data.userid, dynamic_tracks
+                )
+                if not await self._still_at_its_end(queue, queue_data, session_id):
+                    return True
+                if dynamic_tracks:
+                    queue_items = [
+                        build_queue_item(
+                            queue.queue_id,
+                            x,
+                            userid=queue_data.userid,
+                            origin=origin_for(dynamic_source, x),
+                        )
+                        for x in dynamic_tracks
+                        if x.available
+                    ]
+                    if queue_items:
+                        cur_index = queue.current_index or 0
+                        await self.load(
+                            queue.queue_id,
+                            queue_items,
+                            insert_at_index=cur_index + 1,
+                            keep_remaining=False,
+                            keep_played=True,
+                            shuffle=False,
+                        )
+                        if queue.current_index is not None and (
+                            next_item := self.get_next_item(queue.queue_id, queue.current_index)
+                        ):
+                            next_index = self.index_by_id(queue.queue_id, next_item.queue_item_id)
+                            if next_index is not None:
+                                with self.mass.players.without_member_power_on():
+                                    await self.play_index(queue.queue_id, next_index)
+                                return True
+            except MusicAssistantError as err:
+                self.logger.warning(
+                    "Failed to refresh dynamic source %s for queue %s: %s",
+                    getattr(dynamic_source, "name", repr(dynamic_source)),
+                    queue.display_name,
+                    err,
+                )
+        return False
+
+    async def _still_at_its_end(
+        self, queue: PlayerQueue, queue_data: PlayerQueueData, session_id: str | None
+    ) -> bool:
+        """Return whether the queue still stands idle where the given playback ended."""
+        # a command that holds the player (a play action that starts the queue, a stop) is
+        # done first; a player that stays busy keeps its queue as it is
+        try:
+            async with self.mass.players.get_group_and_player_lock(queue.queue_id):
+                pass
+        except ResourceBusyError:
+            return False
+        if self._queue_data.get(queue.queue_id) is not queue_data:
+            # the queue was removed or re-registered
+            return False
+        if queue.state != PlaybackState.IDLE:
+            return False
+        if queue_data.started_session_id != session_id:
+            # a play started since, which has the queue also while its player does not
+            # report that it plays yet, and when a stop ended it before that
+            return False
+        return not self._switched_off(queue)
+
+    def _switched_off(self, queue: PlayerQueue) -> bool:
+        """Return whether the player of the queue was switched off at its power control."""
+        # a player switched off meanwhile is not powered on again to continue playback
+        player = self.mass.players.get_player(queue.queue_id)
+        return player is not None and player.offline_by_power_control
 
     def _finish_queue(self, queue: PlayerQueue, prev_item: QueueItem | None) -> None:
         """
