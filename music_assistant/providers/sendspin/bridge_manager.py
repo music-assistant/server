@@ -36,6 +36,7 @@ from music_assistant.constants import (
     CONF_PLAYERS,
     CONF_PROTOCOL_EXPERIMENTAL_NOTE,
     CONF_PROTOCOL_OFF_BY_DEFAULT,
+    CONF_PROVIDERS,
     CONF_UNDERLYING_PLAYER_ID,
 )
 
@@ -97,6 +98,8 @@ class BridgeConnection:
     qualifies: bool = False
     # the bridge priority of its manager, None while its provider is not loaded
     priority: int | None = DEFAULT_BRIDGE_PRIORITY
+    # its provider is not loaded because loading it failed, not because it still loads
+    load_failed: bool = False
 
 
 def select_carrier(
@@ -108,7 +111,8 @@ def select_carrier(
     That is the connection with the best (lowest) bridge priority that holds the output. A
     connection the user has switched on holds it when it qualifies while it is attached, and
     when it is the one that carried the output before while it is away. One whose provider
-    still loads comes first, as its priority is not known yet.
+    still loads comes first, as its priority is not known yet; one whose provider failed to
+    load comes last.
 
     :param connections: The protocols of the player that can be bridged.
     :param stored_carrier_id: Id of the protocol the stored output rides on, if any.
@@ -776,9 +780,9 @@ class SendspinBridgeManagerBase[BridgeT: SendspinBridge](ABC):
 
 
 def _place_in_order(connection: BridgeConnection) -> tuple[int, int, str, str]:
-    """Return the sort key of a connection: one of an unloaded provider first, then by priority."""
+    """Return the sort key of a connection: a loading provider first, a failed one last."""
     if connection.priority is None:
-        return (0, 0, connection.domain, connection.protocol_id)
+        return (2 if connection.load_failed else 0, 0, connection.domain, connection.protocol_id)
     return (1, connection.priority, connection.domain, connection.protocol_id)
 
 
@@ -844,7 +848,14 @@ def _get_connections(mass: MusicAssistant, player: Player) -> list[BridgeConnect
         else:
             continue
         connections[protocol_id] = BridgeConnection(
-            protocol_id, domain, switched_on=switched_on, attached=False, priority=priority
+            protocol_id,
+            domain,
+            switched_on=switched_on,
+            attached=False,
+            priority=priority,
+            # a successful load clears the error of the provider
+            load_failed=priority is None
+            and mass.config.get(f"{CONF_PROVIDERS}/{provider_id}/last_error") is not None,
         )
     for protocol, manager in _get_managed_protocols(player):
         connections[protocol.protocol_id] = BridgeConnection(

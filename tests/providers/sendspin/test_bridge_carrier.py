@@ -324,6 +324,20 @@ def test_a_stored_carrier_whose_provider_loads_holds_its_place(domain: str) -> N
     assert select_carrier([loading, _there(CAST)], None) == CAST
 
 
+@pytest.mark.parametrize("domain", [AIRPLAY, SQUEEZELITE, CAST, "community"])
+def test_a_stored_carrier_whose_provider_failed_to_load_gives_way(domain: str) -> None:
+    """A bridge that is there takes the output from a stored carrier whose provider failed."""
+    failed = BridgeConnection(
+        domain, domain, switched_on=True, attached=False, priority=None, load_failed=True
+    )
+    other = AIRPLAY if domain == SQUEEZELITE else SQUEEZELITE
+
+    for order in itertools.permutations([failed, _there(other)]):
+        assert select_carrier(order, domain) == other
+    # with no other bridge there it keeps the output, as it does while it is away
+    assert select_carrier([failed, _off(other)], domain) == domain
+
+
 # ---------------------------------------------------------------- the connections of a player
 
 
@@ -352,6 +366,18 @@ async def test_the_connections_follow_the_config_and_what_is_attached() -> None:
         # its provider is not loaded, so its priority is not known yet
         "chromecast": BridgeConnection(CAST_ID, "chromecast", True, attached=False, priority=None),
     }
+
+    device.config.set("providers/chromecast/last_error", {"error_code": 1, "message": "failed"})
+
+    cast_connection = next(
+        connection
+        for connection in bridge_manager._get_connections(device.mass, cast("Any", device.player))
+        if connection.domain == "chromecast"
+    )
+
+    assert cast_connection == BridgeConnection(
+        CAST_ID, "chromecast", True, attached=False, priority=None, load_failed=True
+    )
 
 
 class _CommunityBridgeManager(SendspinBridgeManagerBase[Any]):
