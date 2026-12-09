@@ -1257,10 +1257,15 @@ class MusicbrainzProvider(MetadataProvider):
         # regional variants of one product share its barcode; the official worldwide
         # digital one is the edition the streaming services carry
         candidates.sort(key=_edition_rank)
+        # a release group holds the editions of one album, so a barcode found in only one
+        # names the album and needs just its title or one of its artists to confirm it,
+        # while a barcode shared by different albums needs the title and first artist
+        one_album = len({candidate.release_group.id for candidate in candidates}) == 1
+        matches = _shares_title_or_artist if one_album else release_matches_album
         for candidate in candidates[:MAX_BARCODE_DETAIL_FETCHES]:
             with suppress(InvalidDataError):
                 release = await self.get_release_details(candidate.id)
-                if release_matches_album(release, album):
+                if matches(release, album):
                     return release
         return None
 
@@ -1579,6 +1584,16 @@ def _matching_artist_credit(
                 if compare_strings(alias.name, artist_name, strict):
                     return artist_credit.artist
     return None
+
+
+def _shares_title_or_artist(release: MusicBrainzRelease, album: Album) -> bool:
+    """Return whether a release has the album's title or credits any of its artists."""
+    if compare_album_name(release.title, album.name):
+        return True
+    return any(
+        _matching_artist_credit(release.artist_credit or [], artist.name)
+        for artist in album.artists
+    )
 
 
 def _artist_names_match(mb_artist: MusicBrainzArtist, artist_name: str) -> bool:

@@ -1029,6 +1029,7 @@ def _edition(
     date: str | None = "2016-05-06",
     spotify_id: str | None = None,
     credit: dict[str, Any] | None = None,
+    release_group: str = "rg-in-rainbows",
 ) -> dict[str, Any]:
     """Return one release as a barcode search or release group browse lists it."""
     edition: dict[str, Any] = {
@@ -1038,7 +1039,7 @@ def _edition(
         "date": date,
         "country": country,
         "barcode": BARCODE,
-        "release-group": {"id": "rg-in-rainbows", "title": "In Rainbows", "primary-type": "Album"},
+        "release-group": {"id": release_group, "title": "In Rainbows", "primary-type": "Album"},
         "artist-credit": [credit or _radiohead_credit()],
         "media": [
             {"format": media_format, "track-count": count, "position": position}
@@ -1547,12 +1548,12 @@ async def test_resolve_release_by_barcode_prefers_the_official_worldwide_digital
 
 
 async def test_resolve_release_by_barcode_rejects_another_album_and_stops_after_two() -> None:
-    """A release that is not the album by title or artist is skipped; two are fetched at most."""
+    """On a barcode shared by albums, one not the album by title or artist is skipped."""
     candidates = {
         "count": 3,
         "releases": [
-            _edition("rel-1", title="OK Computer"),
-            _edition("rel-2", credit=_credit("Muse", "artist-muse")),
+            _edition("rel-1", title="OK Computer", release_group="rg-ok-computer"),
+            _edition("rel-2", credit=_credit("Muse", "artist-muse"), release_group="rg-muse"),
             _edition("rel-3"),
         ],
     }
@@ -1567,6 +1568,47 @@ async def test_resolve_release_by_barcode_rejects_another_album_and_stops_after_
         }
     )
     album = _album_item(external_ids={(ExternalID.BARCODE, BARCODE)})
+
+    assert await provider.resolve_release(album) is None
+    assert _requested(get_data) == ["release?query", "release/rel-1", "release/rel-2"]
+
+
+async def test_resolve_release_by_barcode_of_one_album_needs_title_or_any_artist() -> None:
+    """A barcode whose releases are one album is taken when any credited artist is the album's."""
+    artist_credit = [_radiohead_credit(), _credit("Nigel Godrich", "artist-godrich")]
+    candidates = {"count": 2, "releases": [_edition("rel-1"), _edition("rel-2", country="GB")]}
+    provider, get_data = _routed_provider(
+        {
+            "release?query": candidates,
+            "release/rel-1": _release_lookup("rel-1", **{"artist-credit": artist_credit}),
+        }
+    )
+    album = _album_item(
+        name="Radiohead: In Rainbows",
+        artist="Nigel Godrich",
+        external_ids={(ExternalID.BARCODE, BARCODE)},
+    )
+
+    release = await provider.resolve_release(album)
+
+    assert release is not None
+    assert release.id == "rel-1"
+    assert _requested(get_data) == ["release?query", "release/rel-1"]
+
+
+async def test_resolve_release_by_barcode_of_one_album_rejects_another_title_and_artist() -> None:
+    """A barcode whose releases are one album is still refused when neither title nor artist fit."""
+    candidates = {"count": 2, "releases": [_edition("rel-1"), _edition("rel-2", country="GB")]}
+    provider, get_data = _routed_provider(
+        {
+            "release?query": candidates,
+            "release/rel-1": _release_lookup("rel-1"),
+            "release/rel-2": _release_lookup("rel-2"),
+        }
+    )
+    album = _album_item(
+        name="OK Computer", artist="Muse", external_ids={(ExternalID.BARCODE, BARCODE)}
+    )
 
     assert await provider.resolve_release(album) is None
     assert _requested(get_data) == ["release?query", "release/rel-1", "release/rel-2"]
