@@ -72,6 +72,10 @@ and the targets for playback, and coordinates with several sibling controllers:
   current user into background work.
 - **Metadata Controller (`mass.metadata`)** — builds image URLs when constructing the playback
   payload for a queue item.
+- **Plugin providers** — each one's `on_queue_start` is awaited right before newly enqueued media
+  starts playing (a play, a replace, or a dynamic rebuild that starts playback), while the items
+  from the start index on can still be changed. A plugin that fails is logged and playback starts
+  anyway.
 
 ## Data Model
 
