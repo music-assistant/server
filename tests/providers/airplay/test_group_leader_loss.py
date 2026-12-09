@@ -772,10 +772,41 @@ async def test_an_ad_hoc_group_moves_its_queue_to_a_member(
     await scenario.idle()
 
 
+async def _end_pair_streams(scenario: Scenario, pair: AirPlayPlayer, lost: str) -> None:
+    """
+    End streams of a stereo pair that plays in a group.
+
+    :param pair: The protocol of the HomePod that carries the pair.
+    :param lost: Which streams end: the one of its other speaker, the one of the HomePod that
+        carries it while the session still writes to it, or both at once.
+    """
+    (speaker,) = pair.speakers
+    if lost == "carrier":
+        session = pair.session
+        assert session is not None
+        session._player_ffmpeg[pair.protocol_id] = cast("Any", _StuckFFmpeg(_cli(pair)))
+        await scenario.advance(1)
+        assert session._lock.locked()
+        scenario.expect_log("due to write error")
+    ending: dict[str, list[AirPlayPlayer]] = {
+        "speaker": [speaker],
+        "carrier": [pair],
+        "both": [pair, speaker],
+    }
+    for protocol in ending[lost]:
+        _cli(protocol).end()
+    await scenario.settle()
+
+
+@pytest.mark.parametrize("lost", ["speaker", "carrier", "both"])
 async def test_a_pair_that_loses_a_speaker_hands_the_group_over_as_a_whole(
-    scenario: Scenario, provider: AirPlayProvider
+    scenario: Scenario, provider: AirPlayProvider, lost: str
 ) -> None:
-    """A stereo pair that leads a group leaves it with both speakers, and the others play on."""
+    """
+    A stereo pair that leads a group leaves it with both speakers, and the others play on.
+
+    :param lost: Which streams of the pair end.
+    """
     with patch.object(
         AirPlayControlPlayer, "_connect_control_services", AsyncMock(return_value=False)
     ):
@@ -788,11 +819,9 @@ async def test_a_pair_that_loses_a_speaker_hands_the_group_over_as_a_whole(
         assert pair is not None
         b, c = await _receivers(scenario, provider, "BC")
         group = await _play_group(scenario, [pair, b, c])
-        (speaker,) = pair.speakers
         carrier_process = _cli(pair)
 
-        _cli(speaker).end()
-        await scenario.settle()
+        await _end_pair_streams(scenario, pair, lost)
 
         assert _state(group) == PlaybackState.PLAYING
         assert _led_by(group) is _player_of(b)
@@ -803,10 +832,15 @@ async def test_a_pair_that_loses_a_speaker_hands_the_group_over_as_a_whole(
         await _stop(scenario, group)
 
 
+@pytest.mark.parametrize("lost", ["speaker", "carrier", "both"])
 async def test_a_pair_that_loses_a_speaker_leaves_an_ad_hoc_group_as_a_whole(
-    scenario: Scenario, provider: AirPlayProvider
+    scenario: Scenario, provider: AirPlayProvider, lost: str
 ) -> None:
-    """A stereo pair in an ad-hoc group leaves it with both speakers, and comes back."""
+    """
+    A stereo pair in an ad-hoc group leaves it with both speakers, and comes back.
+
+    :param lost: Which streams of the pair end.
+    """
     with patch.object(
         AirPlayControlPlayer, "_connect_control_services", AsyncMock(return_value=False)
     ):
@@ -830,8 +864,7 @@ async def test_a_pair_that_loses_a_speaker_leaves_an_ad_hoc_group_as_a_whole(
         carrier_process = _cli(pair)
         remaining = [_cli(b), _cli(c)]
 
-        _cli(speaker).end()
-        await scenario.settle()
+        await _end_pair_streams(scenario, pair, lost)
 
         queue = scenario.queue(leader.player_id)
         assert queue is not None
@@ -849,10 +882,45 @@ async def test_a_pair_that_loses_a_speaker_leaves_an_ad_hoc_group_as_a_whole(
         await scenario.idle()
 
 
-async def test_a_pair_that_loses_a_speaker_leaves_a_sync_group_as_a_whole(
-    scenario: Scenario, provider: AirPlayProvider
+@pytest.mark.parametrize("lost", ["speaker", "carrier", "both"])
+async def test_a_pair_that_plays_on_its_own_and_loses_a_speaker_stops(
+    scenario: Scenario, provider: AirPlayProvider, lost: str
 ) -> None:
-    """A stereo pair in a sync group leaves it with both speakers, and comes back."""
+    """
+    A stereo pair that plays on its own stops on both speakers when it loses one.
+
+    :param lost: Which streams of the pair end.
+    """
+    with patch.object(
+        AirPlayControlPlayer, "_connect_control_services", AsyncMock(return_value=False)
+    ):
+        for record in (
+            _pair_homepod(FIRST_HOMEPOD_ID, 0),
+            _pair_homepod(SECOND_PAIR_HOMEPOD_ID, 1),
+        ):
+            await _announce(scenario, provider, record)
+        pair = provider.get_player("apaabbcc003301")
+        assert pair is not None
+        (speaker,) = pair.speakers
+        await scenario.play(_player_of(pair).player_id)
+        await scenario.idle()
+        assert [x.playback_state for x in (pair, speaker)] == [PlaybackState.PLAYING] * 2
+        processes = [_cli(pair), _cli(speaker)]
+
+        await _end_pair_streams(scenario, pair, lost)
+
+        assert all(process.closed for process in processes)
+
+
+@pytest.mark.parametrize("lost", ["speaker", "carrier", "both"])
+async def test_a_pair_that_loses_a_speaker_leaves_a_sync_group_as_a_whole(
+    scenario: Scenario, provider: AirPlayProvider, lost: str
+) -> None:
+    """
+    A stereo pair in a sync group leaves it with both speakers, and comes back.
+
+    :param lost: Which streams of the pair end.
+    """
     with patch.object(
         AirPlayControlPlayer, "_connect_control_services", AsyncMock(return_value=False)
     ):
@@ -869,8 +937,7 @@ async def test_a_pair_that_loses_a_speaker_leaves_a_sync_group_as_a_whole(
         carrier_process = _cli(pair)
         remaining = [_cli(b), _cli(c)]
 
-        _cli(speaker).end()
-        await scenario.settle()
+        await _end_pair_streams(scenario, pair, lost)
 
         assert _state(group) == PlaybackState.PLAYING
         assert _led_by(group) is _player_of(b)
