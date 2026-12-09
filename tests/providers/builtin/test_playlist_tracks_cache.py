@@ -60,7 +60,7 @@ def _entry(*instance_ids: str) -> PlaylistItem:
 async def test_entry_of_an_unloaded_file_source_stays_on_its_own_source(
     tmp_path: Path, instance_ids: tuple[str, ...], expiration: int
 ) -> None:
-    """An entry keeps its own source when it is down, and that page is cached only briefly."""
+    """An entry keeps its own source when it is down, a page with an entry that can't play is kept briefly."""
     provider = _make_provider(tmp_path)
     m3u = generate_m3u("Road trip", [_entry(*instance_ids)])
     provider._read_m3u_file = AsyncMock(return_value=m3u)  # type: ignore[method-assign]
