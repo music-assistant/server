@@ -25,7 +25,7 @@ import logging
 import re
 from collections.abc import Callable
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from aiosendspin.models.core import ClientHelloPayload
 from aiosendspin.models.core import DeviceInfo as SendspinDeviceInfo
@@ -960,6 +960,8 @@ class SendspinChromecastBridge:
 
 class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinChromecastBridge]):
     """Manages Sendspin bridges for all Chromecast players."""
+
+    bridge_priority: ClassVar[int] = 30
 
     experimental_note = SENDSPIN_CAST_EXPERIMENTAL_NOTE
 

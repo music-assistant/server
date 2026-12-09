@@ -126,6 +126,11 @@ class SnapCastPlayer(PlayerProtocol):
         return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
 
     @property
+    def uses_http_streaming(self) -> bool:
+        """Return False: the audio is fed to the Snapcast server stream."""
+        return False
+
+    @property
     def synced_to(self) -> str | None:
         """Return the id of the protocol this player is synced to (sync leader)."""
         grp_name = self.snap_group_name
