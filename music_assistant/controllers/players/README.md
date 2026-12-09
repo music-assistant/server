@@ -179,7 +179,8 @@ The modules, by concern:
 - The player commands: [playback.py](playback.py), [outputs.py](outputs.py) (the output that
   renders), [audio_sources.py](audio_sources.py) (selecting a source, and live source sessions),
   [power.py](power.py), [volume.py](volume.py), [group_commands.py](group_commands.py) (the entries
-  of a group change, and the API commands of group and multi-channel players),
+  of a group change, and the API commands of group players),
+  [multi_channel.py](multi_channel.py) (the API commands of multi-channel players),
   [sleep_timer.py](sleep_timer.py) and [announcements.py](announcements.py).
 - [grouping_plan.py](grouping_plan.py) and [grouping.py](grouping.py): the plan of a group change
   and the executor that carries it out.
