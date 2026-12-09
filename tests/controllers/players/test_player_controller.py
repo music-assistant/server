@@ -382,6 +382,20 @@ async def _lock_held_elsewhere(controller: PlayerController, player_id: str) -> 
         await holder
 
 
+async def _until_a_command_waits_for(waits: list[str], lock_key: str) -> None:
+    """
+    Return once a command waits for a player lock, or fail the test when none does.
+
+    :param waits: The lock waits recorded by record_lock_waits.
+    :param lock_key: The key of the lock (e.g. ``playback_<player id>``).
+    """
+    for _ in range(100):
+        if lock_key in waits:
+            return
+        await asyncio.sleep(0)
+    pytest.fail(f"no command waited for lock {lock_key}")
+
+
 def _set_play_media_override(mock_mass: MagicMock, value: bool) -> None:
     """
     Configure get_player_value to return ``value`` for the play-media override key.
@@ -2438,8 +2452,9 @@ class TestOwnerChangesWhileWaitingForTheLock:
         controller, group, protocol, member, stops = self._member(mock_mass, captured=False)
 
         async with _lock_held_elsewhere(controller, "member"):
+            waits = record_lock_waits(controller)
             stop = asyncio.create_task(controller.cmd_stop("member"))
-            await asyncio.sleep(0.05)
+            await _until_a_command_waits_for(waits, "playback_member")
             protocol._attr_group_members = ["member"]
             _refresh(group, member)
         await stop
@@ -2454,8 +2469,9 @@ class TestOwnerChangesWhileWaitingForTheLock:
 
         with _restricted_user(["member"]):
             async with _lock_held_elsewhere(controller, "member"):
+                waits = record_lock_waits(controller)
                 stop = asyncio.create_task(controller.cmd_stop("member"))
-                await asyncio.sleep(0.05)
+                await _until_a_command_waits_for(waits, "playback_member")
                 protocol._attr_group_members = ["member"]
                 _refresh(group, member)
             with pytest.raises(InsufficientPermissions):
@@ -2479,8 +2495,9 @@ class TestOwnerChangesWhileWaitingForTheLock:
         controller, group, protocol, member, stops = self._member(mock_mass, captured=True)
 
         async with _lock_held_elsewhere(controller, "g1"):
+            waits = record_lock_waits(controller)
             stop = asyncio.create_task(controller.cmd_stop("member"))
-            await asyncio.sleep(0.05)
+            await _until_a_command_waits_for(waits, "playback_g1")
             protocol._attr_group_members = []
             _refresh(group, member)
         await stop
@@ -2618,9 +2635,10 @@ class TestMemberOfANewSyncLeader:
 
         handover = asyncio.create_task(_handover())
         await holds_group.wait()
+        waits = record_lock_waits(controller)
         power_off = asyncio.create_task(controller.cmd_power("member", False))
         # the power off takes the locks it can get, then the handover goes on
-        await asyncio.sleep(0.05)
+        await _until_a_command_waits_for(waits, "playback_g1")
         proceed.set()
         await asyncio.gather(handover, power_off)
 
