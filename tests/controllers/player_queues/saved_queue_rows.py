@@ -1,17 +1,19 @@
 """
-The rows a queue is saved in, as each release that installs can still hold wrote them.
+The rows a queue is saved in, as the code writes them now and as older releases wrote them.
 
 A queue is saved as two cache rows, its state and its items. The rows are written out here by
 hand, so a key that the writer renames or drops, or the reader stops reading, fails a test.
-Each pair was produced once by the release named, with the models package it shipped.
+The rows of a release are those that installs can still hold: each pair was produced once by the
+release named, with the models package it shipped.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-# 2.11: the state envelope of `PlayerQueueData.to_cache` and the items of `items_to_cache`, as
-# the code writes them now. A change of what is saved changes these two rows.
+# 2.11 betas and release candidates: the state envelope of `PlayerQueueData.to_cache` and the
+# items of `items_to_cache`. The code writes these items now; the state is from before it saved the
+# play-next picks and the Smart Fades batch end.
 STATE_2_11: dict[str, Any] = {
     "cache_format_version": 1,
     "queue": {
@@ -435,6 +437,14 @@ ITEMS_2_11: list[dict[str, Any]] = [
         "extra_attributes": {},
     },
 ]
+
+# The state envelope as the code writes it now, with the items of `ITEMS_2_11`. A change of what is
+# saved changes this row or the items row.
+STATE_CURRENT: dict[str, Any] = {
+    **STATE_2_11,
+    "fade_ordered_until": "item_2",
+    "play_next_item_ids": ["item_1", "item_2"],
+}
 
 # 2.10.2 to 2.10.15 (models 1.1.205): the same envelope, with items that carry no user or origin.
 STATE_2_10: dict[str, Any] = {

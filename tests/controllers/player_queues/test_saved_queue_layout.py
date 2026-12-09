@@ -29,6 +29,7 @@ from tests.controllers.player_queues.saved_queue_rows import (
     STATE_2_10,
     STATE_2_10_1,
     STATE_2_11,
+    STATE_CURRENT,
 )
 
 RADIO_PLAYLIST_URI = "radio_playlist://playlist/radio1"
@@ -38,7 +39,7 @@ TRACK_URI = "library://track/t1"
 
 def test_the_saved_state_restores_every_field() -> None:
     """Each field of the saved state comes back as it was saved."""
-    restored = _restore(STATE_2_11, ITEMS_2_11)
+    restored = _restore(STATE_CURRENT, ITEMS_2_11)
 
     queue = restored.queue
     assert (queue.queue_id, queue.display_name) == ("p1", "Player A")
@@ -66,6 +67,8 @@ def test_the_saved_state_restores_every_field() -> None:
     assert restored.credited_albums == {ALBUM_URI}
     assert restored.userid == "user-1"
     assert (restored.autoplay_override, restored.crossfade_override) == (False, True)
+    assert restored.play_next_item_ids == {"item_1", "item_2"}
+    assert restored.fade_ordered_until == "item_2"
 
 
 def test_the_saved_items_restore_every_field() -> None:
@@ -103,9 +106,46 @@ def test_the_saved_items_restore_every_field() -> None:
 
 def test_a_restored_queue_is_saved_in_the_same_layout() -> None:
     """Saving a restored queue writes the rows it was restored from."""
+    restored = _restore(STATE_CURRENT, ITEMS_2_11)
+
+    _assert_same_layout(restored.to_cache(), STATE_CURRENT, "state")
+    _assert_same_layout(restored.items_to_cache(), ITEMS_2_11, "items")
+
+
+def test_the_play_next_picks_and_the_fade_order_come_back_after_a_save() -> None:
+    """The play next picks and the end of the Smart Fades ordering survive a save and a restore."""
+    queue_data = _restore(STATE_2_11, ITEMS_2_11)
+    queue_data.play_next_item_ids = {"item_2", "item_1"}
+    queue_data.fade_ordered_until = "item_1"
+
+    restored = _restore(queue_data.to_cache(), queue_data.items_to_cache())
+
+    assert restored.play_next_item_ids == {"item_1", "item_2"}
+    assert restored.fade_ordered_until == "item_1"
+
+
+def test_the_play_next_picks_are_saved_in_a_stable_order() -> None:
+    """The play next picks are saved sorted, so an unchanged queue saves an identical row."""
+    queue_data = _restore(STATE_CURRENT, ITEMS_2_11)
+    queue_data.play_next_item_ids = {f"item_{index}" for index in range(10)}
+
+    assert queue_data.to_cache()["play_next_item_ids"] == [f"item_{index}" for index in range(10)]
+
+
+def test_a_queue_saved_by_the_2_11_betas_is_restored() -> None:
+    """
+    A queue saved by the 2.11 betas and release candidates restores as it was saved.
+
+    They saved no play next picks and no end of the Smart Fades ordering, so it has neither.
+    """
     restored = _restore(STATE_2_11, ITEMS_2_11)
 
-    _assert_same_layout(restored.to_cache(), STATE_2_11, "state")
+    assert (restored.play_next_item_ids, restored.fade_ordered_until) == (set(), None)
+    _assert_same_layout(
+        restored.to_cache(),
+        {**STATE_2_11, "fade_ordered_until": None, "play_next_item_ids": []},
+        "state",
+    )
     _assert_same_layout(restored.items_to_cache(), ITEMS_2_11, "items")
 
 
@@ -230,6 +270,28 @@ def test_a_half_written_value_keeps_the_rest_of_the_queue(key: str, value: Any) 
     restored = _restore({**STATE_2_11, key: value}, ITEMS_2_11)
 
     assert getattr(restored, key) in ([], set())
+    assert (restored.queue.shuffle_enabled, restored.queue.current_index) == (True, 1)
+    assert [item.queue_item_id for item in restored.items] == ["item_1", "item_2"]
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        pytest.param("play_next_item_ids", None, id="picks none"),
+        pytest.param("play_next_item_ids", "item_1", id="picks a string"),
+        pytest.param("play_next_item_ids", ["item_1", 2], id="picks with a number"),
+        pytest.param("fade_ordered_until", 2, id="fade order a number"),
+        pytest.param("fade_ordered_until", ["item_2"], id="fade order a list"),
+    ],
+)
+def test_a_half_written_pick_or_fade_order_keeps_the_rest_of_the_queue(
+    key: str, value: Any
+) -> None:
+    """An unreadable play next pick or fade order is left empty; the rest of the queue comes back."""
+    restored = _restore({**STATE_CURRENT, key: value}, ITEMS_2_11)
+
+    assert getattr(restored, key) in (set(), None)
+    assert restored.credited_albums == {ALBUM_URI}
     assert (restored.queue.shuffle_enabled, restored.queue.current_index) == (True, 1)
     assert [item.queue_item_id for item in restored.items] == ["item_1", "item_2"]
 

@@ -146,10 +146,11 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
 All live state lives in memory on the controller instance in one `PlayerQueueData` record per queue,
 keyed by `queue_id` (`state.py`). Each record wraps the wire `PlayerQueue` and holds the rest of the
 server-side state around it: the ordered `QueueItem` list, the full media items behind the dynamic
-`sources`, the enqueued parent items and the owning user, plus the runtime-only fields — a
-previous-state snapshot, a transitioning flag, a halted-by-command flag, an in-progress
-play-action refcount, a last-counted-play marker, the flow-buffer-completed session, the play-next
-picks, and the current stream session's id, flow play-log and next-enqueued item id.
+`sources`, the enqueued parent items, the owning user, the play-next picks and the Smart Fades
+batch end, plus the runtime-only fields — a previous-state snapshot, a transitioning flag, a
+halted-by-command flag, an in-progress play-action refcount, a last-counted-play marker, the
+flow-buffer-completed session, and the current stream session's id, flow play-log and next-enqueued
+item id.
 
 `PlayerQueueData` owns the pair's (de)serialization; the wire `PlayerQueue` carries no cache logic of
 its own. Durable state is persisted to the cache controller under two categories — queue state (a
@@ -431,7 +432,7 @@ how often it was added, against all of the queue's sources) is mixed in at rando
 upcoming items, in its own order, so each add grows the upcoming list by that share and the top-ups
 only refill it once it runs low. A play next of anything else does not become a source: its tracks
 go right behind what the player holds, as a block, as on any other queue. The queue remembers those
-play-next picks (runtime only), so what an add mixes in goes behind the ones still upcoming, and a
+play-next picks, so what an add mixes in goes behind the ones still upcoming, and a
 linear queue that an add or a play next makes dynamic keeps them in front of its new pool.
 
 Repeat ONE/ALL temporarily masks the effective autoplay flag off. The queue keeps its saved
@@ -457,8 +458,8 @@ only its transitions change, items that are not tracks (such as DJ clips) keep t
 result is written back only if the queue did not change meanwhile. Tracks only move inside their
 batch, so Smart Shuffle keeps deciding which tracks play next: ordering a whole queue at once
 favours tracks that already have analysis, which for streaming providers are the tracks played
-before. The batch end is only kept in memory; after a restart, or once playback has passed it, the
-rest of the queue keeps the regular Smart Shuffle order until the next shuffle. The last fixed track
+before. The batch end is saved with the queue; once playback has passed it, the rest of the queue
+keeps the regular Smart Shuffle order until the next shuffle. The last fixed track
 is used as the starting point.
 
 In Dynamic Mode, Managed Pool still picks the refill tracks. Smart Fades ordering then sorts that
