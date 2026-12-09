@@ -17,8 +17,8 @@ Each entry has an id, the rule in one line, the journey in a few sentences, and 
 - **Proven by** names the tests, as `file::test` within
   [tests/scenarios](../../../tests/scenarios), or with their full path when they live elsewhere.
 
-An entry whose cases differ in one or two conditions tells the journey once and has a table of
-its cases above those two lines.
+An entry that covers several cases of one rule tells the journey once and lists the cases in a
+table.
 
 "The lab" in the end-to-end lines is the end-to-end test lab, music-assistant/end-to-end-test-lab.
 
