@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.errors import InvalidCommand, InvalidDataError
 
 from ..models import RemoveFromQueueResult
 
@@ -33,10 +33,8 @@ async def remove_items_safe(mass: Any, queue_id: str, item_ids: list[str]) -> Re
             except KeyError, InvalidDataError:
                 result.not_found.append(item_id)
                 continue
-            bucket = (
-                result.removed
-                if mass.player_queues.index_by_id(queue_id, item_id) is None
-                else result.skipped_buffered
-            )
-            bucket.append(item_id)
+            except InvalidCommand:
+                result.skipped_buffered.append(item_id)
+                continue
+            result.removed.append(item_id)
     return result
