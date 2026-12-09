@@ -11,8 +11,15 @@ import pytest
 from music_assistant_models.enums import ExternalID, MediaType
 from music_assistant_models.errors import RetriesExhausted
 
-from music_assistant.providers.filesystem_local.constants import CONF_REREAD_ALL_FILES_DUE
-from music_assistant.providers.filesystem_local.missing_tags import AlbumTracks
+from music_assistant.providers.filesystem_local.constants import (
+    CACHE_CATEGORY_ALBUM_RELEASES,
+    CONF_REREAD_ALL_FILES_DUE,
+)
+from music_assistant.providers.filesystem_local.missing_tags import (
+    AlbumTracks,
+    TrackSummary,
+    album_question,
+)
 from tests.providers.filesystem_local.test_album_artist_from_tracks import (
     INSTANCE_ID,
     PARSE_TAGS_TARGET,
@@ -102,6 +109,66 @@ def _add_jazz(library: Library, folder: str = "Queen/Jazz", **tags: str) -> None
     """
     for title in JAZZ_TITLES:
         library.add(f"{folder}/{title}.mp3", title=title, artist="Queen", album="Jazz", **tags)
+
+
+def _summary(artist: str, has_album_artist: bool = False) -> TrackSummary:
+    """
+    Return the summary of a file of the album Hits.
+
+    :param artist: The main artist of the file.
+    :param has_album_artist: Whether the file has an album artist tag.
+    """
+    return TrackSummary(
+        album="Hits",
+        main_artist=artist,
+        disc=None,
+        track=1,
+        compilation=False,
+        has_album_artist=has_album_artist,
+        title="Track",
+        folder="Hits",
+    )
+
+
+@pytest.mark.parametrize(
+    ("folder", "artists", "tag_gaps", "asked"),
+    [
+        ("Hits", ("ABBA", "Blondie"), (), ("Hits", None)),
+        ("Hits", ("ABBA", "ABBA"), (0,), ("Hits", "ABBA")),
+        ("Hits", ("ABBA", "ABBA"), (), None),
+        ("Hits", ("ABBA & Blondie", "ABBA & Blondie"), (), None),
+        ("Hits", ("ABBA", ("Blondie", True)), (), None),
+        ("Hits", ("ABBA",), (0,), None),
+        ("Hits/CD1", ("ABBA", "Blondie"), (0,), None),
+        ("", ("ABBA", "Blondie"), (0,), None),
+    ],
+    ids=[
+        "different artists",
+        "a file with a gap",
+        "one artist",
+        "an artist tag that names two artists",
+        "an album artist tag",
+        "one file",
+        "disc folder",
+        "root",
+    ],
+)
+def test_the_albums_that_are_asked_about(
+    folder: str,
+    artists: tuple[str | tuple[str, bool], ...],
+    tag_gaps: tuple[int, ...],
+    asked: tuple[str, str | None] | None,
+) -> None:
+    """An album of several files is asked about for a gap in its tags, by the artist they share."""
+    paths = [f"{folder}/{number}.mp3" for number in range(len(artists))]
+    album_tracks = {
+        path: _summary(*((artist,) if isinstance(artist, str) else artist))
+        for path, artist in zip(paths, artists, strict=True)
+    }
+
+    question = album_question(folder, album_tracks, {paths[index] for index in tag_gaps})
+
+    assert (question and (question.album, question.artist)) == asked
 
 
 async def test_an_album_of_several_artists_gets_the_artists_of_its_release(
@@ -294,10 +361,116 @@ async def test_musicbrainz_that_cannot_be_asked_is_asked_at_the_next_sync(
     assert await _sync(provider, library) == []
 
 
+async def test_an_album_that_could_not_be_asked_is_asked_after_a_restart(
+    mass: MusicAssistant, library: Library, release_by_tracks: AsyncMock
+) -> None:
+    """An album MusicBrainz failed to answer for stays to ask, however long that takes."""
+    release_by_tracks.side_effect = RetriesExhausted("offline")
+    # with album artist tags, so nothing but the stored question brings the album up again
+    _add_jazz(library, albumartist="Queen")
+    provider = await _load_provider(mass, library)
+    await _sync(provider, library)
+    release_by_tracks.assert_awaited_once()
+
+    # a restart drops all the source kept in memory, and MusicBrainz is still down
+    provider._album_tracks = AlbumTracks(provider)
+    assert await _sync(provider, library) == []
+    assert release_by_tracks.await_count == 2
+    assert (await _track(mass, "Queen/Jazz/Mustapha.mp3"))["track"] == 0
+
+    provider._album_tracks = AlbumTracks(provider)
+    release_by_tracks.side_effect = _musicbrainz_knows(_release())
+
+    assert len(await _sync(provider, library)) == len(JAZZ_TITLES)
+    assert (await _track(mass, "Queen/Jazz/Mustapha.mp3"))["track"] == 1
+    assert release_by_tracks.await_count == 3
+    # answered, so nothing is left to ask
+    assert await _sync(provider, library) == []
+    assert release_by_tracks.await_count == 3
+
+
+async def test_a_matched_album_follows_the_files_it_has(
+    mass: MusicAssistant, library: Library, release_by_tracks: AsyncMock
+) -> None:
+    """A file that comes to or goes from a matched album asks again for the files it has now."""
+    release_by_tracks.side_effect = _musicbrainz_knows(_release())
+    _add_jazz(library, albumartist="Queen")
+    provider = await _load_provider(mass, library)
+    await _sync(provider, library)
+    assert (await _track(mass, "Queen/Jazz/Jealousy.mp3"))["track"] == 3
+
+    # one file too many: no release, so the other files lose what it gave them
+    library.add(
+        "Queen/Jazz/Outtake.mp3", title="Outtake", artist="Queen", album="Jazz", albumartist="Queen"
+    )
+    assert len(await _sync(provider, library)) == len(JAZZ_TITLES) + 1
+    assert release_by_tracks.await_count == 2
+    assert (await _track(mass, "Queen/Jazz/Jealousy.mp3"))["track"] == 0
+
+    # the file moves to another album: the release again
+    library.change(
+        "Queen/Jazz/Outtake.mp3",
+        title="Outtake",
+        artist="Queen",
+        album="B-sides",
+        albumartist="Queen",
+    )
+    assert len(await _sync(provider, library)) == len(JAZZ_TITLES) + 1
+    assert release_by_tracks.await_count == 3
+    assert (await _track(mass, "Queen/Jazz/Jealousy.mp3"))["track"] == 3
+
+    library.remove("Queen/Jazz/Mustapha.mp3")
+    assert len(await _sync(provider, library)) == len(JAZZ_TITLES) - 1
+    assert release_by_tracks.await_count == 4
+    assert (await _track(mass, "Queen/Jazz/Jealousy.mp3"))["track"] == 0
+
+
+async def test_loose_files_with_gaps_ask_and_store_nothing(
+    mass: MusicAssistant, library: Library, release_by_tracks: AsyncMock
+) -> None:
+    """A folder of loose files, each of its own album, is no question and leaves no outcome."""
+    for title in ("Waterloo", "Heart of Glass", "Jealousy"):
+        # without a track number
+        library.add(f"Singles/{title}.mp3", title=title, artist="Queen", album=title)
+    provider = await _load_provider(mass, library)
+
+    await _sync(provider, library)
+
+    release_by_tracks.assert_not_awaited()
+    assert (
+        await mass.cache.get_all(provider=INSTANCE_ID, category=CACHE_CATEGORY_ALBUM_RELEASES) == {}
+    )
+
+
+async def test_an_album_is_looked_up_once_for_all_its_files(
+    mass: MusicAssistant, library: Library
+) -> None:
+    """A sync reads the stored outcome of an album once, however many of its files it reads."""
+    for number, title in enumerate(JAZZ_TITLES, start=1):
+        library.add(
+            f"Queen/Jazz/{title}.mp3",
+            title=title,
+            artist="Queen",
+            album="Jazz",
+            albumartist="Queen",
+            track=str(number),
+        )
+    provider = await _load_provider(mass, library)
+
+    with patch.object(mass.cache, "get", wraps=mass.cache.get) as cache_get:
+        await _sync(provider, library)
+
+    assert [
+        call.args[0]
+        for call in cache_get.call_args_list
+        if call.kwargs.get("category") == CACHE_CATEGORY_ALBUM_RELEASES
+    ] == ['["Queen/Jazz","jazz"]']
+
+
 async def test_an_existing_library_gets_the_album_artists_of_its_compilations(
     mass: MusicAssistant, library: Library, release_by_tracks: AsyncMock
 ) -> None:
-    """A Various Artists album is asked at the next sync; one made by its tags only once looked at."""
+    """A Various Artists album is asked at the next sync, unless its tags make it one."""
     _add_duets(library)
     for number, (title, artist) in enumerate(
         (("Waterloo", "ABBA"), ("Heart of Glass", "Blondie")), 1
@@ -319,19 +492,16 @@ async def test_an_existing_library_gets_the_album_artists_of_its_compilations(
     }
     release_by_tracks.side_effect = _musicbrainz_knows(_duets_release())
 
-    # the files of the album, and once the files of the folder never read for their album
-    assert await _sync(provider, library) == sorted(
-        f"{title}.mp3" for title in (*DUET_TITLES, "Waterloo", "Heart of Glass")
-    )
+    # only the files of the album without album artist tags: the other folder was never read
+    assert await _sync(provider, library) == sorted(f"{title}.mp3" for title in DUET_TITLES)
 
     assert await _album_artists(mass) == {
         "Hits": ["Various Artists"],
         "My Life in the Bush of Ghosts": ["Brian Eno", "David Byrne"],
     }
-    # the album with all its tags is no question
     release_by_tracks.assert_awaited_once()
 
-    # both outcomes are kept: nothing is asked, read or looked at again
+    # the outcome is kept: nothing is asked, read or looked at again
     with patch.object(AlbumTracks, "_read_folder") as read_folder:
         assert await _sync(provider, library) == []
     read_folder.assert_not_called()

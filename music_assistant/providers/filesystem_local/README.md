@@ -86,25 +86,30 @@ An artist tag that says anything else stays as it is, without ids. The usual alb
 the rest, so all files of the folder land on the same album.
 
 The outcome of a folder or album, a release or none, is stored with a fingerprint of the question
-(the search keys and the track of every file); an album that leaves no gap is stored as no question.
-It holds until the question changes; a folder or album without a release is also asked again when
-"read all files again" runs. MusicBrainz is only asked during a sync, at low priority, when the
-MusicBrainz provider is loaded and online metadata is enabled. A sync asks again for a folder whose
-question changed: one with a file it reads without an album tag, one a file went from, a matched one
-a file came to, and, after its walk, the folders of library tracks without an album that have no
-current outcome, which is how an existing library is recognised. It asks for an album when it reads
-a file of it whose tags may leave a gap (one without an album artist, title, artist or track number
-tag), and again for an album with an outcome that a file it reads or found removed names or named. A
-file whose tags leave no gap takes the outcome stored for its album and asks nothing itself. After
-its walk, a sync also settles the albums without an outcome in the folders of library albums by
-Various Artists, which is how an existing library gets the album artists of its compilations; an
-album that only lacks titles, artists or track numbers follows when one of its files changes, or
-when "read all files again" runs. A release stored without the titles and artists of its files stays
-valid, and is asked once more when a sync reads a file of its folder. When the outcome of a folder
-or album changes, all its files that did not take it yet are read again in the same sync. When
-MusicBrainz cannot be asked, the folder or album keeps what it had, nothing is stored, asking stops
-for the rest of that sync and it is asked at the next one (an album its tags name, while the server
-keeps running). Outside a sync only a stored outcome counts.
+(the search keys and the track of every file); an album of several files that leaves no gap is
+stored as no question, a loose file stores nothing. It holds until the question changes; a folder or
+album without a release is also asked again when "read all files again" runs. MusicBrainz is only
+asked during a sync, at low priority, when the MusicBrainz provider is loaded and online metadata is
+enabled. A sync asks again for a folder whose question changed: one with a file it reads without an
+album tag, one a file went from, a matched one a file came to, and, after its walk, the folders of
+library tracks without an album that have no current outcome, which is how an existing library is
+recognised. It asks for an album when it reads a file of it whose tags may leave a gap (one without
+an album artist, title, artist or track number tag), and again for an album asked about before that
+a file it reads or found removed names or named. A file whose tags leave no gap only counts for an
+album asked about before; for any other album it asks nothing, and is read again in the same sync
+when another file gives that album a release. After its walk, a sync also settles the albums
+without an outcome in the folders of library albums by Various Artists that were read for an album
+artist, which is how an existing library gets the album artists of its compilations; an album that
+only lacks titles, artists or track numbers follows when one of its files changes, or when "read all
+files again" runs. A release stored without the titles and artists of its files stays valid, and is
+asked once more when a sync reads a file of its folder. When the outcome of a folder or album
+changes, all its files that did not take it yet are read again in the same sync.
+
+When MusicBrainz cannot be asked, asking stops for the rest of that sync. A folder or album whose
+question is the one its release answers keeps that release. Any other gets nothing for the files
+that sync reads, while its other files keep what they had, and it is stored as still to ask: the
+next sync that can ask MusicBrainz asks for it, also after a restart, and reads its files again when
+the answer differs from what they have. Outside a sync only a stored outcome counts.
 
 A music file without any artist (no artist tag, and none in its file name) takes the album artist
 of its album as its track artist, when that is one artist, not Various Artists, and the album's

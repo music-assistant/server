@@ -33,6 +33,7 @@ from music_assistant.providers.musicbrainz.provider import TrackToMatch
 from .constants import (
     CACHE_CATEGORY_ALBUM_RELEASES,
     CACHE_CATEGORY_FOLDER_RELEASES,
+    CACHE_CATEGORY_RELEASES_TO_ASK,
     CACHE_CATEGORY_TRACK_SUMMARIES,
     CUE_EXTENSIONS,
     TRACK_EXTENSIONS,
@@ -63,6 +64,8 @@ MAX_FOLDERS_IN_MEMORY: Final[int] = 64
 FOLDER_RELEASES_CACHE_EXPIRATION: Final[int] = 86400 * 365 * 10
 # the question of an album that is no candidate for a release
 NO_QUESTION: Final[str] = ""
+# the cache key of the albums MusicBrainz could not be asked for yet
+RELEASES_TO_ASK_KEY: Final[str] = "albums"
 # the ways asking MusicBrainz can fail, as opposed to MusicBrainz having no match
 MUSICBRAINZ_ERRORS: Final[tuple[type[Exception], ...]] = (
     MusicAssistantError,
@@ -235,6 +238,33 @@ def folder_album_file(tracks: Mapping[str, TrackSummary]) -> str | None:
     return min(path for path, track in tracks.items() if track.album) if keys else None
 
 
+def folder_albums(tracks: Mapping[str, TrackSummary]) -> dict[str, list[str]]:
+    """
+    Return the files of each album the files of a folder name, sorted, by the album as compared.
+
+    The files without an album tag are with the album they take from their folder (see
+    `folder_album_file`).
+
+    :param tracks: The summary of each audio file of the folder, by its relative path.
+    """
+    keys: dict[str, str] = {}
+    albums: dict[str, list[str]] = {}
+    without_album: list[str] = []
+    for path, track in tracks.items():
+        if not track.album:
+            without_album.append(path)
+            continue
+        # worked out once per album name, a folder can hold thousands of files
+        if (key := keys.get(track.album)) is None:
+            key = keys[track.album] = album_key(track.album)
+        albums.setdefault(key, []).append(path)
+    if len(albums) == 1:
+        next(iter(albums.values())).extend(without_album)
+    for paths in albums.values():
+        paths.sort()
+    return albums
+
+
 def artist_from_folder(album_artists: Sequence[Artist | ItemMapping]) -> str | None:
     """
     Return the track artist of a file without any artist, from the album artist of its album.
@@ -286,26 +316,22 @@ def release_question(folder: str, tracks: Mapping[str, TrackSummary]) -> Release
 
 
 def album_question(
-    folder: str, tracks: Mapping[str, TrackSummary], key: str, tag_gaps: Collection[str]
+    folder: str, album_tracks: Mapping[str, TrackSummary], tag_gaps: Collection[str]
 ) -> ReleaseQuestion | None:
     """
     Return what to ask MusicBrainz for an album its tags name, or None when it is no candidate.
 
-    The album is the files of the folder that name it, with the files without an album tag that
-    take it from their folder. A candidate is in a folder other than the root and a disc folder,
-    has at least two files, and has a gap: a file without a title, artist or track number tag,
-    or no album artist tag on any of its files while their main artists differ. The album name
-    is the album tag, the artist the main artist all files share.
+    A candidate is in a folder other than the root and a disc folder, has at least two files,
+    and has a gap: a file without a title, artist or track number tag, or no album artist tag
+    on any of its files while their main artists differ. The album name is the album tag, the
+    artist the main artist all files share.
 
     :param folder: The relative path of the folder.
-    :param tracks: The summary of each audio file of the folder, filled from its name.
-    :param key: The album, as compared between files (see `album_key`).
+    :param album_tracks: The summary of each file of the album in the folder (see
+        `folder_albums`), filled from its name.
     :param tag_gaps: The files whose tags lack a title, artist or track number.
     """
-    if not folder or has_disc_marker(Path(folder).name):
-        return None
-    album_tracks = {path: tracks[path] for path in _album_paths(tracks, key)}
-    if len(album_tracks) < 2:
+    if not folder or has_disc_marker(Path(folder).name) or len(album_tracks) < 2:
         return None
     # files that take the album from their folder never count for its album artist
     tagged = {path: track for path, track in album_tracks.items() if track.album}
@@ -353,15 +379,16 @@ class AlbumTracks:
         # of a folder as it was before the sync read the folder
         self._albums_now: dict[str, set[str]] = {}
         self._before: dict[str, dict[str, object]] = {}
-        # sync only: the MusicBrainz release of each album asked for, the albums whose release
-        # is another one than before, the files that passed over the release of their album
-        # as none was stored, and whether MusicBrainz failed to answer
+        # sync only: the outcome stored for each album looked at, the MusicBrainz release of
+        # each album asked for, the albums whose release is another one than before, the files
+        # that passed over the release of their album as none was stored, whether MusicBrainz
+        # failed to answer and the albums it could not be asked for since
+        self._outcomes: dict[_FolderAlbum, asyncio.Task[_StoredOutcome | None]] = {}
         self._releases: dict[_FolderAlbum, asyncio.Task[FolderRelease | None]] = {}
         self._changed_releases: set[_FolderAlbum] = set()
         self._passed_over: set[str] = set()
         self._musicbrainz_failed = False
-        # the albums MusicBrainz failed to answer for, asked at the next sync
-        self._not_asked_yet: set[_FolderAlbum] = set()
+        self._to_ask_later: set[_FolderAlbum] = set()
 
     def start_sync(self, pending: set[str]) -> None:
         """
@@ -379,6 +406,7 @@ class AlbumTracks:
         for task in (
             *(self._reads or {}).values(),
             *self._folders.values(),
+            *self._outcomes.values(),
             *self._releases.values(),
         ):
             task.cancel()
@@ -388,10 +416,12 @@ class AlbumTracks:
         self._folders.clear()
         self._albums_now.clear()
         self._before.clear()
+        self._outcomes.clear()
         self._releases.clear()
         self._changed_releases.clear()
         self._passed_over.clear()
         self._musicbrainz_failed = False
+        self._to_ask_later.clear()
 
     async def read_tags(self, item: FileSystemItem) -> AudioTags:
         """
@@ -482,7 +512,7 @@ class AlbumTracks:
         item: FileSystemItem,
         tags: AudioTags,
         fields: TrackFields,
-        album_file: tuple[FileSystemItem, AudioTags] | None = None,
+        folder_album: str | None = None,
     ) -> tuple[AudioTags, TrackFields]:
         """
         Return the tags and fields of a music file, filled from the MusicBrainz release of its album.
@@ -491,17 +521,17 @@ class AlbumTracks:
         else the files of a folder without album tags. Only an album `release_question` or
         `album_question` asks about can have a release, which is kept while its question stays
         the same. During a sync, MusicBrainz is asked when there is no such outcome and online
-        metadata is enabled; a file whose tags leave no gap only takes a release stored for its
-        album. Outside a sync, only a kept outcome counts.
+        metadata is enabled; a file whose tags leave no gap only counts for an album that was
+        asked about before. Outside a sync, only a kept outcome counts.
 
         :param item: The audio file.
         :param tags: The tags of the file.
         :param fields: The title, artists, disc and track of the file, from its tags and name.
-        :param album_file: The file a file without an album tag takes its album from, with its tags.
+        :param folder_album: The album a file without an album tag takes from its folder.
         """
         if not (folder := item.relative_parent_path):
             return tags, fields
-        album_name = tags.album or (album_file[1].album if album_file else None)
+        album_name = tags.album or folder_album
         album = _FolderAlbum(folder, album_key(album_name) if album_name else None)
         if self._reads is None:
             release = await self._kept_release(album)
@@ -518,7 +548,7 @@ class AlbumTracks:
             release = await self._release(album)
         if release is None:
             return tags, fields
-        return release.fill(item.filename, tags, fields, album_from_folder=album_file is not None)
+        return release.fill(item.filename, tags, fields, album_from_folder=bool(folder_album))
 
     async def album_artist_for(
         self, track_path: str, track: TrackSummary, folder: str, include_subfolders: bool
@@ -555,9 +585,10 @@ class AlbumTracks:
         files.
 
         Also all files of an album whose MusicBrainz release is another one now (see
-        `fill_from_release`) that did not take it in this sync, which this asks for the folders
-        of library tracks without an album and the albums of the folders of library albums by
-        Various Artists that have no outcome yet.
+        `fill_from_release`) that did not take it in this sync, which this asks for the albums
+        MusicBrainz could not be asked for in an earlier sync, the folders of library tracks
+        without an album and the albums of the folders of library albums by Various Artists
+        that have no outcome yet.
 
         :param removed: The relative paths of the audio files this sync found removed.
         :param releases_only: Only return the files of an album whose release is another one
@@ -611,21 +642,24 @@ class AlbumTracks:
                 # the folder may be gone with its files
                 with suppress(MusicAssistantError, OSError):
                     await self._release(album)
-        # a first sync, or one that read all files, only has files that passed over a release
-        passed_over_folders = {os.path.dirname(path) for path in self._passed_over}
-        for album in sorted(
-            self._changed_releases, key=lambda album: (album.folder, album.key or "")
-        ):
-            await asyncio.sleep(0)
-            if releases_only and album.folder not in passed_over_folders:
-                continue
-            read = await self._folder(album.folder)
-            files.update(
-                (path, read.files[path])
-                for path in await asyncio.to_thread(_album_paths, read.tracks, album.key)
-                if path not in removed and (path not in self._synced or path in self._passed_over)
-            )
+        files.update(await self._files_of_changed_releases(removed, releases_only))
         return list(files.values())
+
+    async def store_albums_to_ask(self) -> None:
+        """Store the albums MusicBrainz could not be asked for in this sync, for the next one."""
+        stored = await self._albums_to_ask()
+        # an album this sync did not get to stays, one it settled goes
+        to_ask = self._to_ask_later | (stored - self._releases.keys())
+        if to_ask == stored:
+            return
+        provider = self._provider
+        await provider.cache.set(
+            RELEASES_TO_ASK_KEY,
+            [[album.folder, album.key] for album in to_ask],
+            expiration=FOLDER_RELEASES_CACHE_EXPIRATION,
+            provider=provider.instance_id,
+            category=CACHE_CATEGORY_RELEASES_TO_ASK,
+        )
 
     async def _names_changed(
         self, folder: str, before: dict[str, TrackSummary], removed: set[str]
@@ -681,12 +715,18 @@ class AlbumTracks:
 
     async def _settle_release(self, album: _FolderAlbum) -> FolderRelease | None:
         """Return the release of an album in a sync, asking MusicBrainz for a new question."""
-        self._not_asked_yet.discard(album)
         stored = await self._stored_outcome(album)
         if (stored is None or stored.question is None) and self._musicbrainz() is None:
             # no answer to keep and nobody to ask, so the folder is not even read
             if self._musicbrainz_failed:
-                self._not_asked_yet.add(album)
+                self._to_ask_later.add(album)
+            return None
+        if (
+            stored is None
+            and album.key is not None
+            and len((await self._folder(album.folder)).album_files(album.key)) < 2
+        ):
+            # nothing to ask or to store for a loose file, of which a folder can hold thousands
             return None
         question = await self._question(album)
         fingerprint = question.fingerprint if question else NO_QUESTION
@@ -715,17 +755,16 @@ class AlbumTracks:
                     )
                 self._musicbrainz_failed = True
                 return await self._not_asked(album, stored, fingerprint)
+            files = album.folder if album.key is None else f"{question.album} in {album.folder}"
             if release:
                 self._provider.logger.debug(
                     "The files of %s are the MusicBrainz release %s by %s",
-                    album.label,
+                    files,
                     release.album,
                     ", ".join(artist.name for artist in release.artists),
                 )
             else:
-                self._provider.logger.debug(
-                    "The files of %s are no MusicBrainz release", album.label
-                )
+                self._provider.logger.debug("The files of %s are no MusicBrainz release", files)
         before = stored.release if stored else None
         # files read while the album could not be asked lack the release the others kept
         unsettled = stored is not None and stored.question is None
@@ -742,13 +781,14 @@ class AlbumTracks:
             return None
         if album.key is None:
             return await asyncio.to_thread(release_question, album.folder, read.filled)
+        album_tracks = {path: read.filled[path] for path in read.album_files(album.key)}
         # the files whose tags have gaps are the files whose names are read
         return await asyncio.to_thread(
-            album_question, album.folder, read.filled, album.key, read.names.keys()
+            album_question, album.folder, album_tracks, read.names.keys()
         )
 
     async def _has_question(self, album: _FolderAlbum) -> bool:
-        """Return whether the outcome of a question is stored for an album."""
+        """Return whether an album was asked about before, answered or not yet."""
         stored = await self._stored_outcome(album)
         return stored is not None and stored.question != NO_QUESTION
 
@@ -782,21 +822,22 @@ class AlbumTracks:
 
         These are the folders without album tags with a release a file came to, changed in or
         went from, those with any outcome a file went from (the rest may be a release now), the
-        albums with the outcome of a question that a file named before or names now, the albums
-        MusicBrainz failed to answer for in an earlier sync, and, while MusicBrainz may be
-        asked, the folders of library tracks without an album and the albums in the folders of
-        library albums by Various Artists that have no current outcome.
+        albums asked about before that a file named before or names now, the albums MusicBrainz
+        could not be asked for in an earlier sync, and, while MusicBrainz may be asked, the
+        folders of library tracks without an album and the albums in the folders of library
+        albums by Various Artists that have no current outcome.
         """
         removed_folders = {os.path.dirname(path) for path in removed}
+        to_settle: set[_FolderAlbum] = set()
         without_album: set[str] = set()
         various_artists: set[str] = set()
         if self._musicbrainz():
+            to_settle = await self._albums_to_ask() - self._releases.keys()
             without_album = await self._provider._folders_without_album()
             various_artists = {
                 os.path.dirname(path)
                 for path in await self._provider._various_artists_album_files()
             }
-        to_settle = self._not_asked_yet - self._releases.keys()
         for folder in (folders | without_album) - {""}:
             await asyncio.sleep(0)
             if (album := _FolderAlbum(folder, None)) in self._releases:
@@ -821,34 +862,70 @@ class AlbumTracks:
         return to_settle
 
     async def _albums_of(self, folder: str) -> set[_FolderAlbum]:
-        """Return the albums the files of a folder name, reading a folder never read before."""
-        summaries = _summaries_of_entry(folder, await self._cached_entry(folder))
-        if not summaries:
-            # a folder of files with all their tags is never read for their album
-            with suppress(MusicAssistantError, OSError):
-                summaries = (await self._folder(folder)).tracks
+        """Return the albums of several files in a folder, as its cache entry tells."""
+        # a folder is read for every file without an album artist tag, so one never read
+        # holds no album that lacks its album artist
+        albums = await asyncio.to_thread(_albums_of_entry, folder, await self._cached_entry(folder))
+        return {_FolderAlbum(folder, key) for key, paths in albums.items() if len(paths) > 1}
+
+    async def _albums_to_ask(self) -> set[_FolderAlbum]:
+        """Return the albums stored as not asked yet, as MusicBrainz could not be asked."""
+        provider = self._provider
+        stored = await provider.cache.get(
+            RELEASES_TO_ASK_KEY,
+            provider=provider.instance_id,
+            category=CACHE_CATEGORY_RELEASES_TO_ASK,
+            allow_bypass=False,
+        )
         return {
-            _FolderAlbum(folder, key)
-            for summary in summaries.values()
-            if (key := summary.album_key)
+            _FolderAlbum(*entry)
+            for entry in (stored if isinstance(stored, list) else ())
+            if isinstance(entry, list)
+            and len(entry) == 2
+            and isinstance(entry[0], str)
+            and isinstance(entry[1], str | None)
         }
+
+    async def _files_of_changed_releases(
+        self, removed: set[str], all_files_synced: bool
+    ) -> dict[str, FileSystemItem]:
+        """Return the files of the albums with another release now that did not take it yet."""
+        files: dict[str, FileSystemItem] = {}
+        # a sync of all files only has the files that passed over the release of their album
+        passed_over_folders = {os.path.dirname(path) for path in self._passed_over}
+        for album in sorted(
+            self._changed_releases, key=lambda album: (album.folder, album.key or "")
+        ):
+            await asyncio.sleep(0)
+            if all_files_synced and album.folder not in passed_over_folders:
+                continue
+            read = await self._folder(album.folder)
+            files.update(
+                (path, read.files[path])
+                for path in read.album_files(album.key)
+                if path not in removed and (path not in self._synced or path in self._passed_over)
+            )
+        return files
 
     async def _stored_outcome(self, album: _FolderAlbum) -> _StoredOutcome | None:
         """Return the outcome stored for an album, None when there is none or it is unreadable."""
+        if self._reads is None:
+            return await self._read_outcome(album)
+        # a sync looks an album up once, however many of its files it reads
+        if not (task := self._outcomes.get(album)):
+            task = asyncio.create_task(self._read_outcome(album))
+            self._outcomes[album] = task
+        return await asyncio.shield(task)
+
+    async def _read_outcome(self, album: _FolderAlbum) -> _StoredOutcome | None:
+        """Read the outcome stored for an album from the cache."""
         provider = self._provider
         key, category = _outcome_location(album)
-        stored = await provider.cache.get(
-            key, provider=provider.instance_id, category=category, allow_bypass=False
+        return _outcome_of_entry(
+            await provider.cache.get(
+                key, provider=provider.instance_id, category=category, allow_bypass=False
+            )
         )
-        if not isinstance(stored, dict) or not isinstance(
-            question := stored.get("question"), str | None
-        ):
-            return None
-        if (release_data := stored.get("release")) is None:
-            return _StoredOutcome(question, None)
-        if (release := FolderRelease.from_cache(release_data)) is None:
-            return None
-        return _StoredOutcome(question, release)
 
     async def _store_outcome(
         self, album: _FolderAlbum, question: str | None, release: FolderRelease | None
@@ -863,6 +940,7 @@ class AlbumTracks:
             provider=provider.instance_id,
             category=category,
         )
+        self._outcomes.pop(album, None)
 
     async def _not_asked(
         self, album: _FolderAlbum, stored: _StoredOutcome | None, fingerprint: str
@@ -872,7 +950,7 @@ class AlbumTracks:
             # the release still answers this question, it only lacks what a new answer adds
             return stored.release
         if self._musicbrainz_failed:
-            self._not_asked_yet.add(album)
+            self._to_ask_later.add(album)
         await self._unsettle(album, stored)
         return None
 
@@ -939,6 +1017,7 @@ class AlbumTracks:
             await asyncio.gather(*(self._read_into(item, result) for item in to_read))
         await result.read_names()
         result.album_file = await asyncio.to_thread(folder_album_file, result.tracks)
+        result.albums = await asyncio.to_thread(folder_albums, result.tracks)
         if to_read or len(result.entries) != len(stored):
             await provider.cache.set(
                 _cache_key(folder),
@@ -1015,6 +1094,8 @@ class _Folder:
     # the file whose album the files without an album tag take, and its tags once read
     album_file: str | None = None
     album_tags: AudioTags | None = None
+    # the files of each album of the folder (see `folder_albums`)
+    albums: dict[str, list[str]] = field(default_factory=dict)
     has_cue_sheet: bool = False
     has_unreadable_files: bool = False
 
@@ -1039,6 +1120,14 @@ class _Folder:
         # a folder can hold thousands of loose files
         self.names, self.filled = await asyncio.to_thread(_read_names, self.tracks, self.files)
 
+    def album_files(self, key: str | None) -> list[str]:
+        """
+        Return the files of an album of the folder, sorted.
+
+        :param key: The album as compared between files, None for all files of the folder.
+        """
+        return sorted(self.tracks) if key is None else self.albums.get(key, [])
+
 
 class _FolderAlbum(NamedTuple):
     """An album in a folder, the unit MusicBrainz is asked about."""
@@ -1046,11 +1135,6 @@ class _FolderAlbum(NamedTuple):
     folder: str
     # the album as compared between files, None for the files of a folder without album tags
     key: str | None
-
-    @property
-    def label(self) -> str:
-        """Return how the album is named in the log."""
-        return self.folder if self.key is None else f"the album {self.key} in {self.folder}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1060,6 +1144,19 @@ class _StoredOutcome:
     # None while the album changed and could not be asked yet
     question: str | None
     release: FolderRelease | None
+
+
+def _outcome_of_entry(stored: object) -> _StoredOutcome | None:
+    """Return the outcome a cache entry holds, None when there is none or it is unreadable."""
+    if not isinstance(stored, dict) or not isinstance(
+        question := stored.get("question"), str | None
+    ):
+        return None
+    if (release_data := stored.get("release")) is None:
+        return _StoredOutcome(question, None)
+    if (release := FolderRelease.from_cache(release_data)) is None:
+        return None
+    return _StoredOutcome(question, release)
 
 
 def _from_cache(entry: object, folder: str) -> TrackSummary | None:
@@ -1123,21 +1220,9 @@ def _folder_album_key(tracks: Mapping[str, TrackSummary]) -> str | None:
     return tracks[path].album_key if (path := folder_album_file(tracks)) else None
 
 
-def _album_paths(tracks: Mapping[str, TrackSummary], key: str | None) -> list[str]:
-    """
-    Return the files of a folder that are on an album, sorted.
-
-    :param tracks: The summary of each audio file of the folder, by its relative path.
-    :param key: The album as compared between files, None for all files of the folder.
-    """
-    if key is None:
-        return sorted(tracks)
-    takes_album = _folder_album_key(tracks) == key
-    return sorted(
-        path
-        for path, track in tracks.items()
-        if track.album_key == key or (takes_album and track.album is None)
-    )
+def _albums_of_entry(folder: str, stored: dict[str, object]) -> dict[str, list[str]]:
+    """Return the files of each album of a folder, as its cache entry tells."""
+    return folder_albums(_summaries_of_entry(folder, stored))
 
 
 def _release_question(

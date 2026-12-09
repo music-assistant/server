@@ -11,6 +11,7 @@ from music_assistant.providers.filesystem_local.missing_tags import (
     artist_from_folder,
     choose_album_artist,
     folder_album_file,
+    folder_albums,
 )
 
 
@@ -116,6 +117,32 @@ def test_the_album_all_tagged_files_of_a_folder_name(
     tracks = {path: _track("Queen", album=album) for path, album in albums.items()}
 
     assert folder_album_file(tracks) == expected
+
+
+@pytest.mark.parametrize(
+    ("albums", "expected"),
+    [
+        # albums are compared as step 1 compares them, each with its files in order
+        (
+            {"Mix/3.mp3": "Jazz", "Mix/1.mp3": "jazz!", "Mix/2.mp3": "News"},
+            {"jazz": ["Mix/1.mp3", "Mix/3.mp3"], "news": ["Mix/2.mp3"]},
+        ),
+        # a file without an album tag is with the one album its folder gives
+        ({"Hits/2.mp3": None, "Hits/1.mp3": "Hits"}, {"hits": ["Hits/1.mp3", "Hits/2.mp3"]}),
+        (
+            {"Mix/a.mp3": "A", "Mix/b.mp3": "B", "Mix/c.mp3": None},
+            {"a": ["Mix/a.mp3"], "b": ["Mix/b.mp3"]},
+        ),
+        ({"Singles/a.mp3": None}, {}),
+    ],
+)
+def test_the_files_of_each_album_of_a_folder(
+    albums: dict[str, str | None], expected: dict[str, list[str]]
+) -> None:
+    """The files of a folder are grouped by the album they name or take from their folder."""
+    tracks = {path: _track("Queen", album=album) for path, album in albums.items()}
+
+    assert folder_albums(tracks) == expected
 
 
 def _artist(name: str, folder: str | None, mbid: str | None = None) -> Artist:

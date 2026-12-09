@@ -866,6 +866,8 @@ class LocalFileSystemProvider(MusicProvider):
                     async with TaskManager(self.mass, concurrency) as tm:
                         for item in files_to_read_again:
                             await tm.create_task_with_limit(_process(item, item.checksum))
+                if self.media_content_type == "music":
+                    await self._album_tracks.store_albums_to_ask()
             await self._refresh_changed_artists()
         finally:
             self._album_tracks.end_sync()
@@ -3428,7 +3430,7 @@ class LocalFileSystemProvider(MusicProvider):
         album_file = None if tags.album else await self._album_tracks.album_file(file_item)
         # parsed as if the file carried the release of its album in its tags
         tags, fields = await self._album_tracks.fill_from_release(
-            file_item, tags, fields, album_file
+            file_item, tags, fields, album_file[1].album if album_file else None
         )
         name, version = parse_title_and_version(fields.title or tags.title, tags.version)
         track = Track(
