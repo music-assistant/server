@@ -512,7 +512,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
             skipped.add(member.player_id)
             self.logger.warning("Announcement to player %s - %s, skipping it", member.name, reason)
 
-    def _native_route_ignores_wanted_volume(
+    def _leaves_native_route_for_volume(
         self, player: Player, announce_player: PlayerProtocol, volume_level: int | None
     ) -> bool:
         """
@@ -636,7 +636,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
             # the clip into what it is already playing stops offering the feature once
             # that playback ended, and the default implementation takes over.
             return None
-        if self._native_route_ignores_wanted_volume(player, announce_player, volume_level):
+        if self._leaves_native_route_for_volume(player, announce_player, volume_level):
             # the native route ignores a requested volume, so use the builtin path
             # instead, which applies the level through the device volume
             return None
@@ -1259,7 +1259,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
         the protocols all belong to one provider instance: the first one, in the order the
         first member prefers its protocols, that every member can play the announcement in
         place through (see _plays_in_place). A member that would leave its native route to
-        apply a wanted volume (see _native_route_ignores_wanted_volume) has none.
+        apply a wanted volume (see _leaves_native_route_for_volume) has none.
 
         The start in step comes first: a member can so play the announcement of its group
         through another protocol than one on the member itself (its own protocol, when not
@@ -1323,7 +1323,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
         """
         return (
             AnnouncementFeature.COORDINATES_START in announce_player.announcement_features
-            and not self._native_route_ignores_wanted_volume(player, announce_player, volume_level)
+            and not self._leaves_native_route_for_volume(player, announce_player, volume_level)
         )
 
     @staticmethod
