@@ -497,6 +497,7 @@ told why, never that the clip played.
 - Proven by:
   - `tests/controllers/streams/test_live_announcements.py::test_a_player_switched_off_at_its_power_control_is_accepted`
   - `tests/controllers/streams/test_live_announcements.py::test_a_power_on_that_fails_is_reported_and_not_as_finished`
+  - `test_availability.py::test_a_live_announcement_switches_a_switched_off_player_on_first`
 
 ## Several devices on one host
 
@@ -1860,9 +1861,9 @@ A play on Downstairs during the wait fails instead of waiting along; a later one
 Downstairs plays with Kitchen leading over AirPlay, and Office following Kitchen on their own
 protocol. Kitchen leaves the group: it first lets Office go and then stops its AirPlay receiver, as
 a device can be silent for long on a group command right after that stop. Downstairs plays on, on
-Office, two seconds later. When both leave at once, both are free at once and Kitchen's AirPlay
-receiver is stopped. When Kitchen plays on the protocol Office follows it on, it stops first and
-lets Office go then.
+Office, two seconds later. The same order applies when both leave at once, and both are free at
+once. When Kitchen plays on the protocol Office follows it on, it stops first and lets Office go
+then.
 
 - End-to-end: **possible with** two speakers that group on their own protocol and have an AirPlay
   receiver.
@@ -2047,7 +2048,7 @@ The user plays Downstairs, which switches Den's plug on, but Den's device does n
 Nothing plays while Den's start-up time runs. Then it is logged once that Den is left out of
 Downstairs, and Downstairs starts on Kitchen and Office. Den, whose plug is on by then, shows as
 unavailable. With the plug switched off again, a later play of Downstairs switches it on and waits
-once more, when Downstairs is a sync group with a fixed member list or a universal group.
+once more.
 
 - End-to-end: **possible with** a power control the lab can switch and a container that stays
   stopped.
@@ -2077,9 +2078,10 @@ plays on all three once they have started up.
 ### GROUP-26 · A stop of the group calls off the start that waits
 
 The user plays Downstairs, which switches Den's plug on and waits. The user stops Downstairs,
-pauses it or powers it off, through the player or its queue; Downstairs itself still reads as
-off. The play fails as unavailable and nothing starts, also not on Kitchen and Office. Den's plug
-stays on and Den keeps starting up: once it has started up, Den is idle and in no group.
+pauses it or powers it off, through the player or its queue; a Downstairs with a power control of
+its own still reads as off while it waits. The play fails as unavailable and nothing starts, also
+not on Kitchen and Office. Den's plug stays on and Den keeps starting up: once it has started up,
+Den is idle and in no group.
 
 - End-to-end: **possible with** a power control the lab can switch, which stops and starts the
   container of a virtual player.
