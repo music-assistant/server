@@ -421,7 +421,7 @@ def _select_live_source(
         playback_session_id=playback_session_id,
     )
     mass = cast("MagicMock", player.mass)
-    mass.players.get_audio_source_session.side_effect = lambda player_id: (
+    mass.players.audio_sources.get.side_effect = lambda player_id: (
         selection if player_id == selected_on else None
     )
     mass.players.deselect_source = MagicMock()

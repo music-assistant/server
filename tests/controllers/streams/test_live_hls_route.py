@@ -240,7 +240,7 @@ class _ClockedLiveSource:
             player_id=SOURCE_PLAYER_ID,
             source_id="line_in",
         )
-        rig.ctrl.mass.players.get_audio_source_session.return_value = session
+        rig.ctrl.mass.players.audio_sources.get.return_value = session
         rig.ctrl._live_sources._resolve_audio_source_request.return_value = (
             session,
             rig.rig.player,
@@ -480,7 +480,7 @@ async def test_a_live_source_goes_out_as_a_live_stream_with_a_window(
     session = MagicMock(
         playback_session_id=SOURCE_SESSION_ID, player_id=SOURCE_PLAYER_ID, source_id="line_in"
     )
-    rig.ctrl.mass.players.get_audio_source_session.return_value = session
+    rig.ctrl.mass.players.audio_sources.get.return_value = session
     rig.ctrl._live_sources._resolve_audio_source_request.return_value = (
         session,
         rig.rig.player,
@@ -546,7 +546,7 @@ async def test_a_live_source_counts_once_as_an_output_stream(live_rig: _LiveRig)
         player_id=SOURCE_PLAYER_ID,
         source_id="line_in",
     )
-    rig.ctrl.mass.players.get_audio_source_session.return_value = session
+    rig.ctrl.mass.players.audio_sources.get.return_value = session
     rig.ctrl._live_sources._resolve_audio_source_request.return_value = (
         session,
         rig.rig.player,
@@ -595,7 +595,7 @@ async def test_releasing_the_live_source_streams_of_a_player_releases_its_source
         player_id=SOURCE_PLAYER_ID,
         source_id="line_in",
     )
-    rig.ctrl.mass.players.get_audio_source_session.return_value = session
+    rig.ctrl.mass.players.audio_sources.get.return_value = session
     rig.ctrl._live_sources._resolve_audio_source_request.return_value = (
         session,
         rig.rig.player,
@@ -790,7 +790,7 @@ async def test_a_live_source_that_fails_to_open_is_logged(
     session = MagicMock(
         playback_session_id=SOURCE_SESSION_ID, player_id=SOURCE_PLAYER_ID, source_id="line_in"
     )
-    rig.ctrl.mass.players.get_audio_source_session.return_value = session
+    rig.ctrl.mass.players.audio_sources.get.return_value = session
     rig.ctrl._live_sources._resolve_audio_source_request.return_value = (
         session,
         rig.rig.player,

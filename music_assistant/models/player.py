@@ -115,7 +115,7 @@ if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamMetadata
 
     from music_assistant import MusicAssistant
-    from music_assistant.controllers.players.audio_sources import AudioSourceSession
+    from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
 
 # TypeVar for config value type inference
 _ConfigValueT = TypeVar("_ConfigValueT", bound=ConfigValueType)
@@ -2128,7 +2128,7 @@ class Player:
             for protocol in self._audio_protocols:
                 protocol_can_group_with |= self._collect_can_group_with(peers, protocol)
         groups = self._collect_groups(peers)
-        session = self.mass.players.get_audio_source_session(self.player_id)
+        session = self.mass.players.audio_sources.get(self.player_id)
         session_owner = self._shown_source_owner(session)
         followed_sessions = self._collect_followed_sessions(groups, synced_to)
         standing_sources = self._collect_standing_sources()
@@ -2354,7 +2354,7 @@ class Player:
             if (
                 parent_id
                 and parent_id != self.player_id
-                and (session := self.mass.players.get_audio_source_session(parent_id))
+                and (session := self.mass.players.audio_sources.get(parent_id))
             ):
                 sessions[parent_id] = session
         return sessions

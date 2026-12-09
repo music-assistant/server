@@ -51,7 +51,7 @@ if TYPE_CHECKING:
     from music_assistant_models.queue_item import QueueItem
     from music_assistant_models.streamdetails import StreamMetadata
 
-    from music_assistant.controllers.players.audio_sources import AudioSourceSession
+    from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
 
 # corrected-position jumps larger than this (in seconds) are treated as a discrete
 # position change (seek/buffer correction) instead of regular playback progression

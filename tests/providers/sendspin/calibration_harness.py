@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 from music_assistant_models.enums import MediaType
 from music_assistant_models.media_items import AudioSource, ProviderMapping
 
-from music_assistant.controllers.players.audio_sources import AudioSourceSession
+from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
 from music_assistant.helpers.uri import parse_uri
 
 CALIBRATION_TRACK_ID = "__calibration__"
@@ -60,6 +60,6 @@ def stub_live_sources(mass: MagicMock) -> dict[str, AudioSourceSession]:
 
     mass.players.select_source = AsyncMock(side_effect=_select_source)
     mass.players.deselect_source = AsyncMock(side_effect=_deselect_source)
-    mass.players.get_audio_source_session = MagicMock(side_effect=sessions.get)
+    mass.players.audio_sources.get = MagicMock(side_effect=sessions.get)
     del mass.player_queues
     return sessions

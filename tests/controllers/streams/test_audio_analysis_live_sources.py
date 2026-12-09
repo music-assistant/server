@@ -15,10 +15,11 @@ from music_assistant_models.enums import ContentType, MediaType, StreamType
 from music_assistant_models.media_items import AudioFormat, AudioSource
 from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
-from music_assistant.controllers.players.audio_sources import (
+from music_assistant.controllers.players.audio_source_sessions import (
     AudioSourceSession,
-    PlayerAudioSourcesMixin,
+    AudioSourceSessions,
 )
+from music_assistant.controllers.players.audio_sources import PlayerAudioSourcesMixin
 from music_assistant.controllers.players.state_updates import PLAYER_UPDATE_DEBOUNCE
 from music_assistant.controllers.streams import audio_analysis as audio_analysis_module
 from music_assistant.controllers.streams.audio import StreamsAudio
@@ -85,8 +86,10 @@ class _Players(PlayerAudioSourcesMixin):
     """The live source sessions of the player controller, with nothing else of it."""
 
     def __init__(self) -> None:
-        self._source_sessions: dict[str, AudioSourceSession] = {}
         self.mass = MagicMock()
+        # the sessions reach this stand-in as the players controller
+        self.mass.players = self
+        self.audio_sources = AudioSourceSessions(self.mass)
         self.logger = MagicMock()
         self.updated_players: list[str] = []
 
@@ -180,7 +183,7 @@ def _source_session(
         provider_instance_id=SOURCE_PROVIDER_ID,
     )
     session.stream_session_id = STREAM_TOKEN
-    _players(controller)._source_sessions[PLAYER_ID] = session
+    _players(controller).audio_sources._source_sessions[PLAYER_ID] = session
     return session
 
 
@@ -305,7 +308,7 @@ async def test_analysis_ends_when_the_source_stops_allowing_it(
     worker = controller._workers[session_key]
     recognizer.report_stream_metadata(session_key, StreamMetadata(title="Recognised"))
 
-    _players(controller).refresh_source(PLAYER_ID, _audio_source(allow_audio_analysis=False))
+    _players(controller).audio_sources.refresh(PLAYER_ID, _audio_source(allow_audio_analysis=False))
     controller.feed_source_analysis(session_key, b"\x00" * ONE_SECOND)
     await _ended(worker)
 
@@ -669,7 +672,7 @@ async def test_reported_metadata_shows_on_a_live_source_until_its_plugin_reports
     assert _players(controller).updated_players == [PLAYER_ID]
 
     owners = StreamMetadata(title="From the plugin")
-    _players(controller).update_source_metadata(
+    _players(controller).audio_sources.update_metadata(
         PLAYER_ID, source_session.source_id, SOURCE_PROVIDER_ID, owners
     )
     provider.report_stream_metadata(session_key, StreamMetadata(title="Recognised later"))
@@ -736,7 +739,7 @@ async def test_the_plugins_own_metadata_is_never_withdrawn(
     session_key = await _start_source(controller, source_session)
     provider.report_stream_metadata(session_key, StreamMetadata(title="Recognised"))
     owners = StreamMetadata(title="From the plugin")
-    _players(controller).update_source_metadata(
+    _players(controller).audio_sources.update_metadata(
         PLAYER_ID, source_session.source_id, SOURCE_PROVIDER_ID, owners
     )
 
@@ -939,8 +942,8 @@ async def test_a_raw_stream_is_analysed_only_for_its_own_claim(
     )
     if superseded:
         # the source is selected again and a new stream request claims it
-        players._start_audio_source_session(PLAYER_ID, session.source, SOURCE_PROVIDER_ID)
-        players.claim_audio_source_session(session, session.playback_session_id, "stream-2")
+        players.audio_sources.start(PLAYER_ID, session.source, SOURCE_PROVIDER_ID)
+        players.audio_sources.claim(session, session.playback_session_id, "stream-2")
 
     received = [chunk async for chunk in handle.stream(PCM_FORMAT)]
 

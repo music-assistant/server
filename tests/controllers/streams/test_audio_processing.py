@@ -3173,7 +3173,7 @@ def _source_manager_context() -> tuple[
         streamdetails=streamdetails,
         active_source_audio=None,
     )
-    mass.players.get_audio_source_session.side_effect = lambda player_id: (
+    mass.players.audio_sources.get.side_effect = lambda player_id: (
         source_session if player_id == "source-player" else None
     )
     manager = AudioProcessingManager(mass)
