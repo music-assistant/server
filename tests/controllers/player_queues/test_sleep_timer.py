@@ -448,7 +448,9 @@ async def test_a_stop_and_the_end_of_the_queue_clear_the_sleep_timer(stop: str) 
 
 async def test_an_announcement_keeps_the_sleep_timer() -> None:
     """An announcement stops the queue and resumes it, the timer still waits for its target."""
-    ctrl, queue, mass = _controller()
+    ctrl, _, mass = _controller()
+    mass.streams.is_smart_fades_active.return_value = False
+    ctrl._update_queue_from_player(_player(PlaybackState.PLAYING, "item_1", 50))
     ctrl.set_sleep_timer_target("q1", SleepTimerMode.END_OF_CHAPTER)
     mass.players.get_group_and_player_lock = Mock(return_value=nullcontext())
     mass.players._handle_cmd_stop = AsyncMock()
@@ -456,9 +458,10 @@ async def test_an_announcement_keeps_the_sleep_timer() -> None:
 
     await ctrl._handle_stop("q1")
     # the announcement takes the player away from the queue
-    queue.active = False
-    queue.state = PlaybackState.IDLE
-    ctrl._handle_sleep_timer(queue, *_states(PlaybackState.IDLE, "item_1", prev_elapsed=50))
+    announcing = _player(PlaybackState.PLAYING, "item_1", 0)
+    announcing.active_source = "announcement"
+    announcing.extra_data = {ATTR_ANNOUNCEMENT_IN_PROGRESS: True}
+    ctrl.on_player_update(announcing, {})
 
     _scheduled(mass)
     assert ctrl._queue_data["q1"].sleep_timer_target == SleepTimerTarget(
