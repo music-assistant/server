@@ -94,6 +94,7 @@ from music_assistant.models.player_state import (
     PeerSnapshot,
     ProtocolSnapshot,
     QueueSnapshot,
+    StateEffects,
     StateInputs,
     derive_player_state,
     queue_item_media,
@@ -1036,59 +1037,7 @@ class Player:
             # the queue plays on after the announcement, so the player does not leave playing
             # for the stops the announcement needs, unless the device itself went away
             self._state = replace(self._state, playback_state=PlaybackState.PLAYING)
-        self._foreign_protocol_id = effects.foreign_protocol_id
-        if effects.clear_active_output:
-            self.logger.info("Clearing active output protocol on %s", self.name)
-            self._active_output_protocol = None
-        # track stop called state
-        if effects.fake_pause_ended:
-            self._fake_paused = self._fake_pause_ending = False
-            self._stop_called = False
-        if effects.left_idle:
-            self._stop_called = False
-            self._active_mass_source_expires_at = None
-            self.mass.cancel_timer(f"set_mass_source_{self.player_id}")
-        elif effects.went_idle:
-            self._stop_called = True
-            # when we're going to idle, the active mass source is forgotten after a short
-            # delay, unless the player starts playing again before that
-            if self._active_mass_source is not None:
-                self._active_mass_source_expires_at = time.monotonic() + MASS_SOURCE_IDLE_MEMORY
-                self.mass.call_later(
-                    MASS_SOURCE_IDLE_MEMORY,
-                    self.update_state,
-                    task_id=f"set_mass_source_{self.player_id}",
-                )
-        changed_values = self._diff_state(prev_state, reachable)
-        if not MEDIA_IDENTITY_KEYS.isdisjoint(changed_values.keys()):
-            # current media changed, call the media updated callback
-            # debounce the callback to avoid multiple calls when multiple
-            # state updates happen in a short time
-            self.mass.call_later(
-                MEDIA_UPDATED_DEBOUNCE,
-                self._on_media_updated,
-                task_id=f"player_media_updated_{self.player_id}",
-            )
-        # persist the default name if it changed
-        if effects.default_name:
-            self._config.default_name = effects.default_name
-            self.mass.config.set_player_default_name(self.player_id, effects.default_name)
-        if "device_info.model" in changed_values or "device_info.manufacturer" in changed_values:
-            self.store_protocol_defaults()
-        if effects.position_jumped and signal_event:
-            # the corrected playback position jumped (seek or buffer correction):
-            # this is not an event by itself (only current_media is event-relevant)
-            # but the queue timing must re-base on the fresh position right away
-            self.mass.players.on_player_position_jumped(self)
-        # return early if nothing changed (unless force_update is True)
-        if len(changed_values) == 0 and not force_update:
-            return
-
-        # signal the state update to the PlayerController
-        if signal_event:
-            self.mass.players.signal_player_state_update(
-                self, changed_values, media_position_jumped=effects.media_position_jumped
-            )
+        self._apply_state_change(prev_state, effects, reachable, force_update, signal_event)
 
     def store_protocol_defaults(self) -> None:
         """
@@ -1869,18 +1818,8 @@ class Player:
             return None
         return conf
 
-    def _resolve_control(self, feature: PlayerFeature, conf_key: str) -> str:
-        """
-        Resolve the control a volume or mute command goes to right now.
-
-        Without a selection in the config that is the native protocol while it can be
-        reached, else the active output, else any available protocol with the feature.
-        With "follow protocol" selected, the active output comes first while it plays or is
-        paused.
-
-        :param feature: The feature the control has to support.
-        :param conf_key: Config key holding the control selection.
-        """
+    def _configured_control(self, feature: PlayerFeature, conf_key: str) -> str | None:
+        """Return the control the stored selection decides on, or None when it leaves it open."""
         conf = self._stored_control_conf(conf_key, feature)
         if conf and conf in (PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_FAKE, PLAYER_CONTROL_NONE):
             # the control type is explicitly set in the config, use that
@@ -1896,6 +1835,22 @@ class Player:
             # without a selection the own protocol keeps the control, also while another
             # output renders
             return PLAYER_CONTROL_NATIVE
+        return None
+
+    def _resolve_control(self, feature: PlayerFeature, conf_key: str) -> str:
+        """
+        Resolve the control a volume or mute command goes to right now.
+
+        Without a selection in the config that is the native protocol while it can be
+        reached, else the active output, else any available protocol with the feature.
+        With "follow protocol" selected, the active output comes first while it plays or is
+        paused.
+
+        :param feature: The feature the control has to support.
+        :param conf_key: Config key holding the control selection.
+        """
+        if (control := self._configured_control(feature, conf_key)) is not None:
+            return control
         # handle auto-select logic if not explicitly set in config
         active_protocol = self._active_output_protocol
         if (
@@ -1956,20 +1911,10 @@ class Player:
         self, feature: PlayerFeature, conf_key: str, output_protocol_id: str
     ) -> str:
         """Resolve the control owning the given feature for one specific output."""
-        conf = self._stored_control_conf(conf_key, feature)
-        if conf and conf in (PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_FAKE, PLAYER_CONTROL_NONE):
-            return str(conf)
-        if conf and conf not in (PLAYER_CONTROL_PROTOCOL, "auto"):
-            # An explicitly configured control is a statement about the device as a whole,
-            # so it stays in charge no matter which of its interfaces renders the audio.
-            if (protocol := self._commandable_protocol(str(conf))) and protocol.available:
-                return protocol.protocol_id
-            if _control := self.mass.players.get_player_control(str(conf)):
-                return _control.id
-        if not conf and self._own_controls(feature):
-            # without a selection the own protocol keeps the control, also while another
-            # output renders
-            return PLAYER_CONTROL_NATIVE
+        # An explicitly configured control is a statement about the device as a whole,
+        # so it stays in charge no matter which of its interfaces renders the audio.
+        if (control := self._configured_control(feature, conf_key)) is not None:
+            return control
         # Availability is not checked - the named output is the one about to render.
         if (
             output_protocol_id != "native"
@@ -2081,6 +2026,69 @@ class Player:
             # the PLAYER_OPTIONS_UPDATED event carries the actual (old, new) options
             changed_values["options"] = (prev_state.options, self._state.options)
         return changed_values
+
+    def _apply_state_change(
+        self,
+        prev_state: PlayerState,
+        effects: StateEffects,
+        reachable: bool,
+        force_update: bool,
+        signal_event: bool,
+    ) -> None:
+        """Apply the effects of the newly derived state and signal what changed."""
+        self._foreign_protocol_id = effects.foreign_protocol_id
+        if effects.clear_active_output:
+            self.logger.info("Clearing active output protocol on %s", self.name)
+            self._active_output_protocol = None
+        # track stop called state
+        if effects.fake_pause_ended:
+            self._fake_paused = self._fake_pause_ending = False
+            self._stop_called = False
+        if effects.left_idle:
+            self._stop_called = False
+            self._active_mass_source_expires_at = None
+            self.mass.cancel_timer(f"set_mass_source_{self.player_id}")
+        elif effects.went_idle:
+            self._stop_called = True
+            # when we're going to idle, the active mass source is forgotten after a short
+            # delay, unless the player starts playing again before that
+            if self._active_mass_source is not None:
+                self._active_mass_source_expires_at = time.monotonic() + MASS_SOURCE_IDLE_MEMORY
+                self.mass.call_later(
+                    MASS_SOURCE_IDLE_MEMORY,
+                    self.update_state,
+                    task_id=f"set_mass_source_{self.player_id}",
+                )
+        changed_values = self._diff_state(prev_state, reachable)
+        if not MEDIA_IDENTITY_KEYS.isdisjoint(changed_values.keys()):
+            # current media changed, call the media updated callback
+            # debounce the callback to avoid multiple calls when multiple
+            # state updates happen in a short time
+            self.mass.call_later(
+                MEDIA_UPDATED_DEBOUNCE,
+                self._on_media_updated,
+                task_id=f"player_media_updated_{self.player_id}",
+            )
+        # persist the default name if it changed
+        if effects.default_name:
+            self._config.default_name = effects.default_name
+            self.mass.config.set_player_default_name(self.player_id, effects.default_name)
+        if "device_info.model" in changed_values or "device_info.manufacturer" in changed_values:
+            self.store_protocol_defaults()
+        if effects.position_jumped and signal_event:
+            # the corrected playback position jumped (seek or buffer correction):
+            # this is not an event by itself (only current_media is event-relevant)
+            # but the queue timing must re-base on the fresh position right away
+            self.mass.players.on_player_position_jumped(self)
+        # return early if nothing changed (unless force_update is True)
+        if len(changed_values) == 0 and not force_update:
+            return
+
+        # signal the state update to the PlayerController
+        if signal_event:
+            self.mass.players.signal_player_state_update(
+                self, changed_values, media_position_jumped=effects.media_position_jumped
+            )
 
     def _collect_state_inputs(self, reachable: bool) -> StateInputs:
         """
