@@ -967,7 +967,12 @@ async def test_a_transfer_starts_a_target_a_group_took_once_it_let_go_of_the_pla
 
 def _bind_transfer_steps(fake: MagicMock) -> None:
     """Let the controller stand-in run the real private steps of a transfer."""
-    for name in ("_position_to_keep", "_put_content_state"):
+    for name in (
+        "_prepare_transfer_target",
+        "_hand_over_queue",
+        "_position_to_keep",
+        "_put_content_state",
+    ):
         setattr(fake, name, getattr(PlayerQueuesController, name).__get__(fake))
 
 

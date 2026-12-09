@@ -1504,7 +1504,7 @@ class PlayerQueuesController(
         required_scope=Scope.QUEUES_CONTROL,
         allow_impersonation=True,
     )
-    async def transfer_queue(  # noqa: PLR0915
+    async def transfer_queue(
         self,
         source_queue_id: str,
         target_queue_id: str,
@@ -1561,94 +1561,11 @@ class PlayerQueuesController(
             if auto_play is None:
                 auto_play = source_queue.state == PlaybackState.PLAYING
 
-            target_player = self.mass.players.get_player(target_queue_id)
-            if target_player is None:
-                raise PlayerUnavailableError(f"Player {target_queue_id} is not available")
-            # refuse targets that can never render audio (display/visualizer/lighting clients)
-            # before anything is mutated, so a bad target does not destroy the source queue
-            if target_player.type not in PLAYBACK_TARGET_TYPES:
-                raise PlayerCommandFailed(
-                    f"Player {target_player.name} is not capable of playback",
-                    translation_key="player_cannot_play_audio",
-                    translation_owner=self.translation_owner,
-                    translation_args=[target_player.name],
-                )
-            if auto_play and target_player.offline_by_power_control:
-                # switched off again, or the source started to play while the locks were awaited
-                msg = f"Player {target_player.name} is switched off"
-                raise PlayerUnavailableError(
-                    msg,
-                    translation_key="player_switched_off",
-                    translation_owner=self.mass.players.translation_owner,
-                    translation_args=[target_player.name],
-                )
-            if target_player.active_group or target_player.synced_to:
-                # edge case: the user wants to move playback from the group as a whole, to a
-                # single player in the group or it is grouped and the command targeted at the
-                # single player. We need to dissolve the group/sync first, and wait for the state
-                # to actually propagate before we hand the queue over to the target player.
-                group_id = target_player.active_group or target_player.synced_to
-                assert group_id is not None  # checked in if condition above
-                # For an ad-hoc sync group (target is a sync member of a regular leader),
-                # ungroup the target itself so only it is freed - ungrouping the leader would
-                # transfer leadership to a remaining member and recurse back into this method.
-                # For a virtual group player (active_group), release the group so its static
-                # members are handled correctly.
-                ungroup_target = (
-                    target_queue_id
-                    if target_player.synced_to and not target_player.active_group
-                    else group_id
-                )
-                async with self.mass.players.wait_for_player_update(
-                    target_queue_id,
-                    attribute_name=("active_group" if target_player.active_group else "synced_to"),
-                    attribute_value=None,
-                    timeout=5,
-                ):
-                    await self.mass.players.cmd_ungroup(ungroup_target)
+            await self._prepare_transfer_target(target_queue_id, auto_play)
 
-            # capture source state before stopping (stop resets these)
-            source_items = self._queue_data[source_queue_id].items
-            source_resume_pos = self._position_to_keep(
-                source_queue, source_queue.corrected_elapsed_time
+            source_current_item, source_resume_pos = await self._hand_over_queue(
+                source_queue_id, target_queue_id, source_queue, target_queue
             )
-            source_current_index = source_queue.current_index
-            source_current_item = source_queue.current_item
-
-            # stop the source player synchronously to prevent the async stop from
-            # clear() racing with the target's sync group formation/protocol switching
-            if source_queue.state != PlaybackState.IDLE:
-                await self.stop(source_queue_id)
-
-            target_queue.repeat_mode = source_queue.repeat_mode
-            # carry over the pinned overrides (or follow-global state) and re-resolve the target
-            self._queue_data[target_queue_id].crossfade_override = self._queue_data[
-                source_queue_id
-            ].crossfade_override
-            self._queue_data[target_queue_id].autoplay_override = self._queue_data[
-                source_queue_id
-            ].autoplay_override
-            self._resolve_default_toggles(self._queue_data[target_queue_id])
-            # refresh the derived smart-fades indicator for the target's own config/availability
-            target_queue.smart_fades_active = self.mass.streams.is_smart_fades_active(target_queue)
-            self._queue_data[target_queue_id].source_items = list(
-                self._queue_data[source_queue_id].source_items
-            )
-            target_queue.sources = list(source_queue.sources)
-            self._put_content_state(
-                target_queue_id,
-                self._queue_data[source_queue_id],
-                source_current_index,
-                source_resume_pos,
-            )
-            if source_current_item:
-                target_queue.current_item = source_current_item
-                target_queue.current_item.queue_id = target_queue_id
-            self._clear(source_queue_id, skip_stop=True)
-
-            for item in source_items:
-                item.queue_id = target_queue_id
-            self.update_items(target_queue_id, source_items)
             start: Callable[[], Awaitable[None]] | None = None
             if (
                 auto_play
@@ -3860,3 +3777,103 @@ class PlayerQueuesController(
         queue.elapsed_time_last_updated = time.time()
         queue.ended = content.queue.ended
         queue.current_index = current_index
+
+    async def _prepare_transfer_target(self, target_queue_id: str, auto_play: bool) -> None:
+        """Refuse a target that can not take the transfer, and free it from its group."""
+        target_player = self.mass.players.get_player(target_queue_id)
+        if target_player is None:
+            raise PlayerUnavailableError(f"Player {target_queue_id} is not available")
+        # refuse targets that can never render audio (display/visualizer/lighting clients)
+        # before anything is mutated, so a bad target does not destroy the source queue
+        if target_player.type not in PLAYBACK_TARGET_TYPES:
+            raise PlayerCommandFailed(
+                f"Player {target_player.name} is not capable of playback",
+                translation_key="player_cannot_play_audio",
+                translation_owner=self.translation_owner,
+                translation_args=[target_player.name],
+            )
+        if auto_play and target_player.offline_by_power_control:
+            # switched off again, or the source started to play while the locks were awaited
+            msg = f"Player {target_player.name} is switched off"
+            raise PlayerUnavailableError(
+                msg,
+                translation_key="player_switched_off",
+                translation_owner=self.mass.players.translation_owner,
+                translation_args=[target_player.name],
+            )
+        if target_player.active_group or target_player.synced_to:
+            # edge case: the user wants to move playback from the group as a whole, to a
+            # single player in the group or it is grouped and the command targeted at the
+            # single player. We need to dissolve the group/sync first, and wait for the state
+            # to actually propagate before we hand the queue over to the target player.
+            group_id = target_player.active_group or target_player.synced_to
+            assert group_id is not None  # checked in if condition above
+            # For an ad-hoc sync group (target is a sync member of a regular leader),
+            # ungroup the target itself so only it is freed - ungrouping the leader would
+            # transfer leadership to a remaining member and recurse back into this method.
+            # For a virtual group player (active_group), release the group so its static
+            # members are handled correctly.
+            ungroup_target = (
+                target_queue_id
+                if target_player.synced_to and not target_player.active_group
+                else group_id
+            )
+            async with self.mass.players.wait_for_player_update(
+                target_queue_id,
+                attribute_name=("active_group" if target_player.active_group else "synced_to"),
+                attribute_value=None,
+                timeout=5,
+            ):
+                await self.mass.players.cmd_ungroup(ungroup_target)
+
+    async def _hand_over_queue(
+        self,
+        source_queue_id: str,
+        target_queue_id: str,
+        source_queue: PlayerQueue,
+        target_queue: PlayerQueue,
+    ) -> tuple[QueueItem | None, int]:
+        """Move the source's content and settings onto the target; return where the source was."""
+        # capture source state before stopping (stop resets these)
+        source_items = self._queue_data[source_queue_id].items
+        source_resume_pos = self._position_to_keep(
+            source_queue, source_queue.corrected_elapsed_time
+        )
+        source_current_index = source_queue.current_index
+        source_current_item = source_queue.current_item
+
+        # stop the source player synchronously to prevent the async stop from
+        # clear() racing with the target's sync group formation/protocol switching
+        if source_queue.state != PlaybackState.IDLE:
+            await self.stop(source_queue_id)
+
+        target_queue.repeat_mode = source_queue.repeat_mode
+        # carry over the pinned overrides (or follow-global state) and re-resolve the target
+        self._queue_data[target_queue_id].crossfade_override = self._queue_data[
+            source_queue_id
+        ].crossfade_override
+        self._queue_data[target_queue_id].autoplay_override = self._queue_data[
+            source_queue_id
+        ].autoplay_override
+        self._resolve_default_toggles(self._queue_data[target_queue_id])
+        # refresh the derived smart-fades indicator for the target's own config/availability
+        target_queue.smart_fades_active = self.mass.streams.is_smart_fades_active(target_queue)
+        self._queue_data[target_queue_id].source_items = list(
+            self._queue_data[source_queue_id].source_items
+        )
+        target_queue.sources = list(source_queue.sources)
+        self._put_content_state(
+            target_queue_id,
+            self._queue_data[source_queue_id],
+            source_current_index,
+            source_resume_pos,
+        )
+        if source_current_item:
+            target_queue.current_item = source_current_item
+            target_queue.current_item.queue_id = target_queue_id
+        self._clear(source_queue_id, skip_stop=True)
+
+        for item in source_items:
+            item.queue_id = target_queue_id
+        self.update_items(target_queue_id, source_items)
+        return source_current_item, source_resume_pos
