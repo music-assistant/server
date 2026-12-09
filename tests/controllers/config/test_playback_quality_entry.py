@@ -110,6 +110,15 @@ class _OwnEntryProtocol(MockProtocol):
         return [ConfigEntry(key="own_entry", type=ConfigEntryType.BOOLEAN, label="Own entry")]
 
 
+class _PushedProtocol(MockProtocol):
+    """A protocol that is fed its audio over a protocol of its own, not over HTTP."""
+
+    @property
+    def uses_http_streaming(self) -> bool:
+        """Return False: the audio is pushed to it."""
+        return False
+
+
 async def _playback_quality_entry(
     mass: MusicAssistant,
     protocol_class: type[MockProtocol],
@@ -312,4 +321,4 @@ async def test_no_radio_or_live_source_entry_for_a_non_http_protocol(
     mass_minimal: MusicAssistant, key: str
 ) -> None:
     """A protocol that does not stream over HTTP gets neither entry."""
-    assert await _playback_quality_entry(mass_minimal, MockProtocol, "airplay", key) is None
+    assert await _playback_quality_entry(mass_minimal, _PushedProtocol, "airplay", key) is None

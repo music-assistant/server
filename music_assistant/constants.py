@@ -1024,21 +1024,6 @@ SOUNDTRACK_INDICATORS = [
 # how often we report the playback progress in the player_queues controller
 PLAYBACK_REPORT_INTERVAL_SECONDS = 30
 
-# List of providers that do not use HTTP streaming
-# but consume raw audio data over other protocols
-# for provider domains in this list, we won't show the default
-# http-streaming specific config options in player settings
-NON_HTTP_PROVIDERS = ("airplay", "sendspin", "snapcast")
-
-# Protocol priority values (lower = more preferred)
-PROTOCOL_PRIORITY: Final[dict[str, int]] = {
-    "airplay": 10,
-    "squeezelite": 20,
-    "chromecast": 30,
-    "sendspin": 40,
-    "dlna": 50,
-}
-
 # How a provider whose native protocol stands for a device of another make ranks below the
 # vendor's own native protocol of that device (0, any domain not listed): of two native
 # protocols of one device, the better ranked one is its native protocol, the other one its

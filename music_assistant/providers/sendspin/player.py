@@ -532,6 +532,11 @@ class SendspinBasePlayer(PlayerProtocol):
         return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
 
     @property
+    def uses_http_streaming(self) -> bool:
+        """Return False: the audio is pushed to it over the Sendspin connection."""
+        return False
+
+    @property
     def needs_setup(self) -> bool:
         """
         Whether the device is encrypted but not yet usable for playback.

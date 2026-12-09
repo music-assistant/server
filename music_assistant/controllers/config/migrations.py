@@ -6,7 +6,7 @@ import logging
 import re
 from collections import Counter
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
@@ -64,7 +64,6 @@ from music_assistant.constants import (
     CONF_VOLUME_NORMALIZATION,
     CONF_VOLUME_NORMALIZATION_RADIO,
     CONF_VOLUME_NORMALIZATION_TRACKS,
-    NON_HTTP_PROVIDERS,
     SAME_AS_PLAYBACK_QUALITY,
     PlaybackMethod,
     PlaybackQuality,
@@ -185,6 +184,9 @@ RETIRED_BUILTIN_PROVIDER_DOMAINS = ("builtin_player", "universal_player", "sends
 # the order in which the Sendspin bridges took a device while each kept an output of its
 # own, only referenced by the migration that folds those outputs into one
 LEGACY_SENDSPIN_BRIDGE_ORDER = ("airplay", "squeezelite", "chromecast")
+
+# the provider domains that did not stream over HTTP when the migrations below were written
+LEGACY_NON_HTTP_PROVIDERS: Final[tuple[str, ...]] = ("airplay", "sendspin", "snapcast")
 
 # values of a Sendspin output that the Sendspin migrations read and write
 _SENDSPIN_STATIC_DELAY = "sendspin_static_delay"
@@ -1547,7 +1549,7 @@ def _migrate_output_codec_to_playback_quality(data: dict[str, Any]) -> bool:
             if not isinstance(values, dict):
                 continue
             # the protocols of these providers never used their own output codec value
-            skip_own_value = _provider_domain(data, record) in NON_HTTP_PROVIDERS
+            skip_own_value = _provider_domain(data, record) in LEGACY_NON_HTTP_PROVIDERS
             for key in [
                 key
                 for key in values
@@ -1653,7 +1655,7 @@ def _migrate_flow_mode_to_playback_method(data: dict[str, Any]) -> bool:
                     protocol_id = key.removesuffix(protocol_key_suffix)
                     owner = protocols.get(protocol_id) if isinstance(protocols, dict) else None
                 domain = _provider_domain(data, owner)
-                if domain in NON_HTTP_PROVIDERS:
+                if domain in LEGACY_NON_HTTP_PROVIDERS:
                     # these do not offer the switch, so a value they still hold is not in use
                     continue
                 if flow_mode:

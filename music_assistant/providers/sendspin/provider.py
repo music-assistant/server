@@ -12,7 +12,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address, ip_address
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -394,6 +394,7 @@ def _manual_client_url(address: str) -> str:
 class SendspinProvider(AudioSourceMixin, PlayerProvider):
     """Player Provider for Sendspin, which also delivers the line-ins of its clients."""
 
+    protocol_priority: ClassVar[int | None] = 40
     reload_on_streams_network_change = True
     server_api: SendspinServer
     unregister_cbs: list[Callable[[], None]]
