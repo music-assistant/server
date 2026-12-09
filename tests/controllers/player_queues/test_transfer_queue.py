@@ -27,6 +27,9 @@ from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from tests.common import bare_player_controller, virtual_loop_clock
 
+from .test_queue_snapshot import QUEUE_ID, _track
+from .test_queue_snapshot import _controller as _content_controller
+
 
 class _DummyACM:
     """Minimal async context manager stand-in for wait_for_player_update."""
@@ -974,3 +977,97 @@ async def _play_action(
 ) -> None:
     """Run the body as a play action on the queue, under its playback lock."""
     await body()
+
+
+def _content_transfer() -> tuple[PlayerQueuesController, list[QueueItem]]:
+    """
+    Build a real controller whose source queue holds full content, next to a target with its own.
+
+    The source is the dynamic, shuffled queue of the snapshot tests, with a play-next pick; the
+    target holds an item, a position, seeds, a credited album and an owner of its own.
+    """
+    ctrl = _content_controller()
+    source_data = ctrl._queue_data[QUEUE_ID]
+    source_items = list(source_data.items)
+    source_data.play_next_item_ids = {source_items[2].queue_item_id}
+    target_item = QueueItem.from_media_item("tgt", _track("own"))
+    target_queue = PlayerQueue(
+        queue_id="tgt", active=True, display_name="Tgt", available=True, items=1
+    )
+    target_queue.current_index = 0
+    target_queue.current_item = target_item
+    target_queue.resume_pos = 7
+    ctrl._queue_data["tgt"] = PlayerQueueData(
+        queue=target_queue,
+        items=[target_item],
+        enqueued_media_items=[_track("own")],
+        credited_albums={"test://album/own"},
+        userid="user-2",
+        fade_ordered_until=target_item.queue_item_id,
+        play_next_item_ids={target_item.queue_item_id},
+    )
+    target_player = MagicMock()
+    target_player.type = PlayerType.PLAYER
+    target_player.synced_to = None
+    target_player.active_group = None
+    target_player.offline_by_power_control = False
+    ctrl.mass.players.get_player.return_value = target_player
+    ctrl.mass.streams.is_smart_fades_active.return_value = False
+    return ctrl, source_items
+
+
+async def test_transfer_queue_moves_the_whole_content_and_empties_the_source() -> None:
+    """Items, position, shuffle, sources, seeds, credits, owner and picks replace the target's."""
+    ctrl, source_items = _content_transfer()
+    source_ids = [item.queue_item_id for item in source_items]
+
+    await ctrl.transfer_queue(QUEUE_ID, "tgt", auto_play=False)
+
+    target_data = ctrl._queue_data["tgt"]
+    target_queue = target_data.queue
+    # the items move, they are not copied
+    assert [id(item) for item in target_data.items] == [id(item) for item in source_items]
+    assert {item.queue_id for item in target_data.items} == {"tgt"}
+    assert target_queue.items == 3
+    assert target_queue.current_index == 1
+    assert target_queue.current_item is source_items[1]
+    assert target_queue.resume_pos == 42
+    assert target_queue.elapsed_time == 42
+    assert target_queue.ended is False
+    assert target_queue.shuffle_enabled is True
+    assert target_queue.is_dynamic is True
+    assert target_queue.smart_shuffle_active is True
+    assert [source.uri for source in target_queue.sources] == ["test://playlist/radio"]
+    assert [item.uri for item in target_data.source_items] == ["test://playlist/radio"]
+    assert [item.uri for item in target_data.enqueued_media_items] == ["test://playlist/radio"]
+    assert target_data.credited_albums == {"test://album/1"}
+    assert target_data.userid == "user-1"
+    assert target_data.fade_ordered_until == source_ids[2]
+    assert target_data.play_next_item_ids == {source_ids[2]}
+
+    source_data = ctrl._queue_data[QUEUE_ID]
+    source_queue = source_data.queue
+    assert source_data.items == []
+    assert source_queue.items == 0
+    assert source_queue.current_index is None
+    assert source_queue.current_item is None
+    assert source_queue.sources == []
+    assert source_data.source_items == []
+    assert source_queue.is_dynamic is False
+    assert source_queue.shuffle_enabled is False
+    assert source_data.play_next_item_ids == set()
+
+
+async def test_transfer_queue_moves_a_queue_that_played_to_its_end() -> None:
+    """A queue that had played to its end arrives finished, on its last item, without a position."""
+    ctrl, source_items = _content_transfer()
+    ctrl.mark_ended(QUEUE_ID)
+
+    await ctrl.transfer_queue(QUEUE_ID, "tgt", auto_play=False)
+
+    target_queue = ctrl._queue_data["tgt"].queue
+    assert target_queue.ended is True
+    assert target_queue.current_index == 2
+    assert target_queue.current_item is source_items[2]
+    assert target_queue.resume_pos == 0
+    assert target_queue.elapsed_time == 0
