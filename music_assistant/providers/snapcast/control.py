@@ -108,17 +108,17 @@ class MusicAssistantControl:
         if cmd == "Control":
             command = request["params"]["command"]
             params = request["params"].get("params", {})
-            logger.debug(f"Control command: {command}, params: {params}")
+            logger.debug("Control command: %s, params: %s", command, params)
             if command == "next":
-                self.send_request("player_queues/next", queue_id=queue_id)
+                self.send_request("players/cmd/next", player_id=queue_id)
             elif command == "previous":
-                self.send_request("player_queues/previous", queue_id=queue_id)
+                self.send_request("players/cmd/previous", player_id=queue_id)
             elif command == "play":
-                self.send_request("player_queues/play", queue_id=queue_id)
+                self.send_request("players/cmd/play", player_id=queue_id)
             elif command == "pause":
-                self.send_request("player_queues/pause", queue_id=queue_id)
+                self.send_request("players/cmd/pause", player_id=queue_id)
             elif command == "playPause":
-                self.send_request("player_queues/play_pause", queue_id=queue_id)
+                self.send_request("players/cmd/play_pause", player_id=queue_id)
             elif command == "stop":
                 self.send_request("player_queues/stop", queue_id=queue_id)
             elif command == "setPosition":
@@ -129,7 +129,7 @@ class MusicAssistantControl:
                 self.send_request("player_queues/skip", queue_id=queue_id, seconds=seek_offset)
         elif cmd == "SetProperty":
             properties = request["params"]
-            logger.debug(f"SetProperty: {properties}")
+            logger.debug("SetProperty: %s", properties)
             if "shuffle" in properties:
                 self.send_request(
                     "player_queues/shuffle",
@@ -184,13 +184,37 @@ class MusicAssistantControl:
         """Send stream ready notification to Snapcast."""
         send({"jsonrpc": "2.0", "method": "Plugin.Stream.Ready"})
 
+    def send_request(
+        self, command: str, callback: MessageCallback | None = None, **args: str | float | bool
+    ) -> None:
+        """Send request to Music Assistant via Unix socket."""
+        if not self._socket:
+            logger.warning("Cannot send request - socket not connected")
+            return
+
+        msg_id = shortuuid.random(10)
+        command_msg = {
+            "message_id": msg_id,
+            "command": command,
+            "args": args,
+        }
+        logger.debug("send_request: %s", command_msg)
+        if callback:
+            self._request_callbacks[msg_id] = callback
+        try:
+            data = json.dumps(command_msg) + "\n"
+            self._socket.sendall(data.encode())
+        except OSError as e:
+            logger.error("Failed to send request: %s", e)
+            self._request_callbacks.pop(msg_id, None)
+
     def _socket_loop(self) -> None:
         logger.info("Started socket loop")
         while not self._stopped:
             try:
                 self._connect_and_read()
-            except (Exception, KeyboardInterrupt) as e:
-                logger.info(f"Exception in socket loop: {e!s}")
+            except (Exception, KeyboardInterrupt) as e:  # noqa: BLE001 - the socket loop must keep running
+                logger.info("Exception in socket loop: %s", e)
                 if not self._stopped:
                     sleep(2)
 
@@ -221,7 +245,7 @@ class MusicAssistantControl:
                 except TimeoutError:
                     continue
                 except OSError as e:
-                    logger.error(f"Socket error: {e}")
+                    logger.error("Socket error: %s", e)
                     break
         finally:
             if self._socket:
@@ -234,7 +258,7 @@ class MusicAssistantControl:
         try:
             data = json.loads(message)
         except json.JSONDecodeError as e:
-            logger.error(f"Invalid JSON: {e}")
+            logger.error("Invalid JSON: %s", e)
             return
 
         if data.get("event") == "shutdown":
@@ -309,30 +333,6 @@ class MusicAssistantControl:
             }
 
         return properties
-
-    def send_request(
-        self, command: str, callback: MessageCallback | None = None, **args: str | float | bool
-    ) -> None:
-        """Send request to Music Assistant via Unix socket."""
-        if not self._socket:
-            logger.warning("Cannot send request - socket not connected")
-            return
-
-        msg_id = shortuuid.random(10)
-        command_msg = {
-            "message_id": msg_id,
-            "command": command,
-            "args": args,
-        }
-        logger.debug("send_request: %s", command_msg)
-        if callback:
-            self._request_callbacks[msg_id] = callback
-        try:
-            data = json.dumps(command_msg) + "\n"
-            self._socket.sendall(data.encode())
-        except OSError as e:
-            logger.error(f"Failed to send request: {e}")
-            self._request_callbacks.pop(msg_id, None)
 
 
 if __name__ == "__main__":

@@ -82,6 +82,10 @@ def _source(mass: MusicAssistant, media: Path) -> LocalFileSystemProvider:
             *({"provider_item_id": file, "details": "1"} for file in SHARE_FILES | GONE_FILES),
         ]
     )
+    # MusicBrainz is not loaded, so no folder is asked for its album
+    mass.metadata = MagicMock(musicbrainz=None)
+    # no folder was read for its album before
+    provider.cache = MagicMock(get=AsyncMock(return_value=None))
     provider._process_deletions = AsyncMock()  # type: ignore[method-assign]
     provider._process_orphaned_albums_and_artists = AsyncMock()  # type: ignore[method-assign]
     # reported as skipped, so the sync writes no flag to the mocked provider config

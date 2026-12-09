@@ -980,7 +980,7 @@
   "provider.spotify.config_categories.developer_token": "Token de Desenvolvedor",
   "core.player_queues.config_entries.crossfade_duration.description": "Duração, em segundos, da atenuação cruzada padrão entre faixas.",
   "core.player_queues.config_entries.crossfade_duration.label": "Duração padrão da atenuação cruzada",
-  "core.player_queues.config_entries.crossfade_mode.description": "O tipo de atenuação cruzada a utilizar quando a atenuação cruzada está ativada. A atenuação cruzada inteligente sincroniza as faixas com base no ritmo e requer o provedor de análise de transições inteligentes num sistema compatível; se este não estiver disponível, recorre à transição padrão.",
+  "core.player_queues.config_entries.crossfade_mode.description": "O tipo de atenuação cruzada a utilizar quando a atenuação cruzada está ativada. A atenuação cruzada inteligente sincroniza as faixas com base no ritmo e requer o provedor de análise de transições inteligentes num sistema compatível; se este não estiver disponível, recorre à transição padrão. Um leitor faz a atenuação cruzada com o método de reprodução \"Continuous stream\", e com \"Track by track, queued on the player\" quando o leitor o suporta.",
   "core.player_queues.config_entries.crossfade_mode.disabled_reasons.smart_crossfade": "Não disponível neste servidor: a atenuação cruzada inteligente requer o provedor de análise de atenuações inteligentes e um buffer de áudio maior (equilibrado ou superior).",
   "core.player_queues.config_entries.crossfade_mode.label": "Mode de atenuação cruzada",
   "core.player_queues.config_entries.crossfade_mode.options.smart_crossfade": "Atenuação cruzada inteligente (sincronizada com o ritmo)",

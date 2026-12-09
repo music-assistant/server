@@ -18,7 +18,8 @@ from music_assistant_models.errors import AudioError
 from music_assistant_models.helpers import get_global_cache_value
 from music_assistant_models.media_items import AudioFormat
 
-from music_assistant.constants import MASS_USER_AGENT
+from music_assistant.constants import MASS_USER_AGENT, VERBOSE_LOG_LEVEL
+from music_assistant.helpers.audio import create_streaming_wave_header
 from music_assistant.helpers.dsp import ComplexFilter, ComplexFilterInput
 from music_assistant.helpers.ffmpeg import (
     _INPUT_READ_ARGS,
@@ -34,10 +35,14 @@ from music_assistant.helpers.ffmpeg import (
     get_ffmpeg_args,
     get_ffmpeg_overlay_stream,
     get_ffmpeg_stream,
+    mask_ffmpeg_log,
     parse_ffmpeg_duration,
     parse_ffmpeg_stream_info,
     probe_audio_stream,
+    seeks_by_byte_offset,
 )
+from music_assistant.helpers.process import AsyncProcess
+from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.models.music_provider import ProviderStreamLimitError
 
 
@@ -157,6 +162,32 @@ def test_get_ffmpeg_args_no_fastseek_outside_http_mp3_seek(
     )
 
     assert _input_fflags(args) == []
+
+
+@pytest.mark.parametrize(
+    ("content_type", "input_path", "extra_input_args", "by_byte_offset"),
+    [
+        (ContentType.MP3, "https://example.invalid/book.mp3", ["-ss", "30"], True),
+        (ContentType.MPEG, "https://example.invalid/book.mp3", ["-ss", "30"], True),
+        # fastseek asked for by the caller or the MP3 probe, whatever the format says
+        (ContentType.UNKNOWN, "-", ["-fflags", "+fastseek", "-ss", "30"], True),
+        (ContentType.MP3, "https://example.invalid/book.mp3", [], False),
+        (ContentType.FLAC, "https://example.invalid/track.flac", ["-ss", "30"], False),
+        (ContentType.MP3, "/media/book.mp3", ["-ss", "30"], False),
+        (ContentType.MP3, "https://example.invalid/book.mp3", ["-f", "mp3", "-ss", "30"], False),
+    ],
+)
+def test_seeks_by_byte_offset(
+    content_type: ContentType,
+    input_path: str,
+    extra_input_args: list[str],
+    by_byte_offset: bool,
+) -> None:
+    """Only a seek that ffmpeg takes by byte offset lands off the requested position."""
+    assert (
+        seeks_by_byte_offset(input_path, AudioFormat(content_type=content_type), extra_input_args)
+        is by_byte_offset
+    )
 
 
 def _split_at_input(args: list[str]) -> tuple[list[str], list[str]]:
@@ -638,9 +669,9 @@ def test_parse_stream_info_unknown_codec_still_yields_other_fields() -> None:
 
 
 def test_parse_duration_typical() -> None:
-    """Typical 'Duration: HH:MM:SS.ms' line yields total seconds (floor)."""
+    """Typical 'Duration: HH:MM:SS.ms' line yields total seconds, with their fraction."""
     line = "Duration: 00:03:25.78, start: 0.000000, bitrate: 320 kb/s"
-    assert parse_ffmpeg_duration(line) == 3 * 60 + 25
+    assert parse_ffmpeg_duration(line) == pytest.approx(3 * 60 + 25.78)
 
 
 def test_parse_duration_one_hour() -> None:
@@ -649,8 +680,16 @@ def test_parse_duration_one_hour() -> None:
 
 
 def test_parse_duration_under_one_second() -> None:
-    """Sub-second durations round down to 0."""
-    assert parse_ffmpeg_duration("Duration: 00:00:00.50, bitrate: 128 kb/s") == 0
+    """Sub-second durations keep their fraction."""
+    assert parse_ffmpeg_duration("Duration: 00:00:00.50, bitrate: 128 kb/s") == 0.5
+
+
+def test_parse_duration_whole_seconds() -> None:
+    """A duration without a fraction is a whole number."""
+    duration = parse_ffmpeg_duration("Duration: 00:03:35.00, start: 0.000000, bitrate: N/A")
+    assert duration == 215
+    assert duration is not None
+    assert duration.is_integer()
 
 
 def test_parse_duration_na_returns_none() -> None:
@@ -782,6 +821,59 @@ async def test_ffmpeg_stream_surfaces_stdin_feeder_error(source_error: Exception
     assert err.value.__cause__ is source_error
 
 
+async def test_ffmpeg_stream_masks_the_source_in_the_error_of_a_failed_stream(
+    tmp_path: Path,
+) -> None:
+    """The ffmpeg log tail in the error of a failed stream names no source."""
+    missing_source = str(tmp_path / "missing.mp3")
+
+    with pytest.raises(AudioError) as err:
+        await _collect_chunks(
+            get_ffmpeg_stream(
+                audio_input=missing_source,
+                input_format=AudioFormat(content_type=ContentType.MP3),
+                output_format=_PCM_FORMAT,
+            )
+        )
+
+    assert "<FILE>" in str(err.value)
+    assert str(tmp_path) not in str(err.value)
+    assert "missing.mp3" not in str(err.value)
+
+
+@pytest.mark.parametrize("bit_depth", [16, 24])
+async def test_ffmpeg_stream_writes_plain_wave_header(bit_depth: int) -> None:
+    """A WAV stream starts with the plain PCM header, also above 16 bit."""
+    frames = 4410
+    output_format = AudioFormat(
+        content_type=ContentType.WAV, sample_rate=44100, bit_depth=bit_depth, channels=2
+    )
+
+    async def audio_input() -> AsyncGenerator[bytes]:
+        yield b"\x01\x02\x03\x04" * frames
+
+    data = b"".join(
+        await _collect_chunks(
+            get_ffmpeg_stream(
+                audio_input=audio_input(),
+                input_format=AudioFormat(
+                    content_type=ContentType.PCM_S16LE,
+                    sample_rate=44100,
+                    bit_depth=16,
+                    channels=2,
+                ),
+                output_format=output_format,
+            )
+        )
+    )
+
+    header = create_streaming_wave_header(output_format)
+    assert data[: len(header)] == header
+    # format tag 1 (PCM): players such as Sonos refuse WAVE_FORMAT_EXTENSIBLE (0xFFFE)
+    assert int.from_bytes(data[20:22], "little") == 1
+    assert len(data) - len(header) == frames * 2 * bit_depth // 8
+
+
 def _limit_error() -> ProviderStreamLimitError:
     """Build a provider capacity error for a provider with a single stream slot."""
     provider = Mock(max_concurrent_streams=1, instance_id="spotify--test")
@@ -851,6 +943,25 @@ async def test_ffmpeg_stream_keeps_provider_stream_limit_through_nested_stages()
     assert err.value is limit_error
 
 
+@pytest.mark.parametrize("content_type", [ContentType.MP3, ContentType.FLAC])
+async def test_ffmpeg_stream_keeps_provider_stream_limit_of_a_compressed_input(
+    content_type: ContentType,
+) -> None:
+    """A capacity error before any compressed audio surfaces as itself, not as ffmpeg's exit."""
+    limit_error = _limit_error()
+
+    with pytest.raises(ProviderStreamLimitError) as err:
+        await _collect_chunks(
+            get_ffmpeg_stream(
+                audio_input=_busy_input(limit_error),
+                input_format=AudioFormat(content_type=content_type),
+                output_format=_PCM_FORMAT,
+            )
+        )
+
+    assert err.value is limit_error
+
+
 async def test_overlay_stream_keeps_provider_stream_limit(overlay_file: Path) -> None:
     """A capacity error in the main input surfaces as itself from the overlay mixer."""
     limit_error = _limit_error()
@@ -865,6 +976,34 @@ async def test_overlay_stream_keeps_provider_stream_limit(overlay_file: Path) ->
         )
 
     assert err.value is limit_error
+
+
+async def test_ffmpeg_stream_keeps_a_source_refusal_and_logs_it_at_debug(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A live source refusing the consumer surfaces as itself, without a feeder warning."""
+    refusal = AudioSourceRefusedError("No AirPlay client is streaming to this receiver")
+
+    async def refusing_input() -> AsyncGenerator[bytes]:
+        raise refusal
+        yield b""  # type: ignore[unreachable]  # pragma: no cover
+
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(AudioSourceRefusedError) as err:
+        await _collect_chunks(
+            get_ffmpeg_stream(
+                audio_input=refusing_input(),
+                input_format=_PCM_FORMAT,
+                output_format=_PCM_FORMAT,
+            )
+        )
+
+    assert err.value is refusal
+    feeder_records = [
+        record for record in caplog.records if "stdin feeder task ended" in record.getMessage()
+    ]
+    assert feeder_records
+    assert all(record.levelno == logging.DEBUG for record in feeder_records)
 
 
 async def test_ffmpeg_stream_ignores_cancelled_stdin_feeder() -> None:
@@ -1302,6 +1441,132 @@ async def test_abort_survives_send_signal_racing_process_exit() -> None:
     await asyncio.wait_for(ffmpeg._abort_task, timeout=2)
 
     assert ffmpeg.closed
+
+
+# -- _log_reader_task (relayed ffmpeg lines) --
+
+
+async def test_log_reader_relays_opened_sources_masked_and_reconnects_as_is() -> None:
+    """An opened url or file is logged masked, a reconnect line unchanged."""
+    ffmpeg = FFMpeg(audio_input="-", input_format=_PCM_FORMAT, output_format=_PCM_FORMAT)
+
+    async def fake_stderr() -> AsyncGenerator[str]:
+        yield "[in#0/hls @ 0x76b2c20000] Opening 'https://example.com/live/seg1.ts?token=abc' for reading"
+        yield "[in#0/hls @ 0x761ec1c000] Opening '/media/music/live/seg0.ts' for reading"
+        yield "[in#0 @ 0x761ec1c000] Opening '/media/My Music/AC - Live/01 Song.flac' for reading"
+        yield '[in#0 @ 0x761ec1c000] Opening "https://example.com/live/my station.m3u8" for reading'
+        yield "[http @ 0x7a5d018000] Will reconnect at 0 in 1 second(s)."
+        yield "[http @ 0x7a5d018000] Will reconnect at 0 in 1 second(s), error='Connection refused'."
+
+    ffmpeg.iter_stderr = fake_stderr  # type: ignore[method-assign]
+
+    debug_lines: list[str] = []
+    ffmpeg.logger.debug = lambda msg, *args: debug_lines.append(msg % args if args else msg)  # type: ignore[method-assign]
+
+    await ffmpeg._log_reader_task()
+
+    assert debug_lines == [
+        "FFmpeg: [in#0/hls @ 0x76b2c20000] Opening '<URL>' for reading",
+        "FFmpeg: [in#0/hls @ 0x761ec1c000] Opening '<FILE>' for reading",
+        "FFmpeg: [in#0 @ 0x761ec1c000] Opening '<FILE>' for reading",
+        'FFmpeg: [in#0 @ 0x761ec1c000] Opening "<URL>" for reading',
+        "FFmpeg: [http @ 0x7a5d018000] Will reconnect at 0 in 1 second(s).",
+        "FFmpeg: [http @ 0x7a5d018000] Will reconnect at 0 in 1 second(s), error='Connection refused'.",
+    ]
+
+
+async def test_log_reader_masks_the_url_of_an_http_request_at_verbose(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The path and query of a url that ffmpeg requests are masked, also without a dot."""
+    ffmpeg = FFMpeg(audio_input="-", input_format=_PCM_FORMAT, output_format=_PCM_FORMAT)
+
+    async def fake_stderr() -> AsyncGenerator[str]:
+        yield "[http @ 0x74fac0c540] request: GET /universal?UserId=u1&api_key=abc123 HTTP/1.1"
+
+    ffmpeg.iter_stderr = fake_stderr  # type: ignore[method-assign]
+    caplog.set_level(VERBOSE_LOG_LEVEL, logger=ffmpeg.logger.name)
+
+    await ffmpeg._log_reader_task()
+
+    assert "request: GET <URL> " in caplog.text
+    assert "abc123" not in caplog.text
+
+
+async def test_log_reader_masks_the_decryption_key_and_credential_headers_at_verbose(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The key and the credential headers that ffmpeg echoes or sends are masked."""
+    ffmpeg = FFMpeg(audio_input="-", input_format=_PCM_FORMAT, output_format=_PCM_FORMAT)
+
+    async def fake_stderr() -> AsyncGenerator[str]:
+        # the option echoes and the headers of a request, as ffmpeg logs them at debug level
+        yield "Reading option '-decryption_key' ... matched as AVOption 'decryption_key' with argument '00112233445566778899aabbccddeeff'."
+        yield "Reading option '-headers' ... matched as AVOption 'headers' with argument 'Cookie: domand_bid=secret1"
+        yield "Authorization: Bearer secret2"
+        yield "'."
+        yield "Accept: */*"
+        yield "cookie: domand_bid=secret1"
+
+    ffmpeg.iter_stderr = fake_stderr  # type: ignore[method-assign]
+    caplog.set_level(VERBOSE_LOG_LEVEL, logger=ffmpeg.logger.name)
+
+    await ffmpeg._log_reader_task()
+
+    assert [record.getMessage() for record in caplog.records] == [
+        "Reading option '-decryption_key' ... matched as AVOption 'decryption_key' with argument '<KEY>'.",
+        "Reading option '-headers' ... matched as AVOption 'headers' with argument 'Cookie: <SECRET>",
+        "Authorization: <SECRET>",
+        "'.",
+        "Accept: */*",
+        "cookie: <SECRET>",
+    ]
+
+
+def test_mask_ffmpeg_log_masks_a_credential_header_up_to_the_end_of_its_line() -> None:
+    """A credential header in a log tail of several lines leaves the lines after it intact."""
+    log_tail = "Cookie: domand_bid=secret1\n[http @ 0x7a5d018000] HTTP error 403 Forbidden"
+
+    assert mask_ffmpeg_log(log_tail) == (
+        "Cookie: <SECRET>\n[http @ 0x7a5d018000] HTTP error 403 Forbidden"
+    )
+
+
+async def test_start_logs_the_args_with_the_secret_option_values_masked(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The logged command line shows a placeholder for the decryption key and the headers."""
+
+    async def start_without_process(self: AsyncProcess) -> None:
+        """Leave the process unstarted."""
+
+    async def no_stderr() -> AsyncGenerator[str]:
+        return
+        yield
+
+    monkeypatch.setattr(AsyncProcess, "start", start_without_process)
+    ffmpeg = FFMpeg(
+        audio_input="https://example.com/track.mp4?token=abc",
+        input_format=AudioFormat(content_type=ContentType.MP4, codec_type=ContentType.AAC),
+        output_format=_PCM_FORMAT,
+        extra_input_args=[
+            "-decryption_key",
+            "00112233445566778899aabbccddeeff",
+            "-headers",
+            "User-Agent: test\r\nCookie: domand_bid=secret1\r\n",
+        ],
+    )
+    ffmpeg.iter_stderr = no_stderr  # type: ignore[method-assign]
+    caplog.set_level(VERBOSE_LOG_LEVEL, logger=ffmpeg.logger.name)
+
+    await ffmpeg.start()
+    assert ffmpeg._stderr_reader_task is not None
+    await ffmpeg._stderr_reader_task
+
+    assert " -decryption_key <KEY> -headers <HEADERS> " in caplog.text
+    assert " -i <URL> " in caplog.text
+    assert "00112233445566778899aabbccddeeff" not in caplog.text
+    assert "secret1" not in caplog.text
 
 
 # -- _log_reader_task (concat-demuxer demux-error gating) --
@@ -1840,3 +2105,21 @@ def test_apply_stream_info_keeps_a_declared_content_type() -> None:
         24,
         1,
     )
+
+
+@pytest.mark.parametrize("estimated", [True, False])
+async def test_log_reader_notes_a_duration_that_ffmpeg_only_estimated(estimated: bool) -> None:
+    """The duration is flagged as an estimate when ffmpeg says it guessed it from the bitrate."""
+    ffmpeg = FFMpeg(audio_input="-", input_format=_PCM_FORMAT, output_format=_PCM_FORMAT)
+
+    async def fake_stderr() -> AsyncGenerator[str]:
+        if estimated:
+            yield "[mp3 @ 0x55d0c8a1b2c0] Estimating duration from bitrate, this may be inaccurate"
+        yield "  Duration: 00:59:00.00, start: 0.000000, bitrate: 128 kb/s"
+
+    ffmpeg.iter_stderr = fake_stderr  # type: ignore[method-assign]
+
+    await ffmpeg._log_reader_task()
+
+    assert ffmpeg.parsed_duration == 3540
+    assert ffmpeg.duration_estimated is estimated

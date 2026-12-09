@@ -9,7 +9,8 @@ import os
 import socket
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncGenerator, Iterator
+from itertools import pairwise
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -25,11 +26,13 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import set_cu
 from music_assistant.helpers import util
 from music_assistant.helpers.util import (
     TaskManager,
+    collect_cooperatively,
     detect_charset,
     get_folder_size,
     get_source_ip_for_target,
     guard_single_request,
     import_module_in_thread,
+    install_package,
     is_port_in_use,
     join_task,
     load_provider_module,
@@ -414,6 +417,31 @@ class TestLoadProviderModule:
             await load_provider_module(_sendspin_manifest(ProviderTier.COMMUNITY))
         assert import_mock.call_count == 1
         install_mock.assert_not_awaited()
+
+
+class TestInstallPackage:
+    """Tests for install_package."""
+
+    @pytest.mark.asyncio
+    async def test_upgrade_targets_only_the_package(self) -> None:
+        """Upgrade passes the requirement name, without extras, to --upgrade-package."""
+        with patch(
+            "music_assistant.helpers.util.check_output", return_value=(0, b"")
+        ) as output_mock:
+            await install_package("yt-dlp[default]", upgrade=True)
+        args = list(output_mock.call_args.args)
+        assert args[args.index("--upgrade-package") + 1] == "yt-dlp"
+        assert args[-1] == "yt-dlp[default]"
+        assert "--upgrade" not in args
+
+    @pytest.mark.asyncio
+    async def test_no_upgrade_by_default(self) -> None:
+        """Without upgrade no upgrade flag is passed."""
+        with patch(
+            "music_assistant.helpers.util.check_output", return_value=(0, b"")
+        ) as output_mock:
+            await install_package("yt-dlp[default]")
+        assert "--upgrade-package" not in output_mock.call_args.args
 
 
 class TestGetIpAddresses:
@@ -1234,3 +1262,55 @@ def _provider_mapping(item_id: str) -> ProviderMapping:
 def test_is_disc_dir(name: str, expected: bool) -> None:
     """Only a recognized disc/volume naming pattern is treated as a disc subfolder."""
     assert util.is_disc_dir(name) is expected
+
+
+_V2_FLAGS = "fpu cx16 lahf_lm popcnt sse3 ssse3 sse4_1 sse4_2"
+_V2_FLAGS_WITH_PNI = "fpu cx16 lahf_lm popcnt pni ssse3 sse4_1 sse4_2"
+
+
+@pytest.mark.parametrize(
+    ("machine", "cpuinfo", "expected"),
+    [
+        ("x86_64", f"flags\t\t: {_V2_FLAGS}\n", False),
+        ("x86_64", f"flags\t\t: {_V2_FLAGS.replace(' sse4_2', '')}\n", True),
+        ("x86_64", f"flags\t\t: {_V2_FLAGS_WITH_PNI}\n", False),
+        ("aarch64", "flags\t\t: fpu\n", False),
+        ("x86_64", PermissionError(), False),
+    ],
+    ids=["all_v2_flags", "sse4_2_missing", "pni_as_sse3", "not_x86", "cpuinfo_unreadable"],
+)
+async def test_cpu_lacks_x86_64_v2(machine: str, cpuinfo: str | Exception, expected: bool) -> None:
+    """Only an x86_64 CPU whose flags are readable and miss x86-64-v2 is reported."""
+    with (
+        patch("music_assistant.helpers.util.platform.machine", return_value=machine),
+        patch.object(util, "Path") as path_mock,
+    ):
+        path_mock.return_value.read_text.side_effect = (
+            [cpuinfo] if isinstance(cpuinfo, str) else cpuinfo
+        )
+        assert await util.cpu_lacks_x86_64_v2() is expected
+
+
+async def test_collect_cooperatively_lets_other_tasks_run_between_items() -> None:
+    """All items come back in order, with other tasks running between them."""
+    turns = 0
+    turns_per_item: list[int] = []
+
+    async def _busy_task() -> None:
+        nonlocal turns
+        while True:
+            turns += 1
+            await asyncio.sleep(0)
+
+    async def _items() -> AsyncGenerator[int]:
+        # never suspends on its own, like a provider building its listing from memory
+        for item in range(5):
+            turns_per_item.append(turns)
+            yield item
+
+    busy_task = asyncio.create_task(_busy_task())
+    try:
+        assert await collect_cooperatively(_items()) == [0, 1, 2, 3, 4]
+    finally:
+        busy_task.cancel()
+    assert all(later > earlier for earlier, later in pairwise(turns_per_item)), turns_per_item

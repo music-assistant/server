@@ -10,7 +10,8 @@ from __future__ import annotations
 import asyncio
 import functools
 from collections.abc import Awaitable, Callable, Coroutine
-from typing import TYPE_CHECKING, Any, Concatenate, TypedDict, overload
+from contextlib import ExitStack
+from typing import TYPE_CHECKING, Any, Concatenate, NotRequired, TypedDict, overload
 
 from music_assistant_models.enums import PlaybackState, PlayerType
 from music_assistant_models.errors import (
@@ -20,7 +21,12 @@ from music_assistant_models.errors import (
     PlayerUnavailableError,
 )
 
-from music_assistant.controllers.players.constants import PlayerLockPurpose, SwitchedOffAction
+from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS
+from music_assistant.controllers.players.constants import (
+    POWER_ON_REPORT_TIMEOUT,
+    PlayerLockPurpose,
+    SwitchedOffAction,
+)
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     has_player_access,
@@ -45,6 +51,8 @@ class AnnounceData(TypedDict):
     # protocol that fetches the announcement stream when it is not the
     # own protocol of the player (e.g. one of its audio protocols)
     announce_player_id: str | None
+    # the group player that announces, for a member that plays the announcement of its group
+    group_player_id: NotRequired[str]
 
 
 @overload
@@ -62,6 +70,7 @@ def handle_player_command[PlayerControllerT: "_PlayerControllerBase", **P, R](
     accept_unavailable: bool = False,
     to_playback_owner: bool = False,
     ignored_while_playing: bool = False,
+    ignored_while_announcing: bool = False,
 ) -> Callable[
     [Callable[Concatenate[PlayerControllerT, P], Awaitable[R]]],
     Callable[Concatenate[PlayerControllerT, P], Coroutine[Any, Any, R | None]],
@@ -76,6 +85,7 @@ def handle_player_command[PlayerControllerT: "_PlayerControllerBase", **P, R](  
     accept_unavailable: bool = False,
     to_playback_owner: bool = False,
     ignored_while_playing: bool = False,
+    ignored_while_announcing: bool = False,
 ) -> (
     Callable[Concatenate[PlayerControllerT, P], Coroutine[Any, Any, R | None]]
     | Callable[
@@ -110,13 +120,18 @@ def handle_player_command[PlayerControllerT: "_PlayerControllerBase", **P, R](  
     :param ignored_while_playing: The command does nothing on a player that plays already
         (play), so it does not wait for the switched-off members of a group player that
         plays.
+    :param ignored_while_announcing: Discard the command during an announcement on the
+        player or its playback owner, unless called by the task holding that player's
+        playback lock to restore playback.
     """  # noqa: D401
 
-    def decorator(
+    def decorator(  # noqa: PLR0915
         fn: Callable[Concatenate[PlayerControllerT, P], Awaitable[R]],
     ) -> Callable[Concatenate[PlayerControllerT, P], Coroutine[Any, Any, R | None]]:
         @functools.wraps(fn)
-        async def wrapper(self: PlayerControllerT, /, *args: P.args, **kwargs: P.kwargs) -> None:
+        async def wrapper(  # noqa: PLR0915
+            self: PlayerControllerT, /, *args: P.args, **kwargs: P.kwargs
+        ) -> None:
             """Log and handle_player_command commands to players."""
             player_id = kwargs.get("player_id") or args[0]
             assert isinstance(player_id, str)  # for type checking
@@ -142,7 +157,7 @@ def handle_player_command[PlayerControllerT: "_PlayerControllerBase", **P, R](  
             if current_user and not has_player_access(current_user, player.player_id, player):
                 msg = f"{current_user.username} does not have access to player {player.name}"
                 raise InsufficientPermissions(msg)
-            if to_playback_owner and (owner := self._resolve_playback_owner(player)) is not player:
+            if to_playback_owner and (owner := self.get_playback_owner(player)) is not player:
                 self.check_player_access(owner.player_id)
 
             self.logger.debug(
@@ -152,12 +167,31 @@ def handle_player_command[PlayerControllerT: "_PlayerControllerBase", **P, R](  
                 f"by user {current_user.username}" if current_user else "unauthenticated",
             )
 
+            if ignored_while_announcing:
+                target = self.get_playback_owner(player) if to_playback_owner else player
+                if any(
+                    item.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS)
+                    and not self.holds_player_lock(item.player_id)
+                    for item in (player, target)
+                ):
+                    self.logger.debug(
+                        "Ignoring command %s for player %s: an announcement is in progress",
+                        fn.__name__,
+                        player.name,
+                    )
+                    return
+
             is_switched_off = player.offline_by_power_control
             if is_switched_off and switched_off == SwitchedOffAction.REFUSE:
                 msg = f"Player {player.name} is switched off"
-                raise PlayerUnavailableError(msg)
+                raise PlayerUnavailableError(
+                    msg,
+                    translation_key="player_switched_off",
+                    translation_owner=self.translation_owner,
+                    translation_args=[player.name],
+                )
             if switched_off == SwitchedOffAction.CANCEL_POWER_ON:
-                self._cancel_member_power_ons(player, self._resolve_playback_owner(player))
+                self._cancel_member_power_ons(player, self.get_playback_owner(player))
             if is_switched_off and switched_off in (
                 SwitchedOffAction.IGNORE,
                 SwitchedOffAction.CANCEL_POWER_ON,
@@ -172,27 +206,34 @@ def handle_player_command[PlayerControllerT: "_PlayerControllerBase", **P, R](  
                 return
 
             try:
-                target = self._resolve_playback_owner(player) if to_playback_owner else player
-                if is_switched_off and switched_off == SwitchedOffAction.POWER_ON:
-                    await self._power_on_switched_off_player(player.player_id)
-                elif (
-                    switched_off == SwitchedOffAction.POWER_ON
-                    and target.type == PlayerType.GROUP
-                    and not (
-                        ignored_while_playing and target.playback_state == PlaybackState.PLAYING
-                    )
-                ):
-                    # the start takes the place of a step (next, previous) within the queue
-                    # the group plays that has not played yet
-                    self.mass.player_queues._drop_pending_step(
-                        target.active_source or target.player_id
-                    )
-                    await self._power_on_members(target)
-                if lock:
-                    async with self.get_player_lock(player.player_id, lock):
+                target = self.get_playback_owner(player) if to_playback_owner else player
+                # the queue the target plays, which shows the start from the start of the
+                # power on while it does not play
+                queue_id = target.active_source or target.player_id
+                with ExitStack() as showing:
+                    if is_switched_off and switched_off == SwitchedOffAction.POWER_ON:
+                        showing.enter_context(self.mass.player_queues._show_play_action(queue_id))
+                        await self._power_on_switched_off_player(player.player_id)
+                    elif (
+                        switched_off == SwitchedOffAction.POWER_ON
+                        and target.type == PlayerType.GROUP
+                        and not (
+                            ignored_while_playing and target.playback_state == PlaybackState.PLAYING
+                        )
+                    ):
+                        # the start takes the place of a step (next, previous) within the queue
+                        # the group plays that has not played yet
+                        self.mass.player_queues._drop_pending_step(queue_id)
+                        if self._members_to_power_on(target):
+                            showing.enter_context(
+                                self.mass.player_queues._show_play_action(queue_id)
+                            )
+                        await self._power_on_members(target)
+                    if lock:
+                        async with self.get_player_lock(player.player_id, lock):
+                            await fn(self, *args, **kwargs)
+                    else:
                         await fn(self, *args, **kwargs)
-                else:
-                    await fn(self, *args, **kwargs)
             except MusicAssistantError:
                 # A typed error already carries its own error code and translation
                 # (e.g. "this device needs a password"); re-wrapping it here would
@@ -213,7 +254,7 @@ async def wait_for_power_on(
     logger: logging.Logger,
     player: Player,
     player_control: PlayerControl | None = None,
-    timeout: float = 5.0,
+    timeout: float = POWER_ON_REPORT_TIMEOUT,
 ) -> None:
     """
     Wait for a player (or player control) to report powered on after a power on command.

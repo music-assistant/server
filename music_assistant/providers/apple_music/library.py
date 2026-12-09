@@ -63,7 +63,10 @@ class AppleMusicLibraryManager:
         """Retrieve library albums from the provider."""
         endpoint = "me/library/albums"
         album_items = await self.api.get_all_items(
-            endpoint, include="catalog,artists", extend="editorialNotes,dateAdded"
+            endpoint,
+            media_type=MediaType.ALBUM,
+            include="catalog,artists",
+            extend="editorialNotes,dateAdded",
         )
         album_catalog_item_ids = [
             item["id"]
@@ -105,7 +108,7 @@ class AppleMusicLibraryManager:
             "extend": "dateAdded",
         }
         async for item in self.api.iter_all_items(
-            "me/library/songs", page_size=_TRACK_PAGE_SIZE, **params
+            "me/library/songs", page_size=_TRACK_PAGE_SIZE, media_type=MediaType.TRACK, **params
         ):
             catalog_id = item.get("attributes", {}).get("playParams", {}).get("catalogId")
             if not catalog_id:
@@ -231,7 +234,9 @@ class AppleMusicLibraryManager:
         """Remove item from library."""
         self.logger.debug(
             "Deleting items from your library is not yet supported by the Apple Music API. "
-            f"Skipping deletion of {media_type} - {prov_item_id}."
+            "Skipping deletion of %s - %s.",
+            media_type,
+            prov_item_id,
         )
 
     async def add_playlist_tracks(self, prov_playlist_id: str, prov_track_ids: list[str]) -> None:
@@ -497,7 +502,7 @@ class AppleMusicLibraryManager:
                 unknown.append(purchased_id)
             elif cached:
                 on_sale.add(purchased_id)
-        endpoint = f"catalog/{self.provider._storefront}/songs"
+        endpoint = f"catalog/{self.provider.storefront}/songs"
         for offset in range(0, len(unknown), _DETAIL_BATCH_SIZE):
             batch = unknown[offset : offset + _DETAIL_BATCH_SIZE]
             try:

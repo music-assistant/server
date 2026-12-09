@@ -21,7 +21,12 @@ from music_assistant_models.enums import (
     SourceControl,
     StreamType,
 )
-from music_assistant_models.errors import AudioError, MediaNotFoundError, SetupFailedError
+from music_assistant_models.errors import (
+    AudioError,
+    MediaNotFoundError,
+    MusicAssistantError,
+    SetupFailedError,
+)
 from music_assistant_models.media_items import (
     AudioFormat,
     AudioSource,
@@ -32,7 +37,8 @@ from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 from yarl import URL
 
 from music_assistant.constants import CONF_ENTRY_WARN_PREVIEW, WILDCARD_BIND_IPS
-from music_assistant.models.plugin import PluginProvider, SourceControlValue
+from music_assistant.models.media_capabilities import SourceControlValue
+from music_assistant.models.plugin import PluginProvider
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigEntry, ProviderConfig
@@ -54,6 +60,9 @@ ARIACAST_PORT = 12889
 DISCOVERY_PORT = 12888
 FRAME_SIZE = 3840  # 20 ms of PCM S16LE 48 kHz stereo
 MAX_ARTWORK_BYTES = 4 * 1024 * 1024
+
+# Errors raised when sending to a WebSocket whose peer has gone away
+WS_SEND_ERRORS = (aiohttp.ClientError, ConnectionError, RuntimeError)
 
 
 # ---------------------------------------------------------------------------
@@ -557,7 +566,7 @@ class AriaCastReceiver(PluginProvider):
                     pass
                 elif value is not None:
                     await self.mass.players.cmd_volume_set(player_id, int(value))
-        except Exception as exc:
+        except (MusicAssistantError, ValueError, TypeError) as exc:
             self.logger.debug("Volume command failed: %s", exc)
             with suppress(Exception):
                 await ws.send_json({"command": "volume", "level": -1, "success": False})
@@ -644,7 +653,7 @@ class AriaCastReceiver(PluginProvider):
                 for ws in list(self._stats_sockets):
                     try:
                         await ws.send_json(msg)
-                    except Exception:
+                    except WS_SEND_ERRORS:
                         dead.add(ws)
                 self._stats_sockets -= dead
 
@@ -700,8 +709,8 @@ class AriaCastReceiver(PluginProvider):
             "artist": m.artist,
             "album": m.album,
             "artwork_url": m.image_url,
-            "duration_ms": int(m.duration * 1000) if m.duration else None,
-            "position_ms": int(m.elapsed_time * 1000) if m.elapsed_time is not None else None,
+            "duration_ms": round(m.duration * 1000) if m.duration else None,
+            "position_ms": round(m.elapsed_time * 1000) if m.elapsed_time is not None else None,
             "is_playing": self._is_playing,
         }
 
@@ -725,7 +734,7 @@ class AriaCastReceiver(PluginProvider):
         # of 0 (the start of a track) is applied instead of read as 'not reported'
         position = data.get("positionMs", data.get("position_ms"))
         if position is not None:
-            m.elapsed_time = int(position) // 1000
+            m.elapsed_time = int(position) / 1000
             m.elapsed_time_last_updated = time.time()
 
         artwork = data.get("artworkUrl") or data.get("artwork_url")
@@ -801,7 +810,7 @@ class AriaCastReceiver(PluginProvider):
         for ws in list(self._meta_sockets):
             try:
                 await ws.send_json(msg)
-            except Exception:
+            except WS_SEND_ERRORS:
                 dead.add(ws)
         self._meta_sockets -= dead
 
@@ -841,7 +850,7 @@ class AriaCastReceiver(PluginProvider):
                 )
                 self._stream_meta.image_url = self.mass.metadata.get_image_url(image)
                 await self._broadcast_meta()
-        except Exception as exc:
+        except (aiohttp.ClientError, TimeoutError) as exc:
             self.logger.debug("Artwork fetch failed: %s", exc)
 
     # -----------------------------------------------------------------------
@@ -886,7 +895,7 @@ class AriaCastReceiver(PluginProvider):
         await self._forward_action("seek", position_ms=position_ms)
         # Show the new position right away; the sender's next metadata update
         # confirms or corrects it
-        self._stream_meta.elapsed_time = position_ms // 1000
+        self._stream_meta.elapsed_time = position_ms / 1000
         self._stream_meta.elapsed_time_last_updated = time.time()
         await self._broadcast_meta()
 
@@ -907,7 +916,7 @@ class AriaCastReceiver(PluginProvider):
                 continue
             try:
                 await ws.send_json(msg)
-            except Exception:
+            except WS_SEND_ERRORS:
                 dead.add(ws)
         self._control_senders -= dead
 
@@ -916,7 +925,7 @@ class AriaCastReceiver(PluginProvider):
         self.logger.debug("play_media %s → %s", uri, target)
         try:
             await self.mass.player_queues.play_media(target, uri)
-        except Exception as exc:
+        except MusicAssistantError as exc:
             self.logger.warning("play_media failed for player %s: %s", target, exc)
             if self._in_use_by_player == target:
                 self._in_use_by_player = None
@@ -966,7 +975,7 @@ class AriaCastReceiver(PluginProvider):
             )
             self._discovery_transport = transport
             self.logger.info("UDP discovery active on port %d", DISCOVERY_PORT)
-        except Exception as exc:
+        except OSError as exc:
             self.logger.warning(
                 "UDP discovery unavailable (port %d in use?): %s", DISCOVERY_PORT, exc
             )
@@ -984,7 +993,7 @@ class AriaCastReceiver(PluginProvider):
                 self.logger.warning(
                     "Ignoring AriaCast discovery requests: the streamserver publish IP (%s) "
                     "is not an IPv4 address senders can reach. Set the publish IP in "
-                    "Settings --> System --> Streams.",
+                    "Settings --> System --> Network.",
                     publish_ip,
                 )
             return None

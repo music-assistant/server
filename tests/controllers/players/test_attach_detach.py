@@ -261,6 +261,47 @@ async def test_detach_while_a_new_device_attaches_stops_the_attach(scenario: Sce
     assert scenario.events(*LIFECYCLE_EVENTS) == []
 
 
+@pytest.mark.parametrize("forgotten", [False, True], ids=["lost", "forgotten"])
+async def test_detach_while_a_registration_waits_for_another_attach_calls_it_off(
+    scenario: Scenario, forgotten: bool
+) -> None:
+    """A device that goes while its registration waits for another attach is not attached."""
+    sonos = await scenario.add_provider("sonos")
+    den = sonos.protocol(
+        "RINCON_DEN", "Den", identifiers={IdentifierType.MAC_ADDRESS: "54:78:C9:E6:0D:B1"}
+    )
+    speaker = sonos.protocol("RINCON_KITCHEN", "Kitchen", identifiers=KITCHEN)
+    gate = asyncio.Event()
+    _record_hooks(den, gate)
+    calls = _record_hooks(speaker)
+    scenario.clear_events()
+    players = scenario.mass.players
+
+    # the attach of the other device keeps the registration of this one waiting
+    attach = await scenario.command(players.register(den))
+    task = await scenario.command(players.register(speaker))
+    if forgotten:
+        await players.remove_protocol("RINCON_KITCHEN")
+    else:
+        await players.unregister("RINCON_KITCHEN")
+    gate.set()
+    await scenario.settle()
+    await attach
+    await task
+    await scenario.idle()
+
+    assert calls == []
+    assert players.get_protocol("RINCON_KITCHEN") is None
+    assert speaker.player is None
+    den_id = scenario.single_player(den).player_id
+    assert [player.player_id for player in scenario.visible_players()] == [den_id]
+    assert _stored(scenario) == ([den_id], ["RINCON_DEN"])
+    assert scenario.events(*LIFECYCLE_EVENTS) == [
+        Event(EventType.PLAYER_ADDED, den_id),
+        Event(EventType.QUEUE_ADDED, den_id),
+    ]
+
+
 @pytest.mark.parametrize("step", ["power_cache", "player_config"])
 @pytest.mark.parametrize("session_only", [True, False])
 async def test_detach_while_a_new_player_is_published_settles_that_player(
@@ -351,6 +392,39 @@ async def test_detach_while_the_address_of_a_device_is_resolved_stops_the_attach
     assert players.get_protocol("RINCON_KITCHEN") is None
     assert scenario.visible_players() == []
     assert _stored(scenario) == ([], [])
+
+
+@pytest.mark.parametrize(
+    ("reported_type", "resolved"),
+    [
+        (PlayerType.PLAYER, True),
+        (PlayerType.MULTI_CHANNEL, True),
+        (PlayerType.GROUP, False),
+    ],
+)
+async def test_the_address_of_a_set_of_speakers_is_resolved_like_that_of_a_speaker(
+    scenario: Scenario, reported_type: PlayerType, resolved: bool
+) -> None:
+    """
+    A set of speakers is a device with an address of its own, which is resolved at the attach.
+
+    A group player stands for no device of its own: its address is not resolved.
+    """
+    sonos = await scenario.add_provider("sonos")
+    device = sonos.protocol("RINCON_KITCHEN", "Kitchen", identifiers=KITCHEN, type=reported_type)
+    players = scenario.mass.players
+    seen: list[str] = []
+    resolve = players._resolve_mac_addresses
+
+    async def _resolve(protocol: Any) -> None:
+        seen.append(protocol.protocol_id)
+        await resolve(protocol)
+
+    players._resolve_mac_addresses = _resolve  # type: ignore[method-assign]
+    await scenario.register(device)
+    await scenario.idle()
+
+    assert seen == (["RINCON_KITCHEN"] if resolved else [])
 
 
 async def test_detach_of_another_protocol_does_not_stop_an_attach(scenario: Scenario) -> None:
@@ -625,6 +699,26 @@ async def test_removal_reaches_the_protocol_of_a_disabled_player(scenario: Scena
 
     assert removed == ["RINCON_KITCHEN"]
     assert _stored(scenario) == ([], [])
+
+
+async def test_removal_reaches_the_provider_of_a_session_only_protocol(
+    scenario: Scenario,
+) -> None:
+    """The provider of a protocol that only exists while connected learns of its removal."""
+    sendspin = await scenario.add_provider("sendspin")
+    browser = sendspin.protocol("sendspin_web_1", "Web Browser", session_only=True)
+    await scenario.register(browser)
+    removed: list[str] = []
+
+    async def _on_protocol_removed(protocol_id: str) -> None:
+        removed.append(protocol_id)
+
+    sendspin.on_protocol_removed = _on_protocol_removed  # type: ignore[method-assign]
+    scenario.set_present("sendspin_web_1", False)
+
+    await scenario.remove("sendspin_web_1")
+
+    assert removed == ["sendspin_web_1"]
 
 
 @pytest.mark.parametrize("away", ["detached", "switched_off"])
@@ -1194,8 +1288,10 @@ async def test_remove_unavailable_is_refused_while_the_providers_find_their_devi
         await scenario.advance(REMOVE_UNAVAILABLE_GRACE)
         await scenario.reload_provider(sonos)
 
-    with pytest.raises(ActionUnavailable):
+    with pytest.raises(ActionUnavailable) as error:
         await scenario.mass.players.remove_unavailable()
+    assert error.value.translation_key == "players_still_being_found"
+    assert error.value.translation_args == [REMOVE_UNAVAILABLE_GRACE]
     assert _stored(scenario) == ([player_id], ["RINCON_KITCHEN"])
 
     await scenario.advance(REMOVE_UNAVAILABLE_GRACE)

@@ -19,6 +19,13 @@ from tests.common import bare_player_controller
 
 QUEUE_ID = "q1"
 DURATION = 3600
+NOW = 1_000_000.0
+
+
+@pytest.fixture(autouse=True)
+def _frozen_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Freeze the wall clock, so a playing queue is exactly as far along as its anchor says."""
+    monkeypatch.setattr(time, "time", lambda: NOW)
 
 
 def _controller(
@@ -94,7 +101,7 @@ async def test_skip_uses_live_position_while_playing() -> None:
     await ctrl.skip(QUEUE_ID, 10)
 
     # reading the stored anchor directly would give 110 and lose the two elapsed seconds
-    assert _seeked_position(seek) == pytest.approx(112, abs=1)
+    assert _seeked_position(seek) == 112
 
 
 async def test_skip_accounts_for_playback_speed() -> None:
@@ -103,7 +110,7 @@ async def test_skip_accounts_for_playback_speed() -> None:
 
     await ctrl.skip(QUEUE_ID, 10)
 
-    assert _seeked_position(seek) == pytest.approx(113, abs=1)
+    assert _seeked_position(seek) == 113
 
 
 async def test_skip_while_paused_uses_the_stored_position() -> None:
@@ -195,7 +202,8 @@ async def test_pending_skips_start_from_a_position_set_meanwhile() -> None:
 
 async def test_failed_seek_does_not_carry_into_the_next_skip() -> None:
     """A skip that could not be applied must not add its offset to a later one."""
-    ctrl, _queue, seek = _controller(elapsed_time=100.0, anchor_age=0.0)
+    # paused, so the position does not move while the test runs
+    ctrl, _queue, seek = _controller(elapsed_time=100.0, state=PlaybackState.PAUSED)
     seek.side_effect = [InvalidCommand("seek failed"), None]
 
     with pytest.raises(InvalidCommand, match="seek failed"):
@@ -209,7 +217,8 @@ async def test_failed_seek_does_not_carry_into_the_next_skip() -> None:
 
 async def test_cancelled_skip_does_not_carry_into_the_next_skip() -> None:
     """A press cancelled while waiting for its turn must not add its offset to a later one."""
-    ctrl, queue, _seek = _controller(elapsed_time=100.0, anchor_age=0.0, real_lock=True)
+    # paused, so the position does not move while the test runs
+    ctrl, queue, _seek = _controller(elapsed_time=100.0, state=PlaybackState.PAUSED, real_lock=True)
     positions = _anchoring_seek(ctrl, queue)
 
     async with ctrl.mass.players.get_group_and_player_lock(QUEUE_ID):
@@ -227,10 +236,22 @@ async def test_skip_requires_an_item_with_a_duration() -> None:
     """Radio and not-yet-probed items have no range to skip within."""
     ctrl, _queue, seek = _controller(duration=None)
 
-    with pytest.raises(InvalidCommand, match="without duration"):
+    with pytest.raises(InvalidCommand, match="without duration") as error:
         await ctrl.skip(QUEUE_ID, 10)
 
+    assert error.value.translation_key == "length_unknown"
+    assert error.value.translation_args == ["chapter one"]
     seek.assert_not_awaited()
+
+
+async def test_the_playback_speed_of_a_track_can_not_change() -> None:
+    """Only audiobooks and podcasts play at another speed."""
+    ctrl, _queue, _seek = _controller()
+
+    with pytest.raises(InvalidCommand, match="only supported for audiobooks") as error:
+        await ctrl.set_playback_speed(QUEUE_ID, 1.5)
+
+    assert error.value.translation_key == "playback_speed_not_supported"
 
 
 async def test_skip_requires_an_active_queue() -> None:
@@ -238,9 +259,11 @@ async def test_skip_requires_an_active_queue() -> None:
     ctrl, queue, seek = _controller()
     queue.active = False
 
-    with pytest.raises(InvalidCommand, match="not active"):
+    with pytest.raises(InvalidCommand, match="not active") as error:
         await ctrl.skip(QUEUE_ID, 10)
 
+    assert error.value.translation_key == "queue_not_active"
+    assert error.value.translation_args == ["Q1"]
     seek.assert_not_awaited()
 
 

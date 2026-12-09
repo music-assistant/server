@@ -96,15 +96,6 @@ class StateSyncHandler(WamPlayerFeatureBase):
             await self.disconnect_speaker()
             self._mark_player_unavailable()
 
-    def _mark_player_unavailable(self) -> None:
-        """Mark the player as unavailable and reset playback state."""
-        if not self.player.available:
-            return
-        self.player._attr_available = False
-        self.player._attr_playback_state = PlaybackState.IDLE
-        self.player.stream_active = False
-        self.player.update_state()
-
     @retry_command()
     @handle_pywam_errors
     async def check_status(self) -> None:
@@ -219,6 +210,39 @@ class StateSyncHandler(WamPlayerFeatureBase):
             if not self.player.connected:
                 await self._reconnect_speaker()
 
+    @staticmethod
+    def suppress_speaker_status_events(speaker: Speaker) -> None:
+        """
+        Replace the SpeakerStatus event handler with a no-op to prevent log noise.
+
+        :param speaker: The Speaker instance to patch.
+        """
+
+        def _handle_speaker_status_event(_event: Any) -> bool:
+            return False
+
+        speaker.events.event_SpeakerStatus = _handle_speaker_status_event
+
+    async def unload(self) -> None:
+        """Handle cleanup when the player is being permanently unloaded."""
+        self.player.prov.groups.unregister_player(self.player)
+        await self.disconnect_speaker()
+
+    async def disconnect_speaker(self) -> None:
+        """Safely disconnect the underlying pywam speaker."""
+        if self.speaker:
+            with contextlib.suppress(Exception):
+                await self.speaker.disconnect()
+
+    def _mark_player_unavailable(self) -> None:
+        """Mark the player as unavailable and reset playback state."""
+        if not self.player.available:
+            return
+        self.player._attr_available = False
+        self.player._attr_playback_state = PlaybackState.IDLE
+        self.player.stream_active = False
+        self.player.update_state()
+
     async def _terminate_wifi_stream(self, target_source: str) -> None:
         """
         Terminate the audio stream after an external source switch.
@@ -266,19 +290,6 @@ class StateSyncHandler(WamPlayerFeatureBase):
         finally:
             self._terminating_wifi_stream = False
 
-    @staticmethod
-    def suppress_speaker_status_events(speaker: Speaker) -> None:
-        """
-        Replace the SpeakerStatus event handler with a no-op to prevent log noise.
-
-        :param speaker: The Speaker instance to patch.
-        """
-
-        def _handle_speaker_status_event(_event: Any) -> bool:
-            return False
-
-        speaker.events.event_SpeakerStatus = _handle_speaker_status_event
-
     async def _reconnect_speaker(self) -> None:
         """Reconnect to the speaker using a fresh client."""
         await self.disconnect_speaker()
@@ -305,14 +316,3 @@ class StateSyncHandler(WamPlayerFeatureBase):
         except Exception:
             await new_speaker.disconnect()
             raise
-
-    async def unload(self) -> None:
-        """Handle cleanup when the player is being permanently unloaded."""
-        self.player.prov.groups.unregister_player(self.player)
-        await self.disconnect_speaker()
-
-    async def disconnect_speaker(self) -> None:
-        """Safely disconnect the underlying pywam speaker."""
-        if self.speaker:
-            with contextlib.suppress(Exception):
-                await self.speaker.disconnect()

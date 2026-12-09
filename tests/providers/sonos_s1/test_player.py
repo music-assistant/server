@@ -15,13 +15,15 @@ from music_assistant_models.errors import PlayerCommandFailed
 from soco.core import SoCo
 from soco.exceptions import SoCoException
 
+from music_assistant.constants import PlaybackQuality
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import PlayerMedia
 from music_assistant.providers.sonos_s1 import player as player_module
 from music_assistant.providers.sonos_s1.constants import (
     AVAILABILITY_TIMEOUT,
     POLL_INTERVAL,
-    SOURCE_LINEIN,
+    SOURCE_LINEIN_OF,
+    SOURCE_TV,
     SUBSCRIPTION_SERVICES,
     TRANSITION_POLL_INTERVAL,
 )
@@ -32,6 +34,9 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
 STREAM_URL = "http://192.168.1.2:8097/single/sessionabc/queue1/item1/player1.flac"
+OTHER_SPEAKER = "RINCON_000E58BBBBBB01400"
+LINE_IN_OF_OTHER = f"{SOURCE_LINEIN_OF}{OTHER_SPEAKER}"
+OWN_LINE_IN = f"{SOURCE_LINEIN_OF}RINCON_000E58AAAAAA01400"
 
 
 def _make_soco(uid: str = "RINCON_000E58AAAAAA01400", name: str = "Test Sonos") -> MagicMock:
@@ -124,6 +129,121 @@ async def test_play_media_builds_didl_from_stream_url(sonos_player: SonosPlayer)
     assert call_args.args[0] == STREAM_URL
     assert STREAM_URL in call_args.kwargs["meta"]
     assert "library://track/123" not in call_args.kwargs["meta"]
+
+
+BASE_URL = "http://192.168.1.2:8097"
+RADIO = PlayerMedia(
+    uri="library://radio/1",
+    media_type=MediaType.RADIO,
+    title="Radio A",
+    source_id="queue1",
+    queue_item_id="item1",
+)
+LIVE_SOURCE = PlayerMedia(
+    uri="source://line_in",
+    media_type=MediaType.AUDIO_SOURCE,
+    title="Line-in",
+    source_id="line_in",
+    queue_session_id="sessionabc",
+)
+GROUP_STREAM = PlayerMedia(
+    uri=f"{BASE_URL}/ugp/ugp_a.mp3?player_id=player1",
+    media_type=MediaType.FLOW_STREAM,
+    title="Syncgroup Z",
+    source_id="ugp_a",
+)
+ENDLESS_STREAMS = [
+    pytest.param(RADIO, "/single/sessionabc/queue1/item1/player1", "", id="radio"),
+    pytest.param(_make_media(), "/flow/sessionabc/queue1/item1/player1", "", id="flow"),
+    pytest.param(LIVE_SOURCE, "/source/sessionabc/line_in/player1", "", id="live_source"),
+    pytest.param(GROUP_STREAM, "/ugp/ugp_a", "?player_id=player1", id="group_stream"),
+]
+
+
+async def _play(sonos_player: SonosPlayer, media: PlayerMedia, stream_url: str) -> MagicMock:
+    """Play the media on a stream URL as `resolve_stream_url` gives it; return the play call."""
+    resolve_stream_url = cast("AsyncMock", sonos_player.provider.mass.streams.resolve_stream_url)
+    resolve_stream_url.return_value = stream_url
+    with patch.object(sonos_player, "schedule_poll"):
+        await sonos_player.play_media(media)
+    return cast("MagicMock", sonos_player.soco.play_uri.call_args)
+
+
+@pytest.mark.parametrize(("media", "path", "query"), ENDLESS_STREAMS)
+async def test_an_endless_mp3_stream_is_played_as_radio(
+    sonos_player: SonosPlayer, media: PlayerMedia, path: str, query: str
+) -> None:
+    """A stream without an end that is compressed to MP3 reaches the speaker as radio."""
+    stream_url = f"{BASE_URL}{path}.mp3{query}"
+
+    call_args = await _play(sonos_player, media, stream_url)
+
+    assert call_args.args[0] == stream_url
+    assert call_args.kwargs["force_radio"] is True
+
+
+@pytest.mark.parametrize("extension", [".wav", ".flac"])
+@pytest.mark.parametrize(("media", "path", "query"), ENDLESS_STREAMS)
+async def test_an_endless_lossless_stream_is_played_as_it_is(
+    sonos_player: SonosPlayer, media: PlayerMedia, path: str, query: str, extension: str
+) -> None:
+    """A lossless stream without an end reaches the speaker in its own codec, not as radio."""
+    stream_url = f"{BASE_URL}{path}{extension}{query}"
+
+    call_args = await _play(sonos_player, media, stream_url)
+
+    assert call_args.args[0] == stream_url
+    assert call_args.kwargs["force_radio"] is False
+
+
+@pytest.mark.parametrize("extension", [".mp3", ".wav", ".flac"])
+async def test_a_track_is_not_played_as_radio(sonos_player: SonosPlayer, extension: str) -> None:
+    """A track with a duration reaches the speaker in its own codec, not as radio."""
+    stream_url = f"{BASE_URL}/single/sessionabc/queue1/item1/player1{extension}"
+
+    call_args = await _play(sonos_player, _make_media(), stream_url)
+
+    assert call_args.args[0] == stream_url
+    assert call_args.kwargs["force_radio"] is False
+
+
+async def test_an_announcement_is_not_played_as_radio(sonos_player: SonosPlayer) -> None:
+    """An announcement reaches the speaker as it is, not as radio."""
+    stream_url = f"{BASE_URL}/announcement/player1.mp3"
+    media = PlayerMedia(uri=stream_url, media_type=MediaType.ANNOUNCEMENT, title="Announcement")
+
+    call_args = await _play(sonos_player, media, stream_url)
+
+    assert call_args.args[0] == stream_url
+    assert call_args.kwargs["force_radio"] is False
+
+
+def test_a_speaker_defaults_to_lossless_uncompressed(sonos_player: SonosPlayer) -> None:
+    """A speaker the user picked no playback quality for is streamed lossless, uncompressed."""
+    assert sonos_player.default_playback_quality is PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+
+def test_a_speaker_fetches_files(sonos_player: SonosPlayer) -> None:
+    """A speaker is built around files, so it gets a track as a file where that is possible."""
+    assert sonos_player.fetches_files is True
+
+
+@pytest.mark.parametrize(("served_as_file", "flag"), [(True, "01"), (False, "00")])
+async def test_the_metadata_of_a_track_tells_whether_its_stream_answers_parts(
+    sonos_player: SonosPlayer, served_as_file: bool, flag: str
+) -> None:
+    """A speaker gets the byte seek flag for a track it can fetch as a file, and only then."""
+    serves_as_file = cast("MagicMock", sonos_player.provider.mass.streams.stream_url_serves_as_file)
+    serves_as_file.return_value = served_as_file
+
+    await sonos_player.play_media(_make_media())
+    await sonos_player.enqueue_next_media(_make_media())
+
+    played = sonos_player.soco.play_uri.call_args.kwargs["meta"]
+    enqueued = dict(sonos_player.soco.avTransport.SetNextAVTransportURI.call_args.args[0])
+    for didl in (played, enqueued["NextURIMetaData"]):
+        assert f"DLNA.ORG_OP={flag};" in didl
+    serves_as_file.assert_called_with(STREAM_URL)
 
 
 def test_pause_is_advertised_as_a_supported_feature(sonos_player: SonosPlayer) -> None:
@@ -270,8 +390,141 @@ def test_line_in_is_reported_as_the_active_source(sonos_player: SonosPlayer) -> 
 
     sonos_player._set_basic_track_info()
 
-    assert sonos_player._attr_active_source == SOURCE_LINEIN
-    assert [source.id for source in sonos_player._attr_source_list] == [SOURCE_LINEIN]
+    assert sonos_player._attr_active_source == OWN_LINE_IN
+    assert [source.id for source in sonos_player._attr_source_list] == [OWN_LINE_IN]
+
+
+@pytest.mark.parametrize(
+    ("uri", "source_id"),
+    [
+        ("x-rincon-stream:RINCON_000E58AAAAAA01400", OWN_LINE_IN),
+        ("x-sonos-htastream:RINCON_000E58AAAAAA01400:spdif", SOURCE_TV),
+    ],
+)
+def test_an_input_of_the_speaker_is_listed_as_an_input(
+    sonos_player: SonosPlayer, uri: str, source_id: str
+) -> None:
+    """The line-in and TV input of the speaker itself are listed as inputs."""
+    _set_track_info(sonos_player, uri)
+
+    sonos_player._set_basic_track_info()
+
+    assert [(x.id, x.is_input) for x in sonos_player._attr_source_list] == [(source_id, True)]
+
+
+def test_the_line_in_of_another_speaker_is_listed_as_the_input_of_that_speaker(
+    sonos_player: SonosPlayer,
+) -> None:
+    """The line-in of another speaker that plays is an entry of its own, naming that speaker."""
+    _set_track_info(sonos_player, f"x-rincon-stream:{OTHER_SPEAKER}")
+
+    sonos_player._set_basic_track_info()
+
+    assert sonos_player._attr_active_source == LINE_IN_OF_OTHER
+    assert [
+        (x.id, x.name, x.is_input, x.owner_player_id) for x in sonos_player._attr_source_list
+    ] == [(LINE_IN_OF_OTHER, "Line-in", True, OTHER_SPEAKER)]
+
+
+def test_the_own_line_in_keeps_its_entry_next_to_the_one_of_another_speaker(
+    sonos_player: SonosPlayer,
+) -> None:
+    """Once the speaker plays its own line-in after another speaker's, both are listed."""
+    _set_track_info(sonos_player, f"x-rincon-stream:{OTHER_SPEAKER}")
+    sonos_player._set_basic_track_info()
+
+    _set_track_info(sonos_player, "x-rincon-stream:RINCON_000E58AAAAAA01400")
+    sonos_player._set_basic_track_info()
+
+    assert sonos_player._attr_active_source == OWN_LINE_IN
+    assert [(x.id, x.is_input, x.owner_player_id) for x in sonos_player._attr_source_list] == [
+        (LINE_IN_OF_OTHER, True, OTHER_SPEAKER),
+        (OWN_LINE_IN, True, None),
+    ]
+
+
+def test_the_tv_input_of_another_speaker_is_not_an_input(sonos_player: SonosPlayer) -> None:
+    """The TV input stays with its own speaker: played elsewhere, it is no input there."""
+    _set_track_info(sonos_player, f"x-sonos-htastream:{OTHER_SPEAKER}:spdif")
+
+    sonos_player._set_basic_track_info()
+
+    assert sonos_player._attr_active_source == SOURCE_TV
+    assert [(x.id, x.is_input) for x in sonos_player._attr_source_list] == [(SOURCE_TV, False)]
+
+
+@pytest.mark.parametrize(
+    ("source", "line_in_of"),
+    [(LINE_IN_OF_OTHER, OTHER_SPEAKER), (OWN_LINE_IN, None)],
+    ids=["other_speaker", "own"],
+)
+async def test_selecting_a_line_in_switches_to_the_speaker_it_belongs_to(
+    sonos_player: SonosPlayer, source: str, line_in_of: str | None
+) -> None:
+    """The line-in of another speaker is played from that speaker, the own from this one."""
+    other = SonosPlayer(
+        provider=MagicMock(), soco=_make_soco(OTHER_SPEAKER, "Den"), fixed_volume=False
+    )
+    provider = cast("MagicMock", sonos_player.provider)
+    provider.get_protocol = MagicMock(return_value=other)
+
+    with patch.object(sonos_player, "schedule_poll"):
+        await sonos_player.select_source(source)
+
+    sonos_player.soco.switch_to_line_in.assert_called_once_with(other.soco if line_in_of else None)
+    if line_in_of:
+        provider.get_protocol.assert_called_once_with(line_in_of)
+
+
+@pytest.mark.parametrize(
+    ("coordinator_source", "listed"),
+    [(OWN_LINE_IN, True), (LINE_IN_OF_OTHER, False), (None, False)],
+    ids=["its_line_in", "another_line_in", "nothing"],
+)
+def test_a_member_lists_its_line_in_while_its_group_plays_it(
+    sonos_player: SonosPlayer, coordinator_source: str | None, listed: bool
+) -> None:
+    """A speaker that joins the group playing its own line-in has it in its list, as its own."""
+    coordinator = SonosPlayer(
+        provider=MagicMock(), soco=_make_soco(OTHER_SPEAKER, "Den"), fixed_volume=False
+    )
+    coordinator._attr_active_source = coordinator_source
+    cast("MagicMock", sonos_player.provider).get_protocol = MagicMock(return_value=coordinator)
+
+    with patch.object(SonosPlayer, "synced_to", OTHER_SPEAKER):
+        entries = [(x.id, x.owner_player_id) for x in sonos_player.source_list]
+
+    assert entries == ([(OWN_LINE_IN, None)] if listed else [])
+
+
+def test_the_input_the_speaker_reports_counts_as_its_source(sonos_player: SonosPlayer) -> None:
+    """The speaker reports only the input it plays, so the line-in of any speaker counts."""
+    assert sonos_player.trusts_reported_source is True
+
+
+async def test_the_line_in_of_a_speaker_that_is_gone_can_not_be_selected(
+    sonos_player: SonosPlayer,
+) -> None:
+    """A speaker Music Assistant no longer has can not play its line-in elsewhere."""
+    cast("MagicMock", sonos_player.provider).get_protocol = MagicMock(return_value=None)
+
+    with pytest.raises(PlayerCommandFailed):
+        await sonos_player.select_source(LINE_IN_OF_OTHER)
+
+    sonos_player.soco.switch_to_line_in.assert_not_called()
+
+
+async def test_stopping_the_line_in_of_another_speaker_empties_the_transport(
+    sonos_player: SonosPlayer,
+) -> None:
+    """The line-in of another speaker is stopped like the own one, with an empty uri."""
+    sonos_player._attr_active_source = LINE_IN_OF_OTHER
+
+    with patch.object(sonos_player, "schedule_poll"), patch.object(sonos_player, "update_state"):
+        await sonos_player.stop()
+
+    sonos_player.soco.play_uri.assert_called_once_with("")
+    sonos_player.soco.stop.assert_not_called()
 
 
 def test_source_is_cleared_once_the_speaker_has_nothing_loaded(sonos_player: SonosPlayer) -> None:
@@ -322,6 +575,28 @@ async def test_repeated_commands_collapse_to_one_pending_poll(
 
     assert _pending_polls(timer_mass) == [_poll_id(player)]
     assert first_handle.cancelled()
+
+
+async def test_a_seek_on_the_speaker_reads_the_new_position_back(
+    timer_mass: MusicAssistant,
+) -> None:
+    """A speaker that asks for its file again after a seek of its own reports where it is."""
+    player = _make_player(timer_mass, "RINCON_000E58AAAAAA01400", "Kitchen")
+    player.soco.group.coordinator.uid = player.protocol_id
+    player.soco.group.members = [player.soco.group.coordinator]
+    _set_transport_state(player, "PLAYING")
+    _set_track_info(player, STREAM_URL, "0:00:26")
+    await player.poll()
+    assert player.elapsed_time == 26
+
+    player.on_file_requested_again()
+    assert _pending_polls(timer_mass) == [_poll_id(player)]
+    poll_due_in = timer_mass._tracked_timers[_poll_id(player)].when() - timer_mass.loop.time()
+    assert poll_due_in < player.poll_interval
+    _set_track_info(player, STREAM_URL, "0:01:00")
+    await player.poll()
+
+    assert player.elapsed_time == 60
 
 
 async def test_each_speaker_keeps_its_own_pending_poll(timer_mass: MusicAssistant) -> None:

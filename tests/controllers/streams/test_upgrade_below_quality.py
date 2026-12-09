@@ -113,8 +113,8 @@ def _mass(
     mass.providers = providers
     mass.get_provider.side_effect = lambda instance, **_kwargs: by_instance.get(instance)
     mass.player_queues.queue_data_or_none.return_value = None
+    mass.webserver.auth.get_user = AsyncMock(return_value=None)
     if owned:
-        mass.player_queues.queue_data_or_none.return_value = MagicMock(userid=USER_ID)
         mass.webserver.auth.get_user = AsyncMock(
             return_value=User(user_id=USER_ID, username=USER_ID, role=UserRole.USER)
         )
@@ -185,6 +185,7 @@ def _queue_item(
         else None
     )
     return QueueItem(
+        userid=USER_ID,
         queue_id="q1",
         queue_item_id=queue_item_id,
         name="Song",
@@ -299,7 +300,9 @@ async def test_the_search_has_one_time_budget_for_all_services(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A service that uses up the time budget ends the search, and is not taken as a miss."""
-    monkeypatch.setattr("music_assistant.controllers.streams.audio.STREAM_SLOT_MATCH_TIMEOUT", 0.05)
+    monkeypatch.setattr(
+        "music_assistant.controllers.streams.source_selection.STREAM_SLOT_MATCH_TIMEOUT", 0.05
+    )
     mass = _mass([_provider(LOCAL, streaming=False), _provider(SPOTIFY), _provider(TIDAL)])
 
     async def _never_done(*_args: Any, **_kwargs: Any) -> list[ProviderMapping]:
@@ -553,6 +556,7 @@ async def test_an_audiobook_or_episode_keeps_its_pin_below_the_upgrade_quality(
         )
     )
     queue_item = QueueItem(
+        userid=USER_ID,
         queue_id="q1",
         queue_item_id="qi1",
         name="Book",

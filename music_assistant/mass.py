@@ -9,16 +9,20 @@ import os
 import pathlib
 import random
 import shutil
+import sys
 import threading
 import time
 from base64 import b64encode
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
+from importlib.abc import MetaPathFinder
+from importlib.util import spec_from_file_location
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self, TypeGuard, TypeVar, cast, overload
 from uuid import uuid4
 
 import aiofiles
+import aiohttp
 from aiofiles.os import wrap
 from music_assistant_models.api import ServerInfoMessage
 from music_assistant_models.auth import Scope
@@ -64,6 +68,7 @@ from music_assistant.constants import (
     UNHANDLED_PROVIDER_ERROR_CODE,
     VERBOSE_LOG_LEVEL,
 )
+from music_assistant.controllers.ai import AIController
 from music_assistant.controllers.cache import CacheController
 from music_assistant.controllers.community_catalog import CommunityCatalogController
 from music_assistant.controllers.community_catalog.constants import (
@@ -72,6 +77,10 @@ from music_assistant.controllers.community_catalog.constants import (
 from music_assistant.controllers.config import ConfigController
 from music_assistant.controllers.config.filesystem_consolidation import (
     consolidate_filesystem_sources,
+)
+from music_assistant.controllers.config.playback_method_migration import (
+    migrate_bluesound_playback_method,
+    migrate_crossfade_overlay_playback_method,
 )
 from music_assistant.controllers.config.provider_access_migration import (
     migrate_provider_access,
@@ -86,6 +95,7 @@ from music_assistant.controllers.metadata import MetaDataController
 from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.players import PlayerController
+from music_assistant.controllers.provider_proxy import ProviderProxyController
 from music_assistant.controllers.statistics import StatisticsController
 from music_assistant.controllers.storage import StorageController
 from music_assistant.controllers.streams import StreamsController
@@ -96,6 +106,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     has_scope,
 )
+from music_assistant.helpers.action_result import without_insecure_open_url
 from music_assistant.helpers.aiohttp_client import create_clientsession
 from music_assistant.helpers.api import APICommandHandler, api_command
 from music_assistant.helpers.build_info import get_official_build_info
@@ -108,26 +119,31 @@ from music_assistant.helpers.catalog import (
 from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.diagnostics import install_diagnostics_log_handler
 from music_assistant.helpers.images import detect_provider_icons
+from music_assistant.helpers.loop_watchdog import LoopWatchdog
 from music_assistant.helpers.provider_access import visible_music_sources
 from music_assistant.helpers.provider_manifest import read_manifest_file
 from music_assistant.helpers.runtime_dir import prepare_runtime_dir
+from music_assistant.helpers.timeline_clock import TimelineClock, TimelineRateKeeper
 from music_assistant.helpers.uri import parse_uri
 from music_assistant.helpers.util import (
     TaskManager,
+    cpu_lacks_x86_64_v2,
     is_hass_supervisor,
     load_provider_module,
+    log_cpu_deprecation_warning,
     set_provider_tier,
-    warn_if_missing_x86_64_v2,
 )
 from music_assistant.models import ProviderInstanceType
 from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
+from music_assistant.models.media_capabilities import AudioSourceMixin
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.player_provider import PlayerProvider
-from music_assistant.models.plugin import PluginProvider
 from music_assistant.models.provider import Provider
 
 if TYPE_CHECKING:
-    from types import TracebackType
+    from collections.abc import Sequence
+    from importlib.machinery import ModuleSpec
+    from types import ModuleType, TracebackType
 
     from aiohttp import ClientSession
     from music_assistant_models.auth import User
@@ -211,6 +227,8 @@ def _provider_error_traceback(exc: BaseException) -> BaseException | None:
     # a handled condition (auth required, unsupported system, ...) explains itself, but anything
     # unexpected - or a setup failure wrapping an underlying error - can only be diagnosed from a
     # traceback, and by the time it is reported the user rarely still has verbose logging on
+    if isinstance(exc, aiohttp.ClientConnectionError):
+        return exc if LOGGER.isEnabledFor(VERBOSE_LOG_LEVEL) else None
     if not isinstance(exc, MusicAssistantError) or exc.__cause__ is not None:
         return exc
     return exc if LOGGER.isEnabledFor(VERBOSE_LOG_LEVEL) else None
@@ -276,13 +294,17 @@ class MusicAssistant:
     statistics: StatisticsController
     storage: StorageController
     community_catalog: CommunityCatalogController
+    ai: AIController
+    provider_proxy: ProviderProxyController
+    # the clock every audio timeline runs on (Sendspin, slimproto and AirPlay)
+    timeline_clock: TimelineClock
 
     def __init__(
         self,
         storage_path: str,
         cache_path: str,
         safe_mode: bool = False,
-        dev_providers_path: str | None = None,
+        dev_providers_paths: Sequence[str] | None = None,
     ) -> None:
         """Initialize the MusicAssistant Server."""
         self._state = CoreState.STARTING
@@ -292,7 +314,7 @@ class MusicAssistant:
         # default, which is a RAM-backed tmpfs on HAOS - redirect to the data volume.
         os.environ.setdefault("SQLITE_TMPDIR", storage_path)
         self.safe_mode = safe_mode
-        self.dev_providers_path = dev_providers_path
+        self.dev_providers_paths: tuple[str, ...] = tuple(dev_providers_paths or ())
         # we dynamically register command handlers which can be consumed by the apis
         self.command_handlers: dict[str, APICommandHandler] = {}
         self._subscribers: set[EventSubscriptionType] = set()
@@ -305,6 +327,7 @@ class MusicAssistant:
         self._tracked_timers: dict[str, asyncio.TimerHandle] = {}
         self._provider_ready_events: dict[str, asyncio.Event] = {}
         self.running_as_hass_addon: bool = False
+        self.unsupported_cpu: bool = False
         self.version: str = "0.0.0"
         self.build_info: dict[str, str] | None = None
         self.logger = LOGGER
@@ -314,6 +337,8 @@ class MusicAssistant:
         )
         self._http_session: ClientSession | None = None
         self._http_session_no_ssl: ClientSession | None = None
+        self.timeline_clock = TimelineClock()
+        self._loop_watchdog = LoopWatchdog(self)
 
     async def start(self) -> None:  # noqa: PLR0915
         """Start running the Music Assistant server."""
@@ -352,7 +377,9 @@ class MusicAssistant:
                 "(see https://music-assistant.io/installation/). Some features may not work as "
                 "expected, and issues reported from it may be closed without support."
             )
-        await warn_if_missing_x86_64_v2(LOGGER)
+        self.unsupported_cpu = await cpu_lacks_x86_64_v2()
+        if self.unsupported_cpu:
+            log_cpu_deprecation_warning(LOGGER)
         # setup other core controllers
         await self._load_core_controllers()
 
@@ -381,6 +408,8 @@ class MusicAssistant:
             tg.create_task(setup_controller(self.statistics))
             tg.create_task(setup_controller(self.storage))
             tg.create_task(setup_controller(self.community_catalog))
+            tg.create_task(setup_controller(self.ai))
+            tg.create_task(setup_controller(self.provider_proxy))
 
         for controller_name in (
             "cache",
@@ -416,12 +445,18 @@ class MusicAssistant:
         # provider load so no provider is served a record that is still to be written.
         # TODO: remove after 2.11 release
         await migrate_provider_access(self)
+        # one-off: store the continuous stream as playback method of the players that played one
+        # for crossfade or the audio overlay. Needs the cached queues, so it cannot run with the
+        # settings migrations, and must precede the provider load so the players start with it.
+        # TODO: remove after 2.13 release
+        await migrate_crossfade_overlay_playback_method(self)
+        await migrate_bluesound_playback_method(self)
         # one-off: hand the favorites the library migration parked to their users. Needs the
         # owners of the music sources (migrated just above) and the users from the auth
         # database, neither of which is there while the library migrates.
         try:
             await self.music.favorites.settle_pending()
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - a startup step must not stop the server
             # the parked rows stay where they are and get another chance on the next start
             LOGGER.warning("Could not hand out the migrated favorites: %s", err)
         # repair sidebar shortcuts left pointing at a provider instance that no longer exists:
@@ -430,6 +465,8 @@ class MusicAssistant:
         # Only needed for installs broken before provider removal started cleaning up.
         # TODO: remove after 2.11 release
         await self.music.cleanup_stale_provider_shortcuts()
+        # the providers schedule audio on the timeline clock, so it gets its rate first
+        TimelineRateKeeper(self).start()
         # load builtin providers (always needed, also in safe mode)
         await self._load_builtin_providers()
         # load regular providers (skip when in safe mode)
@@ -441,12 +478,14 @@ class MusicAssistant:
         # at this point we are fully up and running,
         # set state to running to signal we're ready
         self._set_state(CoreState.RUNNING)
+        self._loop_watchdog.start()
 
     async def stop(self) -> None:
         """Stop running the music assistant server."""
         LOGGER.info("Stop called, cleaning up...")
         # set state to stopping to signal we're shutting down
         self._set_state(CoreState.STOPPING)
+        self._loop_watchdog.stop()
         # the queues are closed first: unloading a player provider removes the queues of its
         # players (and their pending state to persist), while stopping their playback still
         # needs the providers' running tasks and the pending player updates
@@ -536,7 +575,9 @@ class MusicAssistant:
         NOTE: May only be called from the event loop.
         """
         if self._http_session is None:
-            self._http_session = create_clientsession(self, verify_ssl=True)
+            self._http_session = create_clientsession(
+                self, verify_ssl=True, middlewares=self.provider_proxy.session_middlewares
+            )
         return self._http_session
 
     @property
@@ -547,7 +588,9 @@ class MusicAssistant:
         NOTE: May only be called from the event loop thread.
         """
         if self._http_session_no_ssl is None:
-            self._http_session_no_ssl = create_clientsession(self, verify_ssl=False)
+            self._http_session_no_ssl = create_clientsession(
+                self, verify_ssl=False, middlewares=self.provider_proxy.session_middlewares
+            )
         return self._http_session_no_ssl
 
     @api_command("info")
@@ -564,6 +607,7 @@ class MusicAssistant:
             external_url=self.webserver.external_url,
             has_remote_access=self.webserver.remote_access.is_enabled,
             unsupported_install=self.unsupported_install,
+            unsupported_cpu=self.unsupported_cpu,
             homeassistant_addon=self.running_as_hass_addon,
             onboard_done=self.config.onboard_done,
             status=self._state,
@@ -618,17 +662,7 @@ class MusicAssistant:
         :raises PlayerUnavailableError: The player does not exist.
         """
         user = get_current_user()
-        provider = next(
-            (
-                provider
-                for provider in self.get_providers_for_user(user)
-                if provider.instance_id == instance_id and provider.available
-            ),
-            None,
-        )
-        if provider is None:
-            msg = f"Provider {instance_id} is not available"
-            raise ProviderUnavailableError(msg)
+        provider = self._get_available_provider_for_user(user, instance_id)
         action = next((a for a in provider.manifest.menu_actions if a.id == action_id), None)
         if action is None:
             msg = f"Provider {instance_id} has no menu action {action_id}"
@@ -654,7 +688,35 @@ class MusicAssistant:
         result = await provider.handle_menu_action(action_id, uri, player_id)
         if result is not None:
             result.translation_owner = result.translation_owner or provider.translation_owner
+            result = without_insecure_open_url(provider, result)
         return result
+
+    @api_command("providers/open_page", required_scope=Scope.PROVIDERS_READ)
+    def open_provider_page(self, instance_id: str) -> str:
+        """
+        Open the page a provider instance declares in its manifest, for the calling user.
+
+        Answers a fresh, short-lived address of the page, relative to the server's base url,
+        that only serves the calling user while they may use the instance and hold the scope of
+        the page. A client opens it in a new tab.
+
+        :param instance_id: The provider instance that serves the page.
+        :raises AuthenticationRequired: There is no calling user to open the page for.
+        :raises ProviderUnavailableError: The calling user has no such provider instance available.
+        :raises ActionUnavailable: The provider declares no page.
+        :raises InsufficientPermissions: The user lacks the scope of the page.
+        """
+        if (user := get_current_user()) is None:
+            msg = "A page opens only for a signed-in user"
+            raise AuthenticationRequired(msg)
+        provider = self._get_available_provider_for_user(user, instance_id)
+        if (page := provider.manifest.page) is None:
+            msg = f"Provider {instance_id} has no page"
+            raise ActionUnavailable(msg)
+        if not has_scope(user, page.scope):
+            msg = f"This page requires the {page.scope} scope"
+            raise InsufficientPermissions(msg)
+        return self.webserver.provider_pages.create_address(user.user_id, provider, page.scope)
 
     @api_command("catalog/recommendations", required_scope=Scope.PROVIDERS_READ)
     async def get_catalog_recommendations(self) -> list[CatalogRecommendation]:
@@ -1153,11 +1215,11 @@ class MusicAssistant:
         """
         Register the manifest of a provider, which makes the provider available for loading.
 
-        The texts of a community provider are loaded with it.
+        A community provider is imported under its domain, whatever its folder is named, and its
+        texts are loaded with it.
 
         :param provider_path: Folder of the provider, holding its manifest.json.
         :param tier: Who maintains the provider, which follows from where it loads.
-        :raises InvalidDataError: A community provider's folder is not named after its domain.
         :raises AlreadyRegisteredError: A community provider's domain is already registered.
         """
         manifest = await self._load_provider_manifest(provider_path, tier)
@@ -1180,6 +1242,7 @@ class MusicAssistant:
         if not manifest or manifest.tier != ProviderTier.COMMUNITY:
             return
         del self._provider_manifests[domain]
+        _PROVIDER_FOLDERS.remove(domain)
         self._provider_icons.pop(domain, None)
         self.translations.unload_provider_strings(domain)
         # a load that is still waiting for its retry has nothing left to load
@@ -1329,7 +1392,7 @@ class MusicAssistant:
             # unhandled exceptions (e.g. ValueError) are likely bugs that won't resolve themselves
             will_retry = (
                 allow_retry
-                and isinstance(exc, MusicAssistantError)
+                and isinstance(exc, MusicAssistantError | aiohttp.ClientConnectionError)
                 and not isinstance(
                     exc,
                     (AuthenticationRequired, AuthenticationFailed, LoginFailed, InvalidToken),
@@ -1388,8 +1451,8 @@ class MusicAssistant:
             # provider that is already gone, or run discovery against a reused instance id
             if post_load_task := self._tracked_tasks.get(f"post_load_provider_{instance_id}"):
                 post_load_task.cancel()
-            if isinstance(provider, PluginProvider):
-                # a live source cannot outlive the plugin exposing it: the player would go
+            if isinstance(provider, AudioSourceMixin):
+                # a live source cannot outlive the provider exposing it: the player would go
                 # on naming a source that can no longer be streamed, its queue held inactive
                 await self.players.release_provider_sources(instance_id)
             if isinstance(provider, MusicProvider):
@@ -1412,6 +1475,7 @@ class MusicAssistant:
                     self._provider_ready_events[provider.domain].clear()
                 self._providers.pop(instance_id, None)
                 self.discovery.on_provider_unload(instance_id)
+                self.webserver.provider_pages.drop_instance(instance_id)
                 await self._update_available_providers_cache()
                 self.signal_event(EventType.PROVIDERS_UPDATED, data=self.providers)
 
@@ -1485,6 +1549,7 @@ class MusicAssistant:
             self.statistics,
             self.storage,
             self.community_catalog,
+            self.ai,
         ):
             for attr_name in dir(cls):
                 if attr_name.startswith("__"):
@@ -1510,6 +1575,8 @@ class MusicAssistant:
 
     async def _load_core_controllers(self) -> None:
         """Instantiate the core controllers and register their manifests and icons."""
+        # first, as the shared http sessions take their middlewares from it
+        self.provider_proxy = ProviderProxyController(self)
         self.cache = CacheController(self)
         self.tasks = TasksController(self)
         self.webserver = WebserverController(self)
@@ -1524,6 +1591,7 @@ class MusicAssistant:
         self.statistics = StatisticsController(self)
         self.storage = StorageController(self)
         self.community_catalog = CommunityCatalogController(self)
+        self.ai = AIController(self)
         # add manifests for core controllers
         for controller_name in CONFIGURABLE_CORE_CONTROLLERS:
             controller: CoreController = getattr(self, controller_name)
@@ -1592,15 +1660,6 @@ class MusicAssistant:
             if await self.config.create_builtin_provider_config(manifest.domain):
                 newly_created_defaults.add(manifest.domain)
             changes_made = True
-            # TEMP: migration - to be removed after 2.8 release
-            # enable all existing players of the default providers if they are not already enabled
-            # due to the linked protocol feature we introduced
-            for player_config in await self.config.get_player_configs(
-                provider=default_provider, include_disabled=True
-            ):
-                if player_config.enabled:
-                    continue
-                await self.config.save_player_config(player_config.player_id, {"enabled": True})
             default_providers_setup.add(default_provider)
         if changes_made:
             self.config.set(CONF_DEFAULT_PROVIDERS_SETUP, default_providers_setup)
@@ -1847,13 +1906,15 @@ class MusicAssistant:
         set_provider_tier(provider_manifest, tier)
         if tier == ProviderTier.COMMUNITY:
             domain = provider_manifest.domain
-            # the folder name is the module name, and a provider is imported by its domain
-            if Path(provider_path).name != domain:
-                msg = f"Provider folder {provider_path} is not named after its domain {domain}"
-                raise InvalidDataError(msg)
             if domain in self._provider_manifests:
                 msg = f"Provider domain {domain} is already registered"
                 raise AlreadyRegisteredError(msg)
+            # a provider is imported by its domain: a folder named after it from the folder that
+            # holds it, like the server's own providers, any other folder by itself
+            if Path(provider_path).name == domain:
+                self.add_provider_location(os.path.dirname(provider_path))
+            else:
+                _PROVIDER_FOLDERS.add(domain, provider_path)
         # detect provider icon image variants (svg preferred over png)
         icons = await detect_provider_icons(provider_path)
         if icons:
@@ -1872,6 +1933,29 @@ class MusicAssistant:
         self._provider_manifests[provider_manifest.domain] = provider_manifest
         LOGGER.log(VERBOSE_LOG_LEVEL, "Loaded manifest for provider %s", provider_manifest.name)
         return provider_manifest
+
+    def _get_available_provider_for_user(
+        self, user: User | None, instance_id: str
+    ) -> ProviderInstanceType:
+        """
+        Return a provider instance the user may use and that is available.
+
+        :param user: The calling user; None applies no filtering.
+        :param instance_id: The provider instance.
+        :raises ProviderUnavailableError: The user has no such provider instance available.
+        """
+        provider = next(
+            (
+                provider
+                for provider in self.get_providers_for_user(user)
+                if provider.instance_id == instance_id and provider.available
+            ),
+            None,
+        )
+        if provider is None:
+            msg = f"Provider {instance_id} is not available"
+            raise ProviderUnavailableError(msg)
+        return provider
 
     def _update_players_without_provider(self) -> None:
         """Let the stored players follow a provider manifest that was registered or removed."""
@@ -1947,3 +2031,48 @@ class MusicAssistant:
             # itself must still change so that shutdown can run to completion
             return
         self.signal_event(EventType.CORE_STATE_UPDATED, data=self.get_server_info())
+
+
+class _ProviderFolderFinder(MetaPathFinder):
+    """Imports a community provider from a folder that is not named after its domain."""
+
+    def __init__(self) -> None:
+        """Initialize without folders."""
+        self._folders: dict[str, str] = {}
+
+    def add(self, domain: str, path: str) -> None:
+        """
+        Import a provider from a folder under its domain.
+
+        :param domain: Domain of the provider.
+        :param path: Absolute path of the provider folder.
+        """
+        self._folders[f"{providers_package.__name__}.{domain}"] = path
+        # last, so a provider shipped with the server or in an added location always wins
+        if self not in sys.meta_path:
+            sys.meta_path.append(self)
+
+    def remove(self, domain: str) -> None:
+        """
+        Stop importing a provider from the folder added for its domain, if any.
+
+        :param domain: Domain of the provider.
+        """
+        self._folders.pop(f"{providers_package.__name__}.{domain}", None)
+
+    def find_spec(
+        self,
+        fullname: str,
+        path: Sequence[str] | None,
+        target: ModuleType | None = None,
+    ) -> ModuleSpec | None:
+        """Return the spec of a provider package added here, None for any other module."""
+        if (folder := self._folders.get(fullname)) is None:
+            return None
+        # its modules import from the folder itself, the way a package's submodules do
+        return spec_from_file_location(
+            fullname, os.path.join(folder, "__init__.py"), submodule_search_locations=[folder]
+        )
+
+
+_PROVIDER_FOLDERS = _ProviderFolderFinder()

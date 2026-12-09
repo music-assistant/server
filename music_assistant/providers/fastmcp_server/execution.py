@@ -24,7 +24,7 @@ from music_assistant_models.errors import (
 )
 from music_assistant_models.translations import TRANSLATION_RESOLVER
 
-from music_assistant.controllers.players.constants import OFFLINE_POWER_ON_TIMEOUT
+from music_assistant.controllers.players.constants import MAX_POWER_ON_WAIT
 
 from .audit import (
     ANONYMOUS_USER_ID,
@@ -89,8 +89,9 @@ _COMPACT_BYTES = 12_288
 _FULL_BYTES = 65_536
 _COMPACT_STRING = 2_048
 _FULL_STRING = 8_192
-# a command that starts playback on a player that is switched off first waits for its device
-_CALL_TIMEOUT_SECONDS = OFFLINE_POWER_ON_TIMEOUT + 60
+# a command that starts playback on a player that is switched off first waits for it to
+# start up
+_CALL_TIMEOUT_SECONDS = MAX_POWER_ON_WAIT + 60
 CATALOG_REVISION = 2
 
 __all__ = [
@@ -705,14 +706,14 @@ class DynamicAPIAdapter:
             return None
         try:
             user = await self.mass.webserver.auth.authenticate_with_token(token.token)
-        except Exception:
+        except Exception:  # noqa: BLE001 - any auth failure rejects the request
             return None
         if user is None or getattr(user, "enabled", True) is False:
             return None
         identity = self._identity_provider(token.token)
         try:
             live_token_id = await self.mass.webserver.auth.get_token_id_from_token(token.token)
-        except Exception:
+        except Exception:  # noqa: BLE001 - any lookup failure rejects the request
             return None
         if not request_identity_holds(token, user, identity, live_token_id=live_token_id):
             return None

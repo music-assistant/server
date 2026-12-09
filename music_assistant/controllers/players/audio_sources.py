@@ -6,7 +6,7 @@ player's queue. A queue is Music Assistant's or it is not a queue: while an
 external source plays, the player's queue keeps its own items and goes inactive,
 exactly as it does for a line-in or TV input.
 
-This module provides the AudioSourceMixin class which is inherited by
+This module provides the PlayerAudioSourcesMixin class which is inherited by
 PlayerController to add per-player audio source sessions and the source commands.
 """
 
@@ -25,21 +25,29 @@ from music_assistant_models.enums import (
     PlaybackState,
     PlayerFeature,
     PlayerType,
+    ProtocolRole,
     ProviderFeature,
+    ProviderType,
     RepeatMode,
     SourceControl,
 )
 from music_assistant_models.errors import (
+    InsufficientPermissions,
     MusicAssistantError,
     PlayerCommandFailed,
     PlayerUnavailableError,
     UnsupportedFeaturedException,
 )
-from music_assistant_models.media_items import AudioSource
 
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    has_player_access,
+    player_access_filter,
+)
 from music_assistant.helpers.api import api_command
+from music_assistant.helpers.uri import parse_uri
+from music_assistant.models.media_capabilities import AudioSourceMixin, SourceControlValue
 from music_assistant.models.player import Player, PlayerMedia
-from music_assistant.models.plugin import PluginProvider, SourceControlValue
 
 from .base import _PlayerControllerBase
 from .constants import PlayerLockPurpose, SwitchedOffAction
@@ -47,6 +55,8 @@ from .helpers import handle_player_command
 
 if TYPE_CHECKING:
     from music_assistant_models.audio_processing import ActiveSourceAudioDetails
+    from music_assistant_models.media_items import AudioSource
+    from music_assistant_models.player import PlayerSource
     from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
 
@@ -89,6 +99,8 @@ class AudioSourceSession:
     repeat_mode: RepeatMode | None = None
     # token of the stream request currently holding the source's claim
     stream_session_id: str | None = None
+    # the source paused this selection; selecting it again is how it plays on
+    paused: bool = False
 
     @property
     def source_id(self) -> str:
@@ -118,10 +130,10 @@ class AudioSourceSession:
         Adopts the metadata they carry unless the source has reported something
         itself: while a source is still selected on a player, what it reported is
         what the session reports, however long ago it said it. Until it says
-        anything, the placeholder every plugin sets in ``get_stream_details``
-        stands in — for vban_receiver and sendspin_source that is the only
-        metadata there is, and a later placeholder replaces an earlier one so
-        those two still follow a reconnect that changed what they describe.
+        anything, the placeholder a provider sets in ``get_stream_details``
+        stands in — for vban_receiver that is the only metadata there is, and a
+        later placeholder replaces an earlier one so it still follows a reconnect
+        that changed what it describes.
 
         :param streamdetails: The stream details resolved for this source.
         """
@@ -131,7 +143,7 @@ class AudioSourceSession:
             self.stream_metadata_last_updated = time.time()
 
 
-class AudioSourceMixin(_PlayerControllerBase):
+class PlayerAudioSourcesMixin(_PlayerControllerBase):
     """
     Mixin class providing live audio source sessions for PlayerController.
 
@@ -140,6 +152,7 @@ class AudioSourceMixin(_PlayerControllerBase):
     - Committing a source's move between players once its stream is claimed
     - Resolving that source (and its owning plugin) for command proxying
     - Receiving the live metadata the owning plugin pushes about the source
+    - Showing what audio analysis recognised in the source while the plugin reports nothing
     - Selecting a source on a player, and handing a command on to the source playing on it
     """
 
@@ -167,28 +180,104 @@ class AudioSourceMixin(_PlayerControllerBase):
         """
         return any(session.active_source == source for session in self._source_sessions.values())
 
-    def get_player_audio_source(self, player_id: str) -> tuple[AudioSource, PluginProvider] | None:
+    def get_audio_source_providers(self) -> list[AudioSourceMixin]:
+        """Return the available providers that deliver AudioSources, of any provider type."""
+        return [
+            prov
+            for prov in self.mass.get_providers_supporting_feature(
+                ProviderFeature.AUDIO_SOURCE, priority=(ProviderType.PLUGIN, ProviderType.PLAYER)
+            )
+            if isinstance(prov, AudioSourceMixin)
+        ]
+
+    def get_player_audio_source(
+        self, player_id: str
+    ) -> tuple[AudioSource, AudioSourceMixin] | None:
         """
-        Return the AudioSource playing on the given player and its owning PluginProvider.
+        Return the AudioSource playing on the given player and its owning provider.
 
         Resolves the given player alone, so a group member playing its group's
         source has to be asked for by the group's id.
 
         Returns None when no source is playing on the player, or when the owning
-        plugin provider is no longer available.
+        provider is no longer available.
 
         :param player_id: The player whose source to resolve.
         """
         if (session := self._source_sessions.get(player_id)) is None:
             return None
         provider = self.mass.get_provider(session.provider_instance_id)
-        if not isinstance(provider, PluginProvider):
+        if not isinstance(provider, AudioSourceMixin):
             return None
         # a provider can drop the feature at runtime (reload, config change), which
         # would leave the control hooks raising NotImplementedError
         if ProviderFeature.AUDIO_SOURCE not in provider.supported_features:
             return None
         return session.source, provider
+
+    def get_audio_source_owner(self, source: AudioSource | PlayerSource) -> Player | None:
+        """
+        Return the player a source belongs to, None when it names none.
+
+        :param source: A live audio source, or an input a player offers from another player.
+        """
+        if (owner_id := source.owner_player_id) is None:
+            return None
+        # a provider may name the player by one of its protocols
+        return self.get_player_or_protocol_player(owner_id)
+
+    def get_audio_source_shown_owner(
+        self, source: AudioSource | PlayerSource, player_id: str | None = None
+    ) -> Player | None:
+        """
+        Return the player a source is shown with on a player, or outside any player.
+
+        That is the player the source belongs to, except on that player itself and where
+        that player is only an input. A source that belongs to no player shows with none.
+
+        :param source: A live audio source, or an input a player offers from another player.
+        :param player_id: The player it is shown on, None for outside any player.
+        """
+        owner = self.get_audio_source_owner(source)
+        if owner is None or owner.player_id == player_id or owner.type == PlayerType.SOURCE:
+            return None
+        return owner
+
+    def get_audio_source_name(
+        self, source: AudioSource | PlayerSource, player_id: str | None = None
+    ) -> str:
+        """
+        Return the name of a source with the player it belongs to, as one string.
+
+        On the player the source belongs to it is the name of the source. Elsewhere the
+        name of that player follows in parentheses, unless the player is only an input.
+        A source that belongs to no player has its name alone. Where a second line can
+        show that player, use the source's own name and get_audio_source_shown_owner.
+
+        :param source: A live audio source, or an input a player offers from another player.
+        :param player_id: The player it is shown on, None for outside any player.
+        """
+        if (owner := self.get_audio_source_shown_owner(source, player_id)) is None:
+            return source.name
+        return f"{source.name} ({owner.name})"
+
+    def may_use_audio_source(self, source: AudioSource | PlayerSource) -> bool:
+        """
+        Return whether the calling user may use a source, by the player it belongs to.
+
+        A source of no player is always allowed. A user limited to some players may use the
+        source of one of those, or of the own client player, and never one whose player is
+        not a known player, such as a disabled one.
+
+        :param source: A live audio source, or an input a player offers from another player.
+        """
+        if source.owner_player_id is None:
+            return True
+        current_user = get_current_user()
+        if player_access_filter(current_user) is None:
+            return True
+        owner = self.get_audio_source_owner(source)
+        return owner is not None and has_player_access(current_user, owner.player_id, owner)
 
     def claim_audio_source_session(
         self,
@@ -232,6 +321,7 @@ class AudioSourceMixin(_PlayerControllerBase):
                         other_id, other.playback_session_id
                     )
                     del self._source_sessions[other_id]
+                    self._drop_fake_pause(other_id)
                     self.trigger_player_update(other_id)
         session.stream_session_id = stream_session_id
         return True
@@ -279,6 +369,57 @@ class AudioSourceMixin(_PlayerControllerBase):
         session.stream_metadata_last_updated = time.time()
         session.stream_metadata_reported = True
         self.trigger_player_update(player_id)
+
+    def show_analysis_metadata(
+        self,
+        session: AudioSourceSession,
+        playback_session_id: str,
+        stream_session_id: str | None,
+        stream_metadata: StreamMetadata,
+    ) -> bool:
+        """
+        Show what audio analysis recognised in the live source a session plays.
+
+        Returns whether it is shown: not once the source's plugin has reported metadata
+        itself, nor for a stream that no longer serves the session.
+
+        :param session: The session the analysed stream serves.
+        :param playback_session_id: The session's playback session id when the analysed
+            stream started.
+        :param stream_session_id: The session's stream token when the analysed stream started.
+        :param stream_metadata: What the analysis recognised.
+        """
+        if (
+            self._source_sessions.get(session.player_id) is not session
+            or session.playback_session_id != playback_session_id
+            or session.stream_session_id != stream_session_id
+            or session.stream_metadata_reported
+        ):
+            return False
+        session.stream_metadata = stream_metadata
+        session.stream_metadata_last_updated = time.time()
+        self.trigger_player_update(session.player_id)
+        return True
+
+    def withdraw_analysis_metadata(
+        self, session: AudioSourceSession, stream_metadata: StreamMetadata
+    ) -> None:
+        """
+        Withdraw metadata shown with show_analysis_metadata, if the session still shows it.
+
+        The session falls back to the metadata of its stream details.
+
+        :param session: The session the metadata was shown on.
+        :param stream_metadata: The metadata that was shown.
+        """
+        if session.stream_metadata is not stream_metadata:
+            return
+        session.stream_metadata = (
+            session.streamdetails.stream_metadata if session.streamdetails else None
+        )
+        session.stream_metadata_last_updated = time.time()
+        if self._source_sessions.get(session.player_id) is session:
+            self.trigger_player_update(session.player_id)
 
     def refresh_source(self, player_id: str, source: AudioSource) -> None:
         """
@@ -355,19 +496,26 @@ class AudioSourceMixin(_PlayerControllerBase):
         """
         Handle SELECT SOURCE command on given player.
 
-        - player_id: player_id of the player to handle the command.
-        - source: The ID of the source that needs to be activated/selected.
+        :param player_id: player_id of the player to handle the command.
+        :param source: The ID of the source that needs to be activated/selected.
         """
         if source is None:
             source = player_id  # default to MA queue source
         player = self.get_player(player_id, True)
         assert player is not None  # for type checking
+        # an input of another player, such as the line-in of another speaker, belongs to that
+        # player: refused before anything happens to the player
+        entry = next((x for x in player.source_list if x.id == source), None)
+        if entry is not None and not self.may_use_audio_source(entry):
+            source_name = self.get_audio_source_name(entry, player.player_id)
+            msg = f"No access to the player that {source_name} belongs to"
+            raise InsufficientPermissions(msg)
         is_queue = self.mass.player_queues.get(self.resolve_player_id(source)) is not None
         if not is_queue:
             # a source that plays takes the place of a step (next, previous) that has not
             # played yet within the queue the player plays
             self.mass.player_queues._drop_pending_step(player.active_source or player_id)
-        # no lock while a device comes online: a switched-off player is powered on first,
+        # no lock while a player starts up: a switched-off player is powered on first,
         # and so are the switched-off members of a group player for a source that plays.
         # A queue that is selected only becomes the source: that starts nothing
         if player.offline_by_power_control:
@@ -465,15 +613,58 @@ class AudioSourceMixin(_PlayerControllerBase):
                             player_id,
                         )
 
+    @handle_player_command(switched_off=SwitchedOffAction.CANCEL_POWER_ON, to_playback_owner=True)
+    async def pause_audio_source(
+        self, player_id: str, source_id: str, provider_instance_id: str
+    ) -> None:
+        """
+        Silence a player whose live source paused, and show the player as paused.
+
+        Call this from a plugin when its source pauses upstream and delivers no more audio. The
+        source keeps the player: the plugin plays on by selecting it again. A player that stays
+        paused for the pause timeout goes idle, and can still be played on after that. A player
+        that does not play is only stopped.
+
+        Ignored unless the source playing on the player is owned by ``provider_instance_id``
+        with ``item_id == source_id``.
+
+        :param player_id: The player the source plays on.
+        :param source_id: The AudioSource.item_id that paused.
+        :param provider_instance_id: The provider instance id that owns the source.
+        """
+        async with self._playback_owner_locks(player_id, hold_player=False):
+            player = self._get_player_with_redirect(player_id)
+            session = self._source_sessions.get(player.player_id)
+            if (
+                session is None
+                or session.source_id != source_id
+                or session.provider_instance_id != provider_instance_id
+            ):
+                self.logger.debug(
+                    "Ignoring pause of provider %s source %s: it does not play on player %s",
+                    provider_instance_id,
+                    source_id,
+                    player.player_id,
+                )
+                return
+            session.paused = True
+            if not player.fake_paused and (
+                player.playback_state == PlaybackState.IDLE or player.stop_called
+            ):
+                # stopped already (a source can pause because of that) or not started yet
+                await self._handle_cmd_stop(player.player_id)
+                return
+            await self._handle_fake_pause(player.player_id)
+
     async def release_provider_sources(self, provider_instance_id: str) -> None:
         """
-        Give up the sources a plugin owns on every player playing one.
+        Give up the sources a provider owns on every player playing one.
 
-        Call this when the plugin goes away: a session outliving its provider leaves
+        Call this when the provider goes away: a session outliving its provider leaves
         the player naming a source that can no longer be streamed nor handed back,
         with its own queue held inactive behind it.
 
-        :param provider_instance_id: Instance id of the plugin that is going away.
+        :param provider_instance_id: Instance id of the provider that is going away.
         """
         sessions = [
             (player_id, session.source_id, session.playback_session_id)
@@ -514,7 +705,7 @@ class AudioSourceMixin(_PlayerControllerBase):
 
         :param player_id: The player the source plays on.
         :param source: The AudioSource that was selected.
-        :param provider_instance_id: Instance id of the plugin exposing it.
+        :param provider_instance_id: Instance id of the provider exposing it.
         """
         session = self._source_sessions.get(player_id)
         if (
@@ -530,6 +721,7 @@ class AudioSourceMixin(_PlayerControllerBase):
             session.source = source
             session.playback_session_id = uuid4().hex
             session.stream_session_id = None
+            session.paused = False
             return session
         if session is not None:
             self.mass.streams.audio_processing.clear_source(player_id, session.playback_session_id)
@@ -556,13 +748,15 @@ class AudioSourceMixin(_PlayerControllerBase):
             self.mass.streams.audio_processing.clear_source(player_id, session.playback_session_id)
         return self._source_sessions.pop(player_id, None)
 
-    def _get_active_audio_source(self, player: Player) -> tuple[AudioSource, PluginProvider] | None:
+    def _get_active_audio_source(
+        self, player: Player
+    ) -> tuple[AudioSource, AudioSourceMixin] | None:
         """
-        Return the live AudioSource a player is playing, and its owning PluginProvider.
+        Return the live AudioSource a player is playing, and its owning provider.
 
         A player hearing its group's or sync leader's audio is playing that player's
         source, so the owner is resolved the same way its active queue is. Returns
-        None when no source is playing on it, or when the owning plugin is gone.
+        None when no source is playing on it, or when the owning provider is gone.
 
         :param player: The player whose source to resolve.
         """
@@ -628,7 +822,7 @@ class AudioSourceMixin(_PlayerControllerBase):
         if (session := self.get_audio_source_session(player.player_id)) is None:
             return
         provider = self.mass.get_provider(session.provider_instance_id)
-        if not isinstance(provider, PluginProvider):
+        if not isinstance(provider, AudioSourceMixin):
             return
         await provider.on_volume_change(session.source_id, volume_level)
 
@@ -647,7 +841,12 @@ class AudioSourceMixin(_PlayerControllerBase):
         # a queue can be named by a legacy id of its player
         if source_id is not None and self.resolve_player_id(source_id) != active_source_id:
             msg = f"The source this was meant for is no longer playing on {player.name}."
-            raise PlayerCommandFailed(msg)
+            raise PlayerCommandFailed(
+                msg,
+                translation_key="source_no_longer_playing",
+                translation_owner=self.translation_owner,
+                translation_args=[player.name],
+            )
         return active_source_id
 
     async def _forward_to_external_source(
@@ -686,22 +885,30 @@ class AudioSourceMixin(_PlayerControllerBase):
             SourceControl.NEXT: audio_source.can_next_previous,
             SourceControl.PREVIOUS: audio_source.can_next_previous,
         }.get(action, True)
+        source_name = self.get_audio_source_name(audio_source, player.player_id)
         if not supported:
             msg = (
-                f"The active source ({audio_source.name}) on player "
+                f"The active source ({source_name}) on player "
                 f"{player.name} does not support this action"
             )
-            raise PlayerCommandFailed(msg)
+            raise PlayerCommandFailed(
+                msg,
+                translation_key="source_control_unsupported",
+                translation_owner=self.translation_owner,
+                translation_args=[player.name],
+            )
         try:
             await provider.on_source_control(audio_source.item_id, action, value)
         except NotImplementedError as err:
             # a source with no control surface at all (vban_receiver) reaches the base
             # implementation; a caller deserves a refusal rather than a server error
-            msg = (
-                f"The active source ({audio_source.name}) on player "
-                f"{player.name} can not be controlled"
-            )
-            raise PlayerCommandFailed(msg) from err
+            msg = f"The active source ({source_name}) on player {player.name} can not be controlled"
+            raise PlayerCommandFailed(
+                msg,
+                translation_key="source_control_unsupported",
+                translation_owner=self.translation_owner,
+                translation_args=[player.name],
+            ) from err
         return True
 
     async def _release_audio_source(self, player_id: str) -> None:
@@ -716,9 +923,10 @@ class AudioSourceMixin(_PlayerControllerBase):
         """
         if (session := self._end_audio_source_session(player_id)) is None:
             return
+        self._drop_fake_pause(player_id)
         self.trigger_player_update(player_id)
         provider = self.mass.get_provider(session.provider_instance_id)
-        if not isinstance(provider, PluginProvider):
+        if not isinstance(provider, AudioSourceMixin):
             return
         try:
             await provider.on_source_released(session.source_id, player_id)
@@ -730,6 +938,15 @@ class AudioSourceMixin(_PlayerControllerBase):
                 player_id,
                 exc_info=True,
             )
+
+    def _drop_fake_pause(self, player_id: str) -> None:
+        """
+        Stop showing a player as paused on a source it no longer has.
+
+        :param player_id: The player that lost its source.
+        """
+        if player := self.get_player(player_id):
+            player.set_fake_paused(False)
 
     async def _release_unclaimed_audio_source(
         self, player_id: str, session: AudioSourceSession, playback_session_id: str
@@ -767,35 +984,36 @@ class AudioSourceMixin(_PlayerControllerBase):
 
     async def _resolve_audio_source_uri(
         self, source: str
-    ) -> tuple[AudioSource, PluginProvider] | None:
+    ) -> tuple[AudioSource, AudioSourceMixin] | None:
         """
         Resolve a source string to a live AudioSource, if that is what it names.
 
         :param source: The source string a select names.
-        :return: The source and its owning plugin, or None when the string names
+        :return: The source and its owning provider, or None when the string names
             something else (a queue, a player-native source).
         """
         if "://" not in source:
             return None
         try:
-            item = await self.mass.music.get_item_by_uri(source)
+            media_type, provider_instance_id_or_domain, item_id = await parse_uri(source)
+            if media_type != MediaType.AUDIO_SOURCE:
+                return None
+            item = await self.mass.music.get_audio_source(item_id, provider_instance_id_or_domain)
         except MusicAssistantError as err:
             # not resolvable as media, so it is something else (a queue id, a
             # player-native source) — logged because a provider being unavailable
             # or unauthenticated also lands here
             self.logger.debug("Could not resolve %s as an audio source: %s", source, err)
             return None
-        if not isinstance(item, AudioSource):
-            return None
         provider = self.mass.get_provider(item.provider)
-        if not isinstance(provider, PluginProvider):
+        if not isinstance(provider, AudioSourceMixin):
             return None
         if ProviderFeature.AUDIO_SOURCE not in provider.supported_features:
             return None
         return item, provider
 
     async def _start_audio_source(
-        self, player: Player, audio_source: AudioSource, provider: PluginProvider
+        self, player: Player, audio_source: AudioSource, provider: AudioSourceMixin
     ) -> None:
         """
         Start a live external source on a player.
@@ -805,7 +1023,7 @@ class AudioSourceMixin(_PlayerControllerBase):
 
         :param player: The player to play the source on.
         :param audio_source: The source that was selected.
-        :param provider: The plugin exposing that source.
+        :param provider: The provider exposing that source.
         """
         # a player outputs one source at a time, so another one already on it has to be
         # handed back first: replacing the session silently would leave its plugin
@@ -818,6 +1036,7 @@ class AudioSourceMixin(_PlayerControllerBase):
         session = self._start_audio_source_session(
             player.player_id, audio_source, provider.instance_id
         )
+        shown_owner = self.get_audio_source_shown_owner(audio_source, player.player_id)
         try:
             await self._handle_play_media(
                 player.player_id,
@@ -825,6 +1044,7 @@ class AudioSourceMixin(_PlayerControllerBase):
                     uri=audio_source.uri or audio_source.item_id,
                     media_type=MediaType.AUDIO_SOURCE,
                     title=audio_source.name,
+                    artist=shown_owner.name if shown_owner else None,
                     # the session's owner, which its stream url is keyed on
                     source_id=player.player_id,
                     queue_session_id=session.playback_session_id,
@@ -864,7 +1084,15 @@ class AudioSourceMixin(_PlayerControllerBase):
         # check if player is already playing and source is different
         # in that case we need to stop the player first
         prev_source = player.active_source
-        if prev_source and source != prev_source:
+        # but a group hands a source of a member to that member, which stops itself: a stop of
+        # the group could end the group
+        own_protocol = player.own_protocol
+        handed_over = (
+            own_protocol is not None
+            and own_protocol.role == ProtocolRole.VIRTUAL
+            and any(x.id == source for x in own_protocol.source_list)
+        )
+        if prev_source and source != prev_source and not handed_over:
             with suppress(PlayerCommandFailed, RuntimeError):
                 # just try to stop (regardless of state) and let it settle, so the
                 # new source does not race the teardown. A player that already
@@ -888,16 +1116,11 @@ class AudioSourceMixin(_PlayerControllerBase):
         if self.mass.player_queues.get(source):
             player.set_active_mass_source(source)
             return
-        # Legacy compatibility: the old plugin-source API used the
-        # plugin's instance_id directly as the source string. The refactor
-        # moved plugin sources to first-class AudioSource MediaItems played
-        # via player_queues.play_media. Translate a legacy plugin-instance-id
-        # source into the new flow so old frontends, third-party scripts,
-        # and HA automations keep working — but only when the provider
-        # exposes EXACTLY ONE AudioSource (it was always a 1:1 mapping under
-        # the old API; multi-source providers have to use the explicit URI).
+        # A plugin's instance_id as the source plays its only AudioSource via
+        # player_queues.play_media, for clients, scripts and HA automations that
+        # name the plugin; a plugin with several AudioSources needs the source URI.
         if (legacy_prov := self.mass.get_provider(source)) and isinstance(
-            legacy_prov, PluginProvider
+            legacy_prov, AudioSourceMixin
         ):
             if ProviderFeature.AUDIO_SOURCE not in legacy_prov.supported_features:
                 raise PlayerCommandFailed(f"Provider {source} does not expose AudioSources")
@@ -918,11 +1141,19 @@ class AudioSourceMixin(_PlayerControllerBase):
         # basic check if player supports source selection
         if PlayerFeature.SELECT_SOURCE not in player.supported_features:
             raise UnsupportedFeaturedException(
-                f"Player {player.name} does not support source selection"
+                f"Player {player.name} does not support source selection",
+                translation_key="player_no_sources",
+                translation_owner=self.translation_owner,
+                translation_args=[player.name],
             )
         # basic check if source is valid for player
         if not any(x for x in player.source_list if x.id == source):
-            raise PlayerCommandFailed(f"{source} is an invalid source for player {player.name}")
+            raise PlayerCommandFailed(
+                f"{source} is an invalid source for player {player.name}",
+                translation_key="source_not_found",
+                translation_owner=self.translation_owner,
+                translation_args=[player.name, source],
+            )
         # the selected source plays, not the queue that auto play would resume
         await self._power_on_for_playback(player, skip_auto_play=True)
         # forward to player

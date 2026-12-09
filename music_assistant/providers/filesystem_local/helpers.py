@@ -18,6 +18,7 @@ from music_assistant.helpers.compare import compare_strings
 from music_assistant.helpers.external_ids import is_valid_isrc
 from music_assistant.helpers.json import make_utf8_safe
 from music_assistant.helpers.security import is_safe_path, real_path_of_fd
+from music_assistant.helpers.util import has_disc_marker
 
 from .constants import IMAGE_EXTENSIONS, METADATA_IMAGE_STEMS, NFO_FILENAMES
 
@@ -396,6 +397,10 @@ _DATE_PREFIX_RE = re.compile(
 )
 
 
+# a trailing year marker: " (1994)", " [1994]" or " - 1994"
+_YEAR_SUFFIX_RE = re.compile(r"(?:\s*[(\[]\d{4}[)\]]|\s+-\s+\d{4})$")
+
+
 def _strip_date_prefix(name: str) -> str:
     """Strip one recognized leading release-date/year marker from a folder name, if present."""
     return _DATE_PREFIX_RE.sub("", name, count=1)
@@ -453,6 +458,7 @@ def get_album_dir(
     album_sort: str | None = None,
     *,
     exact_only: bool = False,
+    album_artists: Iterable[str] = (),
 ) -> str | None:
     """
     Return the album (or parent) directory of a track, or None when no folder matches.
@@ -464,6 +470,8 @@ def get_album_dir(
         Ignored when `exact_only` is set: a sort-name alias is itself a relaxed heuristic.
     :param exact_only: Only accept an exact (normalized) match of the plain name, skipping
         every relaxed layout/alias/date-prefix heuristic below.
+    :param album_artists: The album's artist names; a parent folder named after one of them
+        is not taken for a self-titled album whose own folder carries extras such as a year.
     """
     # the plain name's own bounded search (nearer level first) completes in full before the
     # sort-name alias is ever tried, so an alias match at track_dir can never outrank an exact
@@ -471,6 +479,7 @@ def get_album_dir(
     candidate_names = (
         (album_name,) if exact_only else (name for name in (album_name, album_sort) if name)
     )
+    track_dirname = Path(track_dir).name
     for candidate_name in candidate_names:
         parentdir = track_dir
         # account for disc sublevel by ignoring 1 level if needed
@@ -481,10 +490,35 @@ def get_album_dir(
                 if exact_only
                 else _dir_matches_album(dirname, candidate_name)
             )
-            if matches:
+            # a parent named after the album artist, above a folder that already names the
+            # album (with extras such as a year), is the artist folder of a self-titled album
+            if matches and not (
+                parentdir != track_dir
+                and any(compare_strings(artist, dirname, True) for artist in album_artists)
+                and not has_disc_marker(track_dirname)
+                and _dir_matches_album(track_dirname, candidate_name)
+            ):
                 return parentdir
             parentdir = os.path.dirname(parentdir)
     return None
+
+
+def album_from_folder_name(dirname: str) -> tuple[str, str | None]:
+    """
+    Return the album name and the artist name, if any, a folder name gives.
+
+    Reads the folder names `get_album_dir` matches to an album: a year in front or behind
+    ("1978 - Jazz", "Jazz (1978)") is left out, and "Artist - Album" gives the artist as well.
+
+    :param dirname: The name of the folder.
+    """
+    name = _YEAR_SUFFIX_RE.sub("", _strip_date_prefix(dirname.strip()))
+    artist: str | None = None
+    if " - " in name:
+        artist, name = (part.strip() for part in name.split(" - ", 1))
+    album = _YEAR_SUFFIX_RE.sub("", _strip_date_prefix(name)).strip()
+    # a folder named after a year alone keeps its whole name
+    return (album, artist or None) if album else (dirname.strip(), None)
 
 
 def get_relative_path(base_path: str, path: str) -> str:

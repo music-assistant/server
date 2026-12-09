@@ -405,6 +405,22 @@ async def test_player_of_follows_the_attachment(scenario: Scenario) -> None:
     assert scenario.player_of(speaker) is None
 
 
+async def test_a_detach_takes_the_detach_time_of_the_protocol(scenario: Scenario) -> None:
+    """A protocol with a detach time finishes its detach once the clock passed that time."""
+    sonos = await scenario.add_provider("sonos")
+    speaker = sonos.protocol("RINCON_KITCHEN", "Kitchen", identifiers=KITCHEN)
+    await scenario.register(speaker)
+    speaker.detach_time = 3
+
+    detach = await scenario.command(scenario.mass.players.unregister(speaker.protocol_id))
+    await scenario.advance(2)
+
+    assert not detach.done()
+    await scenario.advance(1)
+    assert detach.done()
+    await detach
+
+
 async def test_player_configs_lists_the_settings_page(scenario: Scenario) -> None:
     """player_configs() lists stored player configs, disabled ones included, protocol configs not."""
     sonos = await scenario.add_provider("sonos")
@@ -509,6 +525,24 @@ async def test_play_runs_the_queue_on_the_fake_protocol(scenario: Scenario) -> N
     assert queue.current_item is not None
     assert queue.current_item.uri == TEST_TRACK_URI
     await scenario.idle()
+
+
+async def test_play_lets_the_clock_run_until_a_group_reports_its_leader(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """play() returns once a sync group reports that it plays, a debounce after its leader."""
+    # without the palette update of the track, the group reports playing only after the debounce
+    monkeypatch.setattr(
+        scenario.mass.players, "_schedule_palette_fetch", lambda *_args, **_kwargs: None
+    )
+    _, speakers = await _speakers(scenario, "Kitchen", "Office")
+    group_id = await _group(scenario, "sync_group", *[_player_id(scenario, x) for x in speakers])
+    start = scenario.mass.loop.time()
+
+    await scenario.play(group_id)
+
+    assert scenario.mass.loop.time() > start
+    await _stop(scenario, group_id)
 
 
 @pytest.mark.parametrize("group_type", [None, "sync_group", "universal_group"])

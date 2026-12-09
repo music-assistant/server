@@ -33,7 +33,10 @@ from music_assistant.constants import (
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PROVIDER_MAPPINGS,
 )
-from music_assistant.controllers.music.constants import RESUME_POSITION_TOLERANCE_SECONDS
+from music_assistant.controllers.music.constants import (
+    MATCH_SEARCH_LIMIT,
+    RESUME_POSITION_TOLERANCE_SECONDS,
+)
 from music_assistant.controllers.music.helpers import ResumePoint, select_resume_point
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.compare import (
@@ -291,7 +294,8 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
                 "WHERE audiobooks.authors LIKE :search or audiobooks.narrators LIKE :search",
             ]
             extra_query_params["search"] = f"%{search}%"
-            return result + await self.get_library_items_by_query(
+            existing_uris = {item.uri for item in result}
+            author_matches = await self.get_library_items_by_query(
                 favorite=favorite,
                 search=None,
                 genre_ids=genre,
@@ -309,6 +313,8 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
                 reachable_via=reachable_via,
                 random_seed=random_seed,
             )
+            # prevent duplicates (when the author is also in the title)
+            return result + [x for x in author_matches if x.uri not in existing_uris]
         return result
 
     async def versions(
@@ -364,7 +370,9 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
         matches: list[ProviderMapping] = []
         author_name = db_audiobook.authors[0] if db_audiobook.authors else ""
         search_str = f"{author_name} - {db_audiobook.name}" if author_name else db_audiobook.name
-        search_result = await self.search(search_str, provider.instance_id)
+        search_result = await self.search(
+            search_str, provider.instance_id, limit=MATCH_SEARCH_LIMIT
+        )
         for search_result_item in search_result:
             if not search_result_item.available:
                 continue
@@ -774,6 +782,7 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
             item_id=db_row["item_id"],
             date_added=datetime.fromtimestamp(db_row["timestamp_added"], tz=UTC),
             provider_mappings=self._parse_sync_details_mappings(db_row),
+            images=self._parse_sync_details_images(db_row),
             artist_links=frozenset(
                 (int(artist_id), artist_type, inst, item_id)
                 for artist_id, artist_type, inst, item_id in json_loads(db_row["artist_links"])

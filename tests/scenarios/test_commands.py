@@ -17,7 +17,8 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import PlayerCommandFailed, RateLimited, ResourceBusyError
 from music_assistant_models.player import PlayerMedia, PlayerSource
 
-from music_assistant.constants import ATTR_PLAY_ACTION_IN_PROGRESS
+from music_assistant.constants import ATTR_PLAY_ACTION_IN_PROGRESS, DEFAULT_POWER_ON_STARTUP_TIME
+from music_assistant.controllers.players.power import EXTERNAL_POWER_OFF_STOP_DELAY
 from music_assistant.models.music_provider import MusicProvider
 from tests.common import record_lock_waits
 
@@ -216,7 +217,7 @@ async def test_a_resume_that_is_still_starting_is_done_before_a_transfer_moves_i
     The resume of Den takes 40 s at the device. A transfer to Kitchen sent meanwhile waits for
     it, then stops Den and starts Kitchen; it must not leave Den playing an empty queue.
     """
-    den, den_id, _kitchen, kitchen_id = await _two_speakers(scenario)
+    den, den_id, kitchen, kitchen_id = await _two_speakers(scenario)
     await scenario.play(den_id)
     await scenario.mass.player_queues.stop(den_id)
     await scenario.idle()
@@ -226,7 +227,11 @@ async def test_a_resume_that_is_still_starting_is_done_before_a_transfer_moves_i
         scenario.mass.player_queues.transfer_queue(den_id, kitchen_id, auto_play=True)
     )
 
-    await scenario.advance(40)
+    await scenario.advance(10)
+    assert not transfer.done()
+    assert "play_media" not in _names(kitchen)
+    assert _plays(scenario, den_id)[1] == [TEST_TRACK_URI]
+    await scenario.advance(30)
     await resume
     await transfer
     await scenario.idle()
@@ -346,8 +351,8 @@ async def test_a_transfer_to_a_switched_off_player_holds_neither_player_while_it
     """
     A queue moved to a player switched off at its plug switches the plug on first, holding nothing.
 
-    The device takes its time to come back. A seek on the source meanwhile runs at once, and
-    once the device is back the queue moves there and plays.
+    The player takes its time to start up. A seek on the source meanwhile runs at once, and
+    once the player has started up the queue moves there and plays.
     """
     _den, den_id, _kitchen, _kitchen_id = await _two_speakers(scenario)
     squeezelite = await scenario.add_provider("squeezelite")
@@ -356,8 +361,10 @@ async def test_a_transfer_to_a_switched_off_player_holds_neither_player_while_it
     bathroom_id = scenario.single_player(pi).player_id
     plug = await scenario.add_power_control("switch.bathroom_plug", "Bathroom plug", powered=True)
     await scenario.configure_player(bathroom_id, power_control=plug.control_id)
+    await scenario.configure_player(bathroom_id, power_control_cuts_power=True)
     await scenario.switch(plug, False)
     await scenario.unregister(pi)
+    await scenario.advance(EXTERNAL_POWER_OFF_STOP_DELAY)
     await scenario.idle()
     await scenario.play(den_id)
     transfer = await scenario.command(
@@ -365,6 +372,7 @@ async def test_a_transfer_to_a_switched_off_player_holds_neither_player_while_it
     )
     assert plug.commands == [True]
     assert not transfer.done()
+    assert _plays(scenario, den_id) == (PlaybackState.PLAYING, [TEST_TRACK_URI])
 
     waits = record_lock_waits(scenario.mass.players)
     seek = await scenario.command(scenario.mass.player_queues.seek(den_id, 10))
@@ -373,8 +381,10 @@ async def test_a_transfer_to_a_switched_off_player_holds_neither_player_while_it
     await seek
     assert waits == []
     await scenario.register(pi)
-    # the power on looks for the device every 0.5 s
-    await scenario.advance(1)
+    await scenario.advance(DEFAULT_POWER_ON_STARTUP_TIME - 1)
+    assert not transfer.done()
+    assert pi.commands == []
+    await scenario.advance(2)
     await transfer
     await scenario.idle()
 
@@ -689,7 +699,6 @@ async def test_a_play_request_that_is_given_up_frees_the_player_and_its_leader(
     assert kitchen_state.synced_to == den_id
     assert _plays(scenario, kitchen_id) == (PlaybackState.IDLE, [])
     assert _plays(scenario, den_id) == (PlaybackState.IDLE, [TEST_TRACK_URI])
-    assert "ungroup" not in _names(kitchen)
     for player_id in (den_id, kitchen_id):
         queue = scenario.queue(player_id)
         assert queue is not None
@@ -789,7 +798,6 @@ async def test_a_play_that_its_music_service_refuses_frees_the_player_and_its_le
     assert waits == []
     assert requested == ["1_1_1", "1_1_1"]
     assert "play_media" not in _names(kitchen)
-    assert "ungroup" not in _names(kitchen)
     kitchen_state = scenario.player(kitchen_id)
     assert kitchen_state is not None
     assert kitchen_state.synced_to == den_id

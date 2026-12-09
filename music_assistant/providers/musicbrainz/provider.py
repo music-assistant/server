@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
+from functools import partial
+from itertools import zip_longest
 from typing import TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import urlsplit
 
@@ -19,10 +22,18 @@ from music_assistant_models.enums import (
     MediaType,
 )
 from music_assistant_models.errors import InvalidDataError
-from music_assistant_models.media_items import MediaItemLink, MediaItemMetadata, UniqueList
+from music_assistant_models.media_items import (
+    Album,
+    Artist,
+    MediaItemLink,
+    MediaItemMetadata,
+    Track,
+    UniqueList,
+)
 from music_assistant_models.media_items.metadata import LifeSpan
 
 from music_assistant.constants import VARIOUS_ARTISTS_MBID, VARIOUS_ARTISTS_NAME
+from music_assistant.controllers.provider_proxy.aggregate import AggregateEvidence
 from music_assistant.helpers.compare import (
     compare_album_name,
     compare_strings,
@@ -38,7 +49,7 @@ from music_assistant.helpers.uri import canonical_mapping_url
 from music_assistant.helpers.util import parse_title_and_version
 from music_assistant.models.metadata_provider import MetadataProvider
 
-from .api_client import MusicBrainzAPIClient, url_relation_ids
+from .api_client import AggregateMissError, MusicBrainzAPIClient, url_relation_ids
 from .constants import (
     DISCOGRAPHY_MAX_PAGES,
     DISCOGRAPHY_PRIMARY_TYPES,
@@ -47,7 +58,9 @@ from .constants import (
     MAX_NAME_SEARCH_DETAIL_FETCHES,
     MAX_REF_ITEMS,
     MAX_REVERSE_URL_LOOKUPS,
+    MAX_TRACK_LIST_DETAIL_FETCHES,
     MIN_FIRST_RELEASE_CORRECTION_YEARS,
+    MUSICBRAINZ_WEB_URL,
     PRIMARY_TYPE_MAPPING,
     RECORDING_LENGTH_TOLERANCE_MS,
     RELEASE_BROWSE_MAX_PAGES,
@@ -69,22 +82,20 @@ from .models import (
     MusicBrainzRelease,
     MusicBrainzReleaseGroup,
     MusicBrainzTag,
+    MusicBrainzTrack,
     release_year,
 )
 from .recommendations import MusicBrainzRecommendationManager
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
 
     from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.media_items import (
-        Album,
-        Artist,
         BrowseFolder,
         ItemMapping,
         MediaItemType,
         RecommendationFolder,
-        Track,
     )
     from music_assistant_models.provider import ProviderManifest
 
@@ -100,6 +111,31 @@ class IdentifiedArtist(NamedTuple):
 
     artist: MusicBrainzArtist
     by_name: bool
+
+
+class TrackToMatch(NamedTuple):
+    """A track to find on a MusicBrainz release, with what is known of it."""
+
+    title: str
+    duration: float | None = None  # in seconds
+    disc_number: int | None = None
+    track_number: int | None = None
+
+
+class ReleaseTrack(NamedTuple):
+    """A track of a MusicBrainz release and the position of the medium it is on."""
+
+    track: MusicBrainzTrack
+    medium_position: int
+
+
+class ReleaseMatch(NamedTuple):
+    """The MusicBrainz release a set of tracks makes up and the release track each one is."""
+
+    release: MusicBrainzRelease
+    tracks: tuple[ReleaseTrack, ...]  # in the order of the given tracks
+    # whether no other edition of the release group may fit the tracks as well
+    edition_certain: bool
 
 
 async def setup(
@@ -186,15 +222,30 @@ class MusicbrainzProvider(MetadataProvider):
         :return: The artist with aliases, tags, genres and URL relations, and whether only
             its name identified it, or None if not found.
         """
-        if not (found := await self._find_artist_mbid(artist, ref_albums, ref_tracks)):
-            return None
-        mbid, by_name = found
-        with suppress(InvalidDataError):
-            return IdentifiedArtist(await self.get_artist_details(mbid), by_name)
+        async with self.aggregate_answer(MediaType.ARTIST, self.aggregate_evidence(artist)):
+            if not (found := await self._find_artist_mbid(artist, ref_albums, ref_tracks)):
+                return None
+            mbid, by_name, url = found
+            with suppress(InvalidDataError):
+                details = await self.get_artist_details(mbid)
+                if url and not _artist_names_match(details, artist.name):
+                    # the id is still used, as a name differs for many legitimate reasons, but
+                    # a streaming link MusicBrainz relates to the wrong artist looks just like this
+                    self.logger.info(
+                        "MusicBrainz relates %s to the artist '%s' (%s/artist/%s), whose name "
+                        "differs from '%s'. The link may be wrong. If so, correct it on "
+                        "MusicBrainz, then refresh the artist.",
+                        url,
+                        details.name,
+                        MUSICBRAINZ_WEB_URL,
+                        details.id,
+                        artist.name,
+                    )
+                return IdentifiedArtist(details, by_name)
         return None
 
     async def resolve_release(
-        self, album: Album, library_track_count: int | None = None
+        self, album: Album, library_track_count: int | None = None, *, aggregate_only: bool = False
     ) -> MusicBrainzRelease | None:
         """
         Identify the exact MusicBrainz release (edition) of an album.
@@ -210,26 +261,100 @@ class MusicbrainzProvider(MetadataProvider):
         :param library_track_count: Number of tracks the album has in the library, to tell
             the editions of a release group apart. Without it an album is never searched
             by name.
+        :param aggregate_only: Only read the provider proxy's aggregate and MA's own cache,
+            never MusicBrainz itself; a lookup that needs more, or the provider proxy being
+            switched off, yields None.
         :return: The release with tracklist, labels and URL relations, or None if no single
             release could be identified.
         """
-        if mbid := album.get_external_id(ExternalID.MB_ALBUM):
-            with suppress(InvalidDataError):
-                return await self.get_release_details(mbid)
-        for url in self._reverse_lookup_urls(album):
-            if mbid := await self.get_mbid_by_url(url, MediaType.ALBUM):
-                with suppress(InvalidDataError):
-                    return await self.get_release_details(mbid)
-        for barcode in _external_ids(album, ExternalID.BARCODE, is_valid_barcode)[:MAX_REF_ITEMS]:
-            if release := await self._release_by_barcode(barcode, album):
-                return release
-        if release_group_id := album.get_external_id(ExternalID.MB_RELEASEGROUP):
-            return await self._release_by_release_group(release_group_id, library_track_count)
-        if library_track_count:
-            return await self._release_by_name(album, library_track_count)
-        return None
+        if aggregate_only and not self.mass.provider_proxy.active:
+            return None
+        try:
+            async with self.aggregate_answer(
+                MediaType.ALBUM, self.aggregate_evidence(album), aggregate_only=aggregate_only
+            ):
+                return await self._identify_release(album, library_track_count)
+        except AggregateMissError:
+            return None
 
-    async def resolve_recording(self, track: Track) -> MusicBrainzRecording | None:
+    async def resolve_release_by_tracks(
+        self, album_name: str, artist_name: str | None, tracks: Sequence[TrackToMatch]
+    ) -> ReleaseMatch | None:
+        """
+        Identify the MusicBrainz release that is exactly the given tracks.
+
+        The album is searched by name, artist and track count. A release is only taken when
+        its whole track list pairs with the tracks: titles, and the disc numbers, track
+        numbers and lengths the tracks carry. When fitting releases belong to several
+        release groups, or more release groups go by the name than can be checked, none is
+        taken. Costs one search and a few release lookups at most.
+
+        None means MusicBrainz has no match. When MusicBrainz cannot be asked (offline, rate
+        limited, retries exhausted) the error of the request is raised instead.
+
+        :param album_name: Name of the album the tracks are presumed to be.
+        :param artist_name: Name of the album's primary artist, if known.
+        :param tracks: Every track of the album.
+        :return: The release, the release track each given track is and whether the edition
+            is certain, or None if no single release group is these tracks.
+        """
+        if not album_name or not tracks:
+            return None
+        search_album = re.sub(LUCENE_SPECIAL, r"\\\1", album_name)
+        query = f'release:"{search_album}" AND tracks:{len(tracks)}'
+        if artist_name:
+            search_artist = re.sub(LUCENE_SPECIAL, r"\\\1", artist_name)
+            query += f' AND artist:"{search_artist}"'
+        hits = await self._release_search_hits(query, album_name, artist_name, len(tracks))
+        editions_by_group: dict[str, list[MusicBrainzBarcodeRelease]] = {}
+        for hit in sorted(hits, key=_edition_rank):
+            editions_by_group.setdefault(hit.release_group.id, []).append(hit)
+        # an album by the name that is never checked may be the one the tracks are
+        if not editions_by_group or len(editions_by_group) > MAX_TRACK_LIST_DETAIL_FETCHES:
+            return None
+        # the likeliest edition of every release group first, then their further editions
+        to_check = [
+            edition
+            for editions in zip_longest(*editions_by_group.values())
+            for edition in editions
+            if edition is not None
+        ][:MAX_TRACK_LIST_DETAIL_FETCHES]
+        checked_ids = {edition.id for edition in to_check}
+        # the edition of an album is only certain when each of its editions is compared
+        fully_checked = {
+            group_id
+            for group_id, editions in editions_by_group.items()
+            if all(edition.id in checked_ids for edition in editions)
+        }
+        matched_group: str | None = None
+        fitting: list[tuple[MusicBrainzRelease, list[ReleaseTrack]]] = []
+        for edition in to_check:
+            group_id = edition.release_group.id
+            if group_id == matched_group and group_id not in fully_checked:
+                # the album is found and its edition stays uncertain: nothing left to learn
+                continue
+            try:
+                release = await self.get_release_details(edition.id)
+            except InvalidDataError:
+                # an edition that cannot be read may be the tracks as well
+                return None
+            if (paired := await asyncio.to_thread(pair_release_tracks, release, tracks)) is None:
+                continue
+            if matched_group not in (None, group_id):
+                # releases of two albums by the name fit, so the tracks identify neither
+                return None
+            matched_group = group_id
+            fitting.append((release, paired))
+        if not fitting:
+            return None
+        release, paired = fitting[0]
+        return ReleaseMatch(
+            release, tuple(paired), len(fitting) == 1 and matched_group in fully_checked
+        )
+
+    async def resolve_recording(
+        self, track: Track, *, aggregate_only: bool = False
+    ) -> MusicBrainzRecording | None:
         """
         Identify the MusicBrainz recording of a track.
 
@@ -237,27 +362,102 @@ class MusicbrainzProvider(MetadataProvider):
         service links, its ISRCs and finally a name search are tried, in that order.
 
         :param track: The track to identify.
+        :param aggregate_only: Only read the provider proxy's aggregate and MA's own cache,
+            never MusicBrainz itself; a lookup that needs more, or the provider proxy being
+            switched off, yields None.
         :return: The recording with ISRCs, artist credits, genres and URL relations, or
             None if not found.
         """
-        if mbid := track.mbid:
-            with suppress(InvalidDataError):
-                return await self.get_recording_details(mbid)
-        for url in self._reverse_lookup_urls(track):
-            if mbid := await self.get_mbid_by_url(url, MediaType.TRACK):
-                with suppress(InvalidDataError):
-                    return await self.get_recording_details(mbid)
-        for isrc in _external_ids(track, ExternalID.ISRC, is_valid_isrc)[:MAX_REF_ITEMS]:
-            if recording := await self._recording_by_isrc(isrc, track):
-                return recording
-        if track.album and track.artists:
-            result = await self.search(
-                track.artists[0].name, track.album.name, track.name, track.version
+        if aggregate_only and not self.mass.provider_proxy.active:
+            return None
+        try:
+            async with self.aggregate_answer(
+                MediaType.TRACK, self.aggregate_evidence(track), aggregate_only=aggregate_only
+            ):
+                return await self._identify_recording(track)
+        except AggregateMissError:
+            return None
+
+    def aggregate_evidence(self, item: Artist | Album | Track) -> AggregateEvidence:
+        """
+        Return the identifiers MA's own lookup of an item uses, in its order.
+
+        :param item: The artist, album or track to look up.
+        """
+        if isinstance(item, Artist):
+            if mbid := item.mbid or (
+                VARIOUS_ARTISTS_MBID if compare_strings(item.name, VARIOUS_ARTISTS_NAME) else None
+            ):
+                return AggregateEvidence(mbid=mbid)
+            return AggregateEvidence(urls=tuple(self._reverse_lookup_urls(item)))
+        if isinstance(item, Album):
+            barcodes = _external_ids(item, ExternalID.BARCODE, is_valid_barcode)[:MAX_REF_ITEMS]
+            return AggregateEvidence(
+                mbid=item.get_external_id(ExternalID.MB_ALBUM),
+                release_group=item.get_external_id(ExternalID.MB_RELEASEGROUP),
+                urls=tuple(self._reverse_lookup_urls(item)),
+                barcodes=tuple(_barcode_as_searched(barcode) for barcode in barcodes),
             )
-            if result:
-                with suppress(InvalidDataError):
-                    return await self.get_recording_details(result[2].id)
-        return None
+        isrcs = _external_ids(item, ExternalID.ISRC, is_valid_isrc)[:MAX_REF_ITEMS]
+        return AggregateEvidence(
+            mbid=item.mbid,
+            urls=tuple(self._reverse_lookup_urls(item)),
+            isrcs=tuple(normalize_external_id(ExternalID.ISRC, isrc) for isrc in isrcs),
+        )
+
+    @asynccontextmanager
+    async def aggregate_answer(
+        self, kind: MediaType, evidence: AggregateEvidence, *, aggregate_only: bool = False
+    ) -> AsyncGenerator[None]:
+        """
+        Answer the MusicBrainz requests within the block from the provider proxy's aggregate.
+
+        The aggregate is asked for once, on the first lookup of the item's evidence or of its
+        own MusicBrainz id that MA's own cache does not answer, and is shared by a block within
+        it for the same item. While the provider proxy is switched off, requests go to
+        MusicBrainz as usual.
+
+        :param kind: ARTIST, ALBUM or TRACK.
+        :param evidence: The item's identifiers, see :meth:`aggregate_evidence`.
+        :param aggregate_only: Raise AggregateMissError for a request neither the aggregate
+            nor MA's own cache answers, instead of asking MusicBrainz.
+        """
+        if not self.mass.provider_proxy.active:
+            if aggregate_only:
+                async with self._api_client.aggregate_only():
+                    yield
+            else:
+                yield
+            return
+        async with self._api_client.aggregate_scope(
+            kind, evidence, self._linked_service_domains(), aggregate_only
+        ):
+            yield
+
+    async def digital_edition(
+        self, release: MusicBrainzRelease, library_track_count: int
+    ) -> MusicBrainzBarcodeRelease | None:
+        """
+        Return the single official digital edition of a release's group with a track count.
+
+        MusicBrainz itself is never asked: the group's releases are read from the provider
+        proxy's aggregate or MA's own cache only, so this yields None while the provider proxy
+        is switched off.
+
+        :param release: The release, with its release group.
+        :param library_track_count: Number of tracks the album has in the library.
+        :return: The edition with its URL relations, or None when the group has no single
+            such edition or its releases are not at hand.
+        """
+        if not self.mass.provider_proxy.active or not release.release_group:
+            return None
+        try:
+            async with self._api_client.aggregate_only():
+                releases = await self.browse_releases_by_release_group(release.release_group.id)
+        except AggregateMissError:
+            return None
+        editions = _official_digital_editions(releases, library_track_count)
+        return editions[0] if len(editions) == 1 else None
 
     @staticmethod
     def album_type_from_release_group(release_group: MusicBrainzReleaseGroup) -> AlbumType:
@@ -289,13 +489,17 @@ class MusicbrainzProvider(MetadataProvider):
         searchtracks.append(trackname)
         # the version is sometimes appended to the title and sometimes stored
         # in disambiguation, so we try both
+        results_by_title: dict[str, Any] = {}
         for strict in (True, False):
             for searchtrack in searchtracks:
-                searchstr = re.sub(LUCENE_SPECIAL, r"\\\1", searchtrack)
-                result = await self._api_client.get_data(
-                    "recording",
-                    query=f'"{searchstr}" AND artist:"{searchartist}" AND release:"{searchalbum}"',
-                )
+                # the loose pass compares what the strict pass fetched
+                if searchtrack not in results_by_title:
+                    searchstr = re.sub(LUCENE_SPECIAL, r"\\\1", searchtrack)
+                    query = f'"{searchstr}" AND artist:"{searchartist}" AND release:"{searchalbum}"'
+                    results_by_title[searchtrack] = await self._api_client.get_data(
+                        "recording", query=query
+                    )
+                result = results_by_title[searchtrack]
                 if not result or "recordings" not in result:
                     continue
                 for item in result["recordings"]:
@@ -500,7 +704,7 @@ class MusicbrainzProvider(MetadataProvider):
                 result["id"] = album_id
             try:
                 return MusicBrainzRelease.from_raw(result)
-            except MissingField as err:
+            except (MissingField, InvalidFieldValue) as err:
                 raise InvalidDataError from err
         msg = "Invalid MusicBrainz Album ID provided"
         raise InvalidDataError(msg)
@@ -1004,22 +1208,22 @@ class MusicbrainzProvider(MetadataProvider):
 
     async def _find_artist_mbid(
         self, artist: Artist, ref_albums: Sequence[Album], ref_tracks: Sequence[Track]
-    ) -> tuple[str, bool] | None:
-        """Find the MusicBrainz id of an artist and whether only its name found it."""
+    ) -> tuple[str, bool, str | None] | None:
+        """Find an artist's MusicBrainz id, whether only its name found it and the link used."""
         if artist.mbid:
-            return artist.mbid, False
+            return artist.mbid, False, None
         if compare_strings(artist.name, VARIOUS_ARTISTS_NAME):
-            return VARIOUS_ARTISTS_MBID, True
+            return VARIOUS_ARTISTS_MBID, True, None
         for url in self._reverse_lookup_urls(artist):
             if mbid := await self.get_mbid_by_url(url, MediaType.ARTIST):
-                return mbid, False
+                return mbid, False, url
         # the artist credits of reference items MusicBrainz knows by id
         for ref_album in _first(ref_albums, _has_mb_release_id):
             if mb_artist := await self.get_artist_details_by_album(artist.name, ref_album):
-                return mb_artist.id, False
+                return mb_artist.id, False, None
         for ref_track in _first(ref_tracks, lambda track: bool(track.mbid)):
             if mb_artist := await self.get_artist_details_by_track(artist.name, ref_track):
-                return mb_artist.id, False
+                return mb_artist.id, False, None
         # the artist credits of reference items MusicBrainz knows by barcode or ISRC
         for ref_album in _first(ref_albums, _has_barcode):
             barcode = _external_ids(ref_album, ExternalID.BARCODE, is_valid_barcode)[0]
@@ -1028,12 +1232,12 @@ class MusicbrainzProvider(MetadataProvider):
                 releases = await self.get_releases_by_barcode(barcode)
             for release in releases:
                 if mb_artist := _matching_artist_credit(release.artist_credit or [], artist.name):
-                    return mb_artist.id, False
+                    return mb_artist.id, False, None
         for ref_track in _first(ref_tracks, _has_isrc):
             isrc = _external_ids(ref_track, ExternalID.ISRC, is_valid_isrc)[0]
             for recording in await self.get_recordings_by_isrc(isrc):
                 if mb_artist := _matching_artist_credit(recording.artist_credit, artist.name):
-                    return mb_artist.id, False
+                    return mb_artist.id, False, None
         # last resort: a name search on a reference track
         for ref_track in _first(ref_tracks, lambda track: track.album is not None):
             if ref_track.album and (
@@ -1041,7 +1245,7 @@ class MusicbrainzProvider(MetadataProvider):
                     artist.name, ref_track.album.name, ref_track.name, ref_track.version
                 )
             ):
-                return result[0].id, True
+                return result[0].id, True, None
         return None
 
     async def _release_by_barcode(self, barcode: str, album: Album) -> MusicBrainzRelease | None:
@@ -1064,13 +1268,9 @@ class MusicbrainzProvider(MetadataProvider):
         self, release_group_id: str, library_track_count: int | None
     ) -> MusicBrainzRelease | None:
         """Return the official digital edition of a release group, if it has exactly one."""
-        editions = [
-            release
-            for release in await self.browse_releases_by_release_group(release_group_id)
-            if release.status == "Official"
-            and is_digital_release(release)
-            and (library_track_count is None or _track_count(release) == library_track_count)
-        ]
+        editions = _official_digital_editions(
+            await self.browse_releases_by_release_group(release_group_id), library_track_count
+        )
         if len(editions) != 1:
             return None
         with suppress(InvalidDataError):
@@ -1084,27 +1284,12 @@ class MusicbrainzProvider(MetadataProvider):
         artist_name = album.artists[0].name
         search_album = re.sub(LUCENE_SPECIAL, r"\\\1", album.name)
         search_artist = re.sub(LUCENE_SPECIAL, r"\\\1", artist_name)
-        result = await self._api_client.get_data(
-            "release",
-            query=f'release:"{search_album}" AND artist:"{search_artist}"',
-            limit="100",
+        candidates = await self._release_search_hits(
+            f'release:"{search_album}" AND artist:"{search_artist}"',
+            album.name,
+            artist_name,
+            track_count,
         )
-        releases = (result or {}).get("releases") or []
-        # the hits are only known to be unambiguous when every one of them is seen
-        if result and result.get("count", len(releases)) > len(releases):
-            return None
-        candidates: list[MusicBrainzBarcodeRelease] = []
-        for raw_release in releases:
-            try:
-                candidate = MusicBrainzBarcodeRelease.from_raw(raw_release)
-            except MissingField, InvalidFieldValue:
-                return None
-            if (
-                compare_album_name(candidate.title or "", album.name)
-                and _track_count(candidate) == track_count
-                and _credits_primary_artist(candidate.artist_credit, artist_name)
-            ):
-                candidates.append(candidate)
         # editions of one album share its release group; hits in several groups are
         # different albums by the same name, which a name alone cannot tell apart
         if len({candidate.release_group.id for candidate in candidates}) != 1:
@@ -1120,6 +1305,29 @@ class MusicbrainzProvider(MetadataProvider):
                 ):
                     return release
         return None
+
+    async def _release_search_hits(
+        self, query: str, album_name: str, artist_name: str | None, track_count: int
+    ) -> list[MusicBrainzBarcodeRelease]:
+        """Return the releases a search finds of the album, none when the search is incomplete."""
+        result = await self._api_client.get_data("release", query=query, limit="100")
+        releases = (result or {}).get("releases") or []
+        # the hits are only known to be unambiguous when every one of them is seen
+        if result and result.get("count", len(releases)) > len(releases):
+            return []
+        hits: list[MusicBrainzBarcodeRelease] = []
+        for raw_release in releases:
+            try:
+                hit = MusicBrainzBarcodeRelease.from_raw(raw_release)
+            except MissingField, InvalidFieldValue:
+                return []
+            if (
+                compare_album_name(hit.title or "", album_name)
+                and _track_count(hit) == track_count
+                and (not artist_name or _credits_primary_artist(hit.artist_credit, artist_name))
+            ):
+                hits.append(hit)
+        return hits
 
     async def _recording_by_isrc(self, isrc: str, track: Track) -> MusicBrainzRecording | None:
         """Return the recording carrying an ISRC that is the given track, if any."""
@@ -1158,6 +1366,56 @@ class MusicbrainzProvider(MetadataProvider):
         with suppress(InvalidDataError):
             return await self.get_recording_details(chosen.id)
         return None
+
+    async def _identify_release(
+        self, album: Album, library_track_count: int | None
+    ) -> MusicBrainzRelease | None:
+        """Identify the exact MusicBrainz release of an album, see :meth:`resolve_release`."""
+        if mbid := album.get_external_id(ExternalID.MB_ALBUM):
+            with suppress(InvalidDataError):
+                return await self.get_release_details(mbid)
+        for url in self._reverse_lookup_urls(album):
+            if mbid := await self.get_mbid_by_url(url, MediaType.ALBUM):
+                with suppress(InvalidDataError):
+                    return await self.get_release_details(mbid)
+        for barcode in _external_ids(album, ExternalID.BARCODE, is_valid_barcode)[:MAX_REF_ITEMS]:
+            if release := await self._release_by_barcode(barcode, album):
+                return release
+        if release_group_id := album.get_external_id(ExternalID.MB_RELEASEGROUP):
+            return await self._release_by_release_group(release_group_id, library_track_count)
+        if library_track_count:
+            return await self._release_by_name(album, library_track_count)
+        return None
+
+    async def _identify_recording(self, track: Track) -> MusicBrainzRecording | None:
+        """Identify the MusicBrainz recording of a track, see :meth:`resolve_recording`."""
+        if mbid := track.mbid:
+            with suppress(InvalidDataError):
+                return await self.get_recording_details(mbid)
+        for url in self._reverse_lookup_urls(track):
+            if mbid := await self.get_mbid_by_url(url, MediaType.TRACK):
+                with suppress(InvalidDataError):
+                    return await self.get_recording_details(mbid)
+        for isrc in _external_ids(track, ExternalID.ISRC, is_valid_isrc)[:MAX_REF_ITEMS]:
+            if recording := await self._recording_by_isrc(isrc, track):
+                return recording
+        if track.album and track.artists:
+            result = await self.search(
+                track.artists[0].name, track.album.name, track.name, track.version
+            )
+            if result:
+                with suppress(InvalidDataError):
+                    return await self.get_recording_details(result[2].id)
+        return None
+
+    def _linked_service_domains(self) -> list[str]:
+        """Return the domains of the loaded streaming providers MusicBrainz links items to."""
+        loaded = {
+            provider.domain
+            for provider in self.mass.music.providers
+            if provider.is_streaming_provider
+        }
+        return [domain for domain in REVERSE_URL_DOMAINS if domain in loaded]
 
     @staticmethod
     def _reverse_lookup_urls(item: Artist | Album | Track) -> list[str]:
@@ -1283,6 +1541,32 @@ def recording_matches_track(recording: MusicBrainzRecording, track: Track) -> bo
     )
 
 
+def pair_release_tracks(
+    release: MusicBrainzRelease, tracks: Sequence[TrackToMatch]
+) -> list[ReleaseTrack] | None:
+    """
+    Return the release track each of the given tracks is, when the release is exactly them.
+
+    Each track pairs with a release track of the same title and of the disc number, track
+    number and length the track carries; a title the release repeats is told apart by those.
+    A track number counts from the start of its disc or of the whole release.
+
+    :param release: The release, with its track list.
+    :param tracks: Every track of the album, in any order.
+    :return: The release track of each track, in the order of the tracks, or None when the
+        release holds other tracks or the tracks pair with it in more than one way.
+    """
+    # a release lookup lists a medium's pregap and data tracks apart from its tracks.
+    # The list is in release order: a place in it is a position on the whole release
+    release_tracks = [
+        ReleaseTrack(track, medium.position) for medium in release.media for track in medium.tracks
+    ]
+    if len(release_tracks) != len(tracks):
+        return None
+    pairing = _unique_pairing([_fitting_release_tracks(track, release_tracks) for track in tracks])
+    return None if pairing is None else [release_tracks[index] for index in pairing]
+
+
 def _matching_artist_credit(
     artist_credits: Sequence[MusicBrainzArtistCredit], artist_name: str
 ) -> MusicBrainzArtist | None:
@@ -1295,6 +1579,18 @@ def _matching_artist_credit(
                 if compare_strings(alias.name, artist_name, strict):
                     return artist_credit.artist
     return None
+
+
+def _artist_names_match(mb_artist: MusicBrainzArtist, artist_name: str) -> bool:
+    """Return whether a MusicBrainz artist goes by the given name, ignoring a leading 'The'."""
+    names = [mb_artist.name, *(alias.name for alias in mb_artist.aliases or [])]
+    wanted = _without_leading_the(artist_name)
+    return any(compare_strings(_without_leading_the(name), wanted, strict=False) for name in names)
+
+
+def _without_leading_the(name: str) -> str:
+    """Return a name without a leading 'The'."""
+    return re.sub(r"^the\s+", "", name.strip(), flags=re.IGNORECASE)
 
 
 def _credits_primary_artist(
@@ -1316,6 +1612,25 @@ def _edition_rank(release: MusicBrainzBarcodeRelease) -> tuple[bool, bool, bool,
     )
 
 
+def _official_digital_editions(
+    releases: Iterable[MusicBrainzBarcodeRelease], library_track_count: int | None
+) -> list[MusicBrainzBarcodeRelease]:
+    """Return a release group's official digital editions, of the track count if one is given."""
+    return [
+        release
+        for release in releases
+        if release.status == "Official"
+        and is_digital_release(release)
+        and (library_track_count is None or _track_count(release) == library_track_count)
+    ]
+
+
+def _barcode_as_searched(barcode: str) -> str:
+    """Return a barcode in the form whose search covers the values MA's own search covers."""
+    # MA's search leaves out a barcode written with separators, but covers its normal form
+    return barcode if barcode.isdigit() else normalize_external_id(ExternalID.BARCODE, barcode)
+
+
 def _track_count(release: MusicBrainzBarcodeRelease) -> int:
     """Return the number of tracks over all media of a release."""
     return sum(medium.track_count for medium in release.media)
@@ -1326,6 +1641,88 @@ def _length_matches(recording: MusicBrainzRecording, track: Track) -> bool:
     if recording.length is None or not track.duration:
         return True
     return abs(recording.length - track.duration * 1000) <= RECORDING_LENGTH_TOLERANCE_MS
+
+
+def _fitting_release_tracks(
+    track: TrackToMatch, release_tracks: Sequence[ReleaseTrack]
+) -> set[int]:
+    """Return the indexes of the release tracks a track can be, the closest titles only."""
+    fitting = [
+        index
+        for index, release_track in enumerate(release_tracks)
+        if _position_and_length_fit(track, release_track, index + 1)
+    ]
+    # the title itself first, then one that differs by its version only, then a near miss
+    for titles_match in (
+        compare_strings,
+        compare_track_title,
+        partial(compare_strings, strict=False),
+    ):
+        if matched := {
+            index
+            for index in fitting
+            if titles_match(release_tracks[index].track.title, track.title)
+        }:
+            return matched
+    return set()
+
+
+def _position_and_length_fit(
+    track: TrackToMatch, release_track: ReleaseTrack, release_position: int
+) -> bool:
+    """Return whether a release track has the disc number, track number and length of a track."""
+    if track.disc_number and track.disc_number != release_track.medium_position:
+        return False
+    # files of a set of discs are numbered per disc or on from the first to the last
+    if track.track_number and track.track_number not in (
+        release_track.track.position,
+        release_position,
+    ):
+        return False
+    length = release_track.track.length
+    if length is None and release_track.track.recording:
+        length = release_track.track.recording.length
+    if length is None or not track.duration:
+        return True
+    return abs(length - track.duration * 1000) <= RECORDING_LENGTH_TOLERANCE_MS
+
+
+def _unique_pairing(candidates: Sequence[set[int]]) -> list[int] | None:
+    """Return the only way to give each entry its own of as many candidates, None if not one."""
+    remaining = [set(entry_candidates) for entry_candidates in candidates]
+    pairing: dict[int, int] = {}
+    # each pair taken is the only one left to its entry or to its candidate, so a pairing
+    # that completes this way is the only one there is
+    while len(pairing) < len(remaining):
+        open_entries = [entry for entry in range(len(remaining)) if entry not in pairing]
+        forced = next(
+            (
+                (entry, next(iter(remaining[entry])))
+                for entry in open_entries
+                if len(remaining[entry]) == 1
+            ),
+            None,
+        )
+        if forced is None:
+            holders: dict[int, list[int]] = {}
+            for entry in open_entries:
+                for candidate in remaining[entry]:
+                    holders.setdefault(candidate, []).append(entry)
+            forced = next(
+                (
+                    (entries[0], candidate)
+                    for candidate, entries in holders.items()
+                    if len(entries) == 1
+                ),
+                None,
+            )
+        if forced is None:
+            return None
+        entry, candidate = forced
+        pairing[entry] = candidate
+        for other in open_entries:
+            remaining[other].discard(candidate)
+    return [pairing[entry] for entry in range(len(remaining))]
 
 
 def _external_ids(

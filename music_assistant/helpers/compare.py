@@ -333,7 +333,8 @@ def _compare_album_metadata(
     # compare album artist(s)
     # providers list different performers for the same retail product,
     # so a shared barcode/ASIN needs just one shared artist
-    if not compare_artists(
+    # a loose compare takes an album stored without artists as unknown, not as a conflict
+    if (strict or (base_item.artists and compare_item.artists)) and not compare_artists(
         base_item.artists, compare_item.artists, not strict or secondary_external_id_match
     ):
         return AlbumMatchEvidence.NO_MATCH
@@ -517,7 +518,7 @@ def compare_track(
             if compare_album(track_album, compare_item.album, False):
                 return True
 
-    # fallback edge case: albumless track with same duration
+    # fallback edge case: albumless track with the same duration, to the second
     if (
         base_item.album is None
         and compare_item.album is None
@@ -525,7 +526,7 @@ def compare_track(
         and compare_item.disc_number == 0
         and base_item.track_number == 0
         and compare_item.track_number == 0
-        and base_item.duration == compare_item.duration
+        and abs(base_item.duration - compare_item.duration) < 1
     ):
         return True
 
@@ -733,6 +734,23 @@ def compare_track_title(base_title: str, compare_title: str) -> bool:
     return compare_strings(base_search_title, compare_search_title, strict=True)
 
 
+def tracks_share_title_or_artist(base_item: Track, compare_item: Track) -> bool:
+    """
+    Return True if two tracks share their title or the name of one of their artists.
+
+    Case, punctuation, a version in the title and a small typo are ignored.
+    """
+    base_title, _ = parse_title_and_version(base_item.name, strip_for_search=True)
+    compare_title, _ = parse_title_and_version(compare_item.name, strip_for_search=True)
+    if _names_alike(base_title, compare_title):
+        return True
+    return any(
+        _names_alike(base_artist.name, other_artist.name)
+        for base_artist in base_item.artists
+        for other_artist in compare_item.artists
+    )
+
+
 def match_ranked_tracks(
     ranking: Iterable[tuple[str, str]], tracks: Sequence[Track]
 ) -> Iterator[Track | None]:
@@ -770,6 +788,11 @@ def match_ranked_tracks(
             track = min(named, key=lambda candidate: bool(candidate.version))
         listed.add(track.item_id)
         yield track
+
+
+def track_durations_agree(base_track: Track, compare_track: Track) -> bool:
+    """Return whether two tracks may be one recording by duration, an unknown duration passing."""
+    return not _track_durations_conflict(base_track, compare_track, _ISRC_DURATION_TOLERANCE)
 
 
 def compare_playlist(
@@ -1180,6 +1203,13 @@ def _compare_album_version(base_version: str, compare_version: str) -> AlbumMatc
     return AlbumMatchEvidence.NO_MATCH
 
 
+def _names_alike(base: str, compare: str) -> bool:
+    """Return True if two names are equal but for case, punctuation or a small typo."""
+    return compare_strings(base, compare, strict=True) or compare_strings(
+        base, compare, strict=False
+    )
+
+
 def _compare_safe_strings(base: str, compare: str) -> bool:
     """Return True if two names are equal ignoring case, diacritics, punctuation and spacing."""
     base_safe = _normalize_name(base)
@@ -1506,7 +1536,7 @@ def _album_years_match(
     )
 
 
-def _duration_close(base_duration: int, compare_duration: int, tolerance: int) -> bool:
+def _duration_close(base_duration: float, compare_duration: float, tolerance: int) -> bool:
     """Return True if two track durations (in seconds) are within tolerance."""
     return abs(base_duration - compare_duration) <= tolerance
 

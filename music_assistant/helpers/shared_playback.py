@@ -26,13 +26,20 @@ from enum import StrEnum
 from functools import partial
 from typing import TYPE_CHECKING, cast
 
+from music_assistant_models.auth import Scope
 from music_assistant_models.enums import PlayerFeature
 from music_assistant_models.errors import (
+    InsufficientPermissions,
     MusicAssistantError,
     SetupFailedError,
     UnsupportedFeaturedException,
 )
 
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    has_scope,
+    is_own_client_player,
+)
 from music_assistant.helpers.player import get_available_player
 from music_assistant.helpers.util import join_task
 from music_assistant.helpers.virtual_player import cleanup_virtual_player
@@ -65,6 +72,30 @@ def is_remote_session_host(mass: MusicAssistant, player_id: str) -> bool:
     """
     sendspin = cast("SendspinProvider | None", mass.get_provider(SENDSPIN_DOMAIN))
     return sendspin is not None and sendspin.is_virtual_player(player_id)
+
+
+def check_listen_in_access(mass: MusicAssistant, player_id: str) -> None:
+    """
+    Check that the current user may attach the given player to a session, or detach it.
+
+    A user who may control players can use the players they have access to. Any other
+    user, such as a guest, can only use the client player they connected on.
+
+    :param mass: The MusicAssistant instance.
+    :param player_id: The id of the player to check.
+    :raises InsufficientPermissions: If the current user may not use the player.
+    """
+    current_user = get_current_user()
+    player = mass.players.get_player(player_id)
+    if (
+        current_user is not None
+        and not has_scope(current_user, Scope.PLAYERS_CONTROL)
+        and not is_own_client_player(player)
+    ):
+        name = player.name if player else player_id
+        msg = f"{current_user.username} may only use their own device, not {name}"
+        raise InsufficientPermissions(msg)
+    mass.players.check_player_access(player_id)
 
 
 class SharedPlaybackSession:
@@ -311,7 +342,7 @@ class SharedPlaybackSession:
             player_id = creation_task.result()
         except asyncio.CancelledError:
             return
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - provider code, any failure only skips the cleanup
             LOGGER.debug("Cancelled remote session creation failed: %s", err)
             return
 
@@ -370,13 +401,13 @@ class SharedPlaybackSession:
             return
         try:
             player_id = task.result()
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - provider code, any failure only skips the cleanup
             LOGGER.debug("Cancelled remote session creation failed: %s", err)
             return
         cleanup = cls._cleanup_cancelled_remote_player(sendspin, player_id)
         try:
             mass.create_task(cleanup, eager_start=False)
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - a done callback must not raise, the coroutine is closed
             cleanup.close()
             LOGGER.warning(
                 "Could not schedule cancelled remote session cleanup for %s: %s",

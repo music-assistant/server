@@ -9,17 +9,21 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
-from music_assistant_models.enums import IdentifierType, PlaybackState, PlayerFeature, PlayerType
+from music_assistant_models.enums import (
+    ContentType,
+    IdentifierType,
+    PlaybackState,
+    PlayerFeature,
+    PlayerType,
+)
 from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant_models.player import DeviceInfo
 
-from music_assistant.constants import CONF_ENTRY_OUTPUT_CODEC_DEFAULT_MP3
+from music_assistant.constants import PlaybackMethod, PlaybackQuality
 from music_assistant.models.player import PlayerMedia
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 
 if TYPE_CHECKING:
-    from music_assistant_models.config_entries import ConfigEntry
-
     from .provider import MSXBridgeProvider
 
 
@@ -74,9 +78,19 @@ class MSXPlayer(PlayerProtocol):
         self._accepted_position = False
 
     @property
-    def requires_flow_mode(self) -> bool:
-        """MSX plays individual tracks — flow mode breaks progress tracking."""
-        return False
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return track by track, as the TV app asks for each next track, and the continuous stream."""
+        return {PlaybackMethod.TRACK_BY_TRACK, PlaybackMethod.CONTINUOUS}
+
+    @property
+    def default_playback_method(self) -> PlaybackMethod:
+        """Return track by track, which keeps the progress of each track on the TV."""
+        return PlaybackMethod.TRACK_BY_TRACK
+
+    @property
+    def requests_next_item(self) -> bool:
+        """Return True: the TV app asks for each next track itself when one ends."""
+        return True
 
     @property
     def needs_poll(self) -> bool:
@@ -88,9 +102,15 @@ class MSXPlayer(PlayerProtocol):
         """Return poll interval in seconds."""
         return 5 if self.playback_state == PlaybackState.PLAYING else 30
 
-    async def get_config_entries(self) -> list[ConfigEntry]:
-        """Return per-player config entries — codec is configurable per TV."""
-        return [CONF_ENTRY_OUTPUT_CODEC_DEFAULT_MP3]
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs the TV plays, FLAC and MP3."""
+        return [fmt for fmt in super().playable_formats if fmt.codec != ContentType.WAV]
+
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality level to use when the user picked none."""
+        return PlaybackQuality.COMPRESSED
 
     async def on_detach(self) -> None:
         """Report the TV idle until it plays again; stop it when its player is disabled."""
@@ -370,12 +390,13 @@ class MSXPlayer(PlayerProtocol):
             start_index = queue.current_index if queue and queue.current_index is not None else 0
             provider.notify_play_playlist(self.protocol_id, start_index, queue_id=source_id)
             return
+        duration = media.stream_duration or media.duration
         provider.notify_play_started(
             self.protocol_id,
             title=media.title,
             artist=media.artist,
             image_url=media.image_url,
-            duration=media.stream_duration or media.duration,
+            duration=None if duration is None else round(duration),
             next_action=f"execute:/api/next/{self.protocol_id}",
             prev_action=f"execute:/api/previous/{self.protocol_id}",
         )

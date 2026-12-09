@@ -169,13 +169,13 @@ def _handler(session: _FakeSession) -> ListenBrainzEventHandler:
     )
 
 
-def _report() -> MediaItemPlaybackProgressReport:
+def _report(duration: float = 180) -> MediaItemPlaybackProgressReport:
     """Build a playback progress report for a fully played track."""
     return MediaItemPlaybackProgressReport(
         uri="library://track/1",
         media_type=MediaType.TRACK,
         name="track",
-        duration=180,
+        duration=duration,
         seconds_played=180,
         fully_played=True,
         is_playing=False,
@@ -510,3 +510,16 @@ async def test_overlapping_rejected_reports_unload_only_once(
     assert provider._handler is None
     unload_with_error.assert_called_once()
     assert [r.levelno for r in caplog.records if r.levelno >= logging.WARNING] == [logging.WARNING]
+
+
+@pytest.mark.parametrize(("duration", "submitted"), [(180, 180), (180.0, 180), (180.6, 181)])
+async def test_the_duration_is_submitted_in_whole_seconds(duration: float, submitted: int) -> None:
+    """ListenBrainz gets a whole duration as it is, one with a fraction as the nearest second."""
+    session = _FakeSession()
+
+    await _handler(session)._scrobble(_report(duration))
+
+    assert session.posted_json is not None
+    sent = session.posted_json["payload"][0]["track_metadata"]["additional_info"]["duration"]
+    assert sent == submitted
+    assert type(sent) is int

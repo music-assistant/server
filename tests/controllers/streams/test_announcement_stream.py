@@ -16,13 +16,14 @@ from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 
-from music_assistant.constants import CONF_REQUIRES_FIXED_CONTENT_LENGTH
 from music_assistant.controllers.players.helpers import AnnounceData
 from music_assistant.controllers.streams.announcements import (
     ANNOUNCEMENT_PCM_FORMAT,
+    AnnouncementRender,
     AnnouncementRenderer,
 )
 from music_assistant.controllers.streams.controller import StreamsController
+from tests.controllers.streams.route_rig import Download
 
 PCM_FORMAT = AudioFormat(
     content_type=ContentType.PCM_S16LE,
@@ -192,6 +193,7 @@ async def test_render_is_cancelled_when_released() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
 async def test_the_chime_alone_does_not_make_the_clip_ready() -> None:
     """Playback waits for announcement audio, not just the pre-announce chime."""
     tts_answered = asyncio.Event()
@@ -227,6 +229,7 @@ async def test_the_chime_alone_does_not_make_the_clip_ready() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_reader_can_start_before_the_render_finished() -> None:
     """A reader that catches up with the render waits for the rest of the clip."""
     released = asyncio.Event()
@@ -260,30 +263,61 @@ async def test_a_reader_can_start_before_the_render_finished() -> None:
     assert renderer.active_renders == 0
 
 
+@pytest.mark.parametrize(
+    "output_format", [ANNOUNCEMENT_PCM_FORMAT, AudioFormat(content_type=ContentType.MP3)]
+)
+async def test_a_reader_that_leaves_closes_the_stream_it_read_from(
+    output_format: AudioFormat,
+) -> None:
+    """A reader that stops closes the stream behind it at once, not at garbage collection."""
+    closed: list[bool] = []
+
+    def _recording_stream(*_args: Any, **_kwargs: Any) -> AsyncGenerator[bytes]:
+        async def _stream() -> AsyncGenerator[bytes]:
+            try:
+                while True:
+                    yield ONE_SECOND_CHUNK
+            finally:
+                closed.append(True)
+
+        return _stream()
+
+    render = AnnouncementRender("http://test/announcement.mp3", False, "http://test/chime.mp3")
+    with (
+        patch.object(render, "_read", side_effect=_recording_stream),
+        patch(
+            "music_assistant.controllers.streams.announcements.get_ffmpeg_stream",
+            side_effect=_recording_stream,
+        ),
+    ):
+        stream = render.get_stream(output_format)
+        assert await anext(stream) == ONE_SECOND_CHUNK
+        await stream.aclose()
+
+    # PCM is read from the clip itself, any other format through the ffmpeg stream
+    assert closed == [True]
+
+
 def test_announcement_fixed_content_length_prefers_fetching_player() -> None:
-    """The fixed content length setting comes from the protocol that fetches the announcement."""
+    """The protocol that fetches the announcement tells whether it needs a content length."""
     controller = StreamsController.__new__(StreamsController)
     controller.mass = mass = MagicMock()
-    fetcher = _protocol_requiring_fixed_content_length(False)
-    rendering = _protocol_requiring_fixed_content_length(True)
+    fetcher = _protocol_requiring_content_length(False)
+    rendering = _protocol_requiring_content_length(True)
     mass.players.get_protocol = MagicMock(side_effect={"fetcher": fetcher}.get)
     mass.players.get_player = MagicMock(side_effect={"player": _rendering_through(rendering)}.get)
 
-    # a known fetcher (e.g. an audio protocol of the player) provides the setting
-    assert not controller._announcement_requires_fixed_content_length(
-        "player", _announce_data("fetcher")
-    )
+    # a known fetcher (e.g. an audio protocol of the player) decides
+    assert not controller._announcement_requires_content_length("player", _announce_data("fetcher"))
 
     # without a recorded fetcher, resolve against the protocol the player renders through
-    assert controller._announcement_requires_fixed_content_length("player", _announce_data(None))
+    assert controller._announcement_requires_content_length("player", _announce_data(None))
 
     # a dangling fetcher id falls back to the protocol the player renders through
-    assert controller._announcement_requires_fixed_content_length("player", _announce_data("ghost"))
+    assert controller._announcement_requires_content_length("player", _announce_data("ghost"))
 
     # unknown player resolves to no fixed content length
-    assert not controller._announcement_requires_fixed_content_length(
-        "unknown", _announce_data(None)
-    )
+    assert not controller._announcement_requires_content_length("unknown", _announce_data(None))
 
 
 def _rendering_through(protocol: MagicMock) -> MagicMock:
@@ -291,13 +325,9 @@ def _rendering_through(protocol: MagicMock) -> MagicMock:
     return MagicMock(resolve_output_protocol=MagicMock(return_value=protocol))
 
 
-def _protocol_requiring_fixed_content_length(required: bool) -> MagicMock:
-    """Return a protocol double whose config holds the given fixed content length setting."""
-    protocol = MagicMock()
-    protocol.get_config_value.side_effect = lambda key, default=None: (
-        required if key == CONF_REQUIRES_FIXED_CONTENT_LENGTH else default
-    )
-    return protocol
+def _protocol_requiring_content_length(required: bool) -> MagicMock:
+    """Return a protocol double that tells whether it needs a content length."""
+    return MagicMock(requires_content_length=required)
 
 
 ANNOUNCEMENT_AUDIO = b"announcement-audio"
@@ -326,7 +356,7 @@ def _announcement_controller(fixed_content_length: bool) -> tuple[StreamsControl
     controller.logger = logging.getLogger("test.streams.announcement")
     controller.announcement_renderer = AnnouncementRenderer()
     controller.announcement_renderer._by_player = {"player1": _announce_data(None)}
-    protocol = _protocol_requiring_fixed_content_length(fixed_content_length)
+    protocol = _protocol_requiring_content_length(fixed_content_length)
     protocol.display_name = "Player A"
     mass.players.get_output_protocol = MagicMock(
         side_effect=lambda pid: protocol if pid == "player1" else None
@@ -389,6 +419,28 @@ async def test_announcement_served_to_player_without_queue(
     render_mock.assert_called_once()
     # the player is logged by name, not by its playback state
     assert "Player A" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_player_that_hangs_up_ends_the_announcement_stream(render_mock: MagicMock) -> None:
+    """A player that drops the connection ends its stream without an error."""
+    controller, _ = _announcement_controller(False)
+    download = Download()
+    request = make_mocked_request(
+        "GET",
+        "/announcement/player1.mp3",
+        match_info={"player_id": "player1", "fmt": "mp3"},
+        writer=download.writer,
+        protocol=download.protocol,
+        transport=download.transport,
+    )
+    download.hang_up()
+
+    resp = await controller.serve_announcement_stream(request)
+
+    assert resp.status == 200
+    assert download.body == b""
+    render_mock.assert_called_once()
 
 
 @pytest.mark.asyncio

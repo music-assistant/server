@@ -92,5 +92,5 @@ class HistoryMixin(_StatisticsBase):
             )
             for db_row in db_rows
         ]
-        await self._set_library_item_availability(result)
+        await self._refresh_item_references(result)
         return result

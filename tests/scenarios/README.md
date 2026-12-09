@@ -2,16 +2,19 @@
 
 Acceptance scenarios of the players controller: what a client sees when a provider finds, loses
 or re-identifies a device, after a restart, when the user removes, merges or groups players, and
-what commands, outputs and volume do. They drive a real server only through what providers and
-clients use (register and unregister, reported state, `players/all`, events, queues, the config API),
-so they stay valid whatever the controller does inside.
+what commands, outputs and volume do. They drive a real server through what providers and clients
+use (register and unregister, reported state, `players/all`, events, queues, the config API), so
+they stay valid whatever the controller does inside, apart from the few internals named at the end
+of [The harness](#the-harness).
 
 ## The harness
 
 `harness.py` holds the scenario DSL, `conftest.py` the `scenario` fixture, `test_harness.py` the
-tests of the harness itself.
+tests of the harness itself, and `players.py` the devices and stored player configs that other
+tests use too.
 
-- **Server**: a real `MusicAssistant` per scenario on a temporary folder (`full_mass_context`).
+- **Server**: a real `MusicAssistant` per scenario on a temporary folder (`full_mass_context`),
+  without the watchdog of its event loop, which would time callbacks by the virtual clock.
   `restart()` boots a new one on the same `settings.json` and cache, `seed_config()` does the
   same with values merged into (or, for a None value, deleted from) the stored config, and
   `seed_pre_split_config()` with player configs as a version from before the player split
@@ -21,7 +24,11 @@ tests of the harness itself.
   one protocol per domain), with as many instances as the real domain allows.
 - **Devices**: `provider.protocol(...)` creates a device and its `FakeProtocol`. The scenario
   sets what it reports; its commands are recorded in `protocol.commands` and applied to its
-  state. A device that a leader adds to its group (`set_members`) leaves the group it was in,
+  state. What the server tells it about the power of its device (`on_power_cut`,
+  `on_power_restored`) is recorded in `protocol.power_reports`, and with
+  `protocol.connects_when_power_is_back` set the protocol reads available once it is told that
+  the power is back. With `protocol.detach_time` set, its detach takes that long on the clock, as
+  one that closes a connection to its device. A device that a leader adds to its group (`set_members`) leaves the group it was in,
   as a real one does, and a device told to play media reports its position from 0 at that moment; `native_grouping_requires_own_stream` is reported like any other state. `role="native"`, `"audio"`, `"control"` or `"virtual"` (a group) stands for the role of
   the protocol on its device, `session_only=True` for a protocol that reports it exists only
   while attached (a browser session). Every fake protocol has one config entry of its own,
@@ -31,23 +38,26 @@ tests of the harness itself.
   (5 s after a player of it gets enabled, removed or merged, for example). A protocol object belongs to one server and provider instance: after a restart or a
   reload, `scenario.protocol(protocol_id)` returns the current one.
 - **Music**: `play(player_id)` plays a track on a player through its queue, as a client does
-  (`player_queues/play_media`). The track is one of the server's own `test` music provider
+  (`player_queues/play_media`), and returns once the player reports playing. The clock runs
+  until then, at most `PLAYBACK_START_TIMEOUT` (5 s), as a group reports the state of its
+  leader after a debounce. The track is one of the server's own `test` music provider
   (fake media items, no network), which loads on first use. No audio is decoded: the buffer a
   queue fills ahead of playback stays empty, as no fake protocol fetches audio, so ffmpeg never
   runs. The saved queue (`saved_queue()`) is what the server restores a queue from after a
   restart.
 - **Time**: a virtual clock, starting at 1000.0. It stands still, also while the server works,
   and only moves through `advance(seconds)`, which stops at every timer that falls due on the way
-  (the 15 s an audio protocol waits for the hardware address of its device, debounces, polls),
+  (the 15 s an audio protocol waits for the hardware address of its device, the start-up time
+  of a player whose power control was switched on, debounces, polls),
   and `idle()`, which lets 10 s pass for the server's debounces and follow-up checks and fails
   (`ScenarioError`) when the server still has work due within as long or a protocol evaluation
-  pending at all, which a scenario lets happen with `advance()`.
+  pending at all, which a scenario lets happen with `advance()`. `play()` moves it too (see Music).
   Timers due at one time run in the order they were armed. `time.monotonic()` and `time.time()`
   of every server module follow the clock.
 - **Settling**: every action runs what is due at the current time until the loop is quiet:
   nothing runnable, no timer due, no work in a thread. What the server put on a timer only runs
   as the clock moves, so assert steady state, or that something did not happen, after `idle()`.
-  A server call that waits for the clock (a timeout, a delay, a device to come online) never
+  A server call that waits for the clock (a timeout, a delay, a player that starts up) never
   returns when it is awaited directly: run it with `command()`, move the clock, and await the
   task once it is done.
 - **Failures**: when the scenario closes, it fails (`ScenarioError`) on every warning or worse
@@ -62,8 +72,8 @@ tests of the harness itself.
 | `register(protocol, role=None)`, `unregister(protocol)` | the provider found the device (again, possibly in a new role), or lost it |
 | `report(protocol, **state)` | the device reports new state (`available`, `powered`, `identifiers`, ...); a None identifier value drops it |
 | `remove(player_id)`, `enable(id)`, `disable(id)`, `configure_player(id, **values)` | what a user does with a player |
-| `add_power_control(id, name)`, `switch(control, powered)` | an external power control (select it with `configure_player(id, power_control=...)`), switched by hand |
-| `play(player_id)` | play a track on the player through its queue, as a client does; returns once the player reports playing |
+| `add_power_control(id, name)`, `switch(control, powered)` | an external power control (select it with `configure_player(id, power_control=...)`, and say that it cuts the power of the player with `configure_player(id, power_control_cuts_power=True)` after that), switched by hand |
+| `play(player_id)` | play a track on the player through its queue, as a client does; returns once the player reports playing, which can move the clock |
 | `command(coro)` | run a server call that may wait for the clock in the background; await the task once it is done |
 | `advance(seconds)`, `idle()`, `settle()` | let time pass, let the debounces run, run what is due now |
 | `restart()`, `seed_config(values)` | boot again on the stored config, optionally changed first |
@@ -110,8 +120,13 @@ What `Scenario._patch_environment()` patches:
 reads the server's `_tracked_timers` and the players controller's `_pending_protocol_evaluations`,
 `add_provider()` and `play()` call the private `config._create_provider_instance`, the end of the
 add-provider setup flow (which itself would import the real provider's setup module), and
-`saved_queue()` writes a pending save through the queue controller's private
-`_save_queue_to_cache`, as the controller's own shutdown does. Scenarios use none of these.
+`saved_queue()` writes a pending save through the queue controller's private `_save_queue_to_cache`,
+as the controller's own shutdown does. Scenarios also call `config._create_provider_instance` to
+load the music provider and the group providers, and some patch or read another internal of the
+controllers where no provider or client reaches: to stand in for the live source of a plugin or a
+dynamic playlist, to make a step slow (looking up what to play, loading a queue item), to restart
+playback after a config change, or to see what no client sees (the player locks and the waits for
+them, the members a group waits for, a stop that went out, the stored config).
 
 ## Example
 
@@ -147,8 +162,9 @@ Every scenario is written out in plain words in the players controller's
 one entry there: the entry whose rule it proves, or a new entry. A renamed test is renamed there
 too. `tests/controllers/players/test_scenarios_document.py` fails when a test is named by no entry
 or by two, when an entry names a test that does not exist, when a heading is no entry heading,
-when an end-to-end line lacks what a run needs or why there is none, and when a scenario file
-holds a test class: scenarios are functions at the top level of their file.
+when an end-to-end line lacks what a run needs or why there is none, when the chapter list does
+not link the chapters in their order, and when a scenario file holds a test class: scenarios are
+functions at the top level of their file.
 
 ## Expected failures
 

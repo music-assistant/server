@@ -11,11 +11,19 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 import pytest
 from async_upnp_client.exceptions import UpnpActionError, UpnpError
 from music_assistant_models.config_entries import MULTI_VALUE_SPLITTER
-from music_assistant_models.enums import IdentifierType, PlaybackState, PlayerFeature, RepeatMode
+from music_assistant_models.enums import (
+    ChannelLayout,
+    ContentType,
+    IdentifierType,
+    PlaybackState,
+    PlayerFeature,
+    PlayerType,
+    RepeatMode,
+)
 from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.player import PlayerMedia
 
-from music_assistant.constants import CONF_FLOW_MODE, CONF_SAMPLE_RATES
+from music_assistant.constants import CONF_PLAYBACK_METHOD, CONF_SAMPLE_RATES, PlaybackMethod
 from music_assistant.providers.raumfeld.constants import PLAYER_CONFIG_ENTRIES
 from music_assistant.providers.raumfeld.helpers import library_uri, play_mode_for
 from music_assistant.providers.raumfeld.player import (
@@ -35,6 +43,8 @@ from music_assistant.providers.raumfeld.upnp import SERVICE_AV_TRANSPORT, SERVIC
 from tests.common import MockProvider
 
 BASE_URL = "http://mass.local:8097"
+# a track of the room's queue with flow mode off, in a codec that can be a file
+SINGLE_URL = f"{BASE_URL}/single/session1/pl_bar/q2/raumfeld_bar.wav"
 
 
 def _attach(player: RaumfeldPlayer, player_id: str = "pl_bar") -> MagicMock:
@@ -159,14 +169,31 @@ def test_sample_rates_are_chosen_per_room() -> None:
 
 def test_a_room_plays_the_rates_chosen_for_it() -> None:
     """The player declares no rates of its own, so the room's sample rate setting applies."""
-    assert _host_room_player().supported_sample_rates is None
+    assert _host_room_player().declares_supported_sample_rates is False
 
 
-def test_flow_mode_is_on_by_default() -> None:
-    """Flow mode is a setting now, and it defaults to on."""
-    entry = next(e for e in PLAYER_CONFIG_ENTRIES if e.key == CONF_FLOW_MODE)
-    assert entry.default_value is True
-    assert not entry.hidden
+def test_continuous_stream_is_the_default_playback_method() -> None:
+    """A room plays a queue as one continuous stream unless the user picks otherwise."""
+    player = _host_room_player()
+
+    assert player.default_playback_method is PlaybackMethod.CONTINUOUS
+    assert player.playback_methods == {
+        PlaybackMethod.TRACK_BY_TRACK,
+        PlaybackMethod.PLAYER_QUEUE,
+        PlaybackMethod.CONTINUOUS,
+    }
+    # the core adds the setting, with this default
+    assert CONF_PLAYBACK_METHOD not in {entry.key for entry in PLAYER_CONFIG_ENTRIES}
+
+
+def test_a_room_fetches_files() -> None:
+    """A room gets a track as a file where that is possible, so no setting has to tell."""
+    assert _flow_player().fetches_files is True
+
+
+def test_a_room_plays_flac_by_default() -> None:
+    """A room starts on lossless compressed (FLAC), so a room joining the relay locks on cleanly."""
+    assert _flow_player().output_codec is ContentType.FLAC
 
 
 def test_near_track_end() -> None:
@@ -375,6 +402,7 @@ def _host_room_player() -> RaumfeldPlayer:
         return_value="Raumfeld Soundbar"
     )
     provider.room_software_version = MagicMock(return_value="2.21.0")  # type: ignore[attr-defined]
+    provider.room_speaker_count = MagicMock(return_value=1)  # type: ignore[attr-defined]
     host = MagicMock()
     host.power_state.return_value = "MANUAL_STANDBY"
     provider.host = host  # type: ignore[attr-defined]
@@ -403,6 +431,22 @@ def test_a_software_version_read_later_is_shown() -> None:
         player.set_software_version("2.22.0")
     assert player.device_info.software_version == "2.22.0"
     update_state.assert_called_once()
+
+
+def test_a_room_follows_the_number_of_its_speakers() -> None:
+    """A room that gets a second speaker is a stereo set, and a single player again without it."""
+    player = _host_room_player()
+    assert (player.type, player.channel_layout) == (PlayerType.PLAYER, None)
+    with patch.object(player, "update_state") as update_state:
+        player.set_speaker_count(2)
+        player.set_speaker_count(2)
+        assert (player.type, player.channel_layout) == (
+            PlayerType.MULTI_CHANNEL,
+            ChannelLayout.STEREO,
+        )
+        player.set_speaker_count(1)
+    assert (player.type, player.channel_layout) == (PlayerType.PLAYER, None)
+    assert update_state.call_count == 2
 
 
 _RENDERER = "http://192.168.1.42:54730/renderer.xml"
@@ -949,7 +993,10 @@ async def test_zone_playback_from_the_raumfeld_app_is_followed() -> None:
     """Playback the host started is reported, without the address it streams from."""
     player, _ = _external_player()
     track_uri = "https://audio.example.com/track.flac?token=secret"
-    with patch.object(player, "_read_zone_actions", AsyncMock(return_value="Pause,Next")):
+    with (
+        patch.object(player, "_read_zone_actions", AsyncMock(return_value="Pause,Next")),
+        patch.object(player, "_read_zone_play_mode", AsyncMock(return_value=None)),
+    ):
         await player._update_zone_source({"TrackURI": track_uri, "TrackMetaData": ""}, ["Bar"], 0)
     assert player._attr_active_source == "raumfeld"
     assert PlayerFeature.PAUSE in player._attr_supported_features
@@ -1036,7 +1083,10 @@ async def test_a_stopped_zone_source_stays_loaded() -> None:
     """A source the host still has loaded stays the active source while it is stopped."""
     player, _ = _external_player()
     player._attr_playback_state = PlaybackState.IDLE
-    with patch.object(player, "_read_zone_actions", AsyncMock(return_value="Play")):
+    with (
+        patch.object(player, "_read_zone_actions", AsyncMock(return_value="Play")),
+        patch.object(player, "_read_zone_play_mode", AsyncMock(return_value=None)),
+    ):
         await player._update_zone_source(
             {"TrackURI": "https://radio.example.com/stream", "TrackMetaData": ""},
             ["Bar"],
@@ -1209,6 +1259,7 @@ async def test_a_reading_older_than_a_play_command_is_not_adopted() -> None:
 
     with (
         patch.object(player, "_read_zone_actions", side_effect=actions_while_play_media_runs),
+        patch.object(player, "_read_zone_play_mode", AsyncMock(return_value=None)),
         patch.object(player, "_clear_next") as clear_next,
     ):
         await player._update_zone_source(
@@ -1227,13 +1278,14 @@ async def test_resuming_an_external_source_does_not_count_the_pause() -> None:
     player._attr_playback_state = PlaybackState.PAUSED
     player._attr_elapsed_time = 70.0
     player._attr_elapsed_time_last_updated = time.time() - 10
+    started = time.time()
     with (
         patch.object(player, "update_state"),
         patch.object(player, "_transport_action", AsyncMock()),
     ):
         await player.play()
     assert player._attr_elapsed_time == 70.0
-    assert time.time() - player._attr_elapsed_time_last_updated < 1
+    assert started <= player._attr_elapsed_time_last_updated <= time.time()
 
 
 async def test_a_poll_older_than_a_play_command_is_not_applied() -> None:
@@ -1431,6 +1483,36 @@ def test_a_room_reported_changed_is_read_soon() -> None:
     assert (delay, target) == (EVENT_POLL_DELAY, player._start_event_poll)
 
 
+async def test_a_seek_on_the_zone_reads_the_new_position_back() -> None:
+    """A zone that asks for its file again after a seek of its own reports where it is."""
+    player, _ = _external_player()
+    player._attr_available = True
+    mass = cast("MagicMock", player.mass)
+    position = {"TrackURI": SINGLE_URL, "RelTime": "0:00:26", "TrackDuration": "0:03:18"}
+    with (
+        patch.object(RaumfeldPlayer, "synced_to", new_callable=PropertyMock, return_value=None),
+        patch.object(player, "update_state"),
+        patch.object(player, "_update_power"),
+        patch.object(player, "_update_volume", AsyncMock()),
+        patch.object(
+            player, "_read_transport", AsyncMock(return_value={"CurrentTransportState": "PLAYING"})
+        ),
+        patch.object(player, "_read_position", AsyncMock(return_value=position)),
+    ):
+        await player.poll()
+        assert player.elapsed_time == 26.0
+        mass.call_later.reset_mock()
+
+        position["RelTime"] = "0:01:00"
+        player.on_file_requested_again()
+        delay, read_soon = mass.call_later.call_args.args
+        assert delay < player.poll_interval
+        read_soon()
+        await mass.create_task.call_args.args[0]
+
+    assert player.elapsed_time == 60.0
+
+
 def _flow_mode_on() -> Any:
     """Patch the flow mode setting on, as play_media reads it from the player config."""
     return patch.object(RaumfeldPlayer, "flow_mode", new_callable=PropertyMock, return_value=True)
@@ -1477,6 +1559,30 @@ async def test_a_room_playing_its_queue_names_the_queue_of_its_player() -> None:
     assert player.plays_own_queue
 
 
+@pytest.mark.parametrize(("served_as_file", "flag"), [(True, "01"), (False, "00")])
+async def test_the_metadata_of_a_track_tells_whether_its_stream_answers_parts(
+    served_as_file: bool, flag: str
+) -> None:
+    """The zone gets the byte seek flag for a track it can fetch as a file, and only then."""
+    player, action = _zone_player()
+    streams = cast("MagicMock", player.mass.streams)
+    streams.resolve_stream_url = AsyncMock(return_value=SINGLE_URL)
+    streams.stream_url_serves_as_file.return_value = served_as_file
+    media = PlayerMedia(uri="library://track/1", title="Buena", duration=198, queue_item_id="q2")
+
+    with (
+        patch.object(player, "update_state"),
+        patch.object(RaumfeldPlayer, "flow_mode", new_callable=PropertyMock, return_value=False),
+    ):
+        await player.play_media(media)
+
+    set_uri = action.await_args_list[0]
+    assert set_uri.args == (_ZONE, "SetAVTransportURI")
+    assert set_uri.kwargs["CurrentURI"] == SINGLE_URL
+    assert f"DLNA.ORG_OP={flag};" in set_uri.kwargs["CurrentURIMetaData"]
+    streams.stream_url_serves_as_file.assert_called_once_with(SINGLE_URL)
+
+
 async def test_a_rejected_play_is_reported_instead_of_shown_as_playing() -> None:
     """A stream the host refuses fails the command and the player does not read as playing."""
     player, action = _zone_player()
@@ -1509,6 +1615,37 @@ async def test_stopping_a_zone_that_already_stopped_is_fine() -> None:
     assert player._attr_playback_state == PlaybackState.IDLE
 
 
+async def test_a_stop_waits_for_the_zone_the_host_is_still_publishing() -> None:
+    """A stop right after a group dissolved waits for the zone's renderer, then stops it."""
+    player, action = _zone_player()
+    player._attr_playback_state = PlaybackState.PLAYING
+    # the host lists the zone's renderer again only on the third look
+    cast("MagicMock", player._provider).zone_location.side_effect = [None, None, _ZONE, _ZONE]
+    with (
+        patch.object(player, "update_state"),
+        patch.object(player, "_active_zone", return_value=["Bar"]),
+        patch("music_assistant.providers.raumfeld.player.ZONE_WAIT_INTERVAL", 0),
+    ):
+        await player.stop()
+    assert [c.args for c in action.await_args_list] == [(_ZONE, "Stop")]
+    assert player._attr_playback_state == PlaybackState.IDLE
+
+
+async def test_a_stop_fails_when_the_host_never_publishes_the_zone() -> None:
+    """A zone whose renderer stays unpublished fails the stop, rather than reporting idle."""
+    player, action = _zone_player()
+    player._attr_playback_state = PlaybackState.PLAYING
+    cast("MagicMock", player._provider).zone_location.return_value = None
+    with (
+        patch.object(player, "_active_zone", return_value=["Bar"]),
+        patch("music_assistant.providers.raumfeld.player.ZONE_WAIT_TIMEOUT", 0),
+        pytest.raises(PlayerCommandFailed, match="has not published its zone"),
+    ):
+        await player.stop()
+    action.assert_not_awaited()
+    assert player._attr_playback_state == PlaybackState.PLAYING
+
+
 async def test_a_failed_stop_is_reported() -> None:
     """A stop the zone refuses otherwise fails, rather than reporting the room as idle."""
     player, action = _zone_player()
@@ -1536,7 +1673,10 @@ async def test_a_poll_during_a_play_command_is_not_applied() -> None:
     """Readings a poll takes while MA is still starting its own item are discarded."""
     player, _ = _external_player()
     player._playback_changes = 1
-    with patch.object(player, "_read_zone_actions", AsyncMock(return_value="Pause")):
+    with (
+        patch.object(player, "_read_zone_actions", AsyncMock(return_value="Pause")),
+        patch.object(player, "_read_zone_play_mode", AsyncMock(return_value=None)),
+    ):
         await player._update_zone_source(
             {"TrackURI": "https://radio.example.com/stream", "TrackMetaData": ""},
             ["Bar"],

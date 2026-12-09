@@ -42,18 +42,22 @@ USER_CONTEXT_KEY = "authenticated_user"
 # identifies itself over Home Assistant Ingress
 INGRESS_CLIENT_KEY: Final = "ingress_client_key"
 
+# Scopes of the guest role, which only reads players and queues
 _GUEST_SCOPES: Final[frozenset[Scope]] = frozenset(
     {
         Scope.LIBRARY_READ,
         Scope.PLAYERS_READ,
-        Scope.PLAYERS_CONTROL,
         Scope.QUEUES_READ,
-        Scope.QUEUES_CONTROL,
         Scope.PROVIDERS_READ,
         Scope.CONFIG_PLAYERS_READ,
     }
 )
-_MEMBER_SCOPES: Final[frozenset[Scope]] = _GUEST_SCOPES | {
+# Scopes every other role holds
+_BASE_SCOPES: Final[frozenset[Scope]] = _GUEST_SCOPES | {
+    Scope.PLAYERS_CONTROL,
+    Scope.QUEUES_CONTROL,
+}
+_MEMBER_SCOPES: Final[frozenset[Scope]] = _BASE_SCOPES | {
     Scope.LIBRARY_WRITE,
     Scope.CONFIG_PROVIDERS_READ,
     Scope.CONFIG_CORE_READ,
@@ -235,8 +239,8 @@ def custom_role_scopes(scopes: Iterable[Scope]) -> list[Scope]:
     """
     Return the sorted scopes a custom role holds when it is granted the given scopes.
 
-    A custom role always holds the scopes of a guest, and the scopes that a granted
-    scope is of no use without.
+    A custom role always reads the library, players, player settings, queues and providers,
+    controls players and queues, and holds the scopes that a granted scope is of no use without.
 
     :param scopes: The scopes to grant the custom role.
     :raises InvalidDataError: If a custom role can not be granted one of the scopes.
@@ -249,7 +253,7 @@ def custom_role_scopes(scopes: Iterable[Scope]) -> list[Scope]:
         )
     for scope in list(granted):
         granted |= _CUSTOM_ROLE_IMPLIED_SCOPES.get(scope, frozenset())
-    return sorted(granted | _GUEST_SCOPES)
+    return sorted(granted | _BASE_SCOPES)
 
 
 def set_custom_role_scopes(role_scopes: Mapping[str, Iterable[Scope]]) -> None:
@@ -392,14 +396,13 @@ def is_own_client_player(player: Player | None) -> bool:
     Return whether the given player is the private client player the caller connected on.
 
     A private client player (browser session, desktop or mobile app) is bound to the
-    connection that announced it, so its owner may always use it regardless of their
-    player filter. Only private players qualify, so a shared speaker cannot be claimed
-    by announcing its id. Another user the caller acts as never connected on it, so it does
-    not count for them.
+    connections of the browser or app it runs in, so its owner may always use it regardless
+    of their player filter. Only private players qualify, so a shared speaker never counts.
+    Another user the caller acts as never connected on it, so it does not count for them.
 
     :param player: The player to check, or None.
     """
-    # a client announces the id of its own protocol, which is attached to its player
+    # a connection is bound to the id of its client's own protocol, attached to its player
     client_protocol = (
         player.attached_protocols.get(get_sendspin_player_id() or "") if player else None
     )
@@ -609,7 +612,7 @@ def is_request_from_ingress(request: web.Request) -> bool:
                 expected_ip, expected_port = ingress_site_params
                 # Request must match the ingress site's bind address and port
                 return bool(server_ip == expected_ip and server_port == expected_port)
-    except Exception:  # noqa: S110
+    except TypeError, ValueError:
         pass
 
     return False
