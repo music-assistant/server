@@ -267,7 +267,7 @@ class MediaResolver:
 
         Limits results to avoid loading thousands of tracks for broad genres.
         Directly mapped tracks are fetched with random ordering, then supplemented
-        with tracks from a limited set of mapped albums and artists.
+        with tracks from a limited set of mapped albums and artists. Each track is listed once.
         """
         result: list[Track] = []
         start_item_found = False
@@ -336,7 +336,8 @@ class MediaResolver:
         if provider_error is not None and not result:
             # nothing could be played at all, so surface the reason instead of an empty list
             raise provider_error
-        return result
+        # a mapped track can also sit on a mapped album or be sampled for a mapped artist
+        return list(dict.fromkeys(result))
 
     async def get_dynamic_source_tracks(self, item: MediaItemType) -> list[Track]:
         """
