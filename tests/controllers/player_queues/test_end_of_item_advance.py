@@ -236,7 +236,7 @@ async def test_an_mpd_server_set_to_track_by_track_gets_the_next_item_from_the_q
         "universal group",
     ],
 )
-async def test_every_kind_of_player_that_ships_moves_on_as_it_did(
+async def test_every_kind_of_player_that_ships_moves_on_by_kind(
     player_kind: Callable[[], Any], flow_mode: bool, wait: float | None
 ) -> None:
     """Only a DLNA renderer gets the next item from the queue, after its own net."""

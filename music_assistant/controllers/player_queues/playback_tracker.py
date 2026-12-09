@@ -147,7 +147,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             )
 
             # convert player's stream-time to media-time and add seek offset (non-flow only;
-            # flow mode already returns media-time from _get_flow_queue_stream_index above)
+            # flow mode already returns media-time from _get_flow_position above)
             speed = get_current_playback_speed(queue)
             if not queue.flow_mode:
                 elapsed_time *= speed
@@ -354,7 +354,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
 
         if "state" in changed_keys and queue.state == PlaybackState.PLAYING:
             queue_data.halted_by_command = False
-        # check if we need to clear the queue if we reached the end
+        # check if the player stopped at the end of an item or of the queue
         if "state" in changed_keys and queue.state == PlaybackState.IDLE:
             self._handle_end_of_queue(queue, prev_state, new_state)
 
@@ -590,7 +590,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
     def _handle_end_of_queue(  # noqa: C901
         self, queue: PlayerQueue, prev_state: CompareState, new_state: CompareState
     ) -> None:
-        """Check if the queue should be cleared after the current item."""
+        """Advance or settle a queue whose player went idle at the end of an item."""
         queue_data = self._queue_data[queue.queue_id]
         # check if queue state changed to stopped (from playing/paused to idle)
         if not (
@@ -793,7 +793,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         elif prev_item:
             duration = prev_item.duration or 24 * 3600
         else:
-            # No current item means player has already cleared it, safe to clear queue
+            # No current item means player has already cleared it, safe to settle the queue
             self.mass.create_task(
                 _settle_or_resume_delayed(),
                 task_name=f"settle_or_resume_{queue.queue_id}",
@@ -805,8 +805,8 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         # use last_playing_elapsed_time which preserves the elapsed time from when the player
         # was still playing (before transitioning to idle where elapsed_time may be reset to 0)
         seconds_played = int(prev_state["last_playing_elapsed_time"])
-        # debounce this a bit to make sure we're not clearing the queue by accident
-        # only clear if the last track was played to near completion (within 5 seconds of end)
+        # debounce this a bit to make sure we're not settling the queue by accident
+        # only settle if the last track was played to near completion (within 5 seconds of end)
         if seconds_played >= (duration or 3600) - 5:
             self.mass.create_task(
                 _settle_or_resume_delayed(),

@@ -989,7 +989,22 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         shuffle: bool | None = None,
         start_position: float | None = None,
     ) -> None:
-        """Handle play media without acquiring the queue lock."""
+        """
+        Play media under the player's playback lock, without checking the caller's permissions.
+
+        :param queue_id: queue_id of the queue to play the media on.
+        :param media: Media that should be played (MediaItem(s) and/or uri's).
+        :param option: Which enqueue mode to use; None takes the default for the media type of
+            the first item that resolves.
+        :param radio_mode: Deprecated: play each item as a radio playlist seeded with it.
+        :param start_item: Optional item to start the playlist or album from.
+        :param sort_field: Play an album or playlist in the order of this sort field.
+        :param sort_direction: Sort direction of sort_field.
+        :param shuffle: Turn the queue's shuffle on or off along with this command; None follows
+            the queue's own shuffle setting, as play_media describes.
+        :param start_position: Position in seconds to start an audiobook or episode at, instead
+            of its resume position.
+        """
         # cancel any pending play_index calls for this queue to prevent conflicts
         self.mass.cancel_timer(f"queue_play_index_{queue_id}")
         self._set_transitioning(queue_id, False)

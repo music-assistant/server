@@ -232,8 +232,8 @@ class PlayerQueueData:
                 f"incompatible queue cache format {stored_version} "
                 f"(expected {CACHE_FORMAT_VERSION})"
             )
-        # the nested layout keeps the wire snapshot under `queue`; caches written before this
-        # refactor stored the wire fields at the top level, so fall back to the whole dict for them
+        # the nested layout keeps the wire snapshot under `queue`; a cache in the flat layout holds
+        # the wire fields at the top level, so fall back to the whole dict for it
         queue_data = state_data.get("queue", state_data)
         # The scalar settings (shuffle/repeat/crossfade/autoplay/...) live on the wire queue and are
         # the part that must survive a restart; deserialize them first and independently of the
