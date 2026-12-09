@@ -228,9 +228,6 @@ async def test_a_member_that_does_not_come_online_is_left_out(
     assert plug.commands == [True]
     await _stop(scenario, group_id)
 
-    if group == "dynamic sync group":
-        # it let go of the member that is unavailable
-        return
     await scenario.switch(plug, False)
     play = await _play(scenario, group_id)
     assert not play.done(), play.exception()
@@ -314,6 +311,8 @@ async def test_a_stop_of_the_group_calls_off_the_start_that_waits(
     play = await _play(scenario, group_id)
     assert not play.done(), play.exception()
     assert plug.commands == [True]
+    if call_off == "power off":
+        assert _state(scenario, group_id).powered is False
     players, queues = scenario.mass.players, scenario.mass.player_queues
 
     command = await scenario.command(
@@ -2266,6 +2265,11 @@ async def test_a_queue_that_the_server_plays_on_switches_no_member_on(
     await scenario.advance(SETTLE_SECONDS + 2)
 
     assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    assert [_plays_along(scenario, group_id, player_id) for player_id in player_ids] == [
+        True,
+        True,
+        False,
+    ]
     assert queue.current_index == 1
     assert _starts(kitchen) == 1
     assert plug.commands == []
@@ -2613,10 +2617,27 @@ async def test_an_announcement_to_a_group_switches_no_member_on(
         await scenario.advance(1)
         await pause
 
+    kitchen, office = speakers[:2]
+    kitchen.commands.clear()
+    office.commands.clear()
+
     await _announce(scenario, group_id, group_id, speakers)
 
     assert plug.commands == []
     assert den.commands == []
+    plays_on = before == "playing"
+    if GROUPS[group][0] == "sync_group":
+        # Kitchen leads: it plays the clip with Office in its group, then the track it played
+        played = [
+            command[1].media_type for command in kitchen.commands if command[0] == "play_media"
+        ]
+        assert played == [MediaType.ANNOUNCEMENT, *([MediaType.TRACK] if plays_on else [])]
+        assert _starts(office) == 0
+        clip_at = [command[0] for command in kitchen.commands].index("play_media")
+        assert ("set_members", ["sonos_office"], None) in kitchen.commands[:clip_at]
+    else:
+        # each member plays the stream of the group: the clip, then what the group played
+        assert [_starts(kitchen), _starts(office)] == [2 if plays_on else 1] * 2
     await _stop(scenario, group_id)
 
 

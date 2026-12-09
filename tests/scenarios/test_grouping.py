@@ -1547,6 +1547,7 @@ async def test_a_sync_group_whose_airplay_leader_and_its_member_leave_at_once_le
     kitchen, office, kitchen_airplay, group_id = await _group_behind_an_airplay_leader(scenario)
     _hang_on_a_group_command_after_airplay(scenario, kitchen, kitchen_airplay)
     kitchen_id, office_id = _player_id(scenario, kitchen), _player_id(scenario, office)
+    scenario.timeline.clear()
 
     remove = await scenario.command(
         scenario.mass.players.cmd_set_members(
@@ -1558,6 +1559,10 @@ async def test_a_sync_group_whose_airplay_leader_and_its_member_leave_at_once_le
     await remove
     await scenario.idle()
 
+    assert [(protocol_id, command[0]) for protocol_id, command in scenario.timeline] == [
+        ("sonos_kitchen", "set_members"),
+        ("airplay_kitchen", "stop"),
+    ]
     assert _state(scenario, office_id).synced_to is None
     assert kitchen_airplay.playback_state == PlaybackState.IDLE
     assert _state(scenario, group_id).playback_state == PlaybackState.IDLE
