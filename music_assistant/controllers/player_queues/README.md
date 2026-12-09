@@ -182,7 +182,8 @@ pinned override then follows the global Autoplay and crossfade defaults. On perm
 removal the whole record and both cache entries are dropped.
 
 `snapshot` returns a copy of a queue's content (its items and position, shuffle, sources,
-Autoplay seeds, credited albums and user; not its settings), detached from the live queue.
+Autoplay seeds, credited albums, play-next picks and user; not its settings), detached from the
+live queue.
 `restore` stops the queue and puts that content back without starting playback, so a provider
 that borrows a queue, such as the music quiz, can give it back as it was. At shutdown the
 controller stops every queue that plays or is paused in a stream session of its own, each within
