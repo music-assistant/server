@@ -601,10 +601,7 @@ class PowerMixin(_PlayerControllerBase):
         if not switched_off:
             return player
         player_id = player.player_id
-        current_user = get_current_user()
-        if current_user and not has_player_access(current_user, player.player_id, player):
-            msg = f"{current_user.username} does not have access to player {player.name}"
-            raise InsufficientPermissions(msg)
+        self.check_player_access(player_id)
         # publish first: what the player published last may name another control while a
         # change of this setting is still being applied
         player.refresh_state()

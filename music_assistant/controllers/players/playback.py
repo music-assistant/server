@@ -937,7 +937,7 @@ class PlaybackMixin(_PlayerControllerBase):
         try:
             player = self._get_reachable_player(player_id)
             player.set_fake_paused(False)
-            self.mass.cancel_timer(f"fake_pause_{player_id}")
+            self.mass.cancel_timer(self._fake_pause_task_id(player_id))
             protocol_player = player.foreign_protocol
             if player.active_output_protocol and player.active_output_protocol != "native":
                 protocol_player = player.attached_protocols.get(player.active_output_protocol)
@@ -1151,8 +1151,13 @@ class PlaybackMixin(_PlayerControllerBase):
             self.mass.player_queues.pause_timeout,
             self._end_fake_pause,
             player_id,
-            task_id=f"fake_pause_{player_id}",
+            task_id=self._fake_pause_task_id(player_id),
         )
+
+    @staticmethod
+    def _fake_pause_task_id(player_id: str) -> str:
+        """Return the scheduled task ID for the end of a player's fake pause."""
+        return f"fake_pause_{player_id}"
 
     async def _end_fake_pause(self, player_id: str) -> None:
         """
