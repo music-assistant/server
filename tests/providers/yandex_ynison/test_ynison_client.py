@@ -24,6 +24,7 @@ from music_assistant.providers.yandex_ynison.constants import (
     DEVICE_TYPE_WEB,
     YNISON_ORIGIN,
 )
+from music_assistant.providers.yandex_ynison.grpc_transport import YnisonRejectedError
 from music_assistant.providers.yandex_ynison.ynison_client import (
     StatusBaseline,
     YnisonClient,
@@ -216,7 +217,10 @@ class TestYnisonClientBuildMethods:
 
     def test_device_registration_has_only_update_device_fields(self, client: YnisonClient) -> None:
         """Registration sends only fields the UpdateDevice message defines."""
-        assert set(client._build_device_dict()) == {"info", "capabilities"}
+        device = client._build_device_dict()
+        assert set(device) == {"info", "capabilities", "volume", "volume_info"}
+        assert device["capabilities"]["volume_granularity"] == 100
+        assert device["volume_info"]["volume"] == 0.0
 
     async def test_losing_activity_mutes_passive_events_again(self, client: YnisonClient) -> None:
         """The server clears mute_events_if_passive on activation, so it is re-sent on loss."""
@@ -3852,3 +3856,91 @@ class TestStatusBaseline:
     def test_unreadable_status_has_no_baseline(self) -> None:
         """A status with a non-numeric position cannot anchor deduplication."""
         assert StatusBaseline.from_status({"progress_ms": "x"}, anchor=0.0) is None
+
+
+# ------------------------------------------------------------------
+# Experimental gRPC transport
+# ------------------------------------------------------------------
+
+
+class TestGrpcTransport:
+    """The client drives the gRPC transport like the WebSocket one."""
+
+    def _client(self) -> YnisonClient:
+        return YnisonClient(
+            token=SecretStr("test-token"),
+            device_info=YnisonDeviceInfo(device_id="test-device-id", title="T"),
+            on_state_update=AsyncMock(),
+            logger=MagicMock(),
+            transport="grpc",
+            accept_language="ru-RU",
+        )
+
+    async def test_redirect_go_away_holds_the_next_dial(self) -> None:
+        """A go-away on the gRPC redirector waits the server window before redialling."""
+        client = self._client()
+        client._external_session = AsyncMock(closed=False)
+        rejection = YnisonRejectedError(
+            {
+                "details": {
+                    "ynison-error-code": "500140000",
+                    "ynison-go-away-for-seconds": "43200",
+                },
+                "grpc_code": 14,
+                "message": "Ynison service is temporary unavailable.",
+            }
+        )
+        sleeps: list[float] = []
+
+        async def record_sleep(delay: float) -> None:
+            sleeps.append(delay)
+            client._stop_event.set()
+
+        with (
+            patch(
+                "music_assistant.providers.yandex_ynison.ynison_client.redirect",
+                AsyncMock(side_effect=rejection),
+            ),
+            patch(SLEEP_PATH, new_callable=AsyncMock, side_effect=record_sleep),
+        ):
+            await client.connect()
+            assert client._reconnect_task is not None
+            await client._reconnect_task
+
+        assert sleeps == [43200.0]
+
+    async def test_state_stream_uses_grpc_socket_with_ticket(self) -> None:
+        """The state connection opens a gRPC stream carrying the redirect ticket."""
+        client = self._client()
+        client._external_session = AsyncMock(closed=False)
+        socket = AsyncMock()
+        socket.closed = False
+        redirect_data = {
+            "host": "node.ynison",
+            "redirect_ticket": "ticket",
+            "session_id": "42",
+            "keep_alive_params": {"keep_alive_time_seconds": 20},
+        }
+
+        with (
+            patch(
+                "music_assistant.providers.yandex_ynison.ynison_client.redirect",
+                AsyncMock(return_value=redirect_data),
+            ),
+            patch(
+                "music_assistant.providers.yandex_ynison.ynison_client.GrpcStateSocket",
+                return_value=socket,
+            ) as factory,
+            patch.object(client, "_message_loop", new_callable=AsyncMock),
+        ):
+            await client.connect()
+
+        host, metadata = factory.call_args.args
+        assert host == "node.ynison"
+        assert ("ynison-redirect-ticket", "ticket") in metadata
+        assert ("ynison-session-id", "42") in metadata
+        assert factory.call_args.kwargs["keepalive_s"] == 20.0
+        socket.open.assert_awaited_once()
+        sent = [json.loads(call.args[0]) for call in socket.send_str.await_args_list]
+        assert "update_full_state" in sent[0]
+        await client.disconnect()
