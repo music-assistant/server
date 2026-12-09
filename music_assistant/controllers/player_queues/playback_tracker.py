@@ -284,6 +284,17 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             output_player_ids=None,
         )
 
+    def _move_position_in_item(self, queue_data: PlayerQueueData, position: int) -> None:
+        """Let a position the current item moved to replace the one it last played at."""
+        prev_state = queue_data.prev_state
+        current_item = queue_data.queue.current_item
+        if (
+            prev_state
+            and current_item
+            and prev_state["current_item_id"] == current_item.queue_item_id
+        ):
+            prev_state["last_playing_elapsed_time"] = position
+
     def _signal_queue_changes(
         self,
         queue_id: str,
