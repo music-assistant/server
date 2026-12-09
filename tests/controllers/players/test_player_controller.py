@@ -1218,7 +1218,6 @@ class TestCmdUngroupOfGroupsAndStaticMembers:
       group, because static members cannot be released individually.
     """
 
-    @pytest.mark.asyncio
     async def test_ungroup_group_player_with_power_uses_power_off(
         self, mock_mass: MagicMock
     ) -> None:
@@ -1253,7 +1252,6 @@ class TestCmdUngroupOfGroupsAndStaticMembers:
 
         assert called == {"player_id": "g1", "powered": False}
 
-    @pytest.mark.asyncio
     async def test_ungroup_powerless_group_calls_stop(self, mock_mass: MagicMock) -> None:
         """Ungroup on a powerless group falls through to _handle_cmd_stop."""
         controller = _controller(mock_mass)
@@ -1310,7 +1308,6 @@ class TestCmdUngroupOfGroupsAndStaticMembers:
 
         controller._handle_cmd_stop.assert_awaited_once_with("g1")
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize("leader_available", [True, False])
     async def test_ungroup_sync_member_routes_by_leader_availability(
         self, mock_mass: MagicMock, leader_available: bool
@@ -1339,7 +1336,6 @@ class TestCmdUngroupOfGroupsAndStaticMembers:
             controller.cmd_set_members.assert_not_awaited()
             ungroup.assert_awaited_once()
 
-    @pytest.mark.asyncio
     async def test_detach_from_offline_leader_leaves_through_the_synced_audio_protocol(
         self, mock_mass: MagicMock
     ) -> None:
@@ -1374,7 +1370,6 @@ class TestCmdUngroupOfGroupsAndStaticMembers:
         member_audio.ungroup.assert_awaited_once()
         member_native.ungroup.assert_not_awaited()
 
-    @pytest.mark.asyncio
     async def test_ungroup_many_continues_when_a_member_cannot_leave_its_offline_leader(
         self, mock_mass: MagicMock
     ) -> None:
@@ -1449,7 +1444,6 @@ class TestPowerOffEndsTheQueue:
         controller.wait_for_player_update = _no_wait  # type: ignore[method-assign]
         return controller, player, protocol, player_stop, queue_stop
 
-    @pytest.mark.asyncio
     async def test_power_off_stops_the_queue_the_player_is_playing(
         self, mock_mass: MagicMock
     ) -> None:
@@ -1465,7 +1459,6 @@ class TestPowerOffEndsTheQueue:
         # the queue stop issues the player stop itself
         player_stop.assert_not_awaited()
 
-    @pytest.mark.asyncio
     async def test_power_off_playing_a_live_source_stops_the_player(
         self, mock_mass: MagicMock
     ) -> None:
@@ -1486,7 +1479,6 @@ class TestPowerOffEndsTheQueue:
     # a multi-channel player is a group member like any single speaker, so powering it off must
     # detach it from the group instead of leaving the group streaming to a dead speaker
     @pytest.mark.parametrize("member_type", [PlayerType.PLAYER, PlayerType.MULTI_CHANNEL])
-    @pytest.mark.asyncio
     async def test_powering_off_a_group_member_does_not_end_the_groups_queue(
         self, mock_mass: MagicMock, member_type: PlayerType
     ) -> None:
@@ -1577,7 +1569,6 @@ class TestSyncLeaderPowerOffUngroup:
         leader_protocol.power = _power  # type: ignore[method-assign]
 
     @pytest.mark.parametrize("player_type", [PlayerType.PLAYER, PlayerType.MULTI_CHANNEL])
-    @pytest.mark.asyncio
     async def test_ma_power_off_ungroups_a_sync_leader(
         self, mock_mass: MagicMock, player_type: PlayerType
     ) -> None:
@@ -1608,7 +1599,6 @@ class TestSyncLeaderPowerOffUngroup:
 
         controller.cmd_ungroup.assert_called_once_with("leader")
 
-    @pytest.mark.asyncio
     async def test_ma_power_off_ungroups_a_sync_leader_once(
         self, mock_mass: MagicMock, running_background_tasks: None
     ) -> None:
@@ -1629,7 +1619,6 @@ class TestSyncLeaderPowerOffUngroup:
         assert leader.group_members == ["leader", "follower"]
         controller.cmd_ungroup.assert_awaited_once_with("leader")
 
-    @pytest.mark.asyncio
     async def test_ma_power_off_ungroups_once_when_the_stop_powers_the_device_off(
         self, mock_mass: MagicMock, running_background_tasks: None
     ) -> None:
@@ -1653,7 +1642,6 @@ class TestSyncLeaderPowerOffUngroup:
         assert leader.powered is False
         controller.cmd_ungroup.assert_awaited_once_with("leader")
 
-    @pytest.mark.asyncio
     async def test_external_power_off_after_an_ma_power_off_still_ungroups(
         self, mock_mass: MagicMock, running_background_tasks: None
     ) -> None:
@@ -1685,7 +1673,6 @@ class TestSyncLeaderPowerOffUngroup:
         assert leader.power_off_issued_at is None
 
     @pytest.mark.parametrize("player_type", [PlayerType.PLAYER, PlayerType.MULTI_CHANNEL])
-    @pytest.mark.asyncio
     async def test_power_off_leaves_the_synced_followers_powered(
         self,
         mock_mass: MagicMock,
@@ -1709,7 +1696,6 @@ class TestSyncLeaderPowerOffUngroup:
         controller.cmd_ungroup.assert_awaited_once_with("leader")
         follower_protocol.power.assert_not_awaited()
 
-    @pytest.mark.asyncio
     async def test_power_off_of_a_groups_leader_leaves_its_members_powered(
         self, mock_mass: MagicMock, running_background_tasks: None
     ) -> None:
@@ -1743,7 +1729,6 @@ class TestSyncLeaderPowerOffUngroup:
         assert ungrouped == ["leader"]
         follower_protocol.power.assert_not_awaited()
 
-    @pytest.mark.asyncio
     async def test_ma_power_off_ungroups_a_leader_synced_over_its_audio_protocol(
         self, mock_mass: MagicMock
     ) -> None:
@@ -2010,7 +1995,6 @@ class TestExternalPowerOffEndsTheQueue:
         assert len(_scheduled_queue_stops(mock_mass)) == 1
         controller.cmd_ungroup.assert_not_called()  # type: ignore[attr-defined]
 
-    @pytest.mark.asyncio
     async def test_the_scheduled_stop_ends_the_players_own_queue(
         self, mock_mass: MagicMock
     ) -> None:
@@ -2023,7 +2007,6 @@ class TestExternalPowerOffEndsTheQueue:
 
         queue_stop.assert_awaited_once_with("p1")
 
-    @pytest.mark.asyncio
     async def test_power_that_comes_straight_back_leaves_the_queue_playing(
         self, mock_mass: MagicMock
     ) -> None:
@@ -2034,7 +2017,6 @@ class TestExternalPowerOffEndsTheQueue:
 
         queue_stop.assert_not_awaited()
 
-    @pytest.mark.asyncio
     async def test_a_power_on_that_overlaps_the_wait_keeps_its_playback(
         self, mock_mass: MagicMock
     ) -> None:
@@ -2062,7 +2044,6 @@ class TestExternalPowerOffEndsTheQueue:
 
         queue_stop.assert_not_awaited()
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize("start", ["switches the power on", "is called off"])
     async def test_the_stop_waits_for_a_start_that_waits_for_players_to_start_up(
         self, mock_mass: MagicMock, start: str
@@ -2093,7 +2074,6 @@ class TestExternalPowerOffEndsTheQueue:
 
         assert queue_stop.await_count == (0 if start == "switches the power on" else 1)
 
-    @pytest.mark.asyncio
     async def test_another_players_queue_is_left_alone(self, mock_mass: MagicMock) -> None:
         """A player hearing someone else's audio must not end that queue."""
         controller, player, protocol, queue_stop = self._standalone_playing_player(mock_mass)
@@ -2106,7 +2086,6 @@ class TestExternalPowerOffEndsTheQueue:
 
         queue_stop.assert_not_awaited()
 
-    @pytest.mark.asyncio
     async def test_an_unavailable_player_is_handled_quietly(self, mock_mass: MagicMock) -> None:
         """A player that went unavailable along with its power is not worth a warning."""
         controller, player, protocol, queue_stop = self._standalone_playing_player(mock_mass)
@@ -2172,7 +2151,6 @@ class TestPlayMediaOverride:
         controller._player_command_locks = {}
         return controller, group, group_protocol, member
 
-    @pytest.mark.asyncio
     async def test_override_disabled_redirects_to_group(self, mock_mass: MagicMock) -> None:
         """With override disabled, play_media on a captured child redirects to the group."""
         controller, _group, _protocol, _member = self._captured_member(mock_mass)
@@ -2191,7 +2169,6 @@ class TestPlayMediaOverride:
         # opted out: redirected to the group leader
         assert played_on == ["g1"]
 
-    @pytest.mark.asyncio
     async def test_override_disabled_redirects_a_player_that_joins_a_group_meanwhile(
         self, mock_mass: MagicMock
     ) -> None:
@@ -2223,7 +2200,6 @@ class TestPlayMediaOverride:
         assert played_on == ["g1"]
         release.assert_not_called()
 
-    @pytest.mark.asyncio
     async def test_override_releases_dynamic_member(self, mock_mass: MagicMock) -> None:
         """With override enabled, play_media on a dynamic group member releases it first."""
         # NOT a static member ⇒ dynamic — can be removed via set_members
@@ -2265,7 +2241,6 @@ class TestPlayMediaOverride:
         # ... and then play_media was issued directly on the member, NOT on the group
         assert played_on == ["member"]
 
-    @pytest.mark.asyncio
     async def test_override_stops_static_group(self, mock_mass: MagicMock) -> None:
         """With override enabled, play_media on a STATIC group member stops the group."""
         # static member - cannot be removed individually; no power control ⇒ stop
@@ -4647,7 +4622,6 @@ class TestScheduleActiveOutputProtocolClear:
             "task_id": "clear_active_protocol_player_1",
         }
 
-    @pytest.mark.asyncio
     async def test_clears_protocol_once_player_idle(self, mock_mass: MagicMock) -> None:
         """The protocol is cleared after waiting for the player to reach IDLE."""
         controller = PlayerController(mock_mass)
