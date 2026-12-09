@@ -67,6 +67,7 @@ def _fake_controller(source_id: str, target_player: MagicMock) -> MagicMock:
     fake.mass.players.cmd_ungroup = AsyncMock()
     fake.mass.players.wait_for_player_update = MagicMock(return_value=_DummyACM())
     fake.mass.streams.is_smart_fades_active = MagicMock(return_value=False)
+    _bind_transfer_steps(fake)
     return fake
 
 
@@ -214,6 +215,7 @@ def _shuffle_controller(
     target_player.offline_by_power_control = False
     fake.mass.players.get_player = MagicMock(return_value=target_player)
     fake.mass.streams.is_smart_fades_active = MagicMock(return_value=False)
+    _bind_transfer_steps(fake)
     return fake
 
 
@@ -961,6 +963,12 @@ async def test_a_transfer_starts_a_target_a_group_took_once_it_let_go_of_the_pla
 
     fake.play_index.assert_awaited_once_with("tgt", item.queue_item_id, 20)
     assert locked_at_start == [not taken]
+
+
+def _bind_transfer_steps(fake: MagicMock) -> None:
+    """Let the controller stand-in run the real private steps of a transfer."""
+    for name in ("_position_to_keep", "_put_content_state"):
+        setattr(fake, name, getattr(PlayerQueuesController, name).__get__(fake))
 
 
 def _with_real_locks(fake: MagicMock) -> PlayerController:

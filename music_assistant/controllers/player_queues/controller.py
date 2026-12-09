@@ -1609,17 +1609,9 @@ class PlayerQueuesController(
 
             # capture source state before stopping (stop resets these)
             source_items = self._queue_data[source_queue_id].items
-            if source_queue.state == PlaybackState.PLAYING:
-                # use the live playback clock while actively playing
-                source_resume_pos = int(source_queue.corrected_elapsed_time)
-            elif source_queue.ended:
-                # a queue that played to its end starts over, so it has no position to carry
-                source_resume_pos = 0
-            else:
-                # when not playing the live clock is stale, so use the stored resume position
-                source_resume_pos = int(
-                    source_queue.resume_pos or self._last_played_position(source_queue)
-                )
+            source_resume_pos = self._position_to_keep(
+                source_queue, source_queue.corrected_elapsed_time
+            )
             source_current_index = source_queue.current_index
             source_current_item = source_queue.current_item
 
@@ -1629,11 +1621,6 @@ class PlayerQueuesController(
                 await self.stop(source_queue_id)
 
             target_queue.repeat_mode = source_queue.repeat_mode
-            target_queue.shuffle_enabled = source_queue.shuffle_enabled
-            # so playback keeps ordering Smart Fades batches behind the same item there
-            self._queue_data[target_queue_id].fade_ordered_until = self._queue_data[
-                source_queue_id
-            ].fade_ordered_until
             # carry over the pinned overrides (or follow-global state) and re-resolve the target
             self._queue_data[target_queue_id].crossfade_override = self._queue_data[
                 source_queue_id
@@ -1648,24 +1635,12 @@ class PlayerQueuesController(
                 self._queue_data[source_queue_id].source_items
             )
             target_queue.sources = list(source_queue.sources)
-            target_queue.is_dynamic = source_queue.is_dynamic
-            target_queue.smart_shuffle_active = self.is_smart_shuffle_active(target_queue)
-            self._queue_data[target_queue_id].enqueued_media_items = list(
-                self._queue_data[source_queue_id].enqueued_media_items
+            self._put_content_state(
+                target_queue_id,
+                self._queue_data[source_queue_id],
+                source_current_index,
+                source_resume_pos,
             )
-            self._queue_data[target_queue_id].credited_albums = set(
-                self._queue_data[source_queue_id].credited_albums
-            )
-            self._queue_data[target_queue_id].userid = self._queue_data[source_queue_id].userid
-            # the items move with their ids, so the play-next picks stay picks on the target
-            self._queue_data[target_queue_id].play_next_item_ids = set(
-                self._queue_data[source_queue_id].play_next_item_ids
-            )
-            target_queue.resume_pos = source_resume_pos
-            target_queue.elapsed_time = source_resume_pos
-            target_queue.elapsed_time_last_updated = time.time()
-            target_queue.ended = source_queue.ended
-            target_queue.current_index = source_current_index
             if source_current_item:
                 target_queue.current_item = source_current_item
                 target_queue.current_item.queue_id = target_queue_id
@@ -2245,16 +2220,7 @@ class PlayerQueuesController(
         queue_data = self._queue_data[queue_id]
         queue = queue_data.queue
         saved = PlayerQueueData.from_cache(queue_data.to_cache(), queue_data.items_to_cache())
-        if queue.state == PlaybackState.PLAYING:
-            # use the live playback clock while actively playing
-            saved.queue.resume_pos = int(self._item_position(queue))
-        elif queue.ended:
-            # a queue that played to its end starts over, so it has no position to keep
-            saved.queue.resume_pos = 0
-        else:
-            # when not playing the live clock is stale, so use the stored resume position
-            saved.queue.resume_pos = int(queue.resume_pos or self._last_played_position(queue))
-        saved.fade_ordered_until = queue_data.fade_ordered_until
+        saved.queue.resume_pos = self._position_to_keep(queue, self._item_position(queue))
         return QueueSnapshot(saved)
 
     async def restore(self, queue_id: str, snapshot: QueueSnapshot) -> None:
@@ -2285,24 +2251,13 @@ class PlayerQueuesController(
             self.mass.cancel_task(task_id)
         self._clear(queue_id, skip_stop=True)
         saved = snapshot.data
-        queue.shuffle_enabled = saved.queue.shuffle_enabled
         self.store_sources(queue, list(saved.source_items))
-        queue.is_dynamic = saved.queue.is_dynamic
-        queue_data.enqueued_media_items = list(saved.enqueued_media_items)
-        queue_data.credited_albums = set(saved.credited_albums)
-        queue_data.userid = saved.userid
-        queue_data.fade_ordered_until = saved.fade_ordered_until
-        queue_data.play_next_item_ids = set(saved.play_next_item_ids)
+        self._put_content_state(queue_id, saved, saved.queue.current_index, saved.queue.resume_pos)
         # the tracker's last state and flow stream describe the replaced content: left in place,
         # a late report of the stopped player is read against the restored items
         queue_data.prev_state = None
         queue_data.flow_mode_stream_log = []
         queue.flow_mode = False
-        queue.ended = saved.queue.ended
-        queue.current_index = saved.queue.current_index
-        queue.resume_pos = saved.queue.resume_pos
-        queue.elapsed_time = saved.queue.resume_pos
-        queue.elapsed_time_last_updated = time.time()
         self.update_items(queue_id, [replace(item, queue_id=queue_id) for item in saved.items])
         queue.current_item = self.get_item(queue_id, queue.current_index)
         queue.next_item = (
@@ -3872,3 +3827,36 @@ class PlayerQueuesController(
         # a group queue follows the playback method of the member that leads it
         for queue_id in list(self._queue_data):
             self._refresh_crossfade_available(queue_id)
+
+    def _position_to_keep(self, queue: PlayerQueue, live_position: float) -> int:
+        """Return the position a queue's content keeps, taking the live position while it plays."""
+        if queue.state == PlaybackState.PLAYING:
+            # use the live playback clock while actively playing
+            return int(live_position)
+        if queue.ended:
+            # a queue that played to its end starts over, so it has no position to keep
+            return 0
+        # when not playing the live clock is stale, so use the stored resume position
+        return int(queue.resume_pos or self._last_played_position(queue))
+
+    def _put_content_state(
+        self, queue_id: str, content: PlayerQueueData, current_index: int | None, position: int
+    ) -> None:
+        """Put content state on a queue; the caller puts its items, sources and current item."""
+        queue_data = self._queue_data[queue_id]
+        queue = queue_data.queue
+        queue.shuffle_enabled = content.queue.shuffle_enabled
+        # so playback keeps ordering Smart Fades batches behind the same item there
+        queue_data.fade_ordered_until = content.fade_ordered_until
+        queue.is_dynamic = content.queue.is_dynamic
+        queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
+        queue_data.enqueued_media_items = list(content.enqueued_media_items)
+        queue_data.credited_albums = set(content.credited_albums)
+        queue_data.userid = content.userid
+        # the items keep their ids, so the play-next picks stay picks on the queue
+        queue_data.play_next_item_ids = set(content.play_next_item_ids)
+        queue.resume_pos = position
+        queue.elapsed_time = position
+        queue.elapsed_time_last_updated = time.time()
+        queue.ended = content.queue.ended
+        queue.current_index = current_index
