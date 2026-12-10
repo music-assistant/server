@@ -195,6 +195,27 @@ async def test_an_album_of_several_artists_gets_the_artists_of_its_release(
     assert release_by_tracks.await_args_list[0].args[:2] == ("My Life in the Bush of Ghosts", None)
 
 
+async def test_an_album_nfo_beats_the_album_artists_of_the_release(
+    mass: MusicAssistant, library: Library, release_by_tracks: AsyncMock
+) -> None:
+    """The album artist an album.nfo names stays, while the release fills the rest."""
+    release_by_tracks.side_effect = _musicbrainz_knows(_duets_release())
+    _add_duets(library)
+    (library.root / "Bush of Ghosts" / "album.nfo").write_bytes(
+        b"<album><title>My Life in the Bush of Ghosts</title>"
+        b"<albumartist>Brian Eno</albumartist></album>"
+    )
+    provider = await _load_provider(mass, library)
+
+    await _sync(provider, library)
+
+    assert await _album_artists(mass) == {"My Life in the Bush of Ghosts": ["Brian Eno"]}
+    assert (await _track(mass, "Bush of Ghosts/Regiment.mp3"))["mbid"] == _mbid(
+        "recording-Regiment"
+    )
+    release_by_tracks.assert_awaited_once()
+
+
 async def test_an_album_without_track_numbers_gets_them_with_its_ids(
     mass: MusicAssistant, library: Library, release_by_tracks: AsyncMock
 ) -> None:

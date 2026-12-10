@@ -74,7 +74,8 @@ and takes none from its folder), its year, the album artists of the release with
 ids, the release group id, the release id only when no other edition fits as well, and the title,
 disc number, track number and recording id of the paired release track for a file without them, with
 its release track id under the same condition as the release id. A title read from a file name gives
-way to the title of the release track.
+way to the title of the release track, and the album artists of the release to the one album artist
+an `album.nfo` of the album folder names.
 
 The track artists follow the credit of the paired release track (its own, else that of its
 recording), for a file without MusicBrainz artist ids. A file without artist tag takes the
@@ -118,10 +119,11 @@ artist folder is named after it (the folder the album artist is matched to).
 A track without an album artist tag gets its album artist in this order:
 
 1. the one album artist of the album folder's `album.nfo`;
-2. Various Artists, when every track of the album is flagged as a compilation;
-3. the main artist of all tracks: the first track artist, or an artist every main artist starts
+2. the album artists of the MusicBrainz release its album was matched to;
+3. Various Artists, when every track of the album is flagged as a compilation;
+4. the main artist of all tracks: the first track artist, or an artist every main artist starts
    with ("Queen" for "Queen" and "Queen & David Bowie"); a duet keeps its own track artist;
-4. with several main artists, Various Artists when no two artists share a disc and track
+5. with several main artists, Various Artists when no two artists share a disc and track
    number (without a disc tag, the folder of the file is its disc); when they do, the folder
    holds a same-named album for each artist, and each artist's tracks become an album of their
    own.
