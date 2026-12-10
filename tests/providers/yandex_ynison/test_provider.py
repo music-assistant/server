@@ -6010,12 +6010,52 @@ class TestVolumeSync:
 
         assert client_cls.call_args.kwargs["volume"] == 63
 
+    async def test_unsupported_volume_control_does_not_abort_state_handling(self) -> None:
+        """Players without volume control keep handling playback when peer volume arrives."""
+        provider = _make_provider()
+        provider._ynison = _mock_ynison(
+            _make_ynison_state(
+                playable_list=[{"playable_id": "t1"}], device_id=provider._device_id
+            ),
+            device_id=provider._device_id,
+        )
+        player = MagicMock(player_id="player1", name="Player 1", volume_level=None)
+        provider.mass.players.get_player.return_value = player
+        provider.mass.players.cmd_volume_set = AsyncMock(
+            side_effect=UnsupportedFeaturedException("no volume control")
+        )
+        provider._activate_playback = AsyncMock()
+        state = YnisonState(
+            active_device_id=provider._device_id,
+            devices=[
+                {
+                    "info": {"device_id": provider._device_id},
+                    "volume_info": {"volume": 0.45, "version": {"device_id": "phone"}},
+                }
+            ],
+            player_state={
+                "status": {"paused": False, "progress_ms": 0, "duration_ms": 180000},
+                "player_queue": {
+                    "playable_list": [{"playable_id": "t1"}],
+                    "current_playable_index": 0,
+                },
+            },
+        )
+
+        await provider._handle_ynison_state(state)
+        provider._activate_playback.assert_awaited_once_with(state)
+        assert provider.mass.players.cmd_volume_set.await_count == 1
+
+        # Repeated identical volume frame is suppressed cleanly without retrying cmd_volume_set.
+        await provider._handle_ynison_state(state)
+        assert provider.mass.players.cmd_volume_set.await_count == 1
+
 
 class TestAuditHardening:
     """Regression tests for RADIO, stream cache, play_media recovery and metadata."""
 
-    async def test_wave_queue_session_id_and_batch_id_used_on_replenish(self) -> None:
-        """WaveQueue session_id targets get_rotor_station_tracks and attaches batch_id."""
+    async def test_wave_queue_refill_uses_entity_id_and_attaches_batch_id(self) -> None:
+        """WaveQueue refills keep passing entity_id as station_id and attach batch_id."""
         provider = _make_provider()
         state = _make_ynison_state(
             current_playable_index=0,
@@ -6044,7 +6084,7 @@ class TestAuditHardening:
         )
 
         provider._yandex_provider.get_rotor_station_tracks.assert_awaited_once_with(
-            "wave-sess-123", queue="t1"
+            "user:onyourwave", queue="t1"
         )
         assert expanded is not None
         assert expanded[1]["track_info"] == {"batch_id_optional": "batch-99"}

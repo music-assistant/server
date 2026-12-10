@@ -73,7 +73,6 @@ from .queue_model import (
     NavigationOutcome,
     YnisonQueueView,
     radio_items,
-    radio_session_id,
     repeat_from_ynison,
 )
 from .streaming import (
@@ -1541,6 +1540,9 @@ class YandexYnisonProvider(PluginProvider):
             self._last_volume_sent = None
             try:
                 await self.mass.players.cmd_volume_set(owner_id, level)
+            except UnsupportedFeaturedException as err:
+                self.logger.debug("Player %s does not support volume control: %s", owner_id, err)
+                return
             except (PlayerCommandFailed, PlayerUnavailableError) as err:
                 self._last_volume_applied = previous_level
                 self._last_volume_sent = previous_sent
@@ -2272,28 +2274,26 @@ class YandexYnisonProvider(PluginProvider):
 
         client = self._ynison
         generation = client.queue_generation if client else None
-        station_id = radio_session_id(client.queue_snapshot()) if client else None
 
         # Determine the last track ID for pagination
         last_track_id: str | None = None
         if playable_list:
             last_track_id = playable_list[-1].get("playable_id")
 
-        target_station = station_id or entity_id
         self.logger.info(
             "Fetching more tracks for %s station %s (queue=%s)",
             entity_type,
-            target_station,
+            entity_id,
             last_track_id,
         )
 
         try:
             async with self._api_throttler.acquire():
                 tracks, batch_id = await self._yandex_provider.get_rotor_station_tracks(
-                    target_station, queue=last_track_id
+                    entity_id, queue=last_track_id
                 )
         except MusicAssistantError:
-            self.logger.exception("Failed to fetch radio tracks for %s", target_station)
+            self.logger.exception("Failed to fetch radio tracks for %s", entity_id)
             return None
 
         if self._ynison is not client or (client and client.queue_generation != generation):

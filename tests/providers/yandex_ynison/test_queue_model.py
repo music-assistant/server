@@ -13,7 +13,6 @@ from music_assistant.providers.yandex_ynison.queue_model import (
     YnisonQueueView,
     plan_navigation,
     radio_items,
-    radio_session_id,
     repeat_from_ynison,
     replace_items,
     set_index,
@@ -286,19 +285,3 @@ def test_radio_items_attach_batch_id_when_present() -> None:
     tracks = [SimpleNamespace(id=1, title="One", albums=[], cover_uri=None)]
     items = radio_items(tracks, "radio-origin", batch_id="batch-42")
     assert items[0]["track_info"] == {"batch_id_optional": "batch-42"}
-
-
-def test_radio_session_id_extracts_wave_session() -> None:
-    """WaveQueue session_id is extracted safely from player_queue."""
-    queue = {
-        "queue": {
-            "wave_queue": {
-                "entity_options": {
-                    "wave_entity_optional": {"session_id": "wave-session-99"},
-                }
-            }
-        }
-    }
-    assert radio_session_id(queue) == "wave-session-99"
-    assert radio_session_id({}) is None
-    assert radio_session_id({"queue": {"wave_queue": {}}}) is None

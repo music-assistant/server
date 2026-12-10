@@ -247,29 +247,6 @@ def set_shuffle(
     player_state["player_queue"] = queue
 
 
-def radio_session_id(queue: Mapping[str, Any]) -> str | None:
-    """
-    Extract the rotor/wave session identifier from a Ynison player queue.
-
-    :param queue: Ynison ``player_queue`` payload.
-    :return: Wave session id when present and non-empty, otherwise ``None``.
-    """
-    inner = queue.get("queue")
-    if not isinstance(inner, Mapping):
-        return None
-    wave = inner.get("wave_queue")
-    if not isinstance(wave, Mapping):
-        return None
-    options = wave.get("entity_options")
-    if not isinstance(options, Mapping):
-        return None
-    wave_entity = options.get("wave_entity_optional")
-    if not isinstance(wave_entity, Mapping):
-        return None
-    session_id = wave_entity.get("session_id")
-    return session_id if isinstance(session_id, str) and session_id else None
-
-
 def radio_items(
     tracks: Sequence[Any], origin: str, *, batch_id: str | None = None
 ) -> list[dict[str, Any]]:
