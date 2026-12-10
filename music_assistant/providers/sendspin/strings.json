@@ -54,13 +54,13 @@
       "label": "This device is paired. The connection is encrypted and authenticated."
     },
     "security_status_pairing_lost": {
-      "label": "This device lost its pairing with Music Assistant and cannot play. Use Reconfigure to pair it again, or Unpair to remove the old pairing."
+      "label": "This device lost its pairing with Music Assistant and cannot play. Set up the player again to pair it, or unpair it to remove the old pairing."
     },
     "security_status_guest": {
       "label": "This device is connected through guest access. The connection is encrypted but not verified, which the device allows on purpose."
     },
     "security_status_guest_pairable": {
-      "label": "This device is connected through guest access. It also supports pairing for a permanent, verified connection - use Reconfigure to set that up."
+      "label": "This device is connected through guest access. It also supports pairing for a permanent, verified connection. Set up the player again to pair it."
     },
     "pairing_error_generic": {
       "label": "Pairing failed. Please try again."
