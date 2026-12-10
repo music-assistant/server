@@ -373,6 +373,28 @@ async def test_a_next_track_request_ending_after_the_playing_one_frees_a_slot_on
     await harness.settle()
 
 
+async def test_a_next_track_kept_for_the_new_leader_is_freed_for_a_track_without_audio() -> None:
+    """A skip after a new group leader asked again for the playing track still frees the slot."""
+    playing, upcoming = _item("playing", LIMITED), _item("upcoming", LIMITED)
+    harness = _Harness(playing, upcoming, _item("third"))
+    harness.details_released.set()
+    _buffer(playing).is_buffering = False
+    _buffer(playing).is_playable = True
+    harness.queue_data.last_served_item_id = "upcoming"
+    replay, new_leader = harness.start("playing")
+    await _stream_first_chunk(new_leader)
+    new_leader.drop()
+    await replay
+    await harness.settle()
+    harness.release.assert_not_awaited()
+
+    with pytest.raises(web.HTTPNotFound):
+        await harness.start("third")[0]
+    await harness.settle()
+
+    _buffer(upcoming).clear.assert_awaited_once()
+
+
 async def test_a_track_dropped_after_the_next_request_hands_its_slot_over() -> None:
     """The next request usually arrives before the server notices the drop on its next write."""
     dropped, upcoming = _item("dropped", LIMITED), _item("upcoming")

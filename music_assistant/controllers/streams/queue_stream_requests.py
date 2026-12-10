@@ -195,9 +195,12 @@ class QueueStreamRequests:
             if item_id in self._requested_item_ids(queue_id, session_id):
                 # still, or again, streamed: it keeps its source and stays recorded
                 continue
+            if not needs_slot:
+                # stays recorded, so a later request that needs a slot still finds it
+                self._ended_item_ids(queue_id, session_id).add(item_id)
+                continue
             self._ended_item_ids(queue_id, session_id).discard(item_id)
-            if needs_slot:
-                await self.mass.player_queues.release_failed_item_source(queue_id, item_id)
+            await self.mass.player_queues.release_failed_item_source(queue_id, item_id)
 
     def mark_served_to_end(self, queue_id: str, session_id: str, queue_item_id: str) -> None:
         """
