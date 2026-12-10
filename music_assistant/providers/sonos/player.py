@@ -295,9 +295,9 @@ class SonosPlayer(PlayerProtocol):
         # (position, queue item served) by the id the speaker held for that position when it
         # fetched it: kept across window rebuilds, which move the items to other positions
         self._served_bindings: dict[str, tuple[int, str]] = {}
-        # (report id, whether the speaker played on) of the failures already handled, so the
-        # speaker's resends are not handled again
-        self.reported_playback_errors: deque[tuple[str, bool]] = deque(
+        # (report id, whether the speaker played on, milliseconds it had played) of the failures
+        # already handled, so the speaker's resends are not handled again
+        self.reported_playback_errors: deque[tuple[str, bool, int]] = deque(
             maxlen=REPORTED_ERROR_HISTORY
         )
         # the playback session and the items in it the speaker ran out of audio on
