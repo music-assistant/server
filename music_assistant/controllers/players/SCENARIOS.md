@@ -1606,10 +1606,14 @@ and Kitchen lists no members.
 
 Kitchen leads Office and Den and plays its queue. The user ungroups Kitchen: Kitchen's queue
 moves to Office, which plays it as its own queue and leads Den. Kitchen's queue is empty, and
-Kitchen is no longer part of the group.
+Kitchen is no longer part of the group. Den follows Office the same way when it is an AirPlay
+speaker that plays through a Sendspin bridge.
 
-- End-to-end: **possible with** a third player of one kind.
-- Proven by: `test_grouping.py::test_a_leader_that_leaves_its_playing_group_hands_it_to_a_member`
+- End-to-end: **possible with** a third player of one kind. The bridge case also needs a player
+  with Sendspin next to its own protocol and a Sendspin bridge on an AirPlay receiver of the lab.
+- Proven by:
+  - `test_grouping.py::test_a_leader_that_leaves_its_playing_group_hands_it_to_a_member`
+  - `test_grouping.py::test_a_member_on_a_sendspin_bridge_follows_the_new_leader`
 
 ### GROUP-9 · Speakers of two makes group over an audio protocol they share
 
