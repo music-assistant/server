@@ -23,6 +23,10 @@ on:
       important_notes:
         description: "Important notes (breaking changes, critical info, etc.)"
         required: false
+      base_image_version:
+        description: "Base image version to build and test on (e.g., 1.6.3); leave empty for the channel's pin below. For a patch release of an older line"
+        required: false
+        type: string
   workflow_call:
     inputs:
       version:
@@ -150,6 +154,7 @@ jobs:
         env:
           CHANNEL: ${{ inputs.channel }}
           VERSION: ${{ inputs.version }}
+          REQUESTED_BASE_IMAGE_VERSION: ${{ inputs.base_image_version }}
         run: |
           python3 .release-workflow/scripts/release_workflow.py validate-version \
             --channel "$CHANNEL" \
@@ -157,21 +162,30 @@ jobs:
           case "$CHANNEL" in
             stable)
               echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
-              echo "base_image_version=${{ env.BASE_IMAGE_VERSION_STABLE }}" >> "$GITHUB_OUTPUT"
+              base_image_version="${{ env.BASE_IMAGE_VERSION_STABLE }}"
               ;;
             beta)
               echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
-              echo "base_image_version=${{ env.BASE_IMAGE_VERSION_BETA }}" >> "$GITHUB_OUTPUT"
+              base_image_version="${{ env.BASE_IMAGE_VERSION_BETA }}"
               ;;
             rc)
               echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
-              echo "base_image_version=${{ env.BASE_IMAGE_VERSION_STABLE }}" >> "$GITHUB_OUTPUT"
+              base_image_version="${{ env.BASE_IMAGE_VERSION_STABLE }}"
               ;;
             nightly)
               echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
-              echo "base_image_version=${{ env.BASE_IMAGE_VERSION_NIGHTLY }}" >> "$GITHUB_OUTPUT"
+              base_image_version="${{ env.BASE_IMAGE_VERSION_NIGHTLY }}"
               ;;
           esac
+          if [ -n "$REQUESTED_BASE_IMAGE_VERSION" ]; then
+            if ! [[ "$REQUESTED_BASE_IMAGE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "base_image_version must be a version like 1.6.3" >&2
+              exit 1
+            fi
+            base_image_version="$REQUESTED_BASE_IMAGE_VERSION"
+          fi
+          echo "base_image_version=$base_image_version" >> "$GITHUB_OUTPUT"
+          echo "Base image: $base_image_version"
 
       - name: Create immutable-settings token
         id: immutable_token
