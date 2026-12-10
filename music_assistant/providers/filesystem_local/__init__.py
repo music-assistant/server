@@ -676,7 +676,7 @@ class LocalFileSystemProvider(MusicProvider):
                     )
 
             search_name = create_safe_string(search_query, True, True)
-            if len(search_name) >= 3:
+            if len(search_name) >= 3 and (not limit or len(matched_items) < limit):
                 trigrams = dict.fromkeys(
                     search_name[index : index + 3] for index in range(len(search_name) - 2)
                 )
