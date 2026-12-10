@@ -39,6 +39,7 @@ from music_assistant.constants import HOMEASSISTANT_SYSTEM_USER, VERBOSE_LOG_LEV
 from music_assistant.helpers.api import (
     APICommandHandler,
     api_error_message,
+    invalid_arguments_message,
     parse_arguments,
     redact_json_secrets,
     redact_secrets,
@@ -373,7 +374,12 @@ class WebsocketClientHandler:
                     self.mass, msg.args, handler.required_scope
                 ):
                     set_impersonated_user(impersonation_user)
-            args = parse_arguments(handler.signature, handler.type_hints, msg.args)
+            try:
+                args = parse_arguments(handler.signature, handler.type_hints, msg.args)
+            except (LookupError, TypeError, ValueError) as err:
+                self._logger.warning("%s: %s", msg.command, err)
+                await self._send_message(invalid_arguments_message(msg.message_id, err))
+                return
             result: Any = run_api_command(self.mass, handler, args)
             if hasattr(result, "__anext__"):
                 # handle async generator (for really large listings)

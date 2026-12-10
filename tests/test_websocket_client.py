@@ -12,9 +12,13 @@ from music_assistant_models.access import PlaylistAccess
 from music_assistant_models.api import CommandMessage, ErrorResultMessage, SuccessResultMessage
 from music_assistant_models.auth import Scope, User, UserRole
 from music_assistant_models.enums import EventType, FlowStepType, ProviderSharing
-from music_assistant_models.errors import InsufficientPermissions, ProviderStreamHeldError
+from music_assistant_models.errors import (
+    InsufficientPermissions,
+    InvalidDataError,
+    ProviderStreamHeldError,
+)
 from music_assistant_models.event import MassEvent
-from music_assistant_models.media_items import Playlist, ProviderMapping
+from music_assistant_models.media_items import Playlist, ProviderMapping, Radio, Track
 from music_assistant_models.setup_flow import SetupFlowStep
 
 from music_assistant.controllers.config.flows import SetupFlowAccess, SetupFlowMixin
@@ -52,6 +56,11 @@ async def _acting_user_command() -> str | None:
     """Test command target that tells which user it ran as."""
     user = get_current_user()
     return user.user_id if user else None
+
+
+async def _track_name_command(track: Track) -> str:
+    """Test command target that takes a track."""
+    return track.name
 
 
 def _create_client(
@@ -247,6 +256,22 @@ async def test_an_errors_structured_data_reaches_the_client() -> None:
     assert isinstance(message, ErrorResultMessage)
     assert message.error_code == ProviderStreamHeldError.error_code
     assert message.data == {"queue_id": "k"}
+
+
+async def test_an_argument_of_the_wrong_media_type_answers_invalid_data() -> None:
+    """A radio sent where a track is expected answers with the parser's text and logs a warning."""
+    handler = APICommandHandler.parse("test/track", _track_name_command)
+    client = _create_client(UserRole.ADMIN, handler)
+    radio = Radio(item_id="1", provider="library", name="Radio", provider_mappings=set())
+
+    await client._run_handler(
+        handler,
+        CommandMessage(message_id="1", command="test/track", args={"track": radio.to_dict()}),
+    )
+
+    assert _sent_error_code(client) == str(InvalidDataError.error_code)
+    assert _sent_error_details(client) == "Invalid MediaType: expected track, got radio"
+    client._logger.warning.assert_called_once()
 
 
 @pytest.mark.asyncio

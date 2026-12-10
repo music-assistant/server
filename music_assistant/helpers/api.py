@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Final, TypeVar, Union, get_args, get_orig
 
 from mashumaro.exceptions import MissingField
 from music_assistant_models.api import ErrorResultMessage
+from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.media_items.media_item import MediaItem
 
 from music_assistant.helpers.json import JSON_DECODE_EXCEPTIONS, json_dumps, json_loads
@@ -304,6 +305,18 @@ def api_error_message(message_id: str, error: MusicAssistantError) -> ErrorResul
     )
 
 
+def invalid_arguments_message(message_id: str, error: Exception) -> ErrorResultMessage:
+    """
+    Return the message that tells an API client the arguments of its command could not be parsed.
+
+    :param message_id: The id of the command the error answers.
+    :param error: The error the argument parser raised.
+    """
+    # str() of a KeyError quotes its message
+    details = error.args[0] if isinstance(error, KeyError) and error.args else str(error)
+    return ErrorResultMessage(message_id, InvalidDataError.error_code, details)
+
+
 def resolve_player_ids(mass: MusicAssistant, args: Mapping[str, Any]) -> dict[str, Any]:
     """
     Return the arguments of an API command with the legacy player ids in them resolved.
@@ -357,7 +370,7 @@ def parse_value(
             and issubclass(value_type, MediaItem)
             and value["media_type"] != value_type.media_type
         ):
-            msg = "Invalid MediaType"
+            msg = f"Invalid MediaType: expected {value_type.media_type}, got {value['media_type']}"
             raise ValueError(msg)
         return value_type.from_dict(value)
 

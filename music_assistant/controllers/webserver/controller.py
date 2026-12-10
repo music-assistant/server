@@ -77,6 +77,7 @@ from music_assistant.controllers.webserver.helpers.ssl import (
 )
 from music_assistant.helpers.api import (
     api_error_message,
+    invalid_arguments_message,
     parse_arguments,
     redact_json_secrets,
     run_api_command,
@@ -1095,12 +1096,8 @@ class WebserverController(CoreController):
         """
         # like the websocket, answer with the parser's own text and no translation
         self.logger.warning("%s: %s", command_msg.command, error)
-        # str() of a KeyError quotes its message
-        details = error.args[0] if isinstance(error, KeyError) and error.args else str(error)
         return await self._error_response(
-            request,
-            400,
-            ErrorResultMessage(command_msg.message_id, InvalidDataError.error_code, details),
+            request, 400, invalid_arguments_message(command_msg.message_id, error)
         )
 
     async def _error_response(
