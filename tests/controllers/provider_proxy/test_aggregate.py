@@ -113,10 +113,24 @@ def test_query_drops_a_url_the_proxy_refuses(url: str, kept: bool) -> None:
     assert query == ([("url", url)] if kept else [])
 
 
+def test_query_leaves_out_the_release_group_listing_only_for_an_album_that_asks() -> None:
+    """An album asking without the listing gets listing=0; the other kinds never do."""
+    assert ("listing", "0") not in aggregate_query(MediaType.ALBUM, ALBUM_EVIDENCE, ())
+    assert ("listing", "0") in aggregate_query(
+        MediaType.ALBUM, ALBUM_EVIDENCE, (), group_listing=False
+    )
+    mbid = AggregateEvidence(mbid=ALBUM_EVIDENCE.mbid)
+    for kind in (MediaType.ARTIST, MediaType.TRACK):
+        assert aggregate_query(kind, mbid, (), group_listing=False) == aggregate_query(
+            kind, mbid, ()
+        )
+
+
 def test_query_without_evidence_is_empty() -> None:
     """Without evidence there is nothing to ask, whatever services are named."""
     assert aggregate_query(MediaType.ALBUM, AggregateEvidence(), ("spotify",)) == []
     assert aggregate_query(MediaType.PLAYLIST, ALBUM_EVIDENCE, ()) == []
+    assert aggregate_query(MediaType.ALBUM, AggregateEvidence(), (), group_listing=False) == []
 
 
 # an answer
@@ -181,6 +195,16 @@ async def test_background_and_refresh_are_marked(registered: Rig) -> None:
     finally:
         BYPASS_CACHE.reset(token)
     assert _query(rig)[-2:] == [("priority", "low"), ("refresh", "1")]
+
+
+async def test_an_album_can_be_asked_for_without_its_release_group_listing(
+    registered: Rig,
+) -> None:
+    """An album asked for without the listing sends listing=0."""
+    rig = registered
+    rig.proxy.answers.append(_answer("album-release-group.json"))
+    await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE, group_listing=False)
+    assert ("listing", "0") in _query(rig)
 
 
 async def test_without_evidence_nothing_is_asked(registered: Rig) -> None:

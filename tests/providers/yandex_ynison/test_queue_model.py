@@ -278,3 +278,10 @@ def test_radio_items_map_tracks_to_playables() -> None:
             "cover_url_optional": "",
         },
     ]
+
+
+def test_radio_items_attach_batch_id_when_present() -> None:
+    """A non-empty batch_id populates track_info.batch_id_optional."""
+    tracks = [SimpleNamespace(id=1, title="One", albums=[], cover_uri=None)]
+    items = radio_items(tracks, "radio-origin", batch_id="batch-42")
+    assert items[0]["track_info"] == {"batch_id_optional": "batch-42"}

@@ -201,6 +201,15 @@ class WiimPlayer(PlayerProtocol):
         return True
 
     @property
+    def stops_on_pause(self) -> bool:
+        """Return True while the device loads our stream: it refuses a pause until it plays."""
+        return (
+            self._queue_id is not None
+            and self._attr_active_source == self._queue_id
+            and self.device.playing_status == PlayingStatus.LOADING
+        )
+
+    @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
@@ -415,7 +424,7 @@ class WiimPlayer(PlayerProtocol):
             await self.device.async_pause()
         except WiimException as err:
             self._handle_command_error("pause", err)
-            return
+            raise PlayerCommandFailed(f"{self._attr_name} did not pause: {err}") from err
         await self._sync_position()
 
     async def stop(self) -> None:

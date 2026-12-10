@@ -49,17 +49,11 @@ def make_version_block(device_id: str) -> dict[str, Any]:
     }
 
 
-def insert_shuffle_indices(
-    order: list[int], position: int, count: int, *, after_current: int | None = None
-) -> list[int]:
-    """Return a shuffle permutation after inserting original-list positions."""
+def insert_shuffle_indices(order: list[int], position: int, count: int) -> list[int]:
+    """Return a shuffle permutation after appending original-list positions."""
     shifted = [index + count if index >= position else index for index in order]
     inserted = list(range(position, position + count))
-    if after_current is None:
-        return [*shifted, *inserted]
-    shifted_current = after_current + count if after_current >= position else after_current
-    logical_position = shifted.index(shifted_current) + 1
-    return [*shifted[:logical_position], *inserted, *shifted[logical_position:]]
+    return [*shifted, *inserted]
 
 
 class YnisonQueueView:
@@ -253,25 +247,29 @@ def set_shuffle(
     player_state["player_queue"] = queue
 
 
-def radio_items(tracks: Sequence[Any], origin: str) -> list[dict[str, Any]]:
+def radio_items(
+    tracks: Sequence[Any], origin: str, *, batch_id: str | None = None
+) -> list[dict[str, Any]]:
     """
     Map rotor tracks to Ynison playables.
 
     :param tracks: Track objects returned by the rotor API.
     :param origin: ``from`` value of the queue the items join.
+    :param batch_id: Optional rotor batch identifier attached to ``track_info``.
     """
     items: list[dict[str, Any]] = []
     for track in tracks:
         albums = getattr(track, "albums", None)
         album_id = str(albums[0].id) if albums and albums[0].id else ""
-        items.append(
-            {
-                "playable_id": str(track.id),
-                "album_id_optional": album_id,
-                "playable_type": "TRACK",
-                "from": origin,
-                "title": track.title or "",
-                "cover_url_optional": getattr(track, "cover_uri", None) or "",
-            }
-        )
+        item: dict[str, Any] = {
+            "playable_id": str(track.id),
+            "album_id_optional": album_id,
+            "playable_type": "TRACK",
+            "from": origin,
+            "title": track.title or "",
+            "cover_url_optional": getattr(track, "cover_uri", None) or "",
+        }
+        if batch_id:
+            item["track_info"] = {"batch_id_optional": batch_id}
+        items.append(item)
     return items

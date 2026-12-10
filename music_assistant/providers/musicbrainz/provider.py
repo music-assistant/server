@@ -407,7 +407,12 @@ class MusicbrainzProvider(MetadataProvider):
 
     @asynccontextmanager
     async def aggregate_answer(
-        self, kind: MediaType, evidence: AggregateEvidence, *, aggregate_only: bool = False
+        self,
+        kind: MediaType,
+        evidence: AggregateEvidence,
+        *,
+        aggregate_only: bool = False,
+        group_listing: bool = True,
     ) -> AsyncGenerator[None]:
         """
         Answer the MusicBrainz requests within the block from the provider proxy's aggregate.
@@ -421,6 +426,8 @@ class MusicbrainzProvider(MetadataProvider):
         :param evidence: The item's identifiers, see :meth:`aggregate_evidence`.
         :param aggregate_only: Raise AggregateMissError for a request neither the aggregate
             nor MA's own cache answers, instead of asking MusicBrainz.
+        :param group_listing: Whether an album's aggregate includes the first page of its release
+            group's releases.
         """
         if not self.mass.provider_proxy.active:
             if aggregate_only:
@@ -430,7 +437,11 @@ class MusicbrainzProvider(MetadataProvider):
                 yield
             return
         async with self._api_client.aggregate_scope(
-            kind, evidence, self._linked_service_domains(), aggregate_only
+            kind,
+            evidence,
+            self._linked_service_domains(),
+            aggregate_only,
+            group_listing=group_listing,
         ):
             yield
 

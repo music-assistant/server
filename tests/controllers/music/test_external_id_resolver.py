@@ -294,19 +294,24 @@ def _load(
     return musicbrainz
 
 
-def _record_aggregate_scopes(musicbrainz: MagicMock, lookup: str) -> list[Any]:
+def _record_aggregate_scopes(
+    musicbrainz: MagicMock, lookup: str, options: list[dict[str, Any]] | None = None
+) -> list[Any]:
     """
     Record the aggregate scopes the MusicBrainz mock opens, and the scope a lookup ran in.
 
     :param musicbrainz: The MusicBrainz provider mock.
     :param lookup: The name of the lookup method whose scope is recorded.
+    :param options: When given, receives the keyword options each scope was opened with.
     :return: Each scope's kind and evidence as it opens, then the scope the lookup ran in.
     """
     scopes: list[Any] = []
     active: list[Any] = []
 
     @asynccontextmanager
-    async def _scope(kind: MediaType, evidence: AggregateEvidence, **_kwargs: Any) -> Any:
+    async def _scope(kind: MediaType, evidence: AggregateEvidence, **kwargs: Any) -> Any:
+        if options is not None:
+            options.append(kwargs)
         scopes.append((kind, evidence))
         active.append((kind, evidence))
         try:
@@ -654,12 +659,14 @@ async def test_release_is_fetched_through_its_link(music: MusicController) -> No
 async def test_release_is_read_through_the_aggregate_of_its_id(music: MusicController) -> None:
     """A release opened by its id is read through the provider proxy's aggregate of that id."""
     musicbrainz = _load(music, _album_provider("spotify_1"), release=_release())
-    scopes = _record_aggregate_scopes(musicbrainz, "get_release_details")
+    options: list[dict[str, Any]] = []
+    scopes = _record_aggregate_scopes(musicbrainz, "get_release_details", options)
 
     await _resolve_release(music)
 
     scope = (MediaType.ALBUM, AggregateEvidence(mbid=RELEASE_ID))
     assert scopes == [scope, ("lookup in", scope)]
+    assert options == [{"group_listing": False}]
 
 
 async def test_recording_is_read_through_the_aggregate_of_its_id(music: MusicController) -> None:

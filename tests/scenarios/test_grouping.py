@@ -261,6 +261,59 @@ async def test_a_leader_that_leaves_its_playing_group_hands_it_to_a_member(
     assert kitchen_queue.items == 0
 
 
+async def test_a_member_on_a_sendspin_bridge_follows_the_new_leader(
+    scenario: Scenario,
+) -> None:
+    """
+    A member that plays through a Sendspin bridge regroups under the member that takes over.
+
+    Office, a Home Assistant player, joins Kitchen through its Sendspin protocol. Den, an
+    AirPlay speaker, joins through the Sendspin bridge that rides on it.
+    """
+    sendspin = await scenario.add_provider("sendspin")
+    hass = await scenario.add_provider("hass_players")
+    airplay = await scenario.add_provider("airplay")
+    can_group_with = {sendspin.instance_id}
+    kitchen = sendspin.protocol(
+        "sendspin_kitchen",
+        "Kitchen",
+        supported_features=set(GROUPING),
+        can_group_with=can_group_with,
+    )
+    office = hass.protocol("hass_office", "Office", identifiers=_device(50))
+    office_sendspin = sendspin.protocol(
+        "sendspin_office",
+        "Office",
+        role="audio",
+        identifiers=_device(50),
+        supported_features=set(GROUPING),
+        can_group_with=can_group_with,
+    )
+    den = airplay.protocol("airplay_den", "Den", identifiers=_device(51))
+    den_bridge = sendspin.protocol(
+        "sendspin_bridge_den",
+        "Den",
+        role="audio",
+        underlying_protocol_id="airplay_den",
+        supported_features=set(GROUPING),
+        can_group_with=can_group_with,
+    )
+    for protocol in (kitchen, office, office_sendspin, den, den_bridge):
+        await scenario.register(protocol)
+    await scenario.idle()
+    kitchen_id = _player_id(scenario, kitchen)
+    office_id, den_id = _player_id(scenario, office), _player_id(scenario, den)
+    await scenario.mass.players.cmd_set_members(kitchen_id, player_ids_to_add=[office_id, den_id])
+    await scenario.play(kitchen_id)
+
+    await scenario.mass.players.cmd_ungroup(kitchen_id)
+    await scenario.idle()
+
+    assert _state(scenario, office_id).group_members == [office_id, den_id]
+    assert _state(scenario, den_id).synced_to == office_id
+    assert _active_output(scenario, den_id) == "sendspin_bridge_den"
+
+
 async def _mixed_makes(scenario: Scenario) -> tuple[FakeProtocol, str, str]:
     """
     Attach a Sonos and a WiiM speaker that both have AirPlay, and nothing else in common.

@@ -69,7 +69,11 @@ class AggregateAnswer:
 
 
 def aggregate_query(
-    kind: MediaType, evidence: AggregateEvidence, services: Collection[str]
+    kind: MediaType,
+    evidence: AggregateEvidence,
+    services: Collection[str],
+    *,
+    group_listing: bool = True,
 ) -> list[tuple[str, str]]:
     """
     Return the query of an aggregate request, empty when no evidence is left to send.
@@ -80,6 +84,8 @@ def aggregate_query(
     :param kind: ARTIST, ALBUM or TRACK; any other kind gets no query.
     :param evidence: The item's identifiers.
     :param services: Domains of the install's streaming providers.
+    :param group_listing: Whether an album's aggregate includes the first page of its release
+        group's releases.
     """
     if kind not in AGGREGATE_KINDS:
         return []
@@ -98,6 +104,8 @@ def aggregate_query(
         query += [("isrc", isrc) for isrc in isrcs[:MAX_EVIDENCE_VALUES]]
     if not query:
         return []
+    if kind == MediaType.ALBUM and not group_listing:
+        query.append(("listing", "0"))
     domains = list(dict.fromkeys(domain for domain in services if _SERVICE_DOMAIN.match(domain)))
     if domains:
         query.append(("services", ",".join(domains[:MAX_SERVICES])))
