@@ -914,6 +914,18 @@ def test_a_group_member_leaves_reporting_playback_errors_to_the_coordinator(
     assert not caplog.records
 
 
+def test_the_whole_playback_error_is_logged_at_debug(caplog: pytest.LogCaptureFixture) -> None:
+    """Test every field the speaker sent is in the log, also those the warning leaves out."""
+    player = _make_named_player("Keuken")
+    event = _playback_error(reason="ERROR_CORRUPT_FILE", httpStatus=200, serviceName="ma")
+
+    with caplog.at_level(logging.DEBUG, logger="test.sonos.player"):
+        player._on_playback_error(event)
+
+    debug = [record.getMessage() for record in caplog.records if record.levelno == logging.DEBUG]
+    assert f"Speaker Keuken sent playbackError {event.data}" in debug
+
+
 @pytest.mark.parametrize("item_id", ["abc@3", "abc"], ids=["current load", "legacy bare id"])
 async def test_a_failed_track_hands_its_source_to_the_track_the_speaker_moves_on_to(
     item_id: str,

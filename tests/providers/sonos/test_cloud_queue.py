@@ -1438,6 +1438,22 @@ async def test_a_lost_connection_is_only_reported_as_a_warning_on_a_stream(
     )
 
 
+async def test_the_whole_reported_item_is_logged_at_debug(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Every field of the item the speaker reported a failure for is in the log."""
+    player = _player_for_error_reports()
+    report = _error_report("final")
+    request = MagicMock()
+    request.json = AsyncMock(return_value={"items": [report]})
+
+    with caplog.at_level(logging.DEBUG, logger="test.sonos.cloud_queue"):
+        await _make_cloud_queue()._handle_sonos_queue_time_played(player, request)
+
+    debug = [record.getMessage() for record in caplog.records if record.levelno == logging.DEBUG]
+    assert f"Speaker Huiskamer reported failed item {report}" in debug
+
+
 async def test_the_speakers_retry_of_a_failure_is_not_reported_again(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

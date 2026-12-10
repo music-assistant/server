@@ -337,6 +337,7 @@ class SonosCloudQueue:
             if player.current_media and player.reports_current_item(wire_id)
             else wire_id
         )
+        self.logger.debug("Speaker %s reported failed item %s", player.display_name, item)
         # nothing else tells us of a real failure. Playback stops while Music Assistant
         # still believes the track is playing
         self.logger.log(

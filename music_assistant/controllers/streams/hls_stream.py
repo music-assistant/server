@@ -11,6 +11,7 @@ track that is mixed with its neighbours is cut from its `MixedTrack`, as a file 
 from __future__ import annotations
 
 import asyncio
+import logging
 import struct
 import time
 from collections import deque
@@ -59,6 +60,12 @@ KEPT_SECONDS: Final[int] = 30
 
 # Seconds between two looks at whether a player still waits for a segment that is held.
 _HOLD_CHECK_INTERVAL: Final[float] = 0.5
+
+# Seconds a segment may wait for its audio before a debug line tells. That is half of the 10
+# seconds a Sonos speaker waits for a segment: a segment that waits longer leaves the speaker
+# little time to fetch it. A seek past what a source at playback pace delivered waits about this
+# long by design, as the source opens there and the new encode makes two segments first.
+_SLOW_SEGMENT_SECONDS: Final[float] = 5
 
 # Seconds an encode waits for a request of the next segment before it ends. A player that
 # plays asks for one every segment; one that pauses asks for nothing, and gets a new encode
@@ -254,6 +261,8 @@ class HlsStream:
         frames: int,
         head_start: int,
         source_read_out: Callable[[], bool],
+        name: str,
+        logger: logging.Logger,
         realtime: bool = False,
     ) -> None:
         """
@@ -265,6 +274,8 @@ class HlsStream:
         :param head_start: Seconds of audio the stream may send ahead at the first request for
             a segment, the start of its allowance (see `ALLOWANCE_RATE`).
         :param source_read_out: Reports whether the source of the item was read to its end.
+        :param name: Name of the item, for the log.
+        :param logger: Logger for a segment that waits long for its audio.
         :param realtime: Whether the source of the item hands its audio over at playback
             pace. The stream then has short segments, a request never waits for an encode to
             make the segments before its own, and a new encode answers its first segment once
@@ -294,6 +305,8 @@ class HlsStream:
         self.audio_end: int | None = None
         self._audio_end_frame = 0
         self._source_read_out = source_read_out
+        self._name = name
+        self._logger = logger
         self._head_start = head_start
         self._kept: dict[int, bytes] = {}
         self._run: _EncodeRun | None = None
@@ -441,8 +454,19 @@ class HlsStream:
                 return None
             if (kept := self._kept.get(index)) is not None:
                 return kept
+            made_from = loop.time()
             async with self._lock:
-                return await self._make_segment(index, open_encode, connected, starts_play)
+                segment = await self._make_segment(index, open_encode, connected, starts_play)
+            if segment is not None and (waited := loop.time() - made_from) >= _SLOW_SEGMENT_SECONDS:
+                self._logger.debug(
+                    "Segment %s of %s of %s waited %.1f seconds for its audio (%s bytes)",
+                    index,
+                    self.segment_count,
+                    self._name,
+                    waited,
+                    len(segment),
+                )
+            return segment
         finally:
             self._requests -= 1
             if not self._requests and self._run is not None and not self._closed:
