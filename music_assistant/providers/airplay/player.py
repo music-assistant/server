@@ -333,6 +333,11 @@ class AirPlayPlayer(PlayerProtocol):
         return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
 
     @property
+    def uses_http_streaming(self) -> bool:
+        """Return False: the audio is pushed to it over RAOP or AirPlay 2."""
+        return False
+
+    @property
     def needs_setup(self) -> bool:
         """Return if the player needs setup."""
         # A stored password satisfies password protection on its own (the binary

@@ -98,6 +98,10 @@ DSD_BUFFER_MAX_BYTES: Final[dict[str, int]] = {
 # Buffer size for radio streams (short rolling buffer)
 RADIO_BUFFER_SIZE: Final[int] = 15
 
+# Seconds of audio a live source may be read ahead of playback speed, so jitter on the way to
+# the player does not underrun it at once.
+LIVE_SOURCE_INPUT_BURST: Final[float] = 0.5
+
 # Seconds an HLS radio input may read ahead of playback, so a slow playlist reload and
 # segment fetch at each boundary does not starve the player. A CDN can stall a segment for
 # about 9 seconds before it answers with an error. Must stay below RADIO_BUFFER_SIZE.

@@ -82,6 +82,9 @@ from music_assistant.helpers.pkce import pkce_challenge
 from music_assistant.mass import MusicAssistant
 from tests.common import set_music_source_access
 
+# the port of every stub websocket connection, so that one from the address the stub gateway
+# dials from is the gateway's own connection
+CLIENT_PORT = 54321
 # a client's PKCE pair, and the arguments of a valid sign-in for the remote app
 CLIENT_VERIFIER = "client-verifier-" + "v" * 40
 CLIENT_CHALLENGE = pkce_challenge(CLIENT_VERIFIER)
@@ -2195,10 +2198,12 @@ def _remote_access_gateway(
     Run a stub remote access gateway that connects from the given address.
 
     :param auth_manager: The authentication manager whose webserver runs the gateway.
-    :param connect_ip: The address the gateway connects to the local websocket on.
+    :param connect_ip: The address the gateway dials its connections from.
     :param sessions: The ids of the live gateway sessions.
     """
-    gateway = MagicMock(local_ws_url=f"ws://{connect_ip}:8095/ws", sessions=dict.fromkeys(sessions))
+    local_ws = MagicMock()
+    local_ws.get_extra_info.side_effect = {"sockname": (connect_ip, CLIENT_PORT)}.get
+    gateway = MagicMock(sessions=dict.fromkeys(sessions, MagicMock(local_ws=local_ws)))
     with patch.object(auth_manager.webserver.remote_access, "gateway", gateway):
         yield
 
@@ -2216,7 +2221,7 @@ def _calling_client(
     :param peer_ip: The address the connection came from.
     """
     transport = MagicMock()
-    transport.get_extra_info.side_effect = {"peername": (peer_ip, 54321)}.get
+    transport.get_extra_info.side_effect = {"peername": (peer_ip, CLIENT_PORT)}.get
     request = make_mocked_request(
         "GET", path, headers=headers, app=web.Application(), transport=transport
     )

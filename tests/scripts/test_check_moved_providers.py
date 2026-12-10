@@ -14,16 +14,19 @@ from scripts.check_moved_providers import (
     MOVED_FILE,
     LookupFailedError,
     NotFoundError,
+    ReadyProvider,
     channels_for,
     offline_problems,
     online_problems,
     parse_changes,
     parse_moved,
+    ready_providers,
 )
 
 BASE_SHA = "0" * 40
 TAGS = ["2.10.12", "2.11.0b8", "2.11.0b9", "2.11.0.dev2026111503", "2.9.4"]
 REMOVED = [("removed", "music_assistant/providers/old_music/manifest.json")]
+REPOSITORY = "someone/ma-provider-old-music"
 
 
 class FakeCatalog:
@@ -56,7 +59,7 @@ class FakeCatalog:
 
 def _listed(version: str | None = "1.0.0", status: str = "listed") -> dict[str, object]:
     """Return an index entry."""
-    return {"status": status, "latest": version}
+    return {"status": status, "latest": version, "repository": REPOSITORY}
 
 
 @pytest.fixture
@@ -289,6 +292,80 @@ def test_a_failed_lookup_fails_the_check(
 
     assert check.main(["--base-branch", "dev", "--base-sha", BASE_SHA]) == 1
     assert "::error::could not ask the community catalog" in capsys.readouterr().out
+
+
+def _shipped(root: Path, *domains: str) -> Path:
+    """Write a manifest for each domain, as the server ships it, and return the root."""
+    for domain in domains:
+        (root / "music_assistant/providers" / domain).mkdir(parents=True)
+        (root / "music_assistant/providers" / domain / "manifest.json").write_text("{}")
+    return root
+
+
+def test_a_moving_provider_offered_everywhere_is_ready(
+    catalog: FakeCatalog, tmp_path: Path
+) -> None:
+    """A provider the registry lists as moving is ready once every channel dev reaches offers it."""
+    catalog.indexes["nightly"]["old_music"] = _listed("1.1.0")
+    catalog.moving = ["old_music", "other_music"]
+
+    assert ready_providers(_shipped(tmp_path, "old_music", "other_music")) == [
+        ReadyProvider(
+            "old_music", REPOSITORY, {"nightly": "1.1.0", "beta": "1.0.0", "2.11": "1.0.0"}
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    ("channel", "entry"),
+    [("beta", None), ("nightly", _listed(None)), ("2.11", _listed(status="blocked"))],
+)
+def test_a_provider_a_channel_does_not_offer_is_not_ready(
+    catalog: FakeCatalog, tmp_path: Path, channel: str, entry: dict[str, object] | None
+) -> None:
+    """A channel without the provider, without a passed version or with it blocked holds it back."""
+    if entry is None:
+        del catalog.indexes[channel]["old_music"]
+    else:
+        catalog.indexes[channel]["old_music"] = entry
+
+    assert ready_providers(_shipped(tmp_path, "old_music")) == []
+
+
+def test_a_provider_is_not_ready_without_the_index_of_the_next_beta(
+    catalog: FakeCatalog, tmp_path: Path
+) -> None:
+    """The channel of the next beta needs an index before a provider can move."""
+    del catalog.indexes["2.11"]
+
+    assert ready_providers(_shipped(tmp_path, "old_music")) == []
+
+
+def test_a_provider_that_left_the_server_is_not_ready(catalog: FakeCatalog, tmp_path: Path) -> None:
+    """A moving provider without a manifest in the server has moved; no index is asked."""
+    assert ready_providers(tmp_path) == []
+    assert catalog.urls == [check.RESERVED_URL]
+
+
+def test_a_provider_that_does_not_move_is_not_ready(catalog: FakeCatalog, tmp_path: Path) -> None:
+    """A provider the catalog offers but the registry does not list as moving stays."""
+    catalog.moving = []
+
+    assert ready_providers(_shipped(tmp_path, "old_music")) == []
+
+
+def test_a_failed_lookup_has_no_ready_providers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """When the community catalog does not answer, the lookup fails rather than finds none."""
+
+    def unreachable(url: str) -> bytes:
+        raise LookupFailedError(url)
+
+    monkeypatch.setattr(check, "_fetch", unreachable)
+
+    with pytest.raises(LookupFailedError):
+        ready_providers(_shipped(tmp_path, "old_music"))
 
 
 def test_the_index_is_the_one_the_server_reads() -> None:

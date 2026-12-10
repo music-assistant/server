@@ -115,7 +115,6 @@ class PlayerView:
     :param player_id: Id of the player.
     :param name: Its name.
     :param type: Its type.
-    :param listed: Whether its state says available and enabled.
     :param iterated: Whether ``iter_players(return_unavailable=False)`` yields it.
     :param available_for_playback: Whether it can play now.
     :param powered: Its power state.
@@ -139,7 +138,6 @@ class PlayerView:
     player_id: str
     name: str
     type: PlayerType
-    listed: bool = True
     iterated: bool = True
     available_for_playback: bool = True
     powered: bool | None = None

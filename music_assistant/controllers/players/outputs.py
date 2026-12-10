@@ -16,12 +16,11 @@ from music_assistant_models.enums import PlaybackState, PlayerFeature
 from music_assistant_models.errors import PlayerCommandFailed, PlayerUnavailableError
 
 from music_assistant.constants import CONF_PREFERRED_OUTPUT_PROTOCOL, VERBOSE_LOG_LEVEL
-from music_assistant.controllers.players.grouping_plan import first_grouped_protocol
 from music_assistant.models.player import Player
 
 from .base import _PlayerControllerBase
 from .grouping import apply_group_change
-from .grouping_plan import ChangeKind, GroupChange
+from .grouping_plan import ChangeKind, GroupChange, first_grouped_protocol
 
 if TYPE_CHECKING:
     from music_assistant_models.player import OutputProtocol
@@ -99,9 +98,12 @@ class OutputsMixin(_PlayerControllerBase):
         """
         Handle when an external source takes over playback on a player.
 
-        When a player has an active grouped output protocol (e.g., AirPlay group) and
-        an external source (e.g., Spotify Connect, TV input) takes over playback,
-        we need to clear the active output protocol and ungroup the protocols.
+        When a player renders over an output protocol other than its native one (e.g. in an
+        AirPlay group) and its published active_source becomes one Music Assistant does not
+        manage, its output is set back to native and that protocol leaves its group.
+        While such an output is active, a player by itself always publishes a Music Assistant
+        source, so this covers a player that follows a parent: a member whose native sync
+        leader plays a source of its own device (e.g. a TV input).
 
         This prevents the situation where the player appears grouped via protocol
         but is actually playing from a different source.

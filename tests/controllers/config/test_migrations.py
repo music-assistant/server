@@ -14,9 +14,12 @@ from music_assistant.constants import (
     CONF_AI_DEFAULT_ENGINES_MIGRATED,
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED,
     CONF_APPLE_MUSIC_SYNC_SCHEDULE_MIGRATED,
+    CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED,
     CONF_EMBY_ALBUM_ARTISTS_HEAL_MIGRATED,
     CONF_EMBY_ALBUM_ARTISTS_HEAL_PENDING,
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
+    CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
+    CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
     CONF_PLAYER_SPLIT_SESSION_ONLY,
     CONF_PLAYER_SPLIT_TREE,
     CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED,
@@ -32,6 +35,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_artist_catalogue_selection,
     _migrate_bluesound_http_profile,
     _migrate_bose_soundtouch_presets,
+    _migrate_cast_sendspin_static_delays,
     _migrate_drop_click_actions,
     _migrate_drop_derived_protocol_output_channels,
     _migrate_drop_fixed_content_length,
@@ -43,6 +47,8 @@ from music_assistant.controllers.config.migrations import (
     _migrate_emby_album_artists_heal,
     _migrate_flow_mode_to_playback_method,
     _migrate_local_files_album_artist,
+    _migrate_local_files_file_names,
+    _migrate_local_files_folder_names,
     _migrate_milkdrop_drop_color_tint,
     _migrate_nicovideo_drop_mail_login,
     _migrate_output_codec_to_playback_quality,
@@ -2315,6 +2321,81 @@ async def test_migrate_negates_the_airplay_sync_adjust_of_a_config_from_before_t
     assert data == stored
 
 
+def _sendspin_output(carrier_id: str, **values: Any) -> dict[str, Any]:
+    """Return a stored Sendspin output that rides on the given protocol."""
+    return {"provider": "sendspin", "values": {"underlying_player_id": carrier_id, **values}}
+
+
+def test_migrate_cast_sendspin_static_delays_lowers_cast_delays_once() -> None:
+    """Every stored delay of a Sendspin output for a Cast protocol drops by 200, not below 0."""
+    data: dict[str, Any] = {
+        "player_protocols": {
+            "cast_a": {"provider": "chromecast--x1", "values": {}},
+            "cast_b": {"provider": "chromecast--x1", "values": {}},
+            "ap_a": {"provider": "airplay--x1", "values": {}},
+            "spb_cast": _sendspin_output(
+                "cast_a", sendspin_static_delay=350, sendspin_bridge_static_delays={"ap_a": 80}
+            ),
+            "spb_low": _sendspin_output("cast_b", sendspin_static_delay=150),
+            "spb_ap": _sendspin_output(
+                "ap_a", sendspin_static_delay=120, sendspin_bridge_static_delays={"cast_a": 330}
+            ),
+            "spb_zero": _sendspin_output("cast_a", sendspin_static_delay=0),
+            "spb_text": _sendspin_output("cast_a", sendspin_static_delay="350"),
+            "spb_gone": _sendspin_output("removed_cast", sendspin_static_delay=350),
+            "web_player": {"provider": "sendspin", "values": {"sendspin_static_delay": 190}},
+        },
+    }
+    expected = deepcopy(data)
+    protocols = expected["player_protocols"]
+    protocols["spb_cast"]["values"]["sendspin_static_delay"] = 150
+    protocols["spb_low"]["values"]["sendspin_static_delay"] = 0
+    protocols["spb_ap"]["values"]["sendspin_bridge_static_delays"]["cast_a"] = 130
+    expected[CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED] = True
+
+    assert _migrate_cast_sendspin_static_delays(data) is True
+    assert data == expected
+
+    # the marker makes a second run a no-op
+    assert _migrate_cast_sendspin_static_delays(data) is False
+    assert data == expected
+
+
+def test_migrate_cast_sendspin_static_delays_claims_the_marker_without_cast() -> None:
+    """A config without Cast is marked too, so a Cast delay stored later is kept."""
+    data: dict[str, Any] = {"players": "broken", "player_protocols": None}
+
+    assert _migrate_cast_sendspin_static_delays(data) is True
+    assert data[CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED] is True
+
+
+async def test_migrate_lowers_the_cast_sendspin_delay_of_a_config_from_before_the_split() -> None:
+    """A config from before the split gets the delay of its Cast bridge lowered once."""
+    cast_id = "4303fe8a-25f5-61cc-44ce-8f8087a26204"
+    data: dict[str, Any] = {
+        "players": {
+            cast_id: {"provider": "chromecast--x1", "player_type": "player", "values": {}},
+            "spb_388b590ab143": {
+                "provider": "sendspin",
+                "player_type": "protocol",
+                "values": {
+                    "protocol_parent_id": cast_id,
+                    "underlying_player_id": cast_id,
+                    "sendspin_static_delay": 335,
+                },
+            },
+        }
+    }
+
+    assert await migrate(data) is True
+
+    output = data["player_protocols"]["spb_388b590ab143"]
+    assert output["values"]["sendspin_static_delay"] == 135
+    stored = deepcopy(data)
+    assert await migrate(data) is False
+    assert data == stored
+
+
 async def test_migrate_artist_catalogue_selection_moves_to_library_album_tracks() -> None:
     """A stored artist selection that listed the whole catalogue plays the library albums."""
     for stored in ("all_tracks", "all_album_tracks"):
@@ -3245,6 +3326,90 @@ def test_migrate_local_files_album_artist() -> None:
     before = deepcopy(data)
     assert _migrate_local_files_album_artist(data) is False
     assert data == before
+
+
+def test_migrate_local_files_file_names() -> None:
+    """Every Local files source reads the files named from their file name again, once."""
+    data: dict[str, Any] = {
+        "providers": {
+            "filesystem_local--default": {"domain": "filesystem_local", "values": {"other": 1}},
+            "filesystem_smb--share": {"domain": "filesystem_smb"},
+            "spotify--music": {"domain": "spotify", "values": {}},
+        }
+    }
+
+    assert _migrate_local_files_file_names(data) is True
+
+    providers = data["providers"]
+    assert providers["filesystem_local--default"]["values"] == {
+        "other": 1,
+        "file_names_reread_due": True,
+    }
+    assert providers["filesystem_smb--share"]["values"] == {"file_names_reread_due": True}
+    assert providers["spotify--music"]["values"] == {}
+    assert data[CONF_LOCAL_FILES_FILE_NAMES_MIGRATED] is True
+
+    # done once: a source added or a re-read finished afterwards is left alone
+    providers["filesystem_local--default"]["values"]["file_names_reread_due"] = False
+    before = deepcopy(data)
+    assert _migrate_local_files_file_names(data) is False
+    assert data == before
+
+
+def test_migrate_local_files_file_names_tolerates_malformed_data() -> None:
+    """Missing or malformed provider configs are left as they are, and the marker is claimed."""
+    cases: list[dict[str, Any]] = [
+        {},
+        {"providers": "broken"},
+        {"providers": {"x": None, "y": {"domain": "filesystem_local", "values": ["a"]}}},
+    ]
+    for data in cases:
+        before = deepcopy(data)
+        assert _migrate_local_files_file_names(data) is True
+        assert data.pop(CONF_LOCAL_FILES_FILE_NAMES_MIGRATED) is True
+        assert data == before
+
+
+def test_migrate_local_files_folder_names() -> None:
+    """Every Local files source reads the files that may take their folder's album again, once."""
+    data: dict[str, Any] = {
+        "providers": {
+            "filesystem_local--default": {"domain": "filesystem_local", "values": {"other": 1}},
+            "filesystem_smb--share": {"domain": "filesystem_smb"},
+            "spotify--music": {"domain": "spotify", "values": {}},
+        }
+    }
+
+    assert _migrate_local_files_folder_names(data) is True
+
+    providers = data["providers"]
+    assert providers["filesystem_local--default"]["values"] == {
+        "other": 1,
+        "folder_names_reread_due": True,
+    }
+    assert providers["filesystem_smb--share"]["values"] == {"folder_names_reread_due": True}
+    assert providers["spotify--music"]["values"] == {}
+    assert data[CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED] is True
+
+    # done once: a source added or a re-read finished afterwards is left alone
+    providers["filesystem_local--default"]["values"]["folder_names_reread_due"] = False
+    before = deepcopy(data)
+    assert _migrate_local_files_folder_names(data) is False
+    assert data == before
+
+
+def test_migrate_local_files_folder_names_tolerates_malformed_data() -> None:
+    """Missing or malformed provider configs are left as they are, and the marker is claimed."""
+    cases: list[dict[str, Any]] = [
+        {},
+        {"providers": "broken"},
+        {"providers": {"x": None, "y": {"domain": "filesystem_local", "values": ["a"]}}},
+    ]
+    for data in cases:
+        before = deepcopy(data)
+        assert _migrate_local_files_folder_names(data) is True
+        assert data.pop(CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED) is True
+        assert data == before
 
 
 def test_migrate_local_files_album_artist_tolerates_malformed_data() -> None:

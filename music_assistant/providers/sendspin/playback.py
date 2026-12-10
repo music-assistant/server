@@ -677,8 +677,8 @@ class SendspinPlaybackSession:
 
         :param reason: Why the task is being cancelled, for logging and the cancel message.
         :param keep_stream: Keep the stream active for a track change and only have clients
-            clear their buffers. Ignored while legacy clients are allowed, since they might
-            mishandle stream/clear.
+            clear their buffers. Unencrypted clients and clients on a wire from before Sendspin
+            spec #177 get their stream ended instead.
         """
         task = self.playback_task
         if task is None:
@@ -687,9 +687,6 @@ class SendspinPlaybackSession:
             if self.playback_task is task:
                 self.playback_task = None
             return
-        provider = cast("SendspinProvider", self.player.provider)
-        if provider.server_api.allow_noncompliant_clients:
-            keep_stream = False
         self.player.logger.debug("Cancelling playback task (%s)", reason)
         self._cancel_requested = True
         task.cancel(msg=reason)
@@ -2822,7 +2819,8 @@ class SendspinPlaybackSession:
 
         :param snapshot_progress: Freeze the group's playback progress first. Pass this
             only for a natural end of stream, never for one being superseded.
-        :param keep_stream: Clear buffered audio without ending the client stream.
+        :param keep_stream: Clear buffered audio without ending the client stream, apart from
+            unencrypted clients and clients on a wire from before Sendspin spec #177.
         """
         ps = self._push_stream
         if ps is None or ps.is_stopped:
@@ -2832,7 +2830,19 @@ class SendspinPlaybackSession:
             # it is down the freeze can just re-emit the last anchor that was pushed.
             metadata_role.freeze_progress()
         if keep_stream:
-            ps.clear()
+            server_api = cast("SendspinProvider", self.player.provider).server_api
+            # Unencrypted and pre-spec-#177 clients predate reliable stream/clear handling.
+            # All server clients are checked, since the stream stays with its group when its
+            # leader leaves.
+            ps.clear(
+                end_roles={
+                    role
+                    for client in server_api.clients
+                    if (connection := client.connection) is not None
+                    and connection.uses_pre_spec_177_wire
+                    for role in client.active_roles
+                }
+            )
         ps.stop(keep_stream=keep_stream)
 
     async def _reset_session_state(self) -> None:

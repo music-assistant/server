@@ -370,7 +370,11 @@ The `AirPlayStreamSession` class in [stream_session.py](stream_session.py) manag
 4. **Connection Monitoring**
    - Waits for all devices to connect and confirm audio flowing before anchoring playback
    - Monitors CLI stderr for connection status and errors
-   - Removes players that fail to keep up (write timeouts)
+   - Takes out a member that plays but stops taking audio, before the others run dry: once
+     another member took its chunk, it gets `AIRPLAY_MEMBER_WRITE_GRACE` and then leaves its
+     group like a lost stream and re-joins it (see [Lost Stream Recovery](#lost-stream-recovery)).
+     The grace only counts while the event loop runs on time, so a stalled loop takes nobody
+     out. A member that has not played since its START, or plays alone, is waited for up to 35 s
 
 ### Flow Mode Streaming
 

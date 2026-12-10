@@ -363,7 +363,7 @@ class TestGetAnnouncementVolume:
         assert controller.get_announcement_volume("p1", None) == 74
 
 
-class TestNativeRouteIgnoresWantedVolume:
+class TestLeavesNativeRouteForVolume:
     """Test the decision to leave the native announce route for the builtin path."""
 
     def _controller(self, mock_mass: MagicMock) -> PlayerController:
@@ -391,7 +391,7 @@ class TestNativeRouteIgnoresWantedVolume:
         self, controller: PlayerController, player: SimpleNamespace, output: SimpleNamespace
     ) -> bool:
         """Run the divert decision with the fakes cast to the expected type."""
-        return controller._native_route_ignores_wanted_volume(
+        return controller._leaves_native_route_for_volume(
             cast("Player", player), cast("PlayerProtocol", output), None
         )
 
@@ -880,7 +880,7 @@ class TestPlayAnnouncementMessage:
         _own(player).play_announcement = announce  # type: ignore[method-assign]
         return controller, announce
 
-    def _add_group(self, mock_mass: MagicMock, controller: PlayerController) -> Player:
+    def _add_group(self, mock_mass: MagicMock) -> Player:
         """Register a group player that holds the controller's player as its only member."""
         provider = MockProvider("test_provider", instance_id="test", mass=mock_mass)
         group, group_protocol = _attach(
@@ -1112,6 +1112,44 @@ class TestPlayAnnouncementMessage:
                 "player_1", url="http://test/clip.mp3", message="hello"
             )
 
+    @pytest.mark.parametrize("pre_announce", [None, False, True])
+    async def test_a_chime_url_that_is_not_an_http_audio_url_is_rejected(
+        self, mock_mass: MagicMock, pre_announce: bool | None
+    ) -> None:
+        """A chime url must be an http(s) audio url, whether or not pre_announce is given."""
+        announcements: dict[str, object] = {}
+        controller, _announce = self._make_player(mock_mass, announcements)
+
+        with pytest.raises(PlayerCommandFailed, match="Invalid pre-announce chime URL"):
+            await controller.play_announcement(
+                "player_1",
+                url="http://test/tts/clip.mp3",
+                pre_announce=pre_announce,
+                pre_announce_url="/config/chime.mp3",
+            )
+        mock_mass.streams.announcement_renderer.register.assert_not_called()
+
+    @pytest.mark.parametrize("chime_url", ["https://test/chime.mp3", ANNOUNCE_ALERT_FILE])
+    async def test_an_http_audio_url_or_the_builtin_chime_is_accepted(
+        self, mock_mass: MagicMock, chime_url: str
+    ) -> None:
+        """An http(s) audio url or the built-in chime plays as the chime."""
+        announcements: dict[str, object] = {}
+        controller, _announce = self._make_player(mock_mass, announcements)
+        mock_mass.config.get_player_value = MagicMock(
+            side_effect=lambda _player_id, key, default=None: (
+                True if key == CONF_ENTRY_TTS_PRE_ANNOUNCE.key else default
+            )
+        )
+
+        await controller.play_announcement(
+            "player_1", url="http://test/tts/clip.mp3", pre_announce_url=chime_url
+        )
+
+        registered = mock_mass.streams.announcement_renderer.register.call_args.args[1]
+        assert registered["pre_announce"] is True
+        assert registered["pre_announce_url"] == chime_url
+
     async def test_unknown_engine_is_rejected(self, mock_mass: MagicMock) -> None:
         """A message naming an engine that does not exist fails instead of using another."""
         announcements: dict[str, object] = {}
@@ -1156,7 +1194,7 @@ class TestPlayAnnouncementMessage:
         announcements: dict[str, object] = {}
         use_real_create_task(mock_mass)
         controller, _announce = self._make_player(mock_mass, announcements)
-        self._add_group(mock_mass, controller)
+        self._add_group(mock_mass)
         engine = self._make_engine()
 
         with (
@@ -1183,7 +1221,7 @@ class TestPlayAnnouncementMessage:
         announcements: dict[str, object] = {}
         use_real_create_task(mock_mass)
         controller, announce = self._make_player(mock_mass, announcements)
-        self._add_group(mock_mass, controller)
+        self._add_group(mock_mass)
         fallback = AsyncMock()
         controller._play_announcement = fallback  # type: ignore[method-assign]
 
@@ -1200,7 +1238,7 @@ class TestPlayAnnouncementMessage:
         announcements: dict[str, object] = {}
         use_real_create_task(mock_mass)
         controller, announce = self._make_player(mock_mass, announcements)
-        group = self._add_group(mock_mass, controller)
+        group = self._add_group(mock_mass)
         fallback = AsyncMock()
         controller._play_announcement = fallback  # type: ignore[method-assign]
 
@@ -1224,7 +1262,7 @@ class TestPlayAnnouncementMessage:
         other_announce = AsyncMock()
         other_protocol.play_announcement = other_announce  # type: ignore[method-assign]
         _refresh(other_member)
-        group = self._add_group(mock_mass, controller)
+        group = self._add_group(mock_mass)
         _own(group)._attr_group_members = ["player_1", "player_2"]
         _refresh(group)
         fallback = AsyncMock()
@@ -1248,7 +1286,7 @@ class TestPlayAnnouncementMessage:
         controller, player, render = _announcing_player(mock_mass, announcements)
         announce = AsyncMock()
         _own(player).play_announcement = announce  # type: ignore[method-assign]
-        group = self._add_group(mock_mass, controller)
+        group = self._add_group(mock_mass)
         fallback = AsyncMock()
         controller._play_announcement = fallback  # type: ignore[method-assign]
 
@@ -2698,10 +2736,11 @@ class TestAnnouncementInPlace:
                 await started.wait()
             assert controller._player_command_locks["playback_g1"].locked()
             # the join goes on to the lock of the member, which the clip holds
+            waits = record_lock_waits(controller)
             locking_group.release.set()
             for _ in range(10):
                 await asyncio.sleep(0)
-            assert not join.done()
+            assert waits == ["playback_m1"]
             finish.set()
             async with asyncio.timeout(2):
                 await asyncio.gather(join, announcement)

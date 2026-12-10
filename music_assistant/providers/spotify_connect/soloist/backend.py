@@ -26,6 +26,7 @@ from music_assistant_models.enums import ContentType, RepeatMode, StreamType
 from music_assistant_models.errors import AudioError
 from music_assistant_models.media_items import AudioFormat
 
+from music_assistant.controllers.streams.constants import LIVE_SOURCE_INPUT_BURST
 from music_assistant.helpers.process import AsyncProcess
 from music_assistant.helpers.pulse_capture import (
     CAPTURE_CHANNELS,
@@ -378,7 +379,12 @@ class SoloistBackend(SpotifyConnectBackend):
         return BackendStreamSource(
             stream_type=StreamType.NAMED_PIPE,
             path=str(sink.fifo_path),
-            extra_input_args=["-readrate", "1", "-readrate_initial_burst", "0.5"],
+            extra_input_args=[
+                "-readrate",
+                "1",
+                "-readrate_initial_burst",
+                str(LIVE_SOURCE_INPUT_BURST),
+            ],
         )
 
     async def discard_unread_audio(self) -> None:

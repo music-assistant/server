@@ -94,18 +94,6 @@ def test_a_guest_is_forwarded_with_the_controller_role_withheld(
     )
 
 
-def test_an_unauthenticated_connection_withholds_the_controller_role(
-    webserver: WebserverController, mock_mass: MagicMock
-) -> None:
-    """Without a signed-in user the controller role is withheld as well."""
-    _with_sendspin_server(mock_mass)
-
-    assert (
-        webserver.internal_sendspin_url_for_user(None)
-        == "ws://127.0.0.1:8927/sendspin?withhold_roles=controller"
-    )
-
-
 def test_no_url_for_a_user_without_the_sendspin_provider(
     webserver: WebserverController, mock_mass: MagicMock
 ) -> None:

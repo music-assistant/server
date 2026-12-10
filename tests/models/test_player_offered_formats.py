@@ -29,7 +29,6 @@ from music_assistant.providers.fully_kiosk.player import FullyKioskPlayer
 from music_assistant.providers.hass_players.player import HomeAssistantPlayer
 from music_assistant.providers.heos.player import HeosPlayer
 from music_assistant.providers.mpd.player import MPDPlayer
-from music_assistant.providers.msx_bridge.player import MSXPlayer
 from music_assistant.providers.musiccast.player import MusicCastPlayer
 from music_assistant.providers.raumfeld.player import RaumfeldPlayer
 from music_assistant.providers.roku_media_assistant.player import MediaAssistantPlayer
@@ -86,7 +85,6 @@ FOLLOWING_THE_SETTING: list[Any] = [
         HomeAssistantPlayer, {"_entity_data": {}}, DEFAULT_LEVELS, COMPRESSED, id="hass_players"
     ),
     pytest.param(MPDPlayer, {}, [(UNCOMPRESSED, WAV), (COMPRESSED, MP3)], COMPRESSED, id="mpd"),
-    pytest.param(MSXPlayer, {}, [(LOSSLESS, FLAC), (COMPRESSED, MP3)], COMPRESSED, id="msx"),
     pytest.param(MusicCastPlayer, {}, DEFAULT_LEVELS, UNCOMPRESSED, id="musiccast"),
     # a room that leads no group
     pytest.param(

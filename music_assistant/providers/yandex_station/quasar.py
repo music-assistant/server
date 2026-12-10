@@ -7,15 +7,46 @@ Stripped of Home Assistant dependencies; uses pure aiohttp.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 from typing import TYPE_CHECKING, Any
 
 from .constants import QUASAR_DEVICES_URL
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from .session import YandexSession
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def select_preferred_ip(addresses: Sequence[str | bytes]) -> str:
+    """
+    Pick the best reachable IP from a device's advertised addresses.
+
+    Prefers a non-link-local, non-loopback, non-unspecified IPv4 address, then
+    any non-link-local address, falling back to the first entry so a device
+    that only advertises a link-local address still gets attempted.
+
+    :param addresses: Sequence of IP strings or packed byte representations.
+    """
+    parsed: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for raw in addresses:
+        try:
+            parsed.append(ipaddress.ip_address(raw))
+        except ValueError:
+            continue
+
+    for ip in parsed:
+        if ip.version == 4 and not (ip.is_link_local or ip.is_loopback or ip.is_unspecified):
+            return str(ip)
+    for ip in parsed:
+        if not (ip.is_link_local or ip.is_loopback or ip.is_unspecified):
+            return str(ip)
+    if parsed:
+        return str(parsed[0])
+    return str(addresses[0])
 
 
 class YandexQuasar:
@@ -91,7 +122,7 @@ class YandexQuasar:
                         "device_id": d["id"],
                         "name": d.get("name", ""),
                         "platform": d.get("platform", ""),
-                        "host": ips[0],
+                        "host": select_preferred_ip(ips),
                         "port": ni.get("external_port", 1961),
                         "glagol": d.get("glagol", {}),
                     }

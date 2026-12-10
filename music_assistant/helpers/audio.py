@@ -328,7 +328,7 @@ def build_concat_filelist(paths: list[str], verify_ssl: bool = True) -> str:
 async def realtime_pcm_pacer(
     inner: AsyncGenerator[bytes],
     pcm_format: AudioFormat,
-    initial_burst_s: float = 0.5,
+    initial_burst_s: float,
 ) -> AsyncGenerator[bytes]:
     """
     Pace a PCM byte stream at the format's native rate.
@@ -492,14 +492,17 @@ async def audio_source_head_start(
         handed_over += len(silence)
         while True:
             if queue.empty():
-                lead = handed_over / bytes_per_second - (loop.time() - started)
-                if lead < top_up_below:
+                # a deadline, not a timeout: the wait then ends exactly where this check holds
+                top_up_at = started + handed_over / bytes_per_second - top_up_below
+                if loop.time() >= top_up_at:
+                    lead = handed_over / bytes_per_second - (loop.time() - started)
                     silence = _silence(head_start_s - lead)
                     yield silence
                     handed_over += len(silence)
                     continue
                 try:
-                    item = await asyncio.wait_for(queue.get(), timeout=lead - top_up_below)
+                    async with asyncio.timeout_at(top_up_at):
+                        item = await queue.get()
                 except TimeoutError:
                     continue
             else:

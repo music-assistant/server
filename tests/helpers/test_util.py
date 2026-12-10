@@ -1264,6 +1264,28 @@ def test_is_disc_dir(name: str, expected: bool) -> None:
     assert util.is_disc_dir(name) is expected
 
 
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("CD1", True),
+        ("Disc 2", True),
+        ("cd 03", True),
+        ("DVD1", True),
+        ("Album CD1", True),
+        ("Album (Disc 2)", True),
+        ("Hits Vol. 2", False),
+        ("Volume 2", False),
+        ("Bonus Disc", False),
+        ("Disco 2000", False),
+        ("ABCD 2", False),
+        ("Album", False),
+    ],
+)
+def test_has_numbered_disc(name: str, expected: bool) -> None:
+    """A numbered CD, disc or DVD counts anywhere in a name, a volume never does."""
+    assert util.has_numbered_disc(name) is expected
+
+
 _V2_FLAGS = "fpu cx16 lahf_lm popcnt sse3 ssse3 sse4_1 sse4_2"
 _V2_FLAGS_WITH_PNI = "fpu cx16 lahf_lm popcnt pni ssse3 sse4_1 sse4_2"
 

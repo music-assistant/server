@@ -39,7 +39,7 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 from music_assistant_models.unique_list import UniqueList
 
-import music_assistant.controllers.player_queues.stream_feeder as feeder_mod
+import music_assistant.controllers.player_queues.stream_slots as slots_mod
 import music_assistant.controllers.streams.audio as audio_mod
 from music_assistant.constants import CONF_PLAY_MEDIA_OVERRIDES_GROUP
 from music_assistant.controllers.player_queues import PlayerQueuesController
@@ -382,7 +382,7 @@ def _no_playback_sources() -> Any:
             audio_mod, "playback_sources", AsyncMock(return_value=PlaybackSources(None, []))
         ),
         patch.object(
-            feeder_mod, "playback_sources_for", Mock(return_value=PlaybackSources(None, []))
+            slots_mod, "playback_sources_for", Mock(return_value=PlaybackSources(None, []))
         ),
     ):
         yield

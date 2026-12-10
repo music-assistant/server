@@ -13,7 +13,7 @@ import struct
 from collections.abc import AsyncGenerator
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
@@ -38,12 +38,13 @@ from music_assistant_models.streamdetails import StreamDetails
 from music_assistant.constants import CONF_PLAYBACK_QUALITY
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.providers.sendspin.bridge_role import BridgePlayerRole
-from music_assistant.providers.sendspin.player import SendspinPlayer
+from music_assistant.providers.sendspin.player import SendspinBasePlayer, SendspinPlayer
 from music_assistant.providers.squeezelite.bridge_role import (
     SLIMPROTO_BRIDGE_ROLE_ID,
     SlimprotoBridgeRole,
 )
 from music_assistant.providers.squeezelite.sendspin_bridge import _pack_24_bit
+from tests.providers.sendspin.test_session_sample_rate import _player as _sendspin_test_player
 
 if TYPE_CHECKING:
     from aiosendspin.server import SendspinClient
@@ -482,3 +483,14 @@ async def test_sendspin_delivers_24_bit_audio_in_32_bits(server: SendspinServer)
     samples = {int.from_bytes(packed[at : at + 3], "little") for at in range(0, len(packed), 3)}
     # half of full scale in 24 bits, give or take the dither
     assert all(abs(sample - 0x400000) <= 2 for sample in samples)
+
+
+async def test_the_playback_quality_of_the_sendspin_output_is_hidden() -> None:
+    """The setting has one level for a bridge, the squeezelite player's own quality applies."""
+    player, _ = _sendspin_test_player([])
+    cast("MagicMock", player.api).roles_by_family.return_value = [_role()]
+
+    with patch.object(SendspinBasePlayer, "get_config_entries", AsyncMock(return_value=[])):
+        entries = {entry.key: entry for entry in await player.get_config_entries()}
+
+    assert entries[CONF_PLAYBACK_QUALITY].hidden

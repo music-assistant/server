@@ -23,7 +23,7 @@ The controller is composed of one mixin per concern, over the registry in base.p
 - config_changes.py: what a changed player, protocol or DSP config does
 - locks.py: the player command locks
 - playback.py, outputs.py, audio_sources.py, power.py, volume.py, group_commands.py,
-  sleep_timer.py and announcements.py: the player commands
+  multi_channel.py, sleep_timer.py and announcements.py: the player commands
 """
 
 from __future__ import annotations
@@ -57,6 +57,7 @@ from .group_commands import GroupCommandsMixin
 from .lifecycle import PlayerLifecycleMixin, _Attach
 from .locks import PlayerLocksMixin
 from .merging import PlayerMergingMixin
+from .multi_channel import MultiChannelCommandsMixin
 from .outputs import OutputsMixin
 from .playback import PlaybackMixin
 from .power import PowerMixin, _PowerOnWait
@@ -88,6 +89,7 @@ class PlayerController(
     PowerMixin,
     VolumeMixin,
     GroupCommandsMixin,
+    MultiChannelCommandsMixin,
     SleepTimerMixin,
     AnnouncementsMixin,
 ):
@@ -252,11 +254,9 @@ class PlayerController(
 
     @property
     def providers(self) -> list[PlayerProvider]:
-        """Return all loaded/running MusicProviders."""
+        """Return all loaded/running PlayerProviders."""
         return cast("list[PlayerProvider]", self.mass.get_providers(ProviderType.PLAYER))
 
     def __iter__(self) -> Iterator[Player]:
         """Iterate over all players."""
         return iter(self._players.values())
-
-    # Protocol linking methods are provided by ProtocolLinkingMixin (protocol_linking.py)

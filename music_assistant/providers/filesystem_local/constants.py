@@ -27,6 +27,13 @@ CONF_REREAD_ALL_FILES_DUE = "reread_all_files_due"
 # the album artist their tracks agree on?
 CONF_VARIOUS_ARTISTS_REREAD_DUE = "various_artists_reread_due"
 
+# Hidden conf: Read the files again whose title or artist an earlier version took from the file
+# name, so they get what the names of their folder say now?
+CONF_FILE_NAMES_REREAD_DUE = "file_names_reread_due"
+
+# Hidden conf: Read the files again that may take their album or artist from their folder now?
+CONF_FOLDER_NAMES_REREAD_DUE = "folder_names_reread_due"
+
 # Use a prefix: Authors/ narrators cannot be distinguished by their file path, like music artists.
 AUTHOR_ID_PREFIX: Final[str] = "author:"
 NARRATOR_ID_PREFIX: Final[str] = "narrator:"
@@ -207,6 +214,12 @@ CACHE_CATEGORY_PODCAST_EPISODES: Final[int] = 8
 CACHE_CATEGORY_METADATA_FILE: Final[int] = 9
 # what the tags of the audio files of a folder say about their album, per file and checksum
 CACHE_CATEGORY_TRACK_SUMMARIES: Final[int] = 10
+# the MusicBrainz release found (or not) for a folder of files without album tags, per folder
+CACHE_CATEGORY_FOLDER_RELEASES: Final[int] = 11
+# the MusicBrainz release found (or not) for an album with gaps in its tags, per folder and album
+CACHE_CATEGORY_ALBUM_RELEASES: Final[int] = 12
+# the folders and albums MusicBrainz could not be asked for yet, in one entry
+CACHE_CATEGORY_RELEASES_TO_ASK: Final[int] = 13
 
 # a registration is only ever refreshed by actually reading the file again, never on a timer,
 # so it must not expire under normal operation: an infrequently-touched item (an unchanged NFO

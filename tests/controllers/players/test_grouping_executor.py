@@ -38,11 +38,6 @@ class _Players:
 
     def __init__(self) -> None:
         """Initialize empty registries and recording entries."""
-        self._players: dict[str, Any] = {}
-        self._protocols: dict[str, Any] = {}
-        self._legacy_ids: dict[str, str] = {}
-        self.mass = MagicMock()
-        self.mass.config.get = MagicMock(return_value={})
         self.logger = MagicMock()
         self.translation_owner = "core.players"
         self.protocols: dict[str, Any] = {}
@@ -50,7 +45,6 @@ class _Players:
         self._handle_set_members = AsyncMock()
         self.waits: list[tuple[str, float]] = []
         self._detach_member = AsyncMock()
-        self.cmd_set_members = AsyncMock()
 
     def get_protocol(self, protocol_id: str) -> Any:
         """Return a protocol by id."""
@@ -69,14 +63,11 @@ class _Players:
         yield
 
 
-def _protocol(token: object | None = None) -> MagicMock:
+def _protocol() -> MagicMock:
     """Return a protocol whose calls are recorded."""
     protocol = MagicMock()
     protocol.set_members = AsyncMock()
-    protocol.stop = AsyncMock()
     protocol.ungroup = AsyncMock()
-    protocol.on_group_content_takeover = AsyncMock(return_value=token)
-    protocol.on_group_content_takeover_aborted = AsyncMock()
     return protocol
 
 

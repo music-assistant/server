@@ -158,7 +158,7 @@ async def route_group_change(players: _PlayerControllerBase, change: GroupChange
     return plan.passed_on
 
 
-async def _join(run: _GroupRun, join: Join, *, new_content: bool) -> None:  # noqa: PLR0915
+async def _join(run: _GroupRun, join: Join, *, new_content: bool) -> None:
     """
     Join and drop the members of a leader on the protocols that carry them.
 
@@ -217,31 +217,7 @@ async def _join(run: _GroupRun, join: Join, *, new_content: bool) -> None:  # no
                     await run.protocol(own_id).stop()
                 rules = run.read()
     if leg is not None and handover is not None and handover.handing_over:
-        old = rules.old_protocol(
-            rules.held_player(target_id), handover.previous_output, leg.protocol_id
-        )
-        removed: list[str] = []
-        if old is not None:
-            run.hold(old.protocol_id)
-            # Stop the specific protocol itself, bypassing group/sync redirect and queue
-            # redirect logic. A stopped protocol keeps its group, which would win the output
-            # selection of the resume over the protocol that takes over, so its members are
-            # removed from it next, as they were before its stop.
-            await run.protocol(old.protocol_id).stop()
-            rules = run.read()
-            if removed := rules.removal(old.protocol_id, [member for member, _ in old.members]):
-                await run.protocol(old.protocol_id).set_members(
-                    player_ids_to_add=None, player_ids_to_remove=removed
-                )
-                rules = run.read()
-        run.clear_outputs(rules.leaving_outputs(removed))
-        old_players = [player_id for _, player_id in old.members] if old is not None else []
-        if handover.was_playing:
-            await players.cmd_resume(target_id)
-        if old_players:
-            await players._handle_set_members(run.player(target_id), player_ids_to_add=old_players)
-        if handover.was_playing or old_players:
-            rules = run.read()
+        rules = await _hand_over_old_protocol(run, rules, target_id, leg.protocol_id, handover)
     native = rules.native_leg(rules.held_player(target_id), lists.native_add, lists.native_remove)
     if native is not None:
         await run.protocol(native.protocol_id).set_members(
@@ -257,6 +233,37 @@ async def _join(run: _GroupRun, join: Join, *, new_content: bool) -> None:  # no
         rules = run.read()
         if rules.holds_idle_output(rules.held_player(target_id)):
             run.clear_outputs([target_id])
+
+
+async def _hand_over_old_protocol(
+    run: _GroupRun, rules: GroupRules, target_id: str, protocol_id: str, handover: Handover
+) -> GroupRules:
+    """Stop the leader's old protocol, resume and regroup its members; return the latest rules."""
+    players = run.players
+    old = rules.old_protocol(rules.held_player(target_id), handover.previous_output, protocol_id)
+    removed: list[str] = []
+    if old is not None:
+        run.hold(old.protocol_id)
+        # Stop the specific protocol itself, bypassing group/sync redirect and queue
+        # redirect logic. A stopped protocol keeps its group, which would win the output
+        # selection of the resume over the protocol that takes over, so its members are
+        # removed from it next, as they were before its stop.
+        await run.protocol(old.protocol_id).stop()
+        rules = run.read()
+        if removed := rules.removal(old.protocol_id, [member for member, _ in old.members]):
+            await run.protocol(old.protocol_id).set_members(
+                player_ids_to_add=None, player_ids_to_remove=removed
+            )
+            rules = run.read()
+    run.clear_outputs(rules.leaving_outputs(removed))
+    old_players = [player_id for _, player_id in old.members] if old is not None else []
+    if handover.was_playing:
+        await players.cmd_resume(target_id)
+    if old_players:
+        await players._handle_set_members(run.player(target_id), player_ids_to_add=old_players)
+    if handover.was_playing or old_players:
+        rules = run.read()
+    return rules
 
 
 async def _regroup(run: _GroupRun, regroup: Regroup) -> None:
@@ -550,7 +557,6 @@ def _player_view(players: _PlayerControllerBase, player: Player) -> PlayerView:
         player_id=player.player_id,
         name=player.name,
         type=player.type,
-        listed=state.available and state.enabled,
         iterated=state.available and state.enabled and player.initialized.is_set(),
         available_for_playback=player.available_for_playback,
         powered=state.powered,

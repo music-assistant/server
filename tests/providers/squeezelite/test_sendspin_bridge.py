@@ -3106,6 +3106,7 @@ async def test_positions_of_before_the_start_do_not_count_for_it(
     first, late_us = rig.first_audio(session, sent, late_ms=20)
     assert first == 0
     assert late_us == pytest.approx(500, abs=25)
+    rig.play(session, 1.5, late_ms=20)
     assert rig.manager.get_start_offset_us(PLAYER_ID) == 180_000 + 19_500 // 8
     told = "Kitchen reports 5568 ms played +200 ms after its start instant: -5368.5 ms off, not counted"
     assert told in caplog.text
@@ -3990,6 +3991,35 @@ async def test_a_start_that_is_corrected_in_a_jump_is_no_reason_to_restart(rig: 
     assert rig.client.play_url.await_count == 1
     assert session.loop is not None
     assert session.loop.error_ms == pytest.approx(0.0, abs=1.0)
+
+
+async def test_a_player_that_steps_after_its_start_was_measured_is_corrected_without_a_restart(
+    rig: _Rig, caplog: pytest.LogCaptureFixture
+) -> None:
+    """As logged on a WiiM Amp: it counts 234 ms too much until a second after its start instant."""
+    caplog.set_level(logging.DEBUG, logger="test.squeezelite")
+    rig.knows_start_offset(163_000)
+    session = await rig.start_playing()
+    loop = session.loop
+    assert loop is not None
+    reports = [(0, -161), (0, -110), (0, -59), (0, -59), (0, -6), (172, 42), (222, 92)]
+    reports += [(275, 145), (326, 196), (576, 446), (826, 696)]
+    # from here on it is 103.5 ms late, for six seconds
+    reports += [(at_ms - 104, at_ms) for at_ms in range(946, 7000, 250)]
+
+    for elapsed_ms, at_ms in reports:
+        rig.clock.advance_us(session.start_us + at_ms * 1000 - rig.now_us)
+        rig.bridge.handle_slim_event(rig.status(elapsed_ms=elapsed_ms))
+        rig.drain(session)
+    await _settle()
+
+    assert rig.session is session
+    assert rig.client.play_url.await_count == 1
+    assert loop.start_error_ms == pytest.approx(103.5)
+    assert loop.error_ms == pytest.approx(0.0, abs=0.5)
+    # learned from where it plays, not from the start it showed first
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == 163_000 + 103_500 // 8
+    assert "Kitchen moved its start from -130.5 ms to +103.5 ms off its timeline" in caplog.text
 
 
 async def test_reports_that_are_off_now_and_then_are_no_reason_to_restart(rig: _Rig) -> None:
@@ -5532,12 +5562,17 @@ async def test_a_group_is_only_returned_to_after_a_reconnect(rig: _Rig, case: st
     if case != "attached":
         rig.protocol.player = None
 
+    removed_at = rig.mass.loop.time()
     await rig.manager.remove_bridge(PLAYER_ID)
     if case == "removed for good":
         await rig.manager.remove_bridge(PLAYER_ID, permanent=True)
     if case == "too late":
         _group, until = rig.manager._groups_to_return_to[PLAYER_ID]
-        assert until == pytest.approx(rig.mass.loop.time() + RECONNECT_REJOIN_WINDOW, abs=1)
+        assert (
+            removed_at + RECONNECT_REJOIN_WINDOW
+            <= until
+            <= rig.mass.loop.time() + RECONNECT_REJOIN_WINDOW
+        )
         rig.manager._groups_to_return_to[PLAYER_ID] = (group, rig.mass.loop.time() - 1)
     # the bridge that follows has a client of its own, in a group of its own
     new_client = MagicMock()

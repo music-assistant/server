@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 import pytest
 from music_assistant_models.enums import ExternalID
@@ -104,7 +104,9 @@ async def test_link_of_an_item_removed_from_the_library_is_skipped(
 
     with (
         patch.object(mass.metadata, "logger") as logger,
-        patch.object(mass.metadata, "_musicbrainz_provider", return_value=musicbrainz),
+        patch.object(
+            type(mass.metadata), "musicbrainz", new_callable=PropertyMock, return_value=musicbrainz
+        ),
         patch.object(
             mass.music.artists, "link_musicbrainz_mappings", side_effect=_removed_meanwhile
         ),

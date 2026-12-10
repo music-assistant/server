@@ -73,6 +73,8 @@ def mock_wiim_device() -> MagicMock:
     device.async_play = AsyncMock()
     device.async_pause = AsyncMock()
     device.async_stop = AsyncMock()
+    device.async_next = AsyncMock()
+    device.async_previous = AsyncMock()
     device.async_set_volume = AsyncMock()
     device.async_set_mute = AsyncMock()
     device.async_set_play_mode = AsyncMock()
@@ -884,6 +886,28 @@ class TestErrorHandling:
         assert player._attr_available is True
         player.update_state.assert_called()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("command", "device_command"),
+        [("next_track", "async_next"), ("previous_track", "async_previous")],
+    )
+    async def test_skip_error_refreshes_state(
+        self,
+        mock_provider: MagicMock,
+        mock_wiim_device: MagicMock,
+        command: str,
+        device_command: str,
+    ) -> None:
+        """Skip command error should refresh state without marking unavailable."""
+        getattr(mock_wiim_device, device_command).side_effect = WiimDeviceException("timeout")
+        player = _wiim_player(
+            provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device
+        )
+        player.update_state = MagicMock()  # type: ignore[misc,method-assign]
+        await getattr(player, command)()
+        assert player._attr_available is True
+        player.update_state.assert_called()
+
 
 class _FakeClock:
     """A monotonic clock that only moves when told to; wall time stays real."""
@@ -1446,25 +1470,25 @@ class TestFirstFollowerJoinRestart:
         cast("AsyncMock", player._native_groups.set_members).side_effect = _join
 
     async def test_restart_on_first_join_seeks_to_pre_join_position(
-        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+        self,
+        mock_provider: MagicMock,
+        mock_wiim_device: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A TRANSITIONING report on the same uri during the join seeks to the anchor."""
         player = self._make_playing_leader(mock_provider, mock_wiim_device)
         self._restart_on_join(player, mock_wiim_device)
-        anchor_at = (
-            mock_provider.mass.players.get_active_queue.return_value.elapsed_time_last_updated
-        )
+        queue = mock_provider.mass.players.get_active_queue.return_value
+        # the stream restarts 7.5 s after the queue reported its position of 100 s
+        restarted_at = queue.elapsed_time_last_updated + 7.5
+        monkeypatch.setattr(time, "time", lambda: restarted_at)
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        play_index = mock_provider.mass.player_queues.play_index
-        play_index.assert_awaited_once()
-        queue_id, item_id = play_index.await_args.args
-        position = play_index.await_args.kwargs["seek_position"]
         assert player.player is not None
-        assert queue_id == player.player.player_id
-        assert item_id == "item1"
-        assert abs(position - (100 + time.time() - anchor_at)) <= 1
+        mock_provider.mass.player_queues.play_index.assert_awaited_once_with(
+            player.player.player_id, "item1", seek_position=107
+        )
         assert player._join_restart_watch is None
 
     async def test_join_without_restart_does_not_seek(
@@ -2120,6 +2144,25 @@ class TestExternalSessionFromThePolledStatus:
         mock_wiim_device.current_media = None
         mock_wiim_device.playing_status = PlayingStatus.PLAYING
         mock_wiim_device.supports_http_api = False
+        player = self._make_player(mock_provider, mock_wiim_device)
+        owner = _attach(player)
+
+        player._update_ma_state_from_sdk_cache()
+
+        assert player._attr_active_source == owner.player_id
+
+    @pytest.mark.asyncio
+    async def test_the_unknown_uri_placeholder_is_no_external_stream(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """The device reports URI "unknown" as a stream starts on its Squeezelite client."""
+        mock_provider.mass.player_queues.get = MagicMock(
+            return_value=MagicMock(current_item=MagicMock())
+        )
+        mock_wiim_device.play_mode = SOURCE_NETWORK
+        mock_wiim_device.current_media = MagicMock(uri="unknown")
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+        mock_wiim_device._player_properties = {"mode": "34", "vendor": ""}
         player = self._make_player(mock_provider, mock_wiim_device)
         owner = _attach(player)
 

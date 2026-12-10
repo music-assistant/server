@@ -14,6 +14,8 @@ from music_assistant.providers.filesystem_local.constants import (
     CONF_ENTRY_CONTENT_TYPE,
     CONF_ENTRY_LIBRARY_SYNC_PLAYLISTS,
     CONF_ENTRY_LIBRARY_SYNC_TRACKS,
+    CONF_FILE_NAMES_REREAD_DUE,
+    CONF_FOLDER_NAMES_REREAD_DUE,
     CONF_REREAD_ALL_FILES_DUE,
     CONF_VARIOUS_ARTISTS_REREAD_DUE,
 )
@@ -55,7 +57,12 @@ def _create_provider(reread_all_files_due: bool = False) -> LocalFileSystemProvi
         side_effect=lambda _instance_id, key, _default=None: (
             reread_all_files_due
             if key == CONF_REREAD_ALL_FILES_DUE
-            else key != CONF_VARIOUS_ARTISTS_REREAD_DUE
+            else key
+            not in (
+                CONF_VARIOUS_ARTISTS_REREAD_DUE,
+                CONF_FILE_NAMES_REREAD_DUE,
+                CONF_FOLDER_NAMES_REREAD_DUE,
+            )
         )
     )
     provider.mass.storage.get_unavailable_locations = AsyncMock(return_value=[])

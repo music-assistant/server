@@ -322,6 +322,14 @@ AIRPLAY_SILENT_MEMBER_JOIN_POLL_INTERVAL: Final[float] = 0.25
 # Longest the session waits on the Apple TV of a set (a flush, a START, or an audio write once
 # it was started) before it plays on without it.
 AIRPLAY_SILENT_MEMBER_TIMEOUT: Final[float] = 5.0
+# How long a member that plays may keep the others of its group waiting for its audio write,
+# counted from the first of them taking theirs, before it is taken out to re-join. It stays
+# under the 4 s the binary's input ring holds at the hi-res rate, so the others never run dry,
+# and well over the one chunk (about a second) an ordinary write waits for.
+AIRPLAY_MEMBER_WRITE_GRACE: Final[float] = 3.0
+# Steps in which that wait is counted: a stalled event loop holds up every write alike, so a
+# step that ran late does not count.
+AIRPLAY_MEMBER_WRITE_GRACE_STEP: Final[float] = 0.25
 
 # How far ahead of the audible position the binary sends audio to the receiver,
 # which is audio that can no longer be changed (AirPlayStream.delivery_lead_ms).

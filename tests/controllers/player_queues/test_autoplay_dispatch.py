@@ -2,12 +2,12 @@
 Tests for what Autoplay appends per media type.
 
 Autoplay is a single "keep going" switch: music continues with more music, a podcast episode
-or audiobook with its own successor, and a live source (radio/audio source) is left alone -
-including when the user stops it manually.
+or audiobook with its own successor, and a live source (radio/audio source) is left alone.
 """
 
 from __future__ import annotations
 
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -546,7 +546,7 @@ async def test_next_in_series_skips_an_already_queued_item() -> None:
     loader.load.assert_not_awaited()
 
 
-# --- live sources survive a manual stop ---
+# --- the settle of a queue that ran out ---
 
 
 def _stop_states(prev_item: Any) -> tuple[CompareState, CompareState]:
@@ -575,37 +575,21 @@ def _tracker() -> Any:
         )
     }
     tracker.mass.players.get_player.return_value.offline_by_power_control = False
+    # the end of queue handling runs its steps as methods of the tracker
+    for name in (
+        "_handle_idle_with_next_item",
+        "_settle_or_resume_delayed",
+        "_continue_from_dynamic_source",
+        "_still_at_its_end",
+        "_switched_off",
+    ):
+        setattr(tracker, name, partial(getattr(PlaybackTrackerMixin, name), tracker))
     return tracker
 
 
 def _stopped_queue() -> PlayerQueue:
     """Build a queue stand-in that has no next item left to play."""
     return cast("PlayerQueue", SimpleNamespace(queue_id="q1", next_item=None, flow_mode=False))
-
-
-def test_live_source_queue_survives_a_manual_stop() -> None:
-    """Stopping a radio means the source stopped, not that the queue ran out: keep the items."""
-    for media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE):
-        tracker = _tracker()
-        prev_state, new_state = _stop_states(
-            SimpleNamespace(media_type=media_type, streamdetails=None, duration=None)
-        )
-
-        PlaybackTrackerMixin._handle_end_of_queue(tracker, _stopped_queue(), prev_state, new_state)
-
-        tracker.mass.create_task.assert_not_called()
-
-
-def test_finished_track_queue_is_settled_on_stop() -> None:
-    """A queue that ran out of music is still settled (resumed, ended or cleared) as before."""
-    tracker = _tracker()
-    prev_state, new_state = _stop_states(
-        SimpleNamespace(media_type=MediaType.TRACK, streamdetails=None, duration=3600)
-    )
-
-    PlaybackTrackerMixin._handle_end_of_queue(tracker, _stopped_queue(), prev_state, new_state)
-
-    tracker.mass.create_task.assert_called_once()
 
 
 @pytest.mark.parametrize("reregistered", [False, True])

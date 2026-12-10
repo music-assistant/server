@@ -181,3 +181,15 @@ async def test_a_seek_the_player_cannot_make_in_its_file_starts_a_new_playback(
     protocol.seek.assert_not_awaited()
     ctrl._play_index.assert_awaited_once_with(QUEUE_ID, 0, 150, fade_in=False)  # type: ignore[attr-defined]
     assert queue.elapsed_time == 150
+
+
+def test_a_new_playback_of_the_track_drops_the_position_played_before() -> None:
+    """A new playback of the current track at a position replaces the one it played up to."""
+    ctrl, queue, _protocol = _controller()
+    queue_data = ctrl._queue_data[QUEUE_ID]
+    assert queue.current_item is not None
+
+    ctrl._make_start_item_current(QUEUE_ID, queue_data, 0, queue.current_item, 30)
+
+    assert queue_data.prev_state is not None
+    assert queue_data.prev_state["last_playing_elapsed_time"] == 30

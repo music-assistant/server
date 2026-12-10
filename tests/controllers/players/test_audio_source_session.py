@@ -2,8 +2,7 @@
 Tests for the per-player AudioSource session record.
 
 The session holds what an external source is, who owns it and what it reports,
-without any of it living in a queue item. Nothing produces a session yet, so
-these tests drive the mixin directly.
+without any of it living in a queue item. These tests drive the mixin directly.
 """
 
 from collections import defaultdict

@@ -50,19 +50,24 @@ ALAC_48000_24 = 1 << 21
 def test_cli_clock_time_ignores_wall_clock_steps() -> None:
     """A wall clock step does not move the cliairplay timeline."""
     clock = TimelineClock()
-    before = cli_clock_time(clock)
-    with (
-        patch("time.time", return_value=time.time() + 3600),
-        patch("time.time_ns", return_value=time.time_ns() + 3600 * 10**9),
-    ):
-        during = cli_clock_time(clock)
+    with patch("music_assistant.helpers.timeline_clock.raw_clock_ns", return_value=4 * 10**14):
+        before = cli_clock_time(clock)
+        with (
+            patch("time.time", return_value=time.time() + 3600),
+            patch("time.time_ns", return_value=time.time_ns() + 3600 * 10**9),
+        ):
+            during = cli_clock_time(clock)
 
-    assert 0 <= during - before < 1
+    assert during == before
 
 
 def test_cli_clock_time_starts_at_unix_time() -> None:
     """The cliairplay timeline reads as unix time when the clock is created."""
-    assert abs(cli_clock_time(TimelineClock()) - time.time()) < 0.1
+    with (
+        patch("music_assistant.helpers.timeline_clock.raw_clock_ns", return_value=4 * 10**14),
+        patch("time.time_ns", return_value=1_700_000_000 * 10**9),
+    ):
+        assert cli_clock_time(TimelineClock()) == 1_700_000_000
 
 
 @pytest.mark.parametrize("rate_ppb", [0, 857_000, -857_000, 2_000_000])

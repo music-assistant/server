@@ -3,7 +3,7 @@ Media resolution for the Player Queues controller.
 
 Resolves source media items (artist, album, genre, playlist, audiobook, podcast, browse folder)
 into the concrete tracks / playable items that enqueueing them produces, honoring the user's
-per-type selection preferences. Pure media->tracks logic dispatched out of the controller; it reads
+per-type selection preferences, and picks what follows a podcast episode or an audiobook. It reads
 config and the music controller via its owning controller, and holds no per-queue state.
 """
 
@@ -108,22 +108,6 @@ class ResolvedItem:
     look_up_when_played: bool = False
 
 
-def _start_item_matches(start_item: str, item: Any) -> bool:
-    """
-    Return whether `item` satisfies a `start_item` directive.
-
-    :param start_item: Exact `item_id` / `uri`, or a case-insensitive
-        substring of the item's name.
-    :param item: Candidate media item.
-    """
-    if start_item in (getattr(item, "item_id", None), getattr(item, "uri", None)):
-        return True
-    if len(start_item) < _START_ITEM_SUBSTRING_MIN_LEN:
-        return False
-    name = getattr(item, "name", None)
-    return bool(name and start_item.lower() in name.lower())
-
-
 class ArtistTracks(NamedTuple):
     """The tracks to play for an artist."""
 
@@ -193,13 +177,15 @@ class MediaResolver:
         Return the tracks to play for the given artist, and whether they are its albums.
 
         An artist in the library follows the user preference, any other artist plays its top
-        tracks. With an album order, these are the artist's library albums one after the other,
-        each as it plays on its own. An artist without library albums gets the selected tracks
-        shuffled.
+        tracks. With an album order, these are the tracks of the artist's library albums, one
+        album after the other, each track played from its best copy rather than from the one
+        source an album played on its own picks. An artist without library albums gets the
+        selected tracks shuffled.
 
         :param artist: The artist to play.
         """
         library_artist = await self._resolve_library_artist(artist)
+        # usage policy: top tracks for an artist outside the library, never a catalogue walk
         if library_artist is None or not any(
             mapping.in_library for mapping in library_artist.provider_mappings
         ):
@@ -267,7 +253,7 @@ class MediaResolver:
 
         Limits results to avoid loading thousands of tracks for broad genres.
         Directly mapped tracks are fetched with random ordering, then supplemented
-        with tracks from a limited set of mapped albums and artists.
+        with tracks from a limited set of mapped albums and artists. Each track is listed once.
         """
         result: list[Track] = []
         start_item_found = False
@@ -336,7 +322,8 @@ class MediaResolver:
         if provider_error is not None and not result:
             # nothing could be played at all, so surface the reason instead of an empty list
             raise provider_error
-        return result
+        # a mapped track can also sit on a mapped album or be sampled for a mapped artist
+        return list(dict.fromkeys(result))
 
     async def get_dynamic_source_tracks(self, item: MediaItemType) -> list[Track]:
         """
@@ -879,8 +866,8 @@ class MediaResolver:
         """
         Return the tracks of the given albums, one album after the other.
 
-        Each album plays as it does on its own. An album whose tracks can't be fetched is left
-        out.
+        Each track plays from its best copy, rather than from the one source an album played on
+        its own picks. An album whose tracks can't be fetched is left out.
 
         :param albums: The albums to play, in order.
         """
@@ -932,12 +919,14 @@ class MediaResolver:
         """
         Return the tracks of the artist's library albums.
 
-        Each album plays as it does on its own; empty if the artist is not saved.
+        Each track plays from its best copy, as in `_album_tracks_in_turn`; empty if the artist
+        is not saved.
 
         :param artist: The artist to resolve the library album tracks for.
         """
         if (library_artist := await self._resolve_library_artist(artist)) is None:
             return []
+        # usage policy: library albums only, so a play request never walks the service's catalogue
         albums = await self.mass.music.artists.albums(library_artist.item_id, "library", limit=None)
         return await self._album_tracks_in_turn(albums)
 
@@ -1619,3 +1608,19 @@ class MediaResolver:
             if ranked:
                 best[uri] = served_by[ranked[0].provider.instance_id][uri]
         return best
+
+
+def _start_item_matches(start_item: str, item: Any) -> bool:
+    """
+    Return whether `item` satisfies a `start_item` directive.
+
+    :param start_item: Exact `item_id` / `uri`, or a case-insensitive
+        substring of the item's name.
+    :param item: Candidate media item.
+    """
+    if start_item in (getattr(item, "item_id", None), getattr(item, "uri", None)):
+        return True
+    if len(start_item) < _START_ITEM_SUBSTRING_MIN_LEN:
+        return False
+    name = getattr(item, "name", None)
+    return bool(name and start_item.lower() in name.lower())

@@ -58,7 +58,7 @@ class _HeldServerApi:
     def __init__(self, *, encrypted: bool = True) -> None:
         self.pairing_store = InMemoryServerPairingStore()
         security = SimpleNamespace(psk_category=PskCategory.SENTINEL) if encrypted else None
-        self._client = SimpleNamespace(connection_security=security)
+        self._client = SimpleNamespace(connection_security=security, connection=None)
         self.dialed: list[str] = []
 
     def get_client_url(self, client_id: str) -> str:
@@ -98,6 +98,7 @@ def _make_provider(api: _HeldServerApi) -> tuple[SendspinProvider, Mock]:
     provider._announced_clients = set()
     provider._hass_auto_pairer = Mock()
     provider._local_auto_pairer = Mock()
+    provider._bridge_receiver_pairer = Mock()
     provider._pending_pairing_evictions = set()
     provider._multi_channel_speakers = {}
     provider._sent_groups = {}
@@ -343,7 +344,7 @@ async def test_a_held_device_approved_here_pairs_without_asking_again() -> None:
     assert player.setup_flow_available
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     session.handle_submit({CONF_PAIRING_PIN: "123456"})
 
     await _wait_for(lambda: session.finished)

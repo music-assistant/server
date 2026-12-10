@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import random
 from collections import Counter, deque
-from itertools import groupby
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -199,13 +198,16 @@ def test_weighted_sources_are_spread_across_batch() -> None:
         _source([f"c{i}" for i in range(20)]),
         _source([f"d{i}" for i in range(20)]),
     ]
-    random.seed(0)
     result = allocate_refill(
         sources, slots=25, pool_keys=set(), snapshot=_snapshot(), windows=RecencyWindows()
     )
-    source_ids = [track.item_id[0] for track in result]
-    longest_run = max(sum(1 for _ in run) for _, run in groupby(source_ids))
-    assert longest_run <= 2
+    b_positions = [index for index, track in enumerate(result) if track.item_id[0] == "b"]
+    # each source's tracks are spread evenly over the batch, so b's 10 tracks (of 25) start
+    # within the first 4 and end within the last 4, whatever the random draw
+    assert len(result) == 25
+    assert len(b_positions) == 10
+    assert b_positions[0] <= 3
+    assert b_positions[-1] >= 21
 
 
 def test_size_multiplicity_weights_by_catalogue_size() -> None:
@@ -223,9 +225,9 @@ def test_size_multiplicity_weights_by_catalogue_size() -> None:
         weight_model=PoolWeightModel.SIZE_MULTIPLICITY,
     )
     counts = Counter("a" if tid.startswith("a") else "b" for tid in _ids(result))
-    # weights 2 vs 20 -> b takes the lion's share; a is capped by its 2 candidates
-    assert counts["b"] > counts["a"]
-    assert counts["a"] <= 2
+    # weights 2 vs 20 split the 11 slots 1:10; an equal weight per source would give a both
+    # of its tracks
+    assert counts == {"a": 1, "b": 10}
 
 
 def test_repeat_gap_hard_exclusion() -> None:

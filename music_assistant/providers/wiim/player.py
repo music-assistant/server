@@ -135,6 +135,7 @@ class WiimPlayer(PlayerProtocol):
             PlayerFeature.ENQUEUE,
             PlayerFeature.GAPLESS_PLAYBACK,
             PlayerFeature.SEEK,
+            PlayerFeature.NEXT_PREVIOUS,
             PlayerFeature.VOLUME_SET,
             PlayerFeature.VOLUME_MUTE,
             PlayerFeature.PAUSE,
@@ -458,6 +459,20 @@ class WiimPlayer(PlayerProtocol):
             return
         self._update_ma_state_from_sdk_cache()
 
+    async def next_track(self) -> None:
+        """Skip to the next track of the session the device plays by itself."""
+        try:
+            await self.device.async_next()
+        except WiimException as err:
+            self._handle_command_error("next_track", err)
+
+    async def previous_track(self) -> None:
+        """Skip to the previous track of the session the device plays by itself."""
+        try:
+            await self.device.async_previous()
+        except WiimException as err:
+            self._handle_command_error("previous_track", err)
+
     async def seek(self, position: int) -> None:
         """Seek to position in seconds."""
         # a seek on the device runs ahead of the time since the handover
@@ -725,7 +740,8 @@ class WiimPlayer(PlayerProtocol):
             return
 
         media = self.device.current_media
-        device_uri = media.uri if media and media.uri else ""
+        # "unknown" is the device's placeholder for no URI, as in its track fields
+        device_uri = media.uri if media and media.uri and media.uri != "unknown" else ""
         play_mode = self.device.play_mode
         polled_status = self._polled_player_status()
         session_vendor = self._external_session_vendor(device_uri, polled_status.get("vendor"))

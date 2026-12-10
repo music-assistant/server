@@ -95,6 +95,7 @@ def _connect(
     clients = [_client(client_id) for client_id in client_ids]
     for client in clients:
         client.connection_security = None
+        client.connection = None
     provider, _ = _provider(clients, attached=attached)
     provider._unencrypted_clients = set()
     provider._held_elsewhere = set()
@@ -103,6 +104,7 @@ def _connect(
     provider._refused_here = {}
     provider._hass_auto_pairer = MagicMock()
     provider._local_auto_pairer = MagicMock()
+    provider._bridge_receiver_pairer = MagicMock()
     provider._announced_clients = set(announced)
     for client_id in client_ids:
         provider.event_cb(provider.server_api, ClientConnectedEvent(client_id=client_id))
