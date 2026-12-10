@@ -1024,6 +1024,10 @@ SOUNDTRACK_INDICATORS = [
 # how often we report the playback progress in the player_queues controller
 PLAYBACK_REPORT_INTERVAL_SECONDS = 30
 
+# id of the output that plays on the player's own protocol, as against the id of an
+# attached audio protocol
+OUTPUT_PROTOCOL_NATIVE: Final[str] = "native"
+
 # How a provider whose native protocol stands for a device of another make ranks below the
 # vendor's own native protocol of that device (0, any domain not listed): of two native
 # protocols of one device, the better ranked one is its native protocol, the other one its

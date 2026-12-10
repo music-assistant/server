@@ -75,6 +75,7 @@ from music_assistant.constants import (
     CONF_VOLUME_CONTROL,
     FOLLOW_THE_STATION,
     NATIVE_PRIORITY,
+    OUTPUT_PROTOCOL_NATIVE,
     PLAYER_CONTROL_PROTOCOL,
     SAME_AS_PLAYBACK_QUALITY,
     PlaybackMethod,
@@ -1610,7 +1611,7 @@ class PlayerConfigMixin:
                 )
             else:
                 title = protocol_name
-            value = "native" if protocol.is_native else protocol.output_protocol_id
+            value = OUTPUT_PROTOCOL_NATIVE if protocol.is_native else protocol.output_protocol_id
             options.append(
                 ConfigValueOption(
                     value,
@@ -1628,7 +1629,7 @@ class PlayerConfigMixin:
             has_native = has_native or (protocol.is_native and protocol.available)
 
         if has_native:
-            default_value = "native"
+            default_value = OUTPUT_PROTOCOL_NATIVE
         else:
             # Without a native output the entry default stays "auto": runtime selection
             # honours the player's default_output_protocol_domain (e.g. DLNA-first for a
