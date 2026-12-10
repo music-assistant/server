@@ -140,6 +140,8 @@ def _summary(artist: str, has_album_artist: bool = False) -> TrackSummary:
         ("Hits", ("ABBA", ("Blondie", True)), (), None),
         ("Hits", ("ABBA",), (0,), None),
         ("Hits/CD1", ("ABBA", "Blondie"), (0,), None),
+        ("Hits (Disc 2)", ("ABBA", "Blondie"), (0,), None),
+        ("Hits Vol. 2", ("ABBA", "Blondie"), (), ("Hits", None)),
         ("", ("ABBA", "Blondie"), (0,), None),
     ],
     ids=[
@@ -150,6 +152,8 @@ def _summary(artist: str, has_album_artist: bool = False) -> TrackSummary:
         "an album artist tag",
         "one file",
         "disc folder",
+        "a disc in the folder name",
+        "a volume in the folder name",
         "root",
     ],
 )
@@ -214,6 +218,21 @@ async def test_an_album_nfo_beats_the_album_artists_of_the_release(
         "recording-Regiment"
     )
     release_by_tracks.assert_awaited_once()
+
+
+async def test_an_album_in_a_folder_named_after_a_volume_gets_its_release(
+    mass: MusicAssistant, library: Library, release_by_tracks: AsyncMock
+) -> None:
+    """A volume in the folder name belongs to the album name, so the folder is no disc folder."""
+    release_by_tracks.side_effect = _musicbrainz_knows(_duets_release())
+    _add_duets(library, folder="Bush of Ghosts Vol. 2")
+    provider = await _load_provider(mass, library)
+
+    await _sync(provider, library)
+
+    assert await _album_artists(mass) == {
+        "My Life in the Bush of Ghosts": ["Brian Eno", "David Byrne"]
+    }
 
 
 async def test_an_album_without_track_numbers_gets_them_with_its_ids(

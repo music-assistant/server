@@ -51,13 +51,14 @@ albums, gives no album, and neither does the root folder.
 A folder of music files of which none has an album tag is recognised as an album when MusicBrainz
 has a release whose whole track list is exactly the files of the folder. Only a folder other than
 the root and a disc folder, with at least two audio files, no CUE sheet and no unreadable file,
-asks. The folder name is only the search key, never the witness: the album name is the folder name
-without a year in front or behind and without the artist of an `Artist - Album` name. The artist is
-the main artist the files share; when they name none, the artist of the folder name, else the name
-of the parent folder (asked once more without an artist when that gives no match). Files of
-several main artists ask without an artist. Each file pairs with a release track by its title
-(its tag, else its file name), duration, disc and track number. A folder with one file too many or
-too few gets nothing.
+asks. A disc folder is one whose name numbers a CD, disc or DVD (`CD1`, `Album Disc 2`); a volume,
+as in `Hits Vol. 2`, belongs to the album name. The folder name is only the search key, never the
+witness: the album name is the folder name without a year in front or behind and without the
+artist of an `Artist - Album` name. The artist is the main artist the files share; when they name
+none, the artist of the folder name, else the name of the parent folder (asked once more without
+an artist when that gives no match). Files of several main artists ask without an artist. Each
+file pairs with a release track by its title (its tag, else its file name), duration, disc and
+track number. A folder with one file too many or too few gets nothing.
 
 An album its tags name is looked up the same way when its tags leave a gap: a file of it without a
 title, artist or track number tag, or no album artist tag on any of its files while their main
