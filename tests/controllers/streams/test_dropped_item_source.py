@@ -223,6 +223,7 @@ def _item(item_id: str, provider: str | None = None) -> QueueItem:
     audio_buffer.is_buffering = True
     # no audio to play yet, so a request for the item still needs its source
     audio_buffer.is_playable = False
+    audio_buffer.is_valid.return_value = True
 
     async def _clear() -> None:
         # clearing cancels the producer, so the buffer no longer fills
@@ -317,9 +318,13 @@ async def test_a_track_dropped_earlier_hands_its_slot_to_the_next_request() -> N
     assert harness.calls == ["release:dropped", "details:upcoming"]
 
 
-@pytest.mark.parametrize("has_own_audio", [True, False], ids=["own-audio", "no-audio"])
+@pytest.mark.parametrize(
+    ("has_own_audio", "holds_start"),
+    [(True, True), (True, False), (False, True)],
+    ids=["own-audio", "start-dropped", "no-audio"],
+)
 async def test_asking_for_the_playing_track_after_the_next_one_frees_a_slot_only_when_needed(
-    has_own_audio: bool,
+    has_own_audio: bool, holds_start: bool
 ) -> None:
     """A new group leader asks again for the playing track after the old one fetched the next."""
     playing, upcoming = _item("playing", LIMITED), _item("upcoming", LIMITED)
@@ -327,13 +332,14 @@ async def test_asking_for_the_playing_track_after_the_next_one_frees_a_slot_only
     # the source of the playing track delivered all of its audio
     _buffer(playing).is_buffering = False
     _buffer(playing).is_playable = has_own_audio
+    _buffer(playing).is_valid.return_value = holds_start
     # the old leader's short (HLS-like) requests for both tracks ended
     harness.queue_data.last_served_item_id = "upcoming"
 
     stream, player = harness.start("playing")
     await player.next_write()
 
-    if has_own_audio:
+    if has_own_audio and holds_start:
         harness.release.assert_not_awaited()
         _buffer(upcoming).clear.assert_not_awaited()
     else:
