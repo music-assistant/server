@@ -41,7 +41,8 @@ stays at the last RC, which `dev` contains, so the next RC1 is a fast-forward ag
 3. **`X.Y.0`:** run **Create Release** with channel `stable` and version `X.Y.0`. It builds
    from `rc` and releases exactly the commit of the newest `X.Y.0rcN` tag, then moves
    `stable` to that commit once the release is published. It fails without an `X.Y.0rcN`
-   tag.
+   tag, and while `stable` holds commits after its latest stable tag that no release
+   shipped, because moving `stable` would drop them.
 4. **After `X.Y.0`:** set `BASE_IMAGE_VERSION_STABLE` to the RC pin on `dev`, and backport
    it so pull requests into `stable` test on it too. Until then a stable patch fails the
    preflight's PyAV check.

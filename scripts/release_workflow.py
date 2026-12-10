@@ -224,6 +224,16 @@ def resolve_release_source(
         # stable carries the release already, e.g. on a rerun after it was moved
         if repository.is_ancestor(source_sha, stable_sha):
             return ReleaseSource(source_sha, stable_sha=None)
+        previous_stable = previous_release_tag(repository, channel, version)
+        if previous_stable is not None and (
+            unreleased := repository.commits_since(previous_stable, stable_sha)
+        ):
+            msg = (
+                f"stable has {unreleased} commit(s) after {previous_stable} that no release "
+                f"shipped, and moving stable to {version} would drop them: release them as a "
+                "stable patch or drop them from stable first"
+            )
+            raise ReleaseWorkflowError(msg)
         return ReleaseSource(source_sha, stable_sha=stable_sha)
 
     if channel in ("stable", "rc"):

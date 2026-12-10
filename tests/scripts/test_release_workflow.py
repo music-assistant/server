@@ -344,6 +344,19 @@ def test_stable_minor_release_needs_an_rc(repository: tuple[Path, GitRepository]
         resolve_release_source(git_repository, "stable", "2.12.0")
 
 
+def test_stable_minor_release_refuses_unreleased_stable_commits(
+    repository: tuple[Path, GitRepository],
+) -> None:
+    """Moving stable to X.Y.0 must not drop stable commits that no release shipped."""
+    path, git_repository = repository
+    _release_lines(path)
+    _git(path, "checkout", "stable")
+    _set_remote_branch(path, "stable", _commit(path, "unreleased backport"))
+
+    with pytest.raises(ReleaseWorkflowError, match=r"1 commit\(s\) after 2\.10\.1"):
+        resolve_release_source(git_repository, "stable", "2.11.0")
+
+
 def test_stable_minor_release_rerun_leaves_stable_alone(
     repository: tuple[Path, GitRepository],
 ) -> None:
