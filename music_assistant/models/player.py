@@ -73,7 +73,6 @@ from music_assistant.constants import (
     CONF_UNDERLYING_PLAYER_ID,
     CONF_VOLUME_CONTROL,
     PLAYER_CONTROL_PROTOCOL,
-    PROTOCOL_PRIORITY,
     SETUP_REASON_PROVIDER_NOT_INSTALLED,
 )
 from music_assistant.helpers.player import get_default_player_icon
@@ -89,6 +88,7 @@ from music_assistant.models.player_inputs import (
     state_fingerprint,
 )
 from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_provider import DEFAULT_PROTOCOL_PRIORITY
 from music_assistant.models.player_state import (
     GroupSnapshot,
     PeerSnapshot,
@@ -1558,16 +1558,15 @@ class Player:
                     )
                 )
             elif (
-                own.provider.domain in PROTOCOL_PRIORITY
-                and PlayerFeature.SET_MEMBERS in own.supported_features
-            ):
-                # The own protocol is itself of a known protocol domain.
+                own_priority := _provider_protocol_priority(own.provider)
+            ) is not None and PlayerFeature.SET_MEMBERS in own.supported_features:
+                # The own protocol is itself of a provider that ranks as output protocol.
                 result.append(
                     OutputProtocol(
                         output_protocol_id=own.protocol_id,
                         name=own.provider.name,
                         protocol_domain=own.provider.domain,
-                        priority=PROTOCOL_PRIORITY[own.provider.domain],
+                        priority=own_priority,
                         available=own.available_for_playback,
                         is_native=True,
                     )
@@ -1597,6 +1596,9 @@ class Player:
             provider_id = stored.get("provider") or ""
             protocol_domain = provider_id.split("--")[0] if provider_id else "unknown"
             is_native = stored.get("role") == ProtocolRole.NATIVE
+            priority = _provider_protocol_priority(
+                self.mass.get_provider(provider_id) if provider_id else None
+            )
             # resolve the persisted derived-transport edge (if any) so derived
             # outputs keep their base reference even while not attached
             derived_from = (stored.get("values") or {}).get(CONF_UNDERLYING_PLAYER_ID)
@@ -1607,7 +1609,9 @@ class Player:
                     output_protocol_id="native" if is_native else protocol_id,
                     name=protocol_domain.title(),
                     protocol_domain=protocol_domain,
-                    priority=0 if is_native else PROTOCOL_PRIORITY.get(protocol_domain, 100),
+                    priority=0
+                    if is_native
+                    else (DEFAULT_PROTOCOL_PRIORITY if priority is None else priority),
                     available=False,  # Protocols that are not attached are not available
                     is_native=is_native,
                     derived_from=None if is_native else derived_from,
@@ -1631,20 +1635,26 @@ class Player:
             ),
             None,
         )
+        priorities = {
+            protocol_id: priority
+            if (priority := _provider_protocol_priority(protocol.provider)) is not None
+            else DEFAULT_PROTOCOL_PRIORITY
+            for protocol_id, protocol in self._protocols.items()
+        }
         self._audio_protocols = sorted(
             (
                 protocol
                 for protocol_id, protocol in self._protocols.items()
                 if self._roles[protocol_id] not in OWN_PROTOCOL_ROLES
             ),
-            key=lambda protocol: PROTOCOL_PRIORITY.get(protocol.provider.domain, 100),
+            key=lambda protocol: priorities[protocol.protocol_id],
         )
         own_id = self._own_protocol.protocol_id if self._own_protocol else None
         self._linked_protocols = [
             LinkedOutputProtocol(
                 output_protocol_id=protocol.protocol_id,
                 protocol_domain=protocol.provider.domain,
-                priority=PROTOCOL_PRIORITY.get(protocol.provider.domain, 100),
+                priority=priorities[protocol.protocol_id],
                 derived_from=(
                     "native"
                     if (underlying_id := protocol.underlying_protocol_id)
@@ -2650,6 +2660,13 @@ class Player:
             self.update_state,
             task_id=f"external_pause_{self.player_id}",
         )
+
+
+def _provider_protocol_priority(provider: object) -> int | None:
+    """Return the protocol priority a provider declares, None when it declares none."""
+    priority = getattr(provider, "protocol_priority", None)
+    # a mocked provider (tests) answers any attribute with a mock
+    return priority if isinstance(priority, int) and not isinstance(priority, bool) else None
 
 
 __all__ = [

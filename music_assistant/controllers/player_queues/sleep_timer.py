@@ -94,11 +94,7 @@ class QueueSleepTimerMixin(_PlayerQueuesBase):
                 # player that cannot pause, still stops at the target once resumed
                 self._update_player_sleep_timer(queue)
                 return
-            if (
-                prev_state["current_item_id"] == target.queue_item_id
-                and prev_state["last_playing_elapsed_time"]
-                >= target.stop_position - SLEEP_TIMER_NATURAL_END_MARGIN
-            ) or (
+            if _reached_sleep_timer_target(prev_state, target) or (
                 # audio that ends before its stated duration runs the flow stream out early
                 queue.flow_mode
                 and queue_data.session_id is not None
@@ -120,11 +116,7 @@ class QueueSleepTimerMixin(_PlayerQueuesBase):
         # a player that holds its next item, or the target as its own repeat, moves on from the
         # end of the target on its own
         left_target = prev_state["current_item_id"] == target.queue_item_id
-        left_target_end = (
-            left_target
-            and prev_state["last_playing_elapsed_time"]
-            >= target.stop_position - SLEEP_TIMER_NATURAL_END_MARGIN
-        )
+        left_target_end = _reached_sleep_timer_target(prev_state, target)
         if current_item_id != target.queue_item_id:
             # the item handed to the player ahead of time follows the target's real end, which
             # can come well before its stated duration
@@ -236,3 +228,12 @@ class QueueSleepTimerMixin(_PlayerQueuesBase):
         # with its next item back, a flow stream that ran out must not resume the queue
         self.mass.cancel_task(f"queue_buffer_completed_{queue_id}")
         self.mass.create_task(self._handle_stop(queue_id))
+
+
+def _reached_sleep_timer_target(prev_state: CompareState, target: SleepTimerTarget) -> bool:
+    """Return whether the queue last played the target's item up to where the timer stops."""
+    return (
+        prev_state["current_item_id"] == target.queue_item_id
+        and prev_state["last_playing_elapsed_time"]
+        >= target.stop_position - SLEEP_TIMER_NATURAL_END_MARGIN
+    )

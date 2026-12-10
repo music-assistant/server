@@ -34,7 +34,7 @@ from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import numpy as np
 from aiohttp import web
@@ -1663,6 +1663,8 @@ class SendspinSqueezeliteBridge:
 
 class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinSqueezeliteBridge]):
     """Manages the Sendspin bridges of all squeezelite players."""
+
+    bridge_priority: ClassVar[int] = 10
 
     def __init__(self, provider: SqueezelitePlayerProvider) -> None:
         """

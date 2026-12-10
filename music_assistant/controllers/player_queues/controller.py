@@ -1504,7 +1504,7 @@ class PlayerQueuesController(
         required_scope=Scope.QUEUES_CONTROL,
         allow_impersonation=True,
     )
-    async def transfer_queue(  # noqa: PLR0915
+    async def transfer_queue(
         self,
         source_queue_id: str,
         target_queue_id: str,
@@ -1561,119 +1561,11 @@ class PlayerQueuesController(
             if auto_play is None:
                 auto_play = source_queue.state == PlaybackState.PLAYING
 
-            target_player = self.mass.players.get_player(target_queue_id)
-            if target_player is None:
-                raise PlayerUnavailableError(f"Player {target_queue_id} is not available")
-            # refuse targets that can never render audio (display/visualizer/lighting clients)
-            # before anything is mutated, so a bad target does not destroy the source queue
-            if target_player.type not in PLAYBACK_TARGET_TYPES:
-                raise PlayerCommandFailed(
-                    f"Player {target_player.name} is not capable of playback",
-                    translation_key="player_cannot_play_audio",
-                    translation_owner=self.translation_owner,
-                    translation_args=[target_player.name],
-                )
-            if auto_play and target_player.offline_by_power_control:
-                # switched off again, or the source started to play while the locks were awaited
-                msg = f"Player {target_player.name} is switched off"
-                raise PlayerUnavailableError(
-                    msg,
-                    translation_key="player_switched_off",
-                    translation_owner=self.mass.players.translation_owner,
-                    translation_args=[target_player.name],
-                )
-            if target_player.active_group or target_player.synced_to:
-                # edge case: the user wants to move playback from the group as a whole, to a
-                # single player in the group or it is grouped and the command targeted at the
-                # single player. We need to dissolve the group/sync first, and wait for the state
-                # to actually propagate before we hand the queue over to the target player.
-                group_id = target_player.active_group or target_player.synced_to
-                assert group_id is not None  # checked in if condition above
-                # For an ad-hoc sync group (target is a sync member of a regular leader),
-                # ungroup the target itself so only it is freed - ungrouping the leader would
-                # transfer leadership to a remaining member and recurse back into this method.
-                # For a virtual group player (active_group), release the group so its static
-                # members are handled correctly.
-                ungroup_target = (
-                    target_queue_id
-                    if target_player.synced_to and not target_player.active_group
-                    else group_id
-                )
-                async with self.mass.players.wait_for_player_update(
-                    target_queue_id,
-                    attribute_name=("active_group" if target_player.active_group else "synced_to"),
-                    attribute_value=None,
-                    timeout=5,
-                ):
-                    await self.mass.players.cmd_ungroup(ungroup_target)
+            await self._prepare_transfer_target(target_queue_id, auto_play)
 
-            # capture source state before stopping (stop resets these)
-            source_items = self._queue_data[source_queue_id].items
-            if source_queue.state == PlaybackState.PLAYING:
-                # use the live playback clock while actively playing
-                source_resume_pos = int(source_queue.corrected_elapsed_time)
-            elif source_queue.ended:
-                # a queue that played to its end starts over, so it has no position to carry
-                source_resume_pos = 0
-            else:
-                # when not playing the live clock is stale, so use the stored resume position
-                source_resume_pos = int(
-                    source_queue.resume_pos or self._last_played_position(source_queue)
-                )
-            source_current_index = source_queue.current_index
-            source_current_item = source_queue.current_item
-
-            # stop the source player synchronously to prevent the async stop from
-            # clear() racing with the target's sync group formation/protocol switching
-            if source_queue.state != PlaybackState.IDLE:
-                await self.stop(source_queue_id)
-
-            target_queue.repeat_mode = source_queue.repeat_mode
-            target_queue.shuffle_enabled = source_queue.shuffle_enabled
-            # so playback keeps ordering Smart Fades batches behind the same item there
-            self._queue_data[target_queue_id].fade_ordered_until = self._queue_data[
-                source_queue_id
-            ].fade_ordered_until
-            # carry over the pinned overrides (or follow-global state) and re-resolve the target
-            self._queue_data[target_queue_id].crossfade_override = self._queue_data[
-                source_queue_id
-            ].crossfade_override
-            self._queue_data[target_queue_id].autoplay_override = self._queue_data[
-                source_queue_id
-            ].autoplay_override
-            self._resolve_default_toggles(self._queue_data[target_queue_id])
-            # refresh the derived smart-fades indicator for the target's own config/availability
-            target_queue.smart_fades_active = self.mass.streams.is_smart_fades_active(target_queue)
-            self._queue_data[target_queue_id].source_items = list(
-                self._queue_data[source_queue_id].source_items
+            source_current_item, source_resume_pos = await self._hand_over_queue(
+                source_queue_id, target_queue_id, source_queue, target_queue
             )
-            target_queue.sources = list(source_queue.sources)
-            target_queue.is_dynamic = source_queue.is_dynamic
-            target_queue.smart_shuffle_active = self.is_smart_shuffle_active(target_queue)
-            self._queue_data[target_queue_id].enqueued_media_items = list(
-                self._queue_data[source_queue_id].enqueued_media_items
-            )
-            self._queue_data[target_queue_id].credited_albums = set(
-                self._queue_data[source_queue_id].credited_albums
-            )
-            self._queue_data[target_queue_id].userid = self._queue_data[source_queue_id].userid
-            # the items move with their ids, so the play-next picks stay picks on the target
-            self._queue_data[target_queue_id].play_next_item_ids = set(
-                self._queue_data[source_queue_id].play_next_item_ids
-            )
-            target_queue.resume_pos = source_resume_pos
-            target_queue.elapsed_time = source_resume_pos
-            target_queue.elapsed_time_last_updated = time.time()
-            target_queue.ended = source_queue.ended
-            target_queue.current_index = source_current_index
-            if source_current_item:
-                target_queue.current_item = source_current_item
-                target_queue.current_item.queue_id = target_queue_id
-            self._clear(source_queue_id, skip_stop=True)
-
-            for item in source_items:
-                item.queue_id = target_queue_id
-            self.update_items(target_queue_id, source_items)
             start: Callable[[], Awaitable[None]] | None = None
             if (
                 auto_play
@@ -1878,11 +1770,9 @@ class PlayerQueuesController(
         if queue.flow_mode and self._queue_data[queue_id].session_id is None:
             # without a session the queue has no flow stream the position could be in
             return
-        now = time.time()
         # queue.elapsed_time is stored in media-time so it can be displayed and
         # used as a resume position directly. The player reports stream-time
         # (post-atempo), so we scale by the current item's playback_speed.
-        speed = get_current_playback_speed(queue)
         if queue.flow_mode:
             # _get_flow_position returns media-time in the current item
             # using each playlog entry's recorded speed.
@@ -1896,15 +1786,9 @@ class PlayerQueuesController(
                     if current_item and current_index is not None
                     else None
                 )
-                speed = get_current_playback_speed(queue)
         else:
-            elapsed_time = player_elapsed * speed
-            if queue.current_item and queue.current_item.streamdetails:
-                if seek_pos := queue.current_item.streamdetails.seek_position:
-                    elapsed_time += seek_pos
-        queue.elapsed_time = elapsed_time
-        queue.elapsed_time_last_updated = now
-        queue.playback_speed = speed
+            elapsed_time = player_elapsed
+        self._set_position_from_player(queue, elapsed_time)
         # In flow mode the position was mapped to its item above; a normal player can
         # report the next track's position before the queue moved to that track.
         position_in_current_item = queue.current_item is not None and (
@@ -1916,15 +1800,9 @@ class PlayerQueuesController(
             # The corrected position is where the item really is, also when it is behind
             # positions saved from the clock estimate; resuming from those would skip
             # unheard audio. An unreliable paused position changes nothing here.
-            prev_state = self._queue_data[queue_id].prev_state
-            if (
-                prev_state
-                and queue.current_item
-                and prev_state["current_item_id"] == queue.current_item.queue_item_id
-            ):
-                prev_state["last_playing_elapsed_time"] = int(elapsed_time)
+            self._move_position_in_item(self._queue_data[queue_id], int(queue.elapsed_time))
             if queue.resume_pos:
-                queue.resume_pos = int(elapsed_time)
+                queue.resume_pos = int(queue.elapsed_time)
         self.mass.signal_event(
             EventType.QUEUE_TIME_UPDATED,
             object_id=queue_id,
@@ -2245,16 +2123,7 @@ class PlayerQueuesController(
         queue_data = self._queue_data[queue_id]
         queue = queue_data.queue
         saved = PlayerQueueData.from_cache(queue_data.to_cache(), queue_data.items_to_cache())
-        if queue.state == PlaybackState.PLAYING:
-            # use the live playback clock while actively playing
-            saved.queue.resume_pos = int(self._item_position(queue))
-        elif queue.ended:
-            # a queue that played to its end starts over, so it has no position to keep
-            saved.queue.resume_pos = 0
-        else:
-            # when not playing the live clock is stale, so use the stored resume position
-            saved.queue.resume_pos = int(queue.resume_pos or self._last_played_position(queue))
-        saved.fade_ordered_until = queue_data.fade_ordered_until
+        saved.queue.resume_pos = self._position_to_keep(queue, self._item_position(queue))
         return QueueSnapshot(saved)
 
     async def restore(self, queue_id: str, snapshot: QueueSnapshot) -> None:
@@ -2285,24 +2154,13 @@ class PlayerQueuesController(
             self.mass.cancel_task(task_id)
         self._clear(queue_id, skip_stop=True)
         saved = snapshot.data
-        queue.shuffle_enabled = saved.queue.shuffle_enabled
         self.store_sources(queue, list(saved.source_items))
-        queue.is_dynamic = saved.queue.is_dynamic
-        queue_data.enqueued_media_items = list(saved.enqueued_media_items)
-        queue_data.credited_albums = set(saved.credited_albums)
-        queue_data.userid = saved.userid
-        queue_data.fade_ordered_until = saved.fade_ordered_until
-        queue_data.play_next_item_ids = set(saved.play_next_item_ids)
+        self._put_content_state(queue_id, saved, saved.queue.current_index, saved.queue.resume_pos)
         # the tracker's last state and flow stream describe the replaced content: left in place,
         # a late report of the stopped player is read against the restored items
         queue_data.prev_state = None
         queue_data.flow_mode_stream_log = []
         queue.flow_mode = False
-        queue.ended = saved.queue.ended
-        queue.current_index = saved.queue.current_index
-        queue.resume_pos = saved.queue.resume_pos
-        queue.elapsed_time = saved.queue.resume_pos
-        queue.elapsed_time_last_updated = time.time()
         self.update_items(queue_id, [replace(item, queue_id=queue_id) for item in saved.items])
         queue.current_item = self.get_item(queue_id, queue.current_index)
         queue.next_item = (
@@ -3135,10 +2993,8 @@ class PlayerQueuesController(
         assert current_item.streamdetails is not None
         if queue.state == PlaybackState.PAUSED:
             queue.resume_pos = position
-        prev_state = self._queue_data[queue.queue_id].prev_state
-        if prev_state is not None and prev_state["current_item_id"] == current_item.queue_item_id:
-            # a seek within the item must not keep its position from before
-            prev_state["last_playing_elapsed_time"] = position
+        # a seek within the item must not keep its position from before
+        self._move_position_in_item(self._queue_data[queue.queue_id], position)
         self._repin_sleep_timer(queue.queue_id)
         await protocol.seek(position - int(current_item.streamdetails.seek_position))
 
@@ -3709,11 +3565,8 @@ class PlayerQueuesController(
         queue_data.announcement_position = None
         queue.playback_speed = get_current_playback_speed(queue)
         self._repin_sleep_timer(queue_id)
-        if (prev_state := queue_data.prev_state) and prev_state[
-            "current_item_id"
-        ] == queue_item.queue_item_id:
-            # a seek within the item must not keep its position from before
-            prev_state["last_playing_elapsed_time"] = int(queue.elapsed_time)
+        # a seek within the item must not keep its position from before
+        self._move_position_in_item(queue_data, int(queue.elapsed_time))
 
     async def _only_enqueues_by_default(
         self,
@@ -3872,3 +3725,136 @@ class PlayerQueuesController(
         # a group queue follows the playback method of the member that leads it
         for queue_id in list(self._queue_data):
             self._refresh_crossfade_available(queue_id)
+
+    def _position_to_keep(self, queue: PlayerQueue, live_position: float) -> int:
+        """Return the position a queue's content keeps, taking the live position while it plays."""
+        if queue.state == PlaybackState.PLAYING:
+            # use the live playback clock while actively playing
+            return int(live_position)
+        if queue.ended:
+            # a queue that played to its end starts over, so it has no position to keep
+            return 0
+        # when not playing the live clock is stale, so use the stored resume position
+        return int(queue.resume_pos or self._last_played_position(queue))
+
+    def _put_content_state(
+        self, queue_id: str, content: PlayerQueueData, current_index: int | None, position: int
+    ) -> None:
+        """Put content state on a queue; the caller puts its items, sources and current item."""
+        queue_data = self._queue_data[queue_id]
+        queue = queue_data.queue
+        queue.shuffle_enabled = content.queue.shuffle_enabled
+        # so playback keeps ordering Smart Fades batches behind the same item there
+        queue_data.fade_ordered_until = content.fade_ordered_until
+        queue.is_dynamic = content.queue.is_dynamic
+        queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
+        queue_data.enqueued_media_items = list(content.enqueued_media_items)
+        queue_data.credited_albums = set(content.credited_albums)
+        queue_data.userid = content.userid
+        # the items keep their ids, so the play-next picks stay picks on the queue
+        queue_data.play_next_item_ids = set(content.play_next_item_ids)
+        queue.resume_pos = position
+        queue.elapsed_time = position
+        queue.elapsed_time_last_updated = time.time()
+        queue.ended = content.queue.ended
+        queue.current_index = current_index
+
+    async def _prepare_transfer_target(self, target_queue_id: str, auto_play: bool) -> None:
+        """Refuse a target that can not take the transfer, and free it from its group."""
+        target_player = self.mass.players.get_player(target_queue_id)
+        if target_player is None:
+            raise PlayerUnavailableError(f"Player {target_queue_id} is not available")
+        # refuse targets that can never render audio (display/visualizer/lighting clients)
+        # before anything is mutated, so a bad target does not destroy the source queue
+        if target_player.type not in PLAYBACK_TARGET_TYPES:
+            raise PlayerCommandFailed(
+                f"Player {target_player.name} is not capable of playback",
+                translation_key="player_cannot_play_audio",
+                translation_owner=self.translation_owner,
+                translation_args=[target_player.name],
+            )
+        if auto_play and target_player.offline_by_power_control:
+            # switched off again, or the source started to play while the locks were awaited
+            msg = f"Player {target_player.name} is switched off"
+            raise PlayerUnavailableError(
+                msg,
+                translation_key="player_switched_off",
+                translation_owner=self.mass.players.translation_owner,
+                translation_args=[target_player.name],
+            )
+        if target_player.active_group or target_player.synced_to:
+            # edge case: the user wants to move playback from the group as a whole, to a
+            # single player in the group or it is grouped and the command targeted at the
+            # single player. We need to dissolve the group/sync first, and wait for the state
+            # to actually propagate before we hand the queue over to the target player.
+            group_id = target_player.active_group or target_player.synced_to
+            assert group_id is not None  # checked in if condition above
+            # For an ad-hoc sync group (target is a sync member of a regular leader),
+            # ungroup the target itself so only it is freed - ungrouping the leader would
+            # transfer leadership to a remaining member and recurse back into this method.
+            # For a virtual group player (active_group), release the group so its static
+            # members are handled correctly.
+            ungroup_target = (
+                target_queue_id
+                if target_player.synced_to and not target_player.active_group
+                else group_id
+            )
+            async with self.mass.players.wait_for_player_update(
+                target_queue_id,
+                attribute_name=("active_group" if target_player.active_group else "synced_to"),
+                attribute_value=None,
+                timeout=5,
+            ):
+                await self.mass.players.cmd_ungroup(ungroup_target)
+
+    async def _hand_over_queue(
+        self,
+        source_queue_id: str,
+        target_queue_id: str,
+        source_queue: PlayerQueue,
+        target_queue: PlayerQueue,
+    ) -> tuple[QueueItem | None, int]:
+        """Move the source's content and settings onto the target; return where the source was."""
+        # capture source state before stopping (stop resets these)
+        source_items = self._queue_data[source_queue_id].items
+        source_resume_pos = self._position_to_keep(
+            source_queue, source_queue.corrected_elapsed_time
+        )
+        source_current_index = source_queue.current_index
+        source_current_item = source_queue.current_item
+
+        # stop the source player synchronously to prevent the async stop from
+        # clear() racing with the target's sync group formation/protocol switching
+        if source_queue.state != PlaybackState.IDLE:
+            await self.stop(source_queue_id)
+
+        target_queue.repeat_mode = source_queue.repeat_mode
+        # carry over the pinned overrides (or follow-global state) and re-resolve the target
+        self._queue_data[target_queue_id].crossfade_override = self._queue_data[
+            source_queue_id
+        ].crossfade_override
+        self._queue_data[target_queue_id].autoplay_override = self._queue_data[
+            source_queue_id
+        ].autoplay_override
+        self._resolve_default_toggles(self._queue_data[target_queue_id])
+        # refresh the derived smart-fades indicator for the target's own config/availability
+        target_queue.smart_fades_active = self.mass.streams.is_smart_fades_active(target_queue)
+        self._queue_data[target_queue_id].source_items = list(
+            self._queue_data[source_queue_id].source_items
+        )
+        target_queue.sources = list(source_queue.sources)
+        self._put_content_state(
+            target_queue_id,
+            self._queue_data[source_queue_id],
+            source_current_index,
+            source_resume_pos,
+        )
+        if source_current_item:
+            target_queue.current_item = source_current_item
+            target_queue.current_item.queue_id = target_queue_id
+        self._clear(source_queue_id, skip_stop=True)
+
+        for item in source_items:
+            item.queue_id = target_queue_id
+        self.update_items(target_queue_id, source_items)
+        return source_current_item, source_resume_pos

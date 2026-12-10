@@ -106,6 +106,14 @@ def _controller(*, global_autoplay: bool = True) -> tuple[Any, dict[str, bool]]:
     queues._resolve_default_toggles = lambda queue_data: (
         PlayerQueuesController._resolve_default_toggles(queues, queue_data)
     )
+    # the private steps of a transfer run for real
+    for name in (
+        "_prepare_transfer_target",
+        "_hand_over_queue",
+        "_position_to_keep",
+        "_put_content_state",
+    ):
+        setattr(queues, name, getattr(PlayerQueuesController, name).__get__(queues))
     return queues, defaults
 
 

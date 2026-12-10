@@ -107,6 +107,16 @@ def test_jump_within_the_same_track_keeps_it() -> None:
     assert queue.elapsed_time == pytest.approx(30)
 
 
+def test_jump_into_a_track_takes_its_playback_speed() -> None:
+    """A jump into a track played at another speed gives the queue that track's speed."""
+    ctrl = _controller()
+    ctrl._queue_data[QUEUE_ID].items[0].extra_attributes["playback_speed"] = 1.5
+    ctrl.on_player_elapsed_time_corrected(_player(PlaybackState.PLAYING, 150))
+    queue = ctrl._queue_data[QUEUE_ID].queue
+    assert queue.current_index == 0
+    assert queue.playback_speed == 1.5
+
+
 def test_paused_player_position_does_not_move_the_queue() -> None:
     """A paused player's position stays untrusted: track and elapsed time are kept."""
     ctrl = _controller()

@@ -406,6 +406,16 @@ class PlayerProtocol(ABC):
         return False
 
     @property
+    def uses_http_streaming(self) -> bool:
+        """
+        Return if the player gets its audio as an HTTP stream from the server.
+
+        A player that is fed its audio over a protocol of its own does not get the settings
+        that only apply to HTTP streams.
+        """
+        return True
+
+    @property
     @final
     def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
         """

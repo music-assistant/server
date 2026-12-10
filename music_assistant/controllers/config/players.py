@@ -75,7 +75,6 @@ from music_assistant.constants import (
     CONF_VOLUME_CONTROL,
     FOLLOW_THE_STATION,
     NATIVE_PRIORITY,
-    NON_HTTP_PROVIDERS,
     PLAYER_CONTROL_PROTOCOL,
     SAME_AS_PLAYBACK_QUALITY,
     PlaybackMethod,
@@ -1293,7 +1292,7 @@ class PlayerConfigMixin:
         plays_through_members = player.type == PlayerType.GROUP and player.protocol_id.startswith(
             (UGP_PREFIX, SGP_PREFIX)
         )
-        is_http_based_player_protocol = player.provider.domain not in NON_HTTP_PROVIDERS
+        is_http_based_player_protocol = player.uses_http_streaming
         if plays_through_members:
             # no audio related entries for universal group players or sync group players
             default_entries = []

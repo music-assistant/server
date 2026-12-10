@@ -216,7 +216,6 @@ async def test_an_mpd_server_set_to_track_by_track_gets_the_next_item_from_the_q
         (player_kinds.continuous_only, True, None),
         (player_kinds.no_next_track, True, None),
         (player_kinds.dlna_renderer, False, 5),
-        (player_kinds.msx_tv, False, None),
         (player_kinds.mpd_server, True, None),
         (lambda: player_kinds.sync_group(player_kinds.gapless_player_queue()), False, None),
         (lambda: player_kinds.sync_group(None), False, None),
@@ -229,7 +228,6 @@ async def test_an_mpd_server_set_to_track_by_track_gets_the_next_item_from_the_q
         "continuous stream only",
         "no next track",
         "DLNA renderer",
-        "MSX TV",
         "MPD server",
         "sync group led by a gapless player queue",
         "sync group without a leader",
@@ -254,8 +252,8 @@ async def test_every_kind_of_player_that_ships_moves_on_by_kind(
 
 
 def test_a_player_that_asks_for_its_next_item_itself_is_left_alone() -> None:
-    """The app on an MSX TV plays track by track and asks for each next track by itself."""
-    rig = _Rig(player_kinds.msx_tv())
+    """A player that plays track by track and asks for each next track itself gets none."""
+    rig = _Rig(player_kinds.asks_for_its_next_track())
     assert rig.protocol.playback_method is PlaybackMethod.TRACK_BY_TRACK
 
     rig.stop()

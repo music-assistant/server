@@ -14,8 +14,8 @@ provides:
 * ``make_track`` / ``make_item_mapping`` — minimal Track/ItemMapping doubles
   used by tests that exercise the seed-selection / resolve paths.
 
-Modeled on the yandex_smarthome / yandex_ynison test fixtures (MagicMock-
-based, no real MusicAssistant instance), not on the heavyweight
+Modeled on the yandex_ynison test fixtures (MagicMock-based, no real
+MusicAssistant instance), not on the heavyweight
 ``tests/conftest.py:mass`` fixture which starts a real MA.
 """
 

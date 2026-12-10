@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import inspect
-from typing import TYPE_CHECKING, final
+from typing import TYPE_CHECKING, ClassVar, Final, final
 
 from music_assistant_models.enums import ProviderFeature
 from music_assistant_models.errors import PlayerUnavailableError
@@ -16,6 +16,9 @@ if TYPE_CHECKING:
     from music_assistant.models.player import Player
     from music_assistant.models.player_protocol import PlayerProtocol
 
+# the rank of a protocol whose provider declares no protocol_priority
+DEFAULT_PROTOCOL_PRIORITY: Final[int] = 100
+
 
 class PlayerProvider(Provider):
     """
@@ -25,6 +28,11 @@ class PlayerProvider(Provider):
     device it reaches with the players controller, which owns the player of that device.
     Player Provider implementations should inherit from this base model.
     """
+
+    # the rank of this provider among the output protocols of a player (lower is preferred).
+    # A provider without one ranks at DEFAULT_PROTOCOL_PRIORITY, and its own protocol only
+    # counts as an output of the player when it plays media itself.
+    protocol_priority: ClassVar[int | None] = None
 
     @property
     @final

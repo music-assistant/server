@@ -7,7 +7,7 @@ import contextlib
 import logging
 import threading
 import time
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, ClassVar, cast
 from uuid import UUID
 
 from pychromecast.controllers.multizone import MultizoneManager
@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 class ChromecastProvider(PlayerProvider):
     """Player provider for Chromecast based players."""
 
+    protocol_priority: ClassVar[int | None] = 30
     mz_mgr: MultizoneManager | None = None
     browser: CastBrowser | None = None
     _discover_lock: threading.Lock

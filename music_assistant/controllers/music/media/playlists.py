@@ -1388,6 +1388,9 @@ class PlaylistController(MediaControllerBase[Playlist]):
                     provider_instance_ids=allowed_provider_instances,
                     trust_track_mappings=trust_source_mappings,
                     provider_failures=provider_failures,
+                    # the library row of the track may come from another (or a disabled)
+                    # local source, so a local copy elsewhere is only found by searching
+                    search_non_streaming_without_mapping=True,
                     # a local copy always plays first in this mode, so a streaming copy
                     # is not worth the extra searches
                     skip_streaming_after_local_match=(
