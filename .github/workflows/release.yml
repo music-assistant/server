@@ -17,7 +17,7 @@ on:
           - rc
           - nightly
       source_sha:
-        description: "Exact full commit SHA for draft/published recovery; leave empty to resolve the current channel branch head"
+        description: "Exact full commit SHA for draft/published recovery; leave empty to resolve the current channel branch head (for a stable X.Y.0: its newest RC)"
         required: false
         type: string
       important_notes:
@@ -56,7 +56,8 @@ on:
         required: false
 
 env:
-  BASE_IMAGE_VERSION_STABLE: "1.7.4"
+  BASE_IMAGE_VERSION_STABLE: "1.6.3"
+  BASE_IMAGE_VERSION_RC: "1.7.4"
   BASE_IMAGE_VERSION_BETA: "1.7.4"
   BASE_IMAGE_VERSION_NIGHTLY: "1.7.4"
   EXPECTED_APP_SLUG: musicassistant-bot
@@ -79,6 +80,8 @@ jobs:
     outputs:
       branch: ${{ steps.branch.outputs.branch }}
       source_sha: ${{ steps.source.outputs.sha }}
+      promote_stable: ${{ steps.source.outputs.promote_stable }}
+      stable_sha: ${{ steps.source.outputs.stable_sha }}
       is_prerelease: ${{ steps.version.outputs.is_prerelease }}
       base_image_version: ${{ steps.version.outputs.base_image_version }}
       release_state: ${{ steps.state.outputs.release_state }}
@@ -112,11 +115,17 @@ jobs:
 
       - name: Resolve source branch
         id: branch
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          VERSION: ${{ inputs.version }}
         run: >-
           python3 .release-workflow/scripts/release_workflow.py branch
-          --channel "${{ inputs.channel }}"
+          --channel "$CHANNEL"
+          --version "$VERSION"
           --github-output "$GITHUB_OUTPUT"
 
+      # fetch-depth 0 also fetches every other branch as origin/<branch>, which a stable X.Y.0
+      # needs for origin/stable
       - name: Check out source branch
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -128,30 +137,21 @@ jobs:
       - name: Resolve exact source commit
         id: source
         env:
+          CHANNEL: ${{ inputs.channel }}
           REQUESTED_SHA: ${{ inputs.source_sha }}
-        run: |
-          branch_sha=$(git -C source rev-parse HEAD)
-          if [ -n "$REQUESTED_SHA" ]; then
-            requested_sha=$(printf '%s' "$REQUESTED_SHA" |
-              tr '[:upper:]' '[:lower:]')
-            if ! [[ "$requested_sha" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "source_sha must be a full commit SHA" >&2
-              exit 1
-            fi
-            source_sha=$(git -C source rev-parse "$requested_sha^{commit}")
-            if ! git -C source merge-base --is-ancestor "$source_sha" "$branch_sha"; then
-              echo "$source_sha is not part of ${{ steps.branch.outputs.branch }}" >&2
-              exit 1
-            fi
-          else
-            source_sha="$branch_sha"
-          fi
-          echo "sha=$source_sha" >> "$GITHUB_OUTPUT"
-          echo "Release source: ${{ steps.branch.outputs.branch }}@$source_sha"
+          VERSION: ${{ inputs.version }}
+        run: >-
+          python3 .release-workflow/scripts/release_workflow.py resolve-source
+          --channel "$CHANNEL"
+          --version "$VERSION"
+          --requested-sha "$REQUESTED_SHA"
+          --repository source
+          --github-output "$GITHUB_OUTPUT"
 
       - name: Validate version
         id: version
         env:
+          BRANCH: ${{ steps.branch.outputs.branch }}
           CHANNEL: ${{ inputs.channel }}
           VERSION: ${{ inputs.version }}
           REQUESTED_BASE_IMAGE_VERSION: ${{ inputs.base_image_version }}
@@ -162,7 +162,12 @@ jobs:
           case "$CHANNEL" in
             stable)
               echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
-              base_image_version="${{ env.BASE_IMAGE_VERSION_STABLE }}"
+              # a stable X.Y.0 ships the newest RC, so it is built like one
+              if [ "$BRANCH" = "rc" ]; then
+                base_image_version="${{ env.BASE_IMAGE_VERSION_RC }}"
+              else
+                base_image_version="${{ env.BASE_IMAGE_VERSION_STABLE }}"
+              fi
               ;;
             beta)
               echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
@@ -170,7 +175,7 @@ jobs:
               ;;
             rc)
               echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
-              base_image_version="${{ env.BASE_IMAGE_VERSION_STABLE }}"
+              base_image_version="${{ env.BASE_IMAGE_VERSION_RC }}"
               ;;
             nightly)
               echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
@@ -1312,6 +1317,63 @@ jobs:
             exit 1
           fi
 
+  promote_stable:
+    name: Move stable to the released commit
+    runs-on: ubuntu-latest
+    needs: [resolve, publish_release]
+    if: needs.resolve.outputs.promote_stable == 'true'
+    permissions: {}
+    steps:
+      - name: Create stable branch token
+        id: stable_token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.repository }}
+          permission-contents: write
+          # the release line moves workflow files, which a ref update may only do with this
+          permission-workflows: write
+
+      - name: Verify GitHub App identity
+        env:
+          APP_SLUG: ${{ steps.stable_token.outputs.app-slug }}
+          INSTALLATION_ID: ${{ steps.stable_token.outputs.installation-id }}
+        run: |
+          if [ "$APP_SLUG" != "$EXPECTED_APP_SLUG" ] || \
+             [ "$INSTALLATION_ID" != "$EXPECTED_APP_INSTALLATION_ID" ]; then
+            echo "Unexpected GitHub App installation: $APP_SLUG/$INSTALLATION_ID" >&2
+            exit 1
+          fi
+
+      - name: Move stable
+        env:
+          GH_TOKEN: ${{ steps.stable_token.outputs.token }}
+          SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+          STABLE_SHA: ${{ needs.resolve.outputs.stable_sha }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          current_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/stable" \
+            --jq '.object.sha')
+          if [ "$current_sha" = "$SOURCE_SHA" ]; then
+            echo "stable already points to $VERSION ($SOURCE_SHA)"
+            exit 0
+          fi
+          if [ "$current_sha" != "$STABLE_SHA" ]; then
+            echo "stable moved from $STABLE_SHA to $current_sha during the release; move it to $SOURCE_SHA by hand once its new commits are released or dropped" >&2
+            exit 1
+          fi
+          gh api --method PATCH \
+            "repos/$GITHUB_REPOSITORY/git/refs/heads/stable" \
+            -f sha="$SOURCE_SHA" \
+            -F force=true > "$RUNNER_TEMP/stable-ref.json"
+          if [ "$(jq -r '.object.sha' "$RUNNER_TEMP/stable-ref.json")" != "$SOURCE_SHA" ]; then
+            echo "GitHub did not move stable to $SOURCE_SHA" >&2
+            exit 1
+          fi
+          echo "Moved stable from $STABLE_SHA to $VERSION ($SOURCE_SHA)"
+
   promote_image:
     name: Promote verified image digest
     runs-on: ubuntu-latest
@@ -1769,7 +1831,7 @@ jobs:
     name: Notify the provider template and the unmaintained providers
     runs-on: ubuntu-latest
     needs: [resolve, publish_release]
-    # rc releases come from the stable branch; both repositories follow dev
+    # rc releases come from the rc branch, which trails dev; both repositories follow dev
     if: >-
       needs.resolve.outputs.is_current == 'true' &&
       (inputs.channel == 'nightly' || inputs.channel == 'beta')
