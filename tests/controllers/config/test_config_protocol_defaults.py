@@ -34,6 +34,7 @@ from music_assistant.constants import (
 )
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player
+from tests.common import MockProtocol
 
 from .helpers import attach_on_config
 
@@ -50,6 +51,15 @@ OTHER_VALUE = "full"
 
 # PLAY_MEDIA is required for the audio/protocol config entries to be emitted.
 FEATURES = {PlayerFeature.VOLUME_SET, PlayerFeature.PLAY_MEDIA}
+
+
+class _PushedProtocol(MockProtocol):
+    """A protocol that is fed its audio over a protocol of its own, not over HTTP."""
+
+    @property
+    def uses_http_streaming(self) -> bool:
+        """Return False: the audio is pushed to it."""
+        return False
 
 
 def _store_protocol(
@@ -323,6 +333,7 @@ async def test_live_source_quality_is_only_exposed_for_http_players(
         "Sendspin Player",
         role=ProtocolRole.AUDIO,
         features=set(FEATURES),
+        protocol_class=_PushedProtocol,
     )
 
     entries = await mass_minimal.config._get_protocol_config_entries(sendspin)

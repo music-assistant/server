@@ -11,17 +11,21 @@ The bridge:
 2. The Sendspin provider creates a SendspinPlayer for this external client
 3. That SendspinPlayer rides on the Chromecast protocol (its underlying protocol) and is
    attached to the player of that protocol as one of its outputs
-4. When playback is requested, the Cast app is launched and connects to the server
-5. The server upgrades the client from bridge role to the JS client's player@v1 role
+4. When playback is requested, the Cast app is launched and asked for its identity: the
+   client id (its own key) and pairing token its JS client connects and pairs with
+5. The Sendspin provider binds that key to the external client and pairs the app with the
+   token once it connects, and the bridge sends the app the server address
+6. The server upgrades the client from bridge role to the JS client's player@v1 role
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Callable
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from aiosendspin.models.core import ClientHelloPayload
 from aiosendspin.models.core import DeviceInfo as SendspinDeviceInfo
@@ -86,6 +90,8 @@ _CAST_LOG_LEVEL_MAP: dict[str, int] = {
     "debug": logging.DEBUG,
 }
 
+_PAIRING_TOKEN_VALUE = re.compile(r"""(['"]pairingToken['"]\s*:\s*['"])[^'"]*""")
+
 # Player state fields the bridge policy of its Cast protocol depends on: its device, its
 # other outputs (one of them may carry the Sendspin output of the player) and its
 # availability.
@@ -97,6 +103,18 @@ _BRIDGE_POLICY_STATE_FIELDS = {
     "output_protocols",
     "type",
 }
+
+
+class PairingTokenLogFilter(logging.Filter):
+    """Blank the pairing token the Sendspin Cast app reports in pychromecast's message logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Replace the pairing token in the record's message, and keep the record."""
+        message = record.getMessage()
+        if "pairingToken" in message:
+            record.msg = _PAIRING_TOKEN_VALUE.sub(r"\1<redacted>", message)
+            record.args = None
+        return True
 
 
 class SendspinCastController(BaseController):
@@ -113,6 +131,7 @@ class SendspinCastController(BaseController):
         on_fatal_audio_error: Callable[[], None] | None = None,
         on_cast_connected: Callable[[], None] | None = None,
         on_cast_synced: Callable[[], None] | None = None,
+        on_cast_identity: Callable[[str, str], None] | None = None,
     ) -> None:
         """
         Initialize the controller.
@@ -121,12 +140,14 @@ class SendspinCastController(BaseController):
         :param on_fatal_audio_error: Callback when Cast app reports audio is unsupported.
         :param on_cast_connected: Callback when Cast app reports it connected to Sendspin.
         :param on_cast_synced: Callback for each report that the Cast app's clock is synchronized.
+        :param on_cast_identity: Callback with the client id and pairing token the Cast app reports.
         """
         super().__init__(SENDSPIN_CAST_NAMESPACE)
         self._log = logger
         self._on_fatal_audio_error = on_fatal_audio_error
         self._on_cast_connected = on_cast_connected
         self._on_cast_synced = on_cast_synced
+        self._on_cast_identity = on_cast_identity
 
     def receive_message(self, _message: CastMessage, data: dict[str, Any]) -> bool:
         """
@@ -140,6 +161,8 @@ class SendspinCastController(BaseController):
             return self._handle_receiver_log(data)
         if msg_type == "status":
             return self._handle_status(data)
+        if msg_type == "identity":
+            return self._handle_identity(data)
         return False
 
     def _handle_receiver_log(self, data: dict[str, Any]) -> bool:
@@ -148,6 +171,17 @@ class SendspinCastController(BaseController):
         self._log.log(level, "[CastApp] %s", data.get("message", ""))
         if stack := data.get("stack"):
             self._log.log(level, "[CastApp] %s", stack)
+        return True
+
+    def _handle_identity(self, data: dict[str, Any]) -> bool:
+        """Pass on the identity the Cast app reports, which carries its secret pairing token."""
+        client_id = data.get("clientId")
+        token = data.get("pairingToken")
+        if not isinstance(client_id, str) or not isinstance(token, str):
+            self._log.warning("[CastApp] Ignoring an incomplete identity report")
+        elif self._on_cast_identity:
+            self._on_cast_identity(client_id, token)
+        # handled even when ignored, so the message (and its token) is never logged as unknown
         return True
 
     def _handle_status(self, data: dict[str, Any]) -> bool:
@@ -189,6 +223,11 @@ def get_bridge_client_id(cast_player: ChromecastPlayer) -> str | None:
     return None
 
 
+def _identify_message() -> dict[str, Any]:
+    """Build the message that asks the Sendspin Cast app for its identity."""
+    return {"type": "identify"}
+
+
 def is_sendspin_cast_blocked(manufacturer: str, model: str) -> bool:
     """
     Check if a device is blocked from the Sendspin Cast bridge.
@@ -228,16 +267,6 @@ def _build_bridge_hello(cast_player: ChromecastPlayer, bridge_client_id: str) ->
     )
 
 
-def _resolve_pending(future: asyncio.Future[None]) -> None:
-    """
-    Resolve a future, unless it was resolved or cancelled meanwhile.
-
-    :param future: The future to resolve.
-    """
-    if not future.done():
-        future.set_result(None)
-
-
 async def _apply_fatal_disconnect(client: SendspinClient, logger: logging.Logger) -> None:
     """Tear down playback for a dead Cast client: solo → stop, grouped → ungroup."""
     try:
@@ -256,10 +285,12 @@ class SendspinChromecastBridge:
     This class handles:
     1. Registering the Chromecast player as an external Sendspin client
     2. Launching the Sendspin Cast Receiver app when playback is requested
-    3. Sending the server URL and client_id to the Cast app via custom namespace
+    3. Asking the Cast app for its identity, which the Sendspin provider binds to the
+       external client and pairs with
+    4. Sending the server URL to the Cast app via custom namespace
 
-    The Cast app's built-in JS client then connects to the Sendspin server
-    with the same client_id, and the server handles the reconnection/upgrade.
+    The Cast app's built-in JS client then connects to the Sendspin server under its own
+    key, which the server attaches to the external client.
     """
 
     def __init__(
@@ -289,6 +320,8 @@ class SendspinChromecastBridge:
         self._launch_task: asyncio.Task[None] | None = None
         self._log_controller: SendspinCastController | None = None
         self._cast_app_was_active: bool = False
+        # asked a running app it did not launch for its identity, and has no answer yet
+        self._adopting_running_app: bool = False
         self._cast_app_connected: bool = False
         self._status_refreshes: int = 0
         self._event_unsub: Callable[[], None] | None = None
@@ -346,13 +379,14 @@ class SendspinChromecastBridge:
 
     @property
     def is_cast_app_serving(self) -> bool:
-        """Return whether the Sendspin Cast app runs and is connected to the Sendspin server."""
+        """Return whether the Sendspin Cast app runs and is connected and paired to the server."""
         client = self._sendspin_client
         return (
             self.cast_player.available
             and self.is_cast_app_active
             and client is not None
             and client.is_connected
+            and client.is_paired
         )
 
     async def refresh_cast_app_state(self) -> None:
@@ -452,11 +486,13 @@ class SendspinChromecastBridge:
             on_fatal_audio_error=self._on_cast_fatal_audio_error,
             on_cast_connected=self._on_cast_connected,
             on_cast_synced=self._on_cast_synced,
+            on_cast_identity=self._on_cast_identity,
         )
         self.cast_player.register_client_handler(self._log_controller)
 
-        self._cast_app_was_active = self.cast_player.cc.app_id == SENDSPIN_CAST_APP_ID
         self.cast_player.on_app_status_changed = self.on_cast_status_changed
+        if self.cast_player.cc.app_id == SENDSPIN_CAST_APP_ID:
+            self._identify_running_app()
 
         self.logger.info(
             "Sendspin bridge registered for %s (client_id=%s)",
@@ -502,6 +538,8 @@ class SendspinChromecastBridge:
         :param app_id: The current Cast app id, or None if the device disconnected.
         """
         if app_id == SENDSPIN_CAST_APP_ID:
+            if not self._cast_app_was_active:
+                self.mass.loop.call_soon_threadsafe(self._identify_running_app)
             return
         if not self._cast_app_was_active:
             return
@@ -550,6 +588,57 @@ class SendspinChromecastBridge:
         )
         await self.provider.bridge_manager.evaluate_bridge(self.cast_player)
 
+    def _identify_running_app(self) -> None:
+        """Ask a Sendspin Cast app this bridge did not launch for its identity."""
+        if self._cast_app_was_active or (self._launch_task and not self._launch_task.done()):
+            # launched by this bridge, which asks for it itself
+            return
+        if self._sendspin_client is None:
+            return
+        self._cast_app_was_active = True
+        self._adopting_running_app = True
+        self.mass.create_task(self._send_app_message_with_retry(_identify_message))
+
+    def _on_cast_identity(self, key_id: str, pairing_token: str) -> None:
+        """Handle the identity the Cast app reports (called from socket thread)."""
+        self.mass.loop.call_soon_threadsafe(
+            self.mass.create_task, self._apply_cast_identity(key_id, pairing_token)
+        )
+
+    async def _apply_cast_identity(self, key_id: str, pairing_token: str) -> None:
+        """Bind the Cast app's key to this bridge's client, then send the app its config."""
+        if self._sendspin_client is None or not self.is_cast_app_active:
+            return
+        sendspin = cast("SendspinProvider | None", self.mass.get_provider("sendspin"))
+        if sendspin is None:
+            return
+        if self._adopting_running_app:
+            self._adopting_running_app = False
+            if key_id != sendspin.bridge_receiver_key(self._bridge_client_id):
+                # launched by another sender, such as another server: this bridge launches
+                # its own app when it plays
+                self._cast_app_was_active = False
+                self.logger.debug(
+                    "Leaving the Sendspin Cast app on %s alone: this server did not launch it",
+                    self.cast_player.display_name,
+                )
+                return
+        try:
+            await sendspin.bind_bridge_receiver(self._bridge_client_id, key_id, pairing_token)
+        except ValueError as err:
+            self.logger.warning(
+                "Cast app on %s reported an unusable identity: %s",
+                self.cast_player.display_name,
+                err,
+            )
+            return
+        self.logger.debug(
+            "Cast app on %s identified as Sendspin client %s",
+            self.cast_player.display_name,
+            key_id,
+        )
+        await self._send_sendspin_config_with_retry()
+
     def _on_cast_connected(self) -> None:
         """Handle Cast app "connected" status (called from socket thread)."""
         self.mass.loop.call_soon_threadsafe(self._mark_cast_app_connected)
@@ -566,12 +655,21 @@ class SendspinChromecastBridge:
         # The app does not play audio that arrives before its clock is synchronized, and a
         # short clip arrives in full before then, so connected alone is not ready yet.
         if (ready := self._cast_app_ready) is not None and not ready.done():
-            self.mass.loop.call_later(CAST_APP_SYNC_TIMEOUT, _resolve_pending, ready)
+            self.mass.loop.call_later(CAST_APP_SYNC_TIMEOUT, self._resolve_if_serving, ready)
 
     def _mark_cast_app_synced(self) -> None:
         """Resolve any pending future, unless the report is from an app that is going away."""
         if self.is_cast_app_serving:
             self._resolve_cast_app_ready(None)
+
+    def _resolve_if_serving(self, ready: asyncio.Future[None]) -> None:
+        """
+        Resolve a cast-ready future once the app is connected and paired.
+
+        :param ready: The future to resolve, unless it was resolved or cancelled meanwhile.
+        """
+        if not ready.done() and self.is_cast_app_serving:
+            ready.set_result(None)
 
     def _resolve_cast_app_ready(self, error: BaseException | None) -> None:
         """
@@ -672,6 +770,7 @@ class SendspinChromecastBridge:
         """Launch the Sendspin Cast Receiver app and send the server config."""
         self.cast_player.cancel_pending_app_quit()
         self._cast_app_connected = False
+        self._adopting_running_app = False
         # a force-launch over a running app passes through an idle status, which must
         # not count as the app going away; a successful launch marks it active again
         self._cast_app_was_active = False
@@ -728,9 +827,8 @@ class SendspinChromecastBridge:
                     # a task of its own: removing the bridge cancels and awaits this launch
                     self.mass.create_task(self._stop_offering_sendspin())
                 return
-            # Send config with retry — the Cast app's message listener
-            # may not be ready immediately after the launch callback fires.
-            await self._send_sendspin_config_with_retry()
+            # the config follows once the app answered with its identity
+            await self._send_app_message_with_retry(_identify_message)
             self._cast_app_was_active = True
 
             self.logger.info(
@@ -773,23 +871,30 @@ class SendspinChromecastBridge:
             return "error"
         return "off"
 
-    async def _send_sendspin_config_with_retry(self, max_attempts: int = 3) -> None:
+    async def _send_sendspin_config_with_retry(self) -> None:
+        """Send the Sendspin config to the Cast app, retrying on failure."""
+        await self._send_app_message_with_retry(self._build_sendspin_config)
+
+    async def _send_app_message_with_retry(
+        self, build_message: Callable[[], dict[str, Any]], max_attempts: int = 3
+    ) -> None:
         """
-        Send the Sendspin config to the Cast app, retrying on failure.
+        Send a message to the Cast app, retrying on failure.
 
         The Cast app may not have its custom message listener registered
         immediately after launch. Retry with delays to handle this.
 
+        :param build_message: Builds the message to send, for each attempt.
         :param max_attempts: Maximum number of send attempts.
         """
         for attempt in range(max_attempts):
             try:
-                await self._send_sendspin_config()
+                await self._send_app_message(build_message())
                 return
             except Exception as err:  # noqa: BLE001 - a failed attempt is retried
                 if attempt < max_attempts - 1:
                     self.logger.debug(
-                        "Config send attempt %d/%d failed for %s: %s, retrying...",
+                        "Message send attempt %d/%d failed for %s: %s, retrying...",
                         attempt + 1,
                         max_attempts,
                         self.cast_player.display_name,
@@ -798,27 +903,21 @@ class SendspinChromecastBridge:
                     await asyncio.sleep(2)
                 else:
                     self.logger.warning(
-                        "Failed to send config to Cast app on %s after %d attempts: %s",
+                        "Failed to send a message to the Cast app on %s after %d attempts: %s",
                         self.cast_player.display_name,
                         max_attempts,
                         err,
                     )
 
-    async def _send_sendspin_config(self) -> None:
-        """
-        Send the server URL, client_id, and settings to the Sendspin Cast app.
-
-        The Cast app uses this info to connect its JS Sendspin client
-        back to the server with the same client_id.
-        """
+    def _build_sendspin_config(self) -> dict[str, Any]:
+        """Build the config message with the server URL and settings for the Sendspin Cast app."""
         # The Sendspin server runs on its own port, NOT through
         # the MA webserver or streams server. Use publish_ip directly.
         publish_ip = self.mass.streams.publish_ip
         sendspin = cast("SendspinProvider | None", self.mass.get_provider("sendspin"))
         if sendspin is None:
             raise PlayerCommandFailed("The Sendspin provider is not loaded")
-        # sendspin-js's SendspinCore appends `/sendspin` to baseUrl when constructing
-        # the WebSocket URL. Send the bare server URL here so it ends up correct.
+        # The Cast app appends `/sendspin` to the server URL itself.
         server_url = f"ws://{format_ip_for_url(publish_ip)}:{sendspin.server_port}"
         raw_delay = self.mass.config.get_protocol_value(
             self._bridge_client_id, CONF_SENDSPIN_STATIC_DELAY
@@ -830,34 +929,39 @@ class SendspinChromecastBridge:
             )
         else:
             sync_delay = int(cast("int", raw_delay))
-        # The Cast receiver JS reads playerId (not clientId) from the config.
-        # It uses this as the client_id in its hello message to the Sendspin server,
-        # allowing the server to match it to the bridge's pre-registered external client.
-        message = {
+        return {
             "type": "config",
             "serverUrl": server_url,
-            "playerId": self._bridge_client_id,
             "playerName": f"{self.cast_player.display_name} (Cast)",
             "syncDelay": sync_delay,
             "codecs": ["flac"],
             "receiverLogLevel": self._get_receiver_log_level(),
         }
 
+    async def _send_app_message(self, message: dict[str, Any]) -> None:
+        """
+        Send a message to the Sendspin Cast app.
+
+        :param message: The message to send.
+        """
+
         def send() -> None:
             self.cast_player.cc.socket_client.send_app_message(SENDSPIN_CAST_NAMESPACE, message)
 
         await self.mass.loop.run_in_executor(None, send)
-        self.logger.debug(
-            "Sent Sendspin config to Cast app on %s: serverUrl=%s, playerId=%s, syncDelay=%dms",
-            self.cast_player.display_name,
-            message["serverUrl"],
-            self._bridge_client_id,
-            sync_delay,
-        )
+        if message["type"] == "config":
+            self.logger.debug(
+                "Sent Sendspin config to Cast app on %s: serverUrl=%s, syncDelay=%dms",
+                self.cast_player.display_name,
+                message["serverUrl"],
+                message["syncDelay"],
+            )
 
 
 class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinChromecastBridge]):
     """Manages Sendspin bridges for all Chromecast players."""
+
+    bridge_priority: ClassVar[int] = 30
 
     experimental_note = SENDSPIN_CAST_EXPERIMENTAL_NOTE
 
@@ -896,6 +1000,12 @@ class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinChromecastBridge])
             self.logger.debug(
                 "Claimed Sendspin client removed for Chromecast protocol %s", protocol_id
             )
+        if (
+            permanent
+            and (client_id := self._client_ids.get(protocol_id))
+            and (sendspin_provider := self.sendspin_provider)
+        ):
+            await sendspin_provider.forget_bridge_receiver(client_id)
         await super().remove_bridge(protocol_id, permanent=permanent)
 
     async def close(self) -> None:

@@ -1347,7 +1347,9 @@ def test_queue_change_only_reaches_the_speakers_playing_it() -> None:
     assert provider._pending_refresh_tasks == {_refresh_task_id("playing")}
 
 
-def _error_report(report_type: str = "update", report_id: str = "report-1") -> dict[str, object]:
+def _error_report(
+    report_type: str = "update", report_id: str = "report-1", played_ms: int = 4848
+) -> dict[str, object]:
     """
     Build the report a speaker sends when it gives up on an item.
 
@@ -1361,7 +1363,7 @@ def _error_report(report_type: str = "update", report_id: str = "report-1") -> d
         "id": "track0@3",
         "type": report_type,
         "positionMillisAtSegmentStart": 0,
-        "durationPlayedMillis": 4848,
+        "durationPlayedMillis": played_ms,
         "timeSincePlaybackMillis": 215,
     }
 
@@ -1406,8 +1408,40 @@ async def test_a_speaker_giving_up_on_an_item_is_reported(
 
     assert "ERROR_LSE" in caplog.text
     assert "A Strange Happening" in caplog.text
-    player.note_failure.assert_called_once_with("ERROR_LSE", "track0@3")
+    player.note_failure.assert_called_once_with(
+        "ERROR_LSE", "track0@3", played_on=report_type == "update"
+    )
     player.update_elapsed_time.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("final_played_ms", "played_on"),
+    [(4848, False), (184_000, True)],
+    ids=["gave-up", "played-on"],
+)
+async def test_a_final_report_after_an_update_counts_as_played_on_only_after_playing_on(
+    final_played_ms: int, played_on: bool
+) -> None:
+    """
+    A final report counts as one of an item played on in only when the speaker played on.
+
+    A speaker that gives up on an item can send an update just before its final report, so
+    only the time it played after the update tells the two apart.
+    """
+    player = _player_for_error_reports()
+    cloud_queue = _make_cloud_queue()
+
+    for report_type, played_ms in (("update", 4848), ("final", final_played_ms)):
+        request = MagicMock()
+        request.json = AsyncMock(
+            return_value={"items": [_error_report(report_type, played_ms=played_ms)]}
+        )
+        await cloud_queue._handle_sonos_queue_time_played(player, request)
+
+    assert [call.kwargs for call in player.note_failure.call_args_list] == [
+        {"played_on": True},
+        {"played_on": played_on},
+    ]
 
 
 @pytest.mark.parametrize("served_as_file", [True, False], ids=["file", "stream"])
@@ -1436,6 +1470,22 @@ async def test_a_lost_connection_is_only_reported_as_a_warning_on_a_stream(
     assert "Huiskamer reported ERROR_LOST_CONNECTION (transport) for A Strange Happening" in (
         caplog.text
     )
+
+
+async def test_the_whole_reported_item_is_logged_at_debug(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Every field of the item the speaker reported a failure for is in the log."""
+    player = _player_for_error_reports()
+    report = _error_report("final")
+    request = MagicMock()
+    request.json = AsyncMock(return_value={"items": [report]})
+
+    with caplog.at_level(logging.DEBUG, logger="test.sonos.cloud_queue"):
+        await _make_cloud_queue()._handle_sonos_queue_time_played(player, request)
+
+    debug = [record.getMessage() for record in caplog.records if record.levelno == logging.DEBUG]
+    assert f"Speaker Huiskamer reported failed item {report}" in debug
 
 
 async def test_the_speakers_retry_of_a_failure_is_not_reported_again(

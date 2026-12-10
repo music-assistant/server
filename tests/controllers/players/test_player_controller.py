@@ -382,6 +382,20 @@ async def _lock_held_elsewhere(controller: PlayerController, player_id: str) -> 
         await holder
 
 
+async def _until_a_command_waits_for(waits: list[str], lock_key: str) -> None:
+    """
+    Return once a command waits for a player lock, or fail the test when none does.
+
+    :param waits: The lock waits recorded by record_lock_waits.
+    :param lock_key: The key of the lock (e.g. ``playback_<player id>``).
+    """
+    for _ in range(100):
+        if lock_key in waits:
+            return
+        await asyncio.sleep(0)
+    pytest.fail(f"no command waited for lock {lock_key}")
+
+
 def _set_play_media_override(mock_mass: MagicMock, value: bool) -> None:
     """
     Configure get_player_value to return ``value`` for the play-media override key.
@@ -477,13 +491,16 @@ class TestCacheInvalidationAfterGrouping:
         _refresh(leader, member, other)
         assert "member" in other.can_group_with
         controller.trigger_player_update = MagicMock()  # type: ignore[method-assign]
+        controller._schedule_grouping_update = MagicMock()  # type: ignore[method-assign]
 
         await controller._handle_set_members(leader, player_ids_to_add=["member"])
         # the provider reports the new group
         leader.update_state()
 
         assert leader.group_members == ["leader", "member"]
-        refreshed = {c.args[0] for c in controller.trigger_player_update.call_args_list}
+        refreshed = {
+            c.args[0].player_id for c in controller._schedule_grouping_update.call_args_list
+        }
         assert {"member", "other"} <= refreshed
 
 
@@ -2435,8 +2452,9 @@ class TestOwnerChangesWhileWaitingForTheLock:
         controller, group, protocol, member, stops = self._member(mock_mass, captured=False)
 
         async with _lock_held_elsewhere(controller, "member"):
+            waits = record_lock_waits(controller)
             stop = asyncio.create_task(controller.cmd_stop("member"))
-            await asyncio.sleep(0.05)
+            await _until_a_command_waits_for(waits, "playback_member")
             protocol._attr_group_members = ["member"]
             _refresh(group, member)
         await stop
@@ -2451,8 +2469,9 @@ class TestOwnerChangesWhileWaitingForTheLock:
 
         with _restricted_user(["member"]):
             async with _lock_held_elsewhere(controller, "member"):
+                waits = record_lock_waits(controller)
                 stop = asyncio.create_task(controller.cmd_stop("member"))
-                await asyncio.sleep(0.05)
+                await _until_a_command_waits_for(waits, "playback_member")
                 protocol._attr_group_members = ["member"]
                 _refresh(group, member)
             with pytest.raises(InsufficientPermissions):
@@ -2476,8 +2495,9 @@ class TestOwnerChangesWhileWaitingForTheLock:
         controller, group, protocol, member, stops = self._member(mock_mass, captured=True)
 
         async with _lock_held_elsewhere(controller, "g1"):
+            waits = record_lock_waits(controller)
             stop = asyncio.create_task(controller.cmd_stop("member"))
-            await asyncio.sleep(0.05)
+            await _until_a_command_waits_for(waits, "playback_g1")
             protocol._attr_group_members = []
             _refresh(group, member)
         await stop
@@ -2615,9 +2635,10 @@ class TestMemberOfANewSyncLeader:
 
         handover = asyncio.create_task(_handover())
         await holds_group.wait()
+        waits = record_lock_waits(controller)
         power_off = asyncio.create_task(controller.cmd_power("member", False))
         # the power off takes the locks it can get, then the handover goes on
-        await asyncio.sleep(0.05)
+        await _until_a_command_waits_for(waits, "playback_g1")
         proceed.set()
         await asyncio.gather(handover, power_off)
 
@@ -4146,15 +4167,16 @@ class TestOfflinePowerControl:
         controller, player, protocol, _control = self._setup(mock_mass)
         protocol._attr_available = True
         _refresh(player)
-        _attach(cast("MockProvider", protocol.provider), "peer", "Peer")
+        peer, _ = _attach(cast("MockProvider", protocol.provider), "peer", "Peer")
         controller.trigger_player_update = MagicMock()  # type: ignore[method-assign]
+        controller._schedule_grouping_update = MagicMock()  # type: ignore[method-assign]
         controller._forward_state_update = MagicMock()  # type: ignore[method-assign]
 
         protocol._attr_available = False
         player.update_state()
 
         assert player.available is True
-        controller.trigger_player_update.assert_any_call("peer", debounce_delay=2)
+        controller._schedule_grouping_update.assert_any_call(peer)
 
     def _announce_through_the_default_flow(
         self, controller: PlayerController, mock_mass: MagicMock, steps: list[str]

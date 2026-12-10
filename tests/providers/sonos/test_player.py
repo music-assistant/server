@@ -914,6 +914,18 @@ def test_a_group_member_leaves_reporting_playback_errors_to_the_coordinator(
     assert not caplog.records
 
 
+def test_the_whole_playback_error_is_logged_at_debug(caplog: pytest.LogCaptureFixture) -> None:
+    """Test every field the speaker sent is in the log, also those the warning leaves out."""
+    player = _make_named_player("Keuken")
+    event = _playback_error(reason="ERROR_CORRUPT_FILE", httpStatus=200, serviceName="ma")
+
+    with caplog.at_level(logging.DEBUG, logger="test.sonos.player"):
+        player._on_playback_error(event)
+
+    debug = [record.getMessage() for record in caplog.records if record.levelno == logging.DEBUG]
+    assert f"Speaker Keuken sent playbackError {event.data}" in debug
+
+
 @pytest.mark.parametrize("item_id", ["abc@3", "abc"], ids=["current load", "legacy bare id"])
 async def test_a_failed_track_hands_its_source_to_the_track_the_speaker_moves_on_to(
     item_id: str,
@@ -1174,6 +1186,45 @@ def test_a_speaker_reporting_an_item_again_is_not_named_again(
             player.note_failure("ERROR_LSE", wire_item_id)
 
     assert caplog.text.count(warning) == 2
+
+
+def test_a_sync_error_on_items_the_speaker_played_on_in_is_not_running_out_of_audio(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A speaker that played on after each sync error did not run dry, so it is not named."""
+    player = _make_named_player("Keuken")
+
+    with caplog.at_level(logging.WARNING, logger="test.sonos.player"):
+        for wire_item_id in ("a@3", "b@3", "c@3", "d@3"):
+            player.note_failure("ERROR_LSE", wire_item_id, played_on=True)
+
+    assert "keeps running out of audio" not in caplog.text
+
+
+def test_a_rebuffer_is_running_out_of_audio_also_when_the_speaker_played_on(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Only a sync error is left out when the speaker played on: a rebuffer still counts."""
+    player = _make_named_player("Keuken")
+
+    with caplog.at_level(logging.WARNING, logger="test.sonos.player"):
+        for wire_item_id in ("a@3", "b@3", "c@3"):
+            player.note_failure("ERROR_BUFFERING", wire_item_id, played_on=True)
+
+    assert caplog.text.count("Keuken keeps running out of audio") == 1
+
+
+def test_a_sync_error_the_speaker_gave_up_on_is_running_out_of_audio(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A sync error that ends the item, as a starved speaker on Wi-Fi reports, still counts."""
+    player = _make_named_player("Move")
+
+    with caplog.at_level(logging.WARNING, logger="test.sonos.player"):
+        for item_id in ("a@3", "b@3", "c@3"):
+            player._on_playback_error(_playback_error(reason="ERROR_LSE", itemId=item_id))
+
+    assert caplog.text.count("Move keeps running out of audio") == 1
 
 
 def test_a_track_refused_by_our_stream_server_has_no_source_to_release() -> None:

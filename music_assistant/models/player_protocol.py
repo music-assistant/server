@@ -35,10 +35,9 @@ from music_assistant_models.enums import (
     PlayerType,
     ProtocolRole,
 )
-from music_assistant_models.errors import ActionUnavailable, UnsupportedFeaturedException
+from music_assistant_models.errors import ActionUnavailable
 from music_assistant_models.player import (
     DeviceInfo,
-    OutputProtocol,
     PlayerMedia,
     PlayerOption,
     PlayerOptionValueType,
@@ -404,6 +403,16 @@ class PlayerProtocol(ABC):
         queue in flow mode.
         """
         return False
+
+    @property
+    def uses_http_streaming(self) -> bool:
+        """
+        Return if the player gets its audio as an HTTP stream from the server.
+
+        A player that is fed its audio over a protocol of its own does not get the settings
+        that only apply to HTTP streams.
+        """
+        return True
 
     @property
     @final
@@ -1273,23 +1282,6 @@ class PlayerProtocol(ABC):
             "play_media needs to be implemented when PlayerFeature.PLAY_MEDIA is set"
         )
 
-    async def on_protocol_playback(
-        self,
-        output_protocol: OutputProtocol,
-    ) -> None:
-        """
-        Handle callback when playback starts on a protocol output.
-
-        Called by the Player Controller on the native protocol of a player after
-        play_media is executed on one of its audio protocols. Allows the native
-        implementation to perform special logic when protocol playback starts.
-
-        Optional - providers can override to implement protocol-specific logic.
-
-        :param output_protocol: The OutputProtocol object containing protocol details.
-        """
-        return  # Optional callback - no-op by default
-
     def get_shared_stream(
         self, media: PlayerMedia, pcm_format: AudioFormat
     ) -> AsyncGenerator[bytes] | None:
@@ -1614,11 +1606,9 @@ class PlayerProtocol(ABC):
         for callback in callbacks:
             try:
                 callback()
-            except Exception as err:  # noqa: BLE001 - one failing callback must not stop the others
-                self.logger.error(
-                    "Error calling on_detach callback for protocol %s: %s",
-                    self.protocol_id,
-                    err,
+            except Exception:  # one failing callback must not stop the others
+                self.logger.exception(
+                    "Error calling on_detach callback for protocol %s", self.protocol_id
                 )
 
     async def on_remove(self) -> None:
@@ -1673,23 +1663,6 @@ class PlayerProtocol(ABC):
         self._attr_playback_state = PlaybackState.IDLE
         self._attr_active_source = None
         self._attr_current_media = None
-
-    async def group_with(self, target_protocol_id: str) -> None:
-        """
-        Handle GROUP_WITH command on the player.
-
-        Group this player to the given syncleader/target.
-        Will only be called if the PlayerFeature.SET_MEMBERS is supported.
-
-        :param target_protocol_id: protocol id of the target player / sync leader.
-        """
-        # convenience helper method
-        # no need to implement unless your player/provider has an optimized way to execute this
-        # default implementation will simply call set_members
-        # to add the target player to the group.
-        target = self.provider.get_protocol(target_protocol_id, raise_unavailable=True)
-        assert target  # for type checking
-        await target.set_members(player_ids_to_add=[self.protocol_id])
 
     async def ungroup(self) -> None:
         """
@@ -2125,14 +2098,6 @@ class PlayerProtocol(ABC):
         """Return True if this player supports the given feature."""
         return feature in self.supported_features
 
-    @final
-    def check_feature(self, feature: PlayerFeature) -> None:
-        """Check if this player supports the given feature."""
-        if not self.supports_feature(feature):
-            raise UnsupportedFeaturedException(
-                f"Player {self.display_name} does not support feature {feature.name}"
-            )
-
     def __hash__(self) -> int:
         """Return a hash of the protocol object."""
         return hash(self.protocol_id)
@@ -2280,8 +2245,10 @@ __all__ = [
     "AnnouncementFeature",
     "Delivery",
     "DeviceInfo",
+    "NativeAnnouncementUnavailable",
     "PlayableFormat",
     "PlayerMedia",
     "PlayerProtocol",
     "PlayerSource",
+    "playable_formats_for",
 ]

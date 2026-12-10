@@ -192,34 +192,6 @@
         "replace": "Replace the queue"
       }
     },
-    "default_enqueue_option_audiobook": {
-      "label": "Default enqueue option for Audiobook item(s).",
-      "options": {
-        "play": "Play (and keep queue)",
-        "replace": "Play (and replace queue)"
-      }
-    },
-    "default_enqueue_option_podcast": {
-      "label": "Default enqueue option for Podcast item(s).",
-      "options": {
-        "play": "Play (and keep queue)",
-        "replace": "Play (and replace queue)"
-      }
-    },
-    "default_enqueue_option_podcast_episode": {
-      "label": "Default enqueue option for Podcast-episode item(s).",
-      "options": {
-        "play": "Play (and keep queue)",
-        "replace": "Play (and replace queue)"
-      }
-    },
-    "default_enqueue_option_folder": {
-      "label": "Default enqueue option for Folder item(s).",
-      "options": {
-        "play": "Play (and keep queue)",
-        "replace": "Play (and replace queue)"
-      }
-    },
     "default_play_action_album_track": {
       "label": "Playing a track from an album",
       "description": "Choose whether the album continues after the track you picked, or only that track is played.",
@@ -247,6 +219,7 @@
     "playback_speed_not_supported": "The playback speed can only be changed for audiobooks and podcasts.",
     "length_unknown": "The length of {0} is unknown, so this is not possible.",
     "seek_past_end": "That position is past the end of {0}.",
+    "queue_item_not_editable": "This item was already played, is playing or is lined up next on {0}, so it can not be moved or removed anymore.",
     "live_input_plays_alone": "A live input can only be played on its own, not together with other items.",
     "crossfade_needs_playback_method": "{0} can not crossfade with its current playback method. Pick \"Continuous stream\" as playback method in the settings of {0}.",
     "crossfade_needs_leader_playback_method": "{0} can not crossfade with the playback method of {1}, which leads it. Pick \"Continuous stream\" as playback method in the settings of {1}.",

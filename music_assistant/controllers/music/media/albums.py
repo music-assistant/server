@@ -1767,7 +1767,7 @@ class AlbumsController(MediaControllerBase[Album]):
         try:
             with self._musicbrainz_request():
                 async with musicbrainz.aggregate_answer(
-                    MediaType.ALBUM, AggregateEvidence(mbid=release_id)
+                    MediaType.ALBUM, AggregateEvidence(mbid=release_id), group_listing=False
                 ):
                     release = await musicbrainz.get_release_details(release_id)
         except InvalidDataError as err:

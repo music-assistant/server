@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any, cast
 from unittest.mock import MagicMock, Mock
 
 import pytest
 from music_assistant_models.enums import MediaType, PlaybackState
+from music_assistant_models.errors import InvalidCommand
 from music_assistant_models.media_items import ItemMapping, ProviderMapping, Track
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
@@ -83,6 +86,14 @@ def _order(ctrl: Any) -> list[str]:
         for item in ctrl._queue_data["q1"].items
         if item.media_item is not None
     ]
+
+
+@contextmanager
+def _refuses_edit() -> Iterator[None]:
+    """Expect the queue to refuse the edit of an item it can no longer change."""
+    with pytest.raises(InvalidCommand) as err:
+        yield
+    assert err.value.translation_key == "queue_item_not_editable"
 
 
 async def test_play_next_lands_behind_the_buffered_track() -> None:
@@ -181,7 +192,8 @@ async def test_the_buffered_track_stays_when_nothing_follows_it() -> None:
     ctrl.mass.players.replaces_enqueued_media.return_value = True
     ctrl.track_loaded_in_buffer("q1", _item_id_at(ctrl, 4))
 
-    ctrl.delete_item("q1", _item_id_at(ctrl, 4))
+    with _refuses_edit():
+        ctrl.delete_item("q1", _item_id_at(ctrl, 4))
 
     assert _order(ctrl) == TRACKS
 
@@ -194,7 +206,8 @@ async def test_the_buffered_track_stays_when_only_unavailable_tracks_follow_it()
     ctrl._queue_data["q1"].items[4].available = False
     ctrl.track_loaded_in_buffer("q1", _item_id_at(ctrl, 3))
 
-    ctrl.delete_item("q1", _item_id_at(ctrl, 3))
+    with _refuses_edit():
+        ctrl.delete_item("q1", _item_id_at(ctrl, 3))
 
     assert _order(ctrl) == TRACKS
 
@@ -305,20 +318,21 @@ async def test_a_restored_queue_refuses_moving_the_current_item_or_one_before_it
     """A queue that is not playing resumes from its current item, so that item stays put."""
     ctrl = _controller(state=PlaybackState.IDLE, current_index=2, index_in_buffer=None)
 
-    with pytest.raises(IndexError):
+    with _refuses_edit():
         getattr(ctrl, command)("q1", _item_id_at(ctrl, index))
 
     assert _order(ctrl) == TRACKS
 
 
 @pytest.mark.parametrize("index", [1, 2], ids=["played", "current"])
-async def test_a_restored_queue_ignores_removing_the_current_item_or_one_before_it(
+async def test_a_restored_queue_refuses_removing_the_current_item_or_one_before_it(
     index: int,
 ) -> None:
     """A queue that is not playing keeps its current item and the items before it."""
     ctrl = _controller(state=PlaybackState.IDLE, current_index=2, index_in_buffer=None)
 
-    ctrl.delete_item("q1", _item_id_at(ctrl, index))
+    with _refuses_edit():
+        ctrl.delete_item("q1", _item_id_at(ctrl, index))
 
     assert _order(ctrl) == TRACKS
 
@@ -453,20 +467,21 @@ async def test_moving_the_playing_track_is_refused_with_nothing_buffered(
     """The track a player plays cannot be moved, also before it buffered anything."""
     ctrl = _controller(state=state, current_index=2, index_in_buffer=None)
 
-    with pytest.raises(IndexError):
+    with _refuses_edit():
         getattr(ctrl, command)("q1", _item_id_at(ctrl, 2))
 
     assert _order(ctrl) == TRACKS
 
 
 @pytest.mark.parametrize("state", [PlaybackState.PLAYING, PlaybackState.PAUSED])
-async def test_removing_the_playing_track_is_ignored_with_nothing_buffered(
+async def test_removing_the_playing_track_is_refused_with_nothing_buffered(
     state: PlaybackState,
 ) -> None:
     """The track a player plays cannot be removed, also before it buffered anything."""
     ctrl = _controller(state=state, current_index=2, index_in_buffer=None)
 
-    ctrl.delete_item("q1", _item_id_at(ctrl, 2))
+    with _refuses_edit():
+        ctrl.delete_item("q1", _item_id_at(ctrl, 2))
 
     assert _order(ctrl) == TRACKS
 
@@ -483,17 +498,18 @@ async def test_moving_the_item_a_start_loads_is_refused(command: str) -> None:
     """A start holds the item it loads, before the queue moves onto it."""
     ctrl = _starting_controller()
 
-    with pytest.raises(IndexError):
+    with _refuses_edit():
         getattr(ctrl, command)("q1", _item_id_at(ctrl, 2))
 
     assert _order(ctrl) == TRACKS
 
 
-async def test_removing_the_item_a_start_loads_is_ignored() -> None:
+async def test_removing_the_item_a_start_loads_is_refused() -> None:
     """A start holds the item it loads, so removing it leaves the queue as it is."""
     ctrl = _starting_controller()
 
-    ctrl.delete_item("q1", _item_id_at(ctrl, 2))
+    with _refuses_edit():
+        ctrl.delete_item("q1", _item_id_at(ctrl, 2))
 
     assert _order(ctrl) == TRACKS
 
@@ -522,9 +538,10 @@ async def test_an_ended_queue_that_starts_over_keeps_its_items_locked() -> None:
     ctrl._queue_data["q1"].transitioning = True
     ctrl._queue_data["q1"].queue.index_in_buffer = 0
 
-    with pytest.raises(IndexError):
+    with _refuses_edit():
         ctrl.move_item_end("q1", _item_id_at(ctrl, 2))
-    ctrl.delete_item("q1", _item_id_at(ctrl, 2))
+    with _refuses_edit():
+        ctrl.delete_item("q1", _item_id_at(ctrl, 2))
     PlayerQueuesController.signal_update(ctrl, "q1")
 
     assert _order(ctrl) == TRACKS
@@ -556,7 +573,7 @@ async def test_moving_is_refused_while_repeat_wraps_the_queue() -> None:
     """A queue whose buffered track wrapped back to the front refuses moves ahead of it."""
     ctrl = _controller(current_index=4, index_in_buffer=0)
 
-    with pytest.raises(IndexError):
+    with _refuses_edit():
         ctrl.move_item("q1", _item_id_at(ctrl, 2), pos_shift=0)
 
     assert _order(ctrl) == TRACKS
@@ -567,7 +584,7 @@ async def test_moving_a_buffered_item_is_refused() -> None:
     """An item at or before the buffered one cannot be moved."""
     ctrl = _controller(current_index=0, index_in_buffer=1)
 
-    with pytest.raises(IndexError):
+    with _refuses_edit():
         ctrl.move_item("q1", _item_id_at(ctrl, 1), pos_shift=1)
 
 
@@ -575,17 +592,18 @@ async def test_moving_to_the_end_is_refused_while_repeat_wraps_the_queue() -> No
     """Moving to the end shifts the playing track too, so it is refused on a wrapped queue."""
     ctrl = _controller(current_index=4, index_in_buffer=0)
 
-    with pytest.raises(IndexError):
+    with _refuses_edit():
         ctrl.move_item_end("q1", _item_id_at(ctrl, 2))
 
     assert _order(ctrl) == TRACKS
 
 
-async def test_deleting_is_ignored_while_repeat_wraps_the_queue() -> None:
-    """Deleting ahead of the playing track shifts it, so it is ignored on a wrapped queue."""
+async def test_deleting_is_refused_while_repeat_wraps_the_queue() -> None:
+    """Deleting ahead of the playing track shifts it, so it is refused on a wrapped queue."""
     ctrl = _controller(current_index=4, index_in_buffer=0)
 
-    ctrl.delete_item("q1", 2)
+    with _refuses_edit():
+        ctrl.delete_item("q1", 2)
 
     assert _order(ctrl) == TRACKS
 

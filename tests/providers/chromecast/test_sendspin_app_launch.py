@@ -143,14 +143,14 @@ async def test_refusal_without_a_reason_still_fails() -> None:
         ready.result()
 
 
-async def test_accepted_launch_sends_the_config() -> None:
-    """A started app gets its config and is left to report ready on its own."""
+async def test_accepted_launch_asks_for_the_identity() -> None:
+    """A started app is asked for its identity and is left to report ready on its own."""
     bridge, sent_messages = _make_bridge("start")
     ready = bridge.reset_cast_app_ready()
 
     await bridge._launch_sendspin_app()
 
-    assert [message["type"] for message in sent_messages] == ["config"]
+    assert [message["type"] for message in sent_messages] == ["identify"]
     assert bridge._cast_app_was_active is True
     # readiness comes from the app's own status reports, not from the launch
     assert not ready.done()

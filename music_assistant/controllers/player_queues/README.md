@@ -16,14 +16,13 @@ docstrings.
 - [Concurrency Model](#concurrency-model)
 - [Player-to-Queue State Reconciliation](#player-to-queue-state-reconciliation)
 - [Look-Ahead and Buffering](#look-ahead-and-buffering)
-- [Radio and Dynamic Continuation](#radio-and-dynamic-continuation)
+- [Endless Mix, Dynamic Sources and Autoplay](#endless-mix-dynamic-sources-and-autoplay)
 - [Smart Shuffle and Smart Fades Ordering](#smart-shuffle-and-smart-fades-ordering)
 - [Track Resolution](#track-resolution)
 - [Queue Item Origin](#queue-item-origin)
 - [Play Counting and Resume](#play-counting-and-resume)
 - [Module Layout](#module-layout)
 - [Configuration](#configuration)
-- [Future Direction](#future-direction)
 
 ## Overview
 
@@ -82,9 +81,9 @@ and the targets for playback, and coordinates with several sibling controllers:
 | Type | Role |
 | --- | --- |
 | `PlayerQueuesController` | The controller: owns all live `PlayerQueueData` records, exposes the API commands, and bridges player events to queue state. Subclass of `CoreController`. |
-| `PlayerQueue` (models) | The **wire snapshot** of a queue — a simplified, client-facing view that is shared with API clients over the websocket. Carries the client-relevant playback state and behaviour flags: playback state, shuffle/repeat/crossfade/autoplay, flow mode, the `sources` (as `ItemMapping`s), the current item and index, and elapsed time. It holds no server-only state and is not itself cache-serialized. |
+| `PlayerQueue` (models) | The **wire snapshot** of a queue — a simplified, client-facing view that is shared with API clients over the websocket. Carries the client-relevant playback state and behaviour flags: playback state, shuffle/repeat/crossfade/autoplay, flow mode, the `sources` (as `ItemMapping`s), the current item and index, and elapsed time. Everything on it goes to clients, and it has no cache logic of its own: `PlayerQueueData` stores it, without its derived fields. |
 | `PlayerQueueData` (server) | The **complete, server-held state** of a queue (`state.py`). Wraps the wire `PlayerQueue` and adds the state that never leaves the server: the ordered `QueueItem` list, the full media items behind the dynamic `sources`, the enqueued parent items, the owning user, the transient stream-session fields, and runtime-only bookkeeping. Owns the cache (de)serialization for the pair. One per `queue_id`. |
-| `QueueItem` | A single playable entry: the media-item reference, where it was played from (`origin`), its resolved stream details, an ordering index, and per-item `extra_attributes` (e.g. playback speed). Serializable to and from the cache. |
+| `QueueItem` | A single playable entry: the media-item reference, where it was played from (`origin`), the user whose play and progress it counts for (`userid`), its resolved stream details, an ordering index, and per-item `extra_attributes` (e.g. playback speed). Serializable to and from the cache. |
 | `Player` / `PlayerMedia` | `Player` is the device whose real-time state the queue is reconciled against (state, active source, corrected elapsed time, type). `PlayerMedia` is the resolved playback payload (uri, images, ...) handed to the player for a queue item. |
 | `MediaItemType` family | The source media abstractions (track, album, artist, playlist, podcast, podcast episode, audiobook, genre, browse folder, item mapping) that the controller expands/resolves into concrete tracks and `QueueItem`s before enqueueing. |
 
@@ -114,16 +113,19 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   exchanged in a single `update_items`, so clients never observe an empty queue with nothing
   playing in between. `load(keep_remaining=False, keep_played=False)` is that atomic swap; the
   dynamic path rebuilds its pool from index 0 for a replace rather than behind the playing track
-  (which is what *play* wants), and holds player reconciliation off while it does, since the pool
-  is fetched with the queue already truncated. The outgoing audio is released by
-  `_cleanup_queue_audio_data` *before* the swap, while those items are still on the queue —
-  afterwards nothing reaches them, and the track being started needs the source slot they hold.
+  (which is what *play* wants). The queue keeps its old items while the pool is fetched, and player
+  reconciliation is held off meanwhile, so a track change does not start a refill of the tail
+  being replaced. The outgoing audio is released by `_cleanup_queue_audio_data` *before* the
+  swap, while those items are still on the queue — afterwards nothing reaches them, and the track
+  being started needs the source slot they hold.
 - **Shuffle is a queue setting; only the media's own order overrides it.** Shuffle stays as the
   user left it across everything they play, except when the media carries an order of its own:
-  starting an album, podcast, podcast episode or audiobook (`ORDERED_MEDIA_TYPES`)
-  with *play* or *replace* switches shuffle off, because those are sequenced content rather than a
-  pool of tracks. An artist counts as sequenced too when it plays its albums under an album
-  order. Top tracks, an artist without library albums, and authors or narrators keep the queue's shuffle. An explicit `shuffle` argument on `play_media` sets the queue's shuffle for every
+  starting an album, podcast, podcast episode, audiobook or radio station
+  (`ORDERED_MEDIA_TYPES`) with *play* or *replace* switches shuffle off, because those are
+  sequenced content, or a single endless stream for a radio station, rather than a pool of tracks.
+  An artist counts as sequenced too when it plays its albums under an album order. Top tracks, an
+  artist without library albums, and authors or narrators keep the queue's shuffle. An explicit
+  `shuffle` argument on `play_media` sets the queue's shuffle for every
   enqueue option and always wins, and the first item of a batch decides for the whole batch — it
   is the only media type known before the items are resolved. Switching shuffle on or off goes
   through `set_shuffle`, so the items that stay in the queue are reshuffled or restored to their
@@ -153,28 +155,39 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
 All live state lives in memory on the controller instance in one `PlayerQueueData` record per queue,
 keyed by `queue_id` (`state.py`). Each record wraps the wire `PlayerQueue` and holds the rest of the
 server-side state around it: the ordered `QueueItem` list, the full media items behind the dynamic
-`sources`, the enqueued parent items, the owning user, the play-next picks and the Smart Fades
-batch end, plus the runtime-only fields — a previous-state snapshot, a transitioning flag, a
-halted-by-command flag, an in-progress play-action refcount, a last-counted-play marker, the
-flow-buffer-completed session, and the current stream session's id, flow play-log and next-enqueued
-item id.
+`sources`, the enqueued parent items, the albums already credited as played, the owning user,
+the pinned Autoplay and crossfade overrides, the play-next picks and the Smart Fades batch end,
+plus the runtime-only fields: the stream session and what it served or handed to the player, the
+audio buffers made for the queue's items, the sleep timer and announcement holds, the
+transitioning, halted and play-action flags, and the cache bookkeeping. `state.py` holds the full
+list.
 
 `PlayerQueueData` owns the pair's (de)serialization; the wire `PlayerQueue` carries no cache logic of
 its own. Durable state is persisted to the cache controller under two categories — queue state (a
-versioned envelope: the `PlayerQueue` snapshot plus the enqueued/source media and the owning user)
-and queue items — keyed by `queue_id`, with this controller's domain as the provider. Writes are
-debounced, marked persistent and kept for years; both rows are written once after a restore, and after
-that each category only when its content actually changed: the items list only when the items change,
-and the state only when its persist-worthy content changes (volatile playback-progress fields such as
-elapsed time are ignored), so neither is re-serialized on
+versioned envelope: the `PlayerQueue` snapshot without its derived fields, plus the enqueued and
+source media, the credited albums, the owning user, the two toggle overrides, the play-next picks
+and the Smart Fades batch end) and queue items — keyed by `queue_id`, with this controller's domain
+as the provider. Writes are debounced, marked persistent and kept for years; both rows are written
+once after a restore, and after that each category only when its content actually changed: the
+items list only when the items change, and the state only when its persist-worthy content changes
+(volatile playback-progress fields such as elapsed time are ignored), so neither is re-serialized on
 every state tick. Restore is resilient — the queue's settings survive even if some media items no
 longer deserialize, and an incompatible cache-format version is discarded rather than misread. A
 live source plays when it is selected on a player, never from a queue, so one that a stored queue
 still holds is restored in its place as an unavailable item, which playback skips. On
 player registration `PlayerQueueData.from_cache` restores both, recomputes the dynamic-source flag,
-and resets the play-action-in-progress flag in case the server was killed mid-action (the runtime-only
-fields reset to their defaults). On permanent player removal the whole record and both cache entries
-are dropped.
+resets the play-action-in-progress flag in case the server was killed mid-action and drops the
+hold of an announcement (the runtime-only fields reset to their defaults); a queue without a
+pinned override then follows the global Autoplay and crossfade defaults. On permanent player
+removal the whole record and both cache entries are dropped.
+
+`snapshot` returns a copy of a queue's content (its items and position, shuffle, sources,
+Autoplay seeds, credited albums, play-next picks and user; not its settings), detached from the
+live queue.
+`restore` stops the queue and puts that content back without starting playback, so a provider
+that borrows a queue, such as the music quiz, can give it back as it was. At shutdown the
+controller stops every queue that plays or is paused in a stream session of its own, each within
+`QUEUE_SHUTDOWN_STOP_TIMEOUT` seconds, and then writes the pending state of every queue.
 
 ## Concurrency Model
 
@@ -182,17 +195,20 @@ Transport and playback actions on a given queue are serialized through the playe
 lock, obtained from the Player Controller. That lock is re-entrant, so nested actions on the same
 queue do not deadlock. A request waits for the running one to finish, up to 120 seconds per lock, and
 then fails with a busy error rather than run alongside it; the player controller's own commands wait
-for it the same way. The lookup of what a play request plays (a big artist, playlist or folder fetched
-through a throttled provider can take minutes) runs under that lock, so it has a deadline of its own
+for it the same way. The queue's own pause and clear take no lock: they act at once, also while a
+play action holds it. A stop takes the lock like a play action, and so does the stop that stands in
+for a pause on a player without one and the stop a clear starts for a queue that plays. The lookup
+of what a play request plays (a big artist, playlist or folder fetched through a throttled provider
+can take minutes) runs under that lock, so it has a deadline of its own
 (`PLAY_REQUEST_RESOLVE_TIMEOUT`), which starts once the request holds the lock: the wait for a
 running command does not count. When it runs out the request fails and releases the lock, and that
 of the group holding the player, before it has changed the queue, so the queue keeps its items,
 enqueued items, shuffle state and playback. The deadline does not cover filling the managed pool of
 a queue that stays dynamic, which fetches the tracks of each new source once the queue's sources are
 stored. The next-track handover takes the same lock and only checks the queue once it holds it, so a
-track handed to the player after a wait is still the one that follows the playing one.
-Queue edits (moves, deletes, refills) do not take the lock, so the handover checks the queue again once
-the player has the track, and hands over the real next track when an edit changed it meanwhile.
+track handed to the player after a wait is still the one that follows the playing one. Queue edits
+(moves, deletes, refills) do not take the lock, so the handover checks the queue again once the
+player has the track, and hands over the real next track when an edit changed it meanwhile.
 While an action is in progress an "action in progress" flag is surfaced on the queue and reported to
 subscribers. A command that starts a queue that does not play raises it already while it waits for
 the queue's player, or the members of its group, to start up at their power control.
@@ -201,11 +217,20 @@ A per-queue transitioning flag guards the window during track changes, so concur
 player-update callbacks are skipped while a queue is mid-transition. A load that shuffles prepares
 its new items from the list it started with, so `update_items` keeps the queue on its current item:
 when the player moved on in the meantime, the index follows that item to where it now sits.
-Background and delayed work — preloading the next item, buffer preparation, radio fill,
-resume-on-idle, delayed clear/resume — is dispatched as tasks or timers rather than run inline, and
-the relevant tasks/timers are cancelled on player removal and on stop so stale work cannot enqueue
-after a queue has stopped. Long passes (such as a full shuffle) yield to the event loop while
-running.
+
+A next or previous moves the queue's current item at once, so clients show the new item, and
+plays it after a one-second debounce, so a burst of presses plays only the last one. The queue
+ignores its player's updates until then, and a play action that starts meanwhile drops the
+pending step.
+
+Background and delayed work — the step of a next or previous, the preload and handover of the next
+item, the preparation of its audio buffer, the dynamic and Autoplay refills, the end-of-queue
+check, and the resume after a flow stream ran out — is dispatched as tasks or timers rather than
+run inline. A stop and a player removal cancel the work that would hand the player audio (the
+pending step, the preload, the handover and the buffer preparation), so it cannot enqueue after
+the queue stopped; the refills only add items, and the end-of-queue check and the flow resume check
+the queue's state themselves before they play anything. Smart Fades ordering computes its order in
+a worker thread.
 
 ## Player-to-Queue State Reconciliation
 
@@ -270,6 +295,27 @@ is switched off. Like the check above it runs in a task of its own, waits for th
 holds the player's playback lock, and gives up when the queue is not idle any more, moved to
 another item or started another stream session.
 
+While an announcement plays on the queue's player, the queue ignores that player's updates. A
+playing queue the announcement interrupts (`hold_for_announcement`) keeps the position it was at
+(`announcement_position`), which a pause, a stop or a snapshot meanwhile reads as its position,
+until it plays again. `release_after_announcement` lets the queue follow its player again; how
+the player controller restores what played is described under Announcements in
+[the players README](../players/README.md#sleep-timer-announcements-and-audio-sources).
+
+When a player loses a flow stream, or the stream of a radio station or live item, the streams
+controller asks the queue to restart where it plays now (`restart_lost_flow_stream`; when a
+stream counts as lost is described in
+[A Request for a Queue Stream](../streams/README.md#a-request-for-a-queue-stream)). A session
+restarts once, and a queue at most `LOST_FLOW_RESTART_LIMIT` times within
+`LOST_FLOW_RESTART_WINDOW` seconds; a queue halted by a command, a step or start that has not
+played yet, a fully generated flow stream and a player switched off at its power control do not
+restart. The restart waits for the playback lock and gives up when a command went first.
+
+A queue stops once `SOURCE_FAILURE_LIMIT` of its items in a row got no audio from their source
+(`report_source_failure`) without audio of an item reaching the player in between, so it does not
+run on through its items while a music service or the network is down. The stop waits for the
+playback lock and gives up when a command took the queue over meanwhile.
+
 A seek in the item the queue plays goes to the player itself when that item went out to it as a
 file or an HLS stream with its length (`StreamsController.sent_in_parts`) that holds the position,
 the player plays or holds the item, and the protocol that renders it (that of the leader for a
@@ -285,27 +331,45 @@ signalled events + cache write.
 
 To make playback gapless and to support crossfades, the controller anticipates the upcoming item:
 it computes the next index, pre-resolves that item's stream details via the Streams Controller, and
-hands the next item to the player ahead of time. A flow stream has none to hand over, and a
-player that plays track by track (`PlaybackMethod.TRACK_BY_TRACK`, read from the protocol the queue
-plays through) gets its next item once the current one ended. Warming the *next track's* audio buffer is not part
-of this enqueue path — it is triggered by the Streams Controller near the end of the streamed track,
-via a callback into the queue controller, and always targets the item after the streamed one.
+hands the next item to the player ahead of time, once the player starts fetching the current one.
+A flow stream has none to hand over, and a player that plays track by track
+(`PlaybackMethod.TRACK_BY_TRACK`, read from the protocol the queue plays through) gets its next
+item once the current one ended. Warming the *next track's* audio buffer is not part of this
+enqueue path — it is triggered by the Streams Controller near the end of the streamed track, or
+once a realtime source delivered all of its audio, via a callback into the queue controller, and
+always targets the item after the streamed one.
+
+A player that can replace the next item it was handed (`replaces_enqueued_media` in the players
+controller) keeps it replaceable until `NEXT_ITEM_REPLACE_MARGIN` seconds before it plays, unless
+a fade already goes into it or the queue plays a flow stream: until then an edit of the queue can
+still change what follows. What the player holds is the item it plays and, once the next item
+handed to it can no longer be replaced, that next item too (`committed_index`); clients may move or
+remove only the items after it (`PlayerQueue.last_locked_index`), and a move or a removal of a
+locked item is refused with an error. A stopped queue, also one whose player stopped for its
+pause, plays on from its current item and locks up to that item; a queue that played to its end
+locks nothing.
+
+A start loads its item first. An item that can not be loaded is skipped for the next one, up to
+`_MAX_LOAD_ATTEMPTS` items, and a dynamic queue that runs out meanwhile is refilled once; an item
+that is not found is marked unavailable. A provider at its stream limit or asking to back off,
+and a radio station that refuses the stream, fail the start instead, as the item itself is
+playable.
+
 Buffers and crossfade data are released when the queue stops or is cleared, or its player refuses
-a start; what the queue moves
-away from while it plays goes when it leaves the queue's scope (below). Every
-buffer records the session that claimed it, and a stop leaves alone only what the session playing
-*now* claimed, so playback that restarted before the stop got that far keeps its audio. Everything
-else goes, including what sessions that ended earlier left behind: sessions rotate without a stop,
-so a claim that is no longer current marks audio nobody will come back for. A clear or a replace
-drops the items themselves, so all of their audio goes with them.
+a start; what the queue moves away from while it plays goes when it leaves the queue's scope
+(below). Every buffer records the session that claimed it, and a stop leaves alone only what the
+session playing *now* claimed, so playback that restarted before the stop got that far keeps its
+audio. Everything else goes, including what sessions that ended earlier left behind: sessions
+rotate without a stop, so a claim that is no longer current marks audio nobody will come back for.
+A clear or a replace drops the items themselves, so all of their audio goes with them.
 
 A buffer that still fills holds one of its provider's stream slots. Who uses a buffer, and how a
 stream claims the item it decided to play from before it has any of the item's audio, is described
 in [Buffer Lifecycle](../streams/README.md#buffer-lifecycle) in the streams README. A claim holds
-its item only for the playback session its stream is part of: once
-the queue stopped or started over, or was transferred to another player (which gets the same items
-and plays them in a session of its own), a stream that is still open from before holds nothing of the
-playback that followed. The buffer such a stream still reads keeps it as a user. A queue keeps the
+its item only for the playback session its stream is part of: once the queue stopped or started
+over, or was transferred to another player (which gets the same items and plays them in a session
+of its own), a stream that is still open from before holds nothing of the playback that followed.
+The buffer such a stream still reads keeps it as a user. A queue keeps the
 audio that is in its scope and gives the rest up. A buffer is in scope while a stream reads it or
 holds it to read it. Otherwise it is in scope while it is still the buffer of its item and that item
 is one the queue plays now or next (`plays_now_or_next`: the item the queue is on, the item its
@@ -318,9 +382,8 @@ A buffer that is out of scope gives its audio up, whether its source still fills
 everything, and whether or not its provider has a slot to spare; whoever waits for it gets no audio.
 The queue asks its buffers whenever its scope can change: when a session starts or ends, when its
 items change (an edit, a load, a dynamic queue that rebuilds its upcoming tracks), when its player
-fetches another item or reports another one as playing, when a fade
-takes the next track, when the repeat mode or the sleep timer target changes, and before it gets
-audio for an item. A buffer is
+fetches another item or reports another one as playing, when a fade takes the next track, when the
+repeat mode or the sleep timer target changes, and before it gets audio for an item. A buffer is
 also asked when a user leaves it, when the claim on its item ends, when another buffer takes its
 place on the item, and when a track asks the provider for a slot and none is free. The queue is
 asked once more before audio is made: before a buffer is created, before a source in an unknown
@@ -353,10 +416,9 @@ order it asked, within its budget. It looks again each time a source takes a slo
 its first audio: once a realtime source of another queue holds the slot with audio the start is
 refused, naming the player to a user who may control it, and the source of a queue that gives its
 slot up (a paused one, or one that borrows the account, see below) hands it over once it got its
-audio, as at any other moment. A source that is being given up holds nothing
-here. When the slot comes free for the start
-it stays reserved for its queue, so its source takes it next, unless the queue no longer wants that
-track or its consumer is gone: then it goes on to whoever waits next.
+audio, as at any other moment. A source that is being given up holds nothing here. When the slot
+comes free for the start it stays reserved for its queue, so its source takes it next, unless the
+queue no longer wants that track or its consumer is gone: then it goes on to whoever waits next.
 
 Nothing is reserved after the last track of a queue, when the tracks the queue goes on with come
 from another provider, for a source that loads ahead of playback, for a queue that is paused or was
@@ -374,16 +436,15 @@ buffer releases its audio). That goes for a pause command and for a pause its pl
 itself while it plays the queue's stream, not for another source paused on the player. The
 watcher leaves the queue alone while a command still waits for players to start up before it
 acts on the player of the queue, and counts again from the end of that wait: only then can a
-pause outlast the buffer.
-A queue on a player without a pause of its own ends its session at the pause instead. The player
-shows as paused (`Player.fake_paused`) until the pause timeout of the player controller ends
-that, the queue keeps the position of the pause meanwhile, whatever the stopped player reports,
-and play starts it again from there.
-When playback on another queue finds no free provider stream slot and one of those buffers holds
-one, the paused queue is stopped right away. It resumes later from where it was paused, with a new
-source stream. Preparing the next track ahead of time never stops a paused queue. A player that
-could not be told to stop still shows paused on a stream its queue has ended, so play starts the
-queue again there rather than unpausing the player.
+pause outlast the buffer. A queue on a player without a pause of its own ends its session at the
+pause instead. The player shows as paused (`Player.fake_paused`) until the pause timeout of the
+player controller ends that, the queue keeps the position of the pause meanwhile, whatever the
+stopped player reports, and play starts it again from there. When playback on another queue finds
+no free provider stream slot and one of those buffers holds one, the paused queue is stopped right
+away, when the user who starts may control its player. It resumes later from where it was paused,
+with a new source stream. Preparing the next track ahead of time never stops a paused queue. A
+player that could not be told to stop still shows paused on a stream its queue has ended, so play
+starts the queue again there rather than unpausing the player.
 
 The owner of a streaming account goes first. When playback for the user who owns the account finds
 no free slot of it, and a queue that plays it for someone else (another user, a guest, or anonymous
@@ -391,50 +452,68 @@ playback) holds the slot with a source that delivers at playback pace, that queu
 or not the owner may control its player. It is stopped, and once the slot is kept for the owner's
 queue it resumes where it was on another source its own playback user may use that has a free
 slot; without one it stays stopped at its position. A play command of the owner is not refused over
-such a queue. The owner's own playback on another player keeps its slot as before, and preparing
-the next track ahead of time never makes a queue give way.
+such a queue. Playback for the owner on another player never gives way, and preparing the next
+track ahead of time never makes a queue give way.
 
 Data flow: current index → next-item computation → stream-detail resolution → player enqueue-next.
 (Next-track audio-buffer warming is driven separately by the streams pipeline, relative to the
 streamed item.)
 
-## Radio and Dynamic Continuation
+## Endless Mix, Dynamic Sources and Autoplay
 
-When a queue has one or more dynamic sources (its `sources`) or autoplay enabled, the controller
-keeps it topped up as it nears its end by fetching additional tracks and appending them as new
-`QueueItem`s. Freshly added items can be shuffled to avoid placing identical tracks next to each
-other.
+When a queue has one or more dynamic sources (its `sources`) or Autoplay on, the controller keeps
+it topped up as it nears its end by fetching additional tracks and appending them as new
+`QueueItem`s. A dynamic source supplies its own on-demand feed of tracks: a dynamic playlist, such
+as an Endless Mix (a playlist of the `radio_playlist` provider), or a provider station. The
+deprecated `radio_mode` argument of `play_media` is translated into Endless Mix playlists.
 
-Two distinct refill paths share the same "running low" trigger:
+Two refill paths share the same "running low" trigger:
 
 - A queue with **dynamic sources** is kept as a small bounded **managed pool** (`managed_pool.py`).
-  Each source contributes candidates by its fill mode — a dynamic playlist (a radio playlist or a
-  provider station) yields its own self-managing batch (`DYNAMIC`), while a finite item mixed into
-  the pool rotates its own unplayed tracks (`TRACKS`). Each top-up apportions slots across the
-  sources by weight, recency-gates every candidate, prefers the least-recently-played and nudges
-  recently-heard artists back, then best-effort spaces the assembled batch so adjacent tracks avoid
-  sharing an artist (seam-aware against the current tail). A finite item added once offers its
-  tracks heard within the song window after its fresh ones (never one played within the duplicate
-  gap), so a small playlist keeps its share next to an endless source. A finite item leaves the
-  sources once it has played through, or once a loaded service the queue's user may play it from
-  no longer finds it (or that user may play it from none); when its fetch fails (its service
-  throttled, unreachable or not loaded) it stays and is fetched again on the next top-up. A
-  "radio" is just a dynamic playlist from the `radio_playlist` provider.
+  Each source contributes candidates by its fill mode — a dynamic playlist or station yields its
+  own self-managing batch (`DYNAMIC`), while a finite item mixed into the pool rotates its own
+  unplayed tracks (`TRACKS`). Each top-up apportions slots across the sources by weight and
+  recency-gates every candidate, falling back to the least recently played candidates when the
+  gate leaves nothing. A dynamic batch is offered least-recently-played first with recently-heard
+  artists nudged back, while a finite source keeps its own order. The assembled batch is then
+  best-effort spaced so adjacent tracks avoid sharing an artist (seam-aware against the current
+  tail). A finite item added once offers its tracks heard within the song window after its fresh
+  ones (never one played within the duplicate gap), so a small playlist keeps its share next to an
+  endless source. A finite item leaves the sources once it has played through, or once a loaded
+  service the queue's user may play it from no longer finds it (or that user may play it from
+  none); when its fetch fails (its service throttled, unreachable or not loaded) it stays and is
+  fetched again on the next top-up.
 - **Autoplay** is the single "keep going" switch; what it appends is dispatched on the media type of
   the queue's last item, since that is the item the appended ones follow. Music continues with the
-  per-queue configured mode, owned by `autoplay.py`: similar tracks (seeded from the enqueued items),
-  an infinite library mix (genre-biased, least-played), a chosen playlist, similar artists, or an
-  automatic mode that tries similar first and falls back to the library mix. The similar artists
-  mode plays an artist similar to the last track's artist that has no track in the queue yet, the
-  same way as playing that artist. The mode is read from the per-queue config;
-  the playlist for playlist-mode is a per-queue config value. A podcast episode or audiobook instead
-  continues with its own successor — the next episode of the podcast, the next book in the collection
-  — resolved by `media_resolver.py`, and simply ends the queue when there is none. Live sources
-  (radio, audio source) have no natural end, so Autoplay does not apply to them at all.
+  configured mode: similar tracks (seeded from the enqueued items), an infinite library mix
+  (genre-biased, least-played), a chosen playlist, similar artists, or an automatic mode that tries
+  similar first and falls back to the library mix. The similar artists mode plays an artist similar
+  to the last track's artist that has no track in the queue yet, the same way as playing that
+  artist. The mode is set per queue or follows the global one, and the playlist comes from the
+  same level as the mode. `autoplay.py` resolves the mode and fetches the library, playlist and
+  similar-artist candidates; `queue_loader.py` dispatches on it and fetches the similar tracks. A
+  batch of the similar, library, playlist or automatic mode is recency-gated like the pool; the
+  similar artists mode is not. A batch is appended in the order it was fetched. A podcast
+  episode or audiobook instead continues with its own successor — the next episode of the podcast,
+  the next book in the collection — resolved by `media_resolver.py`, and simply ends the queue when
+  there is none. Radio stations and live sources have no natural end and a sound effect is a
+  one-off, so Autoplay does not apply to them at all.
+
+A queue that still goes idle at its last item is refilled once from its most recently added
+dynamic source (or one it was enqueued from), outside the pool: one fetch of that source, without
+the recency gate or the weights, with that source as the origin of its tracks, after which it plays
+on (see [Player-to-Queue State Reconciliation](#player-to-queue-state-reconciliation)).
+
+Every refill runs as the queue's owner, except the next episode or book, which runs as the user of
+the item it follows. The pool's dynamic batches, the Autoplay batches and the refill at the last
+item leave out the tracks that user disliked, by track, album, artist or genre, and the library
+mix also keeps their disliked genres out of its genre bias; a finite source the user added is never
+filtered.
 
 An enqueue that makes a queue dynamic, or replaces the sources of one, rebuilds the upcoming tail:
-what the player holds or has asked for stays, the rest makes way for a fresh pool over all sources.
-On a queue that already is dynamic, an add (or a play next of another dynamic source) drops nothing.
+what the player holds or has asked for stays, the rest makes way for a fresh pool over all sources;
+a *replace* rebuilds the whole queue. On a queue that already is dynamic, an add (or a play next of
+another dynamic source) drops nothing.
 The item becomes one more source, and only that source is fetched: its share of the pool target (by
 how often it was added, against all of the queue's sources) is mixed in at random places among the
 upcoming items, in its own order, so each add grows the upcoming list by that share and the top-ups
@@ -443,13 +522,15 @@ go right behind what the player holds, as a block, as on any other queue. The qu
 play-next picks, so what an add mixes in goes behind the ones still upcoming, and a
 linear queue that an add or a play next makes dynamic keeps them in front of its new pool.
 
-Repeat ONE/ALL temporarily masks the effective autoplay flag off. The queue keeps its saved
-autoplay preference — either a pinned per-queue override or the current global default — so turning
-repeat back off restores that preference instead of changing it. Already-queued items stay in place;
-only future autoplay additions are blocked, and dynamic mode keeps its own refill behaviour.
+Repeat ONE/ALL temporarily masks the effective Autoplay flag off, and switching Autoplay on while
+repeat is on is refused. The queue keeps its saved Autoplay preference — either a pinned per-queue
+override or the current global default — so turning repeat back off restores that preference
+instead of changing it. Already-queued items stay in place; only future Autoplay additions are
+blocked. A dynamic queue plays with shuffle on and repeat off, and both are locked while it is
+dynamic; it keeps its own refill behaviour.
 
 Data flow: dynamic `sources` → managed pool (per-source fetch + weighted, recency-gated allocation)
-→ appended `QueueItem`s; autoplay flag → media-type dispatch → `Autoplay` (mode-based selection) or
+→ appended `QueueItem`s; Autoplay flag → media-type dispatch → `Autoplay` (mode-based selection) or
 the next episode/book → appended `QueueItem`s.
 
 ## Smart Shuffle and Smart Fades Ordering
@@ -458,20 +539,20 @@ When Smart crossfade is active, Smart Shuffle uses the analysis Smart Fades alre
 the order of upcoming tracks. There is no separate setting for it. Recency stays in charge and no
 new tracks are selected.
 
-In Normal Mode, MA leaves the current/buffered part of the queue alone and reorders only the future
-part it already considers safe to move, one batch of `SMART_FADE_ORDERING_BATCH` tracks at a time
-(the size of a dynamic refill batch). A shuffle orders the first batch inside its recency tiers.
-When playback gets close to the last ordered track, the next batch is ordered in the background:
-only its transitions change, items that are not tracks (such as DJ clips) keep their place, and the
-result is written back only if the queue did not change meanwhile. Tracks only move inside their
-batch, so Smart Shuffle keeps deciding which tracks play next: ordering a whole queue at once
-favours tracks that already have analysis, which for streaming providers are the tracks played
-before. The batch end is saved with the queue; once playback has passed it, the rest of the queue
-keeps the regular Smart Shuffle order until the next shuffle. The last fixed track
-is used as the starting point.
+On a queue without dynamic sources, MA leaves the current/buffered part of the queue alone and
+reorders only the future part it already considers safe to move, one batch of
+`SMART_FADE_ORDERING_BATCH` tracks at a time (the size of a dynamic refill batch). A shuffle orders
+the first batch inside its recency tiers. When playback gets close to the last ordered track, the
+next batch is ordered in the background: only its transitions change, items that are not tracks
+(such as DJ clips) keep their place, and the result is written back only if the queue did not
+change meanwhile. Tracks only move inside their batch, so Smart Shuffle keeps deciding which tracks
+play next: ordering a whole queue at once favours tracks that already have analysis, which for
+streaming providers are the tracks played before. The batch end is saved with the queue; once
+playback has passed it, the rest of the queue keeps the regular Smart Shuffle order until the next
+shuffle. The last fixed track is used as the starting point.
 
-In Dynamic Mode, Managed Pool still picks the refill tracks. Smart Fades ordering then sorts that
-accepted batch from the existing queue tail. Both modes order one batch at a time and consider every
+On a dynamic queue the managed pool picks the refill tracks. Smart Fades ordering then sorts that
+accepted batch from the existing queue tail. Both order one batch at a time and consider every
 track in it.
 
 No analysis is started for this. Unknown data stays neutral. The score uses tempo, graded Camelot
@@ -482,15 +563,18 @@ Close choices keep some randomness, and Smart Fades still decides the actual tra
 
 ## Track Resolution
 
-Non-track media must be expanded into the actual tracks or episodes to enqueue. Each source type
-(artist, album, genre, playlist, podcast, audiobook, browse folder) resolves into a concrete track
-list, applying the configured selection rules (e.g. top tracks vs library tracks),
-resolving library-versus-provider variants, and optionally ordering the result. The same concern
-also builds the `PlayerMedia` payload handed to the player, using the Metadata Controller for
-images.
+Non-track media must be expanded into the actual tracks, episodes or books to enqueue
+(`media_resolver.py`). Each source type (artist, album, genre, playlist, podcast, podcast episode,
+audiobook, audiobook collection, finite radio station, browse folder) resolves into a concrete
+list, applying the configured selection rules (e.g. top tracks vs library tracks), resolving
+library-versus-provider variants, and optionally ordering the result. A podcast episode resolves to
+itself with its resume point, an audiobook collection to its first book that is not finished, and
+an author or narrator to their audiobooks. The controller builds the `PlayerMedia` payload handed
+to the player from the queue item (`player_media_from_queue_item`), using the Metadata Controller
+for images.
 
-Data flow: media item → Music/Metadata controller lookups → `Track`/`QueueItem` list and
-`PlayerMedia`.
+Data flow: media item → Music controller lookups → `Track`/`QueueItem` list; queue item → Metadata
+controller → `PlayerMedia`.
 
 A track known only by an external id (a MusicBrainz recording id or an ISRC, its `provider`
 set to `external`) is the exception. It goes onto the queue as it is and is looked up on the
@@ -498,8 +582,8 @@ music providers only when the queue loads it, or when a player asks for its stre
 music sources the queue's stream may use. A list of such tracks then costs a lookup per
 track that is reached, never one per track of the list for a single play request. Until it is
 looked up it is on no music source: it still counts as enqueueable
-(`helpers.can_be_enqueued`), seeds no similar-tracks refill, and a queue that holds one can
-not be saved as a playlist.
+(`helpers.can_be_enqueued`) and seeds no similar-tracks refill; saving the queue as a playlist
+looks it up then.
 
 A playlist entry its own service lists but can not play (every copy flagged unavailable, as a
 region-blocked track or every catalogue track on a free iHeartRadio account) goes onto the queue
@@ -585,10 +669,18 @@ first when the stream is selected.
 The controller decides when a track counts as played and reports it to the Music Controller. Only
 an item whose audio actually reached the player (recorded when its first chunk is served) is ever
 reported as played or taken as the item the queue ended on, so an item a player merely names from
-its own cached copy of the queue is never credited and never ends the queue.
-Plays are de-duplicated using a last-counted-play marker (with album-level handling) so a track is
-not double-counted on the end-of-queue idle transition. It also computes and applies resume positions
-for audiobooks and podcast episodes, and restores a previously playing queue from the play log.
+its own cached copy of the queue is never credited and never ends the queue. An item with a stream
+error is not recorded as played, and an item played for less than 5 seconds only when it played to
+its end. Plays are de-duplicated using a last-counted-play marker (with album-level handling) so a
+track is not double-counted on the end-of-queue idle transition.
+
+A play counts for the user of its queue item: the user whose request put it there, or the user a
+refill ran as. Every progress report goes to the music provider that streamed the item (never to
+another account of the same service). A report that counts as a play, while the item plays and
+once it ended, also goes to every scrobbler plugin and out as a `MEDIA_ITEM_PLAYED` event; a
+report after a stream error, of an item under 5 seconds that did not play to its end, or on
+resuming from idle or a pause does not. The controller also computes and applies resume positions
+for audiobooks and podcast episodes; a finished one starts over from the beginning.
 
 Data flow: playback-progress reports / idle transitions → should-count decision → record play count;
 resume-position lookups → seek/resume.
@@ -598,82 +690,122 @@ resume-position lookups → seek/resume.
 ```
 player_queues/
 ├── __init__.py     # package entry point; documents purpose + loose coupling; re-exports PlayerQueuesController
-├── controller.py   # PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeederMixin):
-│                   #   the public face — in-memory state, config entries, the API commands and inter-
-│                   #   controller event hooks, the core load/items/signal-update/persistence primitives
-│                   #   and transport commands; the mixins below carry the loading/tracking/feeding
-│                   #   logic, the stateful helper services the rest
-├── base.py         # _PlayerQueuesBase(CoreController): the shared base the three logic mixins extend;
+├── controller.py   # PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeederMixin,
+│                   #   StreamEndMixin, QueueSleepTimerMixin, StreamSlotsMixin): the public face —
+│                   #   in-memory state, the API commands and inter-controller event hooks, the core
+│                   #   load/items/signal-update/persistence primitives and transport commands
+│                   #   (starting an item, seek, pause watcher); the mixins below carry the loading/
+│                   #   tracking/feeding/stream-end/sleep timer/stream slot logic, the stateful helper
+│                   #   services the rest
+├── base.py         # _PlayerQueuesBase(CoreController): the shared base the six logic mixins extend;
 │                   #   declares the per-queue state, the helper services and the core-op signatures
 │                   #   so each mixin type-checks on its own
-├── constants.py    # config keys + default values for enqueue options, artist/album selection
-│                   #   modes and client play actions, the autoplay/crossfade config keys, plus the
-│                   #   two cache category identifiers (queue state, queue items)
-├── autoplay.py     # Autoplay + AutoplayMode: resolves the per-queue autoplay mode and
-│                   #   produces the next batch of tracks for the library-/playlist-based modes
+├── config.py       # the config entries: the global defaults of the core module and the per-queue
+│                   #   settings that follow or override them
+├── constants.py    # config keys and default values, the artist order, the media types that switch
+│                   #   shuffle off, managed-pool and Smart Fades batch sizes, the cache categories and
+│                   #   format version, and the timing margins of playback tracking
+├── autoplay.py     # Autoplay + AutoplayMode: resolves a queue's Autoplay mode and fetches the
+│                   #   library, playlist and similar-artist candidates
 ├── smart_shuffle.py # SmartShuffle: recency-aware, well-spaced ordering of the upcoming items
 ├── smart_fade_ordering.py # stored-analysis-only local transition ordering shared by queue modes
 ├── managed_pool.py # ManagedPool: bounded dynamic-source pool, topped up + recency-gated, with
 │                   #   finite sources materialized to play through once
 ├── media_resolver.py # MediaResolver: resolves source media items (artist/album/genre/playlist/
-│                   #   audiobook/podcast/browse folder) into the concrete tracks to enqueue, plus
-│                   #   the successor (next episode/book) of an item that finished playing
-├── queue_loader.py # QueueLoaderMixin: applies the enqueue option, loads single items, resume-from-
-│                   #   playlog, next-index, and the dynamic/autoplay queue refills
+│                   #   audiobook/podcast/browse folder) into the concrete tracks to enqueue, chooses
+│                   #   the source of an album, plus the successor (next episode/book) of an item that
+│                   #   finished playing
+├── queue_loader.py # QueueLoaderMixin: applies the enqueue option, loads single items, next-index,
+│                   #   and the dynamic/Autoplay queue refills
 ├── playback_tracker.py # PlaybackTrackerMixin: reconciles queue state from player updates, end-of-
-│                   #   queue, playback-progress reporting + user-initiated/album-credit play-counting
-├── stream_feeder.py # StreamFeederMixin: enqueues the next item on the player, preloads/prepares its
-│                   #   audio buffer, and releases a queue's audio when it stops or is cleared
+│                   #   queue and end-of-item steps, playback-progress reporting + user-initiated/
+│                   #   album-credit play-counting
+├── stream_feeder.py # StreamFeederMixin: enqueues the next item on the player and preloads/prepares
+│                   #   its audio buffer
+├── stream_end.py   # StreamEndMixin: the queue's side of the end or loss of its stream — resumes a
+│                   #   queue that got new items after its flow stream was fully generated, tells a
+│                   #   stream that ended from one its player lost, and restarts a queue whose player
+│                   #   lost its stream
+├── sleep_timer.py  # QueueSleepTimerMixin: the queue's side of a sleep timer that stops at the end of
+│                   #   an item or chapter — sets and drops its target, moves it along with what
+│                   #   plays, shows it on the player and stops the queue once playback reaches it
+├── stream_slots.py # StreamSlotsMixin: the audio a queue holds and the provider stream slots that
+│                   #   come with it — keeps a queue's audio buffers on record and releases what left
+│                   #   its scope or what a stop or clear leaves behind, stops a queue whose sources
+│                   #   keep failing, and keeps, refuses, takes over or gives up a provider's stream
+│                   #   slot between queues
 ├── state.py        # PlayerQueueData: the complete server-side per-queue record (the wire PlayerQueue
 │                   #   snapshot + items, source/enqueued media, user, stream-session + runtime fields)
-│                   #   and the cache (de)serialization the wire model no longer carries
+│                   #   and its cache (de)serialization; SleepTimerTarget and QueueSnapshot
 ├── helpers.py      # stateless utility layer: the previous-state snapshot type, the playback-lock /
-│                   #   in-progress-flag decorator, and pure helpers (album order, dynamic-source detection,
-│                   #   current playback speed). Never imports the controller; the play-action
-│                   #   decorator types it via a local Protocol (_PlayActionHost) to avoid a cycle
-├── strings.json    # localization manifest: translatable name + description of the core module
+│                   #   in-progress-flag decorator, queue item building and origins, and pure helpers
+│                   #   (album order, dynamic-source detection, current playback speed, the committed
+│                   #   index, interleaving and artist spacing). Never imports the controller; the
+│                   #   play-action decorator types it via a local Protocol (_PlayActionHost) to avoid
+│                   #   a cycle
+├── strings.json    # translations: the module's name and description, the texts of its config
+│                   #   entries and its error texts
+├── icon.svg        # the module's icon (icon_dark.svg for dark themes)
 └── README.md       # this document
 ```
 
-The package shape follows from `controller.py`'s size: the supporting constants and the stateless
-helper layer are split into their own modules. The stateful helper services import `controller.py`
-only under `TYPE_CHECKING` (for annotations), while `helpers.py` avoids importing it at all — its
-play-action decorator types the controller through a local `_PlayActionHost` Protocol — so there is no
-controller↔helper import cycle. Like the other package-style core controllers (cache, players,
-streams, discovery, webserver), it co-locates a `strings.json` manifest carrying the module's
-translatable display name and description, whereas single-module core controllers (config, metadata,
-music) ship without one.
+The package shape follows from `controller.py`'s size: the supporting constants, the config schema
+and the stateless helper layer are split into their own modules. The six logic mixins operate on
+the controller's own per-queue state directly, over the shared `_PlayerQueuesBase`. The stateful
+helper services (`MediaResolver`, `Autoplay`, `SmartShuffle`, `ManagedPool`) are composition objects
+instead: each is constructed with the controller and calls back into its public methods
+(`self.queues.…`). They import `controller.py` only under `TYPE_CHECKING` (for annotations), while
+`helpers.py` avoids importing it at all — its play-action decorator types the controller through a
+local `_PlayActionHost` Protocol — so there is no controller↔helper import cycle.
 
 ## Configuration
 
 As a core module, the controller exposes config entries (returned through the standard core-config
-mechanism) that configure default enqueue behaviour, in three groups:
+mechanism, built in `config.py`). The per-queue entries (`get_queue_config_entries`, surfaced by the
+Config Controller) repeat the headline settings with a *global* option, their default, that follows
+the global value.
 
-- **Per-media-type default enqueue option** — for artist, album, track, genre, live sources, and
-  playlist (plus the hidden audiobook, podcast, podcast-episode, and folder types), each defaulting
-  to *play* or *replace*.
-- **Selection modes** — how artists and albums expand into tracks (top tracks, library tracks,
-  prefer library, or the tracks of the artist's library albums), and the order an artist plays in:
-  shuffled tracks, or its library albums in random or release order. Each album plays as it does
-  on its own, following the album selection. The album orders leave out singles. They fall back
-  to shuffled tracks for the top tracks selection or an artist without library albums. An artist
-  that is not in the library plays its top tracks. Playing an artist never lists or expands the
-  albums a provider has of it, as that costs a request per release.
-- **Play actions** — what the play button on a track row inside an album or playlist starts
-  (*play from here* or *play track*).
+| Key | Scope | Default | Read by |
+| --- | --- | --- | --- |
+| `default_enqueue_option_<media type>` (artist, album, track, genre, playlist; hidden: collection, audiobook, podcast, podcast episode, sound effect, folder) | global | *play* for a track, *replace* for the others | `queue_loader.py`, for a play request that names no option |
+| `default_enqueue_option_live_sources` | global | *replace* | `queue_loader.py`, for a radio station |
+| `default_enqueue_select_artist` | global | `prefer_library` | `media_resolver.py` |
+| `default_enqueue_order_artist` | global | `shuffled_tracks` | `media_resolver.py` |
+| `default_enqueue_select_album` | global | `all_tracks` | `media_resolver.py` |
+| `default_play_action_album_track`, `default_play_action_playlist_track` | global | `play_from_here` | clients only |
+| `smart_shuffle_enabled` | global and per queue | off | `smart_shuffle.py` |
+| `smart_shuffle_song_recency`, `smart_shuffle_artist_recency`, `smart_shuffle_duplicate_gap` | global | 1 week, 30 minutes, 3 hours | `smart_shuffle.py`, for Smart Shuffle, the managed pool and Autoplay |
+| `autoplay_enabled` | global | off | `controller.py`, for a queue without a pinned override |
+| `autoplay_mode` | global and per queue | `auto` | `autoplay.py` |
+| `autoplay_playlist` | global and per queue | none | `autoplay.py`, from the level the mode comes from |
+| `crossfade_enabled` | global | off | `controller.py`, for a queue without a pinned override |
+| `crossfade_mode` | global and per queue | smart crossfade when available, else standard | the Streams Controller |
+| `crossfade_duration` | global | 8 seconds (1-15) | the Streams Controller, for a standard crossfade |
+| `volume_normalization` | global and per queue | on | the Streams Controller |
+| `pause_timeout` | global | 30 seconds (30-240) | `controller.py`, the pause watcher |
 
-The first two groups are read back at enqueue time to decide how a given media item is turned into
-queue items. The play actions are **not read by the server at all**: they live here so every client
+How artists and albums expand into tracks: an artist plays its top tracks, its library tracks,
+its library tracks with the top tracks as fallback (`prefer_library`), or the tracks of its library
+albums; an album plays all of its tracks or only its library tracks. An artist plays its tracks
+shuffled, or its library albums in random or release order. An album played on its own goes
+through `_resolve_album`: one source, the album's loudness, and the play credited to the album.
+Inside an artist, a genre or an Endless Mix its tracks come from the album's track listing
+(`albums.tracks`, following the album selection), and each plays the best copy of that track.
+The album orders leave out singles. They fall back to shuffled tracks for the top tracks selection
+or an artist without library albums. An artist that is not in the library plays its top tracks.
+Playing an artist never lists or expands the albums a provider has of it, as that costs a request
+per release.
+
+The play actions (what the play button on a track row inside an album or playlist starts: *play
+from here* or *play track*) are **not read by the server at all**: they live here so every client
 resolves the same behaviour from one discoverable, translated schema instead of each defining its
 own local preferences. What clicking a media item does (open it or play it) is not a server setting:
-each user picks it in the client, which keeps it in that user's preferences. The config keys and
-their default values live in `constants.py`.
+each user picks it in the client, which keeps it in that user's preferences.
 
-Separately, the controller exposes **per-queue** config entries (via `get_queue_config_entries`,
-surfaced by the Config Controller) grouped into categories: *autoplay* (the refill mode and, for
-playlist mode, the playlist) and *crossfade* (mode and duration), plus volume normalization. The
-help text of each group's first setting explains the feature. These are read back per queue when
-refilling or streaming.
+The on/off state of Autoplay and crossfade per queue is no config entry but a runtime command
+(`player_queues/autoplay`, `player_queues/crossfade`) saved with the queue; a queue that pinned none
+follows the global setting. A per-queue change of the crossfade mode or of volume normalization
+restarts that queue's playback; a global change applies from the next track.
 
 Crossfade (switched per queue through `player_queues/crossfade`, with the global default as the
 fallback) and the audio overlay (`player_queues/overlay`) follow the playback method of the protocol
@@ -691,27 +823,3 @@ The queue's `crossfade_available` tells clients whether switching crossfade on w
 by the same rule. It is derived at runtime, not cached, and refreshed (with a queue update when it
 changes) on every update of the queue's player and whenever a player config is saved, which covers
 a changed playback method of a group's leader.
-
-## Future Direction
-
-The per-queue state that used to live in a pile of parallel `queue_id`-keyed dictionaries on the
-controller is now consolidated into one `PlayerQueueData` record per queue (`state.py`), which also
-owns its cache (de)serialization — so the controller works with a single record per queue instead of
-a dictionary per field. The `PlayerQueue` model remains the wire-facing object; `PlayerQueueData` is
-its server-side companion (analogous to how the Player Controller pairs runtime state with the
-`Player` model).
-
-`controller.py` is now the public face: it keeps the API commands, the inter-controller event hooks,
-and the core state/load/signal-update/persistence primitives. The heavy concern logic is split two
-ways. The stateless loading, playback-tracking and stream-feeding logic lives on mixins —
-`QueueLoaderMixin` (enqueue/fill), `PlaybackTrackerMixin` (player→queue reconciliation + play-counting)
-and `StreamFeederMixin` (next-item/buffer feed) — over a shared `_PlayerQueuesBase`, so it operates on
-the controller's own per-queue state directly. The stateful helpers — `MediaResolver` (media→tracks),
-`Autoplay`, `SmartShuffle` and `ManagedPool` — stay composition objects, each constructed with the
-controller and reaching back through it (`self.queues.…`). The controller owns no heavy concern logic
-of its own.
-
-Server-only state has now been fully consolidated onto `PlayerQueueData`: the fields that never go
-over the wire (the enqueued items, the owning user and the transient stream-session fields) were
-moved off `PlayerQueue`, leaving it a pure client-facing snapshot while `PlayerQueueData` holds the
-complete server state and owns the cache format.

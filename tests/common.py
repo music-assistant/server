@@ -378,7 +378,7 @@ def use_player_registry(mass: MagicMock | MusicAssistant) -> MagicMock:
         "may_use_audio_source",
     ):
         setattr(players, lookup, MethodType(getattr(PlayerController, lookup), players))
-    players.get_audio_source_session = MagicMock(return_value=None)
+    players.audio_sources.get = MagicMock(return_value=None)
     players.is_live_audio_source = MagicMock(return_value=False)
     players.get_player_control = MagicMock(return_value=None)
     players.player_controls = MagicMock(return_value=[])
@@ -642,13 +642,42 @@ def set_music_source_access(
     )
 
 
+# the protocol priorities of the built-in protocol providers, which MockProvider declares
+_BUILTIN_PROTOCOL_PRIORITIES = {
+    "airplay": 10,
+    "squeezelite": 20,
+    "chromecast": 30,
+    "sendspin": 40,
+    "dlna": 50,
+}
+# what MockProvider takes for a protocol_priority that is not given
+_BUILTIN_PRIORITY = object()
+
+
 class MockProvider:
     """Mock player provider for testing."""
 
     def __init__(
-        self, domain: str, instance_id: str = "test_instance", mass: MagicMock | None = None
+        self,
+        domain: str,
+        instance_id: str = "test_instance",
+        mass: MagicMock | None = None,
+        protocol_priority: int | object | None = _BUILTIN_PRIORITY,
     ) -> None:
-        """Initialize the mock provider."""
+        """
+        Initialize the mock provider.
+
+        :param domain: Domain of the provider.
+        :param instance_id: Instance id of the provider.
+        :param mass: The (mocked) Music Assistant instance.
+        :param protocol_priority: The protocol priority the provider declares; that of the
+            built-in provider of the domain by default.
+        """
+        self.protocol_priority: int | None = (
+            protocol_priority
+            if protocol_priority is None or isinstance(protocol_priority, int)
+            else _BUILTIN_PROTOCOL_PRIORITIES.get(domain)
+        )
         self.domain = domain
         self.instance_id = instance_id
         self.name = f"Mock {domain.title()}"

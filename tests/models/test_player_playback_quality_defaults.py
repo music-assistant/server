@@ -31,7 +31,6 @@ from music_assistant.providers.fully_kiosk.player import FullyKioskPlayer
 from music_assistant.providers.hass_players.player import HomeAssistantPlayer
 from music_assistant.providers.heos.player import HeosPlayer
 from music_assistant.providers.mpd.player import MPDPlayer
-from music_assistant.providers.msx_bridge.player import MSXPlayer
 from music_assistant.providers.musiccast.player import MusicCastPlayer
 from music_assistant.providers.raumfeld.player import RaumfeldPlayer
 from music_assistant.providers.roku_media_assistant.player import MediaAssistantPlayer
@@ -111,7 +110,6 @@ DEFAULTS: list[Any] = [
         id="heos",
     ),
     pytest.param(MPDPlayer, {}, COMPRESSED, MP3, MP3, MP3, WAV, id="mpd"),
-    pytest.param(MSXPlayer, {}, COMPRESSED, MP3, MP3, MP3, MP3, id="msx_bridge"),
     pytest.param(MusicCastPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="musiccast"),
     pytest.param(RaumfeldPlayer, {}, LOSSLESS, FLAC, FLAC, MP3, FLAC, id="raumfeld"),
     pytest.param(MediaAssistantPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="roku"),

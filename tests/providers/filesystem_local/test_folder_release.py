@@ -311,6 +311,8 @@ def test_the_album_and_artist_a_folder_name_gives(
         ("Queen - Jazz (1978)", [None, None], ("Jazz", "Queen", True)),
         ("Queen/1978 - Jazz", [None, None], ("Jazz", "Queen", True)),
         ("Jazz", [None, None], ("Jazz", None, False)),
+        # a volume belongs to the album name
+        ("Music/Hits Vol. 2", ["Queen", "Queen"], ("Hits Vol. 2", "Queen", False)),
     ],
 )
 def test_the_search_keys_of_a_folder(
@@ -338,10 +340,11 @@ def test_the_search_keys_of_a_folder(
     [
         ("", {"1.mp3": _summary(), "2.mp3": _summary()}),
         ("Jazz/CD1", {"Jazz/CD1/1.mp3": _summary(), "Jazz/CD1/2.mp3": _summary()}),
+        ("Jazz (Disc 2)", {"Jazz (Disc 2)/1.mp3": _summary(), "Jazz (Disc 2)/2.mp3": _summary()}),
         ("Jazz", {"Jazz/1.mp3": _summary()}),
         ("Jazz", {"Jazz/1.mp3": _summary(), "Jazz/2.mp3": _summary(album="Jazz")}),
     ],
-    ids=["root", "disc folder", "one file", "an album tag"],
+    ids=["root", "disc folder", "a disc in the folder name", "one file", "an album tag"],
 )
 def test_folders_that_are_no_candidate(folder: str, tracks: dict[str, TrackSummary]) -> None:
     """The root, a disc folder, a single file and a file with an album tag ask nothing."""
@@ -587,8 +590,12 @@ async def test_a_folder_with_an_album_tag_is_no_candidate(
     mass: MusicAssistant, library: Library, release_by_tracks: AsyncMock
 ) -> None:
     """A folder where one file has an album tag is left to that tag."""
-    _add_jazz(library, artist="Queen")
-    library.change("Queen/Jazz/Mustapha.mp3", title="Mustapha", artist="Queen", album="Jazz")
+    # with all their other tags, so the album leaves no gap to ask MusicBrainz about either
+    for number, title in enumerate(JAZZ_TITLES, start=1):
+        library.add(f"Queen/Jazz/{title}.mp3", title=title, artist="Queen", track=str(number))
+    library.change(
+        "Queen/Jazz/Mustapha.mp3", title="Mustapha", artist="Queen", track="1", album="Jazz"
+    )
     provider = await _load_provider(mass, library)
 
     await _sync(provider, library)

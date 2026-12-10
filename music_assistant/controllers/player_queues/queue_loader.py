@@ -6,7 +6,6 @@ media item into the queue, resumes from the play-log when the queue is empty, co
 index, and refills the queue (dynamic managed-pool fill and autoplay fill). Owns no per-queue state;
 it is mixed into the controller and reads/mutates the controller's `PlayerQueueData` records.
 """
-# ruff: noqa: PLR0915
 
 from __future__ import annotations
 
@@ -164,7 +163,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                 enqueued_items[index] = track
         self.signal_update(queue_id, items_changed=True)
 
-    async def _enqueue_with_option(
+    async def _enqueue_with_option(  # noqa: PLR0915
         self,
         queue_id: str,
         queue_items: list[QueueItem],
@@ -977,7 +976,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         await self.load(queue_id, queue_items, insert_at_index=len(queue_data.items) + 1)
 
     @handle_play_action(switched_off=SwitchedOffAction.RUN)
-    async def _handle_play_media(  # noqa: C901, PLR0912
+    async def _handle_play_media(  # noqa: C901, PLR0912, PLR0915
         self,
         queue_id: str,
         media: MediaItemType | ItemMapping | str | list[MediaItemType | ItemMapping | str],
@@ -989,7 +988,22 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         shuffle: bool | None = None,
         start_position: float | None = None,
     ) -> None:
-        """Handle play media without acquiring the queue lock."""
+        """
+        Play media under the player's playback lock, without checking the caller's permissions.
+
+        :param queue_id: queue_id of the queue to play the media on.
+        :param media: Media that should be played (MediaItem(s) and/or uri's).
+        :param option: Which enqueue mode to use; None takes the default for the media type of
+            the first item that resolves.
+        :param radio_mode: Deprecated: play each item as a radio playlist seeded with it.
+        :param start_item: Optional item to start the playlist or album from.
+        :param sort_field: Play an album or playlist in the order of this sort field.
+        :param sort_direction: Sort direction of sort_field.
+        :param shuffle: Turn the queue's shuffle on or off along with this command; None follows
+            the queue's own shuffle setting, as play_media describes.
+        :param start_position: Position in seconds to start an audiobook or episode at, instead
+            of its resume position.
+        """
         # cancel any pending play_index calls for this queue to prevent conflicts
         self.mass.cancel_timer(f"queue_play_index_{queue_id}")
         self._set_transitioning(queue_id, False)

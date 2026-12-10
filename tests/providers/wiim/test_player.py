@@ -875,15 +875,34 @@ class TestErrorHandling:
     async def test_pause_error_refreshes_state(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
     ) -> None:
-        """Pause command error should refresh state without marking unavailable."""
+        """Pause command error should raise and refresh state without marking unavailable."""
         mock_wiim_device.async_pause.side_effect = WiimDeviceException("timeout")
         player = _wiim_player(
             provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device
         )
         player.update_state = MagicMock()  # type: ignore[misc,method-assign]
-        await player.pause()
+        with pytest.raises(PlayerCommandFailed):
+            await player.pause()
         assert player._attr_available is True
         player.update_state.assert_called()
+
+    def test_stops_on_pause_while_loading(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A device loading our stream should stop on pause, any other state should pause."""
+        player = _wiim_player(
+            provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device
+        )
+        owner = _attach(player)
+        player._attr_active_source = owner.player_id
+        mock_wiim_device.playing_status = PlayingStatus.LOADING
+        loading_ours = player.stops_on_pause
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+        playing_ours = player.stops_on_pause
+        player._attr_active_source = "spotify"
+        mock_wiim_device.playing_status = PlayingStatus.LOADING
+        loading_other = player.stops_on_pause
+        assert (loading_ours, playing_ours, loading_other) == (True, False, False)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

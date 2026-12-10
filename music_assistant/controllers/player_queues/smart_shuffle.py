@@ -67,7 +67,6 @@ class SmartShuffle:
         """
         self.queues = queues
         self.mass = queues.mass
-        self.logger = queues.logger.getChild("smart_shuffle")
 
     def is_enabled(self, queue_id: str) -> bool:
         """

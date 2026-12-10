@@ -132,6 +132,7 @@ CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED: Final[str] = "local_files_folder_names_m
 CONF_RAUMFELD_ICY_BASIC_MIGRATED: Final[str] = "raumfeld_icy_basic_migrated"
 CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED: Final[str] = "airplay_sync_adjust_sign_migrated"
 CONF_SENDSPIN_ONE_OUTPUT_MIGRATED: Final[str] = "sendspin_one_output_migrated"
+CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED: Final[str] = "cast_sendspin_static_delays_migrated"
 CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED: Final[str] = "smart_fades_below_recommended_migrated"
 CONF_EMBY_ALBUM_ARTISTS_HEAL_PENDING: Final[str] = "emby_album_artists_heal_pending"
 CONF_RETIRED_LOCAL_AUDIO_CLEANED: Final[str] = "retired_local_audio_cleaned"
@@ -984,7 +985,6 @@ ATTR_FAKE_MUTE: Final[str] = "fake_volume_muted"
 ATTR_ANNOUNCEMENT_IN_PROGRESS: Final[str] = "announcement_in_progress"
 ATTR_ANNOUNCEMENT_HELD_QUEUE: Final[str] = "announcement_held_queue"
 ATTR_PREVIOUS_VOLUME: Final[str] = "previous_volume"
-ATTR_LAST_POLL: Final[str] = "last_poll"
 ATTR_GROUP_MEMBERS: Final[str] = "group_members"
 ATTR_GROUP_VOLUME_SNAPSHOT: Final[str] = "group_volume_snapshot"
 ATTR_VOLUME_TARGET: Final[str] = "volume_target"
@@ -1024,20 +1024,9 @@ SOUNDTRACK_INDICATORS = [
 # how often we report the playback progress in the player_queues controller
 PLAYBACK_REPORT_INTERVAL_SECONDS = 30
 
-# List of providers that do not use HTTP streaming
-# but consume raw audio data over other protocols
-# for provider domains in this list, we won't show the default
-# http-streaming specific config options in player settings
-NON_HTTP_PROVIDERS = ("airplay", "sendspin", "snapcast")
-
-# Protocol priority values (lower = more preferred)
-PROTOCOL_PRIORITY: Final[dict[str, int]] = {
-    "airplay": 10,
-    "squeezelite": 20,
-    "chromecast": 30,
-    "sendspin": 40,
-    "dlna": 50,
-}
+# id of the output that plays on the player's own protocol, as against the id of an
+# attached audio protocol
+OUTPUT_PROTOCOL_NATIVE: Final[str] = "native"
 
 # How a provider whose native protocol stands for a device of another make ranks below the
 # vendor's own native protocol of that device (0, any domain not listed): of two native

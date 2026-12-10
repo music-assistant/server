@@ -363,7 +363,7 @@ class TestGetAnnouncementVolume:
         assert controller.get_announcement_volume("p1", None) == 74
 
 
-class TestNativeRouteIgnoresWantedVolume:
+class TestLeavesNativeRouteForVolume:
     """Test the decision to leave the native announce route for the builtin path."""
 
     def _controller(self, mock_mass: MagicMock) -> PlayerController:
@@ -391,7 +391,7 @@ class TestNativeRouteIgnoresWantedVolume:
         self, controller: PlayerController, player: SimpleNamespace, output: SimpleNamespace
     ) -> bool:
         """Run the divert decision with the fakes cast to the expected type."""
-        return controller._native_route_ignores_wanted_volume(
+        return controller._leaves_native_route_for_volume(
             cast("Player", player), cast("PlayerProtocol", output), None
         )
 

@@ -12,7 +12,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address, ip_address
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -109,6 +109,7 @@ from music_assistant.providers.sendspin.bridge_manager import (
     store_static_delay,
     stored_carrier_of,
 )
+from music_assistant.providers.sendspin.bridge_receiver_pair import BridgeReceiverAutoPairer
 from music_assistant.providers.sendspin.bridge_role import (
     BRIDGE_BIT_DEPTH,
     BRIDGE_CHANNELS,
@@ -122,6 +123,7 @@ from music_assistant.providers.sendspin.calibration import (
 )
 from music_assistant.providers.sendspin.constants import (
     CONF_ALLOW_LEGACY_CLIENTS,
+    CONF_BRIDGE_RECEIVER_KEY,
     CONF_MULTI_CHANNEL_GROUP_ID,
     CONF_RELEASED_SPEAKERS,
     CONF_SENDSPIN_STATIC_DELAY,
@@ -392,6 +394,7 @@ def _manual_client_url(address: str) -> str:
 class SendspinProvider(AudioSourceMixin, PlayerProvider):
     """Player Provider for Sendspin, which also delivers the line-ins of its clients."""
 
+    protocol_priority: ClassVar[int | None] = 40
     reload_on_streams_network_change = True
     server_api: SendspinServer
     unregister_cbs: list[Callable[[], None]]
@@ -482,6 +485,9 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         self.server_port = DEFAULT_SERVER_PORT
         self._hass_auto_pairer = HassAutoPairer(self)
         self._local_auto_pairer = LocalAutoPairer(self)
+        self._bridge_receiver_pairer = BridgeReceiverAutoPairer(self)
+        # bridge client id -> the key its receiver app reported last
+        self._bridge_receiver_keys: dict[str, str] = {}
         self.sources = SendspinSources(self)
         self.calibration = SendspinCalibration(self)
         self.unregister_cbs = []
@@ -501,6 +507,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
     async def handle_async_init(self) -> None:
         """Load the persistent server identity and pairing store, then create the server."""
         self._set_aiosendspin_log_level()
+        self._bridge_receiver_keys = self._read_bridge_receiver_keys()
         await self.calibration.setup()
         storage_dir = Path(self.mass.storage_path) / "sendspin"
         identity_path = storage_dir / IDENTITY_FILENAME
@@ -598,7 +605,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         if f"values/{CONF_LOG_LEVEL}" in changed_keys:
             self._set_aiosendspin_log_level()
 
-    def event_cb(self, server: SendspinServer, event: SendspinEvent) -> None:
+    def event_cb(self, server: SendspinServer, event: SendspinEvent) -> None:  # noqa: PLR0915
         """Event callback registered to the sendspin server."""
         match event:
             case ClientAddedEvent(client_id):
@@ -650,6 +657,9 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                 self.mass.loop.call_soon(self._refresh_player_state, client_id)
                 self.mass.loop.call_soon(self._hass_auto_pairer.on_client_connected, client_id)
                 self.mass.loop.call_soon(self._local_auto_pairer.on_client_connected, client_id)
+                self.mass.loop.call_soon(
+                    self._bridge_receiver_pairer.on_client_connected, client_id
+                )
                 # a client that reports the group it reported before raises no event for it
                 self.mass.call_later(
                     SPEAKER_JOIN_GRACE,
@@ -714,6 +724,59 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         :param identifiers: Extra identifiers to attach to the SendspinPlayer.
         """
         self._bridge_identifiers[client_id] = identifiers
+
+    async def bind_bridge_receiver(self, client_id: str, key_id: str, pairing_token: str) -> None:
+        """
+        Make the receiver app a bridge launched on its device the Sendspin client of the bridge.
+
+        The app connects under its own key. Its connections count as the bridge client from
+        now on, and it is paired with its token as soon as it connects. The pairing of a key
+        the app reported before is removed.
+
+        :param client_id: The bridge client id, registered as an external player.
+        :param key_id: The client id the receiver app reported, which is its public key.
+        :param pairing_token: The pairing token the receiver app reported.
+        :raises ValueError: If the bridge client is not registered or the key is malformed.
+        """
+        self.server_api.bind_external_player_key(client_id, key_id)
+        self._bridge_receiver_pairer.keep_token(client_id, pairing_token)
+        previous_key = self._bridge_receiver_keys.get(client_id)
+        if previous_key != key_id:
+            self._bridge_receiver_keys[client_id] = key_id
+            self.mass.config.set_protocol_value(client_id, CONF_BRIDGE_RECEIVER_KEY, key_id)
+        if self.server_api.get_client(key_id) is not None:
+            # the app connected under its key before this bridge knew it, such as after a
+            # restart, and reconnects as the bridge client now
+            await self.server_api.remove_client(key_id)
+            await self.mass.players.remove_protocol(key_id)
+        if previous_key is not None and previous_key != key_id:
+            await self.server_api.pairing_store.remove_record(previous_key)
+
+    async def forget_bridge_receiver(self, client_id: str) -> None:
+        """
+        Remove the pairing of the receiver app of a bridge client that is removed for good.
+
+        :param client_id: The bridge client id.
+        """
+        self._bridge_receiver_pairer.forget_token(client_id)
+        if (key_id := self._bridge_receiver_keys.pop(client_id, None)) is not None:
+            await self.server_api.pairing_store.remove_record(key_id)
+
+    def bridge_receiver_key(self, client_id: str) -> str | None:
+        """
+        Return the key the receiver app of a bridge client reported last, if any.
+
+        :param client_id: The bridge client id.
+        """
+        return self._bridge_receiver_keys.get(client_id)
+
+    def pairing_id(self, client_id: str) -> str:
+        """
+        Return the id the pairing store keeps the pairing of a client under.
+
+        :param client_id: The Sendspin client id.
+        """
+        return self.server_api.external_player_key(client_id) or client_id
 
     def register_bridge_underlying_protocol(
         self, client_id: str, underlying_protocol_id: str
@@ -1496,7 +1559,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             token = decode_psk_token(token_value)
         except ValueError as err:
             raise SecurityActionError("pairing_error_token_invalid") from err
-        if token.client_id != client_id:
+        if token.client_id != self.pairing_id(client_id):
             raise SecurityActionError("pairing_error_token_mismatch")
         try:
             await self.server_api.initiate_pairing(
@@ -1553,6 +1616,8 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
 
     async def on_protocol_removed(self, protocol_id: str) -> None:
         """Drop the pairing and guest approval of a removed player's device."""
+        # also reached for a bridge whose underlying protocol was never set up again
+        await self.forget_bridge_receiver(protocol_id)
         if await self.server_api.pairing_store.record_by_client_id(protocol_id) is not None:
             await self._drop_pairing(protocol_id)
             self.logger.info(
@@ -1710,6 +1775,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         self._pending_pairing_evictions.clear()
         self._hass_auto_pairer.close()
         self._local_auto_pairer.close()
+        self._bridge_receiver_pairer.close()
         await self.sources.stop()
         if self._running_pairing_evictions:
             await asyncio.gather(*self._running_pairing_evictions, return_exceptions=True)
@@ -2777,6 +2843,15 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             return
         self._sent_groups[client_id] = group
         store.set_multichannel_group(group)
+
+    def _read_bridge_receiver_keys(self) -> dict[str, str]:
+        """Return the key the receiver app of each bridge client reported last, by client id."""
+        keys: dict[str, str] = {}
+        for client_id in self.mass.config.get_protocol_ids_of_provider(self.instance_id):
+            key_id = self.mass.config.get_protocol_value(client_id, CONF_BRIDGE_RECEIVER_KEY)
+            if isinstance(key_id, str):
+                keys[client_id] = key_id
+        return keys
 
     def _read_released_speakers(self) -> dict[str, dict[str, str]]:
         """Return the stored speakers let go of a multi-channel player, leaving out what is damaged."""

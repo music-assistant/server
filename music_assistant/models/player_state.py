@@ -29,6 +29,7 @@ from music_assistant.constants import (
     ACTIVE_PROTOCOL_FEATURES,
     EXTERNAL_SOURCES,
     FOREIGN_PROTOCOL_FEATURES,
+    OUTPUT_PROTOCOL_NATIVE,
     PROTOCOL_FEATURES,
 )
 from music_assistant.helpers.util import html_to_markdown
@@ -51,7 +52,7 @@ if TYPE_CHECKING:
     from music_assistant_models.queue_item import QueueItem
     from music_assistant_models.streamdetails import StreamMetadata
 
-    from music_assistant.controllers.players.audio_sources import AudioSourceSession
+    from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
 
 # corrected-position jumps larger than this (in seconds) are treated as a discrete
 # position change (seek/buffer correction) instead of regular playback progression
@@ -370,7 +371,7 @@ def derive_player_state(inputs: StateInputs) -> tuple[PlayerState, StateEffects]
     follows_native_leader = (
         own.role == ProtocolRole.CONTROL
         and own.synced_to is not None
-        and inputs.active_output_protocol not in (None, "native")
+        and inputs.active_output_protocol not in (None, OUTPUT_PROTOCOL_NATIVE)
     )
     if follows_native_leader:
         inputs = replace(inputs, active_protocol=None, active_output_protocol=None)
@@ -713,7 +714,7 @@ def _protocols(
     That is the protocol whose app the player shows, else the one of the active output.
     """
     active_id = foreign_app.protocol_id if foreign_app else inputs.active_output_protocol
-    if active_id == "native":
+    if active_id == OUTPUT_PROTOCOL_NATIVE:
         active_id = inputs.own.protocol_id
     if active_id is None:
         return inputs.protocols
@@ -765,7 +766,7 @@ def _shown_foreign_app(
     own = inputs.own
     if (
         (foreign_app := inputs.foreign_app)
-        and inputs.active_output_protocol in (None, "native")
+        and inputs.active_output_protocol in (None, OUTPUT_PROTOCOL_NATIVE)
         and own.playback_state != PlaybackState.PLAYING
         # a paused player keeps its place, until an app actually plays over it
         and (
@@ -905,7 +906,7 @@ def _active_source(
         # Trying to handle this differently is a hot mess and leads to all kinds of edge cases,
         # because many players do not report the active source correctly, especially not when
         # an output protocol is active.
-        and inputs.active_output_protocol in (None, "native")
+        and inputs.active_output_protocol in (None, OUTPUT_PROTOCOL_NATIVE)
     ):
         return own.active_source
 

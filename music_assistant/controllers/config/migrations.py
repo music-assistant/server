@@ -6,7 +6,7 @@ import logging
 import re
 from collections import Counter
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
@@ -23,6 +23,7 @@ from music_assistant.constants import (
     CONF_ANNOUNCE_TTS_ENGINE,
     CONF_APPLE_MUSIC_SYNC_SCHEDULE_MIGRATED,
     CONF_CACHED_ARP_MAC,
+    CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED,
     CONF_CORE,
     CONF_CROSSFADE_DURATION,
     CONF_CROSSFADE_MODE,
@@ -63,7 +64,6 @@ from music_assistant.constants import (
     CONF_VOLUME_NORMALIZATION,
     CONF_VOLUME_NORMALIZATION_RADIO,
     CONF_VOLUME_NORMALIZATION_TRACKS,
-    NON_HTTP_PROVIDERS,
     SAME_AS_PLAYBACK_QUALITY,
     PlaybackMethod,
     PlaybackQuality,
@@ -185,12 +185,18 @@ RETIRED_BUILTIN_PROVIDER_DOMAINS = ("builtin_player", "universal_player", "sends
 # own, only referenced by the migration that folds those outputs into one
 LEGACY_SENDSPIN_BRIDGE_ORDER = ("airplay", "squeezelite", "chromecast")
 
-# values of a Sendspin output that the migration to one output per player reads and writes
+# the provider domains that did not stream over HTTP when the migrations below were written
+LEGACY_NON_HTTP_PROVIDERS: Final[tuple[str, ...]] = ("airplay", "sendspin", "snapcast")
+
+# values of a Sendspin output that the Sendspin migrations read and write
 _SENDSPIN_STATIC_DELAY = "sendspin_static_delay"
 _SENDSPIN_BRIDGE_STATIC_DELAYS = "sendspin_bridge_static_delays"
 _SENDSPIN_CAST_OPT_IN = "sendspin_cast_opt_in"
 # value of a Cast protocol whose bridge had yet to switch its new output off
 _LEGACY_SENDSPIN_OPT_OUT_PENDING = "sendspin_opt_out_pending"
+# how much later the Sendspin Cast receiver used to play than the one that replaced it, at the
+# same static delay
+_LEGACY_CAST_RECEIVER_LATENESS_MS = 200
 
 # values of a Sendspin output that describe that output only, which no other one inherits
 _SENDSPIN_OUTPUT_OWN_KEYS = frozenset(
@@ -826,6 +832,13 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # into the one in use. It reads the split tree, so it runs after the split.
     # TODO: remove after 2.13 release
     if _migrate_sendspin_one_output(data):
+        changed = True
+
+    # Lower the stored static delay of every Sendspin output on a Cast protocol by how much
+    # later the old Sendspin Cast receiver played. It reads the split tree, so it runs after
+    # the split.
+    # TODO: remove after 2.13 release
+    if _migrate_cast_sendspin_static_delays(data):
         changed = True
 
     # Drop the stored value of the removed fixed content length setting from every player
@@ -1536,7 +1549,7 @@ def _migrate_output_codec_to_playback_quality(data: dict[str, Any]) -> bool:
             if not isinstance(values, dict):
                 continue
             # the protocols of these providers never used their own output codec value
-            skip_own_value = _provider_domain(data, record) in NON_HTTP_PROVIDERS
+            skip_own_value = _provider_domain(data, record) in LEGACY_NON_HTTP_PROVIDERS
             for key in [
                 key
                 for key in values
@@ -1642,7 +1655,7 @@ def _migrate_flow_mode_to_playback_method(data: dict[str, Any]) -> bool:
                     protocol_id = key.removesuffix(protocol_key_suffix)
                     owner = protocols.get(protocol_id) if isinstance(protocols, dict) else None
                 domain = _provider_domain(data, owner)
-                if domain in NON_HTTP_PROVIDERS:
+                if domain in LEGACY_NON_HTTP_PROVIDERS:
                     # these do not offer the switch, so a value they still hold is not in use
                     continue
                 if flow_mode:
@@ -2319,6 +2332,51 @@ def _migrate_sendspin_one_output(data: dict[str, Any]) -> bool:
     except Exception:
         LOGGER.exception("Could not migrate the Sendspin outputs to one per player")
     data[CONF_SENDSPIN_ONE_OUTPUT_MIGRATED] = True
+    return True
+
+
+def _migrate_cast_sendspin_static_delays(data: dict[str, Any]) -> bool:
+    """
+    Lower every stored static delay of a Sendspin output for a Cast protocol, once.
+
+    The Sendspin Cast receiver that replaced the old one plays _LEGACY_CAST_RECEIVER_LATENESS_MS
+    earlier at the same static delay. A delay does not go below 0. Guarded by
+    CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED, which is claimed even when nothing moved, so a
+    value stored afterwards is kept. Returns True when the settings were modified, including
+    the first run's marker.
+    """
+    if data.get(CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED):
+        return False
+    migrated: list[str] = []
+    try:
+        for output_id, output in _sendspin_outputs(data).items():
+            values = output["values"]
+            # each delay with the carrier it belongs to: the one in use, then the set-aside ones
+            slots = [(values, _SENDSPIN_STATIC_DELAY, values[CONF_UNDERLYING_PLAYER_ID])]
+            set_aside = values.get(_SENDSPIN_BRIDGE_STATIC_DELAYS)
+            if isinstance(set_aside, dict):
+                slots += [(set_aside, carrier_id, carrier_id) for carrier_id in set_aside]
+            for owner, key, carrier_id in slots:
+                delay = owner.get(key)
+                if (
+                    not isinstance(delay, int)
+                    or delay <= 0
+                    or _provider_domain(data, data[CONF_PLAYER_PROTOCOLS].get(carrier_id))
+                    != "chromecast"
+                ):
+                    continue
+                owner[key] = max(0, delay - _LEGACY_CAST_RECEIVER_LATENESS_MS)
+                migrated.append(f"{output_id} ({delay} -> {owner[key]})")
+    except Exception:
+        LOGGER.exception("Could not lower the static delays of the Sendspin outputs on Cast")
+    if migrated:
+        LOGGER.info(
+            "Lowered the static delay of the Sendspin outputs on Cast by %s ms, which the new "
+            "Sendspin Cast receiver plays early otherwise: %s",
+            _LEGACY_CAST_RECEIVER_LATENESS_MS,
+            ", ".join(migrated),
+        )
+    data[CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED] = True
     return True
 
 

@@ -6,7 +6,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp import client_exceptions
-from music_assistant_models.enums import ContentType, ExternalID, ImageType, MediaType
+from music_assistant_models.enums import (
+    ContentType,
+    ExternalID,
+    ImageType,
+    MediaType,
+    ProviderType,
+)
 from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.media_items import (
     Album,
@@ -1769,6 +1775,43 @@ def test_construct_unloaded_instance_does_not_borrow_a_mapped_instance() -> None
     assert {
         (m.provider_instance, m.item_id, m.available) for m in media_item.provider_mappings
     } == {("opensubsonic--userA", "20", True), ("opensubsonic--userB", "10", False)}
+
+
+@pytest.mark.parametrize(
+    ("domain", "streaming", "configured", "expected"),
+    [
+        ("filesystem_local", False, 2, ("filesystem_local--share", False)),
+        ("filesystem_local", False, 1, ("filesystem_local--local", True)),
+        ("spotify", True, 2, ("spotify--local", True)),
+    ],
+    ids=["two-file-sources", "single-file-source", "streaming"],
+)
+def test_construct_unloaded_instance_falls_back_to_another_instance_of_the_domain(
+    domain: str, streaming: bool, configured: int, expected: tuple[str, bool]
+) -> None:
+    """A file source's path moves to another instance only when that is the single one."""
+    loaded_id, unloaded_id = f"{domain}--local", f"{domain}--share"
+    loaded = MagicMock(
+        domain=domain,
+        instance_id=loaded_id,
+        type=ProviderType.MUSIC,
+        is_streaming_provider=streaming,
+    )
+    mass = MagicMock()
+    mass.get_provider.side_effect = lambda ref: loaded if ref in (domain, loaded_id) else None
+    configured_ids = [loaded_id, unloaded_id][:configured]
+    mass.config.get.return_value = {i: {"domain": domain} for i in configured_ids}
+    item = PlaylistItem(
+        path=f"{domain}://track/Artist/Album/01.flac",
+        metadata={"media_type": MediaType.TRACK.value, "name": "Song"},
+        providers=[ProviderMappingInfo(domain, "Artist/Album/01.flac", unloaded_id)],
+    )
+
+    media_item = construct_media_item_from_playlist_item(item, cast("Any", mass))
+
+    assert media_item is not None
+    [mapping] = media_item.provider_mappings
+    assert (mapping.provider_instance, mapping.available) == expected
 
 
 # --------------------------------------------------------------------------- #
