@@ -28,9 +28,9 @@ from music_assistant_models.media_items import (
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
+from music_assistant.constants import MIN_CROSSFADE_DURATION
 from music_assistant.controllers.streams import controller as controller_mod
 from music_assistant.controllers.streams.audio import (
-    MIN_CROSSFADE_DURATION,
     CrossfadeHandover,
     StreamsAudio,
     tail_hold_target,
