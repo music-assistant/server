@@ -447,6 +447,90 @@ async def test_a_player_that_renders_audio_gets_all_default_entries(
     assert AUDIO_PLAYER_KEYS | set(GENERIC_KEYS) <= keys
 
 
+SHOWN_AND_EXPOSED: dict[str, ConfigValueType] = {
+    CONF_HIDE_IN_UI: False,
+    CONF_EXPOSE_PLAYER_TO_HA: True,
+}
+HIDDEN_AND_NOT_EXPOSED: dict[str, ConfigValueType] = {
+    CONF_HIDE_IN_UI: True,
+    CONF_EXPOSE_PLAYER_TO_HA: False,
+}
+
+
+async def _visibility(mass: MusicAssistant, player: Player) -> list[dict[str, ConfigValueType]]:
+    """
+    Return the hide and expose values of a player: in its config, its own config and its state.
+
+    :param mass: The server.
+    :param player: The player, which takes its own config.
+    """
+    player_config = await mass.config.get_player_config(player.player_id)
+    object_config = await mass.config.get_player_object_config(player)
+    player.set_config(object_config)
+    player.update_state(signal_event=False)
+    return [
+        {key: config.get_value(key) for key in (CONF_HIDE_IN_UI, CONF_EXPOSE_PLAYER_TO_HA)}
+        for config in (player_config, object_config)
+    ] + [
+        {
+            CONF_HIDE_IN_UI: player.state.hide_in_ui,
+            CONF_EXPOSE_PLAYER_TO_HA: player.state.expose_to_ha,
+        }
+    ]
+
+
+@pytest.mark.parametrize("stored", [{}, SHOWN_AND_EXPOSED])
+async def test_an_audio_input_is_always_hidden_and_never_exposed(
+    mass_minimal: MusicAssistant, stored: dict[str, ConfigValueType]
+) -> None:
+    """An audio input offers neither setting, and is hidden and not exposed whatever is stored."""
+    mass = mass_minimal
+    player, _ = _attach(mass, player_type=PlayerType.SOURCE)
+    for key, value in stored.items():
+        mass.config.set_player_value(PLAYER_ID, key, value)
+
+    entries = {entry.key: entry for entry in await mass.config.get_player_config_entries(PLAYER_ID)}
+
+    assert entries[CONF_HIDE_IN_UI].hidden
+    assert entries[CONF_EXPOSE_PLAYER_TO_HA].hidden
+    assert await _visibility(mass, player) == [HIDDEN_AND_NOT_EXPOSED] * 3
+
+
+async def test_saving_an_audio_input_keeps_it_hidden_and_not_exposed(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """A save of the values its config holds goes through; a save that changes them is refused."""
+    mass = mass_minimal
+    player, _ = _attach(mass, player_type=PlayerType.SOURCE)
+
+    saved = await mass.config.save_player_config(PLAYER_ID, dict(HIDDEN_AND_NOT_EXPOSED))
+    with pytest.raises(InvalidDataError):
+        await mass.config.save_player_config(PLAYER_ID, {CONF_EXPOSE_PLAYER_TO_HA: True})
+
+    assert {key: saved.get_value(key) for key in HIDDEN_AND_NOT_EXPOSED} == HIDDEN_AND_NOT_EXPOSED
+    assert await _visibility(mass, player) == [HIDDEN_AND_NOT_EXPOSED] * 3
+
+
+@pytest.mark.parametrize("player_type", [PlayerType.PLAYER, PlayerType.VISUALIZER])
+async def test_another_player_is_shown_and_exposed_as_the_user_chose(
+    mass_minimal: MusicAssistant, player_type: PlayerType
+) -> None:
+    """Any other player, also one that renders no audio, offers both settings."""
+    mass = mass_minimal
+    player, protocol = _attach(mass, player_type=player_type)
+    # hidden and not exposed by default, like a Sendspin visualizer
+    protocol._attr_hidden_by_default = True
+    protocol._attr_expose_to_ha_by_default = False
+    for key, value in SHOWN_AND_EXPOSED.items():
+        mass.config.set_player_value(PLAYER_ID, key, value)
+
+    entries = {entry.key: entry for entry in await mass.config.get_player_config_entries(PLAYER_ID)}
+
+    assert not entries[CONF_HIDE_IN_UI].hidden
+    assert not entries[CONF_EXPOSE_PLAYER_TO_HA].hidden
+    assert await _visibility(mass, player) == [SHOWN_AND_EXPOSED] * 3
+
+
 async def test_saving_a_player_without_an_attached_protocol_keeps_its_default_name(
     scenario: Scenario,  # noqa: F811
 ) -> None:
