@@ -24,6 +24,7 @@ from music_assistant.constants import (
     CONF_PLAYER_SPLIT_TREE,
     CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED,
     ENCRYPT_SUFFIX,
+    MIN_CROSSFADE_DURATION,
 )
 from music_assistant.controllers.config.migrations import (
     PROVIDER_SETUP_FLOW_DEFAULTS,
@@ -36,6 +37,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_bluesound_http_profile,
     _migrate_bose_soundtouch_presets,
     _migrate_cast_sendspin_static_delays,
+    _migrate_crossfade_duration_minimum,
     _migrate_drop_click_actions,
     _migrate_drop_derived_protocol_output_channels,
     _migrate_drop_fixed_content_length,
@@ -3279,6 +3281,68 @@ def test_migrate_dynamic_volume_normalization_tolerates_malformed_data() -> None
         before = deepcopy(data)
         assert _migrate_dynamic_volume_normalization_to_automatic(data) is False
         assert data == before
+
+
+@pytest.mark.parametrize("stored", [1, 2])
+def test_migrate_crossfade_duration_minimum_raises_a_shorter_duration(stored: int) -> None:
+    """A stored duration below the minimum is raised to it, once; other stored values stay."""
+    data: dict[str, Any] = {
+        "core": {
+            "player_queues": {
+                "values": {
+                    "crossfade_duration": stored,
+                    "crossfade_mode": "standard_crossfade",
+                    "other": 1,
+                }
+            }
+        }
+    }
+
+    assert _migrate_crossfade_duration_minimum(data) is True
+    assert data["core"]["player_queues"]["values"] == {
+        "crossfade_duration": MIN_CROSSFADE_DURATION,
+        "crossfade_mode": "standard_crossfade",
+        "other": 1,
+    }
+    assert _migrate_crossfade_duration_minimum(data) is False
+
+
+@pytest.mark.parametrize("stored", [MIN_CROSSFADE_DURATION, 8])
+def test_migrate_crossfade_duration_minimum_keeps_an_offered_duration(stored: int) -> None:
+    """A stored duration the setting still offers is left as it is."""
+    data: dict[str, Any] = {"core": {"player_queues": {"values": {"crossfade_duration": stored}}}}
+    before = deepcopy(data)
+
+    assert _migrate_crossfade_duration_minimum(data) is False
+    assert data == before
+
+
+def test_migrate_crossfade_duration_minimum_tolerates_malformed_data() -> None:
+    """A missing or malformed queue config is left as it is."""
+    cases: list[dict[str, Any]] = [
+        {},
+        {"core": "broken"},
+        {"core": {"player_queues": None}},
+        {"core": {"player_queues": {"values": ["crossfade_duration"]}}},
+        {"core": {"player_queues": {"values": {"crossfade_duration": None}}}},
+        {"core": {"player_queues": {"values": {"crossfade_duration": "2"}}}},
+        {"core": {"player_queues": {"values": {}}}},
+    ]
+    for data in cases:
+        before = deepcopy(data)
+        assert _migrate_crossfade_duration_minimum(data) is False
+        assert data == before
+
+
+def test_migrate_crossfade_duration_minimum_leaves_per_queue_configs_alone() -> None:
+    """A stale duration in a per-queue config is left as it is: only the global one is read."""
+    data: dict[str, Any] = {
+        "player_queues": {"queue1": {"queue_id": "queue1", "values": {"crossfade_duration": 1}}}
+    }
+    before = deepcopy(data)
+
+    assert _migrate_crossfade_duration_minimum(data) is False
+    assert data == before
 
 
 def test_migrate_local_files_album_artist() -> None:
