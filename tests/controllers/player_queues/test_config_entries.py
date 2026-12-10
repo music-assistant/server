@@ -123,13 +123,14 @@ def test_core_config_entries_artist_selection() -> None:
 
 
 def test_core_config_entries_artist_order() -> None:
-    """An artist plays as shuffled tracks by default, with whole albums as the alternatives."""
+    """An artist plays as shuffled tracks by default, with ranked tracks and albums as alternatives."""
     entry = _by_key(core_config_entries(_mass(similar_tracks=True, smart_fades=True)))[
         CONF_DEFAULT_ENQUEUE_ORDER_ARTIST
     ]
     assert entry.default_value == "shuffled_tracks"
     assert [option.value for option in entry.options] == [
         "shuffled_tracks",
+        "top_tracks_in_order",
         "random_albums",
         "albums_by_release",
     ]

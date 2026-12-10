@@ -1191,7 +1191,8 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                                 media_item
                             )
                         plays_in_order = media_item.media_type in ORDERED_MEDIA_TYPES or bool(
-                            artist_tracks and artist_tracks.plays_albums
+                            artist_tracks
+                            and (artist_tracks.plays_albums or artist_tracks.plays_in_order)
                         )
                         shuffle_settled = True
                         # an explicit request always wins; an unset one defers to the media's

@@ -24,13 +24,14 @@ class ArtistOrder(StrEnum):
     """Enum with the orders an artist's tracks can play in."""
 
     SHUFFLED_TRACKS = "shuffled_tracks"
+    TOP_TRACKS_IN_ORDER = "top_tracks_in_order"
     RANDOM_ALBUMS = "random_albums"
     ALBUMS_BY_RELEASE = "albums_by_release"
 
     @property
     def plays_albums(self) -> bool:
         """Return True when the order plays the artist's albums one after the other."""
-        return self is not ArtistOrder.SHUFFLED_TRACKS
+        return self in (ArtistOrder.RANDOM_ALBUMS, ArtistOrder.ALBUMS_BY_RELEASE)
 
 
 ENQUEUE_ORDER_ARTIST_DEFAULT_VALUE = ArtistOrder.SHUFFLED_TRACKS.value

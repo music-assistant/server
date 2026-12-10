@@ -212,6 +212,9 @@ def _controller(**queue_kwargs: Any) -> Any:
     ctrl._media_resolver._album_tracks_in_turn = AsyncMock(
         side_effect=lambda *_args: [_track(item_id) for item_id in ALBUM_TRACKS]
     )
+    ctrl._media_resolver._ranked_artist_tracks = AsyncMock(
+        side_effect=lambda *_args: [_track(item_id) for item_id in ALBUM_TRACKS]
+    )
     ctrl._media_resolver._shuffled_artist_tracks = AsyncMock(
         side_effect=lambda *_args: [_track(item_id) for item_id in ALBUM_TRACKS]
     )
@@ -369,6 +372,17 @@ async def test_an_artist_played_as_albums_switches_shuffle_off(
     ctrl._media_resolver.get_artist_order = Mock(return_value=order)
 
     await ctrl.play_media("q1", _artist(), option)
+
+    assert _queue(ctrl).shuffle_enabled is False
+    assert _played_order(ctrl) == ALBUM_TRACKS
+
+
+async def test_an_artist_played_as_ranked_top_tracks_switches_shuffle_off() -> None:
+    """Ranked top tracks are sequenced by the provider, so shuffle goes off with them."""
+    ctrl = _controller(shuffle_enabled=True)
+    ctrl._media_resolver.get_artist_order = Mock(return_value=ArtistOrder.TOP_TRACKS_IN_ORDER)
+
+    await ctrl.play_media("q1", _artist(), QueueOption.REPLACE)
 
     assert _queue(ctrl).shuffle_enabled is False
     assert _played_order(ctrl) == ALBUM_TRACKS

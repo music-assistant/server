@@ -255,6 +255,7 @@ def _enqueue_default_entries() -> list[ConfigEntry]:
             default_value=ENQUEUE_ORDER_ARTIST_DEFAULT_VALUE,
             options=[
                 ConfigValueOption(ArtistOrder.SHUFFLED_TRACKS.value),
+                ConfigValueOption(ArtistOrder.TOP_TRACKS_IN_ORDER.value),
                 ConfigValueOption(ArtistOrder.RANDOM_ALBUMS.value),
                 ConfigValueOption(ArtistOrder.ALBUMS_BY_RELEASE.value),
             ],
