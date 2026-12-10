@@ -1912,16 +1912,20 @@ class LocalFileSystemProvider(MusicProvider):
         """
         Return the path of one available file of this artist, to register its metadata files.
 
-        Prefers a track the artist is credited on, else a track of an album the artist is the
-        album artist of. None when this provider has no such file.
+        Prefers a track the artist is credited on, else a track of an album of this provider the
+        artist is the album artist of. None when this provider has no such file.
 
         :param artist: The library artist to find a file for.
         """
         assert self.mass.music.database
         own_tracks = f"SELECT track_id FROM {DB_TABLE_TRACK_ARTISTS} WHERE artist_id = :artist_id"
+        own_albums = (
+            f"SELECT album_id FROM {DB_TABLE_ALBUM_ARTISTS} WHERE artist_id = :artist_id "
+            f"AND album_id IN (SELECT item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+            "WHERE media_type = 'album' AND provider_instance = :instance_id AND in_library = 1)"
+        )
         album_tracks = (
-            f"SELECT track_id FROM {DB_TABLE_ALBUM_TRACKS} WHERE album_id IN "
-            f"(SELECT album_id FROM {DB_TABLE_ALBUM_ARTISTS} WHERE artist_id = :artist_id)"
+            f"SELECT track_id FROM {DB_TABLE_ALBUM_TRACKS} WHERE album_id IN ({own_albums})"
         )
         for track_ids in (own_tracks, album_tracks):
             # an unavailable mapping is a stale library row, not a resolvable path: using it
@@ -1929,7 +1933,7 @@ class LocalFileSystemProvider(MusicProvider):
             query = (
                 f"SELECT provider_item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
                 "WHERE media_type = 'track' AND provider_instance = :instance_id "
-                f"AND available = 1 AND item_id IN ({track_ids})"
+                f"AND in_library = 1 AND available = 1 AND item_id IN ({track_ids})"
             )
             rows = await self.mass.music.database.get_rows_from_query(
                 query, {"instance_id": self.instance_id, "artist_id": int(artist.item_id)}, limit=1

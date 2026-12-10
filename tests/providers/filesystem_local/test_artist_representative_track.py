@@ -19,10 +19,14 @@ STREAM_INSTANCE = "spotify--test"
 def _mapping(
     item_id: str, instance: str = FS_INSTANCE, *, available: bool = True
 ) -> ProviderMapping:
-    """Build a mapping on the given provider instance."""
+    """Build an in-library mapping on the given provider instance, as a sync makes it."""
     domain = "spotify" if instance == STREAM_INSTANCE else "filesystem_local"
     return ProviderMapping(
-        item_id=item_id, provider_domain=domain, provider_instance=instance, available=available
+        item_id=item_id,
+        provider_domain=domain,
+        provider_instance=instance,
+        available=available,
+        in_library=True,
     )
 
 
@@ -48,14 +52,14 @@ def _track(
     )
 
 
-def _album(name: str, album_artist: Artist) -> Album:
-    """Build an album by the given album artist."""
+def _album(name: str, album_artist: Artist, instance: str = FS_INSTANCE) -> Album:
+    """Build an album by the given album artist on the given provider instance."""
     return Album(
         item_id=name,
-        provider=FS_INSTANCE,
+        provider=instance,
         name=name,
         artists=UniqueList([album_artist]),
-        provider_mappings={_mapping(name)},
+        provider_mappings={_mapping(name, instance)},
     )
 
 
@@ -141,6 +145,23 @@ async def test_album_only_artist_falls_back_to_a_track_of_its_album(
     )
 
     assert result == "Bruce/Album/d.mp3"
+
+
+async def test_album_only_artist_skips_an_album_that_is_not_on_this_provider(
+    mass: MusicAssistant,
+) -> None:
+    """A local file linked to a streaming-only album of the artist is not the artist's file."""
+    album_artist, track_artist = _artist("Bruce"), _artist("Patti")
+    streamed_album = _album("sp-album", album_artist, STREAM_INSTANCE)
+    await mass.music.tracks.add_item_to_library(
+        _track("Duet", track_artist, _mapping("Patti/d.mp3"), streamed_album)
+    )
+
+    result = await _provider(mass)._resolve_artist_representative_track(
+        await _library_artist(mass, "Bruce")
+    )
+
+    assert result is None
 
 
 async def test_artist_without_a_file_on_this_provider_gives_none(mass: MusicAssistant) -> None:
