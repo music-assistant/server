@@ -143,31 +143,35 @@ class QueueStreamRequests:
             # a request for another track that only comes in later is not open yet to
             # count as newer here, so it finds this one in the record instead
             self._ended_item_ids(queue_id, session_id).add(queue_item_id)
-            if newer_item_ids and queue_item_id not in self._requested_item_ids(
-                queue_id, session_id
+            if queue_item_id not in self._requested_item_ids(queue_id, session_id) and any(
+                _opens_new_source(self.mass.player_queues.get_item(queue_id, item_id))
+                for item_id in newer_item_ids
             ):
-                # the player asked for another track after this one and nothing streams
-                # this one any more: if its source still fills, the player gave up on it
-                # and the newer request may wait for its stream slot. Released in the
-                # background, so a failing release cannot skip the source teardown after it
+                # the player asked after this one for another track that needs a new source,
+                # and nothing streams this one any more: if its source still fills, the
+                # player gave up on it and the newer request may wait for its stream slot.
+                # Released in the background, so a failing release cannot skip the source
+                # teardown after it
                 self.mass.create_task(
                     self.mass.player_queues.release_failed_item_source(queue_id, queue_item_id),
                     task_name=f"release_dropped_item_source_{queue_id}",
                 )
 
     async def release_abandoned_item_sources(
-        self, queue_id: str, session_id: str, queue_data: PlayerQueueData
+        self, queue_id: str, session_id: str, queue_data: PlayerQueueData, queue_item: QueueItem
     ) -> None:
         """
         Release the sources of the tracks a player moved away from to ask for another one.
 
         These are the track it fetched last, the tracks whose requests ended since it last
         asked for another one and the tracks it hung up on, unless an open request still
-        streams them.
+        streams them. Nothing is released when the requested track plays from audio it
+        already holds, as it then needs no stream slot.
 
         :param queue_id: The queue the player streams.
         :param session_id: The playback session the player streams in.
         :param queue_data: The queue's server-side record.
+        :param queue_item: The queue item the player asks for.
         """
         candidate_ids = set(self._ended_item_ids(queue_id, session_id))
         if queue_data.last_served_item_id is not None:
@@ -181,6 +185,9 @@ class QueueStreamRequests:
             and request.method == "GET"
             and request.transport is None
         )
+        # a request for another track need not mean the player moved past them: a new group
+        # leader asks again for the track that plays now, after the old leader fetched the next
+        needs_slot = _opens_new_source(queue_item)
         for item_id in candidate_ids:
             # checked anew for every track, as each release suspends while the source stops
             if queue_data.session_id != session_id:
@@ -188,8 +195,13 @@ class QueueStreamRequests:
             if item_id in self._requested_item_ids(queue_id, session_id):
                 # still, or again, streamed: it keeps its source and stays recorded
                 continue
+            if not needs_slot and _still_fills(self.mass.player_queues.get_item(queue_id, item_id)):
+                # stays recorded, so a later request that needs a slot still finds it
+                self._ended_item_ids(queue_id, session_id).add(item_id)
+                continue
             self._ended_item_ids(queue_id, session_id).discard(item_id)
-            await self.mass.player_queues.release_failed_item_source(queue_id, item_id)
+            if needs_slot:
+                await self.mass.player_queues.release_failed_item_source(queue_id, item_id)
 
     def mark_served_to_end(self, queue_id: str, session_id: str, queue_item_id: str) -> None:
         """
@@ -510,6 +522,22 @@ class QueueStreamRequests:
         if record is None or record[0] != session_id:
             record = self._ended_item_streams[queue_id] = (session_id, set())
         return record[1]
+
+
+def _opens_new_source(queue_item: QueueItem | None) -> bool:
+    """Return whether playing a queue item needs a new source, and with it a stream slot."""
+    streamdetails = queue_item.streamdetails if queue_item is not None else None
+    own_buffer = streamdetails.buffer if streamdetails is not None else None
+    # the position a request reads from is not known yet: only a buffer that still holds the
+    # item from its start serves any position the request may ask for
+    return own_buffer is None or not own_buffer.is_playable or not own_buffer.is_valid(0)
+
+
+def _still_fills(queue_item: QueueItem | None) -> bool:
+    """Return whether the source of a queue item still fills its buffer."""
+    streamdetails = queue_item.streamdetails if queue_item is not None else None
+    own_buffer = streamdetails.buffer if streamdetails is not None else None
+    return own_buffer is not None and own_buffer.is_buffering
 
 
 def _request_queue_item_id(request: web.Request) -> str:

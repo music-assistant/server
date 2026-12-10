@@ -1060,7 +1060,7 @@ class StreamsController(CoreController):
                 # slot this request needs; this request counts as open, so asking for a track
                 # again keeps its source
                 await self._queue_stream_requests.release_abandoned_item_sources(
-                    queue_id, session_id, queue_data
+                    queue_id, session_id, queue_data, queue_item
                 )
             await self._ensure_item_streamdetails(request, queue_item)
             if request.method == "GET" and queue_item.media_type == MediaType.PODCAST_EPISODE:

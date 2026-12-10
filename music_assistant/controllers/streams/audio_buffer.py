@@ -258,6 +258,16 @@ class AudioBuffer:
         return self._eof_received
 
     @property
+    def is_playable(self) -> bool:
+        """
+        Return whether the buffer holds audio a consumer can play from where it starts.
+
+        Its source delivered audio and was not cancelled and did not fail, so playing the
+        item from there needs no new source (nor its stream slot).
+        """
+        return self.ready.is_set() and not self.cancelled and not self.has_error
+
+    @property
     def first_buffered_chunk(self) -> int:
         """Return the chunk number of the oldest chunk still retained in the buffer."""
         return self._discarded_chunks
