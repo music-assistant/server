@@ -686,7 +686,7 @@ class AlbumsController(MediaControllerBase[Album]):
             provider or MusicBrainz could not answer.
         :raises RetriesExhausted: As above, after the retries ran out.
         """
-        musicbrainz = cast("MusicbrainzProvider | None", self.mass.get_provider("musicbrainz"))
+        musicbrainz = self.mass.metadata.musicbrainz
         if musicbrainz is None:
             raise ProviderUnavailableError("MusicBrainz is not available")
         # a heavily reissued album has more editions than one page holds, of which the
@@ -1761,7 +1761,7 @@ class AlbumsController(MediaControllerBase[Album]):
         :raises MusicAssistantError: One of TEMPORARY_LOOKUP_ERRORS, when the album was not
             found while a music provider or MusicBrainz could not answer.
         """
-        musicbrainz = cast("MusicbrainzProvider | None", self.mass.get_provider("musicbrainz"))
+        musicbrainz = self.mass.metadata.musicbrainz
         if musicbrainz is None:
             raise ProviderUnavailableError("MusicBrainz is not available")
         try:
@@ -2001,10 +2001,9 @@ class AlbumsController(MediaControllerBase[Album]):
         compare_barcodes = _canonical_album_barcodes(compare_album)
         if not base_barcodes or not compare_barcodes:
             return AlbumMatchEvidence.INSUFFICIENT
-        musicbrainz = self.mass.get_provider("musicbrainz")
+        musicbrainz = self.mass.metadata.musicbrainz
         if musicbrainz is None:
             return AlbumMatchEvidence.INSUFFICIENT
-        musicbrainz = cast("MusicbrainzProvider", musicbrainz)
         releases_by_barcode: dict[str, list[MusicBrainzBarcodeRelease]] = {}
         try:
             for barcode in sorted(base_barcodes | compare_barcodes):

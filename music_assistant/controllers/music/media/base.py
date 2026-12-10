@@ -2596,7 +2596,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         """Return the MusicBrainz provider when it is loaded and linking through it is enabled."""
         if not self.mass.metadata.link_providers_via_musicbrainz:
             return None
-        return cast("MusicbrainzProvider | None", self.mass.get_provider("musicbrainz"))
+        return self.mass.metadata.musicbrainz
 
     @final
     async def _link_musicbrainz_entity(
