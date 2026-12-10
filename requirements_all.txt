@@ -57,6 +57,7 @@ mutagen==1.48.1
 niconico.py-ma==3.0.0
 nnAudio==0.3.4
 numkong==7.8.7
+num2words==0.5.14
 numpy==2.3.5
 onedrive-personal-sdk==0.1.7
 orjson==3.11.6
@@ -79,6 +80,7 @@ python-fullykiosk==0.0.15
 python-google-drive-api==0.2.1
 python-mpd2>=3.1.1
 python-slugify==9.1.3
+rapidfuzz==3.14.3
 pywam==0.2.3
 pywidevine==1.9.0
 pywiim==2.3.0

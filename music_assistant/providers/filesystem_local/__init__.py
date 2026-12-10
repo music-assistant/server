@@ -9,6 +9,7 @@ import logging
 import os
 import os.path
 import posixpath
+import re
 import secrets
 import stat
 import urllib.parse
@@ -65,6 +66,8 @@ from music_assistant_models.media_items import (
     is_track,
 )
 from music_assistant_models.streamdetails import MultiPartPath, StreamDetails
+from num2words import num2words
+from rapidfuzz import fuzz, process, utils
 
 from music_assistant.constants import (
     CONF_PATH,
@@ -201,6 +204,157 @@ if TYPE_CHECKING:
     from music_assistant.helpers.playlists import PlaylistItem
     from music_assistant.mass import MusicAssistant
     from music_assistant.models import ProviderInstanceType
+
+
+_NUMBER_WORD_TOKENS = (
+    "zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|"
+    "fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|"
+    "eighty|ninety|hundred|thousand|million|billion|trillion|and"
+)
+_NUMBER_WORD_PATTERN = re.compile(
+    rf"\b(?:{_NUMBER_WORD_TOKENS})(?:[\s-]+(?:{_NUMBER_WORD_TOKENS}))*\b",
+    re.IGNORECASE,
+)
+_NUMBER_WORD_VALUES = {
+    "zero": 0,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+    "twenty": 20,
+    "thirty": 30,
+    "forty": 40,
+    "fifty": 50,
+    "sixty": 60,
+    "seventy": 70,
+    "eighty": 80,
+    "ninety": 90,
+}
+_NUMBER_WORD_SCALES = {"thousand": 1_000, "million": 1_000_000, "billion": 1_000_000_000}
+
+
+def _fuzzy_search_items(
+    search_query: str,
+    items: list[MediaItemType],
+    limit: int,
+    *,
+    normalize_numbers: bool = False,
+) -> list[MediaItemType]:
+    """Return local media items whose names meet the fuzzy search threshold."""
+    if not items:
+        return []
+    if normalize_numbers:
+        search_query = _normalize_number_words(search_query)
+        item_names = [_normalize_number_words(item.name) for item in items]
+    else:
+        item_names = [item.name for item in items]
+    matches = process.extract(
+        search_query,
+        item_names,
+        scorer=fuzz.WRatio,
+        processor=utils.default_process,
+        score_cutoff=80,
+        limit=limit or None,
+    )
+    return [items[index] for _, _, index in matches]
+
+
+def _normalize_number_words(value: str) -> str:
+    """Normalize English number words, including spoken forms such as "one eighty two"."""
+
+    def replace_number_words(match: re.Match[str]) -> str:
+        number_words = [
+            word for word in re.split(r"[\s-]+", match.group().casefold()) if word != "and"
+        ]
+        if not number_words:
+            return match.group()
+        if (
+            2 <= len(number_words) <= 3
+            and 1 <= _NUMBER_WORD_VALUES.get(number_words[0], 0) <= 9
+            and _NUMBER_WORD_VALUES.get(number_words[1], 0) in range(20, 100, 10)
+            and (len(number_words) == 2 or _NUMBER_WORD_VALUES.get(number_words[2], 0) < 10)
+        ):
+            return str(
+                _NUMBER_WORD_VALUES[number_words[0]] * 100
+                + _NUMBER_WORD_VALUES[number_words[1]]
+                + (_NUMBER_WORD_VALUES[number_words[2]] if len(number_words) == 3 else 0)
+            )
+
+        total = 0
+        group = 0
+        for word in number_words:
+            if word == "hundred":
+                group = max(group, 1) * 100
+            elif word in _NUMBER_WORD_SCALES:
+                total += max(group, 1) * _NUMBER_WORD_SCALES[word]
+                group = 0
+            elif word in _NUMBER_WORD_VALUES:
+                group += _NUMBER_WORD_VALUES[word]
+            else:
+                return match.group()
+        return str(total + group)
+
+    return _NUMBER_WORD_PATTERN.sub(replace_number_words, value)
+
+
+def _number_search_variants(value: str) -> list[str]:
+    """Return bounded English word/digit variants for a local library search."""
+    variants: set[str] = set()
+    normalized = _normalize_number_words(value)
+    if normalized.casefold() != value.casefold():
+        variants.add(normalized)
+
+    numbers = list(re.finditer(r"\d+", value))
+    if not numbers:
+        return sorted(variants)
+
+    def replace_numbers(*, colloquial: bool) -> str:
+        def replace_number(match: re.Match[str]) -> str:
+            number = int(match.group())
+            if colloquial and 100 < number < 1000 and number % 100:
+                hundreds, remainder = divmod(number, 100)
+                return f"{num2words(hundreds, lang='en')} {num2words(remainder, lang='en')}"
+            return num2words(number, lang="en")
+
+        return re.sub(r"\d+", replace_number, value)
+
+    for variant in (replace_numbers(colloquial=False), replace_numbers(colloquial=True)):
+        if variant.casefold() != value.casefold():
+            variants.add(variant)
+    return sorted(variants)
+
+
+async def _append_search_matches(
+    controller: Any,
+    existing_items: list[MediaItemType],
+    matches: list[MediaItemType],
+    limit: int,
+) -> list[MediaItemType]:
+    """Append distinct fuzzy matches without exceeding the per-type search limit."""
+    existing_ids = {item.item_id for item in existing_items}
+    remaining = max(0, limit - len(existing_items)) if limit else len(matches)
+    new_ids = [item.item_id for item in matches if item.item_id not in existing_ids][:remaining]
+    if not new_ids:
+        return existing_items
+    return [
+        *existing_items,
+        *await asyncio.gather(*(controller.get_library_item(item_id) for item_id in new_ids)),
+    ]
 
 
 isfile = wrap(os.path.isfile)
@@ -466,44 +620,87 @@ class LocalFileSystemProvider(MusicProvider):
     ) -> SearchResults:
         """Perform search on this file based musicprovider."""
         result = SearchResults()
-        # searching the filesystem is slow and unreliable,
-        # so instead we just query the db...
-        if media_types is None or MediaType.TRACK in media_types:
-            result.tracks = await self.mass.music.tracks.get_library_items_by_query(
-                search=search_query, provider_filter=[self.instance_id], limit=limit
+        search_targets = (
+            (MediaType.TRACK, "tracks", self.mass.music.tracks),
+            (MediaType.ALBUM, "albums", self.mass.music.albums),
+            (MediaType.ARTIST, "artists", self.mass.music.artists),
+            (MediaType.PLAYLIST, "playlists", self.mass.music.playlists),
+            (MediaType.AUDIOBOOK, "audiobooks", self.mass.music.audiobooks),
+            (MediaType.PODCAST, "podcasts", self.mass.music.podcasts),
+        )
+        for media_type, result_field, controller in search_targets:
+            if media_types is not None and media_type not in media_types:
+                continue
+            exact_items = await controller.get_library_items_by_query(
+                search=search_query,
+                provider_filter=[self.instance_id],
+                limit=limit,
             )
+            matched_items = list(exact_items)
 
-        if media_types is None or MediaType.ALBUM in media_types:
-            result.albums = await self.mass.music.albums.get_library_items_by_query(
-                search=search_query,
-                provider_filter=[self.instance_id],
-                limit=limit,
-            )
+            if not exact_items and media_type in (MediaType.ARTIST, MediaType.ALBUM):
+                for normalized_query in _number_search_variants(search_query):
+                    normalized_name = create_safe_string(normalized_query, True, True)
+                    candidate_query: dict[str, Any] = {
+                        "provider_filter": [self.instance_id],
+                        "limit": max(limit * 100, 1000),
+                        "summary": True,
+                    }
+                    if len(normalized_name) >= 3:
+                        trigrams = dict.fromkeys(
+                            normalized_name[index : index + 3]
+                            for index in range(len(normalized_name) - 2)
+                        )
+                        candidate_query["extra_query_parts"] = [
+                            f"{controller.db_table}.item_id IN (SELECT rowid FROM "
+                            f"{controller.db_table}_fts WHERE {controller.db_table}_fts MATCH "
+                            ":fuzzy_search)"
+                        ]
+                        candidate_query["extra_query_params"] = {
+                            "fuzzy_search": " OR ".join(f'"{gram}"' for gram in trigrams)
+                        }
+                    else:
+                        candidate_query["search"] = normalized_query
+                    number_candidates = await controller.get_library_items_by_query(
+                        **candidate_query,
+                    )
+                    number_matches = await asyncio.to_thread(
+                        _fuzzy_search_items,
+                        search_query,
+                        number_candidates,
+                        limit,
+                        normalize_numbers=True,
+                    )
+                    matched_items = await _append_search_matches(
+                        controller, matched_items, number_matches, limit
+                    )
 
-        if media_types is None or MediaType.ARTIST in media_types:
-            result.artists = await self.mass.music.artists.get_library_items_by_query(
-                search=search_query,
-                provider_filter=[self.instance_id],
-                limit=limit,
-            )
-        if media_types is None or MediaType.PLAYLIST in media_types:
-            result.playlists = await self.mass.music.playlists.get_library_items_by_query(
-                search=search_query,
-                provider_filter=[self.instance_id],
-                limit=limit,
-            )
-        if media_types is None or MediaType.AUDIOBOOK in media_types:
-            result.audiobooks = await self.mass.music.audiobooks.get_library_items_by_query(
-                search=search_query,
-                provider_filter=[self.instance_id],
-                limit=limit,
-            )
-        if media_types is None or MediaType.PODCAST in media_types:
-            result.podcasts = await self.mass.music.podcasts.get_library_items_by_query(
-                search=search_query,
-                provider_filter=[self.instance_id],
-                limit=limit,
-            )
+            search_name = create_safe_string(search_query, True, True)
+            if len(search_name) >= 3:
+                trigrams = dict.fromkeys(
+                    search_name[index : index + 3] for index in range(len(search_name) - 2)
+                )
+                fuzzy_items = await controller.get_library_items_by_query(
+                    provider_filter=[self.instance_id],
+                    extra_query_parts=[
+                        f"{controller.db_table}.item_id IN (SELECT rowid FROM "
+                        f"{controller.db_table}_fts WHERE {controller.db_table}_fts MATCH "
+                        ":fuzzy_search)"
+                    ],
+                    extra_query_params={
+                        "fuzzy_search": " OR ".join(f'"{gram}"' for gram in trigrams)
+                    },
+                    limit=max(limit * 100, 1000),
+                    summary=True,
+                )
+                fuzzy_matches = await asyncio.to_thread(
+                    _fuzzy_search_items, search_query, fuzzy_items, limit
+                )
+                matched_items = await _append_search_matches(
+                    controller, matched_items, fuzzy_matches, limit
+                )
+
+            setattr(result, result_field, matched_items)
         return result
 
     async def browse(self, path: str) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
