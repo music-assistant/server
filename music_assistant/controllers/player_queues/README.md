@@ -767,7 +767,7 @@ the global value.
 
 | Key | Scope | Default | Read by |
 | --- | --- | --- | --- |
-| `default_enqueue_option_<media type>` (artist, album, track, genre, playlist; hidden: collection, audiobook, podcast, podcast episode, sound effect, folder) | global | *play* for a track, *replace* for the others | `queue_loader.py`, for a play request that names no option |
+| `default_enqueue_option_<media type>` (artist, album, track, genre, playlist; hidden: collection, audiobook, podcast, podcast episode, sound effect, folder) | global | *auto* for a track (*play* while the queue plays or is paused, *replace* otherwise), *replace* for the others | `queue_loader.py`, for a play request that names no option |
 | `default_enqueue_option_live_sources` | global | *replace* | `queue_loader.py`, for a radio station |
 | `default_enqueue_select_artist` | global | `prefer_library` | `media_resolver.py` |
 | `default_enqueue_order_artist` | global | `shuffled_tracks` | `media_resolver.py` |
