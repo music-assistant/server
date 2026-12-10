@@ -49,6 +49,7 @@ if TYPE_CHECKING:
 # the trigram tokenizer of the FTS5 search index cannot match
 # search terms shorter than 3 characters
 MIN_FTS_TERM_LENGTH: Final[int] = 3
+MAX_FUZZY_SEARCH_CANDIDATES: Final[int] = 500
 
 _GENRE_LOOKUP_TABLE: Final[str] = "temp.genre_lookup"
 # the TEMP table is shared by everything on the library connection, so one user at a time
@@ -186,8 +187,7 @@ def fuzzy_search_clause(
             continue
         trigrams = list(
             dict.fromkeys(
-                normalized_term[index : index + 3]
-                for index in range(len(normalized_term) - 2)
+                normalized_term[index : index + 3] for index in range(len(normalized_term) - 2)
             )
         )
         param_prefix = f"fuzzy_{term_index}"
@@ -199,11 +199,14 @@ def fuzzy_search_clause(
             f"(instr({db_table}_fts.search_name, :{param_prefix}_gram_{index}) > 0)"
             for index in range(len(trigrams))
         ]
+        overlap_score = " + ".join(overlap_terms)
         minimum_overlap = max(1, (len(trigrams) + 2) // 3)
         clauses.append(
             f"{db_table}.item_id IN (SELECT rowid FROM {db_table}_fts "
             f"WHERE {db_table}_fts MATCH :{param_prefix}_fts "
-            f"AND ({' + '.join(overlap_terms)}) >= {minimum_overlap})"
+            f"AND ({overlap_score}) >= {minimum_overlap} "
+            f"ORDER BY ({overlap_score}) DESC, rowid "
+            f"LIMIT {MAX_FUZZY_SEARCH_CANDIDATES})"
         )
     return f"({' OR '.join(clauses)})" if clauses else None
 

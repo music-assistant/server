@@ -1,8 +1,8 @@
-
 """Tests for shared fuzzy library search."""
 
 from __future__ import annotations
 
+import sqlite3
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -10,6 +10,7 @@ from music_assistant_models.enums import MediaType
 from music_assistant_models.media_items import Artist, Track
 
 from music_assistant.controllers.music.helpers import (
+    MAX_FUZZY_SEARCH_CANDIDATES,
     fuzzy_search_clause,
     fuzzy_search_items,
     number_search_variants,
@@ -18,16 +19,45 @@ from music_assistant.controllers.music.media.artists import ArtistsController
 from music_assistant.controllers.music.media.tracks import TracksController
 
 
-def test_fuzzy_search_clause_filters_candidates_by_trigram_overlap() -> None:
-    """Candidate lookup applies overlap filtering instead of a fixed result cap."""
+def test_fuzzy_search_clause_ranks_and_caps_candidates_by_trigram_overlap() -> None:
+    """Candidate lookup prioritizes overlapping rows and applies a fixed upper bound."""
     params: dict[str, object] = {}
     clause = fuzzy_search_clause("artists", ["Nirvna"], params)
     assert clause is not None
     assert "artists_fts MATCH :fuzzy_0_fts" in clause
     assert "+" in clause
     assert ">= 2" in clause
-    assert "LIMIT" not in clause.upper()
+    assert "ORDER BY" in clause
+    assert "DESC, rowid" in clause
+    assert f"LIMIT {MAX_FUZZY_SEARCH_CANDIDATES}" in clause
     assert params["fuzzy_0_fts"] == '"nir" OR "irv" OR "rvn" OR "vna"'
+
+
+def test_fuzzy_search_clause_caps_candidates_in_fts_query() -> None:
+    """The FTS query returns no more candidates than its configured bound."""
+    params: dict[str, object] = {}
+    clause = fuzzy_search_clause("artists", ["Nirvna"], params)
+    assert clause is not None
+    with sqlite3.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE artists (item_id INTEGER)")
+        connection.execute(
+            "CREATE VIRTUAL TABLE artists_fts USING fts5(search_name, tokenize='trigram')"
+        )
+        candidates = [
+            (item_id, "nirvna artist") for item_id in range(MAX_FUZZY_SEARCH_CANDIDATES + 1)
+        ]
+        connection.executemany(
+            "INSERT INTO artists (item_id) VALUES (?)", [(item_id,) for item_id, _ in candidates]
+        )
+        connection.executemany(
+            "INSERT INTO artists_fts (rowid, search_name) VALUES (?, ?)", candidates
+        )
+
+        rows = connection.execute(
+            f"SELECT artists.item_id FROM artists WHERE {clause}", params
+        ).fetchall()
+
+    assert len(rows) == MAX_FUZZY_SEARCH_CANDIDATES
 
 
 def test_fuzzy_search_supports_typos_and_number_forms() -> None:
