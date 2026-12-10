@@ -195,12 +195,13 @@ class QueueStreamRequests:
             if item_id in self._requested_item_ids(queue_id, session_id):
                 # still, or again, streamed: it keeps its source and stays recorded
                 continue
-            if not needs_slot:
+            if not needs_slot and _still_fills(self.mass.player_queues.get_item(queue_id, item_id)):
                 # stays recorded, so a later request that needs a slot still finds it
                 self._ended_item_ids(queue_id, session_id).add(item_id)
                 continue
             self._ended_item_ids(queue_id, session_id).discard(item_id)
-            await self.mass.player_queues.release_failed_item_source(queue_id, item_id)
+            if needs_slot:
+                await self.mass.player_queues.release_failed_item_source(queue_id, item_id)
 
     def mark_served_to_end(self, queue_id: str, session_id: str, queue_item_id: str) -> None:
         """
@@ -530,6 +531,13 @@ def _opens_new_source(queue_item: QueueItem | None) -> bool:
     # the position a request reads from is not known yet: only a buffer that still holds the
     # item from its start serves any position the request may ask for
     return own_buffer is None or not own_buffer.is_playable or not own_buffer.is_valid(0)
+
+
+def _still_fills(queue_item: QueueItem | None) -> bool:
+    """Return whether the source of a queue item still fills its buffer."""
+    streamdetails = queue_item.streamdetails if queue_item is not None else None
+    own_buffer = streamdetails.buffer if streamdetails is not None else None
+    return own_buffer is not None and own_buffer.is_buffering
 
 
 def _request_queue_item_id(request: web.Request) -> str:
