@@ -213,7 +213,7 @@ def fuzzy_search_clause(
 
 def fuzzy_search_items(
     search_query: str,
-    items: list[MediaItemType],
+    items: Sequence[MediaItemType],
     limit: int,
     *,
     normalize_numbers: bool = False,
@@ -289,7 +289,7 @@ def number_search_variants(value: str) -> list[str]:
             if colloquial and 100 < number < 1000 and number % 100:
                 hundreds, remainder = divmod(number, 100)
                 return f"{num2words(hundreds, lang='en')} {num2words(remainder, lang='en')}"
-            return num2words(number, lang="en")
+            return str(num2words(number, lang="en"))
 
         return re.sub(r"\d+", replace_number, value)
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock
 
 from music_assistant_models.enums import MediaType
@@ -25,7 +25,7 @@ async def test_local_provider_search_passes_provider_filter_to_shared_search(
         for name in ("tracks", "albums", "artists", "playlists", "audiobooks", "podcasts")
     }
     provider = make_provider(mass_minimal, tmp_path)
-    provider.mass = SimpleNamespace(music=SimpleNamespace(**controllers))
+    cast("Any", provider).mass = SimpleNamespace(music=SimpleNamespace(**controllers))
 
     await provider.search("21 pilots", [MediaType.TRACK], limit=5)
 

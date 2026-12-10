@@ -6,7 +6,7 @@ import asyncio
 import logging
 import random
 from abc import ABCMeta, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -942,7 +942,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             collapse_collections=False,
         )
         if limit <= 0 or len(exact_items) >= limit:
-            return cast("list[ItemCls]", exact_items)
+            return exact_items
 
         normalize_numbers = self.media_type in (MediaType.ARTIST, MediaType.ALBUM)
         candidate_terms = [search_query]
@@ -951,7 +951,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         query_params: dict[str, Any] = {}
         fuzzy_clause = fuzzy_search_clause(self.db_table, candidate_terms, query_params)
         if fuzzy_clause is None:
-            return cast("list[ItemCls]", exact_items)
+            return exact_items
 
         candidates = await self.get_library_items_by_query(
             limit=0,
@@ -962,7 +962,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             summary=True,
         )
         exact_ids = {item.item_id for item in exact_items}
-        fuzzy_candidates = [item for item in candidates if item.item_id not in exact_ids]
+        fuzzy_candidates: Sequence[MediaItemType] = [
+            item for item in candidates if item.item_id not in exact_ids
+        ]
         fuzzy_matches = await asyncio.to_thread(
             fuzzy_search_items,
             search_query,
@@ -971,7 +973,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             normalize_numbers=normalize_numbers and not exact_items,
         )
         if not fuzzy_matches:
-            return cast("list[ItemCls]", exact_items)
+            return exact_items
         return [
             *exact_items,
             *await asyncio.gather(*(self.get_library_item(item.item_id) for item in fuzzy_matches)),
