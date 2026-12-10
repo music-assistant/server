@@ -27,7 +27,7 @@ from music_assistant.constants import UNKNOWN_ARTIST, VARIOUS_ARTISTS_MBID, VARI
 from music_assistant.controllers.metadata.constants import CONF_ENABLE_ONLINE_METADATA
 from music_assistant.helpers.json import json_dumps
 from music_assistant.helpers.throttle_retry import RequestPriority, request_priority
-from music_assistant.helpers.util import has_disc_marker
+from music_assistant.helpers.util import has_numbered_disc
 from music_assistant.providers.musicbrainz.provider import TrackToMatch
 
 from .constants import (
@@ -297,7 +297,7 @@ def release_question(folder: str, tracks: Mapping[str, TrackSummary]) -> Release
     folder_name = Path(folder).name
     if (
         not folder
-        or has_disc_marker(folder_name)
+        or has_numbered_disc(folder_name)
         or len(tracks) < 2
         or any(track.album for track in tracks.values())
     ):
@@ -331,7 +331,7 @@ def album_question(
         `folder_albums`), filled from its name.
     :param tag_gaps: The files whose tags lack a title, artist or track number.
     """
-    if not folder or has_disc_marker(Path(folder).name) or len(album_tracks) < 2:
+    if not folder or has_numbered_disc(Path(folder).name) or len(album_tracks) < 2:
         return None
     # files that take the album from their folder never count for its album artist
     tagged = {path: track for path, track in album_tracks.items() if track.album}
