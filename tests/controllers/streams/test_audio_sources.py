@@ -574,7 +574,7 @@ def _attach_airplay(mass: MagicMock, player: Player) -> MockProtocol:
 
 def _start_session(mass: MagicMock, session: MagicMock) -> None:
     """Make the live source session the one that plays on its player."""
-    mass.players.get_audio_source_session = MagicMock(side_effect={session.player_id: session}.get)
+    mass.players.audio_sources.get = MagicMock(side_effect={session.player_id: session}.get)
 
 
 class TestAudioSourceElapsedTimeOverride:
@@ -1153,7 +1153,7 @@ class TestAudioSourceStreamClose:
             streams.audio.get_audio_source_stream = lambda **_kwargs: _source_pcm()
         else:
             streams.audio, streamdetails = live_source
-        streams.mass.players.get_audio_source_session.return_value = session
+        streams.mass.players.audio_sources.get.return_value = session
         streams._count_as_output_stream = lambda chunks: chunks
         streams._live_sources._close_audio_source = AsyncMock(
             side_effect=lambda *_args, **_kwargs: events.append("released")

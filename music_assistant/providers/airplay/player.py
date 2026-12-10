@@ -32,6 +32,7 @@ from music_assistant.constants import (
     ATTR_VOLUME_TARGET,
     CONF_PASSWORD,
     CONF_SYNC_ADJUST,
+    OUTPUT_PROTOCOL_NATIVE,
     PlaybackMethod,
 )
 from music_assistant.controllers.streams.audio import overlay_active
@@ -1094,7 +1095,7 @@ class AirPlayPlayer(PlayerProtocol):
                     for endpoint in child_player_to_add.endpoints:
                         if endpoint not in stream_session.sync_clients:
                             await stream_session.add_client(endpoint)
-                elif active_output not in (None, "native", self.protocol_id):
+                elif active_output not in (None, OUTPUT_PROTOCOL_NATIVE, self.protocol_id):
                     # Members can only be attached to this player's own stream session, which
                     # does not exist while it renders through one of its output protocols.
                     self.logger.warning(

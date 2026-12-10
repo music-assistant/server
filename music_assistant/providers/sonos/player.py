@@ -63,6 +63,7 @@ from music_assistant_models.player import PlayerMedia, PlayerOptionValueType
 from music_assistant.constants import (
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
     MASS_LOGO_ONLINE,
+    OUTPUT_PROTOCOL_NATIVE,
     VERBOSE_LOG_LEVEL,
     PlaybackMethod,
     PlaybackQuality,
@@ -2653,7 +2654,7 @@ class SonosPlayer(PlayerProtocol):
         :param player_id: The player the source is selected on.
         :param playback_session_id: The playback session of the selection our load played.
         """
-        session = self.mass.players.get_audio_source_session(player_id)
+        session = self.mass.players.audio_sources.get(player_id)
         if session is None or session.playback_session_id != playback_session_id:
             # given up already, or selected again since our load
             return
@@ -2912,7 +2913,7 @@ class SonosPlayer(PlayerProtocol):
         if media.media_type == MediaType.FLOW_STREAM:
             group_protocol = self._universal_group_protocol(media)
             return group_protocol is not None and group_protocol.plays_shared_stream(media)
-        session = self.mass.players.get_audio_source_session(media.source_id)
+        session = self.mass.players.audio_sources.get(media.source_id)
         return (
             session is not None
             and session.playback_session_id == media.queue_session_id
@@ -3092,7 +3093,7 @@ class SonosPlayer(PlayerProtocol):
         if (output := self.player.get_linked_protocol(output_id)) is None:
             return None
         airplay_id = output_id if output.protocol_domain == "airplay" else output.derived_from
-        if not airplay_id or airplay_id == "native":
+        if not airplay_id or airplay_id == OUTPUT_PROTOCOL_NATIVE:
             return None
         airplay = self.mass.players.get_protocol(airplay_id)
         return airplay if airplay is not None and airplay.provider.domain == "airplay" else None

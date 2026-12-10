@@ -20,7 +20,11 @@ from music_assistant_models.errors import (
     UnsupportedFeaturedException,
 )
 
-from music_assistant.constants import CONF_PLAYERS, CONF_PREFERRED_OUTPUT_PROTOCOL
+from music_assistant.constants import (
+    CONF_PLAYERS,
+    CONF_PREFERRED_OUTPUT_PROTOCOL,
+    OUTPUT_PROTOCOL_NATIVE,
+)
 from music_assistant.controllers.players.grouping_plan import (
     Detach,
     Failure,
@@ -588,7 +592,7 @@ def _output_view(player: Player, output: OutputProtocol) -> OutputView:
     :param player: The player.
     :param output: One of its outputs.
     """
-    if output.output_protocol_id == "native":
+    if output.output_protocol_id == OUTPUT_PROTOCOL_NATIVE:
         protocol_id = own.protocol_id if (own := player.own_protocol) is not None else None
     else:
         protocol_id = (
