@@ -8,7 +8,6 @@ import random
 import sqlite3
 import threading
 from collections import OrderedDict
-from contextlib import asynccontextmanager
 from copy import copy
 from dataclasses import dataclass, replace
 from time import time
@@ -89,8 +88,6 @@ from .images import ImageProxyMixin
 from .radio import RadioArtworkMixin
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
-
     from music_assistant_models.config_entries import CoreConfig
     from music_assistant_models.event import MassEvent
     from music_assistant_models.media_items import Audiobook, MediaItemType, Playlist, Podcast
@@ -154,9 +151,6 @@ class MetaDataController(
         self._corrupt_metadata_rows: dict[str, list[dict[str, str | int]]] = {}
         # what the last MusicBrainz link run did, for diagnostics
         self._musicbrainz_link_summary: dict[str, SerializableType] | None = None
-        # albums whose MusicBrainz lookup is running, and those of them a track joined meanwhile
-        self._albums_in_musicbrainz_lookup: set[int] = set()
-        self._albums_joined_during_lookup: set[int] = set()
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return all Config Entries for this core module (if any)."""
@@ -462,29 +456,11 @@ class MetaDataController(
                     int(item.item_id), merge_mbid
                 )
         elif isinstance(item, Album):
-            async with self._album_musicbrainz_lookup(item):
-                await self._link_album_to_musicbrainz(item)
-                await self.mass.music.albums.update_item_in_library(item.item_id, item)
+            await self._link_album_to_musicbrainz(item)
+            await self.mass.music.albums.update_item_in_library(item.item_id, item)
         else:
             await self._link_track_to_musicbrainz(item)
             await self.mass.music.tracks.update_item_in_library(item.item_id, item)
-
-    async def mark_album_for_musicbrainz_link(self, album_id: int) -> None:
-        """
-        Make an album identified on MusicBrainz due for the MusicBrainz link run again.
-
-        Call it when a track joins the album, so the run lines that track up with the
-        album's release too. An album whose lookup is running is left due once that lookup
-        stores it identified. An album not identified or not looked up yet is left alone, as
-        its own lookup lines up all of its tracks.
-
-        :param album_id: The library id of the album.
-        """
-        if album_id in self._albums_in_musicbrainz_lookup:
-            # the running lookup may have read the album's tracks before this one joined
-            self._albums_joined_during_lookup.add(album_id)
-            return
-        await self._forget_album_musicbrainz_lookup(album_id)
 
     @api_command(
         "metadata/get_track_lyrics", required_scope=Scope.LIBRARY_READ, allow_impersonation=True
@@ -1096,39 +1072,6 @@ class MetaDataController(
             )
             report_current_task_failure(message)
             self.logger.warning(message)
-
-    @asynccontextmanager
-    async def _album_musicbrainz_lookup(self, album: Album) -> AsyncIterator[None]:
-        """
-        Wrap an album's MusicBrainz lookup, from reading its tracks until the album is stored.
-
-        An album a track joined meanwhile is left due for the MusicBrainz link run.
-
-        :param album: The library album.
-        """
-        album_id = int(album.item_id)
-        self._albums_in_musicbrainz_lookup.add(album_id)
-        try:
-            yield
-            if album_id in self._albums_joined_during_lookup:
-                await self._forget_album_musicbrainz_lookup(album_id)
-        finally:
-            self._albums_in_musicbrainz_lookup.discard(album_id)
-            self._albums_joined_during_lookup.discard(album_id)
-
-    async def _forget_album_musicbrainz_lookup(self, album_id: int) -> None:
-        """Make a looked up library album identified on MusicBrainz due for the link run again."""
-        marker = _musicbrainz_lookup_marker(DB_TABLE_ALBUMS)
-        identified = _has_musicbrainz_id(
-            f"{DB_TABLE_ALBUMS}.item_id", MediaType.ALBUM, ExternalID.MB_ALBUM
-        )
-        await self.mass.music.database.execute_write(
-            f"UPDATE {DB_TABLE_ALBUMS} "
-            "SET metadata = json_remove(metadata, '$.last_musicbrainz_lookup') "
-            f"WHERE item_id = :album_id AND {_valid_metadata_guard(DB_TABLE_ALBUMS)} "
-            f"AND {marker} NOTNULL AND {identified}",
-            {"album_id": album_id},
-        )
 
     @staticmethod
     def _select_track_lyrics(

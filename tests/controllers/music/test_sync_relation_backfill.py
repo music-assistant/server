@@ -51,7 +51,6 @@ def strict_sync_failures(monkeypatch: pytest.MonkeyPatch) -> None:
 async def music(mass_minimal: MusicAssistant) -> AsyncGenerator[MusicController]:
     """Return a music controller with initialized database on the minimal mass instance."""
     mass_minimal.metadata = MagicMock()
-    mass_minimal.metadata.mark_album_for_musicbrainz_link = AsyncMock()
     mass_minimal.metadata.invalidate_image_cache = AsyncMock()
     controller = MusicController(mass_minimal)
     mass_minimal.music = controller
