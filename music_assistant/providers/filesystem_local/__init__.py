@@ -1910,45 +1910,41 @@ class LocalFileSystemProvider(MusicProvider):
 
     async def _resolve_artist_representative_track(self, artist: Artist) -> str | None:
         """
-        Return one of this artist's own track paths, to register a metadata-file baseline.
+        Return the path of one available file of this artist, to register its metadata files.
 
-        Needed for a manual "Refresh item", which doesn't go through `_parse_track`/
-        `_parse_album` and would otherwise leave a freshly read artist.nfo/image
-        unregistered. Falls back to an album-only artist's own albums (e.g. credited only
-        as ALBUMARTIST, never as a track artist) - a bounded, first-success lookup; not
-        optimized further since this only runs for a one-off manual refresh.
+        Prefers a track the artist is credited on, else a track of an album of this provider the
+        artist is the album artist of. None when this provider has no such file.
 
-        :param artist: The library artist whose own tracks are searched.
+        :param artist: The library artist to find a file for.
         """
-        for track in await self.mass.music.artists.get_library_artist_tracks(
-            artist.item_id, provider_filter=self.instance_id
-        ):
-            if path := self._track_representative_path(track):
-                return path
-        for album in await self.mass.music.artists.get_library_artist_albums(
-            artist.item_id, provider_filter=self.instance_id
-        ):
-            for track in await self.mass.music.albums.get_library_album_tracks(
-                album.item_id, provider_filter=[self.instance_id]
-            ):
-                if path := self._track_representative_path(track):
-                    return path
-        return None
-
-    def _track_representative_path(self, track: Track) -> str | None:
-        """Return this instance's own resolvable path (or CUE sheet path) for one track."""
-        for prov_mapping in track.provider_mappings:
-            if prov_mapping.provider_instance != self.instance_id or not prov_mapping.available:
-                # an unavailable mapping is a stale library row, not a resolvable path: using
-                # it anyway could point the caller's next `_scandir`/`exists` at an already
-                # removed folder instead of trying another candidate track
-                continue
-            # a CUE-derived track's mapping is a synthetic "<cue path>::<track>" id, not
-            # itself a resolvable path; its CUE sheet is, and reprocessing that sheet
-            # already refreshes every track (and this artist) it describes
-            if parsed := parse_cue_track_id(prov_mapping.item_id):
-                return parsed[0]
-            return prov_mapping.item_id
+        assert self.mass.music.database
+        own_tracks = f"SELECT track_id FROM {DB_TABLE_TRACK_ARTISTS} WHERE artist_id = :artist_id"
+        own_albums = (
+            f"SELECT album_id FROM {DB_TABLE_ALBUM_ARTISTS} WHERE artist_id = :artist_id "
+            f"AND album_id IN (SELECT item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+            "WHERE media_type = 'album' AND provider_instance = :instance_id AND in_library = 1)"
+        )
+        album_tracks = (
+            f"SELECT track_id FROM {DB_TABLE_ALBUM_TRACKS} WHERE album_id IN ({own_albums})"
+        )
+        for track_ids in (own_tracks, album_tracks):
+            # an unavailable mapping is a stale library row, not a resolvable path: using it
+            # could point the caller's next `_scandir`/`exists` at an already removed folder
+            query = (
+                f"SELECT provider_item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+                "WHERE media_type = 'track' AND provider_instance = :instance_id "
+                f"AND in_library = 1 AND available = 1 AND item_id IN ({track_ids})"
+            )
+            rows = await self.mass.music.database.get_rows_from_query(
+                query, {"instance_id": self.instance_id, "artist_id": int(artist.item_id)}, limit=1
+            )
+            if rows:
+                # a CUE-derived track's mapping is a synthetic "<cue path>::<track>" id, not
+                # itself a resolvable path; its CUE sheet is, and reprocessing that sheet
+                # already refreshes every track (and this artist) it describes
+                item_id = str(rows[0]["provider_item_id"])
+                parsed = parse_cue_track_id(item_id)
+                return parsed[0] if parsed else item_id
         return None
 
     async def _find_artist_by_folder_name(self, folder_name: str) -> Artist | None:
