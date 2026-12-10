@@ -861,6 +861,34 @@ async def test_a_segment_that_waits_long_for_its_audio_is_logged(
     ]
 
 
+async def test_a_segment_of_a_read_out_source_that_is_slow_to_encode_is_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """With the source read out, the next segment is made before its hold, and the log tells."""
+    _, fragment = await encode_silence(FLAC_16)
+    _pace_on_the_loop_clock(monkeypatch)
+
+    async def _stalls_after_the_first(
+        _index: int, _wanted: Callable[[], bool]
+    ) -> AsyncGenerator[bytes]:
+        yield fragment
+        # the encode stands still before its second fragment
+        await asyncio.sleep(6)
+        for _ in range(20):
+            yield fragment
+
+    with caplog.at_level(logging.DEBUG, logger=_LOGGER.name), virtual_loop_clock():
+        hls = _hls(30)
+        assert await hls.segment(0, _stalls_after_the_first, always_connected) is not None
+        assert await hls.segment(1, _stalls_after_the_first, always_connected) is not None
+        await _close(hls)
+
+    assert [r.getMessage() for r in caplog.records if r.name == _LOGGER.name] == [
+        f"Segment 1 of {hls.segment_count} of Long Run waited 6.0 seconds for its audio "
+        f"({len(fragment)} bytes)"
+    ]
+
+
 @pytest.mark.parametrize(
     ("played", "took"), [(20, 2), (17, 4)], ids=["a repeat", "a seek back to the start"]
 )

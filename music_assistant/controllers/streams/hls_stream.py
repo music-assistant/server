@@ -454,19 +454,8 @@ class HlsStream:
                 return None
             if (kept := self._kept.get(index)) is not None:
                 return kept
-            made_from = loop.time()
             async with self._lock:
-                segment = await self._make_segment(index, open_encode, connected, starts_play)
-            if segment is not None and (waited := loop.time() - made_from) >= _SLOW_SEGMENT_SECONDS:
-                self._logger.debug(
-                    "Segment %s of %s of %s waited %.1f seconds for its audio (%s bytes)",
-                    index,
-                    self.segment_count,
-                    self._name,
-                    waited,
-                    len(segment),
-                )
-            return segment
+                return await self._make_segment(index, open_encode, connected, starts_play)
         finally:
             self._requests -= 1
             if not self._requests and self._run is not None and not self._closed:
@@ -507,6 +496,8 @@ class HlsStream:
             return await self._end_segment(index)
         if self._closed or not connected():
             return None
+        loop = asyncio.get_running_loop()
+        started = loop.time()
         until = index
         run = self._run
         if run is None or not run.next_segment <= index < run.next_segment + self._run_reach:
@@ -533,6 +524,15 @@ class HlsStream:
             if run.next_segment <= index or not isinstance(err, Exception):
                 raise
         if (kept := self._kept.get(index)) is not None:
+            if (waited := loop.time() - started) >= _SLOW_SEGMENT_SECONDS:
+                self._logger.debug(
+                    "Segment %s of %s of %s waited %.1f seconds for its audio (%s bytes)",
+                    index,
+                    self.segment_count,
+                    self._name,
+                    waited,
+                    len(kept),
+                )
             return kept
         # the encode ended before the segment
         await self._end_run()
