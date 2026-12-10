@@ -587,8 +587,12 @@ async def test_a_folder_with_an_album_tag_is_no_candidate(
     mass: MusicAssistant, library: Library, release_by_tracks: AsyncMock
 ) -> None:
     """A folder where one file has an album tag is left to that tag."""
-    _add_jazz(library, artist="Queen")
-    library.change("Queen/Jazz/Mustapha.mp3", title="Mustapha", artist="Queen", album="Jazz")
+    # with all their other tags, so the album leaves no gap to ask MusicBrainz about either
+    for number, title in enumerate(JAZZ_TITLES, start=1):
+        library.add(f"Queen/Jazz/{title}.mp3", title=title, artist="Queen", track=str(number))
+    library.change(
+        "Queen/Jazz/Mustapha.mp3", title="Mustapha", artist="Queen", track="1", album="Jazz"
+    )
     provider = await _load_provider(mass, library)
 
     await _sync(provider, library)
