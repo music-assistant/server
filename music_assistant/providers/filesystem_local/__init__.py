@@ -318,6 +318,9 @@ class LocalFileSystemProvider(MusicProvider):
         # artist folders whose registered artist.nfo changed, refreshed once a sync's
         # tracks are processed
         self._changed_artist_paths: set[str] = set()
+        # albums as parsed from a sync's changed files, written to the library once its
+        # tracks are processed
+        self._changed_albums: dict[str, Album] = {}
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider."""
@@ -726,6 +729,7 @@ class LocalFileSystemProvider(MusicProvider):
         self._sync_nfo_index_ready = False
         self._missing_album_artist_warned = set()
         self._changed_artist_paths = set()
+        self._changed_albums = {}
         try:
             await self._enumerate_files_for_sync(
                 file_checksums=file_checksums,
@@ -868,6 +872,7 @@ class LocalFileSystemProvider(MusicProvider):
                             await tm.create_task_with_limit(_process(item, item.checksum))
                 if self.media_content_type == "music":
                     await self._album_tracks.store_albums_to_ask()
+            await self._refresh_changed_albums()
             await self._refresh_changed_artists()
         finally:
             self._album_tracks.end_sync()
@@ -2072,6 +2077,26 @@ class LocalFileSystemProvider(MusicProvider):
                 prev_checksum = file_checksums.get(track_path)
             items_to_process.append((track_item, prev_checksum))
 
+    async def _refresh_changed_albums(self) -> None:
+        """Overwrite each library album of a changed file with the album as parsed from it."""
+        for album_id, album in sorted(self._changed_albums.items()):
+            db_album = await self.mass.music.albums.get_library_item_by_prov_id(
+                album_id, self.instance_id
+            )
+            if not db_album:
+                continue
+            # one library album can be linked to several folders of this source
+            # and the overwrite below would drop all but this one
+            album.provider_mappings.update(
+                mapping
+                for mapping in db_album.provider_mappings
+                if mapping.provider_instance == self.instance_id
+                and mapping not in album.provider_mappings
+            )
+            await self.mass.music.albums.update_item_in_library(
+                db_album.item_id, album, overwrite=True
+            )
+
     async def _refresh_changed_artists(self) -> None:
         """Overwrite each library artist whose artist.nfo changed with its reparsed details."""
         for artist_path in sorted(self._changed_artist_paths):
@@ -2888,8 +2913,8 @@ class LocalFileSystemProvider(MusicProvider):
         if not changed:
             await self.mass.music.tracks.add_item_to_library(track, overwrite_existing=False)
             return
-        # replacing a track rewrites the mappings of its album, which briefly hides the album
-        # another track of it checks to know which album to keep
+        if isinstance(track.album, Album) and track.album.provider == self.instance_id:
+            self._changed_albums[track.album.item_id] = track.album
         async with self._changed_tracks_lock:
             prior = await self.mass.music.tracks.get_library_item_by_prov_id(
                 track.item_id, self.instance_id

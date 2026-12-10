@@ -2164,15 +2164,14 @@ class TracksController(MediaControllerBase[Track]):
         ):
             db_album = existing
 
-        if not db_album or overwrite:
+        # an album is shared by all its tracks, so a track update links to it or adds it,
+        # but never writes over an album already in the library
+        if not db_album:
             # ensure we have an actual album object
             if isinstance(album, ItemMapping):
                 db_album = await self.mass.music.albums.add_item_mapping_as_album_to_library(album)
             else:
-                db_album = await self.mass.music.albums.add_item_to_library(
-                    album,
-                    overwrite_existing=overwrite,
-                )
+                db_album = await self.mass.music.albums.add_item_to_library(album)
         if not overwrite and not disc_subtitle:
             if existing_relation := await self.mass.music.database.get_row(
                 DB_TABLE_ALBUM_TRACKS, {"track_id": db_id, "album_id": int(db_album.item_id)}
