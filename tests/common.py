@@ -378,7 +378,7 @@ def use_player_registry(mass: MagicMock | MusicAssistant) -> MagicMock:
         "may_use_audio_source",
     ):
         setattr(players, lookup, MethodType(getattr(PlayerController, lookup), players))
-    players.get_audio_source_session = MagicMock(return_value=None)
+    players.audio_sources.get = MagicMock(return_value=None)
     players.is_live_audio_source = MagicMock(return_value=False)
     players.get_player_control = MagicMock(return_value=None)
     players.player_controls = MagicMock(return_value=[])

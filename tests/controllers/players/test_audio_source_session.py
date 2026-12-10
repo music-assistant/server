@@ -2,7 +2,7 @@
 Tests for the per-player AudioSource session record.
 
 The session holds what an external source is, who owns it and what it reports,
-without any of it living in a queue item. These tests drive the mixin directly.
+without any of it living in a queue item. These tests drive the sessions and the mixin directly.
 """
 
 from collections import defaultdict
@@ -15,10 +15,11 @@ from music_assistant_models.media_items.provider_mapping import ProviderMapping
 from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
 from music_assistant.controllers.players import PlayerController
-from music_assistant.controllers.players.audio_sources import (
+from music_assistant.controllers.players.audio_source_sessions import (
     AudioSourceSession,
-    PlayerAudioSourcesMixin,
+    AudioSourceSessions,
 )
+from music_assistant.controllers.players.audio_sources import PlayerAudioSourcesMixin
 from music_assistant.controllers.players.state_updates import PLAYER_UPDATE_DEBOUNCE
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.plugin import PluginProvider
@@ -49,9 +50,11 @@ class _Controller(PlayerAudioSourcesMixin):
     """Minimal stand-in for the parts of PlayerController the mixin relies on."""
 
     def __init__(self, provider: object | None) -> None:
-        self._source_sessions: dict[str, AudioSourceSession] = {}
         self.mass = MagicMock()
         self.mass.get_provider.return_value = provider
+        # the sessions reach this stand-in as the players controller
+        self.mass.players = self
+        self.audio_sources = AudioSourceSessions(self.mass)
         # kept under its own name so assertions can read the mock's call record
         self.log_mock = MagicMock()
         self.logger = self.log_mock
@@ -93,7 +96,7 @@ def _plugin_provider(*, with_feature: bool = True) -> MagicMock:
 def test_no_session_by_default() -> None:
     """A player with nothing playing on it has no session and no source."""
     ctrl = _Controller(_plugin_provider())
-    assert ctrl.get_audio_source_session(PLAYER_ID) is None
+    assert ctrl.audio_sources.get(PLAYER_ID) is None
     assert ctrl.get_player_audio_source(PLAYER_ID) is None
 
 
@@ -102,7 +105,7 @@ def test_started_session_resolves_source_and_provider() -> None:
     provider = _plugin_provider()
     ctrl = _Controller(provider)
     source = _audio_source()
-    session = ctrl._start_audio_source_session(PLAYER_ID, source, PROVIDER_INSTANCE)
+    session = ctrl.audio_sources.start(PLAYER_ID, source, PROVIDER_INSTANCE)
 
     assert session.player_id == PLAYER_ID
     assert session.source_id == SOURCE_ID
@@ -111,17 +114,17 @@ def test_started_session_resolves_source_and_provider() -> None:
     assert session.stream_session_id is None
     assert session.started_at > 0
 
-    assert ctrl.get_audio_source_session(PLAYER_ID) is session
+    assert ctrl.audio_sources.get(PLAYER_ID) is session
     assert ctrl.get_player_audio_source(PLAYER_ID) == (source, provider)
 
 
 def test_starting_a_second_session_replaces_the_first() -> None:
     """A player outputs one source at a time, so a new session replaces the old."""
     ctrl = _Controller(_plugin_provider())
-    first = ctrl._start_audio_source_session(PLAYER_ID, _audio_source("first"), PROVIDER_INSTANCE)
-    second = ctrl._start_audio_source_session(PLAYER_ID, _audio_source("second"), PROVIDER_INSTANCE)
+    first = ctrl.audio_sources.start(PLAYER_ID, _audio_source("first"), PROVIDER_INSTANCE)
+    second = ctrl.audio_sources.start(PLAYER_ID, _audio_source("second"), PROVIDER_INSTANCE)
 
-    current = ctrl.get_audio_source_session(PLAYER_ID)
+    current = ctrl.audio_sources.get(PLAYER_ID)
     assert current is second
     assert current.source_id == "second"
     cast("MagicMock", ctrl.mass.streams.audio_processing.clear_source).assert_called_once_with(
@@ -132,39 +135,39 @@ def test_starting_a_second_session_replaces_the_first() -> None:
 def test_ending_a_session_drops_and_returns_it() -> None:
     """Ending a session removes it from the player and hands it back."""
     ctrl = _Controller(_plugin_provider())
-    session = ctrl._start_audio_source_session(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
+    session = ctrl.audio_sources.start(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
 
-    assert ctrl._end_audio_source_session(PLAYER_ID) is session
+    assert ctrl.audio_sources.end(PLAYER_ID) is session
     cast("MagicMock", ctrl.mass.streams.audio_processing.clear_source).assert_called_once_with(
         PLAYER_ID, session.playback_session_id
     )
-    assert ctrl.get_audio_source_session(PLAYER_ID) is None
+    assert ctrl.audio_sources.get(PLAYER_ID) is None
     # ending twice is harmless
-    assert ctrl._end_audio_source_session(PLAYER_ID) is None
+    assert ctrl.audio_sources.end(PLAYER_ID) is None
 
 
 def test_sessions_are_isolated_per_player() -> None:
     """A session on one player is invisible to another."""
     ctrl = _Controller(_plugin_provider())
-    ctrl._start_audio_source_session(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
+    ctrl.audio_sources.start(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
 
-    assert ctrl.get_audio_source_session("player-2") is None
+    assert ctrl.audio_sources.get("player-2") is None
     assert ctrl.get_player_audio_source("player-2") is None
 
 
 def test_source_unresolvable_when_provider_is_gone() -> None:
     """A session whose plugin has unloaded resolves to nothing."""
     ctrl = _Controller(None)
-    ctrl._start_audio_source_session(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
+    ctrl.audio_sources.start(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
 
-    assert ctrl.get_audio_source_session(PLAYER_ID) is not None
+    assert ctrl.audio_sources.get(PLAYER_ID) is not None
     assert ctrl.get_player_audio_source(PLAYER_ID) is None
 
 
 def test_source_unresolvable_when_the_feature_was_turned_off() -> None:
     """A provider that dropped the AUDIO_SOURCE feature at runtime is skipped."""
     ctrl = _Controller(_plugin_provider(with_feature=False))
-    ctrl._start_audio_source_session(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
+    ctrl.audio_sources.start(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
 
     assert ctrl.get_player_audio_source(PLAYER_ID) is None
 
@@ -179,7 +182,7 @@ def test_source_unresolvable_when_the_provider_delivers_no_audio_sources() -> No
     not_a_source_provider = MagicMock(spec=MusicProvider)
     not_a_source_provider.supported_features = {ProviderFeature.AUDIO_SOURCE}
     ctrl = _Controller(not_a_source_provider)
-    ctrl._start_audio_source_session(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
+    ctrl.audio_sources.start(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
 
     assert ctrl.get_player_audio_source(PLAYER_ID) is None
 
@@ -187,10 +190,10 @@ def test_source_unresolvable_when_the_provider_delivers_no_audio_sources() -> No
 def test_metadata_update_is_accepted_before_streamdetails_exist() -> None:
     """The owning plugin can replay what it knows the moment it claims the player."""
     ctrl = _Controller(_plugin_provider())
-    session = ctrl._start_audio_source_session(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
+    session = ctrl.audio_sources.start(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
     metadata = StreamMetadata(title="Take Five", artist="Dave Brubeck")
 
-    ctrl.update_source_metadata(PLAYER_ID, SOURCE_ID, PROVIDER_INSTANCE, metadata)
+    ctrl.audio_sources.update_metadata(PLAYER_ID, SOURCE_ID, PROVIDER_INSTANCE, metadata)
 
     assert session.streamdetails is None
     assert session.stream_metadata is metadata
@@ -201,9 +204,9 @@ def test_metadata_update_is_accepted_before_streamdetails_exist() -> None:
 def test_metadata_update_rejected_for_another_source() -> None:
     """Metadata for a source that is not the one playing is dropped."""
     ctrl = _Controller(_plugin_provider())
-    session = ctrl._start_audio_source_session(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
+    session = ctrl.audio_sources.start(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
 
-    ctrl.update_source_metadata(
+    ctrl.audio_sources.update_metadata(
         PLAYER_ID, "some-other-source", PROVIDER_INSTANCE, StreamMetadata(title="Nope")
     )
 
@@ -215,9 +218,9 @@ def test_metadata_update_rejected_for_another_source() -> None:
 def test_metadata_update_rejected_for_another_provider() -> None:
     """Metadata from a provider that does not own the session is dropped."""
     ctrl = _Controller(_plugin_provider())
-    session = ctrl._start_audio_source_session(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
+    session = ctrl.audio_sources.start(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
 
-    ctrl.update_source_metadata(
+    ctrl.audio_sources.update_metadata(
         PLAYER_ID, SOURCE_ID, "airplay_receiver--xyz", StreamMetadata(title="Nope")
     )
 
@@ -230,11 +233,11 @@ def test_metadata_update_rejected_when_nothing_is_playing() -> None:
     """Metadata for a player with no session is dropped without raising."""
     ctrl = _Controller(_plugin_provider())
 
-    ctrl.update_source_metadata(
+    ctrl.audio_sources.update_metadata(
         PLAYER_ID, SOURCE_ID, PROVIDER_INSTANCE, StreamMetadata(title="Nope")
     )
 
-    assert ctrl.get_audio_source_session(PLAYER_ID) is None
+    assert ctrl.audio_sources.get(PLAYER_ID) is None
     assert ctrl.updated_players == []
     assert ctrl.log_mock.debug.called
 
@@ -249,15 +252,15 @@ def test_reconnecting_the_same_source_keeps_its_metadata() -> None:
     """
     ctrl = _Controller(_plugin_provider())
     source = _audio_source()
-    first = ctrl._start_audio_source_session(PLAYER_ID, source, PROVIDER_INSTANCE)
+    first = ctrl.audio_sources.start(PLAYER_ID, source, PROVIDER_INSTANCE)
     audio_details = MagicMock()
     first.active_source_audio = audio_details
     first_session_id = first.playback_session_id
-    ctrl.update_source_metadata(
+    ctrl.audio_sources.update_metadata(
         PLAYER_ID, SOURCE_ID, PROVIDER_INSTANCE, StreamMetadata(title="Take Five")
     )
 
-    again = ctrl._start_audio_source_session(PLAYER_ID, source, PROVIDER_INSTANCE)
+    again = ctrl.audio_sources.start(PLAYER_ID, source, PROVIDER_INSTANCE)
 
     assert again is first
     assert again.stream_metadata is not None
@@ -274,12 +277,12 @@ def test_reconnecting_the_same_source_keeps_its_metadata() -> None:
 def test_selecting_a_different_source_does_not_keep_the_old_metadata() -> None:
     """A different source is a new session, so nothing carries over."""
     ctrl = _Controller(_plugin_provider())
-    ctrl._start_audio_source_session(PLAYER_ID, _audio_source("first"), PROVIDER_INSTANCE)
-    ctrl.update_source_metadata(
+    ctrl.audio_sources.start(PLAYER_ID, _audio_source("first"), PROVIDER_INSTANCE)
+    ctrl.audio_sources.update_metadata(
         PLAYER_ID, "first", PROVIDER_INSTANCE, StreamMetadata(title="Take Five")
     )
 
-    second = ctrl._start_audio_source_session(PLAYER_ID, _audio_source("second"), PROVIDER_INSTANCE)
+    second = ctrl.audio_sources.start(PLAYER_ID, _audio_source("second"), PROVIDER_INSTANCE)
 
     assert second.source_id == "second"
     assert second.stream_metadata is None
@@ -288,7 +291,7 @@ def test_selecting_a_different_source_does_not_keep_the_old_metadata() -> None:
 def test_attaching_streamdetails_adopts_their_metadata() -> None:
     """The placeholder a plugin sets in get_stream_details is what the session reports."""
     ctrl = _Controller(_plugin_provider())
-    session = ctrl._start_audio_source_session(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
+    session = ctrl.audio_sources.start(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
 
     session.attach_streamdetails(_streamdetails(StreamMetadata(title="VBAN | Studio")))
 
@@ -301,8 +304,8 @@ def test_attaching_streamdetails_adopts_their_metadata() -> None:
 def test_attaching_streamdetails_does_not_overwrite_a_reported_track() -> None:
     """A source that already reported something keeps it: the placeholder is only a fallback."""
     ctrl = _Controller(_plugin_provider())
-    session = ctrl._start_audio_source_session(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
-    ctrl.update_source_metadata(
+    session = ctrl.audio_sources.start(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
+    ctrl.audio_sources.update_metadata(
         PLAYER_ID, SOURCE_ID, PROVIDER_INSTANCE, StreamMetadata(title="Take Five")
     )
 
@@ -315,7 +318,7 @@ def test_attaching_streamdetails_does_not_overwrite_a_reported_track() -> None:
 def test_source_id_is_provider_scoped_and_uri_is_unique() -> None:
     """Every shipped plugin names its only source "main", so the uri is the unique handle."""
     ctrl = _Controller(_plugin_provider())
-    session = ctrl._start_audio_source_session(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
+    session = ctrl.audio_sources.start(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
 
     assert session.source_id == "main"
     assert session.source_uri != session.source_id
@@ -330,8 +333,8 @@ def test_mixin_is_attached_to_the_real_player_controller() -> None:
     controller = PlayerController(mass)
 
     assert isinstance(controller, PlayerAudioSourcesMixin)
-    assert controller._source_sessions == {}
-    assert controller.get_audio_source_session("no-such-player") is None
+    assert list(controller.audio_sources) == []
+    assert controller.audio_sources.get("no-such-player") is None
 
 
 def test_reselecting_adopts_a_rebuilt_source() -> None:
@@ -344,15 +347,13 @@ def test_reselecting_adopts_a_rebuilt_source() -> None:
     the next play. A session that kept the first object would report stale flags.
     """
     ctrl = _Controller(_plugin_provider())
-    session = ctrl._start_audio_source_session(
-        PLAYER_ID, _audio_source(can_seek=False), PROVIDER_INSTANCE
-    )
-    ctrl.update_source_metadata(
+    session = ctrl.audio_sources.start(PLAYER_ID, _audio_source(can_seek=False), PROVIDER_INSTANCE)
+    ctrl.audio_sources.update_metadata(
         PLAYER_ID, SOURCE_ID, PROVIDER_INSTANCE, StreamMetadata(title="Take Five")
     )
 
     rebuilt = _audio_source(can_seek=True)
-    again = ctrl._start_audio_source_session(PLAYER_ID, rebuilt, PROVIDER_INSTANCE)
+    again = ctrl.audio_sources.start(PLAYER_ID, rebuilt, PROVIDER_INSTANCE)
 
     assert again is session
     assert again.source is rebuilt
@@ -371,7 +372,7 @@ def test_a_fallback_only_source_follows_a_changed_placeholder() -> None:
     a VBAN reconnect from a different sender describes something else.
     """
     ctrl = _Controller(_plugin_provider())
-    session = ctrl._start_audio_source_session(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
+    session = ctrl.audio_sources.start(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
 
     session.attach_streamdetails(_streamdetails(StreamMetadata(title="VBAN | Studio")))
     assert session.stream_metadata is not None
@@ -385,9 +386,9 @@ def test_a_fallback_only_source_follows_a_changed_placeholder() -> None:
 def test_claiming_a_session_stamps_the_stream_token() -> None:
     """A stream request claiming the live session becomes the one serving it."""
     ctrl = _Controller(_plugin_provider())
-    session = ctrl._start_audio_source_session(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
+    session = ctrl.audio_sources.start(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
 
-    assert ctrl.claim_audio_source_session(session, session.playback_session_id, "tok-1") is True
+    assert ctrl.audio_sources.claim(session, session.playback_session_id, "tok-1") is True
     assert session.stream_session_id == "tok-1"
 
 
@@ -400,20 +401,20 @@ def test_a_reconnect_does_not_take_away_a_player_the_source_is_moving_to() -> No
     """
     ctrl = _Controller(_plugin_provider())
     source = _audio_source()
-    session_a = ctrl._start_audio_source_session("player-a", source, PROVIDER_INSTANCE)
-    ctrl.claim_audio_source_session(session_a, session_a.playback_session_id, "tok-a1")
-    session_b = ctrl._start_audio_source_session("player-b", source, PROVIDER_INSTANCE)
+    session_a = ctrl.audio_sources.start("player-a", source, PROVIDER_INSTANCE)
+    ctrl.audio_sources.claim(session_a, session_a.playback_session_id, "tok-a1")
+    session_b = ctrl.audio_sources.start("player-b", source, PROVIDER_INSTANCE)
 
     # player-a's renderer drops and re-opens the stream while the move is pending
-    assert ctrl.claim_audio_source_session(session_a, session_a.playback_session_id, "tok-a2")
+    assert ctrl.audio_sources.claim(session_a, session_a.playback_session_id, "tok-a2")
 
-    assert ctrl.get_audio_source_session("player-b") is session_b
+    assert ctrl.audio_sources.get("player-b") is session_b
     assert "player-b" not in ctrl.updated_players
 
     # the handover still completes once player-b actually streams
-    assert ctrl.claim_audio_source_session(session_b, session_b.playback_session_id, "tok-b1")
+    assert ctrl.audio_sources.claim(session_b, session_b.playback_session_id, "tok-b1")
 
-    assert ctrl.get_audio_source_session("player-a") is None
+    assert ctrl.audio_sources.get("player-a") is None
     assert ctrl.updated_players == ["player-a"]
 
 
@@ -425,8 +426,8 @@ def test_a_claimed_token_outlives_the_stream_that_stamped_it() -> None:
     separates it from one that was never streamed at all is this token.
     """
     ctrl = _Controller(_plugin_provider())
-    session = ctrl._start_audio_source_session(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
-    ctrl.claim_audio_source_session(session, session.playback_session_id, "tok-1")
+    session = ctrl.audio_sources.start(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
+    ctrl.audio_sources.claim(session, session.playback_session_id, "tok-1")
 
     session.attach_streamdetails(_streamdetails(StreamMetadata(title="Take Five")))
 
@@ -436,13 +437,13 @@ def test_a_claimed_token_outlives_the_stream_that_stamped_it() -> None:
 def test_claiming_a_superseded_session_is_refused() -> None:
     """A stream request set up for a session the player has left behind is turned away."""
     ctrl = _Controller(_plugin_provider())
-    first = ctrl._start_audio_source_session(PLAYER_ID, _audio_source("first"), PROVIDER_INSTANCE)
-    second = ctrl._start_audio_source_session(PLAYER_ID, _audio_source("second"), PROVIDER_INSTANCE)
+    first = ctrl.audio_sources.start(PLAYER_ID, _audio_source("first"), PROVIDER_INSTANCE)
+    second = ctrl.audio_sources.start(PLAYER_ID, _audio_source("second"), PROVIDER_INSTANCE)
 
-    assert ctrl.claim_audio_source_session(first, first.playback_session_id, "tok-1") is False
+    assert ctrl.audio_sources.claim(first, first.playback_session_id, "tok-1") is False
     assert first.stream_session_id is None
     # the live session is not claimable with a stale playback token either
-    assert ctrl.claim_audio_source_session(second, "a-token-from-before", "tok-2") is False
+    assert ctrl.audio_sources.claim(second, "a-token-from-before", "tok-2") is False
     assert second.stream_session_id is None
 
 
@@ -455,23 +456,23 @@ def test_a_handover_evicts_the_old_player_only_on_claim() -> None:
     """
     ctrl = _Controller(_plugin_provider())
     source = _audio_source()
-    session_a = ctrl._start_audio_source_session("player-a", source, PROVIDER_INSTANCE)
-    session_b = ctrl._start_audio_source_session("player-b", source, PROVIDER_INSTANCE)
+    session_a = ctrl.audio_sources.start("player-a", source, PROVIDER_INSTANCE)
+    session_b = ctrl.audio_sources.start("player-b", source, PROVIDER_INSTANCE)
 
     clear_source = cast("MagicMock", ctrl.mass.streams.audio_processing.clear_source)
-    assert ctrl.get_audio_source_session("player-a") is session_a
-    assert ctrl.get_audio_source_session("player-b") is session_b
+    assert ctrl.audio_sources.get("player-a") is session_a
+    assert ctrl.audio_sources.get("player-b") is session_b
     assert "player-a" not in ctrl.updated_players
     clear_source.assert_not_called()
 
-    assert ctrl.claim_audio_source_session(session_b, session_b.playback_session_id, "tok-1")
+    assert ctrl.audio_sources.claim(session_b, session_b.playback_session_id, "tok-1")
 
-    assert ctrl.get_audio_source_session("player-a") is None
+    assert ctrl.audio_sources.get("player-a") is None
     assert ctrl.updated_players == ["player-a"]
     clear_source.assert_called_once_with("player-a", session_a.playback_session_id)
 
     # a renderer reconnect re-claims the same session without another eviction
-    assert ctrl.claim_audio_source_session(session_b, session_b.playback_session_id, "tok-2")
+    assert ctrl.audio_sources.claim(session_b, session_b.playback_session_id, "tok-2")
 
     assert ctrl.updated_players == ["player-a"]
     clear_source.assert_called_once()
@@ -480,10 +481,10 @@ def test_a_handover_evicts_the_old_player_only_on_claim() -> None:
 def test_a_reported_track_is_not_replaced_by_a_later_placeholder() -> None:
     """Once the source has reported, stream details stop overriding it."""
     ctrl = _Controller(_plugin_provider())
-    session = ctrl._start_audio_source_session(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
+    session = ctrl.audio_sources.start(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
     session.attach_streamdetails(_streamdetails(StreamMetadata(title="Spotify Connect | Kitchen")))
 
-    ctrl.update_source_metadata(
+    ctrl.audio_sources.update_metadata(
         PLAYER_ID, SOURCE_ID, PROVIDER_INSTANCE, StreamMetadata(title="Take Five")
     )
     assert session.stream_metadata_reported is True
@@ -498,20 +499,20 @@ def test_a_reported_track_is_not_replaced_by_a_later_placeholder() -> None:
 def test_live_source_recognised_by_the_uri_it_publishes() -> None:
     """The uri a session publishes as active source is recognised as MA's own."""
     ctrl = _Controller(_plugin_provider())
-    session = ctrl._start_audio_source_session(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
+    session = ctrl.audio_sources.start(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
     assert session.source_uri is not None
 
     assert ctrl.is_live_audio_source(session.source_uri)
     assert not ctrl.is_live_audio_source("tv")
     assert not ctrl.is_live_audio_source(PLAYER_ID)
 
-    ctrl._end_audio_source_session(PLAYER_ID)
+    ctrl.audio_sources.end(PLAYER_ID)
     assert not ctrl.is_live_audio_source(session.source_uri)
 
 
 def _claimed_session(ctrl: _Controller) -> AudioSourceSession:
-    session = ctrl._start_audio_source_session(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
-    ctrl.claim_audio_source_session(session, session.playback_session_id, "tok-1")
+    session = ctrl.audio_sources.start(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
+    ctrl.audio_sources.claim(session, session.playback_session_id, "tok-1")
     ctrl.updated_players.clear()
     return session
 
@@ -522,7 +523,9 @@ def test_analysis_metadata_shows_without_counting_as_the_sources_own() -> None:
     session = _claimed_session(ctrl)
     recognised = StreamMetadata(title="Take Five")
 
-    ctrl.show_analysis_metadata(session, session.playback_session_id, "tok-1", recognised)
+    ctrl.audio_sources.show_analysis_metadata(
+        session, session.playback_session_id, "tok-1", recognised
+    )
 
     assert session.stream_metadata is recognised
     assert session.stream_metadata_reported is False
@@ -537,9 +540,9 @@ def test_analysis_metadata_never_replaces_what_the_plugin_reported() -> None:
     ctrl = _Controller(_plugin_provider())
     session = _claimed_session(ctrl)
     owners = StreamMetadata(title="From the plugin")
-    ctrl.update_source_metadata(PLAYER_ID, SOURCE_ID, PROVIDER_INSTANCE, owners)
+    ctrl.audio_sources.update_metadata(PLAYER_ID, SOURCE_ID, PROVIDER_INSTANCE, owners)
 
-    ctrl.show_analysis_metadata(
+    ctrl.audio_sources.show_analysis_metadata(
         session, session.playback_session_id, "tok-1", StreamMetadata(title="Recognised")
     )
 
@@ -552,11 +555,13 @@ def test_analysis_metadata_of_a_superseded_stream_is_dropped() -> None:
     session = _claimed_session(ctrl)
     first_playback = session.playback_session_id
     # the same source reselected keeps the session object with fresh tokens
-    ctrl._start_audio_source_session(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
-    ctrl.claim_audio_source_session(session, session.playback_session_id, "tok-2")
+    ctrl.audio_sources.start(PLAYER_ID, _audio_source(), PROVIDER_INSTANCE)
+    ctrl.audio_sources.claim(session, session.playback_session_id, "tok-2")
 
-    ctrl.show_analysis_metadata(session, first_playback, "tok-1", StreamMetadata(title="Old"))
-    ctrl.show_analysis_metadata(
+    ctrl.audio_sources.show_analysis_metadata(
+        session, first_playback, "tok-1", StreamMetadata(title="Old")
+    )
+    ctrl.audio_sources.show_analysis_metadata(
         session, session.playback_session_id, "tok-1", StreamMetadata(title="Old")
     )
 
@@ -571,11 +576,13 @@ def test_withdrawn_analysis_metadata_falls_back_to_the_placeholder() -> None:
     placeholder = StreamMetadata(title="Turntable")
     session.attach_streamdetails(_streamdetails(placeholder))
     recognised = StreamMetadata(title="Take Five")
-    ctrl.show_analysis_metadata(session, session.playback_session_id, "tok-1", recognised)
+    ctrl.audio_sources.show_analysis_metadata(
+        session, session.playback_session_id, "tok-1", recognised
+    )
 
-    ctrl.withdraw_analysis_metadata(session, StreamMetadata(title="Another report"))
+    ctrl.audio_sources.withdraw_analysis_metadata(session, StreamMetadata(title="Another report"))
     assert session.stream_metadata is recognised
-    ctrl.withdraw_analysis_metadata(session, recognised)
+    ctrl.audio_sources.withdraw_analysis_metadata(session, recognised)
 
     assert session.stream_metadata is placeholder
     assert ctrl.updated_players == [PLAYER_ID, PLAYER_ID]

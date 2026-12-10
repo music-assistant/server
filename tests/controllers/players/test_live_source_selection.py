@@ -110,7 +110,7 @@ async def test_selecting_a_source_starts_it_and_names_it_on_the_player() -> None
 
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
 
-    session = controller.get_audio_source_session(PLAYER_ID)
+    session = controller.audio_sources.get(PLAYER_ID)
     assert session is not None
     assert session.source is source
     assert session.provider_instance_id == PROVIDER_INSTANCE
@@ -194,7 +194,7 @@ async def test_selecting_another_source_releases_the_first() -> None:
 
     await controller._handle_select_source(PLAYER_ID, PLAYER_ID)
 
-    assert controller.get_audio_source_session(PLAYER_ID) is None
+    assert controller.audio_sources.get(PLAYER_ID) is None
     provider.on_source_released.assert_awaited_once_with("main", PLAYER_ID)
 
 
@@ -202,7 +202,7 @@ async def test_deselecting_releases_the_source_and_stops_the_player() -> None:
     """The source owner can give its source back and stop playback."""
     controller, provider, _player = _controller(_source())
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
-    session = controller.get_audio_source_session(PLAYER_ID)
+    session = controller.audio_sources.get(PLAYER_ID)
     assert session is not None
 
     await controller.deselect_source(
@@ -212,7 +212,7 @@ async def test_deselecting_releases_the_source_and_stops_the_player() -> None:
         playback_session_id=session.playback_session_id,
     )
 
-    assert controller.get_audio_source_session(PLAYER_ID) is None
+    assert controller.audio_sources.get(PLAYER_ID) is None
     provider.on_source_released.assert_awaited_once_with("main", PLAYER_ID)
     controller._handle_cmd_stop.assert_awaited_once()
 
@@ -221,7 +221,7 @@ async def test_deselecting_from_another_provider_leaves_the_source_playing() -> 
     """A provider cannot release or stop a source session it does not own."""
     controller, provider, _player = _controller(_source())
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
-    session = controller.get_audio_source_session(PLAYER_ID)
+    session = controller.audio_sources.get(PLAYER_ID)
     assert session is not None
 
     await controller.deselect_source(
@@ -231,7 +231,7 @@ async def test_deselecting_from_another_provider_leaves_the_source_playing() -> 
         playback_session_id=session.playback_session_id,
     )
 
-    assert controller.get_audio_source_session(PLAYER_ID) is session
+    assert controller.audio_sources.get(PLAYER_ID) is session
     provider.on_source_released.assert_not_awaited()
     controller._handle_cmd_stop.assert_not_awaited()
 
@@ -255,7 +255,7 @@ async def test_a_provider_release_without_a_playback_session_is_rejected() -> No
     """Provider cleanup without a captured playback generation is not authoritative."""
     controller, provider, _player = _controller(_source())
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
-    session = controller.get_audio_source_session(PLAYER_ID)
+    session = controller.audio_sources.get(PLAYER_ID)
 
     await controller.deselect_source(
         PLAYER_ID,
@@ -263,7 +263,7 @@ async def test_a_provider_release_without_a_playback_session_is_rejected() -> No
         source_id="main",
     )
 
-    assert controller.get_audio_source_session(PLAYER_ID) is session
+    assert controller.audio_sources.get(PLAYER_ID) is session
     provider.on_source_released.assert_not_awaited()
     controller._handle_cmd_stop.assert_not_awaited()
 
@@ -272,7 +272,7 @@ async def test_an_unexpected_stop_failure_still_releases_the_source() -> None:
     """Source cleanup completes before an unexpected stop error propagates."""
     controller, provider, _player = _controller(_source())
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
-    session = controller.get_audio_source_session(PLAYER_ID)
+    session = controller.audio_sources.get(PLAYER_ID)
     assert session is not None
     controller._handle_cmd_stop.side_effect = OSError("transport failed")
 
@@ -284,7 +284,7 @@ async def test_an_unexpected_stop_failure_still_releases_the_source() -> None:
             playback_session_id=session.playback_session_id,
         )
 
-    assert controller.get_audio_source_session(PLAYER_ID) is None
+    assert controller.audio_sources.get(PLAYER_ID) is None
     provider.on_source_released.assert_awaited_once_with("main", PLAYER_ID)
 
 
@@ -292,7 +292,7 @@ async def test_a_replacement_source_during_release_is_not_stopped() -> None:
     """A source taking over during release remains active and playing."""
     controller, provider, _player = _controller(_source())
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
-    original_session = controller.get_audio_source_session(PLAYER_ID)
+    original_session = controller.audio_sources.get(PLAYER_ID)
     assert original_session is not None
     replacement_instance = "airplay_receiver--xyz"
     replacement = AudioSource(
@@ -309,7 +309,7 @@ async def test_a_replacement_source_during_release_is_not_stopped() -> None:
     )
 
     async def start_replacement(_source_id: str, _player_id: str) -> None:
-        controller._start_audio_source_session(PLAYER_ID, replacement, replacement_instance)
+        controller.audio_sources.start(PLAYER_ID, replacement, replacement_instance)
 
     provider.on_source_released.side_effect = start_replacement
 
@@ -320,7 +320,7 @@ async def test_a_replacement_source_during_release_is_not_stopped() -> None:
         playback_session_id=original_session.playback_session_id,
     )
 
-    session = controller.get_audio_source_session(PLAYER_ID)
+    session = controller.audio_sources.get(PLAYER_ID)
     assert session is not None
     assert session.source is replacement
     controller._handle_cmd_stop.assert_awaited_once()
@@ -330,10 +330,10 @@ async def test_deselecting_another_source_from_the_same_provider_is_rejected() -
     """A provider cannot release a different source session from the one that ended."""
     controller, provider, _player = _controller(_source())
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
-    original_session = controller.get_audio_source_session(PLAYER_ID)
+    original_session = controller.audio_sources.get(PLAYER_ID)
     assert original_session is not None
     replacement = _source("other")
-    session = controller._start_audio_source_session(PLAYER_ID, replacement, PROVIDER_INSTANCE)
+    session = controller.audio_sources.start(PLAYER_ID, replacement, PROVIDER_INSTANCE)
 
     await controller.deselect_source(
         PLAYER_ID,
@@ -342,7 +342,7 @@ async def test_deselecting_another_source_from_the_same_provider_is_rejected() -
         playback_session_id=original_session.playback_session_id,
     )
 
-    assert controller.get_audio_source_session(PLAYER_ID) is session
+    assert controller.audio_sources.get(PLAYER_ID) is session
     provider.on_source_released.assert_not_awaited()
     controller._handle_cmd_stop.assert_not_awaited()
 
@@ -351,7 +351,7 @@ async def test_deselecting_finishes_before_new_playback_starts() -> None:
     """Release and stop complete before any player playback entry point starts."""
     controller, provider, player = _controller(_source())
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
-    session = controller.get_audio_source_session(PLAYER_ID)
+    session = controller.audio_sources.get(PLAYER_ID)
     assert session is not None
     release_started = asyncio.Event()
     finish_release = asyncio.Event()
@@ -429,7 +429,7 @@ async def test_playback_starting_during_release_callback_is_not_stopped() -> Non
     """Playback bypassing the lock during plugin release sees no later stale stop."""
     controller, provider, _player = _controller(_source())
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
-    session = controller.get_audio_source_session(PLAYER_ID)
+    session = controller.audio_sources.get(PLAYER_ID)
     assert session is not None
     release_started = asyncio.Event()
     finish_release = asyncio.Event()
@@ -472,7 +472,7 @@ async def test_cmd_play_checks_playing_state_after_cleanup_finishes() -> None:
     """A play command waiting on cleanup rechecks state after the old stop."""
     controller, _provider, player = _controller(_source())
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
-    session = controller.get_audio_source_session(PLAYER_ID)
+    session = controller.audio_sources.get(PLAYER_ID)
     assert session is not None
     player.playback_state = PlaybackState.PLAYING
     stop_started = asyncio.Event()
@@ -546,7 +546,7 @@ async def test_a_plugin_that_raises_does_not_block_the_player_moving_on() -> Non
 
     await controller._release_audio_source(PLAYER_ID)
 
-    assert controller.get_audio_source_session(PLAYER_ID) is None
+    assert controller.audio_sources.get(PLAYER_ID) is None
 
 
 async def test_a_non_source_uri_is_not_treated_as_one() -> None:
@@ -598,12 +598,12 @@ async def test_removing_a_player_releases_its_source() -> None:
     """
     controller, provider, _player = _controller(_source())
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
-    assert controller.get_audio_source_session(PLAYER_ID) is not None
+    assert controller.audio_sources.get(PLAYER_ID) is not None
 
     await controller.remove(PLAYER_ID)
 
     assert PLAYER_ID not in controller._players
-    assert controller.get_audio_source_session(PLAYER_ID) is None
+    assert controller.audio_sources.get(PLAYER_ID) is None
     provider.on_source_released.assert_awaited_once_with("main", PLAYER_ID)
 
 
@@ -617,12 +617,12 @@ async def test_detaching_the_protocol_that_plays_releases_the_source() -> None:
     controller, provider, _player = _controller(_source())
     player = _device(controller)
     await controller._handle_select_source(player.player_id, SOURCE_URI)
-    assert controller.get_audio_source_session(player.player_id) is not None
+    assert controller.audio_sources.get(player.player_id) is not None
 
     await controller.unregister("speaker_1")
 
     assert controller._players[player.player_id] is player
-    assert controller.get_audio_source_session(player.player_id) is None
+    assert controller.audio_sources.get(player.player_id) is None
     provider.on_source_released.assert_awaited_once_with("main", player.player_id)
 
 
@@ -634,7 +634,7 @@ async def test_detaching_a_protocol_that_does_not_play_keeps_the_source() -> Non
 
     await controller.unregister("speaker_1_audio")
 
-    assert controller.get_audio_source_session(player.player_id) is not None
+    assert controller.audio_sources.get(player.player_id) is not None
     provider.on_source_released.assert_not_awaited()
 
 
@@ -642,7 +642,7 @@ async def test_refreshing_a_rebuilt_source_reaches_the_session() -> None:
     """A plugin that rebuilds its source has the new capability flags published."""
     controller, _provider, _player = _controller(_source())
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
-    session = controller.get_audio_source_session(PLAYER_ID)
+    session = controller.audio_sources.get(PLAYER_ID)
     assert session is not None
     assert session.source.can_seek is False
 
@@ -659,7 +659,7 @@ async def test_refreshing_a_rebuilt_source_reaches_the_session() -> None:
         },
         can_seek=True,
     )
-    controller.refresh_source(PLAYER_ID, rebuilt)
+    controller.audio_sources.refresh(PLAYER_ID, rebuilt)
 
     assert session.source is rebuilt
     assert session.source.can_seek is True
@@ -669,11 +669,11 @@ async def test_refreshing_with_another_providers_source_is_rejected() -> None:
     """A provider cannot publish its object onto a session it does not own."""
     controller, _provider, _player = _controller(_source())
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
-    session = controller.get_audio_source_session(PLAYER_ID)
+    session = controller.audio_sources.get(PLAYER_ID)
     assert session is not None
     original = session.source
 
-    controller.refresh_source(
+    controller.audio_sources.refresh(
         PLAYER_ID,
         AudioSource(
             item_id="main",
@@ -721,7 +721,7 @@ async def test_swapping_one_source_for_another_hands_the_first_back() -> None:
 
     first_provider.on_source_released.assert_awaited_once_with("main", PLAYER_ID)
     other_provider.on_source_released.assert_not_awaited()
-    session = controller.get_audio_source_session(PLAYER_ID)
+    session = controller.audio_sources.get(PLAYER_ID)
     assert session is not None
     assert session.provider_instance_id == other_instance
 
@@ -730,14 +730,14 @@ async def test_reselecting_the_same_source_does_not_hand_it_back() -> None:
     """A player reconnecting to the source it already has keeps its session."""
     controller, provider, _player = _controller(_source())
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
-    first = controller.get_audio_source_session(PLAYER_ID)
+    first = controller.audio_sources.get(PLAYER_ID)
     assert first is not None
     first_playback_session_id = first.playback_session_id
 
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
 
     provider.on_source_released.assert_not_awaited()
-    assert controller.get_audio_source_session(PLAYER_ID) is first
+    assert controller.audio_sources.get(PLAYER_ID) is first
     assert first.playback_session_id != first_playback_session_id
 
 
@@ -745,7 +745,7 @@ async def test_a_stale_release_cannot_end_a_reselected_source() -> None:
     """A delayed cleanup cannot release a new selection of the same source."""
     controller, provider, _player = _controller(_source())
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
-    session = controller.get_audio_source_session(PLAYER_ID)
+    session = controller.audio_sources.get(PLAYER_ID)
     assert session is not None
     stale_playback_session_id = session.playback_session_id
 
@@ -757,7 +757,7 @@ async def test_a_stale_release_cannot_end_a_reselected_source() -> None:
         playback_session_id=stale_playback_session_id,
     )
 
-    assert controller.get_audio_source_session(PLAYER_ID) is session
+    assert controller.audio_sources.get(PLAYER_ID) is session
     provider.on_source_released.assert_not_awaited()
     controller._handle_cmd_stop.assert_not_awaited()
 
@@ -775,7 +775,7 @@ async def test_a_source_that_fails_to_start_is_not_left_on_the_player() -> None:
     with pytest.raises(PlayerCommandFailed):
         await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
 
-    assert controller.get_audio_source_session(PLAYER_ID) is None
+    assert controller.audio_sources.get(PLAYER_ID) is None
     provider.on_source_released.assert_awaited_once_with("main", PLAYER_ID)
 
 
@@ -787,14 +787,14 @@ async def test_a_failed_handover_leaves_the_source_on_the_old_player() -> None:
     source on neither player when the start fails.
     """
     controller, provider, _player = _controller(_source())
-    old_session = controller._start_audio_source_session("player_2", _source(), PROVIDER_INSTANCE)
+    old_session = controller.audio_sources.start("player_2", _source(), PROVIDER_INSTANCE)
     controller._handle_play_media = AsyncMock(side_effect=PlayerCommandFailed("no route"))
 
     with pytest.raises(PlayerCommandFailed):
         await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
 
-    assert controller.get_audio_source_session("player_2") is old_session
-    assert controller.get_audio_source_session(PLAYER_ID) is None
+    assert controller.audio_sources.get("player_2") is old_session
+    assert controller.audio_sources.get(PLAYER_ID) is None
     # the rollback releases the new player only, which plugins ignore per contract:
     # they still hold the old player
     provider.on_source_released.assert_awaited_once_with("main", PLAYER_ID)
@@ -808,22 +808,22 @@ async def test_a_successful_handover_evicts_the_old_player_on_the_stream_claim()
     eviction is deliberately silent: no release reaches the plugin for it.
     """
     controller, provider, _player = _controller(_source())
-    old_session = controller._start_audio_source_session("player_2", _source(), PROVIDER_INSTANCE)
+    old_session = controller.audio_sources.start("player_2", _source(), PROVIDER_INSTANCE)
 
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
 
-    new_session = controller.get_audio_source_session(PLAYER_ID)
+    new_session = controller.audio_sources.get(PLAYER_ID)
     assert new_session is not None
-    assert controller.get_audio_source_session("player_2") is old_session
+    assert controller.audio_sources.get("player_2") is old_session
     provider.on_source_released.assert_not_awaited()
 
     assert (
-        controller.claim_audio_source_session(new_session, new_session.playback_session_id, "tok-1")
+        controller.audio_sources.claim(new_session, new_session.playback_session_id, "tok-1")
         is True
     )
 
-    assert controller.get_audio_source_session("player_2") is None
-    assert controller.get_audio_source_session(PLAYER_ID) is new_session
+    assert controller.audio_sources.get("player_2") is None
+    assert controller.audio_sources.get(PLAYER_ID) is new_session
     provider.on_source_released.assert_not_awaited()
 
 
@@ -833,7 +833,7 @@ async def test_starting_a_source_arms_the_never_claimed_release() -> None:
 
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
 
-    session = controller.get_audio_source_session(PLAYER_ID)
+    session = controller.audio_sources.get(PLAYER_ID)
     assert session is not None
     controller.mass.call_later.assert_called_once_with(
         AUDIO_SOURCE_CLAIM_TIMEOUT,
@@ -849,14 +849,14 @@ async def test_a_source_never_claimed_is_released_after_the_grace_period() -> No
     """A renderer that never fetched the stream does not hold the source forever."""
     controller, provider, _player = _controller(_source())
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
-    session = controller.get_audio_source_session(PLAYER_ID)
+    session = controller.audio_sources.get(PLAYER_ID)
     assert session is not None
 
     await controller._release_unclaimed_audio_source(
         PLAYER_ID, session, session.playback_session_id
     )
 
-    assert controller.get_audio_source_session(PLAYER_ID) is None
+    assert controller.audio_sources.get(PLAYER_ID) is None
     provider.on_source_released.assert_awaited_once_with("main", PLAYER_ID)
     controller._handle_cmd_stop.assert_awaited_once()
 
@@ -865,7 +865,7 @@ async def test_a_claimed_source_survives_the_grace_period_check() -> None:
     """A source whose stream was claimed in time is left playing."""
     controller, provider, _player = _controller(_source())
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
-    session = controller.get_audio_source_session(PLAYER_ID)
+    session = controller.audio_sources.get(PLAYER_ID)
     assert session is not None
     # what a stream request claiming the session stamps
     session.stream_session_id = "tok-1"
@@ -874,7 +874,7 @@ async def test_a_claimed_source_survives_the_grace_period_check() -> None:
         PLAYER_ID, session, session.playback_session_id
     )
 
-    assert controller.get_audio_source_session(PLAYER_ID) is session
+    assert controller.audio_sources.get(PLAYER_ID) is session
     provider.on_source_released.assert_not_awaited()
 
 
@@ -882,7 +882,7 @@ async def test_a_reselected_source_is_not_released_by_a_stale_grace_period_check
     """A check armed for an earlier selection cannot release a newer one."""
     controller, provider, _player = _controller(_source())
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
-    session = controller.get_audio_source_session(PLAYER_ID)
+    session = controller.audio_sources.get(PLAYER_ID)
     assert session is not None
     stale_playback_session_id = session.playback_session_id
 
@@ -890,7 +890,7 @@ async def test_a_reselected_source_is_not_released_by_a_stale_grace_period_check
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
     await controller._release_unclaimed_audio_source(PLAYER_ID, session, stale_playback_session_id)
 
-    assert controller.get_audio_source_session(PLAYER_ID) is session
+    assert controller.audio_sources.get(PLAYER_ID) is session
     provider.on_source_released.assert_not_awaited()
 
 
@@ -903,7 +903,7 @@ async def test_an_announcement_does_not_take_the_source_off_the_player() -> None
     """
     controller, provider, _player = _controller(_source())
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
-    session = controller.get_audio_source_session(PLAYER_ID)
+    session = controller.audio_sources.get(PLAYER_ID)
     controller._handle_play_media = PlayerController._handle_play_media.__get__(controller)
     controller.get_player = MagicMock(return_value=_player)
     _player.play_media = AsyncMock()
@@ -915,7 +915,7 @@ async def test_an_announcement_does_not_take_the_source_off_the_player() -> None
             PlayerMedia(uri="http://x/announce.mp3", media_type=MediaType.ANNOUNCEMENT),
         )
 
-    assert controller.get_audio_source_session(PLAYER_ID) is session
+    assert controller.audio_sources.get(PLAYER_ID) is session
     provider.on_source_released.assert_not_awaited()
 
 
@@ -933,7 +933,7 @@ async def test_ordinary_media_does_take_the_source_off_the_player() -> None:
             PlayerMedia(uri="library://track/1", media_type=MediaType.TRACK),
         )
 
-    assert controller.get_audio_source_session(PLAYER_ID) is None
+    assert controller.audio_sources.get(PLAYER_ID) is None
     provider.on_source_released.assert_awaited_once_with("main", PLAYER_ID)
 
 
@@ -946,11 +946,11 @@ async def test_a_plugin_unloading_releases_the_sources_it_owns() -> None:
     """
     controller, provider, _player = _controller(_source())
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
-    assert controller.get_audio_source_session(PLAYER_ID) is not None
+    assert controller.audio_sources.get(PLAYER_ID) is not None
 
     await controller.release_provider_sources(PROVIDER_INSTANCE)
 
-    assert controller.get_audio_source_session(PLAYER_ID) is None
+    assert controller.audio_sources.get(PLAYER_ID) is None
     provider.on_source_released.assert_awaited_once_with("main", PLAYER_ID)
 
 
@@ -958,11 +958,11 @@ async def test_another_plugin_unloading_leaves_the_session_alone() -> None:
     """Only the sources of the plugin that is going away are given back."""
     controller, provider, _player = _controller(_source())
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
-    session = controller.get_audio_source_session(PLAYER_ID)
+    session = controller.audio_sources.get(PLAYER_ID)
 
     await controller.release_provider_sources("some_other_provider--1")
 
-    assert controller.get_audio_source_session(PLAYER_ID) is session
+    assert controller.audio_sources.get(PLAYER_ID) is session
     provider.on_source_released.assert_not_awaited()
 
 
@@ -975,7 +975,7 @@ async def test_the_reported_media_can_be_handed_back_to_the_player() -> None:
     """
     controller, _provider, _player = _controller(_source())
     await controller._handle_select_source(PLAYER_ID, SOURCE_URI)
-    session = controller.get_audio_source_session(PLAYER_ID)
+    session = controller.audio_sources.get(PLAYER_ID)
     assert session is not None
 
     media = controller._handle_play_media.await_args.args[1]

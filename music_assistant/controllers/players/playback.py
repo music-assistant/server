@@ -86,7 +86,7 @@ class PlaybackMixin(_PlayerControllerBase):
             if active_queue := self.get_active_queue(player):
                 await self.mass.player_queues.stop(active_queue.queue_id)
                 return
-            session = self._source_sessions.get(player.player_id)
+            session = self.audio_sources.get(player.player_id)
             # Delegate to internal handler for actual implementation
             await self._handle_cmd_stop(player.player_id)
             if session is not None and session.paused:

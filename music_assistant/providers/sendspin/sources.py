@@ -448,7 +448,7 @@ class SendspinSources:
         ) is None:
             return
         # the session publishes the source it was selected with, so hand it the new one
-        self.mass.players.refresh_source(session.owner_player_id, self._audio_source(client))
+        self.mass.players.audio_sources.refresh(session.owner_player_id, self._audio_source(client))
 
     def _get_client(self, client_id: str) -> SendspinClient | None:
         return self.provider.server_api.get_client(client_id)
@@ -723,7 +723,7 @@ class SendspinSources:
 
         :param player_id: The player to read the session of.
         """
-        if (session := self.mass.players.get_audio_source_session(player_id)) is not None:
+        if (session := self.mass.players.audio_sources.get(player_id)) is not None:
             return session.playback_session_id
         return self.mass.player_queues.queue_data(player_id).session_id
 

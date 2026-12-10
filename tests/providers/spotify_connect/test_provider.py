@@ -352,7 +352,7 @@ def _volume_sync_provider(
     """
     provider = object.__new__(SpotifyConnectProvider)
     provider.mass = MagicMock()
-    provider.mass.players.get_audio_source_session.return_value = MagicMock(
+    provider.mass.players.audio_sources.get.return_value = MagicMock(
         playback_session_id="playback-session"
     )
     provider.logger = MagicMock()

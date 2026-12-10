@@ -144,7 +144,7 @@ if TYPE_CHECKING:
     )
     from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
-    from music_assistant.controllers.players.audio_sources import AudioSourceSession
+    from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
     from music_assistant.controllers.streams.audio_buffer import AudioBuffer
     from music_assistant.controllers.streams.controller import StreamsController
     from music_assistant.helpers.database import DatabaseConnection
@@ -564,8 +564,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         :param pcm_format: PCM format of the audio that will be fed.
         """
         if (
-            self.mass.players.get_audio_source_session(source_session.player_id)
-            is not source_session
+            self.mass.players.audio_sources.get(source_session.player_id) is not source_session
             or source_session.stream_session_id != stream_session_id
         ):
             return None
@@ -655,7 +654,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         if not self._takes_part(session_key, provider):
             return False
         if (live := self._live_sources.get(session_key)) is not None:
-            if not self.mass.players.show_analysis_metadata(
+            if not self.mass.players.audio_sources.show_analysis_metadata(
                 live.source_session,
                 live.playback_session_id,
                 live.stream_session_id,
@@ -2556,7 +2555,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         """Withdraw what the analysis of a live source reported, if the source still shows it."""
         if live.reported is None:
             return
-        self.mass.players.withdraw_analysis_metadata(live.source_session, live.reported)
+        self.mass.players.audio_sources.withdraw_analysis_metadata(
+            live.source_session, live.reported
+        )
         live.reported = live.reported_by = None
 
     def _stream_item_key(self, streamdetails: StreamDetails) -> tuple[MediaType, str, str] | None:

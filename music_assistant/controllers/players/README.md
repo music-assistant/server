@@ -177,14 +177,16 @@ The modules, by concern:
 - [config_changes.py](config_changes.py): what a changed player, protocol or DSP config does.
 - [locks.py](locks.py): the player command locks.
 - The player commands: [playback.py](playback.py), [outputs.py](outputs.py) (the output that
-  renders), [audio_sources.py](audio_sources.py) (selecting a source, and live source sessions),
-  [power.py](power.py), [volume.py](volume.py), [group_commands.py](group_commands.py) (the entries
-  of a group change, and the API commands of group players),
+  renders), [audio_sources.py](audio_sources.py) (selecting a source, and the commands of a live
+  source), [power.py](power.py), [volume.py](volume.py), [group_commands.py](group_commands.py)
+  (the entries of a group change, and the API commands of group players),
   [multi_channel.py](multi_channel.py) (the API commands of multi-channel players),
   [sleep_timer.py](sleep_timer.py) and [announcements.py](announcements.py).
 - [grouping_plan.py](grouping_plan.py) and [grouping.py](grouping.py): the plan of a group change
   and the executor that carries it out.
 - [matching.py](matching.py): whether a protocol stands for the device of a player.
+- [audio_source_sessions.py](audio_source_sessions.py): `AudioSourceSessions`, the live source
+  session on each player, reached as `mass.players.audio_sources`.
 - [helpers.py](helpers.py): the `handle_player_command` decorator, `AnnounceData` and
   `wait_for_power_on`. [constants.py](constants.py): the lock timeouts and purposes, the power
   timeouts, `SwitchedOffAction`, the cache category of the power state and the player types a
@@ -195,8 +197,10 @@ Dependencies point one way:
   `__init__.py` imports `controller.py`.
 - A mixin reaches another concern through `self`, as the base declares it, not through its
   module. `merging.py` is the one exception: it uses a few module-level names of `lifecycle.py`
-  and `protocol_linking.py`. `base.py` imports three types of mixin modules for type checking only.
-- `matching.py`, `grouping_plan.py` and `constants.py` import nothing of the controller.
+  and `protocol_linking.py`. `base.py` imports two types of mixin modules and
+  `AudioSourceSessions` for type checking only.
+- `matching.py`, `grouping_plan.py`, `audio_source_sessions.py` and `constants.py` import nothing
+  of the controller.
   `grouping.py` builds the snapshot from the controller and runs the plan through it; the mixins
   that start a group change call it.
 
@@ -825,9 +829,12 @@ their normal handling.
 An audio source ([audio_sources.py](audio_sources.py)) is a live source of a provider (an
 `AudioSource`, such as Spotify Connect) that plays on a player independently of its queue. Any
 provider type can deliver them by mixing in `AudioSourceMixin`
-(`music_assistant/models/media_capabilities.py`). The controller keeps the session per player and
-passes the transport commands for it to the provider that owns it; the queue keeps its items and
-goes inactive meanwhile.
+(`music_assistant/models/media_capabilities.py`). The session per player lives in
+`AudioSourceSessions` ([audio_source_sessions.py](audio_source_sessions.py)), reached as
+`mass.players.audio_sources`: it alone keeps which session is on which player, and a provider
+reports what its source plays to it. The controller starts and ends a session as it selects and
+releases the source, and passes the transport commands for it to the provider that owns it; the
+queue keeps its items and goes inactive meanwhile.
 
 #### A Fake Pause
 
