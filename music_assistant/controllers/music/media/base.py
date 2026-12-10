@@ -86,7 +86,10 @@ from music_assistant.controllers.music.constants import (
 )
 from music_assistant.controllers.music.helpers import (
     ResumePoint,
+    fuzzy_search_clause,
+    fuzzy_search_items,
     mappings_within_sources,
+    number_search_variants,
     preferred_thumb,
     provider_mappings_from_urls,
     search_name_match_clause,
@@ -891,9 +894,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         # create safe search string
         search_query = search_query.replace("/", " ").replace("'", "")
         if provider_instance_id_or_domain == "library":
-            return await self.library_items(
-                search=search_query, limit=limit, summary=False, collapse_collections=False
-            )
+            return await self.search_library_items(search_query, limit)
         if not (prov := self.mass.music.get_visible_provider(provider_instance_id_or_domain)):
             return []
         if prov.type != ProviderType.MUSIC:
@@ -925,6 +926,56 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 return cast("list[ItemCls]", searchresult.radio)
             case _:
                 return []
+
+    async def search_library_items(
+        self,
+        search_query: str,
+        limit: int,
+        provider_filter: list[str] | None = None,
+    ) -> list[ItemCls]:
+        """Search library items literally first, then fill remaining slots with fuzzy matches."""
+        exact_items = await self.library_items(
+            search=search_query,
+            limit=limit,
+            provider=provider_filter,
+            summary=False,
+            collapse_collections=False,
+        )
+        if limit <= 0 or len(exact_items) >= limit:
+            return cast("list[ItemCls]", exact_items)
+
+        normalize_numbers = self.media_type in (MediaType.ARTIST, MediaType.ALBUM)
+        candidate_terms = [search_query]
+        if not exact_items and normalize_numbers:
+            candidate_terms.extend(number_search_variants(search_query))
+        query_params: dict[str, Any] = {}
+        fuzzy_clause = fuzzy_search_clause(self.db_table, candidate_terms, query_params)
+        if fuzzy_clause is None:
+            return cast("list[ItemCls]", exact_items)
+
+        candidates = await self.get_library_items_by_query(
+            limit=0,
+            provider_filter=self._ensure_provider_filter(provider_filter),
+            extra_query_parts=[fuzzy_clause, *self.listing_filter(query_params)],
+            extra_query_params=query_params,
+            in_library_only=True,
+            summary=True,
+        )
+        exact_ids = {item.item_id for item in exact_items}
+        fuzzy_candidates = [item for item in candidates if item.item_id not in exact_ids]
+        fuzzy_matches = await asyncio.to_thread(
+            fuzzy_search_items,
+            search_query,
+            fuzzy_candidates,
+            limit - len(exact_items),
+            normalize_numbers=normalize_numbers and not exact_items,
+        )
+        if not fuzzy_matches:
+            return cast("list[ItemCls]", exact_items)
+        return [
+            *exact_items,
+            *await asyncio.gather(*(self.get_library_item(item.item_id) for item in fuzzy_matches)),
+        ]
 
     async def get_collection(
         self,
