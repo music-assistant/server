@@ -153,6 +153,23 @@ def test_version_extract_sequential_passes(test_str: str, expected: tuple[str, s
     assert util.parse_title_and_version(test_str) == expected
 
 
+@pytest.mark.parametrize(
+    ("test_str", "expected"),
+    [
+        (
+            "Puccini: Tosca (1964 - London) - Callas Live Remastered",
+            ("Puccini: Tosca (1964 - London)", "Callas Live Remastered"),
+        ),
+        ("Track [A - B] - Live", ("Track [A - B]", "Live")),
+    ],
+)
+def test_version_extract_ignores_hyphen_inside_brackets(
+    test_str: str, expected: tuple[str, str]
+) -> None:
+    """A " - " inside brackets does not start the version."""
+    assert util.parse_title_and_version(test_str) == expected
+
+
 def test_with_handling_in_titles() -> None:
     """Test 'with' handling - preserved in title, stripped as featuring credit."""
     # 'with you' (preserved as title word)

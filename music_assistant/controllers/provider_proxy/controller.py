@@ -162,7 +162,12 @@ class ProviderProxyController(CoreController):
         }
 
     async def aggregate(
-        self, kind: MediaType, evidence: AggregateEvidence, services: Collection[str] = ()
+        self,
+        kind: MediaType,
+        evidence: AggregateEvidence,
+        services: Collection[str] = (),
+        *,
+        group_listing: bool = True,
     ) -> AggregateAnswer | None:
         """
         Return what the provider proxy knows of one item, or None when MA has to look it up itself.
@@ -170,8 +175,12 @@ class ProviderProxyController(CoreController):
         :param kind: ARTIST, ALBUM or TRACK.
         :param evidence: The item's identifiers, in the order MA's own lookup uses them.
         :param services: Domains of the install's streaming providers, for the summary per service.
+        :param group_listing: Whether an album's aggregate includes the first page of its release
+            group's releases.
         """
-        if not self._base_url or not (query := aggregate_query(kind, evidence, services)):
+        if not self._base_url or not (
+            query := aggregate_query(kind, evidence, services, group_listing=group_listing)
+        ):
             return None
         if current_priority() is RequestPriority.LOW:
             query.append(("priority", "low"))
