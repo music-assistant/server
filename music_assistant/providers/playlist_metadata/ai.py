@@ -46,6 +46,7 @@ from music_assistant_models.unique_list import UniqueList
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from PIL.Image import DecompressionBombError
 
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.helpers.json import json_dumps
 from music_assistant.helpers.plugin_engines import (
     EngineKind,
@@ -806,7 +807,9 @@ class AIArtwork:
     async def _work(self) -> None:
         """Generate the queued covers and descriptions, one playlist at a time."""
         try:
-            await self._work_queue()
+            # the worker serves the whole home, whoever queued the work that started it
+            with system_auth_context():
+                await self._work_queue()
         finally:
             self._working = False
 
