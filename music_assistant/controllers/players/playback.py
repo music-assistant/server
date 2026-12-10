@@ -894,10 +894,6 @@ class PlaybackMixin(_PlayerControllerBase):
             # skip auto-play since we're about to start playback
             await self._power_on_for_playback(player, skip_auto_play=True)
             await target_player.play_media(media)
-            if own is not None and target_player is not own:
-                # notify the native protocol that protocol playback started
-                assert output_protocol is not None
-                await own.on_protocol_playback(output_protocol=output_protocol)
 
     async def _handle_enqueue_next_media(self, player_id: str, media: PlayerMedia) -> None:
         """
