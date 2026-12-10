@@ -1716,9 +1716,10 @@ class AirPlayPlayer(PlayerProtocol):
         :param collected: The values collected so far; updated in place.
         :return: Whether the device password was collected as part of the pairing.
         """
-        pin_pairing = self._requires_pin_pairing()
         # a password only replaces PIN pairing on the native AirPlay 2 flow
         password_pairing = self.password_required and self.protocol == StreamingProtocol.AIRPLAY2
+        # a Mac that requires a password also announces PIN pairing, but pairs with the password
+        pin_pairing = self._requires_pin_pairing() and not password_pairing
         if not (pin_pairing or password_pairing):
             for cred_key in (CONF_AIRPLAY_CREDENTIALS, CONF_RAOP_CREDENTIALS):
                 if self.get_setup_value(cred_key) is not None:
