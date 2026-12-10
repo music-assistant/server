@@ -145,21 +145,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 if current_item and current_index is not None
                 else None
             )
-
-            # convert player's stream-time to media-time and add seek offset (non-flow only;
-            # flow mode already returns media-time from _get_flow_position above)
-            speed = get_current_playback_speed(queue)
-            if not queue.flow_mode:
-                elapsed_time *= speed
-                if (
-                    current_item
-                    and current_item.streamdetails
-                    and current_item.streamdetails.seek_position
-                ):
-                    elapsed_time += current_item.streamdetails.seek_position
-            queue.elapsed_time = elapsed_time
-            queue.elapsed_time_last_updated = time.time()
-            queue.playback_speed = speed
+            self._set_position_from_player(queue, elapsed_time)
 
         elif not queue.current_item and queue.current_index is not None:
             current_index = queue.current_index
@@ -170,6 +156,23 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 else None
             )
         return True
+
+    def _set_position_from_player(self, queue: PlayerQueue, elapsed_time: float) -> None:
+        """Set the position in the current item from the player's elapsed time (flow: media-time)."""
+        # convert player's stream-time to media-time and add seek offset (non-flow only;
+        # flow mode already returns media-time from _get_flow_position)
+        speed = get_current_playback_speed(queue)
+        if not queue.flow_mode:
+            elapsed_time *= speed
+            if (
+                (current_item := queue.current_item)
+                and current_item.streamdetails
+                and current_item.streamdetails.seek_position
+            ):
+                elapsed_time += current_item.streamdetails.seek_position
+        queue.elapsed_time = elapsed_time
+        queue.elapsed_time_last_updated = time.time()
+        queue.playback_speed = speed
 
     def _update_queue_from_player(
         self,
@@ -280,6 +283,17 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             codec_type=None,
             output_player_ids=None,
         )
+
+    def _move_position_in_item(self, queue_data: PlayerQueueData, position: int) -> None:
+        """Let a position the current item moved to replace the one it last played at."""
+        prev_state = queue_data.prev_state
+        current_item = queue_data.queue.current_item
+        if (
+            prev_state
+            and current_item
+            and prev_state["current_item_id"] == current_item.queue_item_id
+        ):
+            prev_state["last_playing_elapsed_time"] = position
 
     def _signal_queue_changes(
         self,
@@ -660,7 +674,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         seconds_played = int(prev_state["last_playing_elapsed_time"])
         # debounce this a bit to make sure we're not settling the queue by accident
         # only settle if the last track was played to near completion (within 5 seconds of end)
-        if seconds_played >= (duration or 3600) - 5:
+        if seconds_played >= (duration or 3600) - END_OF_ITEM_MARGIN:
             self.mass.create_task(
                 self._settle_or_resume_delayed(
                     queue, queue_data, prev_item, session_id, sleep_timer_stopped_target

@@ -1770,11 +1770,9 @@ class PlayerQueuesController(
         if queue.flow_mode and self._queue_data[queue_id].session_id is None:
             # without a session the queue has no flow stream the position could be in
             return
-        now = time.time()
         # queue.elapsed_time is stored in media-time so it can be displayed and
         # used as a resume position directly. The player reports stream-time
         # (post-atempo), so we scale by the current item's playback_speed.
-        speed = get_current_playback_speed(queue)
         if queue.flow_mode:
             # _get_flow_position returns media-time in the current item
             # using each playlog entry's recorded speed.
@@ -1788,15 +1786,9 @@ class PlayerQueuesController(
                     if current_item and current_index is not None
                     else None
                 )
-                speed = get_current_playback_speed(queue)
         else:
-            elapsed_time = player_elapsed * speed
-            if queue.current_item and queue.current_item.streamdetails:
-                if seek_pos := queue.current_item.streamdetails.seek_position:
-                    elapsed_time += seek_pos
-        queue.elapsed_time = elapsed_time
-        queue.elapsed_time_last_updated = now
-        queue.playback_speed = speed
+            elapsed_time = player_elapsed
+        self._set_position_from_player(queue, elapsed_time)
         # In flow mode the position was mapped to its item above; a normal player can
         # report the next track's position before the queue moved to that track.
         position_in_current_item = queue.current_item is not None and (
@@ -1808,15 +1800,9 @@ class PlayerQueuesController(
             # The corrected position is where the item really is, also when it is behind
             # positions saved from the clock estimate; resuming from those would skip
             # unheard audio. An unreliable paused position changes nothing here.
-            prev_state = self._queue_data[queue_id].prev_state
-            if (
-                prev_state
-                and queue.current_item
-                and prev_state["current_item_id"] == queue.current_item.queue_item_id
-            ):
-                prev_state["last_playing_elapsed_time"] = int(elapsed_time)
+            self._move_position_in_item(self._queue_data[queue_id], int(queue.elapsed_time))
             if queue.resume_pos:
-                queue.resume_pos = int(elapsed_time)
+                queue.resume_pos = int(queue.elapsed_time)
         self.mass.signal_event(
             EventType.QUEUE_TIME_UPDATED,
             object_id=queue_id,
@@ -3007,10 +2993,8 @@ class PlayerQueuesController(
         assert current_item.streamdetails is not None
         if queue.state == PlaybackState.PAUSED:
             queue.resume_pos = position
-        prev_state = self._queue_data[queue.queue_id].prev_state
-        if prev_state is not None and prev_state["current_item_id"] == current_item.queue_item_id:
-            # a seek within the item must not keep its position from before
-            prev_state["last_playing_elapsed_time"] = position
+        # a seek within the item must not keep its position from before
+        self._move_position_in_item(self._queue_data[queue.queue_id], position)
         self._repin_sleep_timer(queue.queue_id)
         await protocol.seek(position - int(current_item.streamdetails.seek_position))
 
@@ -3581,11 +3565,8 @@ class PlayerQueuesController(
         queue_data.announcement_position = None
         queue.playback_speed = get_current_playback_speed(queue)
         self._repin_sleep_timer(queue_id)
-        if (prev_state := queue_data.prev_state) and prev_state[
-            "current_item_id"
-        ] == queue_item.queue_item_id:
-            # a seek within the item must not keep its position from before
-            prev_state["last_playing_elapsed_time"] = int(queue.elapsed_time)
+        # a seek within the item must not keep its position from before
+        self._move_position_in_item(queue_data, int(queue.elapsed_time))
 
     async def _only_enqueues_by_default(
         self,
