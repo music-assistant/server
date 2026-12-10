@@ -105,7 +105,9 @@ to the device instead of starting a new stream. When it asks for its file again 
 own, the position is read back after one second, as the device sends no event for that seek.
 
 Pause, resume and stop go to the device through the SDK, and the position is read back after pause
-and resume. Next and previous go to the device only for a session it plays by itself, such as
+and resume. While the device loads a stream of our queue it refuses a pause but takes a stop, so the
+player reports `stops_on_pause` for that time and the player controller stops it instead. A pause the
+device refuses raises, so the queue keeps showing what the device does. Next and previous go to the device only for a session it plays by itself, such as
 Spotify Connect; the queue controller skips in a Music Assistant queue. The default playback
 quality is lossless uncompressed, with sample rates up to 192 kHz and 24 bit. There is no native
 announcement support; the player controller's default announcement path is used.
