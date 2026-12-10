@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
 
@@ -24,10 +25,17 @@ from music_assistant.providers.filesystem_local.helpers import album_from_folder
 from music_assistant.providers.filesystem_local.missing_tags import (
     TrackSummary,
     _from_cache,
+    _unit_folder,
+    album_question,
     release_question,
 )
 from music_assistant.providers.musicbrainz.models import MusicBrainzRelease
-from music_assistant.providers.musicbrainz.provider import ReleaseMatch, ReleaseTrack, TrackToMatch
+from music_assistant.providers.musicbrainz.provider import (
+    ReleaseMatch,
+    ReleaseTrack,
+    TrackToMatch,
+    pair_release_tracks,
+)
 from tests.providers.filesystem_local.test_album_artist_from_tracks import (
     INSTANCE_ID,
     PARSE_TAGS_TARGET,
@@ -45,6 +53,8 @@ if TYPE_CHECKING:
 QUEEN_MBID = "0383dadf-2a4e-4d10-a46a-e9e041da8eb3"
 JAZZ_TITLES = ("Mustapha", "Fat Bottomed Girls", "Jealousy")
 NEWS_TITLES = ("We Will Rock You", "We Are the Champions")
+# Jazz on two discs, for the disc folders of an album folder
+JAZZ_DISCS = (("Mustapha", "Fat Bottomed Girls"), ("Jealousy", "Bicycle Race"))
 
 
 @pytest.fixture(name="library")
@@ -176,6 +186,41 @@ def _musicbrainz_knows(*releases: MusicBrainzRelease, edition_certain: bool = Tr
     return _resolve
 
 
+def _musicbrainz_pairs(release: MusicBrainzRelease) -> Any:
+    """
+    Return a stand-in for `resolve_release_by_tracks` that pairs the tracks as MusicBrainz does.
+
+    :param release: The one release MusicBrainz has, whatever the album and artist asked for.
+    """
+
+    async def _resolve(
+        _album: str, _artist: str | None, tracks: Sequence[TrackToMatch]
+    ) -> ReleaseMatch | None:
+        paired = pair_release_tracks(release, tracks)
+        return ReleaseMatch(release, tuple(paired), True) if paired else None
+
+    return _resolve
+
+
+def _add_discs(
+    library: Library,
+    discs: Sequence[Sequence[str]] = JAZZ_DISCS,
+    folder: str = "Queen/Jazz",
+    **tags: str,
+) -> None:
+    """
+    Add files without album tags, by their title, in a disc folder `CD<n>` per disc.
+
+    :param library: The folder of the source.
+    :param discs: The titles of the files of each disc.
+    :param folder: The album folder of the disc folders.
+    :param tags: Tags every file gets as well.
+    """
+    for disc, titles in enumerate(discs, start=1):
+        for title in titles:
+            library.add(f"{folder}/CD{disc}/{title}.mp3", title=title, **tags)
+
+
 @contextmanager
 def _without_musicbrainz(mass: MusicAssistant) -> Iterator[None]:
     """
@@ -253,6 +298,7 @@ def _summary(
     artist: str | None = None,
     title: str = "Track",
     track: int | None = None,
+    disc: int | None = None,
 ) -> TrackSummary:
     """
     Return the summary of one file.
@@ -261,11 +307,12 @@ def _summary(
     :param artist: The main artist of the file.
     :param title: The title of the file.
     :param track: The track number of the file.
+    :param disc: The disc number of the file.
     """
     return TrackSummary(
         album=album,
         main_artist=artist,
-        disc=None,
+        disc=disc,
         track=track,
         compilation=False,
         has_album_artist=False,
@@ -339,15 +386,21 @@ def test_the_search_keys_of_a_folder(
     ("folder", "tracks"),
     [
         ("", {"1.mp3": _summary(), "2.mp3": _summary()}),
-        ("Jazz/CD1", {"Jazz/CD1/1.mp3": _summary(), "Jazz/CD1/2.mp3": _summary()}),
+        ("CD1", {"CD1/1.mp3": _summary(), "CD1/2.mp3": _summary()}),
         ("Jazz (Disc 2)", {"Jazz (Disc 2)/1.mp3": _summary(), "Jazz (Disc 2)/2.mp3": _summary()}),
         ("Jazz", {"Jazz/1.mp3": _summary()}),
         ("Jazz", {"Jazz/1.mp3": _summary(), "Jazz/2.mp3": _summary(album="Jazz")}),
     ],
-    ids=["root", "disc folder", "a disc in the folder name", "one file", "an album tag"],
+    ids=[
+        "root",
+        "disc folder under the root",
+        "a disc in the folder name",
+        "one file",
+        "an album tag",
+    ],
 )
 def test_folders_that_are_no_candidate(folder: str, tracks: dict[str, TrackSummary]) -> None:
-    """The root, a disc folder, a single file and a file with an album tag ask nothing."""
+    """The root, a disc folder without album folder, a single file and an album tag ask nothing."""
     assert release_question(folder, tracks) is None
 
 
@@ -371,6 +424,100 @@ def test_the_fingerprint_follows_the_question(change: dict[str, Any]) -> None:
     assert release_question("Other", tracks).fingerprint != fingerprint  # type: ignore[union-attr]
     renamed = {"Jazz/3.mp3" if path == "Jazz/1.mp3" else path: s for path, s in tracks.items()}
     assert release_question("Jazz", renamed).fingerprint != fingerprint  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize(
+    ("folder", "expected"),
+    [
+        ("Queen/Jazz/CD1", "Queen/Jazz"),
+        ("Queen/Jazz/Disc 2 - Bonus", "Queen/Jazz"),
+        ("Queen/Jazz", "Queen/Jazz"),
+        ("Queen/Hits/Vol. 2", "Queen/Hits/Vol. 2"),
+        ("Queen/Jazz CD1", "Queen/Jazz CD1"),
+        ("CD1", "CD1"),
+        ("", ""),
+    ],
+)
+def test_the_album_folder_of_a_folder(folder: str, expected: str) -> None:
+    """A disc folder belongs to its parent, any other folder is an album folder of its own."""
+    assert _unit_folder(folder) == expected
+
+
+def test_the_question_of_an_album_folder_holds_its_disc_folders() -> None:
+    """Files are named in the album folder, and take the disc their disc folder numbers."""
+    tracks = {
+        "Jazz/Mustapha.mp3": _summary(title="Mustapha"),
+        "Jazz/CD2/Jealousy.mp3": _summary(title="Jealousy"),
+        # a disc number of its own wins over that of its folder
+        "Jazz/Disc 2 - Bonus/Bicycle Race.mp3": _summary(title="Bicycle Race", disc=3),
+    }
+
+    question = release_question("Jazz", tracks)
+
+    assert question is not None
+    assert question.filenames == (
+        "CD2/Jealousy.mp3",
+        "Disc 2 - Bonus/Bicycle Race.mp3",
+        "Mustapha.mp3",
+    )
+    assert [track.disc_number for track in question.tracks] == [2, 3, None]
+
+
+def test_the_question_of_a_folder_without_disc_folders_is_unchanged() -> None:
+    """A folder without disc folders asks the question its outcome was stored with before."""
+    tracks = {
+        "Queen/Jazz/01 Mustapha.mp3": _summary(artist="Queen", title="Mustapha", track=1),
+        "Queen/Jazz/02 Fat Bottomed Girls.mp3": _summary(
+            album="Jazz", artist="ABBA", title="Fat Bottomed Girls", track=2, disc=1
+        ),
+        "Queen/Jazz/Jealousy.mp3": _summary(artist="Queen", title="Jealousy"),
+    }
+    without_album = {path: replace(summary, album=None) for path, summary in tracks.items()}
+    with_album = {path: replace(summary, album="jazz") for path, summary in tracks.items()}
+
+    folder_question = release_question("Queen/Jazz", without_album)
+    album_tag_question = album_question("Queen/Jazz", with_album, {"Queen/Jazz/Jealousy.mp3"})
+
+    assert folder_question is not None
+    assert album_tag_question is not None
+    filenames = ("01 Mustapha.mp3", "02 Fat Bottomed Girls.mp3", "Jealousy.mp3")
+    assert folder_question.filenames == album_tag_question.filenames == filenames
+    # as computed before album folders held their disc folders
+    assert (
+        folder_question.fingerprint
+        == "f9e560096c856f25d9823b4a1401a226c9638f28deb709e4d0ba04613c83cf22"
+    )
+    assert (
+        album_tag_question.fingerprint
+        == "a806df05f1d81476e965f423dd821237963174f1cefffc08b3e293f437cac4f9"
+    )
+
+
+def test_a_folder_number_tells_a_title_on_two_discs_apart() -> None:
+    """MusicBrainz pairs a title the release has on two discs only by the disc of its folder."""
+    release = _release(("Intro", "Mustapha"), ("Intro", "Jealousy"))
+    tracks = {
+        f"Jazz/CD{disc}/{title}.mp3": _summary(title=title, track=number)
+        for disc, titles in enumerate((("Intro", "Mustapha"), ("Intro", "Jealousy")), start=1)
+        for number, title in enumerate(titles, start=1)
+    }
+    question = release_question("Jazz", tracks)
+    assert question is not None
+    without_folder_discs = [track._replace(disc_number=None) for track in question.tracks]
+
+    paired = pair_release_tracks(release, question.tracks)
+
+    assert pair_release_tracks(release, without_folder_discs) is None
+    assert paired is not None
+    assert [
+        (filename, track.medium_position, track.track.position)
+        for filename, track in zip(question.filenames, paired, strict=True)
+    ] == [
+        ("CD1/Intro.mp3", 1, 1),
+        ("CD1/Mustapha.mp3", 1, 2),
+        ("CD2/Intro.mp3", 2, 1),
+        ("CD2/Jealousy.mp3", 2, 2),
+    ]
 
 
 def test_a_summary_of_an_older_layout_is_read_again() -> None:
@@ -906,3 +1053,104 @@ async def test_an_old_summaries_entry_is_read_again(
     assert len(await _sync(provider, library)) == 2 * len(JAZZ_TITLES)
 
     assert await _albums(mass) == {"Jazz / Queen": sorted(JAZZ_TITLES)}
+
+
+async def test_the_disc_folders_of_an_album_folder_are_one_release(
+    mass: MusicAssistant, library: Library, release_by_tracks: AsyncMock
+) -> None:
+    """Disc folders without album tags are asked as one album, their discs from their names."""
+    discs = (("Intro", "Mustapha"), ("Intro", "Jealousy"))
+    release_by_tracks.side_effect = _musicbrainz_pairs(_release(*discs))
+    _add_discs(library, discs)
+    provider = await _load_provider(mass, library)
+
+    await _sync(provider, library)
+
+    assert await _albums(mass) == {"Jazz / Queen": ["Intro", "Intro", "Jealousy", "Mustapha"]}
+    assert await _track(mass, "Queen/Jazz/CD2/Intro.mp3") == {
+        "album": "Jazz",
+        "disc": 2,
+        "track": 1,
+        "mbid": _mbid("recording-Intro"),
+        "artists": ["Queen"],
+    }
+    release_by_tracks.assert_awaited_once()
+    album, artist, tracks = release_by_tracks.await_args_list[0].args
+    assert (album, artist) == ("Jazz", "Queen")
+    assert [track.disc_number for track in tracks] == [1, 1, 2, 2]
+    stored = await provider.cache.get(
+        "Queen/Jazz", provider=INSTANCE_ID, category=CACHE_CATEGORY_FOLDER_RELEASES
+    )
+    assert sorted(stored["release"]["files"]) == [
+        "CD1/Intro.mp3",
+        "CD1/Mustapha.mp3",
+        "CD2/Intro.mp3",
+        "CD2/Jealousy.mp3",
+    ]
+
+
+async def test_an_album_folder_with_files_and_a_disc_folder_is_one_release(
+    mass: MusicAssistant, library: Library, release_by_tracks: AsyncMock
+) -> None:
+    """The files of the album folder itself and those of its disc folder make up the release."""
+    release_by_tracks.side_effect = _musicbrainz_knows(_release(*JAZZ_DISCS))
+    for title in JAZZ_DISCS[0]:
+        library.add(f"Queen/Jazz/{title}.mp3", title=title)
+    for title in JAZZ_DISCS[1]:
+        library.add(f"Queen/Jazz/CD2/{title}.mp3", title=title)
+    provider = await _load_provider(mass, library)
+
+    await _sync(provider, library)
+
+    assert await _albums(mass) == {"Jazz / Queen": sorted(sum(JAZZ_DISCS, ()))}
+    assert (await _track(mass, "Queen/Jazz/Mustapha.mp3"))["disc"] == 1
+    assert (await _track(mass, "Queen/Jazz/CD2/Bicycle Race.mp3"))["disc"] == 2
+    release_by_tracks.assert_awaited_once()
+
+
+async def test_a_change_in_one_disc_folder_asks_and_reads_the_whole_album(
+    mass: MusicAssistant, library: Library, release_by_tracks: AsyncMock
+) -> None:
+    """A file that comes to one disc folder asks the album again and reads the other disc too."""
+    release_by_tracks.side_effect = _musicbrainz_knows(_release(*JAZZ_DISCS))
+    # with the artist in their tags, the files ask one question each time
+    _add_discs(library, (JAZZ_DISCS[0], JAZZ_DISCS[1][:1]), artist="Queen")
+    provider = await _load_provider(mass, library)
+    await _sync(provider, library)
+    assert await _albums(mass) == {}
+    assert release_by_tracks.await_count == 1
+
+    library.add("Queen/Jazz/CD2/Bicycle Race.mp3", title="Bicycle Race", artist="Queen")
+
+    assert await _sync(provider, library) == sorted(f"{title}.mp3" for title in sum(JAZZ_DISCS, ()))
+    assert await _albums(mass) == {"Jazz / Queen": sorted(sum(JAZZ_DISCS, ()))}
+    assert (await _track(mass, "Queen/Jazz/CD1/Mustapha.mp3"))["track"] == 1
+    assert release_by_tracks.await_count == 2
+    assert await _sync(provider, library) == []
+    assert release_by_tracks.await_count == 2
+
+
+async def test_an_existing_library_gets_the_album_of_its_disc_folders(
+    mass: MusicAssistant, library: Library, release_by_tracks: AsyncMock
+) -> None:
+    """Disc folders with an outcome of their own get the release of their album folder."""
+    _add_discs(library)
+    provider = await _load_provider(mass, library)
+    with _without_musicbrainz(mass):
+        await _sync(provider, library)
+    # a disc folder alone was no question
+    for disc in ("CD1", "CD2"):
+        await provider.cache.set(
+            f"Queen/Jazz/{disc}",
+            {"question": "", "release": None},
+            provider=INSTANCE_ID,
+            category=CACHE_CATEGORY_FOLDER_RELEASES,
+        )
+    release_by_tracks.side_effect = _musicbrainz_knows(_release(*JAZZ_DISCS))
+
+    assert await _sync(provider, library) == sorted(f"{title}.mp3" for title in sum(JAZZ_DISCS, ()))
+
+    assert await _albums(mass) == {"Jazz / Queen": sorted(sum(JAZZ_DISCS, ()))}
+    release_by_tracks.assert_awaited_once()
+    assert await _sync(provider, library) == []
+    release_by_tracks.assert_awaited_once()

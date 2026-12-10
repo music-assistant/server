@@ -49,25 +49,29 @@ artist below, whatever its own artist is. A folder of loose singles, or one whos
 albums, gives no album, and neither does the root folder.
 
 A folder of music files of which none has an album tag is recognised as an album when MusicBrainz
-has a release whose whole track list is exactly the files of the folder. Only a folder other than
-the root and a disc folder, with at least two audio files, no CUE sheet and no unreadable file,
-asks. A disc folder is one whose name numbers a CD, disc or DVD (`CD1`, `Album Disc 2`); a volume,
-as in `Hits Vol. 2`, belongs to the album name. The folder name is only the search key, never the
-witness: the album name is the folder name without a year in front or behind and without the
-artist of an `Artist - Album` name. The artist is the main artist the files share; when they name
-none, the artist of the folder name, else the name of the parent folder (asked once more without
-an artist when that gives no match). Files of several main artists ask without an artist. Each
-file pairs with a release track by its title (its tag, else its file name), duration, disc and
-track number. A folder with one file too many or too few gets nothing.
+has a release whose whole track list is exactly the files of the folder. A folder is asked about
+together with its disc folders, the subfolders whose name starts with a numbered CD, disc or DVD
+(`CD1`, `Disc 2`, `CD 02`, `Disc 1 - Title`): an album on several discs is one question, stored at
+its album folder. Only a folder other than the root, with at least two audio files, no CUE sheet and
+no unreadable file, asks; a disc folder directly under the root and a folder whose name numbers a
+disc elsewhere (`Album CD1`, `Jazz (Disc 2)`) never do. A volume, as in `Hits Vol. 2` or a `Volume
+2` subfolder, belongs to the album name. The folder name is only the search key, never the witness:
+the album name is the folder name without a year in front or behind and without the artist of an
+`Artist - Album` name. The artist is the main artist the files share; when they name none, the
+artist of the folder name, else the name of the parent folder (asked once more without an artist
+when that gives no match). Files of several main artists ask without an artist. Each file pairs with
+a release track by its title (its tag, else its file name), duration, disc (its tag, else its file
+name, else the number of its disc folder) and track number. A folder with one file too many or too
+few gets nothing.
 
 An album its tags name is looked up the same way when its tags leave a gap: a file of it without a
 title, artist or track number tag, or no album artist tag on any of its files while their main
-artists differ (which would make it a Various Artists album, or an album per artist). An artist
-tag that names several artists ("A & B") is no gap. The album is the files of one folder that name
-it, with the files of that folder without an album tag that take it from the folder; a folder may
-hold several albums, each asked on its own. The same folders and files ask as above, at least two
-files, and the album is searched by its album tag and the main artist its files share, without an
-artist when they differ. An album whose files have all these tags is never asked.
+artists differ (which would make it a Various Artists album, or an album per artist). An artist tag
+that names several artists ("A & B") is no gap. The album is the files of one folder and its disc
+folders that name it, with the files of those folders without an album tag that take it from their
+folder; a folder may hold several albums, each asked on its own. The same folders and files ask as
+above, at least two files, and the album is searched by its album tag and the main artist its files
+share, without an artist when they differ. An album whose files have all these tags is never asked.
 
 The files of a matched folder or album are then read as if they carried the release in their tags,
 filling only what their tags lack: the album (the release title, for a file that has no album tag
@@ -88,24 +92,26 @@ An artist tag that says anything else stays as it is, without ids. The usual alb
 the rest, so all files of the folder land on the same album.
 
 The outcome of a folder or album, a release or none, is stored with a fingerprint of the question
-(the search keys and the track of every file); an album of several files that leaves no gap is
-stored as no question, a loose file stores nothing. It holds until the question changes; a folder or
-album without a release is also asked again when "read all files again" runs. MusicBrainz is only
-asked during a sync, at low priority, when the MusicBrainz provider is loaded and online metadata is
-enabled. A sync asks again for a folder whose question changed: one with a file it reads without an
-album tag, one a file went from, a matched one a file came to, and, after its walk, the folders of
-library tracks without an album that have no current outcome, which is how an existing library is
-recognised. It asks for an album when it reads a file of it whose tags may leave a gap (one without
-an album artist, title, artist or track number tag), and again for an album asked about before that
-a file it reads or found removed names or named. A file whose tags leave no gap only counts for an
-album asked about before; for any other album it asks nothing, and is read again in the same sync
-when another file gives that album a release. After its walk, a sync also settles the albums
-without an outcome in the folders of library albums by Various Artists that were read for an album
-artist, which is how an existing library gets the album artists of its compilations; an album that
-only lacks titles, artists or track numbers follows when one of its files changes, or when "read all
-files again" runs. A release stored without the titles and artists of its files stays valid, and is
-asked once more when a sync reads a file of its folder. When the outcome of a folder or album
-changes, all its files that did not take it yet are read again in the same sync.
+(the search keys and the track of every file, named by its path in the album folder, such as
+`CD1/01.flac`); an album of several files that leaves no gap is stored as no question, a loose file
+stores nothing. It holds until the question changes; a folder or album without a release is also
+asked again when "read all files again" runs. MusicBrainz is only asked during a sync, at low
+priority, when the MusicBrainz provider is loaded and online metadata is enabled. A sync asks again
+for a folder whose question changed: one with a file it reads without an album tag, one a file went
+from, a matched one a file came to, and, after its walk, the folders of library tracks without an
+album that have no current outcome, which is how an existing library is recognised. It asks for an
+album when it reads a file of it whose tags may leave a gap (one without an album artist, title,
+artist or track number tag), and again for an album asked about before that a file it reads or found
+removed names or named. A file in a disc folder counts for its album folder, so a change in one disc
+asks the whole album again. A file whose tags leave no gap only counts for an album asked about
+before; for any other album it asks nothing, and is read again in the same sync when another file
+gives that album a release. After its walk, a sync also settles the albums without an outcome in the
+folders of library albums by Various Artists that were read for an album artist, which is how an
+existing library gets the album artists of its compilations; an album that only lacks titles,
+artists or track numbers follows when one of its files changes, or when "read all files again" runs.
+A release stored without the titles and artists of its files stays valid, and is asked once more
+when a sync reads a file of its folder. When the outcome of a folder or album changes, all its files
+that did not take it yet are read again in the same sync.
 
 When MusicBrainz cannot be asked, asking stops for the rest of that sync. A folder or album whose
 question is the one its release answers keeps that release. Any other gets nothing for the files

@@ -27,7 +27,7 @@ from music_assistant.constants import UNKNOWN_ARTIST, VARIOUS_ARTISTS_MBID, VARI
 from music_assistant.controllers.metadata.constants import CONF_ENABLE_ONLINE_METADATA
 from music_assistant.helpers.json import json_dumps
 from music_assistant.helpers.throttle_retry import RequestPriority, request_priority
-from music_assistant.helpers.util import has_numbered_disc
+from music_assistant.helpers.util import disc_folder_number, has_numbered_disc
 from music_assistant.providers.musicbrainz.provider import TrackToMatch
 
 from .constants import (
@@ -160,6 +160,7 @@ class ReleaseQuestion:
     artist: str | None
     # an artist read from a folder name may be no artist of the album at all
     artist_from_folder: bool
+    # each file by its path in the album folder, such as `CD1/01.flac` in a disc folder
     filenames: tuple[str, ...]
     # the track of each file, in the order of the file names
     tracks: tuple[TrackToMatch, ...]
@@ -286,13 +287,15 @@ def release_question(folder: str, tracks: Mapping[str, TrackSummary]) -> Release
     """
     Return what to ask MusicBrainz for a folder, or None when it is no candidate for a release.
 
-    A candidate is a folder other than the root and a disc folder, with at least two audio files
-    of which none has an album tag. The album name is read from the folder name. The artist is
-    the main artist the files share; when they name none, the artist of an "Artist - Album" folder
-    name, else the name of the parent folder.
+    A candidate is a folder other than the root and one whose name numbers a disc, with at least
+    two audio files of which none has an album tag. The album name is read from the folder name.
+    The artist is the main artist the files share; when they name none, the artist of an
+    "Artist - Album" folder name, else the name of the parent folder. A file in a disc folder of
+    the folder (`CD1`, `Disc 2`) without a disc number of its own is on the disc that names.
 
     :param folder: The relative path of the folder.
-    :param tracks: The summary of each audio file of the folder, filled from its name.
+    :param tracks: The summary of each audio file of the folder and of its disc folders, filled
+        from its name.
     """
     folder_name = Path(folder).name
     if (
@@ -308,6 +311,7 @@ def release_question(folder: str, tracks: Mapping[str, TrackSummary]) -> Release
     if not main_artists and not folder_artist and (parent := os.path.dirname(folder)):
         folder_artist = Path(parent).name
     return _release_question(
+        folder,
         album,
         artist if main_artists else folder_artist,
         not main_artists and folder_artist is not None,
@@ -321,14 +325,15 @@ def album_question(
     """
     Return what to ask MusicBrainz for an album its tags name, or None when it is no candidate.
 
-    A candidate is in a folder other than the root and a disc folder, has at least two files,
-    and has a gap: a file without a title, artist or track number tag, or no album artist tag
-    on any of its files while their main artists differ. The album name is the album tag, the
-    artist the main artist all files share.
+    A candidate is in a folder other than the root and one whose name numbers a disc, has at
+    least two files, and has a gap: a file without a title, artist or track number tag, or no
+    album artist tag on any of its files while their main artists differ. The album name is the
+    album tag, the artist the main artist all files share. A file in a disc folder of the folder
+    is on its disc as in `release_question`.
 
     :param folder: The relative path of the folder.
-    :param album_tracks: The summary of each file of the album in the folder (see
-        `folder_albums`), filled from its name.
+    :param album_tracks: The summary of each file of the album in the folder and its disc folders
+        (see `folder_albums`), filled from its name.
     :param tag_gaps: The files whose tags lack a title, artist or track number.
     """
     if not folder or has_numbered_disc(Path(folder).name) or len(album_tracks) < 2:
@@ -347,7 +352,7 @@ def album_question(
         {track.main_artist for track in album_tracks.values() if track.main_artist}
     )
     return _release_question(
-        tagged[min(tagged)].album or "", _common_artist(main_artists), False, album_tracks
+        folder, tagged[min(tagged)].album or "", _common_artist(main_artists), False, album_tracks
     )
 
 
@@ -532,7 +537,7 @@ class AlbumTracks:
         if not (folder := item.relative_parent_path):
             return tags, fields
         album_name = tags.album or folder_album
-        album = _FolderAlbum(folder, album_key(album_name) if album_name else None)
+        album = _FolderAlbum(_unit_folder(folder), album_key(album_name) if album_name else None)
         if self._reads is None:
             release = await self._kept_release(album)
         elif (
@@ -548,7 +553,12 @@ class AlbumTracks:
             release = await self._release(album)
         if release is None:
             return tags, fields
-        return release.fill(item.filename, tags, fields, album_from_folder=bool(folder_album))
+        return release.fill(
+            _path_in_unit(item.relative_path, album.folder),
+            tags,
+            fields,
+            album_from_folder=bool(folder_album),
+        )
 
     async def album_artist_for(
         self, track_path: str, track: TrackSummary, folder: str, include_subfolders: bool
@@ -609,7 +619,7 @@ class AlbumTracks:
             }
             keys = {album_key(album) for album in albums}
             if folder:
-                named.update(_FolderAlbum(folder, key) for key in keys)
+                named.update(_FolderAlbum(_unit_folder(folder), key) for key in keys)
             changed = await self._names_changed(folder, before, removed)
             if albums:
                 changed |= await self._folder_album_changed(folder, before)
@@ -724,7 +734,7 @@ class AlbumTracks:
         if (
             stored is None
             and album.key is not None
-            and len((await self._folder(album.folder)).album_files(album.key)) < 2
+            and len((await self._unit(album.folder)).album_files(album.key)) < 2
         ):
             # nothing to ask or to store for a loose file, of which a folder can hold thousands
             return None
@@ -775,7 +785,7 @@ class AlbumTracks:
 
     async def _question(self, album: _FolderAlbum) -> ReleaseQuestion | None:
         """Return what to ask MusicBrainz for an album, None when it is no candidate."""
-        read = await self._folder(album.folder)
+        read = await self._unit(album.folder)
         # the tracks of a CUE sheet have their album, and an unreadable file may be any track
         if read.has_cue_sheet or read.has_unreadable_files:
             return None
@@ -827,25 +837,28 @@ class AlbumTracks:
         folders of library tracks without an album and the albums in the folders of library
         albums by Various Artists that have no current outcome.
         """
-        removed_folders = {os.path.dirname(path) for path in removed}
+        album_folders = {_unit_folder(folder) for folder in folders}
+        removed_folders = {_unit_folder(os.path.dirname(path)) for path in removed}
         to_settle: set[_FolderAlbum] = set()
         without_album: set[str] = set()
         various_artists: set[str] = set()
         if self._musicbrainz():
             to_settle = await self._albums_to_ask() - self._releases.keys()
-            without_album = await self._provider._folders_without_album()
+            without_album = {
+                _unit_folder(folder) for folder in await self._provider._folders_without_album()
+            }
             various_artists = {
                 os.path.dirname(path)
                 for path in await self._provider._various_artists_album_files()
             }
-        for folder in (folders | without_album) - {""}:
+        for folder in (album_folders | without_album) - {""}:
             await asyncio.sleep(0)
             if (album := _FolderAlbum(folder, None)) in self._releases:
                 continue
             stored = await self._stored_outcome(album)
             if (
                 (folder in without_album and (stored is None or stored.question is None))
-                or (stored is not None and stored.release is not None and folder in folders)
+                or (stored is not None and stored.release is not None and folder in album_folders)
                 or (stored is not None and folder in removed_folders)
             ):
                 to_settle.add(album)
@@ -866,7 +879,11 @@ class AlbumTracks:
         # a folder is read for every file without an album artist tag, so one never read
         # holds no album that lacks its album artist
         albums = await asyncio.to_thread(_albums_of_entry, folder, await self._cached_entry(folder))
-        return {_FolderAlbum(folder, key) for key, paths in albums.items() if len(paths) > 1}
+        return {
+            _FolderAlbum(_unit_folder(folder), key)
+            for key, paths in albums.items()
+            if len(paths) > 1
+        }
 
     async def _albums_to_ask(self) -> set[_FolderAlbum]:
         """Return the albums stored as not asked yet, as MusicBrainz could not be asked."""
@@ -878,7 +895,7 @@ class AlbumTracks:
             allow_bypass=False,
         )
         return {
-            _FolderAlbum(*entry)
+            _FolderAlbum(_unit_folder(entry[0]), entry[1])
             for entry in (stored if isinstance(stored, list) else ())
             if isinstance(entry, list)
             and len(entry) == 2
@@ -892,14 +909,14 @@ class AlbumTracks:
         """Return the files of the albums with another release now that did not take it yet."""
         files: dict[str, FileSystemItem] = {}
         # a sync of all files only has the files that passed over the release of their album
-        passed_over_folders = {os.path.dirname(path) for path in self._passed_over}
+        passed_over_folders = {_unit_folder(os.path.dirname(path)) for path in self._passed_over}
         for album in sorted(
             self._changed_releases, key=lambda album: (album.folder, album.key or "")
         ):
             await asyncio.sleep(0)
             if all_files_synced and album.folder not in passed_over_folders:
                 continue
-            read = await self._folder(album.folder)
+            read = await self._unit(album.folder)
             files.update(
                 (path, read.files[path])
                 for path in read.album_files(album.key)
@@ -983,6 +1000,16 @@ class AlbumTracks:
             while len(self._folders) > MAX_FOLDERS_IN_MEMORY:
                 self._folders.popitem(last=False)
         return await asyncio.shield(task)
+
+    async def _unit(self, folder: str) -> _Folder:
+        """Return the read album folder with the files of its disc folders, asked about as one."""
+        read = await self._folder(folder)
+        if not (discs := [sub for sub in read.subfolders if _unit_folder(sub) == folder]):
+            return read
+        unit = _Folder()
+        for part in (read, *[await self._folder(disc) for disc in discs]):
+            unit.add_folder(part)
+        return unit
 
     async def _read_folder(self, folder: str) -> _Folder:
         """Read the summaries of the audio files of a folder, from the cache where it can."""
@@ -1120,6 +1147,17 @@ class _Folder:
         # a folder can hold thousands of loose files
         self.names, self.filled = await asyncio.to_thread(_read_names, self.tracks, self.files)
 
+    def add_folder(self, other: _Folder) -> None:
+        """Add the audio files of another read folder, such as a disc folder of the album."""
+        self.tracks.update(other.tracks)
+        self.files.update(other.files)
+        self.names.update(other.names)
+        self.filled.update(other.filled)
+        for key, paths in other.albums.items():
+            self.albums[key] = sorted([*self.albums.get(key, []), *paths])
+        self.has_cue_sheet = self.has_cue_sheet or other.has_cue_sheet
+        self.has_unreadable_files = self.has_unreadable_files or other.has_unreadable_files
+
     def album_files(self, key: str | None) -> list[str]:
         """
         Return the files of an album of the folder, sorted.
@@ -1132,6 +1170,7 @@ class _Folder:
 class _FolderAlbum(NamedTuple):
     """An album in a folder, the unit MusicBrainz is asked about."""
 
+    # the album folder, which holds the files of its disc folders as well (see `_unit_folder`)
     folder: str
     # the album as compared between files, None for the files of a folder without album tags
     key: str | None
@@ -1226,25 +1265,51 @@ def _albums_of_entry(folder: str, stored: dict[str, object]) -> dict[str, list[s
 
 
 def _release_question(
-    album: str, artist: str | None, artist_from_folder: bool, tracks: Mapping[str, TrackSummary]
+    folder: str,
+    album: str,
+    artist: str | None,
+    artist_from_folder: bool,
+    tracks: Mapping[str, TrackSummary],
 ) -> ReleaseQuestion:
-    """Return the question for an album of the given files, in the order of their paths."""
+    """Return the question for an album of files in a folder, in the order of their paths."""
     paths = sorted(tracks)
     return ReleaseQuestion(
         album=album,
         artist=artist,
         artist_from_folder=artist_from_folder,
-        filenames=tuple(Path(path).name for path in paths),
+        filenames=tuple(_path_in_unit(path, folder) for path in paths),
         tracks=tuple(
             TrackToMatch(
                 title=tracks[path].title or Path(path).stem,
                 duration=tracks[path].duration,
-                disc_number=tracks[path].disc,
+                disc_number=(
+                    tracks[path].disc
+                    if tracks[path].disc is not None
+                    else _disc_of_folder(path, folder)
+                ),
                 track_number=tracks[path].track,
             )
             for path in paths
         ),
     )
+
+
+def _unit_folder(folder: str) -> str:
+    """Return the album folder of a folder: the parent of a disc folder, else the folder itself."""
+    parent, name = os.path.split(folder)
+    # a disc folder directly under the root has no album folder
+    return parent if parent and disc_folder_number(name) is not None else folder
+
+
+def _path_in_unit(path: str, folder: str) -> str:
+    """Return the path of a file in its album folder, its name for a file directly in it."""
+    return path.removeprefix(f"{folder}/")
+
+
+def _disc_of_folder(path: str, folder: str) -> int | None:
+    """Return the disc number the disc folder of a file in an album folder names, if any."""
+    parent = os.path.dirname(path)
+    return None if parent == folder else disc_folder_number(Path(parent).name)
 
 
 def _outcome_location(album: _FolderAlbum) -> tuple[str, int]:
