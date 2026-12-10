@@ -161,7 +161,9 @@ Once its source is opened, a buffer also knows the length of the item: `source_d
 A player that moves on to another track by itself, after a skip on the speaker or a track it gave up
 on, leaves the old track's buffer filling. On a provider with a stream limit that buffer holds the
 slot the new track needs, so the single-item route cancels it once the player asks for another track
-and no open request still streams the old one.
+and no open request still streams the old one. A track whose buffer still holds its audio from the start
+(`AudioBuffer.is_playable`, nothing dropped yet) needs no slot, so a request for it cancels nothing: a new
+leader of a group asks again for the track that plays now after the old leader fetched the next one.
 
 - **Users**: a buffer keeps track of its users (`BufferUser`). `get_buffer()` lists whoever only waits for the first audio, `get_raw_stream()` every open read stream (a speaker's request, a direct PCM consumer, the flow stream and the fade-in it collects ahead of time, a fade into the next track), and `get_queue_item_stream()` holds one user from the moment it takes the buffer until it ends, so the wait for a source slot and the time before its first read count as well.
 - **Claims**: a stream also claims the queue item it decided to play (`ItemClaims`). The claim is on the item, so it holds whichever buffer the item has or gets, also before the stream has it and when someone else creates it: the item stream for its whole life, the flow stream from the moment it selects a track. The route that serves a single item to a speaker claims it as well (`claim_item()`), from the moment it accepts the request until the request ends, so a queue change while the response is set up leaves the track the speaker asked for alone. Every stream takes its own claim away when it ends. A claim counts for the playback session its stream is part of, and no longer once the queue the item is on plays in another session or in none.

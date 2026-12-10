@@ -270,6 +270,21 @@ async def test_realtime_buffer_serves_the_position_it_was_seeded_at() -> None:
     assert not live.is_valid(67000)
 
 
+@pytest.mark.asyncio
+async def test_a_buffer_is_playable_once_its_source_delivered_audio() -> None:
+    """A buffer whose source still waits to start (for its stream slot) is valid, not playable."""
+    live = AudioBuffer(TEST_PCM_FORMAT, is_realtime=True)
+    assert live.is_valid(0)
+    playable = [live.is_playable]
+
+    await live._put(ONE_SECOND_CHUNK)
+    playable.append(live.is_playable)
+
+    await live.clear()
+    playable.append(live.is_playable)
+    assert playable == [False, True, False]
+
+
 def test_init_minimal_buffer() -> None:
     """AudioBuffer with MINIMAL preset has correct max size."""
     buf = AudioBuffer(TEST_PCM_FORMAT, buffer_size=BufferSize.MINIMAL)
