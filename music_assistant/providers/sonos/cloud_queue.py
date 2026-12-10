@@ -350,6 +350,6 @@ class SonosCloudQueue:
             error.get("type", "unknown"),
             title,
         )
-        player.note_failure(error.get("status"), wire_id)
+        player.note_failure(error.get("status"), wire_id, played_on=playing_on or reported_before)
         if wire_id:
             player.release_failed_item(wire_id, playing_on=playing_on)

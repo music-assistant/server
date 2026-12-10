@@ -1406,8 +1406,26 @@ async def test_a_speaker_giving_up_on_an_item_is_reported(
 
     assert "ERROR_LSE" in caplog.text
     assert "A Strange Happening" in caplog.text
-    player.note_failure.assert_called_once_with("ERROR_LSE", "track0@3")
+    player.note_failure.assert_called_once_with(
+        "ERROR_LSE", "track0@3", played_on=report_type == "update"
+    )
     player.update_elapsed_time.assert_not_called()
+
+
+async def test_a_final_report_after_an_update_counts_as_played_on() -> None:
+    """The speaker plays on after the update it sent first, so its final report does too."""
+    player = _player_for_error_reports()
+    cloud_queue = _make_cloud_queue()
+
+    for report_type in ("update", "final"):
+        request = MagicMock()
+        request.json = AsyncMock(return_value={"items": [_error_report(report_type)]})
+        await cloud_queue._handle_sonos_queue_time_played(player, request)
+
+    assert [call.kwargs for call in player.note_failure.call_args_list] == [
+        {"played_on": True},
+        {"played_on": True},
+    ]
 
 
 @pytest.mark.parametrize("served_as_file", [True, False], ids=["file", "stream"])

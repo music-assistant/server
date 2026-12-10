@@ -175,9 +175,11 @@ class SonosQueueWindow:
 # the whole batch until it gives up on the item.
 REPORTED_ERROR_HISTORY = 16
 
+# the reason a speaker gives for a sync error, which it also reports for an item it plays on in
+LARGE_SYNC_ERROR_REASON = "ERROR_LSE"
 # The reasons a speaker gives for running out of audio, and on how many items of one playback
 # session it does that before a warning names it.
-RAN_DRY_REASONS = ("ERROR_BUFFERING", "ERROR_LSE")
+RAN_DRY_REASONS = ("ERROR_BUFFERING", LARGE_SYNC_ERROR_REASON)
 RAN_DRY_WARNING_AT = 3
 # the reason a speaker gives for losing its connection to an item
 LOST_CONNECTION_REASON = "ERROR_LOST_CONNECTION"
@@ -1208,14 +1210,16 @@ class SonosPlayer(PlayerProtocol):
             self.served_item_id(wire_item_id)
         )
 
-    def note_failure(self, reason: object, wire_item_id: str) -> None:
+    def note_failure(self, reason: object, wire_item_id: str, played_on: bool = False) -> None:
         """
         Warn once per playback session about a speaker that keeps running out of audio.
 
         :param reason: The reason the speaker gave for a failure.
         :param wire_item_id: The failed item's id as the speaker reports it.
+        :param played_on: Whether the speaker played on in the item after the failure. A sync
+            error it played on after does not count.
         """
-        if reason not in RAN_DRY_REASONS:
+        if reason not in RAN_DRY_REASONS or (played_on and reason == LARGE_SYNC_ERROR_REASON):
             return
         if self._ran_dry[0] != self._loaded_session_id:
             self._ran_dry = (self._loaded_session_id, set())
