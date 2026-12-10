@@ -216,6 +216,7 @@ class SlotRig:
         mass.get_provider.side_effect = lambda instance, **_kwargs: (
             self.provider if instance == INSTANCE else None
         )
+        mass.metadata.musicbrainz = None
         mass.providers = [self.provider]
         mass.music.providers = []
         mass.config.get_raw_core_config_value.side_effect = lambda _core, _key, default: default
