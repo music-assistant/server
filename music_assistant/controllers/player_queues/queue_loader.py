@@ -57,6 +57,7 @@ from music_assistant.controllers.player_queues.autoplay import (
 from music_assistant.controllers.player_queues.base import _PlayerQueuesBase
 from music_assistant.controllers.player_queues.constants import (
     CONF_DEFAULT_ENQUEUE_OPTION_LIVE_SOURCES,
+    ENQUEUE_OPTION_AUTO,
     MANAGED_POOL_MAX,
     ORDERED_MEDIA_TYPES,
     PROBED_DURATION_MEDIA_TYPES,
@@ -1090,7 +1091,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
 
                     # handle default enqueue option if needed
                     if option is None:
-                        option = self._default_enqueue_option(media_item.media_type)
+                        option = self._default_enqueue_option(media_item.media_type, queue_id)
                         # settled from the resolved option for the same reason as the reset below
                         already_dynamic = queue.is_dynamic and option in (
                             QueueOption.ADD,
@@ -1460,11 +1461,15 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             return None
         return (instance.instance_id, item_id)
 
-    def _default_enqueue_option(self, media_type: MediaType) -> QueueOption:
+    def _default_enqueue_option(self, media_type: MediaType, queue_id: str) -> QueueOption:
         """
         Return the enqueue option a play request of the given media type uses when it names none.
 
+        An automatic default plays the media without replacing the queue while that queue is
+        playing or paused, and replaces it otherwise.
+
         :param media_type: The media type of the (first) requested item.
+        :param queue_id: The queue that plays the request.
         """
         # Radio uses the "live_sources" enqueue default — a live infinite
         # stream where REPLACE is almost always the right semantic. Other
@@ -1473,7 +1478,13 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             config_key = CONF_DEFAULT_ENQUEUE_OPTION_LIVE_SOURCES
         else:
             config_key = f"default_enqueue_option_{media_type.value}"
-        return QueueOption(self.get_config_value(config_key, return_type=str))
+        default = self.get_config_value(config_key, return_type=str)
+        if default != ENQUEUE_OPTION_AUTO:
+            return QueueOption(default)
+        queue = self.get(queue_id)
+        if queue is not None and queue.state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
+            return QueueOption.PLAY
+        return QueueOption.REPLACE
 
     @staticmethod
     def _starts_afresh(queue_data: PlayerQueueData, option: QueueOption | None) -> bool:
