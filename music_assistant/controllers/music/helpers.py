@@ -217,13 +217,21 @@ def fuzzy_search_items(
     limit: int,
     *,
     normalize_numbers: bool = False,
+    alternate_number_grouping: bool = False,
 ) -> list[MediaItemType]:
     """Return fuzzy matches sorted by RapidFuzz score, subject to the per-type limit."""
     if not items or limit <= 0:
         return []
-    query = normalize_number_words(search_query) if normalize_numbers else search_query
+    query = (
+        normalize_number_words(search_query, alternate_ambiguous=alternate_number_grouping)
+        if normalize_numbers
+        else search_query
+    )
     item_names = [
-        normalize_number_words(item.name) if normalize_numbers else item.name for item in items
+        normalize_number_words(item.name, alternate_ambiguous=alternate_number_grouping)
+        if normalize_numbers
+        else item.name
+        for item in items
     ]
     matches = process.extract(
         query,
@@ -236,7 +244,7 @@ def fuzzy_search_items(
     return [items[index] for _, _, index in matches]
 
 
-def normalize_number_words(value: str) -> str:
+def normalize_number_words(value: str, *, alternate_ambiguous: bool = False) -> str:
     """Normalize English number words, including spoken forms such as "one eighty two"."""
 
     def replace_number_words(match: re.Match[str]) -> str:
@@ -246,10 +254,29 @@ def normalize_number_words(value: str) -> str:
         if not number_words:
             return match.group()
         if (
+            len(number_words) == 3
+            and 1 <= _NUMBER_WORD_VALUES.get(number_words[0], 0) <= 9
+            and _NUMBER_WORD_VALUES.get(number_words[1], 0) in range(20, 100, 10)
+            and number_words[2] in _NUMBER_WORD_SCALES
+        ):
+            if alternate_ambiguous:
+                return (
+                    f"{_NUMBER_WORD_VALUES[number_words[0]]} "
+                    f"{_NUMBER_WORD_VALUES[number_words[1]]} "
+                    f"{_NUMBER_WORD_SCALES[number_words[2]]}"
+                )
+            return (
+                f"{_NUMBER_WORD_VALUES[number_words[0]]} "
+                f"{_NUMBER_WORD_VALUES[number_words[1]] * _NUMBER_WORD_SCALES[number_words[2]]}"
+            )
+        if (
             2 <= len(number_words) <= 3
             and 1 <= _NUMBER_WORD_VALUES.get(number_words[0], 0) <= 9
             and _NUMBER_WORD_VALUES.get(number_words[1], 0) in range(20, 100, 10)
-            and (len(number_words) == 2 or _NUMBER_WORD_VALUES.get(number_words[2], 0) < 10)
+            and (
+                len(number_words) == 2
+                or 0 <= _NUMBER_WORD_VALUES.get(number_words[2], -1) < 10
+            )
         ):
             return str(
                 _NUMBER_WORD_VALUES[number_words[0]] * 100
@@ -297,6 +324,14 @@ def number_search_variants(value: str) -> list[str]:
         if variant.casefold() != value.casefold():
             variants.add(variant)
     return sorted(variants)
+
+
+def number_search_fallback_variants(value: str) -> list[str]:
+    """Return secondary groupings for ambiguous spoken-number phrases."""
+    normalized = normalize_number_words(value, alternate_ambiguous=True)
+    if normalized == normalize_number_words(value):
+        return []
+    return [normalized]
 
 
 def copy_search_providers(
