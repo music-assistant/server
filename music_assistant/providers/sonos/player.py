@@ -2081,6 +2081,7 @@ class SonosPlayer(PlayerProtocol):
                 error.get("itemId"),
             )
             return
+        self.logger.debug("Speaker %s sent playbackError %s", self.display_name, error)
         reason = error.get("reason")
         self.logger.log(
             logging.DEBUG
