@@ -1113,7 +1113,10 @@ def compare_artist_credit(artist_name: str, artists: Sequence[Artist | ItemMappi
     Return whether an artist credit names the artists of a track.
 
     A station may credit several artists as one name ("FISHER & LAUREL",
-    "Calvin Harris feat. Rihanna") where a provider lists them as separate artists.
+    "Calvin Harris feat. Rihanna") where a provider lists them as separate
+    artists. The first artist is the primary one: a track that lists only it
+    still matches, while a track that credits several artists must name them
+    all.
 
     :param artist_name: The artist credit, as one string.
     :param artists: The artists of the track, as a track lists them.
@@ -1122,7 +1125,11 @@ def compare_artist_credit(artist_name: str, artists: Sequence[Artist | ItemMappi
     # a provider's artist name is one credit, so only a comma-separated list splits it:
     # 'Mumford & Sons' is one band, not 'Mumford' and 'Sons'
     named = {part for artist in artists for part in _artist_credit_list_group(artist.name)}
-    return bool(credited) and credited <= named
+    if not credited or not named or credited[0] not in named:
+        return False
+    # a track that credits several artists must name all of them; one that lists only the
+    # primary artist is not refused over a featured credit it omits
+    return len(named) == 1 or set(credited) <= named
 
 
 def compare_version(base_version: str, compare_version: str) -> bool:
@@ -1434,9 +1441,10 @@ def _artist_credit_key(name: str) -> str:
     return create_safe_string(name, True, True) or "".join(name.split()).casefold()
 
 
-def _credit_artist_parts(name: str) -> set[str]:
-    """Return the normalized artist names of one credit string."""
-    return {_artist_credit_key(part) for part in _CREDIT_ARTIST_SPLITTER.split(name) if part}
+def _credit_artist_parts(name: str) -> tuple[str, ...]:
+    """Return the normalized artist names of one credit string, in the order it names them."""
+    parts = (_artist_credit_key(part) for part in _CREDIT_ARTIST_SPLITTER.split(name) if part)
+    return tuple(dict.fromkeys(parts))
 
 
 def _track_versions_conflict(base_version: str, compare_version_value: str) -> bool:

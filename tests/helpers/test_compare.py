@@ -2424,3 +2424,20 @@ def test_compare_artist_credit_never_splits_a_band_name() -> None:
     assert (
         compare.compare_artist_credit("FISHER & LAUREL", _credit_artists("FISHER, LAUREL")) is True
     )
+
+
+def test_compare_artist_credit_primary_artist_covers_an_omitted_feature() -> None:
+    """A provider listing only the primary artist still matches a featured credit."""
+    assert (
+        compare.compare_artist_credit(
+            "Calvin Harris feat. Rihanna", _credit_artists("Calvin Harris")
+        )
+        is True
+    )
+    # a track that credits several artists must name them all
+    assert (
+        compare.compare_artist_credit(
+            "Calvin Harris feat. Rihanna", _credit_artists("Calvin Harris", "Someone Else")
+        )
+        is False
+    )

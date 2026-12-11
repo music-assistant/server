@@ -249,6 +249,31 @@ async def test_get_track_by_name_matches_a_combined_artist_credit() -> None:
     assert await controller.get_track_by_name("Staring At The Sun", "Someone Else") is None
 
 
+async def test_get_track_by_name_matches_a_featured_credit_on_the_primary_artist() -> None:
+    """A provider that lists only the primary artist matches the station's featured credit."""
+    controller = MusicController.__new__(MusicController)
+    track = Track(
+        item_id="1",
+        provider="test",
+        name="This Is What You Came For",
+        provider_mappings=set(),
+        artists=UniqueList(
+            [Artist(item_id="a", provider="test", name="Calvin Harris", provider_mappings=set())]
+        ),
+    )
+    controller.mass = MagicMock()
+    controller.mass.music.search = AsyncMock(return_value=SearchResults(tracks=[track]))
+
+    assert (
+        await controller.get_track_by_name(
+            "This Is What You Came For", "Calvin Harris feat. Rihanna"
+        )
+        is track
+    )
+    # the artist the track does not name is still part of the credit
+    assert await controller.get_track_by_name("This Is What You Came For", "Rihanna") is None
+
+
 async def test_get_track_by_name_does_not_match_part_of_a_band_name() -> None:
     """A credit naming part of a band does not resolve that band's track."""
     controller = MusicController.__new__(MusicController)
