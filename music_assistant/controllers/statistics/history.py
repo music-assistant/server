@@ -38,6 +38,7 @@ from music_assistant.helpers.provider_access import visible_music_sources
 from music_assistant.models.music_provider import MusicProvider
 
 MAX_CONCURRENT_HISTORY_FALLBACK_PROVIDERS = 3
+MIN_POSSIBLY_CAPPED_HISTORY_RESULTS = 20
 
 
 class HistoryMixin(_StatisticsBase):
@@ -57,10 +58,10 @@ class HistoryMixin(_StatisticsBase):
         Find provider candidates for historical tracks using bounded provider searches.
 
         The result corresponds to the input order. None means no candidate was found and
-        a provider result reached the search limit or lacks full track details. An empty
+        a provider result may have been truncated or lacks full track details. An empty
         result means no sufficiently supported candidate was found. Candidate lists may
         be incomplete and do not prove that no other matches exist. When an artist search
-        is capped, unmatched tracks are also searched by artist and title.
+        may have been truncated, unmatched tracks are also searched by artist and title.
 
         :param titles: Track titles.
         :param artists: Corresponding credited artists, at most five distinct artists.
@@ -136,7 +137,7 @@ class HistoryMixin(_StatisticsBase):
                     limit=50,
                     allowed_provider_instances={instance_id},
                 )
-                if len(results.tracks) >= 50:
+                if len(results.tracks) >= MIN_POSSIBLY_CAPPED_HISTORY_RESULTS:
                     capped_providers[key].append(instance_id)
                     incomplete.add(key)
                 elif any(not isinstance(item, Track) for item in results.tracks):
@@ -325,7 +326,11 @@ class HistoryMixin(_StatisticsBase):
                 allowed_provider_instances={provider},
             )
             track = _find_provider_track(results, provider, track_id)
-            if track is None and fallback_title is not None and len(results.tracks) >= 50:
+            if (
+                track is None
+                and fallback_title is not None
+                and len(results.tracks) >= MIN_POSSIBLY_CAPPED_HISTORY_RESULTS
+            ):
                 results = await self.mass.music.search_provider(
                     f"{search_artist.strip()} {fallback_title.strip()}",
                     provider,
@@ -417,7 +422,7 @@ class HistoryMixin(_StatisticsBase):
         capped_providers: dict[str, list[str]],
         providers: list[str],
     ) -> dict[tuple[str, str], list[Track]]:
-        """Search distinct unmatched artist and title pairs on capped providers."""
+        """Search distinct unmatched artist and title pairs on possibly capped providers."""
         title_names: dict[tuple[str, str], str] = {}
         fallback_keys: set[tuple[str, str]] = set()
         for title, artist, album, mbid in metadata:
