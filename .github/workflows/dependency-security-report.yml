@@ -76,7 +76,7 @@ jobs:
             const { findPullRequest } = require(
               `${process.env.GITHUB_WORKSPACE}/.github/scripts/pr-event.cjs`);
             const pr = await findPullRequest({ github, context, core });
-            if (!pr || !['dev', 'stable'].includes(pr.base.ref)) {
+            if (!pr || !['dev', 'rc', 'stable'].includes(pr.base.ref)) {
               return;
             }
 
@@ -170,7 +170,7 @@ jobs:
             const openPrs = assoc.filter(p =>
               p.state === 'open' &&
               p.head.sha === headSha &&
-              ['dev', 'stable'].includes(p.base.ref)
+              ['dev', 'rc', 'stable'].includes(p.base.ref)
             );
             if (openPrs.length === 0) {
               core.info(`No open PR found for head ${headSha}; nothing to report.`);

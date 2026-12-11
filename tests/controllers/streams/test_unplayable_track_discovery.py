@@ -120,6 +120,7 @@ def _mass(providers: list[MagicMock]) -> MagicMock:
     mass = MagicMock()
     mass.providers = providers
     mass.get_provider.side_effect = lambda instance, **_kwargs: by_instance.get(instance)
+    mass.metadata.musicbrainz = None
     mass.player_queues.queue_data_or_none.return_value = None
     mass.webserver.auth.get_user = AsyncMock(return_value=None)
     mass.streams.get_config_value.side_effect = lambda key, *_args, **_kwargs: (
@@ -464,10 +465,7 @@ def _musicbrainz_links_to_spotify(
             ],
         )
     )
-    providers = {provider.instance_id: provider for provider in mass.providers}
-    mass.get_provider.side_effect = lambda instance, **_kwargs: (
-        musicbrainz if instance == "musicbrainz" else providers.get(instance)
-    )
+    mass.metadata.musicbrainz = musicbrainz
     mass.music.get_provider_instances = MagicMock(return_value=[spotify])
     mass.music.tracks.get_provider_item = AsyncMock(
         return_value=Track(

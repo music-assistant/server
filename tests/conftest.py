@@ -8,7 +8,7 @@ import tempfile
 import threading
 from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, PropertyMock
 
 import pytest
 from music_assistant_models import helpers as models_helpers
@@ -204,6 +204,10 @@ async def _music_mass_context(
         mass_instance.metadata = MagicMock()
         mass_instance.metadata.schedule_update_metadata = MagicMock()
         mass_instance.metadata.invalidate_image_cache = AsyncMock()
+        # MusicBrainz as the real controller finds it: on the providers this server loaded
+        type(mass_instance.metadata).musicbrainz = PropertyMock(
+            side_effect=lambda: mass_instance.get_provider("musicbrainz")
+        )
         # real custom image storage on top of the mocked metadata controller
         image_store = ImageProxyMixin()
         image_store.mass = mass_instance

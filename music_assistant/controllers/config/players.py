@@ -1377,6 +1377,11 @@ class PlayerConfigMixin:
             advanced=False,
             default_value=player.expose_to_ha_by_default,
         )
+        if player.type == PlayerType.SOURCE:
+            # an audio input is always hidden and never exposed; its entries are kept with
+            # these values, as Home Assistant reads a missing expose value as True
+            hide_in_ui_entry = _fixed_value_entry(hide_in_ui_entry, True)
+            expose_to_ha_entry = _fixed_value_entry(expose_to_ha_entry, False)
         # announcements and player controls do not apply to a player that renders no audio
         if player.type not in PLAYBACK_TARGET_TYPES:
             return [hide_in_ui_entry, expose_to_ha_entry, icon_entry]
@@ -2080,3 +2085,15 @@ def _create_playback_method_config_entry(player: PlayerProtocol) -> ConfigEntry:
         category="protocol_generic",
         requires_reload=True,
     )
+
+
+def _fixed_value_entry(entry: ConfigEntry, value: bool) -> ConfigEntry:
+    """
+    Return a hidden copy of a boolean entry that always holds the given value.
+
+    A stored value falls back to it, and a save of another value is refused.
+
+    :param entry: The entry to copy.
+    :param value: The value the entry holds.
+    """
+    return replace(entry, hidden=True, default_value=value, validate=lambda val: val is value)

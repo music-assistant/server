@@ -8,8 +8,8 @@ The server package is attached to GitHub releases only; it is not published to P
 
 | Channel | Source branch | Version format | GitHub release |
 |---|---|---|---|
-| Stable | `stable` | `X.Y.Z` | Release |
-| RC | `stable` | `X.Y.ZrcN` | Prerelease |
+| Stable | `stable`; `X.Y.0` from `rc` | `X.Y.Z` | Release |
+| RC | `rc` | `X.Y.ZrcN` | Prerelease |
 | Beta | `dev` | `X.Y.ZbN` | Prerelease |
 | Nightly | `dev` | `X.Y.Z.devN` | Prerelease |
 
@@ -21,16 +21,38 @@ frontend-version extraction even if the branch advances during the run.
 Automatic versions come from Git tags, not release records. The workflow validates the
 previous channel tag's relationship to `source_sha` and counts its Git commit range.
 Deleted release records therefore cannot make a tag/version reusable. Stable automatic
-releases continue to increment the patch component only. A stable auto-release fails
-early while an RC newer than the latest stable tag exists; dispatch the next stable
-release manually via the Create Release workflow instead. Nightlies require at least two
-commits after the previous nightly tag.
+releases continue to increment the patch component only; a stable `X.Y.0` is dispatched
+via the Create Release workflow (see [Branches and the RC window](#branches-and-the-rc-window)).
+Nightlies require at least two commits after the previous nightly tag.
+
+## Branches and the RC window
+
+`dev` carries the next minor version. `stable` carries only the released stable line: its
+`X.Y.Z` patch releases, fed by the backport-to-stable workflow. `rc` carries the release
+candidates and only ever moves by a fast-forward to a `dev` commit. Between RC windows it
+stays at the last RC, which `dev` contains, so the next RC1 is a fast-forward again.
+
+1. **RC1 and every later RC:** fast-forward `rc` to `dev`, then run **Auto Release** with
+   channel `rc`. `BASE_IMAGE_VERSION_RC` in `release.yml` is the base image of the code on
+   `rc`: when the fast-forward brings a newer base image from `dev`, first raise it to the
+   beta pin on `dev`, so the fast-forward carries it.
+2. **Stable patches** of the current line come from `stable` as usual, also during the RC
+   window.
+3. **`X.Y.0`:** run **Create Release** with channel `stable` and version `X.Y.0`. It builds
+   from `rc` and releases exactly the commit of the newest `X.Y.0rcN` tag, then moves
+   `stable` to that commit once the release is published. It fails without an `X.Y.0rcN`
+   tag, and while `stable` holds commits after its latest stable tag that no release
+   shipped, because moving `stable` would drop them.
+4. **After `X.Y.0`:** set `BASE_IMAGE_VERSION_STABLE` to the RC pin on `dev`, and backport
+   it so pull requests into `stable` test on it too. Until then a stable patch fails the
+   preflight's PyAV check.
 
 ## Publishing sequence
 
 Only one release workflow runs at a time, and queued runs are never cancelled.
 
-1. Resolve the channel branch and exact `source_sha`.
+1. Resolve the channel branch and exact `source_sha`, which must continue from the
+   previous release of its channel.
 2. Require the repository's immutable-release setting using a short-lived GitHub App
    token with Administration read access.
 3. If the version is not already published, run the full test workflow against
@@ -55,7 +77,8 @@ Only one release workflow runs at a time, and queued runs are never cancelled.
    release would show the unsupported installation warning.
 7. Revalidate the draft, recheck the immutable-release setting, and publish once.
 8. Require an immutable release, the tag at `source_sha`, matching release assets,
-   successful release and asset attestations, and the same exact OCI digest.
+   successful release and asset attestations, and the same exact OCI digest. A stable
+   `X.Y.0` then moves `stable` to `source_sha`, unless `stable` moved since step 1.
 9. Promote that digest without rebuilding to the channel aliases:
    - Stable: `X.Y`, `X`, `stable`, `latest`
    - RC and beta: `beta`
@@ -95,8 +118,9 @@ The scheduled workflow checks nightly releases automatically. For a manual versi
 
 Auto-release calculates the next version and invokes **Create Release** with its captured
 source SHA. **Create Release** can also be dispatched directly with an explicit version;
-for direct runs it resolves and freezes the current channel branch head itself unless you
-pass `source_sha` to recover an exact draft or published release source.
+for direct runs it resolves and freezes the current channel branch head itself (for a
+stable `X.Y.0`: the commit of its newest RC) unless you pass `source_sha` to recover an
+exact draft or published release source.
 
 Always dispatch **Auto Release** and **Create Release** from `dev`, also for stable and
 RC releases. The workflows check out their release tooling (version calculation, release
@@ -166,7 +190,7 @@ The App installation must include these selected repositories:
 
 | Repository | Token permission used by this workflow |
 |---|---|
-| `music-assistant/server` | Administration: read |
+| `music-assistant/server` | Administration: read; Contents and Workflows: write (moving `stable`) |
 | `music-assistant/appvars` | Contents: read |
 | `music-assistant/home-assistant-addon` | Contents: write |
 | `music-assistant/app.music-assistant.io` | Contents: write |

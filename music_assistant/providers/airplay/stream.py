@@ -1157,9 +1157,8 @@ class AirPlayStream:
                 owner.schedule_group_rejoin(rejoin_candidates, group_id)
         if (
             (owner is not player or player.speakers)
-            and not was_leader
-            and not owner.synced_to
             and (session := self.session)
+            and session.feeds_only(owner)
         ):
             # a set plays on all of its speakers or not at all
             self.mass.create_task(session.stop())

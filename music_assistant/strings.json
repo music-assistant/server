@@ -1278,9 +1278,6 @@
     "loudness": {
       "name": "Loudness"
     },
-    "mono_mode": {
-      "name": "Mono"
-    },
     "music_surround_level": {
       "name": "Surround level (music)"
     },
@@ -1298,9 +1295,6 @@
     },
     "sleep": {
       "name": "Sleep timer"
-    },
-    "spatial_audio": {
-      "name": "Spatial audio"
     },
     "speaker_a": {
       "name": "Speaker A"

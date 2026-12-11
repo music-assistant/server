@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 import pytest
 from music_assistant_models.enums import (
     MediaType,
+    PlaybackState,
     PlayerFeature,
     PlayerType,
     ProtocolRole,
@@ -38,6 +39,7 @@ from music_assistant_models.media_items import (
 )
 from music_assistant_models.player_control import PlayerControl
 from music_assistant_models.player_queue import PlayerQueue
+from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.constants import (
@@ -70,6 +72,8 @@ RELEASE = {
 }
 # the protocol of each player: the device of a and b, the group protocol of g
 PROTOCOL_IDS = {"a": "device_a", "b": "device_b", "g": "group_g"}
+# the queue states in which a queue is in use, so an automatic track default keeps it
+IN_USE_STATES = [PlaybackState.PLAYING, PlaybackState.PAUSED]
 
 
 def _caller(user: str, kind: str) -> contextlib.AbstractContextManager[None]:
@@ -159,6 +163,22 @@ class _Setup:
         if kind is not None:
             member = players._players["a"].state
             assert (member.synced_to or member.active_group) == OWNER[kind]
+
+    def hold(self, queue_id: str, state: PlaybackState) -> None:
+        """Give the queue an earlier track "e0" as its current item, in the given state."""
+        queue_data = self.queues._queue_data[queue_id]
+        queue_data.items = [
+            QueueItem(
+                queue_id=queue_id,
+                queue_item_id="e0",
+                name="Track e0",
+                duration=180,
+                media_item=_track("e0"),
+            )
+        ]
+        queue_data.queue.items = 1
+        queue_data.queue.current_index = 0
+        queue_data.queue.state = state
 
     def items(self, queue_id: str) -> list[str]:
         """Return the item ids in the given queue."""
@@ -594,3 +614,101 @@ async def test_a_player_that_is_not_captured_is_untouched(option: QueueOption) -
     assert setup.items("a") == ["t1"]
     assert setup.played == ([("a", "a")] if option in STARTING_OPTIONS else [])
     assert setup.released == []
+
+
+@pytest.mark.parametrize("state", IN_USE_STATES)
+async def test_an_automatic_track_default_keeps_a_queue_in_use(state: PlaybackState) -> None:
+    """A track without an option is played without replacing a queue that plays or is paused."""
+    setup = _Setup(None, False, "auto")
+    setup.hold("a", state)
+
+    await setup.queues.play_media("a", _track())
+
+    assert setup.items("a") == ["e0", "t1"]
+    assert setup.played == [("a", "a")]
+
+
+async def test_an_automatic_track_default_replaces_an_idle_queue() -> None:
+    """A track without an option replaces the queue when nothing plays on it."""
+    setup = _Setup(None, False, "auto")
+    setup.hold("a", PlaybackState.IDLE)
+
+    await setup.queues.play_media("a", _track())
+
+    assert setup.items("a") == ["t1"]
+    assert setup.played == [("a", "a")]
+
+
+async def test_a_stored_play_default_keeps_an_idle_queue() -> None:
+    """A track default the user set to keep the queue keeps it, also when nothing plays."""
+    setup = _Setup(None, False, QueueOption.PLAY.value)
+    setup.hold("a", PlaybackState.IDLE)
+
+    await setup.queues.play_media("a", _track())
+
+    assert setup.items("a") == ["e0", "t1"]
+
+
+@pytest.mark.parametrize(
+    ("state", "option", "expected"),
+    [
+        (PlaybackState.PLAYING, QueueOption.REPLACE, ["t1"]),
+        (PlaybackState.IDLE, QueueOption.ADD, ["e0", "t1"]),
+    ],
+)
+async def test_an_explicit_option_ignores_the_automatic_track_default(
+    state: PlaybackState, option: QueueOption, expected: list[str]
+) -> None:
+    """A request that names its option is loaded with it, whatever the automatic default says."""
+    setup = _Setup(None, False, "auto")
+    setup.hold("a", state)
+
+    await setup.queues.play_media("a", _track(), option)
+
+    assert setup.items("a") == expected
+
+
+@pytest.mark.parametrize("state", IN_USE_STATES)
+@pytest.mark.parametrize("kind", KINDS)
+async def test_an_automatic_track_default_keeps_the_owner_queue_in_use(
+    kind: str, state: PlaybackState
+) -> None:
+    """With the setting off, the owner's queue in use is kept, the player's own queue is idle."""
+    setup = _Setup(kind, False, "auto")
+    setup.hold(OWNER[kind], state)
+
+    await setup.queues.play_media("a", _track())
+
+    assert setup.items(OWNER[kind]) == ["e0", "t1"]
+    assert setup.items("a") == []
+    assert setup.played == [(OWNER[kind], OWNER[kind])]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_an_automatic_track_default_replaces_an_idle_owner_queue(kind: str) -> None:
+    """With the setting off, an idle owner's queue is replaced, the player's own queue in use."""
+    setup = _Setup(kind, False, "auto")
+    setup.hold(OWNER[kind], PlaybackState.IDLE)
+    setup.queues._queue_data["a"].queue.state = PlaybackState.PLAYING
+
+    await setup.queues.play_media("a", _track())
+
+    assert setup.items(OWNER[kind]) == ["t1"]
+    assert setup.played == [(OWNER[kind], OWNER[kind])]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_an_automatic_track_default_follows_the_own_queue_with_the_setting_on(
+    kind: str,
+) -> None:
+    """With the setting on, the player's own idle queue is replaced, the owner plays on."""
+    setup = _Setup(kind, True, "auto")
+    setup.hold(OWNER[kind], PlaybackState.PLAYING)
+    setup.hold("a", PlaybackState.IDLE)
+
+    await setup.queues.play_media("a", _track())
+
+    assert setup.items("a") == ["t1"]
+    assert setup.items(OWNER[kind]) == ["e0"]
+    assert setup.played == [("a", "a")]
+    assert setup.released == [RELEASE[kind]]

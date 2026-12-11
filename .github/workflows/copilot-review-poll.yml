@@ -69,7 +69,7 @@ jobs:
           github-token: ${{ steps.bot_token.outputs.token }}
           script: |
             const { owner, repo } = context.repo;
-            const BASES = ['dev', 'stable'];
+            const BASES = ['dev', 'rc', 'stable'];
             // dev ruleset's required status checks, with the conclusions that count as green. `test`
             // is skipped on docs-only PRs, but also when `changes` fails, hence `changes` is required.
             const REQUIRED = { changes: ['success'], lint: ['success'], test: ['success', 'skipped'] };

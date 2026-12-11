@@ -64,7 +64,6 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.media_capabilities import AudioStreamMixin
     from music_assistant.models.provider import Provider
-    from music_assistant.providers.musicbrainz import MusicbrainzProvider
 
 
 class SourceSelection:
@@ -609,11 +608,7 @@ class SourceSelection:
         if (
             not self.mass.provider_proxy.active
             or not self.mass.metadata.link_providers_via_musicbrainz
-            or not (
-                musicbrainz := cast(
-                    "MusicbrainzProvider | None", self.mass.get_provider("musicbrainz")
-                )
-            )
+            or not (musicbrainz := self.mass.metadata.musicbrainz)
         ):
             return {}
         try:

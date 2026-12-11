@@ -585,12 +585,18 @@ CONF_ENTRY_VOLUME_NORMALIZATION_TARGET = ConfigEntry(
 # Note: the crossfade_mode select entry (standard/smart) is built dynamically in the config
 # controller because its options and default depend on smart fades availability.
 
+# Minimum overlap worth blending; below this the tail plays out and the boundary
+# is a hard cut. The configured mode picks the fade, this only decides whether a
+# boundary can carry one at all. It is also the shortest duration the crossfade
+# duration setting offers.
+MIN_CROSSFADE_DURATION: Final[int] = 3
+
 # Crossfade duration is a global-only (queue controller) setting; it is read fresh per stream, so a
 # change applies on the next track (no reload needed — a reload of the queues core is disruptive).
 CONF_ENTRY_CROSSFADE_DURATION = ConfigEntry(
     key=CONF_CROSSFADE_DURATION,
     type=ConfigEntryType.INTEGER,
-    range=(1, 15),
+    range=(MIN_CROSSFADE_DURATION, 15),
     default_value=8,
     category="crossfade",
     depends_on=CONF_CROSSFADE_MODE,
