@@ -259,6 +259,7 @@ async def search_history_candidates(
 
     Results follow the input order. Null means no candidate was found in incomplete results.
     Candidate lists may be incomplete, and a single candidate is not proof of identity.
+    Unmatched tracks may be searched by artist and title when an artist search is capped.
 
     :param titles: Track titles.
     :param artists: Corresponding artists; at most five distinct artists.
@@ -283,6 +284,7 @@ async def import_track_play(
     provider: str = "library",
     search_artist: str | None = None,
     search_title: str | None = None,
+    fallback_title: str | None = None,
 ) -> dict[str, str]:
     """
     Preview or import one historical play of a library or provider track.
@@ -297,6 +299,7 @@ async def import_track_play(
     :param provider: Provider instance or domain, or ``library`` for a library track.
     :param search_artist: Artist from a prior candidate search, required for provider imports.
     :param search_title: Title from a prior single-track search, if applicable.
+    :param fallback_title: Title for a prior automatic fallback search, if applicable.
     """
     return {
         "status": await mass.statistics.import_track_play(
@@ -307,6 +310,7 @@ async def import_track_play(
             provider=provider,
             search_artist=search_artist,
             search_title=search_title,
+            fallback_title=fallback_title,
         )
     }
 

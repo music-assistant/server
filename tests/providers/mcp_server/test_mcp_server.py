@@ -158,6 +158,7 @@ async def test_import_history_tool_previews_by_default(
         provider="library",
         search_artist=None,
         search_title=None,
+        fallback_title=None,
     )
 
 
@@ -186,10 +187,11 @@ async def test_history_candidates_tool_forwards_results(
     search.assert_awaited_once_with(["Title"], ["Artist"], ["Album"], [""], ["test-provider"], True)
 
 
-async def test_import_history_tool_forwards_single_track_search(
-    mass: MusicAssistant, admin_token: str
+@pytest.mark.parametrize("title_field", ["search_title", "fallback_title"])
+async def test_import_history_tool_forwards_title_search(
+    mass: MusicAssistant, admin_token: str, title_field: str
 ) -> None:
-    """The MCP tool forwards the selected track search for provider validation."""
+    """The MCP tool forwards title searches for provider validation."""
     with patch.object(
         mass.statistics, "import_track_play", AsyncMock(return_value="would_import")
     ) as importer:
@@ -202,7 +204,7 @@ async def test_import_history_tool_forwards_single_track_search(
                     "played_at": 1_000.25,
                     "provider": "test-provider",
                     "search_artist": "Artist",
-                    "search_title": "Title",
+                    title_field: "Title",
                 },
             ),
             admin_token,
@@ -216,7 +218,8 @@ async def test_import_history_tool_forwards_single_track_search(
         allow_duplicate=False,
         provider="test-provider",
         search_artist="Artist",
-        search_title="Title",
+        search_title="Title" if title_field == "search_title" else None,
+        fallback_title="Title" if title_field == "fallback_title" else None,
     )
 
 
