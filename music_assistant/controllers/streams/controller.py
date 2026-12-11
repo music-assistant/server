@@ -211,6 +211,10 @@ _HLS_PART_PATTERN = (
     f"{re.escape(PLAYLIST_NAME)}|{re.escape(INIT_SEGMENT_NAME)}|\\d+{re.escape(SEGMENT_SUFFIX)}"
 )
 
+# the most bytes of one field of an ICY metadata block: the title of a stream or the url of
+# its image. A block holds at most 255 * 16 bytes, its length byte counting units of 16
+_ICY_FIELD_MAX_BYTES = 1024
+
 
 def _log_not_found(
     handler: Callable[[StreamsController, web.Request], Coroutine[Any, Any, web.StreamResponse]],
@@ -3394,7 +3398,23 @@ class StreamsController(CoreController):
         """
         if request.headers.get("Icy-MetaData", "") != "1":
             return None
-        return _IcyFraming(self.audio_analysis, current_item, full=full)
+        return _IcyFraming(
+            lambda: _icy_metadata_block(self.audio_analysis, current_item(), full=full),
+            full=full,
+        )
+
+    def _icy_title_framing(
+        self, request: web.Request, title: Callable[[], str]
+    ) -> _IcyFraming | None:
+        """
+        Return the ICY framing of a stream with a title alone, None when the player asks for none.
+
+        :param request: The stream request.
+        :param title: Returns the title of what the stream plays at the moment it is called.
+        """
+        if request.headers.get("Icy-MetaData", "") != "1":
+            return None
+        return _IcyFraming(lambda: _icy_block(title()), full=False)
 
     def _get_flow_start_item(self, queue: PlayerQueue, queue_item_id: str) -> QueueItem | None:
         """
@@ -3607,23 +3627,15 @@ class StreamsController(CoreController):
 class _IcyFraming:
     """Frames the titles of what a stream plays into its audio, as ICY metadata."""
 
-    def __init__(
-        self,
-        audio_analysis: AudioAnalysisController,
-        current_item: Callable[[], QueueItem | None],
-        *,
-        full: bool,
-    ) -> None:
+    def __init__(self, metadata_block: Callable[[], bytes], *, full: bool) -> None:
         """
         Initialize the framing of one stream.
 
-        :param audio_analysis: The controller that tells the metadata shown for a stream.
-        :param current_item: Returns the item the stream plays at the moment it is called.
-        :param full: Whether to add the image of the item.
+        :param metadata_block: Returns the metadata block of what the stream plays at the
+            moment it is called.
+        :param full: Whether the blocks carry an image, which sends them less often.
         """
-        self._audio_analysis = audio_analysis
-        self._current_item = current_item
-        self._full = full
+        self._metadata_block = metadata_block
         self._interval = 256000 if full else 16384
         self._bytes_until_meta = self._interval
 
@@ -3643,9 +3655,7 @@ class _IcyFraming:
             yield head
             self._bytes_until_meta -= len(head)
             if self._bytes_until_meta == 0:
-                yield _icy_metadata_block(
-                    self._audio_analysis, self._current_item(), full=self._full
-                )
+                yield self._metadata_block()
                 self._bytes_until_meta = self._interval
 
 
@@ -3707,12 +3717,39 @@ def _icy_metadata_block(
         title = current_item.name
     else:
         title = "Music Assistant"
-    metadata = f"StreamTitle='{title}';".encode()
-    if full and current_item and current_item.image:
-        metadata += f"StreamURL='{current_item.image.path}'".encode()
+    image_url = current_item.image.path if full and current_item and current_item.image else None
+    return _icy_block(title, image_url)
+
+
+def _icy_block(title: str, image_url: str | None = None) -> bytes:
+    """
+    Return the length-prefixed ICY metadata block that shows a title.
+
+    :param title: The title to show.
+    :param image_url: The url of an image to send along, if any.
+    """
+    metadata = f"StreamTitle='{_icy_field(title)}';".encode()
+    if image_url:
+        metadata += f"StreamURL='{_icy_field(image_url)}'".encode()
     while len(metadata) % 16 != 0:
         metadata += b"\x00"
-    return chr(len(metadata) // 16).encode() + metadata
+    return bytes([len(metadata) // 16]) + metadata
+
+
+def _icy_field(value: str) -> str:
+    """
+    Return a value that fits in a field of an ICY metadata block.
+
+    Drops control characters and every "';", which would end the field early, and cuts the
+    value to _ICY_FIELD_MAX_BYTES, so a block with two fields stays within the 255 * 16
+    bytes its length byte can tell.
+
+    :param value: The value to put in the field.
+    """
+    value = "".join(char for char in value if char.isprintable())
+    while "';" in value:
+        value = value.replace("';", "'")
+    return value.encode()[:_ICY_FIELD_MAX_BYTES].decode(errors="ignore")
 
 
 def _volume_normalization_preference_options() -> list[ConfigValueOption]:

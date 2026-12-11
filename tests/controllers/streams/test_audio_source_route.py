@@ -112,6 +112,8 @@ def _controller(
     ctrl.mass.players.get_audio_source_name = store.get_audio_source_name
     player = MagicMock()
     player.protocol_id = CONSUMER_ID
+    # a player that shows the titles in a stream gets them framed into its audio
+    player.shows_stream_titles = False
     ctrl.mass.players.get_output_protocol = MagicMock(return_value=player)
     owner = MagicMock(player_id=OWNER_ID)
     owner.own_protocol.get_shared_stream.return_value = None
