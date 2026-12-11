@@ -99,6 +99,7 @@ def _make_folders() -> list[RecommendationFolder]:
             ),
             subtitle="Based on your top 5 artists",
             icon="mdi-account-music-outline",
+            enabled_by_default=True,
         ),
         RecommendationFolder(
             item_id=f"{INSTANCE_ID}_chart_top_tracks",
@@ -117,6 +118,7 @@ def _make_folders() -> list[RecommendationFolder]:
             ),
             subtitle="Most popular tracks worldwide",
             icon="mdi-chart-box",
+            enabled_by_default=False,
         ),
     ]
 
@@ -142,6 +144,7 @@ async def test_get_recommendations_returns_rows_without_items(
     assert similar_artists.translation_params == ["5"]
     assert similar_artists.icon == "mdi-account-music-outline"
     assert similar_artists.subtitle == "Based on your top 5 artists"
+    assert [row.enabled_by_default for row in rows] == [True, False]
     # stripping produced fresh copies: the in-memory folders keep their items
     assert similar_artists is not folders[0]
     assert len(folders[0].items) == 1

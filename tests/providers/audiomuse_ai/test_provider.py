@@ -261,6 +261,7 @@ class TestRecommendations:
         prov = _provider(config_values={CONF_ENABLE_DISCOVER_ROW: True})
         folders = await prov.get_recommendations()
         assert [f.item_id for f in folders] == [ROW_ID]
+        assert folders[0].enabled_by_default is True
         assert not folders[0].items
         cast("Any", prov.mass).music.recently_played.assert_not_awaited()
 
