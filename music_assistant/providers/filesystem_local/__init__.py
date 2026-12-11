@@ -2093,9 +2093,18 @@ class LocalFileSystemProvider(MusicProvider):
                 if mapping.provider_instance == self.instance_id
                 and mapping not in album.provider_mappings
             )
-            await self.mass.music.albums.update_item_in_library(
-                db_album.item_id, album, overwrite=True
-            )
+            try:
+                await self.mass.music.albums.update_item_in_library(
+                    db_album.item_id, album, overwrite=True
+                )
+            except Exception as err:
+                # one album must not fail the whole sync
+                self.logger.error(
+                    "Error refreshing album %s - %s",
+                    album_id,
+                    err,
+                    exc_info=err if self.logger.isEnabledFor(logging.DEBUG) else None,
+                )
 
     async def _refresh_changed_artists(self) -> None:
         """Overwrite each library artist whose artist.nfo changed with its reparsed details."""

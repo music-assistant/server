@@ -109,3 +109,35 @@ async def test_changed_album_nfo_reaches_the_library_and_keeps_other_folders(
     db_album = await mass.music.albums.get_library_item(db_album.item_id)
     assert db_album.year == 1961
     assert other_folder in db_album.provider_mappings
+
+
+async def test_failed_album_refresh_does_not_stop_the_others(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An album that fails to update is logged and the next changed album still gets written."""
+    other_folder = "Bert Kaempfert/Swingin' Safari"
+    other_album = _album("Swingin' Safari")
+    other_album.item_id = other_folder
+    other_album.provider_mappings = {_mapping(other_folder)}
+    await mass.music.albums.add_item_to_library(other_album)
+    await mass.music.tracks.add_item_to_library(_track(_album("Salute")))
+    provider = _provider(mass)
+    provider._changed_albums = {
+        ALBUM_FOLDER: _album("Salute (Deluxe)"),
+        other_folder: other_album,
+    }
+    other_album.year = 1962
+    update_item_in_library = mass.music.albums.update_item_in_library
+
+    async def fail_for_salute(item_id: str | int, update: Album, overwrite: bool = False) -> Album:
+        if update.item_id == ALBUM_FOLDER:
+            raise RuntimeError("database is locked")
+        return await update_item_in_library(item_id, update, overwrite=overwrite)
+
+    monkeypatch.setattr(mass.music.albums, "update_item_in_library", fail_for_salute)
+
+    await provider._refresh_changed_albums()
+
+    db_other = await mass.music.albums.get_library_item_by_prov_id(other_folder, FS_INSTANCE)
+    assert db_other is not None
+    assert db_other.year == 1962
