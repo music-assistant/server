@@ -193,6 +193,36 @@ async def test_signed_episode_link_reaches_the_host_unchanged() -> None:
     assert login_needed
 
 
+async def test_login_follows_a_redirect_that_stays_on_the_login_host() -> None:
+    """A redirect on the host that checked the login keeps the login for the next address."""
+    authorization_by_path: dict[str, list[str | None]] = {"/streamlink": [], "/files/ep1.mp3": []}
+
+    async def login_host(request: web.Request) -> web.Response:
+        authorization_by_path[request.path].append(request.headers.get("Authorization"))
+        if request.headers.get("Authorization") != LOGIN:
+            return web.Response(status=401, headers={"WWW-Authenticate": 'Basic realm="Members"'})
+        if request.path == "/streamlink":
+            raise web.HTTPFound("/files/ep1.mp3")
+        return web.Response(body=b"audio", content_type="audio/mpeg")
+
+    app = web.Application()
+    app.router.add_get("/{tail:.*}", login_host)
+    server = TestServer(app)
+    await server.start_server()
+    host_url = str(server.make_url("")).rstrip("/")
+    try:
+        async with aiohttp.ClientSession() as session:
+            stream_url, login_needed = await resolve_login_protected_stream_url(
+                session=session, url=f"{host_url}/streamlink", authorization=LOGIN
+            )
+    finally:
+        await server.close()
+
+    assert stream_url == f"{host_url}/files/ep1.mp3"
+    assert login_needed
+    assert authorization_by_path == {"/streamlink": [None, LOGIN], "/files/ep1.mp3": [LOGIN]}
+
+
 async def test_episode_without_login_keeps_its_enclosure_url() -> None:
     """Without a login the enclosure url is streamed as is, without resolving it first."""
     chain = _HostChain()
@@ -249,6 +279,44 @@ async def test_signed_feed_url_reaches_the_host_unchanged() -> None:
             session=session, feed_url=feed_url, authorization=LOGIN
         )
     assert parsed["title"] == "Members Show"
+
+
+async def test_feed_that_moved_to_another_host_is_fetched_with_the_login() -> None:
+    """A feed redirected to another host is fetched there with the login once that host asks."""
+    new_host_authorization: list[str | None] = []
+
+    async def new_host(request: web.Request) -> web.Response:
+        new_host_authorization.append(request.headers.get("Authorization"))
+        if request.headers.get("Authorization") != LOGIN:
+            return web.Response(status=401, headers={"WWW-Authenticate": "Basic"})
+        return web.Response(body=FEED, content_type="application/rss+xml")
+
+    new_app = web.Application()
+    new_app.router.add_get("/feed.xml", new_host)
+    new_server = TestServer(new_app)
+    await new_server.start_server()
+    new_feed_url = str(new_server.make_url("/feed.xml"))
+
+    async def old_host(_request: web.Request) -> web.Response:
+        raise web.HTTPMovedPermanently(new_feed_url)
+
+    old_app = web.Application()
+    old_app.router.add_get("/feed.xml", old_host)
+    old_server = TestServer(old_app)
+    await old_server.start_server()
+    try:
+        async with aiohttp.ClientSession() as session:
+            parsed = await get_podcastparser_dict(
+                session=session,
+                feed_url=str(old_server.make_url("/feed.xml")),
+                authorization=LOGIN,
+            )
+    finally:
+        await old_server.close()
+        await new_server.close()
+
+    assert parsed["title"] == "Members Show"
+    assert new_host_authorization == [None, LOGIN]
 
 
 async def test_feed_rejecting_the_login_raises_login_failed() -> None:
