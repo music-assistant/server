@@ -128,6 +128,7 @@ from .constants import (
     CACHE_CATEGORY_ARTIST_INFO,
     CACHE_CATEGORY_AUDIOBOOK_CHAPTERS,
     CACHE_CATEGORY_FOLDER_IMAGES,
+    CACHE_CATEGORY_LYRICS_FILES,
     CACHE_CATEGORY_METADATA_FILE,
     CACHE_CATEGORY_PODCAST_EPISODES,
     CACHE_CATEGORY_PODCAST_METADATA,
@@ -151,6 +152,7 @@ from .constants import (
     CONF_VARIOUS_ARTISTS_REREAD_DUE,
     CUE_EXTENSIONS,
     IMAGE_EXTENSIONS,
+    LYRICS_FILE_EXTENSION,
     METADATA_FILE_CACHE_EXPIRATION,
     METADATA_FILE_EXTENSIONS,
     NARRATOR_ID_PREFIX,
@@ -312,6 +314,9 @@ class LocalFileSystemProvider(MusicProvider):
         # is not enough, since a concurrent on-demand parse could otherwise start consulting
         # the index for the entire (potentially long) walk before it is actually populated
         self._sync_nfo_index_ready: bool = False
+        # the lyrics files found by this sync's walk, by their path without the extension; None
+        # outside a sync, where a track lists its own folder for its lyrics file
+        self._sync_lyrics_files: dict[str, FileSystemItem] | None = None
         # folders already warned about a missing ALBUMARTIST tag, reset at the start of
         # each sync so every sync reports the current state of the library once per album
         self._missing_album_artist_warned: set[str] = set()
@@ -709,7 +714,7 @@ class LocalFileSystemProvider(MusicProvider):
         # absolute paths of every CUE sheet in this scan with the ".cue" stripped,
         # used for O(1) companion-CUE lookups per audio file
         cue_stems: set[str] = set()
-        # local metadata files (NFO/images) collected by the walk alongside normal media;
+        # local metadata files (NFO/images/lyrics) collected by the walk alongside normal media;
         # never imported themselves, only used to detect a change worth reparsing their
         # registered representative track
         metadata_files: list[FileSystemItem] = []
@@ -757,6 +762,14 @@ class LocalFileSystemProvider(MusicProvider):
                     cue_file_checksums,
                     items_to_process,
                     force_refresh_tracks,
+                )
+            if self.media_content_type == "music" and self._sync_tracks:
+                await self._queue_changed_lyrics_files(
+                    metadata_files,
+                    file_checksums,
+                    cur_filenames,
+                    items_to_process,
+                    scan_complete=not scan_errors.incomplete,
                 )
             if force_refresh_tracks or self._reread_all_files or self._reread_paths:
                 await self._drop_stale_album_artist_caches()
@@ -874,6 +887,7 @@ class LocalFileSystemProvider(MusicProvider):
             self.sync_running = False
             self._sync_nfo_by_dir = {}
             self._sync_nfo_index_ready = False
+            self._sync_lyrics_files = None
 
         # do not run deletions on a clean but empty scan of a previously non-empty library
         # (wrong share mounted, empty backup mount, ...)
@@ -1588,7 +1602,7 @@ class LocalFileSystemProvider(MusicProvider):
         :param unchanged_cue_items: Receives CUE sheets whose checksum matches.
         :param cue_stems: Receives absolute paths (minus extension) of CUE sheets.
         :param scan_errors: Receives the errors raised while walking the tree.
-        :param metadata_files: Receives local metadata files (NFO/images) found in the walk.
+        :param metadata_files: Receives local metadata files (NFO/images/lyrics) found in the walk.
         """
         ignore_album_playlists = self.media_content_type == "music" and bool(
             self.config.get_value(CONF_ENTRY_IGNORE_ALBUM_PLAYLISTS.key)
@@ -1684,7 +1698,7 @@ class LocalFileSystemProvider(MusicProvider):
         :param cue_stems: Receives absolute paths (minus extension) of CUE sheets.
         :param ignore_album_playlists: When True, skip playlists nested inside
             album directories.
-        :param metadata_files: Receives local metadata files (NFO/images) found in the walk.
+        :param metadata_files: Receives local metadata files (NFO/images/lyrics) found in the walk.
         """
         if is_metadata_file(item):
             # a local metadata file is never imported media: it carries no provider mapping
@@ -2133,6 +2147,91 @@ class LocalFileSystemProvider(MusicProvider):
             # cache: keep it out of a generic "clear cache" action
             persistent=True,
         )
+
+    async def _queue_changed_lyrics_files(
+        self,
+        metadata_files: list[FileSystemItem],
+        file_checksums: dict[str, str],
+        cur_filenames: set[str],
+        items_to_process: list[tuple[FileSystemItem, str | None]],
+        scan_complete: bool,
+    ) -> None:
+        """Queue each unchanged track whose lyrics file was added, changed or removed."""
+        lyrics_files = self._lyrics_files_by_stem(metadata_files)
+        self._sync_lyrics_files = lyrics_files
+        registrations = await self.cache.get_all(
+            provider=self.instance_id, category=CACHE_CATEGORY_LYRICS_FILES
+        )
+        changed = {
+            stem
+            for stem, item in lyrics_files.items()
+            if registrations.get(stem) != item.metadata_change_token
+        }
+        if scan_complete:
+            # only a complete walk proves that a lyrics file is gone
+            for stem in registrations.keys() - lyrics_files.keys():
+                changed.add(stem)
+                await self.cache.delete(
+                    key=stem, category=CACHE_CATEGORY_LYRICS_FILES, provider=self.instance_id
+                )
+        if not changed:
+            return
+        queued_tracks = {item.relative_path for item, _ in items_to_process}
+        for track_path in cur_filenames - queued_tracks:
+            stem, _, ext = track_path.rpartition(".")
+            if stem not in changed or ext.lower() not in TRACK_EXTENSIONS:
+                continue
+            try:
+                track_item = await self.resolve(track_path)
+            except MediaNotFoundError, OSError:
+                continue
+            items_to_process.append((track_item, file_checksums.get(track_path)))
+
+    async def _read_lyrics_file(self, file_item: FileSystemItem) -> str | None:
+        """Return the content of the lyrics file next to an audio file, if it has one."""
+        if self._sync_lyrics_files is not None and not BYPASS_CACHE.get():
+            lyrics_files = self._sync_lyrics_files
+        else:
+            lyrics_files = self._lyrics_files_by_stem(
+                await self._scandir(
+                    file_item.relative_parent_path, use_cache=not BYPASS_CACHE.get()
+                )
+            )
+        stem = file_item.relative_path.rpartition(".")[0]
+        if not (lyrics_item := lyrics_files.get(stem)):
+            return None
+        try:
+            raw = await self._read_file(lyrics_item.relative_path)
+            lrc_lyrics = raw.decode(await detect_charset(raw), errors="replace")
+        except Exception as err:  # noqa: BLE001 - lyrics are optional, sources vary
+            self.logger.warning(
+                "Failed to read lyrics file %s: %s", lyrics_item.relative_path, str(err)
+            )
+            return None
+        # lets the next sync tell whether this lyrics file changed since
+        await self.cache.set(
+            key=stem,
+            data=lyrics_item.metadata_change_token,
+            provider=self.instance_id,
+            category=CACHE_CATEGORY_LYRICS_FILES,
+            expiration=METADATA_FILE_CACHE_EXPIRATION,
+            persistent=True,
+        )
+        return lrc_lyrics
+
+    @staticmethod
+    def _lyrics_files_by_stem(items: Iterable[FileSystemItem]) -> dict[str, FileSystemItem]:
+        """Return the lyrics files among the given files, by their path without the extension."""
+        lyrics_files: dict[str, FileSystemItem] = {}
+        for item in items:
+            if item.is_dir or item.ext != LYRICS_FILE_EXTENSION:
+                continue
+            stem = item.relative_path.rpartition(".")[0]
+            # "Song.lrc" next to "Song.LRC" picks the same one whatever the listing order
+            existing = lyrics_files.get(stem)
+            if existing is None or item.filename < existing.filename:
+                lyrics_files[stem] = item
+        return lyrics_files
 
     @staticmethod
     def _add_nfo_candidate(by_name: dict[str, FileSystemItem], item: FileSystemItem) -> None:
@@ -3553,18 +3652,8 @@ class LocalFileSystemProvider(MusicProvider):
         # possible lrclib metadata
         # synced lyrics are saved as "filename.lrc" by lrcget alongside
         # the actual file location - just change the file extension
-        assert file_item.ext is not None  # for type checking
-        lrc_path = f"{file_item.relative_path.removesuffix(file_item.ext)}lrc"
-        if await self._has_path(lrc_path):
-            try:
-                raw = await self._read_file(lrc_path)
-                track.metadata.lrc_lyrics = raw.decode("utf-8")
-            except Exception as err:  # noqa: BLE001 - lyrics are optional, sources vary
-                self.logger.warning(
-                    "Failed to read lyrics file %s: %s",
-                    lrc_path,
-                    str(err),
-                )
+        if lrc_lyrics := await self._read_lyrics_file(file_item):
+            track.metadata.lrc_lyrics = lrc_lyrics
         elif syn_lyrics := tags.synchronized_lyrics:
             track.metadata.lrc_lyrics = lyrics.convert_to_lrc_lyrics(syn_lyrics)
 

@@ -20,7 +20,12 @@ from music_assistant.helpers.json import make_utf8_safe
 from music_assistant.helpers.security import is_safe_path, real_path_of_fd
 from music_assistant.helpers.util import has_disc_marker
 
-from .constants import IMAGE_EXTENSIONS, METADATA_IMAGE_STEMS, NFO_FILENAMES
+from .constants import (
+    IMAGE_EXTENSIONS,
+    LYRICS_FILE_EXTENSION,
+    METADATA_IMAGE_STEMS,
+    NFO_FILENAMES,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -247,7 +252,7 @@ class FileSystemItem:
 
 def is_metadata_file(item: FileSystemItem) -> bool:
     """
-    Return True for a recognized local metadata file (album/artist NFO or a folder image).
+    Return True for a recognized local metadata file (album/artist NFO, folder image, lyrics file).
 
     Metadata files are never imported as media: they carry no provider mapping of their own
     and are only used to detect a change worth reparsing their representative track.
@@ -261,7 +266,7 @@ def is_metadata_file(item: FileSystemItem) -> bool:
         return item.filename.lower() in NFO_FILENAMES
     if ext in IMAGE_EXTENSIONS:
         return item.name.lower() in METADATA_IMAGE_STEMS
-    return False
+    return ext == LYRICS_FILE_EXTENSION
 
 
 def is_image_file(item: FileSystemItem) -> bool:
