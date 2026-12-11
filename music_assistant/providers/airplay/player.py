@@ -1091,6 +1091,9 @@ class AirPlayPlayer(PlayerProtocol):
                     for endpoint in child_player_to_add.endpoints:
                         if endpoint not in stream_session.sync_clients:
                             await stream_session.add_client(endpoint)
+                            if endpoint not in stream_session.sync_clients:
+                                # a set plays on all of its speakers or not at all
+                                break
                 elif active_output not in (None, OUTPUT_PROTOCOL_NATIVE, self.protocol_id):
                     # Members can only be attached to this player's own stream session, which
                     # does not exist while it renders through one of its output protocols.
@@ -2067,6 +2070,9 @@ class AirPlayPlayer(PlayerProtocol):
                 if heal_session is not None:
                     for endpoint in self.endpoints:
                         await heal_session.add_client(endpoint)
+                        if endpoint not in heal_session.sync_clients:
+                            # a set plays on all of its speakers or not at all
+                            break
                 else:
                     # Join through the target's own set_members: both ends are
                     # players of this provider, so the join never needs the
@@ -2086,8 +2092,9 @@ class AirPlayPlayer(PlayerProtocol):
                 continue
             # A late-join can also fail without raising (the player then holds
             # group membership without a live stream), so verify the session
-            # actually carries this player before declaring success.
-            if (session := self.session) and any(
+            # actually carries this player, a set on all of its speakers, before
+            # declaring success.
+            if (session := self.session) and all(
                 endpoint in session.sync_clients for endpoint in self.endpoints
             ):
                 self.logger.info(
