@@ -222,8 +222,8 @@ CACHE_CATEGORY_FOLDER_RELEASES: Final[int] = 11
 CACHE_CATEGORY_ALBUM_RELEASES: Final[int] = 12
 # the folders and albums MusicBrainz could not be asked for yet, in one entry
 CACHE_CATEGORY_RELEASES_TO_ASK: Final[int] = 13
-# the change token of the lyrics file last read for a track, by the track's path without its
-# extension; derivative, so a missing entry only reads the track once more
+# the change token of every lyrics file the library is up to date with, by its path without the
+# extension; derivative, so a missing entry only reads its track once more
 CACHE_CATEGORY_LYRICS_FILES: Final[int] = 14
 
 # a registration is only ever refreshed by actually reading the file again, never on a timer,

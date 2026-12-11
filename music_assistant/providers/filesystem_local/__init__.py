@@ -315,7 +315,7 @@ class LocalFileSystemProvider(MusicProvider):
         # the index for the entire (potentially long) walk before it is actually populated
         self._sync_nfo_index_ready: bool = False
         # the lyrics files found by this sync's walk, by their path without the extension; None
-        # outside a sync, where a track lists its own folder for its lyrics file
+        # outside a sync, where a track checks for its own lyrics file
         self._sync_lyrics_files: dict[str, FileSystemItem] | None = None
         # folders already warned about a missing ALBUMARTIST tag, reset at the start of
         # each sync so every sync reports the current state of the library once per album
@@ -720,6 +720,9 @@ class LocalFileSystemProvider(MusicProvider):
         metadata_files: list[FileSystemItem] = []
         # relative_path of every representative queued because of a metadata-file change
         force_refresh_tracks: set[str] = set()
+        # the new change token of every added or changed lyrics file (None once removed), by its
+        # path without the extension; recorded once the track read with it is stored
+        lyrics_changes: dict[str, str | None] = {}
         # signature of every audiobook folder, stored with the books read from their whole folder
         folder_signatures: dict[str, str] = {}
         # collects the errors raised while walking the tree; any error means the
@@ -769,6 +772,7 @@ class LocalFileSystemProvider(MusicProvider):
                     file_checksums,
                     cur_filenames,
                     items_to_process,
+                    lyrics_changes,
                     scan_complete=not scan_errors.incomplete,
                 )
             if force_refresh_tracks or self._reread_all_files or self._reread_paths:
@@ -842,7 +846,13 @@ class LocalFileSystemProvider(MusicProvider):
             async def _process(item: FileSystemItem, prev_checksum: str | None) -> None:
                 nonlocal processed_count
                 if await self._process_item_async(
-                    item, prev_checksum, cur_filenames, cue_stems, prev_filenames, folder_signatures
+                    item,
+                    prev_checksum,
+                    cur_filenames,
+                    cue_stems,
+                    prev_filenames,
+                    folder_signatures,
+                    lyrics_changes,
                 ):
                     cur_filenames.add(item.relative_path)
                 processed_count += 1
@@ -2154,77 +2164,90 @@ class LocalFileSystemProvider(MusicProvider):
         file_checksums: dict[str, str],
         cur_filenames: set[str],
         items_to_process: list[tuple[FileSystemItem, str | None]],
+        lyrics_changes: dict[str, str | None],
         scan_complete: bool,
     ) -> None:
-        """Queue each unchanged track whose lyrics file was added, changed or removed."""
+        """Collect the added, changed and removed lyrics files and queue their tracks."""
         lyrics_files = self._lyrics_files_by_stem(metadata_files)
         self._sync_lyrics_files = lyrics_files
         registrations = await self.cache.get_all(
             provider=self.instance_id, category=CACHE_CATEGORY_LYRICS_FILES
         )
-        changed = {
-            stem
+        lyrics_changes.update(
+            (stem, item.metadata_change_token)
             for stem, item in lyrics_files.items()
             if registrations.get(stem) != item.metadata_change_token
-        }
+        )
         if scan_complete:
             # only a complete walk proves that a lyrics file is gone
-            for stem in registrations.keys() - lyrics_files.keys():
-                changed.add(stem)
-                await self.cache.delete(
-                    key=stem, category=CACHE_CATEGORY_LYRICS_FILES, provider=self.instance_id
-                )
-        if not changed:
+            lyrics_changes.update(dict.fromkeys(registrations.keys() - lyrics_files.keys()))
+        if not lyrics_changes:
             return
         queued_tracks = {item.relative_path for item, _ in items_to_process}
-        for track_path in cur_filenames - queued_tracks:
+        trackless = set(lyrics_changes)
+        for track_path in cur_filenames | queued_tracks:
+            # this goes through every file of the library
+            await asyncio.sleep(0)
             stem, _, ext = track_path.rpartition(".")
-            if stem not in changed or ext.lower() not in TRACK_EXTENSIONS:
+            if stem not in lyrics_changes or ext.lower() not in TRACK_EXTENSIONS:
+                continue
+            trackless.discard(stem)
+            if track_path in queued_tracks:
                 continue
             try:
                 track_item = await self.resolve(track_path)
             except MediaNotFoundError, OSError:
                 continue
             items_to_process.append((track_item, file_checksums.get(track_path)))
+        # a lyrics file without a track has no reread to wait for
+        for stem in trackless:
+            await self._record_lyrics_file(stem, lyrics_changes)
 
     async def _read_lyrics_file(self, file_item: FileSystemItem) -> str | None:
         """Return the content of the lyrics file next to an audio file, if it has one."""
-        if self._sync_lyrics_files is not None and not BYPASS_CACHE.get():
-            lyrics_files = self._sync_lyrics_files
-        else:
-            lyrics_files = self._lyrics_files_by_stem(
-                await self._scandir(
-                    file_item.relative_parent_path, use_cache=not BYPASS_CACHE.get()
-                )
-            )
         stem = file_item.relative_path.rpartition(".")[0]
-        if not (lyrics_item := lyrics_files.get(stem)):
+        lyrics_path: str | None = None
+        if self._sync_lyrics_files is not None and not BYPASS_CACHE.get():
+            if lyrics_item := self._sync_lyrics_files.get(stem):
+                lyrics_path = lyrics_item.relative_path
+        else:
+            for ext in (LYRICS_FILE_EXTENSION, LYRICS_FILE_EXTENSION.upper()):
+                if await self._has_path(candidate := f"{stem}.{ext}"):
+                    lyrics_path = candidate
+                    break
+        if lyrics_path is None:
             return None
         try:
-            raw = await self._read_file(lyrics_item.relative_path)
-            lrc_lyrics = raw.decode(await detect_charset(raw), errors="replace")
+            raw = await self._read_file(lyrics_path)
+            return raw.decode(await detect_charset(raw), errors="replace")
         except Exception as err:  # noqa: BLE001 - lyrics are optional, sources vary
-            self.logger.warning(
-                "Failed to read lyrics file %s: %s", lyrics_item.relative_path, str(err)
-            )
+            self.logger.warning("Failed to read lyrics file %s: %s", lyrics_path, str(err))
             return None
-        # lets the next sync tell whether this lyrics file changed since
+
+    async def _record_lyrics_file(self, stem: str, lyrics_changes: dict[str, str | None]) -> None:
+        """Record the pending change of a lyrics file, by its path without the extension."""
+        if stem not in lyrics_changes:
+            return
+        if (token := lyrics_changes.pop(stem)) is None:
+            await self.cache.delete(
+                key=stem, category=CACHE_CATEGORY_LYRICS_FILES, provider=self.instance_id
+            )
+            return
         await self.cache.set(
             key=stem,
-            data=lyrics_item.metadata_change_token,
+            data=token,
             provider=self.instance_id,
             category=CACHE_CATEGORY_LYRICS_FILES,
             expiration=METADATA_FILE_CACHE_EXPIRATION,
             persistent=True,
         )
-        return lrc_lyrics
 
     @staticmethod
     def _lyrics_files_by_stem(items: Iterable[FileSystemItem]) -> dict[str, FileSystemItem]:
         """Return the lyrics files among the given files, by their path without the extension."""
         lyrics_files: dict[str, FileSystemItem] = {}
         for item in items:
-            if item.is_dir or item.ext != LYRICS_FILE_EXTENSION:
+            if item.ext != LYRICS_FILE_EXTENSION:
                 continue
             stem = item.relative_path.rpartition(".")[0]
             # "Song.lrc" next to "Song.LRC" picks the same one whatever the listing order
@@ -2850,6 +2873,7 @@ class LocalFileSystemProvider(MusicProvider):
         cue_stems: set[str] | None = None,
         prev_filenames: set[str] | None = None,
         folder_signatures: dict[str, str] | None = None,
+        lyrics_changes: dict[str, str | None] | None = None,
     ) -> bool:
         """
         Process a single item asynchronously.
@@ -2863,6 +2887,8 @@ class LocalFileSystemProvider(MusicProvider):
             ids of a CUE sheet that fails to parse.
         :param folder_signatures: Signature of each audiobook folder in this scan, stored
             with a book that takes its chapters from the files in its folder.
+        :param lyrics_changes: The lyrics files this scan found added, changed or removed,
+            recorded once the track they belong to is stored.
         """
         try:
             self.logger.log(VERBOSE_LOG_LEVEL, "Processing: %s", item.relative_path)
@@ -2908,6 +2934,10 @@ class LocalFileSystemProvider(MusicProvider):
                     self._album_tracks.processed(item.relative_path)
                 # TODO: implement favorite status based on rating ?
                 await self._add_track_to_library(track, changed=prev_checksum is not None)
+                if lyrics_changes:
+                    await self._record_lyrics_file(
+                        item.relative_path.rpartition(".")[0], lyrics_changes
+                    )
                 return True
 
             if item.ext in AUDIOBOOK_EXTENSIONS and self.media_content_type == "audiobooks":
