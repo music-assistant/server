@@ -6,7 +6,7 @@ import unittest.mock
 from typing import TYPE_CHECKING, Any, Self
 
 import pytest
-from aiohttp import ClientPayloadError, ServerDisconnectedError
+from aiohttp import ClientError, ClientPayloadError, ServerDisconnectedError
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from music_assistant_models.enums import ContentType, StreamType
 from music_assistant_models.errors import MediaNotFoundError
@@ -417,6 +417,12 @@ class _MockContent:
         self._drop_error: Exception | None = (
             ClientPayloadError("connection reset by peer") if drop_payload_error else drop_error
         )
+
+    async def read(self, n: int = -1) -> bytes:
+        if self._drop_error is not None:
+            raise self._drop_error
+        data = b"".join(self._chunks)
+        return data[:n] if n >= 0 else data
 
     async def iter_chunked(self, size: int) -> Any:
         for chunk in self._chunks:
@@ -889,6 +895,7 @@ def _make_raw_stream_details(
     url: str = "https://cdn.example.com/track.flac",
     codec: str = "flac-mp4",
     bit_rate: int = 0,
+    duration: int | None = None,
 ) -> StreamDetails:
     """Build StreamDetails for raw (unencrypted) windowed stream tests."""
     return StreamDetails(
@@ -896,6 +903,7 @@ def _make_raw_stream_details(
         provider="yandex_music_instance",
         audio_format=AudioFormat(content_type=ContentType.FLAC),
         stream_type=StreamType.CUSTOM,
+        duration=duration,
         data={
             "url": url,
             "codec": codec,
@@ -1245,3 +1253,265 @@ async def test_encrypted_file_info_probes_lossless_audio_format(
     assert result.can_seek is False
     assert result.allow_seek is False
     assert session.get.call_args.kwargs["headers"] == {"Range": "bytes=0-63"}
+
+
+async def test_get_audio_stream_raw_seek_uses_probed_file_size(
+    streaming_manager: YandexMusicStreamingManager,
+    streaming_provider_stub: StreamingProviderStub,
+) -> None:
+    """Proportional seek uses probed file size instead of nominal bitrate (#7422)."""
+    # 90-min audiobook chapter: file_info claims 192 kbps (would seek to 50.6 MB at 2108s),
+    # while actual VBR/speech file size is 45 MB (~67 kbps).
+    duration = 5400
+    file_size = 45_000_000
+    seek_seconds = 2108
+    expected_offset = int(file_size * seek_seconds / duration)  # 17_566_666
+
+    probe_resp = _MockResponse(
+        [b"\xff\xfb\x90\x00" + b"\x00" * 6],
+        status=206,
+        headers={"Content-Range": f"bytes 0-9/{file_size}"},
+    )
+    stream_resp = _MockResponse(
+        [b"audio"],
+        status=206,
+        headers={"Content-Range": f"bytes {expected_offset}-{expected_offset + 4}/{file_size}"},
+    )
+    session = _MultiCallHttpSession([probe_resp, stream_resp])
+    streaming_provider_stub.mass.http_session = session
+
+    sd = _make_raw_stream_details(codec="mp3", bit_rate=192, duration=duration)
+    result = b""
+    async for chunk in streaming_manager.get_audio_stream(sd, seek_position=seek_seconds):
+        result += chunk
+
+    assert result == b"audio"
+    assert len(session.calls) == 2
+    assert session.calls[0]["headers"] == {"Range": "bytes=0-9"}
+    assert session.calls[1]["headers"]["Range"].startswith(f"bytes={expected_offset}-")
+
+
+async def test_get_audio_stream_raw_seek_accounts_for_id3v2_header(
+    streaming_manager: YandexMusicStreamingManager,
+    streaming_provider_stub: StreamingProviderStub,
+) -> None:
+    """Proportional seek skips an ID3v2 header when calculating audio byte offset."""
+    # Encode synchsafe 100_000 bytes (0x06, 0x0d, 0x20 -> (6 << 14) | (13 << 7) | 32 = 100000)
+    id3_tag_body = 100_000
+    id3_total = 10 + id3_tag_body  # 100_010
+    audio_bytes = 10_000_000
+    file_size = id3_total + audio_bytes  # 10_100_010
+    synchsafe = bytes(
+        [
+            (id3_tag_body >> 21) & 0x7F,
+            (id3_tag_body >> 14) & 0x7F,
+            (id3_tag_body >> 7) & 0x7F,
+            id3_tag_body & 0x7F,
+        ]
+    )
+    id3_header = b"ID3\x03\x00\x00" + synchsafe
+
+    probe_resp = _MockResponse(
+        [id3_header],
+        status=206,
+        headers={"Content-Range": f"bytes 0-9/{file_size}"},
+    )
+    expected_offset = id3_total + 5_000_000  # 5_100_010 (50% of audio)
+    stream_resp = _MockResponse(
+        [b"mid"],
+        status=206,
+        headers={"Content-Range": f"bytes {expected_offset}-{expected_offset + 2}/{file_size}"},
+    )
+    session = _MultiCallHttpSession([probe_resp, stream_resp])
+    streaming_provider_stub.mass.http_session = session
+
+    sd = _make_raw_stream_details(codec="mp3", bit_rate=192, duration=1000)
+    result = b""
+    async for chunk in streaming_manager.get_audio_stream(sd, seek_position=500):
+        result += chunk
+
+    assert result == b"mid"
+    assert session.calls[1]["headers"]["Range"].startswith(f"bytes={expected_offset}-")
+
+
+async def test_get_audio_stream_raw_seek_clamps_near_eof(
+    streaming_manager: YandexMusicStreamingManager,
+    streaming_provider_stub: StreamingProviderStub,
+) -> None:
+    """Seek at or past track duration clamps safely below EOF."""
+    file_size = 45_000_000
+    duration = 5400
+    expected_max_offset = file_size - _streaming_mod._MIN_SEEK_TAIL_BYTES
+
+    probe_resp = _MockResponse(
+        [b"\xff\xfb\x90\x00" + b"\x00" * 6],
+        status=206,
+        headers={"Content-Range": f"bytes 0-9/{file_size}"},
+    )
+    stream_resp = _MockResponse([b"tail"], status=206)
+    session = _MultiCallHttpSession([probe_resp, stream_resp])
+    streaming_provider_stub.mass.http_session = session
+
+    sd = _make_raw_stream_details(codec="mp3", bit_rate=192, duration=duration)
+    result = b""
+    async for chunk in streaming_manager.get_audio_stream(sd, seek_position=duration + 120):
+        result += chunk
+
+    assert result == b"tail"
+    assert session.calls[1]["headers"]["Range"].startswith(f"bytes={expected_max_offset}-")
+
+
+async def test_get_audio_stream_raw_seek_probe_refreshes_expired_url(
+    streaming_manager: YandexMusicStreamingManager,
+    streaming_provider_stub: StreamingProviderStub,
+) -> None:
+    """403 during seek probe refreshes stream URL and retries probe before streaming."""
+    file_size = 20_000_000
+    duration = 1000
+    expected_offset = int(file_size * 250 / duration)
+
+    expired_probe = _MockResponse([], status=403)
+    fresh_probe = _MockResponse(
+        [b"\xff\xfb\x90\x00" + b"\x00" * 6],
+        status=206,
+        headers={"Content-Range": f"bytes 0-9/{file_size}"},
+    )
+    stream_resp = _MockResponse([b"ok"], status=206)
+    session = _MultiCallHttpSession([expired_probe, fresh_probe, stream_resp])
+    streaming_provider_stub.mass.http_session = session
+    streaming_provider_stub.client.get_track_file_info = unittest.mock.AsyncMock(
+        return_value={"url": "https://cdn.example.com/refreshed.mp3"}
+    )
+
+    sd = _make_raw_stream_details(codec="mp3", bit_rate=192, duration=duration)
+    result = b""
+    async for chunk in streaming_manager.get_audio_stream(sd, seek_position=250):
+        result += chunk
+
+    assert result == b"ok"
+    assert streaming_provider_stub.client.get_track_file_info.await_count == 1
+    assert session.calls[2]["url"] == "https://cdn.example.com/refreshed.mp3"
+    assert session.calls[2]["headers"]["Range"].startswith(f"bytes={expected_offset}-")
+
+
+async def test_get_audio_stream_raw_seek_probe_failure_falls_back_to_bitrate(
+    streaming_manager: YandexMusicStreamingManager,
+    streaming_provider_stub: StreamingProviderStub,
+) -> None:
+    """When seek probe fails, offset calculation falls back to nominal bitrate."""
+    bit_rate = 192
+    seek_seconds = 100
+    expected_offset = seek_seconds * bit_rate * 1000 // 8
+
+    class _ProbeErrorSession:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def get(self, url: str, **kwargs: object) -> Any:
+            self.calls.append({"url": url, "headers": kwargs.get("headers", {})})
+            if len(self.calls) == 1:
+                raise ClientError("probe failed")
+            return _MockResponse([b"fallback"], status=206)
+
+    session = _ProbeErrorSession()
+    streaming_provider_stub.mass.http_session = session
+
+    sd = _make_raw_stream_details(codec="mp3", bit_rate=bit_rate, duration=1000)
+    result = b""
+    async for chunk in streaming_manager.get_audio_stream(sd, seek_position=seek_seconds):
+        result += chunk
+
+    assert result == b"fallback"
+    assert len(session.calls) == 2
+    assert session.calls[1]["headers"]["Range"].startswith(f"bytes={expected_offset}-")
+
+
+async def test_get_audio_stream_416_initial_seek_recalculates_from_content_range(
+    streaming_manager: YandexMusicStreamingManager,
+    streaming_provider_stub: StreamingProviderStub,
+) -> None:
+    """HTTP 416 with Content-Range: bytes */total recalculates proportional offset and retries."""
+    file_size = 45_000_000
+    duration = 5400
+    seek_seconds = 2108
+    recalculated_offset = int(file_size * seek_seconds / duration)
+
+    # Probe returns 500 (no total known beforehand), so initial request uses bitrate (50.6 MB -> 416)
+    probe_500 = _MockResponse([], status=500)
+    resp_416 = _MockResponse(
+        [],
+        status=416,
+        headers={"Content-Range": f"bytes */{file_size}"},
+        error=RuntimeError("HTTP 416"),
+    )
+    resp_ok = _MockResponse([b"recovered"], status=206)
+    session = _MultiCallHttpSession([probe_500, resp_416, resp_ok])
+    streaming_provider_stub.mass.http_session = session
+
+    sd = _make_raw_stream_details(codec="mp3", bit_rate=192, duration=duration)
+    result = b""
+    async for chunk in streaming_manager.get_audio_stream(sd, seek_position=seek_seconds):
+        result += chunk
+
+    assert result == b"recovered"
+    assert len(session.calls) == 3
+    assert session.calls[1]["headers"]["Range"].startswith("bytes=50592000-")
+    assert session.calls[2]["headers"]["Range"].startswith(f"bytes={recalculated_offset}-")
+
+
+async def test_get_audio_stream_416_initial_seek_without_content_range_falls_back_to_zero(
+    streaming_manager: YandexMusicStreamingManager,
+    streaming_provider_stub: StreamingProviderStub,
+) -> None:
+    """HTTP 416 on initial seek without Content-Range restarts the same stream from byte 0."""
+    resp_416 = _MockResponse([], status=416, error=RuntimeError("HTTP 416"))
+    resp_zero = _MockResponse([b"from-start"], status=206)
+    session = _MultiCallHttpSession([resp_416, resp_zero])
+    streaming_provider_stub.mass.http_session = session
+
+    # duration=None skips probe, uses bitrate offset > 0 on first call
+    sd = _make_raw_stream_details(codec="mp3", bit_rate=192, duration=None)
+    result = b""
+    async for chunk in streaming_manager.get_audio_stream(sd, seek_position=2108):
+        result += chunk
+
+    assert result == b"from-start"
+    assert len(session.calls) == 2
+    assert session.calls[0]["headers"]["Range"].startswith("bytes=50592000-")
+    assert session.calls[1]["headers"]["Range"].startswith("bytes=0-")
+
+
+async def test_get_audio_stream_416_at_byte_zero_still_raises(
+    streaming_manager: YandexMusicStreamingManager,
+    streaming_provider_stub: StreamingProviderStub,
+) -> None:
+    """HTTP 416 when requesting byte 0 raises MediaNotFoundError (no infinite retry)."""
+    resp_416 = _MockResponse([], status=416, error=RuntimeError("HTTP 416"))
+    streaming_provider_stub.mass.http_session = _MultiCallHttpSession([resp_416])
+
+    sd = _make_raw_stream_details(codec="mp3", bit_rate=192, duration=None)
+    with pytest.raises(MediaNotFoundError, match="HTTP 416"):
+        async for _ in streaming_manager.get_audio_stream(sd, seek_position=0):
+            pass
+
+
+async def test_get_audio_stream_416_mid_stream_is_treated_as_eof(
+    streaming_manager: YandexMusicStreamingManager,
+    streaming_provider_stub: StreamingProviderStub,
+) -> None:
+    """HTTP 416 on a subsequent window after bytes were yielded ends cleanly as EOF."""
+    small_window = 16
+    first_chunk = b"A" * small_window
+    resp_win1 = _MockResponse([first_chunk], status=206)  # no Content-Range header
+    resp_win2 = _MockResponse([], status=416, error=RuntimeError("HTTP 416"))
+    session = _MultiCallHttpSession([resp_win1, resp_win2])
+    streaming_provider_stub.mass.http_session = session
+
+    sd = _make_raw_stream_details(codec="mp3", bit_rate=192, duration=None)
+    result = b""
+    with unittest.mock.patch.object(_streaming_mod, "_RANGE_WINDOW", small_window):
+        async for chunk in streaming_manager.get_audio_stream(sd, seek_position=0):
+            result += chunk
+
+    assert result == first_chunk
+    assert len(session.calls) == 2
