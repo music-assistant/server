@@ -306,34 +306,6 @@ async def import_track_play(
     }
 
 
-@mcp_tool("import_unmatched_track_play", Scope.LIBRARY_WRITE)
-async def import_unmatched_track_play(
-    mass: MusicAssistant,
-    name: str,
-    artist: str,
-    played_at: float,
-    dry_run: bool = True,
-    allow_duplicate: bool = False,
-) -> dict[str, str]:
-    """
-    Preview or import a historical play without a music-provider item.
-
-    The item is not playable. A matching title and timestamp can be a possible duplicate,
-    not proof of one. Use allow_duplicate only with explicit user approval.
-
-    :param name: Track title.
-    :param artist: Artist credited on the play.
-    :param played_at: Play time in Unix seconds.
-    :param dry_run: Preview without changing history; defaults to True.
-    :param allow_duplicate: Import a possible duplicate after explicit user approval.
-    """
-    return {
-        "status": await mass.statistics.import_unmatched_track_play(
-            name, artist, played_at, dry_run=dry_run, allow_duplicate=allow_duplicate
-        )
-    }
-
-
 @mcp_tool("get_favorites", Scope.LIBRARY_READ)
 async def get_favorites(
     mass: MusicAssistant, media_type: SearchMediaType = "any", limit: int = 50

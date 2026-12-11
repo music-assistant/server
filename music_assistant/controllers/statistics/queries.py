@@ -9,8 +9,6 @@ from music_assistant.constants import (
     DB_TABLE_PROVIDER_MAPPINGS,
 )
 
-HISTORY_IMPORT_PROVIDER = "history-import"
-
 PLAY_HISTORY_EVENT_TYPES = (
     MediaType.TRACK.value,
     MediaType.RADIO.value,
@@ -24,8 +22,7 @@ PLAY_HISTORY_EVENT_TYPE_SQL = ", ".join(
 # Several accounts can map the same domain ID; choosing one prevents a join from
 # multiplying a single play into several events.
 PROVIDER_MAPPING_JOIN = f"""
-    {{provider}} != '{HISTORY_IMPORT_PROVIDER}'
-    AND {{mapping}}.media_type = {{media_type}}
+    {{mapping}}.media_type = {{media_type}}
     AND {{mapping}}.provider_item_id = {{item_id}}
     AND {{mapping}}.provider_instance = COALESCE(
         (

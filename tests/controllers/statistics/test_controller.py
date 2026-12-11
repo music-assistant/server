@@ -127,13 +127,6 @@ async def test_statistics_api_registration(mass: MusicAssistant) -> None:
             "provider",
             "search_artist",
         ),
-        "statistics/import_unmatched_track_play": (
-            "name",
-            "artist",
-            "played_at",
-            "dry_run",
-            "allow_duplicate",
-        ),
         "statistics/search_history_candidates": (
             "titles",
             "artists",
@@ -152,9 +145,7 @@ async def test_statistics_api_registration(mass: MusicAssistant) -> None:
     for command, handler in commands.items():
         assert tuple(handler.signature.parameters) == expected_parameters[command]
         assert handler.required_scope == (
-            Scope.LIBRARY_WRITE
-            if command in ("statistics/import_track_play", "statistics/import_unmatched_track_play")
-            else Scope.LIBRARY_READ
+            Scope.LIBRARY_WRITE if command == "statistics/import_track_play" else Scope.LIBRARY_READ
         )
 
 
@@ -527,90 +518,6 @@ async def test_import_history_preview_duplicates_and_user_isolation(mass: MusicA
     assert not await mass.music.database.get_rows(DB_TABLE_MEDIA_PROGRESS, {"userid": user.user_id})
 
 
-async def test_import_unmatched_history_and_review_duplicates(mass: MusicAssistant) -> None:
-    """Unmatched plays remain visible and require explicit approval for duplicates."""
-    user = await mass.webserver.auth.create_user("unmatched-history")
-    other_user = await mass.webserver.auth.create_user("other-unmatched-history")
-    with _as_user(user):
-        assert (
-            await mass.statistics.import_unmatched_track_play("A Track", "An Artist", 1_000)
-            == "would_import"
-        )
-        assert await mass.statistics.get_play_history_events() == []
-        results = await asyncio.gather(
-            mass.statistics.import_unmatched_track_play("A Track", "An Artist", 1_000, False),
-            mass.statistics.import_unmatched_track_play("A Track", "An Artist", 1_000, False),
-        )
-        assert sorted(results) == ["imported", "possible_duplicate"]
-        assert (
-            await mass.statistics.import_unmatched_track_play("a track", "an artist", 1_000)
-            == "possible_duplicate"
-        )
-        assert (
-            await mass.statistics.import_unmatched_track_play(
-                "A Track", "An Artist", 1_000, dry_run=False, allow_duplicate=True
-            )
-            == "imported"
-        )
-        first_event = (await mass.statistics.get_play_history_events())[0]
-        await mass.music.database.insert(
-            DB_TABLE_PROVIDER_MAPPINGS,
-            {
-                "media_type": MediaType.TRACK.value,
-                "item_id": 999_999,
-                "provider_domain": first_event.provider,
-                "provider_instance": first_event.provider,
-                "provider_item_id": first_event.item_id,
-            },
-        )
-        await mass.music.database.execute(
-            f"UPDATE {DB_TABLE_PLAY_HISTORY} "
-            "SET artists = json_remove(artists, '$[0].is_playable') "
-            "WHERE provider = :provider",
-            {"provider": first_event.provider},
-        )
-        with (
-            patch(
-                "music_assistant.controllers.statistics.history.get_global_cache_value",
-                return_value={first_event.provider},
-            ),
-            patch(
-                "music_assistant.controllers.statistics.base.get_global_cache_value",
-                return_value={first_event.provider},
-            ),
-            patch(
-                "music_assistant.controllers.statistics.rankings.get_global_cache_value",
-                return_value={first_event.provider},
-            ),
-        ):
-            events = await mass.statistics.get_play_history_events()
-            tracks = await mass.statistics.get_top_items(MediaType.TRACK, period="all_time")
-            artists = await mass.statistics.get_top_items(MediaType.ARTIST, period="all_time")
-        with pytest.raises(InvalidDataError):
-            await mass.statistics.import_unmatched_track_play("  ", "An Artist", 1_000)
-        with pytest.raises(InvalidDataError):
-            await mass.statistics.import_unmatched_track_play("A Track", "An Artist", float("nan"))
-    with _as_user(other_user):
-        assert (
-            await mass.statistics.import_unmatched_track_play("A Track", "An Artist", 1_000)
-            == "would_import"
-        )
-
-    assert len(events) == 2
-    assert all(not event.available and event.name == "A Track" for event in events)
-    assert all(not event.is_playable for event in events)
-    assert events[0].artists[0].name == "An Artist"
-    assert not events[0].artists[0].is_playable
-    assert len(tracks) == len(artists) == 1
-    assert tracks[0].play_count == artists[0].play_count == 2
-    assert tracks[0].item.provider == first_event.provider
-    assert not tracks[0].item.available
-    assert not artists[0].item.available
-    assert not tracks[0].item.is_playable
-    assert not artists[0].item.is_playable
-    assert not await mass.music.database.get_rows(DB_TABLE_MEDIA_PROGRESS, {"userid": user.user_id})
-
-
 async def test_import_provider_history_without_adding_to_library(mass: MusicAssistant) -> None:
     """A provider track can be imported without creating a library item."""
     user = await mass.webserver.auth.create_user("provider-history")
@@ -673,8 +580,8 @@ async def test_import_provider_history_without_adding_to_library(mass: MusicAssi
     assert not await mass.music.database.get_rows(DB_TABLE_MEDIA_PROGRESS, {"userid": user.user_id})
 
 
-async def test_unmatched_and_library_import_detect_each_other(mass: MusicAssistant) -> None:
-    """A matching historical import is reviewed regardless of import order."""
+async def test_import_detects_matching_history_from_another_provider(mass: MusicAssistant) -> None:
+    """A matching historical play from another provider is reviewed."""
     user = await mass.webserver.auth.create_user("cross-source-history")
     artist = await mass.music.artists.add_item_to_library(
         Artist(
@@ -694,21 +601,19 @@ async def test_unmatched_and_library_import_detect_each_other(mass: MusicAssista
             artists=UniqueList([artist]),
         )
     )
+    await mass.music.database.insert(
+        DB_TABLE_PLAY_HISTORY,
+        {
+            "item_id": "other-track",
+            "provider": "other-provider",
+            "media_type": MediaType.TRACK.value,
+            "userid": user.user_id,
+            "name": track.name,
+            "timestamp": 2_000,
+            "artists": serialize_to_json([ItemMapping.from_item(artist).to_dict()]),
+        },
+    )
     with _as_user(user):
-        assert (
-            await mass.statistics.import_track_play(track.item_id, 1_000, dry_run=False)
-            == "imported"
-        )
-        assert (
-            await mass.statistics.import_unmatched_track_play("Cross Track", "Cross Artist", 1_000)
-            == "possible_duplicate"
-        )
-        assert (
-            await mass.statistics.import_unmatched_track_play(
-                "Cross Track", "Cross Artist", 2_000, dry_run=False
-            )
-            == "imported"
-        )
         assert await mass.statistics.import_track_play(track.item_id, 2_000) == "possible_duplicate"
         assert (
             await mass.statistics.import_track_play(

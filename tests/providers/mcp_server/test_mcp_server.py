@@ -184,29 +184,6 @@ async def test_history_candidates_tool_forwards_results(
     search.assert_awaited_once_with(["Title"], ["Artist"], ["Album"], [""], ["test-provider"])
 
 
-async def test_import_unmatched_history_tool_previews_by_default(
-    mass: MusicAssistant, admin_token: str
-) -> None:
-    """The unmatched import tool previews without accepting duplicates by default."""
-    with patch.object(
-        mass.statistics, "import_unmatched_track_play", AsyncMock(return_value="would_import")
-    ) as importer:
-        response = await _post(
-            mass,
-            _call(
-                "import_unmatched_track_play",
-                {"name": "Track", "artist": "Artist", "played_at": 1_000.25},
-            ),
-            admin_token,
-            headers={"MCP-Protocol-Version": "2025-06-18"},
-        )
-
-    assert _body(response)["result"]["structuredContent"] == {"status": "would_import"}
-    importer.assert_awaited_once_with(
-        "Track", "Artist", 1_000.25, dry_run=True, allow_duplicate=False
-    )
-
-
 async def test_control_player(mass: MusicAssistant, admin_token: str) -> None:
     """control_player sends the command to the player named in the call."""
     player = _fake_player("kitchen_id", "Kitchen")
