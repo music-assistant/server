@@ -2538,20 +2538,13 @@ class TestPCMNormalization:
 
 
 class TestRadioReplenishmentLimit:
-    """Rotor fallback keeps the visible append small."""
+    """Rotor fallback keeps the visible append small and the unused batch."""
 
     async def test_limit_appends_only_the_first_unique_track(self) -> None:
         """A large rotor batch is trimmed to one new item when requested."""
         provider = _make_provider()
         provider._yandex_provider = MagicMock(available=True)
-        tracks = []
-        for track_id in ("new1", "new2", "new3"):
-            track = MagicMock()
-            track.id = track_id
-            track.title = track_id
-            track.albums = []
-            track.cover_uri = ""
-            tracks.append(track)
+        tracks = [_prefetch_track(track_id) for track_id in ("new1", "new2", "new3")]
         provider._yandex_provider.get_rotor_station_tracks = AsyncMock(
             return_value=(tracks, "batch")
         )
@@ -2562,6 +2555,78 @@ class TestRadioReplenishmentLimit:
 
         assert result is not None
         assert [item["playable_id"] for item in result] == ["old", "new1"]
+        assert [item["playable_id"] for item in provider._rotor_pending] == ["new2", "new3"]
+
+    async def test_limit_reuses_remaining_batch_without_another_request(self) -> None:
+        """Later transitions consume the buffered tail instead of refetching."""
+        provider = _make_provider()
+        provider._yandex_provider = MagicMock(available=True)
+        first_batch = [_prefetch_track(track_id) for track_id in ("new1", "new2", "new3")]
+        provider._yandex_provider.get_rotor_station_tracks = AsyncMock(
+            side_effect=[(first_batch, "batch-1"), ([_prefetch_track("new4")], "batch-2")]
+        )
+
+        first = await provider._replenish_radio_queue(
+            "station1", "RADIO", [{"playable_id": "old"}], limit=1
+        )
+        assert first is not None
+        assert [item["playable_id"] for item in first] == ["old", "new1"]
+
+        second = await provider._replenish_radio_queue(
+            "station1", "RADIO", [{"playable_id": "old"}, {"playable_id": "new1"}], limit=1
+        )
+        assert second is not None
+        assert [item["playable_id"] for item in second] == ["old", "new1", "new2"]
+
+        third = await provider._replenish_radio_queue(
+            "station1",
+            "RADIO",
+            [{"playable_id": "old"}, {"playable_id": "new1"}, {"playable_id": "new2"}],
+            limit=1,
+        )
+        assert third is not None
+        assert [item["playable_id"] for item in third] == ["old", "new1", "new2", "new3"]
+        provider._yandex_provider.get_rotor_station_tracks.assert_awaited_once()
+
+        fourth = await provider._replenish_radio_queue(
+            "station1",
+            "RADIO",
+            [
+                {"playable_id": "old"},
+                {"playable_id": "new1"},
+                {"playable_id": "new2"},
+                {"playable_id": "new3"},
+            ],
+            limit=1,
+        )
+        assert fourth is not None
+        assert [item["playable_id"] for item in fourth] == [
+            "old",
+            "new1",
+            "new2",
+            "new3",
+            "new4",
+        ]
+        assert provider._yandex_provider.get_rotor_station_tracks.await_count == 2
+
+    async def test_generation_change_discards_buffered_batch(self) -> None:
+        """A stale generation must not leak its buffered rotor tracks."""
+        provider = _make_provider()
+        provider._yandex_provider = MagicMock(available=True)
+        provider._yandex_provider.get_rotor_station_tracks = AsyncMock(
+            return_value=([_prefetch_track("fresh")], "batch")
+        )
+        provider._rotor_pending = [{"playable_id": "stale"}]
+        provider._rotor_pending_entity = "station1"
+        provider._rotor_pending_generation = 42
+
+        result = await provider._replenish_radio_queue(
+            "station1", "RADIO", [{"playable_id": "old"}], limit=1
+        )
+
+        assert result is not None
+        assert [item["playable_id"] for item in result] == ["old", "fresh"]
+        assert not provider._rotor_pending
 
 
 class TestRadioReplenishmentErrors:
@@ -2977,6 +3042,16 @@ def _wire_queue_mutation(mock: MagicMock) -> None:
         "set_shuffle",
     ):
         setattr(mock, name, MethodType(getattr(YnisonClient, name), mock))
+
+
+def _prefetch_track(track_id: str) -> MagicMock:
+    """Build a rotor track object consumed by radio_items()."""
+    track = MagicMock()
+    track.id = track_id
+    track.title = track_id
+    track.albums = []
+    track.cover_uri = ""
+    return track
 
 
 def _mock_ynison(
@@ -4254,6 +4329,7 @@ class TestActivatePlayback:
     async def test_reuses_live_source_without_reopening_stream(self) -> None:
         """An already-streaming source on the target is not selected again."""
         provider = _make_provider()
+        provider._playback.owner_player_id = "player1"
         provider._playback.consumer_player_id = None
 
         player = MagicMock()
@@ -4276,6 +4352,40 @@ class TestActivatePlayback:
 
         assert play_media_calls == []
         assert provider._playback.consumer_player_id == "player1"
+
+    async def test_resume_after_external_pause_ignores_stopped_live_session(self) -> None:
+        """A stopped session with a stream id must not suppress resume play_media."""
+        provider = _make_provider()
+        provider._playback.owner_player_id = "player1"
+        provider._playback.consumer_player_id = "player1"
+        provider._playback.externally_paused = True
+        provider._playback.track_id = "track1"
+
+        player = MagicMock()
+        player.player_id = "player1"
+        provider.mass.players.all_players.return_value = [player]
+        provider.mass.players.get_player.return_value = player
+
+        session = MagicMock()
+        session.provider_instance_id = provider.instance_id
+        session.source_id = AUDIO_SOURCE_ID
+        session.stream_session_id = "stream-token"
+        session.paused = False
+        provider.mass.players.audio_sources.get.return_value = session
+
+        play_media_calls = _arm_play_media_recorder(provider)
+        state = _make_ynison_state(
+            progress_ms=10_000,
+            paused=False,
+            playable_list=[{"playable_id": "track1"}],
+        )
+
+        await provider._activate_playback(state)
+        await asyncio.sleep(0)
+
+        assert play_media_calls == [("player1", str(provider._audio_source.uri))]
+        assert provider._playback.externally_paused is False
+        assert provider._playback.restart_requested()
 
     async def test_unpause_after_external_pause_fires_play_media(self) -> None:
         """

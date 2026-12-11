@@ -232,6 +232,11 @@ class YandexYnisonProvider(PluginProvider):
         self._last_player_update_time: float = 0.0
         self._prefetched_list: list[dict[str, Any]] | None = None
         self._prefetched_queue_generation: int | None = None
+        # Unpublished tracks from the last rotor fallback batch, keyed by
+        # station and queue generation so a peer edit cannot leak them.
+        self._rotor_pending: list[dict[str, Any]] = []
+        self._rotor_pending_entity: str | None = None
+        self._rotor_pending_generation: int | None = None
         self._queue_navigation_lock = asyncio.Lock()
         self._prefetch_task: asyncio.Task[Any] | None = None
         self._normalized_params: dict[str, Any] = PCM_LOSSY_PARAMS
@@ -1201,11 +1206,17 @@ class YandexYnisonProvider(PluginProvider):
         """Return the resume/switch decision, reusing a live source session."""
         needs_reselect = self._playback.resume()
         switching_player = self._playback.consumer_player_id != target_player_id
-        if self._source_is_live_on(target_player_id):
+        if (
+            not needs_reselect
+            and self._playback.owner_player_id
+            and self._source_is_live_on(target_player_id)
+        ):
             # A source that is already streaming on the target must not be
             # selected again: a fresh play_media cancels the live playback task
             # and reopens the stream, which then looks like a resume on the
-            # next state and repeats every few seconds.
+            # next state and repeats every few seconds. After an external pause
+            # or stop, resume() returns True even though the stopped session
+            # still carries a stream id, so that case must reselect.
             self.logger.debug("Reusing live AudioSource session on %s", target_player_id)
             self._playback.consumer_player_id = target_player_id
             return False, False
@@ -2360,6 +2371,11 @@ class YandexYnisonProvider(PluginProvider):
         client = self._ynison
         generation = client.queue_generation if client else None
 
+        if limit is not None:
+            pending = self._take_rotor_pending(entity_id, generation, playable_list)
+            if pending is not None:
+                return [*playable_list, pending]
+
         # Determine the last track ID for pagination
         last_track_id: str | None = None
         if playable_list:
@@ -2410,8 +2426,6 @@ class YandexYnisonProvider(PluginProvider):
             len(duplicates),
             batch_id,
         )
-        if limit is not None:
-            unique_tracks = unique_tracks[:limit]
         if not unique_tracks:
             self.logger.warning(
                 "Rotor batch for station %s only repeated tracks already in the queue",
@@ -2423,6 +2437,9 @@ class YandexYnisonProvider(PluginProvider):
             playable_list[0].get("from", "") if playable_list else "",
             batch_id=batch_id,
         )
+        if limit is not None and len(new_items) > limit:
+            self._store_rotor_pending(entity_id, generation, new_items[limit:])
+            new_items = new_items[:limit]
         self.logger.info(
             "Fetched %d new tracks for station %s (batch=%s)",
             len(new_items),
@@ -2431,6 +2448,48 @@ class YandexYnisonProvider(PluginProvider):
         )
 
         return list(playable_list) + new_items
+
+    def _take_rotor_pending(
+        self,
+        entity_id: str,
+        generation: int | None,
+        playable_list: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Return one buffered rotor item for the current queue, if any."""
+        if not self._rotor_pending:
+            return None
+        if entity_id != self._rotor_pending_entity or generation != self._rotor_pending_generation:
+            self._rotor_pending.clear()
+            return None
+        existing_ids = {str(item.get("playable_id", "")) for item in playable_list}
+        while self._rotor_pending:
+            item = self._rotor_pending.pop(0)
+            playable_id = str(item.get("playable_id", ""))
+            if not playable_id or playable_id in existing_ids:
+                continue
+            self.logger.debug(
+                "Reusing buffered rotor item %s for station %s",
+                playable_id,
+                entity_id,
+            )
+            return item
+        return None
+
+    def _store_rotor_pending(
+        self,
+        entity_id: str,
+        generation: int | None,
+        items: list[dict[str, Any]],
+    ) -> None:
+        """Keep the unpublished tail of a rotor batch for later transitions."""
+        self._rotor_pending = items
+        self._rotor_pending_entity = entity_id
+        self._rotor_pending_generation = generation
+        self.logger.debug(
+            "Buffered %d rotor items for station %s",
+            len(self._rotor_pending),
+            entity_id,
+        )
 
     async def _advance_queue_index(
         self,
