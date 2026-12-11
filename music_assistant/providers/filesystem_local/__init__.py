@@ -3466,7 +3466,7 @@ class LocalFileSystemProvider(MusicProvider):
         for isrc in get_valid_isrcs(tags.isrc, file_item.relative_path, self.logger):
             track.external_ids.add((ExternalID.ISRC, isrc))
 
-        if acoustid := tags.get("acoustid"):
+        if acoustid := tags.acoustid:
             track.external_ids.add((ExternalID.ACOUSTID, acoustid))
 
         # album, of the file itself or else that of another file of its folder
