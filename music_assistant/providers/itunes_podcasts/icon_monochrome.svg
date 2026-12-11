@@ -6,9 +6,9 @@
    id="Livello_1"
    x="0px"
    y="0px"
-   width="512"
-   height="512"
-   viewBox="0 0 512 512"
+  
+  
+   viewBox="45.84 44.59 420.82 420.82"
    enable-background="new 0 0 300 300"
    xml:space="preserve"
    sodipodi:docname="Podcasts_(iOS).svg"
@@ -38,29 +38,8 @@
 <g
    id="XMLID_632_"
    transform="matrix(1.7041812,0,0,1.7092152,0.50716881,0)">
-	<linearGradient
-   id="XMLID_2_"
-   gradientUnits="userSpaceOnUse"
-   x1="150"
-   y1="0"
-   x2="150"
-   y2="300">
-		<stop
-   offset="0"
-   style="stop-color:#bababa"
-   id="stop1" />
-		<stop
-   offset="1"
-   style="stop-color:#9b9b9b"
-   id="stop2" />
-	</linearGradient>
-	<path
-   id="XMLID_662_"
-   fill-rule="evenodd"
-   clip-rule="evenodd"
-   fill="url(#XMLID_2_)"
-   d="m 294.1,260 c -2.9,7.4 -9.6,17.8 -19.2,25.2 -5.5,4.2 -12.1,8.3 -21.1,11 -9.6,2.9 -21.5,3.8 -36.3,3.8 h -135 c -14.8,0 -26.6,-1 -36.3,-3.8 -9,-2.7 -15.6,-6.7 -21.1,-11 C 15.6,277.9 8.8,267.4 5.9,260 0.1,245.1 0,228.2 0,217.5 v 0 -135 0 C 0,71.8 0.1,54.9 5.9,40 8.8,32.6 15.5,22.2 25.1,14.8 30.6,10.6 37.2,6.5 46.2,3.8 55.9,1 67.7,0 82.5,0 v 0 h 135 v 0 c 14.8,0 26.6,1 36.3,3.8 9,2.7 15.6,6.7 21.1,11 9.5,7.3 16.3,17.8 19.2,25.2 5.9,14.9 5.9,31.9 5.9,42.5 v 135 c 0,10.7 -0.1,27.6 -5.9,42.5 z"
-   style="fill:url(#XMLID_2_)" />
+	
+	
 	<g
    id="g2">
 		<path

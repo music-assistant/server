@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Mamma Mi Radio">
-  <rect width="256" height="256" rx="44" fill="#14110F"/>
+  
   <circle cx="128" cy="128" r="91" fill="#F4D048"/>
   <circle cx="128" cy="128" r="67" fill="#14110F"/>
   <path fill="#B82C20" d="M64 104h128v73a17 17 0 0 1-17 17H81a17 17 0 0 1-17-17z"/>
