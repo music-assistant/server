@@ -1066,6 +1066,8 @@ class YandexMusicProvider(MusicProvider):
         :param limit: Maximum number of artists to return.
         :return: List of similar Artist objects.
         """
+        if prov_artist_id.startswith(UGC_ARTIST_PREFIX):
+            return []
         yandex_artists = await self.client.get_similar_artists(prov_artist_id, limit=limit)
         artists: list[Artist] = []
         for ya in yandex_artists:

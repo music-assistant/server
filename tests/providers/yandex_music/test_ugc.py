@@ -156,3 +156,20 @@ async def test_ugc_artist_library_add_and_remove_skip_yandex_api(
 
     client.like_artist.assert_not_called()
     client.unlike_artist.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ugc_artist_similar_artists_skip_yandex_api(
+    provider_stub: ProviderStub,
+) -> None:
+    """Virtual artists have no similar-artist catalog entry; do not query Yandex."""
+    provider = cast("YandexMusicProvider", provider_stub)
+    client = MagicMock()
+    provider_stub.client = client
+
+    get_similar_artists = unwrap(YandexMusicProvider.get_similar_artists)
+
+    result = await get_similar_artists(provider, "ugc_artist:Nico%20Voss")
+
+    assert result == []
+    client.get_similar_artists.assert_not_called()

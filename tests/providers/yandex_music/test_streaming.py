@@ -1334,6 +1334,90 @@ async def test_get_audio_stream_raw_seek_accounts_for_id3v2_header(
     assert session.calls[1]["headers"]["Range"].startswith(f"bytes={expected_offset}-")
 
 
+async def test_get_audio_stream_raw_seek_ignores_v23_id3v2_footer_flag(
+    streaming_manager: YandexMusicStreamingManager,
+    streaming_provider_stub: StreamingProviderStub,
+) -> None:
+    """v2.3 has no footer; a stray 0x10 flag must not shift the seek offset."""
+    id3_tag_body = 100_000
+    id3_total = 10 + id3_tag_body
+    audio_bytes = 10_000_000
+    file_size = id3_total + audio_bytes
+    synchsafe = bytes(
+        [
+            (id3_tag_body >> 21) & 0x7F,
+            (id3_tag_body >> 14) & 0x7F,
+            (id3_tag_body >> 7) & 0x7F,
+            id3_tag_body & 0x7F,
+        ]
+    )
+    # v2.3 with the v2.4-only footer bit set: the shared parser must ignore it.
+    id3_header = b"ID3\x03\x00\x10" + synchsafe
+    expected_offset = id3_total + 5_000_000
+
+    probe_resp = _MockResponse(
+        [id3_header],
+        status=206,
+        headers={"Content-Range": f"bytes 0-9/{file_size}"},
+    )
+    stream_resp = _MockResponse(
+        [b"mid"],
+        status=206,
+        headers={"Content-Range": f"bytes {expected_offset}-{expected_offset + 2}/{file_size}"},
+    )
+    session = _MultiCallHttpSession([probe_resp, stream_resp])
+    streaming_provider_stub.mass.http_session = session
+
+    sd = _make_raw_stream_details(codec="mp3", bit_rate=192, duration=1000)
+    result = b""
+    async for chunk in streaming_manager.get_audio_stream(sd, seek_position=500):
+        result += chunk
+
+    assert result == b"mid"
+    assert session.calls[1]["headers"]["Range"].startswith(f"bytes={expected_offset}-")
+
+
+async def test_get_audio_stream_raw_seek_ignores_unknown_id3v2_version(
+    streaming_manager: YandexMusicStreamingManager,
+    streaming_provider_stub: StreamingProviderStub,
+) -> None:
+    """An unknown ID3v2 major version is not a tag; do not skip bytes for it."""
+    id3_tag_body = 100_000
+    audio_bytes = 10_000_000
+    file_size = 10 + id3_tag_body + audio_bytes
+    synchsafe = bytes(
+        [
+            (id3_tag_body >> 21) & 0x7F,
+            (id3_tag_body >> 14) & 0x7F,
+            (id3_tag_body >> 7) & 0x7F,
+            id3_tag_body & 0x7F,
+        ]
+    )
+    id3_header = b"ID3\x05\x00\x00" + synchsafe
+    expected_offset = int(file_size * 500 / 1000)
+
+    probe_resp = _MockResponse(
+        [id3_header],
+        status=206,
+        headers={"Content-Range": f"bytes 0-9/{file_size}"},
+    )
+    stream_resp = _MockResponse(
+        [b"mid"],
+        status=206,
+        headers={"Content-Range": f"bytes {expected_offset}-{expected_offset + 2}/{file_size}"},
+    )
+    session = _MultiCallHttpSession([probe_resp, stream_resp])
+    streaming_provider_stub.mass.http_session = session
+
+    sd = _make_raw_stream_details(codec="mp3", bit_rate=192, duration=1000)
+    result = b""
+    async for chunk in streaming_manager.get_audio_stream(sd, seek_position=500):
+        result += chunk
+
+    assert result == b"mid"
+    assert session.calls[1]["headers"]["Range"].startswith(f"bytes={expected_offset}-")
+
+
 async def test_get_audio_stream_raw_seek_clamps_near_eof(
     streaming_manager: YandexMusicStreamingManager,
     streaming_provider_stub: StreamingProviderStub,

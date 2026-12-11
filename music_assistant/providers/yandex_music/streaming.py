@@ -14,6 +14,7 @@ from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
+from music_assistant.helpers.mp3 import parse_id3v2_tag_size
 from music_assistant.helpers.throttle_retry import RequestPriority, request_priority
 
 from .constants import (
@@ -795,25 +796,6 @@ class YandexMusicStreamingManager:
         total = YandexMusicStreamingManager._parse_content_range_total(headers)
         return total is not None and window_end >= total - 1
 
-    @staticmethod
-    def _parse_id3v2_size(header: bytes) -> int:
-        """
-        Return the total ID3v2 tag byte length from the 10-byte file header.
-
-        Returns ``0`` if the header is not a valid ID3v2 tag.
-        """
-        if (
-            len(header) < _ID3V2_HEADER_SIZE
-            or header[:3] != b"ID3"
-            or header[3] >= 0xFF
-            or header[4] >= 0xFF
-            or any(b >= 0x80 for b in header[6:10])
-        ):
-            return 0
-        tag_size = (header[6] << 21) | (header[7] << 14) | (header[8] << 7) | header[9]
-        footer_size = _ID3V2_HEADER_SIZE if (header[5] & 0x10) != 0 else 0
-        return _ID3V2_HEADER_SIZE + tag_size + footer_size
-
     async def _probe_seek_file_info(self, streamdetails: StreamDetails) -> tuple[int | None, int]:
         """
         Probe file size and ID3v2 audio start offset for proportional seeking.
@@ -858,7 +840,7 @@ class YandexMusicStreamingManager:
 
                     if not total or total <= 0:
                         return None, 0
-                    id3_size = self._parse_id3v2_size(header)
+                    id3_size = parse_id3v2_tag_size(header)
                     audio_start = id3_size if 0 < id3_size < total else 0
                     data["file_size"] = total
                     data["audio_start"] = audio_start
