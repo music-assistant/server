@@ -5898,6 +5898,7 @@ async def test_unexpected_death_of_a_speaker_ends_the_session_of_its_set() -> No
     airplay_set = MagicMock(protocol_id="apset", synced_to=None, group_members=[])
     speaker.owner = airplay_set
     session = MagicMock()
+    session.feeds_only = MagicMock(return_value=True)
     session.stop = MagicMock(return_value="stop-coro")
     speaker.provider.mass.create_task = MagicMock()
 
@@ -5917,6 +5918,7 @@ async def test_unexpected_death_of_a_speaker_ends_the_session_of_its_set() -> No
     ):
         await stream._stderr_reader()
 
+    session.feeds_only.assert_called_once_with(airplay_set)
     speaker.provider.mass.create_task.assert_any_call("stop-coro")
     airplay_set.schedule_group_rejoin.assert_not_called()
 
@@ -5931,7 +5933,8 @@ async def test_a_speaker_lost_without_a_rejoin_takes_its_set_out_of_its_group_fo
     speaker.owner = airplay_set
     speaker.provider.mass.create_task = MagicMock()
     stream = AirPlayStream(speaker)
-    stream.session = MagicMock()
+    # the session plays for the other members of the group as well
+    stream.session = MagicMock(feeds_only=MagicMock(return_value=False))
     stream._leave_group = MagicMock(return_value="leave-coro")  # type: ignore[method-assign]
 
     assert stream.handle_stream_loss(rejoin=False) is False
