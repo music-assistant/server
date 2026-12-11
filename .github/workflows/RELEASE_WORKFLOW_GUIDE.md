@@ -16,7 +16,10 @@ The server package is attached to GitHub releases only; it is not published to P
 Auto-release checks out the channel branch explicitly and captures its full commit SHA.
 That `source_sha` is passed to the reusable release workflow and remains the source for
 tests, release notes, package contents, the Git tag, the exact container image, and
-frontend-version extraction even if the branch advances during the run.
+frontend-version extraction even if the branch advances during the run. The tests and the
+image use the base image pinned by `ARG BASE_IMAGE_VERSION` in the `Dockerfile` of
+`source_sha`, so a new base image reaches `rc` and `stable` together with the code that
+needs it.
 
 Automatic versions come from Git tags, not release records. The workflow validates the
 previous channel tag's relationship to `source_sha` and counts its Git commit range.
@@ -33,9 +36,7 @@ candidates and only ever moves by a fast-forward to a `dev` commit. Between RC w
 stays at the last RC, which `dev` contains, so the next RC1 is a fast-forward again.
 
 1. **RC1 and every later RC:** fast-forward `rc` to `dev`, then run **Auto Release** with
-   channel `rc`. `BASE_IMAGE_VERSION_RC` in `release.yml` is the base image of the code on
-   `rc`: when the fast-forward brings a newer base image from `dev`, first raise it to the
-   beta pin on `dev`, so the fast-forward carries it.
+   channel `rc`.
 2. **Stable patches** of the current line come from `stable` as usual, also during the RC
    window.
 3. **`X.Y.0`:** run **Create Release** with channel `stable` and version `X.Y.0`. It builds
@@ -43,9 +44,6 @@ stays at the last RC, which `dev` contains, so the next RC1 is a fast-forward ag
    `stable` to that commit once the release is published. It fails without an `X.Y.0rcN`
    tag, and while `stable` holds commits after its latest stable tag that no release
    shipped, because moving `stable` would drop them.
-4. **After `X.Y.0`:** set `BASE_IMAGE_VERSION_STABLE` to the RC pin on `dev`, and backport
-   it so pull requests into `stable` test on it too. Until then a stable patch fails the
-   preflight's PyAV check.
 
 ## Publishing sequence
 
