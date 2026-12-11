@@ -319,6 +319,42 @@ async def test_feed_that_moved_to_another_host_is_fetched_with_the_login() -> No
     assert new_host_authorization == [None, LOGIN]
 
 
+async def test_feed_that_moved_and_rejects_the_login_is_asked_only_once_more() -> None:
+    """A feed whose new host also rejects the login is retried once and reports a failed login."""
+    new_host_authorization: list[str | None] = []
+
+    async def new_host(request: web.Request) -> web.Response:
+        new_host_authorization.append(request.headers.get("Authorization"))
+        return web.Response(status=401, headers={"WWW-Authenticate": "Basic"})
+
+    new_app = web.Application()
+    new_app.router.add_get("/feed.xml", new_host)
+    new_server = TestServer(new_app)
+    await new_server.start_server()
+    new_feed_url = str(new_server.make_url("/feed.xml"))
+
+    async def old_host(_request: web.Request) -> web.Response:
+        raise web.HTTPMovedPermanently(new_feed_url)
+
+    old_app = web.Application()
+    old_app.router.add_get("/feed.xml", old_host)
+    old_server = TestServer(old_app)
+    await old_server.start_server()
+    try:
+        async with aiohttp.ClientSession() as session:
+            with pytest.raises(LoginFailed):
+                await get_podcastparser_dict(
+                    session=session,
+                    feed_url=str(old_server.make_url("/feed.xml")),
+                    authorization=LOGIN,
+                )
+    finally:
+        await old_server.close()
+        await new_server.close()
+
+    assert new_host_authorization == [None, LOGIN]
+
+
 async def test_feed_rejecting_the_login_raises_login_failed() -> None:
     """A feed that rejects the login reports a failed login, not an unavailable feed."""
     async with _serve_feed() as (session, feed_url):
