@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import random
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping
 from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
@@ -73,6 +73,7 @@ from .queue_model import (
     NavigationOutcome,
     YnisonQueueView,
     radio_items,
+    recommended_playable_items,
     repeat_from_ynison,
 )
 from .streaming import (
@@ -1185,6 +1186,31 @@ class YandexYnisonProvider(PluginProvider):
             )
             self._clear_active_player()
 
+    def _source_is_live_on(self, player_id: str) -> bool:
+        """Return whether this AudioSource already streams on the player."""
+        session = self.mass.players.audio_sources.get(player_id)
+        return bool(
+            session is not None
+            and getattr(session, "provider_instance_id", None) == self.instance_id
+            and getattr(session, "source_id", None) == AUDIO_SOURCE_ID
+            and getattr(session, "stream_session_id", None)
+            and not getattr(session, "paused", False)
+        )
+
+    def _playback_selection_state(self, target_player_id: str) -> tuple[bool, bool]:
+        """Return the resume/switch decision, reusing a live source session."""
+        needs_reselect = self._playback.resume()
+        switching_player = self._playback.consumer_player_id != target_player_id
+        if self._source_is_live_on(target_player_id):
+            # A source that is already streaming on the target must not be
+            # selected again: a fresh play_media cancels the live playback task
+            # and reopens the stream, which then looks like a resume on the
+            # next state and repeats every few seconds.
+            self.logger.debug("Reusing live AudioSource session on %s", target_player_id)
+            self._playback.consumer_player_id = target_player_id
+            return False, False
+        return needs_reselect, switching_player
+
     async def _activate_playback(self, state: YnisonState) -> None:
         """Activate playback on the target MA player."""
         target_player_id = self._get_target_player_id()
@@ -1192,17 +1218,12 @@ class YandexYnisonProvider(PluginProvider):
             self.logger.warning("Ynison active on our device but no MA player available")
             return
 
-        # Resume after pause / fresh start: either signal triggers
-        # play_media below. `_externally_paused` survives a stray stop-event
-        # clear; the stop event covers non-pause stop reasons
-        # (`_stream_track` warning branch, `_clear_active_player`).
-        needs_reselect = self._playback.resume()
+        needs_reselect, switching_player = self._playback_selection_state(target_player_id)
 
         # Start playback via the standard play_media flow if not already active.
         # Guard on the physical consumer (set immediately) rather than the
         # owner claim (set when the streams controller starts the request) to
         # prevent queuing redundant play_media calls during the ~5s gap.
-        switching_player = self._playback.consumer_player_id != target_player_id
         if switching_player or needs_reselect:
             # Pre-fetch the upcoming track's real format BEFORE submitting
             # play_media so the AudioSource's provider_mapping carries the
@@ -2042,23 +2063,64 @@ class YandexYnisonProvider(PluginProvider):
         if self._prefetch_task and not self._prefetch_task.done():
             return
 
-        self.logger.info(
-            "Pre-fetching tracks (at index %d/%d, entity=%s)",
+        self.logger.debug(
+            "Wave prefetch at %d/%d (entity=%s)",
             current_index,
             len(playable_list),
-            entity_id[:40] if entity_id else "<none>",
+            entity_id,
         )
+
+        snapshot = client.queue_snapshot()
+        existing_ids = {
+            str(item.get("playable_id", ""))
+            for item in snapshot.get("playable_list", [])
+            if isinstance(item, dict)
+        }
+        limit = 2 if current_index >= len(playable_list) - 1 else 1
+        recommended = recommended_playable_items(snapshot, existing_ids, limit=limit)
+
+        async def _do_recommended_append() -> None:
+            if self._ynison is not client or client.queue_generation != generation:
+                return
+            fresh = client.queue_snapshot()
+            fresh_ids = {
+                str(item.get("playable_id", ""))
+                for item in fresh.get("playable_list", [])
+                if isinstance(item, dict)
+            }
+            items = recommended_playable_items(fresh, fresh_ids, limit=limit)
+            if not items:
+                return
+            expanded = [*(fresh.get("playable_list") or []), *items]
+            self.logger.debug(
+                "Appending native recommended wave items: %s",
+                [item.get("playable_id") for item in items],
+            )
+            await self._update_queue_list(expanded, expected_generation=generation)
 
         async def _do_prefetch() -> None:
             if self._ynison is not client or client.queue_generation != generation:
                 return
-            result = await self._replenish_radio_queue(entity_id, entity_type, playable_list)
+            result = await self._replenish_radio_queue(
+                entity_id, entity_type, playable_list, limit=1
+            )
             if result and self._ynison is client and client.queue_generation == generation:
                 self._prefetched_list = result
                 self._prefetched_queue_generation = generation
                 # Push expanded queue to Ynison immediately so the YM app
                 # sees upcoming tracks and enables the "next" button.
                 await self._update_queue_list(result, expected_generation=generation)
+
+        if recommended:
+            self.logger.debug(
+                "Using native recommended wave items: %s",
+                [item.get("playable_id") for item in recommended],
+            )
+            self._prefetch_task = self._spawn(
+                _do_recommended_append(),
+                task_name=f"ynison_prefetch_{self.instance_id}",
+            )
+            return
 
         self._prefetch_task = self._spawn(
             _do_prefetch(), task_name=f"ynison_prefetch_{self.instance_id}"
@@ -2220,7 +2282,22 @@ class YandexYnisonProvider(PluginProvider):
                 baseline=baseline,
             )
         if expanded is None:
-            expanded = await self._replenish_radio_queue(entity_id, entity_type, playable_list)
+            existing_ids = {
+                str(item.get("playable_id", ""))
+                for item in playable_list
+                if isinstance(item, Mapping)
+            }
+            recommended = recommended_playable_items(fresh_queue, existing_ids, limit=2)
+            if recommended:
+                self.logger.debug(
+                    "Completion uses native recommended wave items: %s",
+                    [item.get("playable_id") for item in recommended],
+                )
+                expanded = [*playable_list, *recommended]
+            else:
+                expanded = await self._replenish_radio_queue(
+                    entity_id, entity_type, playable_list, limit=1
+                )
         if client.queue_generation != generation:
             return NavigationOutcome.SUPERSEDED
         expanded_next_index = len(playable_list)
@@ -2237,7 +2314,7 @@ class YandexYnisonProvider(PluginProvider):
                 len(expanded),
                 expanded_next_index,
             )
-            fresh = await self._replenish_radio_queue(entity_id, entity_type, expanded)
+            fresh = await self._replenish_radio_queue(entity_id, entity_type, expanded, limit=1)
             if client.queue_generation != generation:
                 return NavigationOutcome.SUPERSEDED
             if fresh and expanded_next_index < len(fresh):
@@ -2261,12 +2338,20 @@ class YandexYnisonProvider(PluginProvider):
         entity_id: str,
         entity_type: str,
         playable_list: list[dict[str, Any]],
+        *,
+        limit: int | None = None,
     ) -> list[dict[str, Any]] | None:
         """
         Fetch more tracks from Yandex Music API and return expanded playable_list.
 
         The active device is responsible for replenishing RADIO/wave queues.
         Ynison only syncs state — it does NOT generate new tracks.
+
+        :param entity_id: Station or queue entity id.
+        :param entity_type: Ynison entity type.
+        :param playable_list: Current playable list the batch extends.
+        :param limit: Maximum number of unique tracks to append, or ``None``
+            for the complete deduplicated batch.
         """
         if not self._yandex_provider:
             self.logger.warning("No yandex_music provider available for radio replenishment")
@@ -2304,8 +2389,37 @@ class YandexYnisonProvider(PluginProvider):
             self.logger.warning("No tracks returned for station %s", entity_id)
             return None
 
+        existing_ids = [str(item.get("playable_id", "")) for item in playable_list]
+        fetched_ids = [str(getattr(track, "id", "")) for track in tracks]
+        seen_ids = set(existing_ids)
+        unique_tracks: list[Any] = []
+        duplicates: list[str] = []
+        for track in tracks:
+            track_id = str(getattr(track, "id", ""))
+            if not track_id or track_id in seen_ids:
+                duplicates.append(track_id)
+                continue
+            seen_ids.add(track_id)
+            unique_tracks.append(track)
+        self.logger.debug(
+            "Rotor fallback for %s: cursor=%s fetched=%d unique=%d duplicates=%d batch=%s",
+            entity_id,
+            last_track_id,
+            len(fetched_ids),
+            len(unique_tracks),
+            len(duplicates),
+            batch_id,
+        )
+        if limit is not None:
+            unique_tracks = unique_tracks[:limit]
+        if not unique_tracks:
+            self.logger.warning(
+                "Rotor batch for station %s only repeated tracks already in the queue",
+                entity_id,
+            )
+            return None
         new_items = radio_items(
-            tracks,
+            unique_tracks,
             playable_list[0].get("from", "") if playable_list else "",
             batch_id=batch_id,
         )

@@ -273,3 +273,56 @@ def radio_items(
             item["track_info"] = {"batch_id_optional": batch_id}
         items.append(item)
     return items
+
+
+def recommended_playable_items(
+    queue: Mapping[str, Any],
+    existing_ids: set[str],
+    *,
+    limit: int = 1,
+) -> list[dict[str, Any]]:
+    """
+    Return unseen playables from the wave's native recommended list.
+
+    The server publishes the next native wave items in
+    ``player_queue.queue.wave_queue.recommended_playable_list``. The active
+    device should extend the playable list from that source instead of opening
+    a separate rotor session, which returns a different sequence and can repeat
+    tracks already in the queue.
+
+    :param queue: Complete Ynison ``player_queue`` payload.
+    :param existing_ids: Playable ids already present in the queue.
+    :param limit: Maximum number of items to return.
+    :return: New playable dicts, in recommended-list order.
+    """
+    inner = queue.get("queue")
+    wave = inner.get("wave_queue") if isinstance(inner, Mapping) else None
+    recommended = wave.get("recommended_playable_list") if isinstance(wave, Mapping) else None
+    if not isinstance(recommended, list) or limit <= 0:
+        return []
+    playable_list = queue.get("playable_list")
+    fallback_from = ""
+    if isinstance(playable_list, list) and playable_list:
+        last = playable_list[-1]
+        if isinstance(last, Mapping):
+            fallback_from = str(last.get("from") or "")
+    seen = {str(item_id) for item_id in existing_ids}
+    items: list[dict[str, Any]] = []
+    for entry in recommended:
+        if not isinstance(entry, Mapping):
+            continue
+        playable_id = entry.get("playable_id")
+        if not isinstance(playable_id, str) or not playable_id or playable_id in seen:
+            continue
+        item = dict(entry)
+        item["playable_id"] = playable_id
+        item.setdefault("playable_type", "TRACK")
+        item.setdefault("from", fallback_from)
+        item.setdefault("album_id_optional", "")
+        item.setdefault("title", "")
+        item.setdefault("cover_url_optional", "")
+        items.append(item)
+        seen.add(playable_id)
+        if len(items) >= limit:
+            break
+    return items
