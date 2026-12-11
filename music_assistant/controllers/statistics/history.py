@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
 import math
 import time
 from collections.abc import Mapping
@@ -30,10 +28,7 @@ from music_assistant.controllers.statistics.base import (
     MAX_STATISTICS_RESULT_LIMIT,
     _StatisticsBase,
 )
-from music_assistant.controllers.statistics.queries import (
-    HISTORY_IMPORT_PROVIDER,
-    PROVIDER_MAPPING_JOIN,
-)
+from music_assistant.controllers.statistics.queries import PROVIDER_MAPPING_JOIN
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.compare import compare_strings
@@ -265,14 +260,7 @@ class HistoryMixin(_StatisticsBase):
             )
             for row in rows
         ]
-        item_references: list[ItemMapping] = list(result)
-        item_references.extend(
-            artist
-            for event in result
-            for artist in event.artists
-            if artist.provider == HISTORY_IMPORT_PROVIDER
-        )
-        await self._refresh_item_references(item_references)
+        await self._refresh_item_references(list(result))
         return result
 
     @api_command("statistics/import_track_play", required_scope=Scope.LIBRARY_WRITE)
@@ -289,9 +277,9 @@ class HistoryMixin(_StatisticsBase):
         Preview or import one completed play of a library or provider track.
 
         An exact timestamp and library track match, including provider mappings, is reported
-        as a possible duplicate. Previously imported unmatched plays with the same title,
-        artist and timestamp are also reported. Different timestamps can still represent the
-        same play, and distinct plays can have the same timestamp.
+        as a possible duplicate. Plays with the same title, artist and timestamp are also
+        reported. Different timestamps can still represent the same play, and distinct plays
+        can have the same timestamp.
         The import does not update playback progress, library play counts, or last-played
         fields, and does not send play reports to providers.
 
@@ -408,98 +396,6 @@ class HistoryMixin(_StatisticsBase):
             WHERE :allow_duplicate OR NOT EXISTS ({duplicate_query})
             """,
             params,
-        )
-        try:
-            inserted = cursor.rowcount == 1
-        finally:
-            await cursor.close()
-        await self.mass.music.database.commit()
-        return "imported" if inserted else "possible_duplicate"
-
-    @api_command("statistics/import_unmatched_track_play", required_scope=Scope.LIBRARY_WRITE)
-    async def import_unmatched_track_play(
-        self,
-        name: str,
-        artist: str,
-        played_at: float,
-        dry_run: bool = True,
-        allow_duplicate: bool = False,
-    ) -> Literal["would_import", "imported", "possible_duplicate"]:
-        """
-        Preview or import a completed play without a known music-provider item.
-
-        An exact timestamp and matching title and artist, or a matching imported title,
-        is reported as a possible duplicate. Other duplicates are not detected. The
-        imported item is not playable and is not added to the library.
-
-        :param name: Track title.
-        :param artist: Artist credited on the play.
-        :param played_at: Play timestamp in Unix seconds.
-        :param dry_run: Preview without changing history; defaults to True.
-        :param allow_duplicate: Import a possible duplicate after explicit user approval.
-        """
-        user = get_current_user()
-        if user is None:
-            raise InsufficientPermissions("A signed-in user is required to import play history")
-        name, artist = name.strip(), artist.strip()
-        if not name or not artist:
-            raise InvalidDataError("A track title and artist are required")
-        if not math.isfinite(played_at) or played_at <= 0 or played_at > time.time():
-            raise InvalidDataError("Play timestamp must be in the past")
-
-        track_key = json.dumps([name.casefold(), artist.casefold()], ensure_ascii=False)
-        item_id = hashlib.sha256(track_key.encode()).hexdigest()
-        artist_id = hashlib.sha256(artist.casefold().encode()).hexdigest()
-        artist_mapping = ItemMapping(
-            item_id=artist_id,
-            provider=HISTORY_IMPORT_PROVIDER,
-            media_type=MediaType.ARTIST,
-            name=artist,
-            available=False,
-            is_playable=False,
-        )
-        duplicate_query = f"""
-            SELECT 1 FROM {DB_TABLE_PLAY_HISTORY} AS history
-            WHERE history.userid = :userid AND history.media_type = :media_type
-                AND history.timestamp = :timestamp
-                AND (
-                    (history.provider = :provider AND history.item_id = :item_id)
-                    OR (
-                        history.name = :name
-                        AND (
-                            history.artists IS NULL OR json_array_length(history.artists) = 0
-                            OR EXISTS (
-                                SELECT 1 FROM json_each(history.artists) AS credit
-                                WHERE json_extract(credit.value, '$.name') = :artist
-                            )
-                        )
-                    )
-                )
-        """
-        params = {
-            "userid": user.user_id,
-            "media_type": MediaType.TRACK.value,
-            "timestamp": played_at,
-            "provider": HISTORY_IMPORT_PROVIDER,
-            "item_id": item_id,
-            "name": name,
-            "artist": artist,
-            "artists": serialize_to_json([artist_mapping.to_dict()]),
-        }
-        if dry_run:
-            matches = await self.mass.music.database.get_rows_from_query(
-                duplicate_query, params, limit=1
-            )
-            return "possible_duplicate" if matches else "would_import"
-
-        cursor = await self.mass.music.database.execute(
-            f"""
-            INSERT INTO {DB_TABLE_PLAY_HISTORY}
-                (item_id, provider, media_type, userid, timestamp, user_initiated, name, artists)
-            SELECT :item_id, :provider, :media_type, :userid, :timestamp, 0, :name, :artists
-            WHERE :allow_duplicate OR NOT EXISTS ({duplicate_query})
-            """,
-            {**params, "allow_duplicate": allow_duplicate},
         )
         try:
             inserted = cursor.rowcount == 1
