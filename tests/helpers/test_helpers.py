@@ -1,10 +1,12 @@
 """Tests for utility/helper functions."""
 
+import asyncio
 import logging
 import os
 import signal
 import subprocess
 import sys
+import threading
 from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -148,6 +150,23 @@ def test_version_extracts_multiple_qualifiers() -> None:
 )
 def test_version_extract_sequential_passes(test_str: str, expected: tuple[str, str]) -> None:
     """Later parsing passes see the title as reduced by earlier passes."""
+    assert util.parse_title_and_version(test_str) == expected
+
+
+@pytest.mark.parametrize(
+    ("test_str", "expected"),
+    [
+        (
+            "Puccini: Tosca (1964 - London) - Callas Live Remastered",
+            ("Puccini: Tosca (1964 - London)", "Callas Live Remastered"),
+        ),
+        ("Track [A - B] - Live", ("Track [A - B]", "Live")),
+    ],
+)
+def test_version_extract_ignores_hyphen_inside_brackets(
+    test_str: str, expected: tuple[str, str]
+) -> None:
+    """A " - " inside brackets does not start the version."""
     assert util.parse_title_and_version(test_str) == expected
 
 
@@ -312,11 +331,11 @@ async def test_uri_parsing() -> None:
 
 async def test_apple_music_uri_parsing() -> None:
     """Test parsing of Apple Music share URLs."""
-    # station — should resolve as PLAYLIST (is_dynamic)
+    # station — should resolve as RADIO (is_dynamic)
     media_type, provider, item_id = await uri.parse_uri(
         "https://music.apple.com/de/station/dead-sara-essentials/ra.331701075"
     )
-    assert media_type == MediaType.PLAYLIST
+    assert media_type == MediaType.RADIO
     assert provider == "apple_music"
     assert item_id == "ra.331701075"
     # playlist
@@ -351,7 +370,7 @@ async def test_apple_music_uri_parsing() -> None:
     media_type, provider, item_id = await uri.parse_uri(
         "https://music.apple.com/de/station/some-station/ra.111222333/"
     )
-    assert media_type == MediaType.PLAYLIST
+    assert media_type == MediaType.RADIO
     assert item_id == "ra.111222333"
     # query string stripped (non-track query params)
     media_type, provider, item_id = await uri.parse_uri(
@@ -451,6 +470,44 @@ def test_get_primary_ip_address_from_zeroconf_no_addresses() -> None:
     assert util.get_primary_ip_address_from_zeroconf(mock_info, prefer_ipv6=True) is None
 
 
+def test_get_ip_addresses_from_zeroconf_keeps_the_record_order_per_version() -> None:
+    """All usable addresses come back, the preferred version first, each in the record's order."""
+    mock_info = _mock_service_info(
+        ["192.168.1.11", "127.0.0.1", "192.168.1.3", "169.254.1.1", "0.0.0.0"],
+        ["fe80::1", "fd00::2", "::1", "fd00::1", "::"],
+    )
+
+    assert util.get_ip_addresses_from_zeroconf(mock_info) == [
+        "192.168.1.11",
+        "192.168.1.3",
+        "fd00::2",
+        "fd00::1",
+    ]
+    assert util.get_ip_addresses_from_zeroconf(mock_info, prefer_ipv6=True) == [
+        "fd00::2",
+        "fd00::1",
+        "192.168.1.11",
+        "192.168.1.3",
+    ]
+
+
+def test_get_ip_addresses_from_zeroconf_no_addresses() -> None:
+    """A record without usable addresses gives an empty list."""
+    mock_info = _mock_service_info(["127.0.0.1"], ["fe80::1"])
+    assert util.get_ip_addresses_from_zeroconf(mock_info) == []
+
+
+def test_get_primary_ip_address_from_zeroconf_is_the_first_address() -> None:
+    """The primary address is the first of all usable addresses, not the lowest one."""
+    mock_info = _mock_service_info(["192.168.1.11", "192.168.1.3"], ["fd00::2", "fd00::1"])
+
+    for prefer_ipv6 in (False, True):
+        addresses = util.get_ip_addresses_from_zeroconf(mock_info, prefer_ipv6=prefer_ipv6)
+        primary = util.get_primary_ip_address_from_zeroconf(mock_info, prefer_ipv6=prefer_ipv6)
+        assert primary == addresses[0]
+    assert util.get_primary_ip_address_from_zeroconf(mock_info) == "192.168.1.11"
+
+
 def _make_mock_adapter(
     name: str,
     ipv4_addrs: list[str] | None = None,
@@ -505,6 +562,7 @@ def test_get_zeroconf_args_dual_stack_ipv4_fallback(platform: str) -> None:
     with (
         patch("music_assistant.helpers.util.ifaddr.get_adapters", return_value=adapters),
         patch("music_assistant.helpers.util.sys.platform", platform),
+        patch("music_assistant.helpers.util._get_source_ip", return_value="192.168.1.10"),
     ):
         result = util.get_zeroconf_args(use_all_interfaces=False)
     assert result["ip_version"] == IPVersion.V4Only
@@ -516,7 +574,10 @@ def test_get_zeroconf_args_ipv4_only() -> None:
     adapters = [
         _make_mock_adapter("eth0", ["192.168.1.10"]),
     ]
-    with patch("music_assistant.helpers.util.ifaddr.get_adapters", return_value=adapters):
+    with (
+        patch("music_assistant.helpers.util.ifaddr.get_adapters", return_value=adapters),
+        patch("music_assistant.helpers.util._get_source_ip", return_value="192.168.1.10"),
+    ):
         result = util.get_zeroconf_args(use_all_interfaces=False)
     assert result["ip_version"] == IPVersion.V4Only
     assert result["interfaces"] == InterfaceChoice.Default
@@ -560,6 +621,122 @@ def test_get_zeroconf_args_all_interfaces() -> None:
     assert "192.168.1.10" in result["interfaces"]
 
 
+def test_get_zeroconf_args_multiple_local_networks() -> None:
+    """An IPv4-only host on more than one local network uses all of those interfaces."""
+    adapters = [
+        _make_mock_adapter("lo", ["127.0.0.1"]),
+        _make_mock_adapter("eth0", ["192.168.1.10"]),
+        _make_mock_adapter("vlan20", ["10.0.20.10"]),
+        _make_mock_adapter("docker0", ["172.17.0.1"]),
+    ]
+    with patch("music_assistant.helpers.util.ifaddr.get_adapters", return_value=adapters):
+        result = util.get_zeroconf_args(use_all_interfaces=False)
+    assert result == {
+        "ip_version": IPVersion.V4Only,
+        "interfaces": ["192.168.1.10", "10.0.20.10"],
+    }
+
+
+def test_get_zeroconf_args_counts_interfaces_not_addresses() -> None:
+    """A single interface holding more than one IPv4 address stays on Default."""
+    adapters = [
+        _make_mock_adapter("eth0", ["192.168.1.10", "192.168.1.11"]),
+    ]
+    with (
+        patch("music_assistant.helpers.util.ifaddr.get_adapters", return_value=adapters),
+        patch("music_assistant.helpers.util._get_source_ip", return_value="192.168.1.10"),
+    ):
+        result = util.get_zeroconf_args(use_all_interfaces=False)
+    assert result == {"ip_version": IPVersion.V4Only, "interfaces": InterfaceChoice.Default}
+
+
+def test_get_zeroconf_args_virtual_interfaces_do_not_count() -> None:
+    """Container, VPN and self-assigned addresses leave a single local network on Default."""
+    adapters = [
+        _make_mock_adapter("end0", ["192.168.1.10"]),
+        _make_mock_adapter("hassio", ["172.30.32.1"]),
+        _make_mock_adapter("docker0", ["172.30.232.1"]),
+        _make_mock_adapter("tailscale0", ["100.64.0.1"], [("fd7a:115c:a1e0::1", 0, 5)]),
+        _make_mock_adapter("wt0", ["100.92.0.1"]),
+        _make_mock_adapter("eth1", ["169.254.10.20"]),
+    ]
+    with (
+        patch("music_assistant.helpers.util.ifaddr.get_adapters", return_value=adapters),
+        patch("music_assistant.helpers.util.sys.platform", "linux"),
+        patch("music_assistant.helpers.util._get_source_ip", return_value="192.168.1.10"),
+    ):
+        result = util.get_zeroconf_args(use_all_interfaces=False)
+    assert result == {"ip_version": IPVersion.V4Only, "interfaces": InterfaceChoice.Default}
+
+
+@pytest.mark.parametrize("multicast_source_ip", ["10.6.0.2", ""])
+def test_get_zeroconf_args_mdns_not_routed_to_the_local_network(multicast_source_ip: str) -> None:
+    """A single local network is listed explicitly when mDNS is not routed to it."""
+    adapters = [
+        _make_mock_adapter("eth0", ["192.168.1.10"]),
+        # a full-tunnel VPN that takes the route of the mDNS group
+        _make_mock_adapter("wg0", ["10.6.0.2"], [("fd00:6::2", 0, 3)]),
+    ]
+    with (
+        patch("music_assistant.helpers.util.ifaddr.get_adapters", return_value=adapters),
+        patch("music_assistant.helpers.util.sys.platform", "linux"),
+        patch("music_assistant.helpers.util._get_source_ip", return_value=multicast_source_ip),
+    ):
+        result = util.get_zeroconf_args(use_all_interfaces=False)
+    assert result == {"ip_version": IPVersion.V4Only, "interfaces": ["192.168.1.10"]}
+
+
+def test_get_zeroconf_args_dual_stack_leaves_out_virtual_interfaces() -> None:
+    """A dual-stack host lists the addresses of its local network only."""
+    adapters = [
+        _make_mock_adapter(
+            "end0", ["192.168.1.10"], [("fd00::10", 0, 2), ("2a02:a464:a7:1::10", 0, 2)]
+        ),
+        _make_mock_adapter("hassio", ["172.30.32.1"]),
+        _make_mock_adapter("docker0", ["172.30.232.1"]),
+        _make_mock_adapter("wpan0", ipv6_addrs=[("fdde:ad00:beef::1", 0, 6)]),
+    ]
+    with (
+        patch("music_assistant.helpers.util.ifaddr.get_adapters", return_value=adapters),
+        patch("music_assistant.helpers.util.sys.platform", "linux"),
+    ):
+        result = util.get_zeroconf_args(use_all_interfaces=False)
+    assert result == {"ip_version": IPVersion.All, "interfaces": ["192.168.1.10", "fd00::10%2"]}
+
+
+@pytest.mark.parametrize("platform", ["darwin", "freebsd14"])
+def test_get_zeroconf_args_ipv4_fallback_lists_ipv4_only(platform: str) -> None:
+    """On macOS/FreeBSD the interface list holds no IPv6 addresses next to IPv4-only."""
+    adapters = [
+        _make_mock_adapter("en0", ["192.168.1.47"], [("fd3a:ce91:4b25::1", 0, 0)]),
+        _make_mock_adapter("en1", ["192.168.179.10"], [("fd3a:ce91:4b25:1::1", 0, 0)]),
+    ]
+    with (
+        patch("music_assistant.helpers.util.ifaddr.get_adapters", return_value=adapters),
+        patch("music_assistant.helpers.util.sys.platform", platform),
+    ):
+        local_networks = util.get_zeroconf_args(use_all_interfaces=False)
+        all_interfaces = util.get_zeroconf_args(use_all_interfaces=True)
+    expected = {"ip_version": IPVersion.V4Only, "interfaces": ["192.168.1.47", "192.168.179.10"]}
+    assert local_networks == expected
+    assert all_interfaces == expected
+
+
+def test_get_zeroconf_args_all_interfaces_keeps_virtual_interfaces() -> None:
+    """All interfaces includes container networks and self-assigned addresses."""
+    adapters = [
+        _make_mock_adapter("eth0", ["192.168.1.10"]),
+        _make_mock_adapter("docker0", ["172.17.0.1"]),
+        _make_mock_adapter("eth1", ["169.254.10.20"]),
+    ]
+    with patch("music_assistant.helpers.util.ifaddr.get_adapters", return_value=adapters):
+        result = util.get_zeroconf_args(use_all_interfaces=True)
+    assert result == {
+        "ip_version": IPVersion.V4Only,
+        "interfaces": ["192.168.1.10", "172.17.0.1", "169.254.10.20"],
+    }
+
+
 def test_interface_name_for_ip_ipv4_match() -> None:
     """An IPv4 address returns the name of the interface that holds it."""
     adapters = [
@@ -586,6 +763,20 @@ def test_interface_name_for_ip_no_match() -> None:
     ]
     with patch("music_assistant.helpers.util.ifaddr.get_adapters", return_value=adapters):
         assert util.interface_name_for_ip("10.0.0.1") is None
+
+
+def test_interface_name_for_ip_matches_any_ipv6_notation() -> None:
+    """An IPv6 address written in a non-canonical notation still resolves to its interface."""
+    adapters = [
+        _make_mock_adapter("eth0", ipv6_addrs=[("2001:db8::10", 0, 2)]),
+    ]
+    with patch("music_assistant.helpers.util.ifaddr.get_adapters", return_value=adapters):
+        assert util.interface_name_for_ip("2001:DB8:0:0::10") == "eth0"
+
+
+def test_interface_name_for_ip_rejects_a_non_ip_value() -> None:
+    """A value that is not an IP address returns None."""
+    assert util.interface_name_for_ip("not-an-ip") is None
 
 
 @pytest.mark.parametrize("capability", ["DEFAULT", "NO AVX"])
@@ -911,6 +1102,18 @@ def test_cap_native_thread_pools_sets_env() -> None:
             assert os.environ[env_var] == "2"
 
 
+def test_set_model_cache_dirs_points_torch_hub_into_cache_dir(tmp_path: Path) -> None:
+    """Model downloads land in the MA cache dir instead of the possibly unwritable ~/.cache."""
+    import torch  # noqa: PLC0415
+
+    with patch.dict(os.environ):
+        os.environ.pop("TORCH_HOME", None)
+        os.environ.pop("HF_HOME", None)
+        util.set_model_cache_dirs(str(tmp_path))
+        assert torch.hub.get_dir() == str(tmp_path / "torch" / "hub")
+        assert os.environ["HF_HOME"] == str(tmp_path / "huggingface")
+
+
 def test_cap_native_thread_pools_respects_operator_value() -> None:
     """An operator-supplied cap is kept, reported back, and applied to the other pools."""
     with (
@@ -1048,3 +1251,31 @@ def test_encoded_request_url(url: str, expected: str | URL) -> None:
     assert type(result) is type(expected)
     # the percent-escapes must survive intact for auth-bearing stream URLs
     assert str(result) == url
+
+
+async def test_get_mac_address_gives_up_on_a_hanging_lookup() -> None:
+    """A hanging getmac lookup must not block callers, nor tie up a thread per call."""
+    release = threading.Event()
+    calls: list[str] = []
+
+    def hanging_lookup(ip: str) -> str:
+        calls.append(ip)
+        release.wait(5)
+        return "aa:bb:cc:dd:ee:ff"
+
+    try:
+        with (
+            patch("getmac.get_mac_address", new=hanging_lookup),
+            patch.object(util, "MAC_LOOKUP_TIMEOUT", 0.1),
+        ):
+            assert await util.get_mac_address("192.168.1.10") is None
+            assert await util.get_mac_address("192.168.1.10") is None
+            assert calls == ["192.168.1.10"]
+            release.set()
+            async with asyncio.timeout(2):
+                while util._PENDING_MAC_LOOKUPS:
+                    await asyncio.sleep(0.01)
+            assert await util.get_mac_address("192.168.1.10") == "aa:bb:cc:dd:ee:ff"
+            assert len(calls) == 2
+    finally:
+        release.set()

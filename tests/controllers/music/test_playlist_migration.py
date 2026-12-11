@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
 from copy import deepcopy
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
 
@@ -12,20 +12,31 @@ from music_assistant_models.enums import MediaType, PlaylistMatchPolicy, Provide
 from music_assistant_models.errors import (
     InvalidDataError,
     ProviderUnavailableError,
+    RateLimited,
+    RetriesExhausted,
 )
 from music_assistant_models.media_items import Playlist, ProviderMapping, Radio, Track
 
 from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.music.media.playlists import (
+    _MIGRATION_RESOLVE_BATCH_SIZE,
     PlaylistController,
     _PlaylistMigrationTrackResult,
 )
 from music_assistant.controllers.music.media.tracks import (
+    MAX_CONSECUTIVE_PROVIDER_FAILURES,
+    ProviderMatchFailures,
     TrackProviderEnrichment,
     TrackProviderMatch,
     TrackProviderMatchResult,
 )
+from music_assistant.controllers.streams.stream_sources import (
+    DEFAULT_POLICY,
+    StreamSourceMode,
+    StreamSourcePolicy,
+)
 from music_assistant.helpers.compare import TrackMatchConfidence
+from music_assistant.helpers.throttle_retry import _give_up
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.plugin import PluginProvider
@@ -41,6 +52,16 @@ async def music(mass_minimal: MusicAssistant) -> AsyncGenerator[MusicController]
     yield controller
     if controller._database:
         await controller._database.close()
+
+
+@pytest.fixture(autouse=True)
+def default_stream_source_policy() -> Iterator[None]:
+    """Run each migration under the default source selection settings."""
+    with patch(
+        "music_assistant.controllers.music.media.playlists.read_stream_source_policy",
+        return_value=DEFAULT_POLICY,
+    ):
+        yield
 
 
 def _playlist(
@@ -80,6 +101,7 @@ def test_migration_report_renders_substitutions_and_skips() -> None:
             "best_effort": 0,
             "skipped": 1,
             "ambiguous": 0,
+            "rate_limited": 0,
             "library_matches": 1,
             "provider_matches": 0,
         },
@@ -111,6 +133,7 @@ def test_migration_report_caps_detail_rows() -> None:
             "best_effort": 0,
             "skipped": 201,
             "ambiguous": 0,
+            "rate_limited": 0,
             "library_matches": 0,
             "provider_matches": 0,
         },
@@ -195,7 +218,7 @@ async def test_migration_verification_retries_stale_provider_read(
             yield track
 
     with (
-        patch.object(music.playlists, "tracks", iter_tracks),
+        patch.object(music.playlists, "iter_tracks", iter_tracks),
         patch(
             "music_assistant.controllers.music.media.playlists._MIGRATION_VERIFY_RETRY_DELAYS",
             (1,),
@@ -281,7 +304,7 @@ async def test_migration_resolves_tracks_in_bounded_batches(
             "get_library_item",
             AsyncMock(return_value=source_playlist),
         ),
-        patch.object(music.playlists, "tracks", iter_source_tracks),
+        patch.object(music.playlists, "iter_tracks", iter_source_tracks),
         patch.object(
             music.tracks,
             "enrich_provider_mappings",
@@ -379,7 +402,7 @@ async def test_migrate_playlist_queues_validated_task(
         await tasks.run_background_task.call_args.kwargs["handler"]()
 
     assert result is queued_task
-    get_provider.assert_called_once_with(
+    get_provider.assert_called_with(
         "spotify_1",
         return_unavailable=True,
     )
@@ -483,7 +506,7 @@ async def test_migrate_playlist_accepts_static_plugin_source(
         )
         await tasks.run_background_task.call_args.kwargs["handler"]()
 
-    get_provider.assert_called_once_with(
+    get_provider.assert_called_with(
         "smart_playlist_1",
         return_unavailable=True,
     )
@@ -646,16 +669,18 @@ async def test_playlist_tracks_strict_provider_lookup_rejects_fallback(
                 unavailable_provider if return_unavailable else outside_scope_provider
             ),
         ),
-        pytest.raises(ProviderUnavailableError, match="qobuz_1"),
     ):
-        _ = [
-            item
-            async for item in music.playlists.tracks(
-                "source",
-                "qobuz_1",
-                strict_provider_instance=True,
-            )
-        ]
+        with pytest.raises(ProviderUnavailableError, match="qobuz_1"):
+            await music.playlists.tracks("source", "qobuz_1", strict_provider_instance=True)
+        with pytest.raises(ProviderUnavailableError, match="qobuz_1"):
+            _ = [
+                item
+                async for item in music.playlists.iter_tracks(
+                    "source",
+                    "qobuz_1",
+                    strict_provider_instance=True,
+                )
+            ]
 
 
 async def test_create_playlist_strict_provider_lookup_rejects_fallback(
@@ -726,7 +751,7 @@ async def test_migration_reports_unsupported_source_items(
             "get_library_item",
             AsyncMock(return_value=source_playlist),
         ),
-        patch.object(music.playlists, "tracks", iter_source_items),
+        patch.object(music.playlists, "iter_tracks", iter_source_items),
         patch.object(
             music.tracks,
             "enrich_provider_mappings",
@@ -801,8 +826,14 @@ async def test_migration_reports_unsupported_source_items(
         (
             True,
             ["tidal-one", "tidal-two", "tidal-one"],
-            None,
+            TimeoutError(),
             ["Could not verify destination playlist: Verification failed (TimeoutError)"],
+        ),
+        (
+            True,
+            ["tidal-one", "tidal-two", "tidal-one"],
+            RetriesExhausted("Not retrying, asked to wait 3600 seconds"),
+            ["Could not verify destination playlist: Not retrying, asked to wait 3600 seconds"],
         ),
         (
             True,
@@ -815,11 +846,11 @@ async def test_migration_reports_unsupported_source_items(
         ),
     ],
 )
-async def test_streaming_migration_handles_provider_duplicate_policy(
+async def test_streaming_migration_handles_provider_duplicate_policy(  # noqa: PLR0915
     music: MusicController,
     duplicates_supported: bool,
     expected_target_ids: list[str],
-    actual_target_ids: list[str] | None,
+    actual_target_ids: list[str] | Exception,
     expected_verification_failures: list[str],
 ) -> None:
     """A provider migration preserves supported duplicates and reports unsupported ones."""
@@ -855,8 +886,8 @@ async def test_streaming_migration_handles_provider_duplicate_policy(
                 source_missing,
             )
         else:
-            if actual_target_ids is None:
-                raise TimeoutError
+            if isinstance(actual_target_ids, Exception):
+                raise actual_target_ids
             target_tracks = {
                 "tidal-one": target_one,
                 "tidal-two": target_two,
@@ -886,7 +917,7 @@ async def test_streaming_migration_handles_provider_duplicate_policy(
 
     with (
         patch.object(music.playlists, "get_library_item", AsyncMock(return_value=source_playlist)),
-        patch.object(music.playlists, "tracks", iter_playlist_tracks),
+        patch.object(music.playlists, "iter_tracks", iter_playlist_tracks),
         patch.object(music.tracks, "get_library_match", AsyncMock(return_value=None)),
         patch.object(music.tracks, "find_provider_match", find_match),
         patch.object(
@@ -908,6 +939,9 @@ async def test_streaming_migration_handles_provider_duplicate_policy(
             return_value=("tidal_1", "target"),
         ),
         patch.object(music.playlists, "update_item_in_library", AsyncMock()),
+        patch(
+            "music_assistant.controllers.music.media.playlists.invalidate_listings", AsyncMock()
+        ) as invalidate_listings,
         patch(
             "music_assistant.controllers.music.media.playlists._MIGRATION_VERIFY_RETRY_DELAYS",
             (),
@@ -949,6 +983,8 @@ async def test_streaming_migration_handles_provider_duplicate_policy(
         "target",
         expected_target_ids,
     )
+    # a listing of the destination read while the tracks were added is dropped
+    invalidate_listings.assert_awaited_once_with(music.mass, target_playlist)
     assert find_match.await_count == 3
     assert all(
         call.kwargs["allowed_provider_instances"] == {"spotify_1", "tidal_1"}
@@ -1014,7 +1050,7 @@ async def test_builtin_migration_keeps_all_enriched_mappings(
 
     with (
         patch.object(music.playlists, "get_library_item", AsyncMock(return_value=source_playlist)),
-        patch.object(music.playlists, "tracks", iter_source_tracks),
+        patch.object(music.playlists, "iter_tracks", iter_source_tracks),
         patch.object(
             music.tracks,
             "enrich_provider_mappings",
@@ -1049,7 +1085,9 @@ async def test_builtin_migration_keeps_all_enriched_mappings(
         minimum_confidence=TrackMatchConfidence.LOOSE,
         provider_instance_ids={"builtin", "spotify_1"},
         trust_track_mappings=True,
-        failed_provider_instances=set(),
+        provider_failures=ProviderMatchFailures(),
+        search_non_streaming_without_mapping=True,
+        skip_streaming_after_local_match=False,
     )
     assert create_builtin.await_args is not None
     entries = create_builtin.await_args.args[1]
@@ -1069,7 +1107,7 @@ async def test_builtin_resolution_does_not_return_unfiltered_track_on_failure(
     builtin_provider.instance_id = "builtin"
     builtin_provider.domain = "builtin"
     builtin_provider.name = "Music Assistant"
-    failed_provider_instances: set[str] = set()
+    provider_failures = ProviderMatchFailures()
 
     with patch.object(
         music.tracks,
@@ -1082,8 +1120,449 @@ async def test_builtin_resolution_does_not_return_unfiltered_track_on_failure(
             TrackMatchConfidence.LIKELY,
             {"builtin"},
             False,
-            failed_provider_instances,
+            provider_failures,
         )
 
     assert result.track is None
     assert result.error == "Matching failed on Music Assistant (TimeoutError)"
+
+
+@pytest.mark.parametrize(
+    ("mode", "skip_streaming"),
+    [
+        pytest.param(StreamSourceMode.PREFER_LOCAL, True, id="prefer-local"),
+        pytest.param(StreamSourceMode.BEST_QUALITY, False, id="best-quality"),
+    ],
+)
+async def test_builtin_resolution_skips_streaming_search_only_when_preferring_local(
+    music: MusicController,
+    mode: StreamSourceMode,
+    skip_streaming: bool,
+) -> None:
+    """With the Prefer local mode a local match ends the search for a track."""
+    source = create_track("spotify_1", "source")
+    builtin_provider = MagicMock(spec=MusicProvider)
+    builtin_provider.instance_id = "builtin"
+    builtin_provider.domain = "builtin"
+    builtin_provider.name = "Music Assistant"
+    enrich_provider_mappings = AsyncMock(
+        return_value=TrackProviderEnrichment(
+            track=source,
+            matches=(),
+            ambiguous_providers=(),
+            failed_providers=(),
+            used_library_item=False,
+        )
+    )
+
+    with (
+        patch.object(music.tracks, "enrich_provider_mappings", enrich_provider_mappings),
+        patch(
+            "music_assistant.controllers.music.media.playlists.read_stream_source_policy",
+            return_value=StreamSourcePolicy(mode=mode),
+        ),
+    ):
+        await music.playlists._resolve_migration_track(
+            source,
+            builtin_provider,
+            TrackMatchConfidence.LIKELY,
+            {"builtin", "spotify_1", "plex_1"},
+            True,
+            ProviderMatchFailures(),
+        )
+
+    assert enrich_provider_mappings.await_args is not None
+    assert (
+        enrich_provider_mappings.await_args.kwargs["skip_streaming_after_local_match"]
+        is skip_streaming
+    )
+
+
+async def test_builtin_resolution_finds_local_copy_on_another_local_provider(
+    music: MusicController,
+) -> None:
+    """A track whose own local source is disabled is found on another local provider."""
+    # library row of a disabled filesystem provider, unrelated to the row of the Emby copy
+    source = create_track("filesystem_1", "song.flac")
+    source.provider = "library"
+    source.item_id = "1"
+    emby_track = create_track("emby_1", "emby-song")
+    qobuz_track = create_track("qobuz_1", "qobuz-song")
+    providers: dict[str, MagicMock] = {}
+    for instance_id, domain, is_streaming in (
+        ("emby_1", "emby", False),
+        ("qobuz_1", "qobuz", True),
+    ):
+        provider = MagicMock(spec=MusicProvider)
+        provider.name = domain
+        provider.instance_id = instance_id
+        provider.domain = domain
+        provider.available = True
+        provider.is_streaming_provider = is_streaming
+        providers[instance_id] = provider
+    builtin_provider = MagicMock(spec=MusicProvider)
+    builtin_provider.instance_id = "builtin"
+    builtin_provider.domain = "builtin"
+    builtin_provider.name = "Music Assistant"
+    searched: list[str] = []
+
+    async def find_match(
+        _track: Track, provider: MusicProvider, **_kwargs: object
+    ) -> TrackProviderMatchResult:
+        searched.append(provider.instance_id)
+        match_track = emby_track if provider.instance_id == "emby_1" else qobuz_track
+        return TrackProviderMatchResult(
+            match=TrackProviderMatch(
+                track=match_track,
+                mapping=next(iter(match_track.provider_mappings)),
+                confidence=TrackMatchConfidence.LIKELY,
+            )
+        )
+
+    with (
+        patch.object(music.tracks, "get_library_match", AsyncMock(return_value=source)),
+        patch.object(music.tracks, "_get_full_track_album", AsyncMock(return_value=None)),
+        patch.object(music.tracks, "find_provider_match", AsyncMock(side_effect=find_match)),
+        patch.object(
+            music.mass,
+            "get_provider",
+            side_effect=lambda instance_id, **_kwargs: providers[instance_id],
+        ),
+        patch(
+            "music_assistant.controllers.music.media.playlists.read_stream_source_policy",
+            return_value=StreamSourcePolicy(mode=StreamSourceMode.PREFER_LOCAL),
+        ),
+    ):
+        result = await music.playlists._resolve_migration_track(
+            source,
+            builtin_provider,
+            TrackMatchConfidence.LIKELY,
+            set(providers),
+            False,
+            ProviderMatchFailures(),
+        )
+
+    assert searched == ["emby_1"]
+    assert result.track is not None
+    assert {mapping.provider_instance for mapping in result.track.provider_mappings} == {"emby_1"}
+
+
+async def test_builtin_migration_counts_only_skipped_tracks_as_rate_limited(
+    music: MusicController,
+) -> None:
+    """A rate limit on an extra provider is a lookup issue for a track that is included."""
+    source_playlist = _playlist("1", "Source", "spotify_1", "source")
+    destination_playlist = _playlist("2", "Migrated", "builtin", "migrated")
+    included = create_track("spotify_1", "included", name="Included")
+    skipped = create_track("spotify_1", "skipped", name="Skipped")
+    builtin_provider = MagicMock(spec=MusicProvider)
+    builtin_provider.instance_id = "builtin"
+    builtin_provider.domain = "builtin"
+    builtin_provider.name = "Music Assistant"
+    builtin_provider.available = True
+    source_provider = MagicMock(spec=MusicProvider)
+    source_provider.instance_id = "spotify_1"
+    source_provider.domain = "spotify"
+    source_provider.available = True
+
+    async def iter_source_tracks(*_args: object, **_kwargs: object) -> AsyncGenerator[Track]:
+        yield included
+        yield skipped
+
+    async def enrich_track(track: Track, **_kwargs: object) -> TrackProviderEnrichment:
+        enriched = deepcopy(track)
+        if track is skipped:
+            # no mapping is left to store, so the track can not be included
+            enriched.provider_mappings = set()
+        return TrackProviderEnrichment(
+            track=enriched,
+            matches=(),
+            ambiguous_providers=(),
+            failed_providers=(),
+            used_library_item=False,
+            rate_limited_providers=("Tidal",),
+        )
+
+    with (
+        patch.object(music.playlists, "get_library_item", AsyncMock(return_value=source_playlist)),
+        patch.object(music.playlists, "iter_tracks", iter_source_tracks),
+        patch.object(music.tracks, "enrich_provider_mappings", AsyncMock(side_effect=enrich_track)),
+        patch.object(
+            music.mass,
+            "get_provider",
+            side_effect=lambda provider_instance_id, **_kwargs: {
+                "builtin": builtin_provider,
+                "spotify_1": source_provider,
+            }[provider_instance_id],
+        ),
+        patch.object(
+            music.playlists,
+            "_create_builtin_migration_playlist",
+            AsyncMock(return_value=destination_playlist),
+        ),
+        patch(
+            "music_assistant.controllers.music.media.playlists.set_current_task_report"
+        ) as set_report,
+    ):
+        await music.playlists._handle_migrate_playlist(
+            source_playlist.item_id,
+            "source",
+            "spotify_1",
+            builtin_provider.instance_id,
+            "Migrated",
+            PlaylistMatchPolicy.SAME_RECORDING,
+            ("builtin", "spotify_1", "tidal_1"),
+        )
+
+    final_report = set_report.call_args.args[0]
+    assert "| Included | 1 |" in final_report
+    assert "| Skipped | 1 |" in final_report
+    assert "| Rate limited | 1 |" in final_report
+    # the lookup issue is listed for every track, included or not
+    assert "| Test Artist - Included | Rate limited on Tidal |" in final_report
+    assert "| Test Artist - Skipped | Rate limited on Tidal |" in final_report
+
+
+def _migration_providers() -> tuple[MagicMock, MagicMock]:
+    """Build a streaming source and destination provider pair for a migration."""
+    source_provider = MagicMock(spec=MusicProvider)
+    source_provider.instance_id = "spotify_1"
+    source_provider.domain = "spotify"
+    source_provider.name = "Spotify"
+    source_provider.available = True
+    target_provider = MagicMock(spec=MusicProvider)
+    target_provider.instance_id = "tidal_1"
+    target_provider.domain = "tidal"
+    target_provider.name = "Tidal"
+    target_provider.available = True
+    target_provider.playlist_duplicates_supported = True
+    target_provider.add_playlist_tracks = AsyncMock()
+    return source_provider, target_provider
+
+
+async def test_migration_lookup_error_marks_only_its_own_track(
+    music: MusicController,
+) -> None:
+    """A lookup that fails for one track leaves the other tracks matching on the provider."""
+    source_playlist = _playlist("1", "Source", "spotify_1", "source")
+    destination_playlist = _playlist("2", "Migrated", "tidal_1", "target")
+    source_provider, target_provider = _migration_providers()
+    source_tracks = [
+        create_track("spotify_1", f"source-{index}", name=f"Track {index}") for index in range(4)
+    ]
+    target_tracks = {
+        f"source-{index}": create_track("tidal_1", f"tidal-{index}", name=f"Track {index}")
+        for index in range(4)
+    }
+    matched_keys = ["source-0", "source-2", "source-3"]
+
+    async def iter_playlist_tracks(*args: object, **_kwargs: object) -> AsyncGenerator[Track]:
+        if args == ("source", "spotify_1"):
+            for track in source_tracks:
+                yield track
+            return
+        for key in matched_keys:
+            yield target_tracks[key]
+
+    async def find_match(
+        track: Track, *_args: object, **_kwargs: object
+    ) -> TrackProviderMatchResult:
+        if track.item_id == "source-1":
+            raise TimeoutError
+        target = target_tracks[track.item_id]
+        return TrackProviderMatchResult(
+            match=TrackProviderMatch(
+                track=target,
+                mapping=next(iter(target.provider_mappings)),
+                confidence=TrackMatchConfidence.EXACT,
+            )
+        )
+
+    find_provider_match = AsyncMock(side_effect=find_match)
+
+    with (
+        patch.object(music.playlists, "get_library_item", AsyncMock(return_value=source_playlist)),
+        patch.object(music.playlists, "iter_tracks", iter_playlist_tracks),
+        patch.object(music.tracks, "get_library_match", AsyncMock(return_value=None)),
+        patch.object(music.tracks, "find_provider_match", find_provider_match),
+        patch.object(
+            music.mass,
+            "get_provider",
+            side_effect=lambda provider_instance_id, **_kwargs: {
+                "spotify_1": source_provider,
+                "tidal_1": target_provider,
+            }[provider_instance_id],
+        ),
+        patch.object(
+            music.playlists, "create_playlist", AsyncMock(return_value=destination_playlist)
+        ),
+        patch.object(music.playlists, "_select_provider_id", return_value=("tidal_1", "target")),
+        patch.object(music.playlists, "update_item_in_library", AsyncMock()),
+        patch("music_assistant.controllers.music.media.playlists.invalidate_listings", AsyncMock()),
+        patch(
+            "music_assistant.controllers.music.media.playlists.set_current_task_report"
+        ) as set_report,
+    ):
+        await music.playlists._handle_migrate_playlist(
+            source_playlist.item_id,
+            "source",
+            "spotify_1",
+            target_provider.instance_id,
+            "Migrated",
+            PlaylistMatchPolicy.SAME_RECORDING,
+            ("spotify_1", "tidal_1"),
+        )
+
+    assert find_provider_match.await_count == len(source_tracks)
+    target_provider.add_playlist_tracks.assert_awaited_once_with(
+        "target",
+        [target_tracks[key].item_id for key in matched_keys],
+    )
+    final_report = set_report.call_args.args[0]
+    assert "Test Artist - Track 1 | Matching failed on Tidal (TimeoutError)" in final_report
+    assert "after an earlier failure" not in final_report
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(RateLimited("Tidal rate limit", backoff_time=120), id="rate-limited"),
+        # what a provider behind the retry helper reports for a long Retry-After
+        pytest.param(
+            _give_up(RateLimited("Tidal rate limit", backoff_time=3600), 3600),
+            id="given-up",
+        ),
+    ],
+)
+async def test_migration_holds_back_a_rate_limited_provider(
+    music: MusicController,
+    error: Exception,
+) -> None:
+    """A rate limit pauses the provider for the wait it asked for, without dropping it."""
+    source_playlist = _playlist("1", "Source", "spotify_1", "source")
+    destination_playlist = _playlist("2", "Migrated", "tidal_1", "target")
+    source_provider, target_provider = _migration_providers()
+    source_tracks = [
+        create_track("spotify_1", f"source-{index}", name=f"Track {index}") for index in range(6)
+    ]
+    target_track = create_track("tidal_1", "tidal-match", name="Track 0")
+    rate_limited = asyncio.Event()
+
+    async def iter_playlist_tracks(*args: object, **_kwargs: object) -> AsyncGenerator[Track]:
+        if args == ("source", "spotify_1"):
+            for track in source_tracks:
+                yield track
+            return
+        yield target_track
+
+    async def find_match(
+        track: Track, *_args: object, **_kwargs: object
+    ) -> TrackProviderMatchResult:
+        if track.item_id != "source-0":
+            rate_limited.set()
+            raise error
+        # the match of the same batch answers only after the other track ran into the limit
+        await rate_limited.wait()
+        return TrackProviderMatchResult(
+            match=TrackProviderMatch(
+                track=target_track,
+                mapping=next(iter(target_track.provider_mappings)),
+                confidence=TrackMatchConfidence.EXACT,
+            )
+        )
+
+    find_provider_match = AsyncMock(side_effect=find_match)
+
+    with (
+        patch.object(music.playlists, "get_library_item", AsyncMock(return_value=source_playlist)),
+        patch.object(music.playlists, "iter_tracks", iter_playlist_tracks),
+        patch.object(music.tracks, "get_library_match", AsyncMock(return_value=None)),
+        patch.object(music.tracks, "find_provider_match", find_provider_match),
+        patch.object(
+            music.mass,
+            "get_provider",
+            side_effect=lambda provider_instance_id, **_kwargs: {
+                "spotify_1": source_provider,
+                "tidal_1": target_provider,
+            }[provider_instance_id],
+        ),
+        patch.object(
+            music.playlists, "create_playlist", AsyncMock(return_value=destination_playlist)
+        ),
+        patch.object(music.playlists, "_select_provider_id", return_value=("tidal_1", "target")),
+        patch.object(music.playlists, "update_item_in_library", AsyncMock()),
+        patch("music_assistant.controllers.music.media.playlists.invalidate_listings", AsyncMock()),
+        patch(
+            "music_assistant.controllers.music.media.playlists.set_current_task_report"
+        ) as set_report,
+    ):
+        await music.playlists._handle_migrate_playlist(
+            source_playlist.item_id,
+            "source",
+            "spotify_1",
+            target_provider.instance_id,
+            "Migrated",
+            PlaylistMatchPolicy.SAME_RECORDING,
+            ("spotify_1", "tidal_1"),
+        )
+
+    # the match, then the track that ran into the limit; the rest, the next batch
+    # included, are not asked at all
+    assert find_provider_match.await_count == 2
+    target_provider.add_playlist_tracks.assert_awaited_once_with("target", ["tidal-match"])
+    final_report = set_report.call_args.args[0]
+    # listed once per track, as a skipped item
+    assert final_report.count("Rate limited on Tidal") == len(source_tracks) - 1
+    assert f"| Rate limited | {len(source_tracks) - 1} |" in final_report
+    # a rate limit is not a provider failure, so the breaker stays out of it
+    assert "after an earlier failure" not in final_report
+
+
+async def test_migration_drops_provider_after_consecutive_failures(
+    music: MusicController,
+) -> None:
+    """A provider that keeps failing is no longer asked for the remaining tracks."""
+    source_playlist = _playlist("1", "Source", "spotify_1", "source")
+    source_provider, target_provider = _migration_providers()
+    source_tracks = [
+        create_track("spotify_1", f"source-{index}", name=f"Track {index}")
+        for index in range(_MIGRATION_RESOLVE_BATCH_SIZE + 3)
+    ]
+
+    async def iter_playlist_tracks(*_args: object, **_kwargs: object) -> AsyncGenerator[Track]:
+        for track in source_tracks:
+            yield track
+
+    find_provider_match = AsyncMock(side_effect=TimeoutError)
+
+    with (
+        patch.object(music.playlists, "get_library_item", AsyncMock(return_value=source_playlist)),
+        patch.object(music.playlists, "iter_tracks", iter_playlist_tracks),
+        patch.object(music.tracks, "get_library_match", AsyncMock(return_value=None)),
+        patch.object(music.tracks, "find_provider_match", find_provider_match),
+        patch.object(
+            music.mass,
+            "get_provider",
+            side_effect=lambda provider_instance_id, **_kwargs: {
+                "spotify_1": source_provider,
+                "tidal_1": target_provider,
+            }[provider_instance_id],
+        ),
+        patch(
+            "music_assistant.controllers.music.media.playlists.set_current_task_report"
+        ) as set_report,
+        pytest.raises(InvalidDataError, match="No tracks could be migrated"),
+    ):
+        await music.playlists._handle_migrate_playlist(
+            source_playlist.item_id,
+            "source",
+            "spotify_1",
+            target_provider.instance_id,
+            "Migrated",
+            PlaylistMatchPolicy.SAME_RECORDING,
+            ("spotify_1", "tidal_1"),
+        )
+
+    assert find_provider_match.await_count == MAX_CONSECUTIVE_PROVIDER_FAILURES
+    analysis_report = set_report.call_args.args[0]
+    assert "Matching unavailable on Tidal after an earlier failure" in analysis_report

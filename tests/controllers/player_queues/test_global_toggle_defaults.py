@@ -36,6 +36,7 @@ def _controller(*, global_autoplay: bool = True, global_crossfade: bool = False)
     """
     queues = MagicMock(spec=PlayerQueuesController)
     queues._queue_data = {}
+    queues._resolve_queue_id = lambda queue_id: queue_id
     queues.mass = MagicMock()
     defaults = {"autoplay_enabled": global_autoplay, "crossfade_enabled": global_crossfade}
     queues.mass.config.get_raw_core_config_value = MagicMock(
@@ -114,7 +115,7 @@ async def test_set_crossfade_pins_override_matching_the_global_default() -> None
     # the pin must persist even though the effective value didn't change
     queues.signal_update.assert_called_once_with("q1")
     # no audible change occurred, so no re-enqueue side effect
-    queues._enqueue_next_item.assert_not_called()
+    queues.update_next_item_on_player.assert_not_called()
 
 
 async def test_update_config_re_resolves_following_queues_but_not_pinned_ones() -> None:
@@ -144,5 +145,5 @@ async def test_update_config_re_resolves_following_queues_but_not_pinned_ones() 
     # every queue is signalled; the audible effect lands on the next transition, so there is
     # no immediate re-enqueue or refill kick
     assert queues.signal_update.call_count == 2
-    queues._enqueue_next_item.assert_not_called()
+    queues.update_next_item_on_player.assert_not_called()
     queues.mass.call_later.assert_not_called()

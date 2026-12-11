@@ -127,6 +127,8 @@ def test_round_answer_state_round_trips_with_discriminator() -> None:
         "audio_started_at": None,
         "ended_at": 12.0,
         "auto_advance_at": 42.0,
+        "fastest": None,
+        "result": None,
     }
     assert restored == game_round
     assert isinstance(restored.answer_state, MultipleChoiceRoundState)

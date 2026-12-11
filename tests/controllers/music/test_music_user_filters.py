@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
@@ -22,9 +23,11 @@ from music_assistant_models.errors import InsufficientPermissions, MediaNotFound
 from music_assistant_models.media_items import (
     Album,
     Artist,
+    AudioSource,
     Genre,
     Playlist,
     ProviderMapping,
+    SearchResults,
     Track,
     UniqueList,
 )
@@ -32,7 +35,13 @@ from music_assistant_models.media_items import (
 from music_assistant.constants import DB_TABLE_PROVIDER_MAPPINGS
 from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.music.media.artists import ArtistsController
+from music_assistant.helpers.throttle_retry import (
+    RequestPriority,
+    current_priority,
+    request_priority,
+)
 from music_assistant.mass import MusicAssistant
+from music_assistant.models.provider import Provider
 from tests.common import set_music_source_access
 
 GET_CURRENT_USER = "music_assistant.controllers.music.media.base.get_current_user"
@@ -61,6 +70,7 @@ def _make_prov(
     prov.instance_id = instance_id
     prov.type = prov_type
     prov.supported_features = features or set()
+    prov.browse_group_translation_key = None
     return prov
 
 
@@ -176,9 +186,12 @@ async def test_browse_root_honors_admin_music_sources(mock_get_user: Mock) -> No
     music_b = _make_prov("m_b", ProviderType.MUSIC, {ProviderFeature.BROWSE})
     music_b.domain = "music_b"
     music_b.name = "Music B"
+    for provider in (music_a, music_b):
+        provider.get_browse_root_item = partial(Provider.get_browse_root_item, provider)
     mass.get_providers_supporting_feature.side_effect = lambda feature: (
         [music_a, music_b] if feature == ProviderFeature.BROWSE else []
     )
+    mass.players.get_audio_source_providers.return_value = []
 
     controller = MusicController.__new__(MusicController)
     controller.mass = mass
@@ -293,6 +306,30 @@ async def test_verify_item_uri_denies_provider_the_user_may_not_use(mock_get_use
         get_item.assert_not_awaited()
 
 
+@patch("music_assistant.controllers.music.controller.get_current_user")
+async def test_verify_item_uri_bypasses_filter_for_live_source(mock_get_user: Mock) -> None:
+    """The live source of a plugin is no music source, so a user with limited sources verifies it."""
+    mock_get_user.return_value = _user(USER_A)
+    connect = _make_prov("spotify_connect--CoNnEcT1", ProviderType.PLUGIN)
+    connect.domain = "spotify_connect"
+    controller = MusicController.__new__(MusicController)
+    controller.mass = Mock(providers=[connect])
+    set_music_source_access(
+        controller.mass,
+        {"spotify--TPf9JZ2K": _private(USER_A), "tidal--HidDeN01": _private(USER_B)},
+    )
+    uri = "spotify_connect--CoNnEcT1://audio_source/player_a"
+
+    with patch.object(MusicController, "get_item", AsyncMock(return_value=Mock())) as get_item:
+        assert await controller._handle_verify_item_uri(uri) is True
+        get_item.assert_awaited_once_with(
+            media_type=MediaType.AUDIO_SOURCE,
+            item_id="player_a",
+            provider_instance_id_or_domain="spotify_connect--CoNnEcT1",
+            allow_update_metadata=False,
+        )
+
+
 def _controller_with_sources(
     access: dict[str, ProviderAccess | None], providers: list[Mock] | None = None
 ) -> MusicController:
@@ -310,6 +347,7 @@ def _controller_with_sources(
             side_effect=lambda domain, **_kwargs: [prov for prov in loaded if prov.domain == domain]
         ),
     )
+    controller.mass.cache.delete = AsyncMock()
     set_music_source_access(controller.mass, access)
     return controller
 
@@ -384,6 +422,24 @@ def test_check_item_playable_rejects_a_provider_item_on_a_hidden_source() -> Non
 
     with pytest.raises(MediaNotFoundError):
         controller.check_item_playable_for_user(item, _user(USER_A))
+
+
+def test_check_item_playable_accepts_a_url_on_a_legacy_builtin_instance() -> None:
+    """A url of the builtin provider plays when its instance id is not its domain."""
+    controller = _controller_with_sources({"builtin--legacy": None, PROV_B: _private(USER_B)})
+    url = "https://example.com/news.mp3"
+    item = Track(
+        item_id=url,
+        provider="builtin",
+        name="News",
+        provider_mappings={
+            ProviderMapping(
+                item_id=url, provider_domain="builtin", provider_instance="builtin--legacy"
+            )
+        },
+    )
+
+    controller.check_item_playable_for_user(item, _user(USER_A))
 
 
 def test_check_item_playable_accepts_a_shared_account_of_an_own_service() -> None:
@@ -482,6 +538,28 @@ def test_check_item_playable_keeps_plugin_items_reachable() -> None:
     controller.check_item_playable_for_user(item, _user(USER_B))
 
 
+def test_check_item_playable_keeps_audio_sources_of_a_player_provider_reachable() -> None:
+    """Only music sources carry an access record, so a player provider's sources stay playable."""
+    player_provider = _make_prov("sendspin", ProviderType.PLAYER, {ProviderFeature.AUDIO_SOURCE})
+    controller = _controller_with_sources(
+        {PROV_A: _private(USER_A), PROV_B: _private(USER_B)}, providers=[player_provider]
+    )
+    source = AudioSource(
+        item_id="line_in",
+        provider="sendspin",
+        name="Line-in",
+        provider_mappings={
+            ProviderMapping(
+                item_id="line_in", provider_domain="sendspin", provider_instance="sendspin"
+            )
+        },
+    )
+
+    controller.check_item_playable_for_user(source, _user(USER_A))
+    with pytest.raises(MediaNotFoundError):
+        controller.check_item_playable_for_user(_library_track(PROV_B), _user(USER_A))
+
+
 def test_check_item_playable_for_anonymous_playback() -> None:
     """Anonymous playback only reaches sources shared with everyone."""
     controller = _controller_with_sources(
@@ -535,6 +613,40 @@ async def test_a_play_report_moves_to_the_own_account_of_an_own_service() -> Non
     housemate.on_played.assert_not_called()
 
 
+async def test_a_play_report_runs_with_low_priority() -> None:
+    """A play report made during playback reaches the provider as background work."""
+    instance = "tidal--mine"
+    prov = _music_source_prov(instance, available=True)
+    controller = _controller_with_sources({instance: _private(USER_A)}, providers=[prov])
+    mass: Any = controller.mass
+    mass.get_provider = Mock(return_value=prov)
+    mass.get_provider_instances = Mock(return_value=[prov])
+    mass.webserver.auth.get_user = AsyncMock(return_value=_user(USER_A))
+    seen: list[RequestPriority] = []
+
+    def create_task(coro: Any) -> None:
+        # a task runs in a copy of the context it is created in
+        seen.append(current_priority())
+        coro.close()
+
+    mass.create_task = Mock(side_effect=create_task)
+    track = Track(
+        item_id="1",
+        provider="library",
+        name="Track",
+        provider_mappings={
+            ProviderMapping(item_id="t1", provider_domain="tidal", provider_instance=instance)
+        },
+    )
+    controller._resolve_playlog_item = AsyncMock(return_value=track)  # type: ignore[method-assign]
+
+    with request_priority(RequestPriority.HIGH):
+        await controller.mark_item_played(track, is_playing=True, userid=USER_A)
+        assert current_priority() is RequestPriority.HIGH
+
+    assert seen == [RequestPriority.LOW]
+
+
 async def test_a_play_report_never_reaches_another_members_account() -> None:
     """
     A play on a source that is not loaded is not reported through another account of it.
@@ -570,6 +682,114 @@ async def test_a_play_report_never_reaches_another_members_account() -> None:
     mass.create_task.assert_not_called()
 
 
+@patch("music_assistant.controllers.music.controller.get_current_user")
+async def test_refresh_item_skips_a_mapping_served_by_a_hidden_account(mock_get_user: Mock) -> None:
+    """A mapping now served only by another member's private account is left alone, search stands in."""
+    mock_get_user.return_value = _user(USER_A)
+    theirs = _music_source_prov("spotify--theirs")
+    controller = _controller_with_sources(
+        {"tidal--mine": _private(USER_A), "spotify--theirs": _private(USER_B)}, [theirs]
+    )
+    controller.mass.metadata = AsyncMock()
+    controller.mass.streams.audio_analysis.delete_measured_loudness = AsyncMock()  # type: ignore[method-assign]
+    substitute = Track(
+        item_id="sub",
+        provider="tidal--mine",
+        name="Track",
+        provider_mappings={_mapping("tidal--mine")},
+    )
+    ctrl = AsyncMock()
+    ctrl.get_provider_item = AsyncMock(return_value=substitute)
+    ctrl.update_item_in_library = AsyncMock(return_value=substitute)
+
+    with (
+        # the account of the stored mapping is gone, so the lookup widens to the other one
+        patch.object(controller.mass, "get_provider", return_value=theirs),
+        patch.object(controller, "get_controller", return_value=ctrl),
+        patch.object(
+            controller,
+            "search",
+            new_callable=AsyncMock,
+            return_value=SearchResults(tracks=[substitute]),
+        ),
+    ):
+        await controller.refresh_item(_library_track("spotify--gone"))
+
+    ctrl.get_provider_item.assert_awaited_once_with("sub", "tidal--mine", force_refresh=True)
+
+
+@patch("music_assistant.controllers.music.controller.get_current_user")
+async def test_refresh_item_fetches_from_the_users_own_account_of_the_service(
+    mock_get_user: Mock,
+) -> None:
+    """A mapping whose lookup lands on a hidden account is fetched from the user's own one."""
+    mock_get_user.return_value = _user(USER_A)
+    mine = _music_source_prov("spotify--mine")
+    theirs = _music_source_prov("spotify--theirs")
+    controller = _controller_with_sources(
+        {"spotify--mine": _private(USER_A), "spotify--theirs": _private(USER_B)}, [mine, theirs]
+    )
+    controller.mass.metadata = AsyncMock()
+    controller.mass.streams.audio_analysis.delete_measured_loudness = AsyncMock()  # type: ignore[method-assign]
+    library_track = _library_track("spotify--gone")
+    mapping = next(iter(library_track.provider_mappings))
+    fresh = Track(
+        item_id=mapping.item_id,
+        provider="spotify--mine",
+        name="Track",
+        provider_mappings={_mapping("spotify--mine")},
+    )
+    ctrl = AsyncMock()
+    ctrl.get_provider_item = AsyncMock(return_value=fresh)
+    ctrl.update_item_in_library = AsyncMock(return_value=fresh)
+
+    with (
+        patch.object(controller.mass, "get_provider", return_value=theirs),
+        patch.object(controller, "get_controller", return_value=ctrl),
+        patch.object(controller, "search", new_callable=AsyncMock) as search,
+    ):
+        await controller.refresh_item(library_track)
+
+    search.assert_not_awaited()
+    assert all(call.args[1] == "spotify--mine" for call in ctrl.get_provider_item.await_args_list)
+
+
+@patch("music_assistant.controllers.music.controller.get_current_user")
+async def test_refresh_item_fetches_from_the_account_serving_the_mapping(
+    mock_get_user: Mock,
+) -> None:
+    """A mapping served by an account the user may see is fetched from exactly that account."""
+    mock_get_user.return_value = _user(USER_A)
+    mine = _music_source_prov("spotify--mine")
+    controller = _controller_with_sources(
+        {"spotify--mine": _private(USER_A), "spotify--theirs": _private(USER_B)}, [mine]
+    )
+    controller.mass.metadata = AsyncMock()
+    controller.mass.streams.audio_analysis.delete_measured_loudness = AsyncMock()  # type: ignore[method-assign]
+    library_track = _library_track("spotify--gone")
+    mapping = next(iter(library_track.provider_mappings))
+    fresh = Track(
+        item_id=mapping.item_id,
+        provider="spotify--mine",
+        name="Track",
+        provider_mappings={_mapping("spotify--mine")},
+    )
+    ctrl = AsyncMock()
+    ctrl.get_provider_item = AsyncMock(return_value=fresh)
+    ctrl.update_item_in_library = AsyncMock(return_value=fresh)
+
+    with (
+        patch.object(controller.mass, "get_provider", return_value=mine),
+        patch.object(controller, "get_controller", return_value=ctrl),
+        patch.object(controller, "search", new_callable=AsyncMock) as search,
+    ):
+        await controller.refresh_item(library_track)
+
+    search.assert_not_awaited()
+    ctrl.get_provider_item.assert_any_await(mapping.item_id, "spotify--mine", force_refresh=True)
+    assert all(call.args[1] == "spotify--mine" for call in ctrl.get_provider_item.await_args_list)
+
+
 def _mapping(provider_instance: str) -> ProviderMapping:
     """Create an in-library provider mapping with a unique provider item id."""
     return ProviderMapping(
@@ -578,6 +798,11 @@ def _mapping(provider_instance: str) -> ProviderMapping:
         provider_instance=provider_instance,
         in_library=True,
     )
+
+
+async def _like(mass: MusicAssistant, media_type: MediaType, item_id: str) -> None:
+    """Let both users of the count test like the given library item."""
+    await mass.music.favorites.set(media_type, int(item_id), True, [USER_A, USER_ALL])
 
 
 @pytest.fixture(scope="module")
@@ -611,9 +836,11 @@ async def counted_mass(music_mass_module: MusicAssistant) -> MusicAssistant:
             provider="library",
             name=name,
             provider_mappings={_mapping(prov) for prov in providers},
-            favorite=favorite,
         )
-        artists.append(await mass.music.artists.add_item_to_library(artist))
+        db_artist = await mass.music.artists.add_item_to_library(artist)
+        artists.append(db_artist)
+        if favorite:
+            await _like(mass, MediaType.ARTIST, db_artist.item_id)
 
     albums: list[Album] = []
     for idx, (name, providers, album_type, favorite) in enumerate(
@@ -632,9 +859,11 @@ async def counted_mass(music_mass_module: MusicAssistant) -> MusicAssistant:
             provider_mappings={_mapping(prov) for prov in providers},
             # Artist 03 gets no album, so album_artists_only excludes something
             artists=UniqueList([artists[idx % 2]]),
-            favorite=favorite,
         )
-        albums.append(await mass.music.albums.add_item_to_library(album))
+        db_album = await mass.music.albums.add_item_to_library(album)
+        albums.append(db_album)
+        if favorite:
+            await _like(mass, MediaType.ALBUM, db_album.item_id)
 
     for idx, (name, providers, favorite) in enumerate(
         (
@@ -654,9 +883,10 @@ async def counted_mass(music_mass_module: MusicAssistant) -> MusicAssistant:
             album=albums[idx % len(albums)],
             disc_number=1,
             track_number=idx + 1,
-            favorite=favorite,
         )
-        await mass.music.tracks.add_item_to_library(track)
+        db_track = await mass.music.tracks.add_item_to_library(track)
+        if favorite:
+            await _like(mass, MediaType.TRACK, db_track.item_id)
 
     # a track whose only PROV_A mapping left the provider's library: it must be excluded
     # from both the filtered listing and the filtered count
@@ -669,9 +899,9 @@ async def counted_mass(music_mass_module: MusicAssistant) -> MusicAssistant:
         album=albums[0],
         disc_number=1,
         track_number=99,
-        favorite=True,
     )
     db_hidden = await mass.music.tracks.add_item_to_library(hidden)
+    await _like(mass, MediaType.TRACK, db_hidden.item_id)
     await mass.music.database.execute(
         f"UPDATE {DB_TABLE_PROVIDER_MAPPINGS} SET in_library = 0 "
         "WHERE item_id = :item_id AND media_type = 'track'",
@@ -710,7 +940,9 @@ async def test_library_count_matches_list_for_filtered_user(
         ("favorite" if key == "favorite_only" else key): value
         for key, value in count_kwargs.items()
     }
-    with patch(GET_CURRENT_USER, return_value=None):
+    # the baseline is the user that may see every source, not an anonymous caller: a
+    # favorite belongs to a user, so a call without one never matches any
+    with patch(GET_CURRENT_USER, return_value=_user(USER_ALL)):
         unfiltered_count = await controller.library_count(**count_kwargs)
     with patch(GET_CURRENT_USER, return_value=_user(USER_A)):
         filtered_count = await controller.library_count(**count_kwargs)
@@ -726,18 +958,65 @@ async def test_library_count_unchanged_without_user(counted_mass: MusicAssistant
     """Without an authenticated user the counts stay the true library totals."""
     for media_type in ("tracks", "albums", "artists"):
         controller = getattr(counted_mass.music, media_type)
-        total_rows = await counted_mass.music.database.get_count(controller.db_table)
         with patch(GET_CURRENT_USER, return_value=None):
-            assert await controller.library_count() == total_rows
+            library_items = await controller.library_items(limit=500)
+            assert await controller.library_count() == len(library_items)
 
 
 async def test_library_count_unchanged_for_unrestricted_user(
     counted_mass: MusicAssistant,
 ) -> None:
     """A user that may see every music source sees the true library totals."""
-    total_rows = await counted_mass.music.database.get_count("tracks")
     with patch(GET_CURRENT_USER, return_value=_user(USER_ALL)):
-        assert await counted_mass.music.tracks.library_count() == total_rows
+        library_items = await counted_mass.music.tracks.library_items(limit=500)
+        assert await counted_mass.music.tracks.library_count() == len(library_items)
+
+
+async def test_album_artists_only_ignores_albums_on_hidden_sources(
+    music_mass: MusicAssistant,
+) -> None:
+    """An album on a music source the user may not see does not make an album artist."""
+    set_music_source_access(
+        music_mass,
+        {
+            PROV_A: ProviderAccess(
+                owner=USER_A, sharing=ProviderSharing.SELECTED, shared_users=[USER_ALL]
+            ),
+            PROV_B: ProviderAccess(
+                owner=USER_B, sharing=ProviderSharing.SELECTED, shared_users=[USER_ALL]
+            ),
+        },
+    )
+    # both artists are on the visible source, only their albums differ
+    for artist_name, album_provider in (("Visible Artist", PROV_A), ("Hidden Artist", PROV_B)):
+        artist = await music_mass.music.artists.add_item_to_library(
+            Artist(
+                item_id="0",
+                provider="library",
+                name=artist_name,
+                provider_mappings={_mapping(PROV_A)},
+            )
+        )
+        await music_mass.music.albums.add_item_to_library(
+            Album(
+                item_id="0",
+                provider="library",
+                name=f"{artist_name} Album",
+                provider_mappings={_mapping(album_provider)},
+                artists=UniqueList([artist]),
+            )
+        )
+    artists = music_mass.music.artists
+
+    for user_id, expected in (
+        (USER_A, ["Visible Artist"]),
+        (USER_ALL, ["Hidden Artist", "Visible Artist"]),
+    ):
+        with patch(GET_CURRENT_USER, return_value=_user(user_id)):
+            items = await artists.library_items(album_artists_only=True)
+            count = await artists.library_count(album_artists_only=True)
+        assert sorted(artist.name for artist in items) == expected
+        assert count == len(expected)
 
 
 async def test_genre_library_count_ignores_music_sources(

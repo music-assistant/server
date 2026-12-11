@@ -9,42 +9,63 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import AsyncGenerator
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 from uuid import uuid4
 
 import pytest
-from music_assistant_models.enums import AlbumType, MediaType
+from music_assistant_models.auth import User, UserRole
+from music_assistant_models.enums import (
+    AlbumType,
+    EventType,
+    ImageType,
+    MediaType,
+    SortDirection,
+    SortField,
+)
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.helpers import create_safe_string
 from music_assistant_models.media_items import (
     Album,
     Artist,
+    Audiobook,
     Genre,
     GenreSummary,
+    MediaItemImage,
     Podcast,
+    PodcastEpisode,
     ProviderMapping,
     Track,
 )
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.constants import (
+    CUSTOM_IMAGES_DIRNAME,
     DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_ALBUMS,
     DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION,
     DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
     DB_TABLE_GENRES,
-    DB_TABLE_PLAYLOG,
+    DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PODCASTS,
     DB_TABLE_PROVIDER_MAPPINGS,
     DB_TABLE_TRACKS,
     DEFAULT_AUDIOBOOK_GENRE_MAPPING,
     DEFAULT_GENRE_MAPPING,
     DEFAULT_PODCAST_GENRE_MAPPING,
+    PlaylistPlayableItem,
 )
 from music_assistant.controllers.music.media.genres import GenreController
 from music_assistant.mass import MusicAssistant
+from music_assistant.models.music_provider import MusicProvider
+from tests.controllers.music.helpers import png_base64
+
+GET_CURRENT_USER = "music_assistant.controllers.music.media.base.get_current_user"
+# the user whose likes the favorite tests below check
+FAVORITE_USER = User(user_id="genre-fan", username="genre-fan", role=UserRole.USER)
 
 # ---------------------------------------------------------------------------
 # Fixtures & helpers
@@ -57,20 +78,21 @@ def mass_fixture(music_mass_class: MusicAssistant) -> MusicAssistant:
     return music_mass_class
 
 
-@pytest.fixture(scope="class")
-async def genre_ctrl(mass: MusicAssistant) -> GenreController:
+@pytest.fixture
+async def genre_ctrl(mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch) -> GenreController:
     """Get the genre controller from a running MusicAssistant instance."""
+    # the database-only server runs no cache database
+    monkeypatch.setattr(mass.cache, "delete", AsyncMock())
     return mass.music.genres
 
 
-def _make_genre(name: str, favorite: bool = False) -> Genre:
+def _make_genre(name: str) -> Genre:
     """Create a Genre object for adding to the library."""
     return Genre(
         item_id="0",
         provider="library",
         name=name,
         provider_mappings=set(),
-        favorite=favorite,
     )
 
 
@@ -81,6 +103,18 @@ def _library_provider_mapping() -> set[ProviderMapping]:
             item_id=uuid4().hex,
             provider_domain="library",
             provider_instance="library",
+            in_library=True,
+        )
+    }
+
+
+def _sync_provider_mapping(item_id: str) -> set[ProviderMapping]:
+    """Create a provider mapping set for an item a provider sync adds to the library."""
+    return {
+        ProviderMapping(
+            item_id=item_id,
+            provider_domain="plsync",
+            provider_instance="plsync",
             in_library=True,
         )
     }
@@ -242,9 +276,9 @@ class TestGenreCRUD:
         """Update with metadata merges without overwrite flag."""
         genre = await genre_ctrl.add_item_to_library(_make_genre("Reggae"))
         update = _make_genre("Reggae")
-        update.favorite = True
+        update.metadata.description = "From Jamaica"
         updated = await genre_ctrl.update_item_in_library(genre.item_id, update, overwrite=False)
-        assert updated.favorite is True
+        assert updated.metadata.description == "From Jamaica"
         assert updated.name == "Reggae"
 
     async def test_update_overwrite(self, genre_ctrl: GenreController) -> None:
@@ -459,12 +493,14 @@ class TestGenreCRUD:
         assert "MT_FilterSharedGenre" not in playlist_names
 
     async def test_library_count(self, genre_ctrl: GenreController) -> None:
-        """Returns correct count; favorite_only=True filters."""
+        """Returns correct count; favorite_only=True counts the user's own likes."""
         await genre_ctrl.add_item_to_library(_make_genre("CountA"))
-        await genre_ctrl.add_item_to_library(_make_genre("CountB", favorite=True))
+        liked = await genre_ctrl.add_item_to_library(_make_genre("CountB"))
+        await genre_ctrl.set_favorite(liked.item_id, True, [FAVORITE_USER.user_id])
         total = await genre_ctrl.library_count()
         assert total >= 2
-        fav = await genre_ctrl.library_count(favorite_only=True)
+        with patch(GET_CURRENT_USER, return_value=FAVORITE_USER):
+            fav = await genre_ctrl.library_count(favorite_only=True)
         assert fav >= 1
         assert fav <= total
 
@@ -846,6 +882,56 @@ class TestSyncMediaItemGenres:
         )
         assert len(rows) == 1
 
+    @pytest.mark.parametrize("names", [{"SyncExcluded"}, {"SyncExcluded", "SyncFresh"}])
+    async def test_sync_keeps_an_excluded_genre_away(
+        self, mass: MusicAssistant, genre_ctrl: GenreController, names: set[str]
+    ) -> None:
+        """A genre the user excluded from an item is not mapped to it again by a sync."""
+        track = await _add_test_track(mass, f"Sync Track Excluded {len(names)}")
+        await genre_ctrl.sync_media_item_genres(MediaType.TRACK, track.item_id, {"SyncExcluded"})
+        rows = await mass.music.database.get_rows_from_query(
+            f"SELECT item_id FROM {DB_TABLE_GENRES} WHERE name = :name",
+            {"name": "SyncExcluded"},
+            limit=1,
+        )
+        excluded_id = int(rows[0]["item_id"])
+        await genre_ctrl.exclude_genre_from_media_item(excluded_id, MediaType.TRACK, track.item_id)
+
+        await genre_ctrl.sync_media_item_genres(MediaType.TRACK, track.item_id, names)
+
+        rows = await mass.music.database.get_rows_from_query(
+            f"SELECT genre_id FROM {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING} "
+            "WHERE media_id = :mid AND media_type = 'track'",
+            {"mid": int(track.item_id)},
+            limit=0,
+        )
+        mapped = {int(row["genre_id"]) for row in rows}
+        assert excluded_id not in mapped
+        assert len(mapped) == len(names) - 1
+
+    async def test_sync_of_an_excluded_genre_writes_nothing(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """A provider still reporting an excluded genre leaves the item's mappings untouched."""
+        excluded = await genre_ctrl.add_item_to_library(_make_genre("SyncExcludedKnown"))
+        track = await _add_test_track(mass, "Sync Track Excluded Known")
+        await genre_ctrl.sync_media_item_genres(
+            MediaType.TRACK, track.item_id, {"SyncExcludedKnown"}
+        )
+        await genre_ctrl.exclude_genre_from_media_item(
+            excluded.item_id, MediaType.TRACK, track.item_id
+        )
+        genre_ctrl._sync_lookup_cache.clear()
+
+        with patch.object(
+            genre_ctrl, "_find_genres_for_alias", wraps=genre_ctrl._find_genres_for_alias
+        ) as full_path:
+            await genre_ctrl.sync_media_item_genres(
+                MediaType.TRACK, track.item_id, {"SyncExcludedKnown"}
+            )
+
+        full_path.assert_not_called()
+
     async def test_sync_skips_empty_names(
         self, mass: MusicAssistant, genre_ctrl: GenreController
     ) -> None:
@@ -912,6 +998,319 @@ class TestSyncMediaItemGenres:
             limit=0,
         )
         assert {int(r["genre_id"]) for r in rows} == {int(new_genre.item_id)}
+
+    async def test_sync_keeps_manual_mapping(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """A manually linked genre survives a sync that doesn't report it."""
+        track = await _add_test_track(mass, "Sync Track Manual")
+        await genre_ctrl.sync_media_item_genres(MediaType.TRACK, track.item_id, {"SyncProv"})
+        manual = await genre_ctrl.add_item_to_library(_make_genre("SyncManual"))
+        await genre_ctrl.add_media_mapping(manual.item_id, MediaType.TRACK, track.item_id)
+        await genre_ctrl.sync_media_item_genres(MediaType.TRACK, track.item_id, {"SyncProv"})
+        await genre_ctrl.sync_media_item_genres(MediaType.TRACK, track.item_id, set())
+        rows = await mass.music.database.get_rows_from_query(
+            f"SELECT genre_id, is_manual FROM {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING} "
+            "WHERE media_id = :mid AND media_type = 'track'",
+            {"mid": int(track.item_id)},
+            limit=0,
+        )
+        assert [(int(r["genre_id"]), r["is_manual"]) for r in rows] == [(int(manual.item_id), 1)]
+
+    async def test_sync_keeps_manual_flag_when_provider_reports_genre(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """A manual mapping the provider also reports stays manual and survives its removal."""
+        manual = await genre_ctrl.add_item_to_library(_make_genre("SyncBoth"))
+        track = await _add_test_track(mass, "Sync Track Both")
+        await genre_ctrl.add_media_mapping(manual.item_id, MediaType.TRACK, track.item_id)
+        await genre_ctrl.sync_media_item_genres(MediaType.TRACK, track.item_id, {"SyncBoth"})
+        await genre_ctrl.sync_media_item_genres(MediaType.TRACK, track.item_id, set())
+        rows = await mass.music.database.get_rows_from_query(
+            f"SELECT genre_id, is_manual FROM {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING} "
+            "WHERE media_id = :mid AND media_type = 'track'",
+            {"mid": int(track.item_id)},
+            limit=0,
+        )
+        assert [(int(r["genre_id"]), r["is_manual"]) for r in rows] == [(int(manual.item_id), 1)]
+
+
+class TestPlaylistSyncLinksGenres:
+    """Tests for the genres a playlist sync links."""
+
+    async def test_podcast_genres_go_to_the_library_podcast(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """A playlist episode's podcast gets its genres, not a track with the podcast's id."""
+        podcast = Podcast(
+            item_id="prov-podcast",
+            provider="plsync",
+            name="PlSync Podcast",
+            provider_mappings=_sync_provider_mapping("prov-podcast"),
+        )
+        podcast.metadata.genres = {"SzPlaylistPodcastGenre"}
+        episode = PodcastEpisode(
+            item_id="prov-episode",
+            provider="plsync",
+            name="PlSync Episode",
+            provider_mappings=_sync_provider_mapping("prov-episode"),
+            position=1,
+            podcast=podcast,
+        )
+        await _provider_sync_playlist(mass, episode, podcast)
+        library_podcast = await mass.music.podcasts.get_library_item_by_prov_mappings(
+            podcast.provider_mappings
+        )
+        assert library_podcast is not None
+        podcast_id = library_podcast.item_id
+        assert await _linked_genre_names(mass, MediaType.PODCAST, podcast_id) == {
+            "SzPlaylistPodcastGenre"
+        }
+        assert await _linked_genre_names(mass, MediaType.TRACK, podcast_id) == set()
+
+    async def test_audiobook_genres_go_to_the_library_audiobook(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """A playlist audiobook gets its genres, not a track with the audiobook's id."""
+        audiobook = Audiobook(
+            item_id="prov-audiobook",
+            provider="plsync",
+            name="PlSync Audiobook",
+            provider_mappings=_sync_provider_mapping("prov-audiobook"),
+        )
+        audiobook.metadata.genres = {"SzPlaylistAudiobookGenre"}
+        await _provider_sync_playlist(mass, audiobook)
+        library_audiobook = await mass.music.audiobooks.get_library_item_by_prov_mappings(
+            audiobook.provider_mappings
+        )
+        assert library_audiobook is not None
+        audiobook_id = library_audiobook.item_id
+        assert await _linked_genre_names(mass, MediaType.AUDIOBOOK, audiobook_id) == {
+            "SzPlaylistAudiobookGenre"
+        }
+        assert await _linked_genre_names(mass, MediaType.TRACK, audiobook_id) == set()
+
+
+class TestLibrarySyncStoresGenres:
+    """Tests for the genre names a provider's library sync stores on the item."""
+
+    async def test_genre_tagged_after_import_survives_the_scan(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """A genre the provider tags after the import stays linked after a genre scan."""
+        track = await _add_test_track(mass, "Tagged Later Track")
+        await _set_track_genres(mass, int(track.item_id), ["Rock"])
+        with patch.object(mass, "signal_event", wraps=mass.signal_event) as signal_event:
+            await _provider_sync_genres(mass, track, {"Rock", "SzTaggedLaterGenre"})
+        assert any(
+            call.args[:2] == (EventType.MEDIA_ITEM_UPDATED, track.uri)
+            for call in signal_event.call_args_list
+        )
+        await genre_ctrl._bulk_scan_unmapped_genres()
+
+        assert "SzTaggedLaterGenre" in await _linked_genre_names(
+            mass, MediaType.TRACK, track.item_id
+        )
+        stored = await mass.music.tracks.get_library_item(track.item_id)
+        assert stored.metadata.genres == {"Rock", "SzTaggedLaterGenre"}
+
+    async def test_unchanged_genres_do_not_rewrite_the_item(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """A sync that finds the item's genres unchanged leaves its stored metadata alone."""
+        track = await _add_test_track(mass, "Unchanged Genres Track")
+        await _set_track_genres(mass, int(track.item_id), ["Rock"])
+        await _provider_sync_genres(mass, track, {"Rock"})
+        with patch.object(mass.music.tracks, "replace_metadata", AsyncMock()) as replace_metadata:
+            await _provider_sync_genres(mass, track, {"Rock"})
+        replace_metadata.assert_not_called()
+
+    async def test_sync_keeps_the_other_metadata_and_names_in_another_case(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Only the changed genre names are written; other fields and stored case are kept."""
+        track = await _add_test_track(mass, "Other Fields Track")
+        await mass.music.database.execute_write(
+            f"UPDATE {DB_TABLE_TRACKS} SET metadata = json_set(metadata, "
+            "'$.description', 'Kept text', '$.genres', json('[\"rock\"]')) "
+            "WHERE item_id = :id",
+            {"id": int(track.item_id)},
+        )
+        await _provider_sync_genres(mass, track, {"Rock", "Jazz"})
+        stored = await mass.music.tracks.get_library_item(track.item_id)
+        assert stored.metadata.description == "Kept text"
+        assert stored.metadata.genres == {"rock", "Jazz"}
+
+    @pytest.mark.parametrize("media_type", [MediaType.ALBUM, MediaType.ARTIST])
+    async def test_inherited_genre_the_provider_also_tags_survives_the_scan(
+        self, mass: MusicAssistant, genre_ctrl: GenreController, media_type: MediaType
+    ) -> None:
+        """A genre an item inherits from its tracks stays linked once its provider tags it."""
+        instance_id = f"fs_local_inherit_{media_type.value}"
+        track = await _add_test_track(mass, f"Inherit {media_type.value} Track")
+        track_id = int(track.item_id)
+        parent: Album | Artist
+        if media_type == MediaType.ALBUM:
+            parent = await _add_test_album(mass, "Inherit Album")
+            await mass.music.database.insert(
+                DB_TABLE_ALBUM_TRACKS,
+                {
+                    "track_id": track_id,
+                    "album_id": int(parent.item_id),
+                    "disc_number": 1,
+                    "track_number": 1,
+                },
+            )
+        else:
+            parent = await mass.music.artists.get_library_item(track.artists[0].item_id)
+        await mass.music.database.insert(
+            DB_TABLE_PROVIDER_MAPPINGS,
+            {
+                "media_type": "track",
+                "item_id": track_id,
+                "provider_domain": "filesystem_local",
+                "provider_instance": instance_id,
+                "provider_item_id": f"track_{track_id}",
+            },
+        )
+        await mass.music.database.commit()
+        await _set_track_genres(mass, track_id, ["SzInheritedGenre"])
+        mock_provider = MagicMock(domain="filesystem_local", instance_id=instance_id)
+        with (
+            patch.object(
+                type(mass.music),
+                "providers",
+                new_callable=PropertyMock,
+                return_value=[mock_provider],
+            ),
+            patch.object(
+                mass.config, "get_provider_config_value", new=AsyncMock(return_value=True)
+            ),
+        ):
+            await genre_ctrl._bulk_scan_unmapped_genres()
+            assert await _linked_genre_names(mass, media_type, parent.item_id) == {
+                "SzInheritedGenre"
+            }
+            await _provider_sync_genres(mass, parent, {"SzInheritedGenre", "SzOwnGenre"})
+            await genre_ctrl._bulk_scan_unmapped_genres()
+
+        assert await _linked_genre_names(mass, media_type, parent.item_id) == {
+            "SzInheritedGenre",
+            "SzOwnGenre",
+        }
+
+
+class TestAddItemLinksGenres:
+    """Tests for the genre links made when an item is added to the library by hand."""
+
+    async def test_new_item_links_its_genres(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """A new item added by hand is linked to the genres it carries."""
+        album = _genre_album("Added Genre Album", {"AddedGenreA", "AddedGenreB"})
+        library_album = await _add_by_hand(mass, album)
+        assert await _linked_genre_names(mass, MediaType.ALBUM, library_album.item_id) == {
+            "AddedGenreA",
+            "AddedGenreB",
+        }
+
+    async def test_new_item_links_the_genres_metadata_finds(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """A new item added by hand is linked to the genres the metadata update adds."""
+        bare = await _add_by_hand(
+            mass, _genre_album("Enriched Bare Album", set()), {"EnrichedOnlyGenre"}
+        )
+        assert await _linked_genre_names(mass, MediaType.ALBUM, bare.item_id) == {
+            "EnrichedOnlyGenre"
+        }
+        tagged = await _add_by_hand(
+            mass, _genre_album("Enriched Tagged Album", {"EnrichedOwnGenre"}), {"EnrichedExtra"}
+        )
+        assert await _linked_genre_names(mass, MediaType.ALBUM, tagged.item_id) == {
+            "EnrichedOwnGenre",
+            "EnrichedExtra",
+        }
+
+    async def test_artist_merged_during_its_add_keeps_the_older_artists_links(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """A new artist merged into an older one while it is added leaves that one's links."""
+        older = await _add_test_artist(mass, "Merged Into Older Artist")
+        await genre_ctrl.sync_media_item_genres(
+            MediaType.ARTIST, older.item_id, {"OlderArtistGenre"}
+        )
+        older.metadata.genres = {"MergedNewArtistGenre"}
+        newer = Artist(
+            item_id="0",
+            provider="library",
+            name="Merged Newer Artist",
+            provider_mappings=_library_provider_mapping(),
+        )
+        newer.metadata.genres = {"MergedNewArtistGenre"}
+        with (
+            patch.object(mass.music, "get_item", AsyncMock(return_value=newer)),
+            patch.object(mass.metadata, "update_metadata", AsyncMock()),
+            patch.object(
+                mass.music.artists, "get_merged_library_item", AsyncMock(return_value=older)
+            ),
+        ):
+            await mass.music.add_item_to_library(newer)
+        assert await _linked_genre_names(mass, MediaType.ARTIST, older.item_id) == {
+            "OlderArtistGenre"
+        }
+
+    async def test_existing_item_keeps_its_genre_links(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Adding an item that is already in the library leaves its genre links alone."""
+        library_album = await _add_by_hand(
+            mass, _genre_album("Added Again Genre Album", {"AddedAgainFirst"})
+        )
+        library_album.metadata.genres = {"AddedAgainSecond"}
+        added_again = await _add_by_hand(mass, library_album, {"AddedAgainEnriched"})
+        assert added_again.item_id == library_album.item_id
+        assert await _linked_genre_names(mass, MediaType.ALBUM, library_album.item_id) == {
+            "AddedAgainFirst"
+        }
+
+    async def test_existing_item_without_genre_links_gets_linked(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Adding an item that is in the library without genre links links its genres."""
+        library_album = await mass.music.albums.add_item_to_library(
+            _genre_album("Unlinked Genre Album", {"UnlinkedGenre"})
+        )
+        await _add_by_hand(mass, library_album)
+        assert await _linked_genre_names(mass, MediaType.ALBUM, library_album.item_id) == {
+            "UnlinkedGenre"
+        }
+
+    async def test_excluded_genre_is_not_linked(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Adding an item again does not link a genre the user excluded from it."""
+        library_album = await _add_by_hand(
+            mass, _genre_album("Excluded Genre Album", {"AddExcludedGenre"})
+        )
+        rows = await mass.music.database.get_rows_from_query(
+            f"SELECT item_id FROM {DB_TABLE_GENRES} WHERE name = :name",
+            {"name": "AddExcludedGenre"},
+            limit=1,
+        )
+        await genre_ctrl.exclude_genre_from_media_item(
+            int(rows[0]["item_id"]), MediaType.ALBUM, library_album.item_id
+        )
+        await _add_by_hand(mass, library_album)
+        assert await _linked_genre_names(mass, MediaType.ALBUM, library_album.item_id) == set()
+
+    async def test_sync_add_leaves_genres_to_the_sync(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """An item added by a library sync or scan is not linked on add."""
+        album = _genre_album("Synced Genre Album", {"SyncedGenre"})
+        library_album = await mass.music.albums.add_item_to_library(album)
+        assert await _linked_genre_names(mass, MediaType.ALBUM, library_album.item_id) == set()
 
 
 # ===================================================================
@@ -1355,6 +1754,84 @@ class TestQueryMethods:
         assert isinstance(albums, list)
         assert isinstance(artists, list)
 
+    async def test_mapped_media_artist_name_sort_adds_media_type_joins(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Typed artist sorting adds the joins required by genre-mapped media."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("MappedArtistSort"))
+        tracks = [
+            await _add_test_track(mass, "Zebra Track"),
+            await _add_test_track(mass, "Apple Track"),
+        ]
+        for track in tracks:
+            await genre_ctrl.add_media_mapping(
+                genre.item_id, MediaType.TRACK, track.item_id, "MappedArtistSort"
+            )
+
+        mapped_tracks, mapped_albums, mapped_artists = await genre_ctrl.mapped_media(
+            genre,
+            sort_field=SortField.ARTIST_NAME,
+            sort_direction=SortDirection.ASC,
+        )
+
+        assert [track.artists[0].name for track in mapped_tracks] == [
+            "Artist for Apple Track",
+            "Artist for Zebra Track",
+        ]
+        assert mapped_albums == []
+        assert mapped_artists == []
+
+    async def test_genre_track_and_album_endpoints_resolve_legacy_artist_sorts(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Public legacy sort keys are resolved before the internal mapped-media query."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("MappedLegacyArtistSort"))
+        apple_artist = await _add_test_artist(mass, "Apple Artist")
+        zebra_artist = await _add_test_artist(mass, "Zebra Artist")
+        tracks = [
+            Track(
+                item_id="0",
+                provider="library",
+                name=f"{artist.name} Track",
+                provider_mappings=_library_provider_mapping(),
+                artists=UniqueList([artist]),
+            )
+            for artist in (zebra_artist, apple_artist)
+        ]
+        albums = [
+            Album(
+                item_id="0",
+                provider="library",
+                name=f"{artist.name} Album",
+                album_type=AlbumType.ALBUM,
+                provider_mappings=_library_provider_mapping(),
+                artists=UniqueList([artist]),
+            )
+            for artist in (zebra_artist, apple_artist)
+        ]
+        tracks = [await mass.music.tracks.add_item_to_library(track) for track in tracks]
+        albums = [await mass.music.albums.add_item_to_library(album) for album in albums]
+        for track in tracks:
+            await genre_ctrl.add_media_mapping(
+                genre.item_id, MediaType.TRACK, track.item_id, "MappedLegacyArtistSort"
+            )
+        for album in albums:
+            await genre_ctrl.add_media_mapping(
+                genre.item_id, MediaType.ALBUM, album.item_id, "MappedLegacyArtistSort"
+            )
+
+        sorted_tracks = await genre_ctrl.tracks(genre.item_id, order_by="track_artist_name")
+        sorted_albums = await genre_ctrl.albums(genre.item_id, order_by="album_artist_name")
+
+        assert [track.artists[0].name for track in sorted_tracks] == [
+            "Apple Artist",
+            "Zebra Artist",
+        ]
+        assert [album.artists[0].name for album in sorted_albums] == [
+            "Apple Artist",
+            "Zebra Artist",
+        ]
+
     async def test_mapped_media_empty(self, genre_ctrl: GenreController) -> None:
         """No mappings returns ([], [], [])."""
         genre = await genre_ctrl.add_item_to_library(_make_genre("EmptyMapped"))
@@ -1520,6 +1997,56 @@ class TestGenreLookupAndScanner:
         result = await genre_ctrl.scan_mappings()
         assert result["status"] == "triggered"
 
+    @pytest.mark.parametrize(
+        "scan_method", ["_bulk_scan_media_genres", "_bulk_scan_unmapped_genres"]
+    )
+    async def test_scanner_maps_genre_with_nul_character(
+        self, mass: MusicAssistant, genre_ctrl: GenreController, scan_method: str
+    ) -> None:
+        """A raw genre containing a NUL character does not break mapping of the other genres."""
+        # mass is class-scoped, so each parametrized run needs its own names
+        valid_name = f"ValidGenre{scan_method}"
+        track = await _add_test_track(mass, f"NulTrack{scan_method}")
+
+        await _set_track_genres(
+            mass, int(track.item_id), [f"Nul\x00Genre{scan_method}", valid_name]
+        )
+        await getattr(genre_ctrl, scan_method)()
+
+        assert valid_name in await _linked_genre_names(mass, MediaType.TRACK, track.item_id)
+
+    @pytest.mark.parametrize(
+        "scan_method", ["_bulk_scan_media_genres", "_bulk_scan_unmapped_genres"]
+    )
+    async def test_scanner_searches_genre_lookup_by_index(
+        self,
+        mass: MusicAssistant,
+        genre_ctrl: GenreController,
+        monkeypatch: pytest.MonkeyPatch,
+        scan_method: str,
+    ) -> None:
+        """The mapping statements search the genre lookup by index instead of scanning it."""
+        database = mass.music.database
+        track = await _add_test_track(mass, f"PlanTrack{scan_method}")
+        await _set_track_genres(mass, int(track.item_id), [f"PlanGenre{scan_method}"])
+        plans: list[list[str]] = []
+        execute = database.execute
+
+        async def _explain_and_execute(query: str, values: dict[str, Any] | None = None) -> Any:
+            if "gl.raw_name" in query:
+                rows = await database.get_rows_from_query(
+                    f"EXPLAIN QUERY PLAN {query}", values, limit=0
+                )
+                plans.append([row["detail"] for row in rows])
+            return await execute(query, values)
+
+        monkeypatch.setattr(database, "execute", _explain_and_execute)
+        await getattr(genre_ctrl, scan_method)()
+
+        assert plans
+        for details in plans:
+            assert any(d.startswith("SEARCH gl ") and "(raw_name=?)" in d for d in details), details
+
 
 # ===================================================================
 # Group J: Base Class Integration (3 tests)
@@ -1554,12 +2081,14 @@ class TestBaseClassIntegration:
         assert ids1.isdisjoint(ids2)
 
     async def test_favorite_filter(self, genre_ctrl: GenreController) -> None:
-        """favorite=True filters correctly."""
-        await genre_ctrl.add_item_to_library(_make_genre("FavYes", favorite=True))
-        await genre_ctrl.add_item_to_library(_make_genre("FavNo", favorite=False))
-        favs = await genre_ctrl.library_items(favorite=True, hide_empty=False)
+        """favorite=True filters on the current user's likes."""
+        liked = await genre_ctrl.add_item_to_library(_make_genre("FavYes"))
+        await genre_ctrl.add_item_to_library(_make_genre("FavNo"))
+        await genre_ctrl.set_favorite(liked.item_id, True, [FAVORITE_USER.user_id])
+        with patch(GET_CURRENT_USER, return_value=FAVORITE_USER):
+            favs = await genre_ctrl.library_items(favorite=True, hide_empty=False)
         assert all(g.favorite for g in favs)
-        assert any(g.name == "FavYes" for g in favs)
+        assert [g.name for g in favs] == ["FavYes"]
 
 
 # ===================================================================
@@ -1804,7 +2333,7 @@ class TestCleanupStaleMappings:
             "(item_id, provider, media_type, name, fully_played, seconds_played, timestamp, userid)"
         )
         await mass.music.database.execute(
-            f"INSERT OR IGNORE INTO {DB_TABLE_PLAYLOG} {cols} "
+            f"INSERT OR IGNORE INTO {DB_TABLE_MEDIA_PROGRESS} {cols} "
             "VALUES (:item_id, 'library', :media_type, 'CsPlaylog1XYZ99', 0, 0, 0, 'testuser')",
             {"item_id": str(genre_id), "media_type": "genre"},
         )
@@ -1816,7 +2345,7 @@ class TestCleanupStaleMappings:
         genre_row = await mass.music.database.get_row(DB_TABLE_GENRES, {"item_id": genre_id})
         assert genre_row is None
         playlog_rows = await mass.music.database.get_rows_from_query(
-            f"SELECT * FROM {DB_TABLE_PLAYLOG} WHERE media_type = 'genre' AND item_id = :id",
+            f"SELECT * FROM {DB_TABLE_MEDIA_PROGRESS} WHERE media_type = 'genre' AND item_id = :id",
             {"id": str(genre_id)},
             limit=0,
         )
@@ -1984,7 +2513,7 @@ class TestGenreExclusion:
             "(item_id, provider, media_type, name, fully_played, seconds_played, timestamp, userid)"
         )
         await mass.music.database.execute(
-            f"INSERT OR IGNORE INTO {DB_TABLE_PLAYLOG} {cols} "
+            f"INSERT OR IGNORE INTO {DB_TABLE_MEDIA_PROGRESS} {cols} "
             "VALUES (:item_id, 'library', 'genre', :name, 0, 0, 0, 'testuser')",
             {"item_id": str(genre_id), "name": "CleanupPreservedGenre"},
         )
@@ -1996,7 +2525,7 @@ class TestGenreExclusion:
         assert genre_row is not None, "genre with an exclusion must not be deleted by cleanup"
 
         playlog_rows = await mass.music.database.get_rows_from_query(
-            f"SELECT * FROM {DB_TABLE_PLAYLOG} WHERE media_type = 'genre' AND item_id = :id",
+            f"SELECT * FROM {DB_TABLE_MEDIA_PROGRESS} WHERE media_type = 'genre' AND item_id = :id",
             {"id": str(genre_id)},
             limit=0,
         )
@@ -2890,3 +3419,296 @@ class TestGenreIconMetadata:
             "music_assistant.controllers.music.media.genres.RESOURCES_DIR", tmp_path
         )
         assert GenreController._get_genre_icon_metadata("nope", MediaType.PODCAST) is None
+
+
+# ===================================================================
+# Custom genre images (user uploaded)
+# ===================================================================
+
+
+async def _default_genre_id(mass: MusicAssistant, translation_key: str) -> int:
+    """Return the library id of a seeded default (music) genre by translation key."""
+    row = await mass.music.database.get_row(DB_TABLE_GENRES, {"translation_key": translation_key})
+    assert row is not None
+    return int(row["item_id"])
+
+
+class TestCustomGenreImages:
+    """Tests for setting/removing user-uploaded custom genre images."""
+
+    async def test_set_custom_image_on_default_genre(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """A custom image overrides the builtin icon and lands on disk."""
+        genre_id = await _default_genre_id(mass, "blues")
+        updated = await genre_ctrl.set_image(genre_id, png_base64())
+        assert updated.image is not None
+        assert updated.image.path.startswith(f"{CUSTOM_IMAGES_DIRNAME}/genre.{genre_id}.")
+        assert updated.image.path.endswith(".png")
+        assert updated.image.provider == "builtin"
+        assert (Path(mass.storage_path) / updated.image.path).is_file()
+
+    async def test_set_image_unknown_genre_leaves_no_file(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """An unknown genre id raises and leaves no file behind."""
+        images_dir = Path(mass.storage_path) / CUSTOM_IMAGES_DIRNAME
+        files_before = set(images_dir.glob("*")) if images_dir.exists() else set()
+        with pytest.raises(MediaNotFoundError):
+            await genre_ctrl.set_image(999999, png_base64())
+        files_after = set(images_dir.glob("*")) if images_dir.exists() else set()
+        assert files_after == files_before
+
+    async def test_set_image_replaces_previous_custom_image(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Replacing a custom image deletes the previous file from disk."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("Replaced Image Genre"))
+        first = await genre_ctrl.set_image(genre.item_id, png_base64())
+        assert first.image is not None
+        old_file = Path(mass.storage_path) / first.image.path
+        assert old_file.is_file()
+        second = await genre_ctrl.set_image(genre.item_id, png_base64())
+        assert second.image is not None
+        assert second.image.path != first.image.path
+        assert not old_file.exists()
+        assert (Path(mass.storage_path) / second.image.path).is_file()
+
+    async def test_set_image_keeps_concurrent_metadata_change(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """A metadata change made while the upload is being stored is not overwritten."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("Concurrent Genre"))
+        store_custom_image = mass.metadata.store_custom_image
+
+        async def _store_during_update(data: str, name_prefix: str) -> MediaItemImage:
+            await mass.music.database.update(
+                DB_TABLE_GENRES,
+                {"item_id": int(genre.item_id)},
+                {"metadata": json.dumps({"copyright": "changed meanwhile"})},
+            )
+            return await store_custom_image(data, name_prefix)
+
+        with patch.object(mass.metadata, "store_custom_image", _store_during_update):
+            updated = await genre_ctrl.set_image(genre.item_id, png_base64())
+        assert updated.metadata.copyright == "changed meanwhile"
+        assert updated.image is not None
+
+    async def test_set_image_keeps_other_image_types(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Only thumbs are replaced; images of other types are untouched."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("Fanart Genre"))
+        fanart = MediaItemImage(type=ImageType.FANART, path="genres/fanart.jpg", provider="test--1")
+        await mass.music.database.update(
+            DB_TABLE_GENRES,
+            {"item_id": int(genre.item_id)},
+            {"metadata": json.dumps({"images": [fanart.to_dict()]})},
+        )
+        updated = await genre_ctrl.set_image(genre.item_id, png_base64())
+        images = {img.type: img.path for img in updated.metadata.images or []}
+        assert images[ImageType.FANART] == "genres/fanart.jpg"
+        assert images[ImageType.THUMB].startswith(f"{CUSTOM_IMAGES_DIRNAME}/")
+
+    async def test_remove_restores_builtin_icon(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Removing the custom image brings the builtin icon back and deletes the file."""
+        genre_id = await _default_genre_id(mass, "jazz")
+        updated = await genre_ctrl.set_image(genre_id, png_base64())
+        assert updated.image is not None
+        custom_path = updated.image.path
+        restored = await genre_ctrl.remove_image(genre_id)
+        assert restored.image is not None
+        assert restored.image.path == "genres/jazz.svg"
+        assert not (Path(mass.storage_path) / custom_path).exists()
+
+    async def test_user_genre_set_then_remove_ends_imageless(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """A user-created genre has no default icon to restore."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("My Very Own Genre"))
+        updated = await genre_ctrl.set_image(genre.item_id, png_base64())
+        assert updated.image is not None
+        custom_path = updated.image.path
+        removed = await genre_ctrl.remove_image(genre.item_id)
+        assert removed.image is None
+        assert not (Path(mass.storage_path) / custom_path).exists()
+
+    async def test_remove_image_without_custom_image_is_noop(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Removing when no custom image exists changes nothing and signals nothing."""
+        genre_id = await _default_genre_id(mass, "pop")
+        before = await genre_ctrl.get_library_item(genre_id)
+        with patch.object(mass, "signal_event") as signal_event:
+            after = await genre_ctrl.remove_image(genre_id)
+        signal_event.assert_not_called()
+        assert after.image == before.image
+
+    async def test_partial_restore_keeps_custom_icon(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """restore_default_genres (partial) never clobbers a custom image."""
+        genre_id = await _default_genre_id(mass, "rock")
+        updated = await genre_ctrl.set_image(genre_id, png_base64())
+        assert updated.image is not None
+        custom_path = updated.image.path
+        await genre_ctrl.restore_default_genres(full_restore=False)
+        after = await genre_ctrl.get_library_item(genre_id)
+        assert after.image is not None
+        assert after.image.path == custom_path
+
+    async def test_full_restore_deletes_custom_image_file(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """A full restore wipes the genres and cleans up their custom image files."""
+        genre_id = await _default_genre_id(mass, "soul")
+        updated = await genre_ctrl.set_image(genre_id, png_base64())
+        assert updated.image is not None
+        custom_file = Path(mass.storage_path) / updated.image.path
+        assert custom_file.is_file()
+        await genre_ctrl.restore_default_genres(full_restore=True)
+        assert not custom_file.exists()
+
+    async def test_stale_cleanup_deletes_custom_image_file(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Deleting an empty non-default genre during stale cleanup removes its custom image."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("Doomed Genre"))
+        updated = await genre_ctrl.set_image(genre.item_id, png_base64())
+        assert updated.image is not None
+        custom_file = Path(mass.storage_path) / updated.image.path
+        assert custom_file.is_file()
+        await genre_ctrl._cleanup_stale_genre_mappings()
+        assert (
+            await mass.music.database.get_row(DB_TABLE_GENRES, {"item_id": genre.item_id}) is None
+        )
+        assert not custom_file.exists()
+
+    async def test_hard_delete_removes_custom_image_file(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """A hard delete (exclude_globally=False) removes the custom image file."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("Hard Deleted Genre"))
+        updated = await genre_ctrl.set_image(genre.item_id, png_base64())
+        assert updated.image is not None
+        custom_file = Path(mass.storage_path) / updated.image.path
+        await genre_ctrl.remove_item_from_library(genre.item_id, exclude_globally=False)
+        assert not custom_file.exists()
+
+    async def test_merge_genres_removes_source_custom_image_file(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """merge_genres hard-deletes the source, taking its custom image file along."""
+        target = await genre_ctrl.add_item_to_library(_make_genre("Image Merge Target"))
+        source = await genre_ctrl.add_item_to_library(_make_genre("Image Merge Source"))
+        updated = await genre_ctrl.set_image(source.item_id, png_base64())
+        assert updated.image is not None
+        custom_file = Path(mass.storage_path) / updated.image.path
+        await genre_ctrl.merge_genres([source.item_id], target.item_id)
+        assert not custom_file.exists()
+
+    async def test_soft_delete_keeps_custom_image(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """A soft-deleted genre keeps its custom image and gets it back on re-add."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("Comeback Genre"))
+        updated = await genre_ctrl.set_image(genre.item_id, png_base64())
+        assert updated.image is not None
+        custom_path = updated.image.path
+        await genre_ctrl.remove_item_from_library(genre.item_id)
+        assert (Path(mass.storage_path) / custom_path).is_file()
+        restored = await genre_ctrl.add_item_to_library(_make_genre("Comeback Genre"))
+        assert restored.image is not None
+        assert restored.image.path == custom_path
+
+
+def _genre_album(name: str, genres: set[str]) -> Album:
+    """Create a minimal album carrying the given genres."""
+    album = Album(
+        item_id="0",
+        provider="library",
+        name=name,
+        provider_mappings=_library_provider_mapping(),
+        album_type=AlbumType.ALBUM,
+    )
+    album.metadata.genres = genres
+    return album
+
+
+async def _add_by_hand(
+    mass: MusicAssistant, item: Album, metadata_genres: set[str] | None = None
+) -> Album:
+    """
+    Add an item through the library add command, as a user does by hand.
+
+    :param mass: The MusicAssistant instance.
+    :param item: The item to add.
+    :param metadata_genres: Genres the metadata update adds to the library item.
+    """
+
+    async def _update_metadata(library_item: Album, *_: Any) -> Album:
+        library_item.metadata.genres = (library_item.metadata.genres or set()) | (
+            metadata_genres or set()
+        )
+        return library_item
+
+    with (
+        patch.object(mass.music, "get_item", AsyncMock(return_value=item)),
+        patch.object(mass.metadata, "update_metadata", side_effect=_update_metadata),
+    ):
+        return cast("Album", await mass.music.add_item_to_library(item))
+
+
+async def _linked_genre_names(
+    mass: MusicAssistant, media_type: MediaType, media_id: str | int
+) -> set[str]:
+    """Return the names of the genres linked to a library item."""
+    rows = await mass.music.database.get_rows_from_query(
+        f"SELECT g.name FROM {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING} gm "
+        f"JOIN {DB_TABLE_GENRES} g ON g.item_id = gm.genre_id "
+        "WHERE gm.media_id = :mid AND gm.media_type = :mtype",
+        {"mid": int(media_id), "mtype": media_type.value},
+        limit=0,
+    )
+    return {r["name"] for r in rows}
+
+
+async def _provider_sync_playlist(
+    mass: MusicAssistant, item: PlaylistPlayableItem, podcast: Podcast | None = None
+) -> None:
+    """
+    Run a provider's playlist sync step for a playlist holding a single item.
+
+    :param mass: The MusicAssistant instance.
+    :param item: The item the playlist holds.
+    :param podcast: The podcast the provider returns for a podcast episode.
+    """
+
+    async def _iter_playlist_tracks(*_: Any) -> AsyncGenerator[PlaylistPlayableItem]:
+        yield item
+
+    def _raise(_media_type: MediaType, _uri: str, err: Exception) -> None:
+        raise err
+
+    provider = MagicMock(mass=mass)
+    provider.iter_playlist_tracks = _iter_playlist_tracks
+    provider.get_podcast = AsyncMock(return_value=podcast)
+    provider.get_item_genre_names = AsyncMock(side_effect=NotImplementedError)
+    provider._handle_sync_item_failure = _raise
+    provider._sync_item_genres = partial(MusicProvider._sync_item_genres, provider)
+    playlist = MagicMock(item_id="prov-playlist")
+    playlist.name = "PlSync Playlist"
+    await MusicProvider._sync_playlist_tracks(provider, playlist)
+
+
+async def _provider_sync_genres(
+    mass: MusicAssistant, item: Track | Album | Artist, genres: set[str]
+) -> None:
+    """Run a provider library sync's genre step for an item that carries the given genres."""
+    provider = MagicMock(mass=mass)
+    provider.get_item_genre_names = AsyncMock(side_effect=NotImplementedError)
+    await MusicProvider._sync_item_genres(
+        provider, item.media_type, "prov-item", int(item.item_id), genres
+    )

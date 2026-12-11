@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import logging
 import math
+from collections.abc import Sequence
 
 import numpy as np
 import pytest
@@ -20,9 +21,14 @@ from music_assistant.controllers.streams.smart_fades.models import (
     TransitionStrategy,
     TransitionTier,
 )
-from music_assistant.controllers.streams.smart_fades.planner import SmartCrossFadePlanner, assembly
+from music_assistant.controllers.streams.smart_fades.planner import (
+    SmartCrossFadePlanner,
+    assembly,
+    candidates,
+)
 from music_assistant.controllers.streams.smart_fades.planner.assembly import PlanAssembler
 from music_assistant.controllers.streams.smart_fades.planner.candidates import (
+    Candidate,
     CandidateFactory,
     CandidateSpec,
 )
@@ -30,12 +36,19 @@ from music_assistant.controllers.streams.smart_fades.planner.context import (
     TransitionContext,
     build_transition_context,
 )
+from music_assistant.controllers.streams.smart_fades.planner.selection import (
+    CandidateSelector,
+    ScoredCandidate,
+)
 from music_assistant.controllers.streams.smart_fades.vocal import (
     COLLISION_SECONDS_LIMIT,
     WEIGHTED_COLLISION_LIMIT,
 )
 from music_assistant.models.audio_analysis import AudioAnalysisData
-from tests.controllers.streams.smart_fades.conftest import _analysis_with_bands
+from tests.controllers.streams.smart_fades.planner_rig import (
+    analysis_with_bands,
+    disable_dressed_transitions,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -199,7 +212,7 @@ class TestSmartCrossFadePlanner:
         inc = _analysis(120.0, duration=240.0)
         # a beat-level entry is found at 20s (too few downbeats for the downbeat
         # branch), which fits the 8-bar (16s) overlap but not the 16-bar (32s) one
-        inc.beats = np.arange(20.0, 45.0, 0.1, dtype=np.float32).tolist()
+        inc.beats = np.arange(20.0, 45.0, 0.5, dtype=np.float32).tolist()
         inc.downbeats = [20.0]
         plan = _plan(out, inc)
         assert plan.crossfade_duration == pytest.approx(16.0)
@@ -299,9 +312,9 @@ class TestTransitionTier:
         assert plan.tier is TransitionTier.QUICK_FADE
         assert not plan.tempo_plan
 
-    def test_bpm_gap_within_8_percent_still_earns_a_ramped_blend(self) -> None:
-        """The stretch window is ±8% (research: tier-1 population triples vs ±5%)."""
-        plan = _plan(_analysis(120.0), _analysis(128.0))
+    def test_bpm_gap_within_6_percent_still_earns_a_ramped_blend(self) -> None:
+        """A tempo gap within the ±6% stretch window still earns a ramped blend."""
+        plan = _plan(_analysis(120.0), _analysis(127.0))
         assert plan.tier is not TransitionTier.QUICK_FADE
         assert plan.tempo_plan
 
@@ -346,14 +359,14 @@ class TestEnergyMixOut:
         t = np.linspace(0, 240.0, 1800)
         low = env(1.0)
         low[t >= 218.0] = 0.05  # the kick drops out ~22s before the buffer end
-        out = _analysis_with_bands(low, env(0.5), env(0.5), env(0.3))
+        out = analysis_with_bands(low, env(0.5), env(0.5), env(0.3))
         # the shared helper's overall rms_energy is flat forever; give this track a
         # real (silent) ending shortly after the kick dies, so the stranded-audible
         # gap stays under the trim-closing gate and the kick anchor wins on its own
         rms = np.full(1800, 0.5, dtype=np.float32)
         rms[t >= 222.0] = 0.0
         out.rms_energy = rms.tolist()
-        inc = _analysis_with_bands(env(1.0), env(0.5), env(0.5), env(0.3))
+        inc = analysis_with_bands(env(1.0), env(0.5), env(0.5), env(0.3))
         ctx = build_transition_context(out, inc, 45.0, LOGGER)
         plan = SmartCrossFadePlanner(LOGGER).plan(out, inc, 45.0)
         # the low anchor lands just after the last kick bar, never past the RMS boundary,
@@ -367,7 +380,7 @@ class TestEnergyMixOut:
         t = np.linspace(0, 240.0, 1800)
         low = np.where(t < 60.0, 0.01, 1.0).astype(np.float32)
         other = np.full(1800, 0.2, dtype=np.float32)
-        incoming = _analysis_with_bands(low, other, other, other)
+        incoming = analysis_with_bands(low, other, other, other)
 
         ctx = build_transition_context(_analysis(120.0), incoming, 45.0, LOGGER)
 
@@ -412,11 +425,11 @@ class TestCandidateBuildGuards:
 
         t = np.linspace(0, 240.0, 1800)
         low = np.where(t < 60.0, 0.02, 1.0).astype(np.float32)
-        inc = _analysis_with_bands(low, env(0.6), env(0.6), env(0.3))
+        inc = analysis_with_bands(low, env(0.6), env(0.6), env(0.3))
         rms = np.full(1800, 0.2, dtype=np.float32)
         rms[t >= 35.0] = 1.0
         inc.rms_energy = rms.tolist()
-        out = _analysis_with_bands(env(1.0), env(0.5), env(0.5), env(0.3))
+        out = analysis_with_bands(env(1.0), env(0.5), env(0.5), env(0.3))
 
         plan = SmartCrossFadePlanner(LOGGER).plan(out, inc, 45.0)
 
@@ -441,9 +454,7 @@ def _with_vocal_activity(
 ) -> AudioAnalysisData:
     """Attach a valid vocal_activity list, active only inside ``active_windows``."""
     assert analysis.duration is not None
-    analysis.extra_data = {
-        "vocal_activity": _vocal_probabilities(analysis.duration, active_windows)
-    }
+    analysis.vocal_activity = _vocal_probabilities(analysis.duration, active_windows)
     return analysis
 
 
@@ -529,7 +540,9 @@ class TestFallbackCrossfade:
         assert plan.eq_plan.mid_out.steps[-1][1] == pytest.approx(-8.0)
         assert plan.eq_plan.mid_in is None
 
-    def test_sub_limit_collision_ships_the_fallback_without_the_duck(self) -> None:
+    def test_sub_limit_collision_ships_the_fallback_without_the_duck(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """
         A fallback whose own window stays under the candidate limit skips the duck.
 
@@ -539,6 +552,8 @@ class TestFallbackCrossfade:
         """
         out = _with_vocal_activity(_analysis(120.0, duration=240.0), [(200.0, 239.9)])
         inc = _with_vocal_activity(_analysis(150.0, duration=240.0), [(0.0, 1.0)])
+        # an 8s filter out rides the same early phrase and would win the rescue pass
+        disable_dressed_transitions(monkeypatch)
 
         plan = SmartCrossFadePlanner(LOGGER).plan(out, inc, 45.0)
 
@@ -546,6 +561,117 @@ class TestFallbackCrossfade:
         assert plan.metrics.weighted_collision_seconds < WEIGHTED_COLLISION_LIMIT
         assert plan.eq_plan.mid_out is None
         assert plan.eq_plan.mid_in is None
+
+
+class TestPlanSummaryLog:
+    """Every plan logs one DEBUG line naming what shipped and why."""
+
+    def test_blend_names_its_generator_and_bars(self, caplog: pytest.LogCaptureFixture) -> None:
+        """A full blend logs tier, strategy, source, bars, overlap and the tempo gap."""
+        # A minor and C major are relative major/minor: the same Camelot slot
+        line = _summary_line(
+            caplog, _analysis(120.0, key="A", mode="minor"), _analysis(120.0, key="C", mode="major")
+        )
+
+        assert line == (
+            "planned transition: style=blend tier=full_blend strategy=energy_aligned "
+            "source=energy-ladder bars=8 overlap=16.00s bpm=120.0->120.0 (+0.0%) stretch=off"
+        )
+
+    def test_a_ramped_blend_logs_its_stretch(self, caplog: pytest.LogCaptureFixture) -> None:
+        """A blend that ships its tempo ramp logs it."""
+        line = _summary_line(caplog, _analysis(120.0), _analysis(122.0))
+
+        assert line.startswith("planned transition: style=blend ")
+        assert line.endswith(" bpm=120.0->122.0 (+1.7%) stretch=on")
+
+    def test_quick_fade_names_its_trigger_and_signed_tempo_gap(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A tempo-gap quick fade logs the tempo trigger and a negative gap for a slower B."""
+        line = _summary_line(caplog, _analysis(150.0), _analysis(120.0))
+
+        assert line.startswith("planned transition: style=cut tier=quick_fade trigger=tempo ")
+        assert line.endswith(" bpm=150.0->120.0 (-20.0%)")
+
+    def test_cross_meter_quick_fade_names_the_meter_trigger(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A cross-meter quick fade logs the meter trigger."""
+        inc = _analysis(120.0)
+        inc.beats_per_bar = 3
+
+        line = _summary_line(caplog, _analysis(120.0), inc)
+
+        assert line.startswith("planned transition: style=cut tier=quick_fade trigger=meter ")
+
+    def test_re_anchored_quick_fade_names_the_beat_grid(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A blend context whose shipped candidate re-anchored into a quick fade logs the grid."""
+        out = _analysis(120.0, key="A", mode="minor")
+        inc = _analysis(120.0, key="C", mode="major")
+        assert build_transition_context(out, inc, 45.0, LOGGER).tier is TransitionTier.FULL_BLEND
+        # every candidate's re-anchored tail reads as unblendable
+        monkeypatch.setattr(
+            candidates, "choose_tier", lambda *_args: (False, TransitionTier.QUICK_FADE)
+        )
+
+        line = _summary_line(caplog, out, inc)
+
+        assert line.startswith("planned transition: style=cut tier=quick_fade trigger=beat_grid ")
+
+    def test_rescue_pass_winner_is_marked(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A candidate shipped by the rescue pass is marked as such."""
+        select = CandidateSelector.select
+        calls = itertools.count()
+
+        def reject_main_pass(
+            selector: CandidateSelector, built: Sequence[Candidate], ctx: TransitionContext
+        ) -> ScoredCandidate | None:
+            return None if next(calls) == 0 else select(selector, built, ctx)
+
+        monkeypatch.setattr(CandidateSelector, "select", reject_main_pass)
+
+        line = _summary_line(caplog, _analysis(120.0), _analysis(150.0))
+
+        assert " source=trim-closing-anchor (rescue pass) bars=1 " in line
+
+    def test_fallback_logs_its_source_without_bars(self, caplog: pytest.LogCaptureFixture) -> None:
+        """The plain fallback crossfade logs its own source name and no bar count."""
+        out = _with_vocal_activity(_analysis(120.0, duration=240.0), [(200.0, 239.9)])
+        inc = _with_vocal_activity(_analysis(120.0, duration=240.0), [(1.0, 1.9), (10.0, 12.1)])
+
+        line = _summary_line(caplog, out, inc)
+
+        assert " strategy=fallback_crossfade source=fallback-crossfade overlap=" in line
+
+    def test_handoff_logs_its_source_without_bars(self, caplog: pytest.LogCaptureFixture) -> None:
+        """The emergency handoff logs its own source name and no bar count."""
+        out = _with_vocal_activity(_analysis(120.0, duration=240.0), [(225.0, 239.9)])
+        inc = _with_vocal_activity(_analysis(120.0, duration=240.0), [(0.0, 20.0)])
+
+        line = _summary_line(caplog, out, inc)
+
+        assert " strategy=short_vocal_handoff source=emergency-handoff overlap=" in line
+
+
+def _summary_line(
+    caplog: pytest.LogCaptureFixture, fade_out: AudioAnalysisData, fade_in: AudioAnalysisData
+) -> str:
+    """Plan one pair and return its single DEBUG summary line."""
+    with caplog.at_level(logging.DEBUG, logger=LOGGER.name):
+        _plan(fade_out, fade_in)
+    records = [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith("planned transition: ")
+    ]
+    assert len(records) == 1
+    assert records[0].levelno == logging.DEBUG
+    return records[0].getMessage()
 
 
 def _bands_pair(f_low_out: float, f_low_in: float) -> tuple[AudioAnalysisData, AudioAnalysisData]:
@@ -562,8 +688,8 @@ def _bands_pair(f_low_out: float, f_low_in: float) -> tuple[AudioAnalysisData, A
         rest = ((1.0 - f_low) / (3.0 * f_low)) ** 0.5 * low
         return low, rest, rest, rest
 
-    out = _analysis_with_bands(*_levels(f_low_out), duration=240.0)
-    inc = _analysis_with_bands(*_levels(f_low_in), duration=240.0)
+    out = analysis_with_bands(*_levels(f_low_out), duration=240.0)
+    inc = analysis_with_bands(*_levels(f_low_in), duration=240.0)
     return out, inc
 
 
@@ -582,8 +708,8 @@ def _mid_pair(f_mid_out: float, f_mid_in: float) -> tuple[AudioAnalysisData, Aud
         rest = (((1.0 - 0.05 - f_mid) / 2.0) / f_mid) ** 0.5 * mid
         return low, rest, mid, rest
 
-    out = _analysis_with_bands(*_levels(f_mid_out), duration=240.0)
-    inc = _analysis_with_bands(*_levels(f_mid_in), duration=240.0)
+    out = analysis_with_bands(*_levels(f_mid_out), duration=240.0)
+    inc = analysis_with_bands(*_levels(f_mid_in), duration=240.0)
     return out, inc
 
 
@@ -595,8 +721,8 @@ def _rich_pair() -> tuple[AudioAnalysisData, AudioAnalysisData]:
     exempts (the intentional handover gesture), so its schedules are never
     remediated.
     """
-    out = _analysis_with_bands(1.0, 0.3, 1.0, 0.3, duration=240.0)
-    inc = _analysis_with_bands(1.0, 0.3, 1.0, 0.3, duration=240.0)
+    out = analysis_with_bands(1.0, 0.3, 1.0, 0.3, duration=240.0)
+    inc = analysis_with_bands(1.0, 0.3, 1.0, 0.3, duration=240.0)
     return out, inc
 
 
@@ -734,8 +860,8 @@ def _high_pair(f_high_out: float, f_high_in: float) -> tuple[AudioAnalysisData, 
         rest = ((1.0 - f_high) / (3.0 * f_high)) ** 0.5 * high
         return rest, rest, rest, high
 
-    out = _analysis_with_bands(*_levels(f_high_out), duration=240.0)
-    inc = _analysis_with_bands(*_levels(f_high_in), duration=240.0)
+    out = analysis_with_bands(*_levels(f_high_out), duration=240.0)
+    inc = analysis_with_bands(*_levels(f_high_in), duration=240.0)
     return out, inc
 
 
@@ -744,7 +870,7 @@ def _dark_own_side_pair() -> tuple[AudioAnalysisData, AudioAnalysisData]:
     duration = 240.0
     t = np.linspace(0, duration, 1800)
     high_out_env = np.where(t < 220.0, 1.0, 0.05).astype(np.float32)
-    out = _analysis_with_bands(0.577, 0.577, 0.577, high_out_env, duration=duration)
+    out = analysis_with_bands(0.577, 0.577, 0.577, high_out_env, duration=duration)
     _, inc = _high_pair(0.5, 0.5)
     return out, inc
 
@@ -767,7 +893,7 @@ def _wash_pair(*, level_gap: bool = False) -> tuple[AudioAnalysisData, AudioAnal
     t = np.linspace(0, duration, 1800)
     low_mid = np.where(t >= 150.0, 3.0, 0.577).astype(np.float32)
     mid = np.where(t >= 150.0, 3.0, 0.577).astype(np.float32)
-    inc = _analysis_with_bands(0.577, low_mid, mid, 1.0, duration=duration)
+    inc = analysis_with_bands(0.577, low_mid, mid, 1.0, duration=duration)
     return out, inc
 
 
@@ -975,8 +1101,8 @@ def _wash_mid_stack_pair() -> tuple[AudioAnalysisData, AudioAnalysisData]:
     >3dB combined dip outside the notch, recoverable by shrinking the mid.
     """
     amps = (0.065**0.5, 0.065**0.5, 0.42**0.5, 0.45**0.5)
-    out = _analysis_with_bands(*amps, duration=240.0)
-    inc = _analysis_with_bands(*amps, duration=240.0)
+    out = analysis_with_bands(*amps, duration=240.0)
+    inc = analysis_with_bands(*amps, duration=240.0)
     t = np.linspace(0, 240.0, 1800)
     inc.rms_energy = np.where(t < 14.0, 0.05, 0.5).astype(np.float32).tolist()
     return out, inc
@@ -992,8 +1118,8 @@ def _wash_low_stack_pair() -> tuple[AudioAnalysisData, AudioAnalysisData]:
     F_low 0.15 sits in the reciprocal gate's corridor (partial-depth kill).
     """
     amps = (0.15**0.5, 0.05**0.5, 0.25**0.5, 0.55**0.5)
-    out = _analysis_with_bands(*amps, duration=240.0)
-    inc = _analysis_with_bands(*amps, duration=240.0)
+    out = analysis_with_bands(*amps, duration=240.0)
+    inc = analysis_with_bands(*amps, duration=240.0)
     t = np.linspace(0, 240.0, 1800)
     inc.rms_energy = np.where(t < 14.0, 0.05, 0.5).astype(np.float32).tolist()
     return out, inc
@@ -1008,8 +1134,8 @@ def _wash_no_low_stack_pair() -> tuple[AudioAnalysisData, AudioAnalysisData]:
     "step 2 must not fabricate an in-overlap notch exemption" regression.
     """
     amps = (0.05**0.5, 0.05**0.5, 0.25**0.5, 0.55**0.5)
-    out = _analysis_with_bands(*amps, duration=240.0)
-    inc = _analysis_with_bands(*amps, duration=240.0)
+    out = analysis_with_bands(*amps, duration=240.0)
+    inc = analysis_with_bands(*amps, duration=240.0)
     t = np.linspace(0, 240.0, 1800)
     inc.rms_energy = np.where(t < 14.0, 0.05, 0.5).astype(np.float32).tolist()
     return out, inc

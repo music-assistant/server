@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -100,6 +101,7 @@ class _FakePlexAlbum:
         self.parentTitle = "Author 1"
         self.grandparentTitle = None
         self.summary = ""
+        self.genres: list[Any] | None = None
         self._data = _FakePlexData({"title": title, "key": key})
 
     def getWebURL(self, baseurl: str) -> str:  # noqa: N802
@@ -270,6 +272,26 @@ async def test_spoken_item_ignores_out_of_range_year(library_type: str, parse_me
     assert parsed.metadata.release_date is None
 
 
+async def test_podcast_keeps_its_plex_genres() -> None:
+    """A podcast with Plex genres keeps them instead of the Spoken Word fallback."""
+    provider = _make_provider(LIBRARY_TYPE_PODCASTS)
+    plex_album = _FakePlexAlbum()
+    plex_album.genres = [SimpleNamespace(tag="News"), SimpleNamespace(tag="Comedy")]
+
+    parsed = await provider._parse_podcast(plex_album)
+
+    assert parsed.metadata.genres == {"News", "Comedy"}
+
+
+async def test_podcast_without_genres_gets_spoken_word() -> None:
+    """A podcast with no Plex genres falls back to the Spoken Word genre."""
+    provider = _make_provider(LIBRARY_TYPE_PODCASTS)
+
+    parsed = await provider._parse_podcast(_FakePlexAlbum())
+
+    assert parsed.metadata.genres == {"Spoken Word"}
+
+
 async def test_album_tracks_skips_unparsable_track() -> None:
     """An unusable track no longer costs the whole tracklist of an album."""
     provider = _make_provider()
@@ -294,8 +316,8 @@ async def test_playlist_tracks_skips_unparsable_track() -> None:
     """
     An unusable track no longer makes the whole playlist unplayable.
 
-    The remaining tracks keep consecutive positions, so the skip does not leave a hole in
-    the queue built from this playlist.
+    The remaining tracks keep their position in the Plex playlist, which is the position a
+    playlist edit acts on.
     """
     provider = _make_provider()
     tracks = [_FakePlexTrack(key="/1"), _FakePlexTrack(key="/2"), _FakePlexTrack(key="/3")]
@@ -319,7 +341,7 @@ async def test_playlist_tracks_skips_unparsable_track() -> None:
     result = await get_playlist_tracks(provider, "/playlists/1")
 
     assert [track.item_id for track in result] == ["/2", "/3"]
-    assert [track.position for track in result] == [1, 2]
+    assert [track.position for track in result] == [2, 3]
 
 
 async def test_skipped_track_is_reported_with_its_item_id() -> None:

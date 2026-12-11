@@ -6,18 +6,22 @@ import asyncio
 import logging
 import time
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
-from music_assistant_models.enums import MediaType, ProviderFeature, ProviderType
+from music_assistant_models.auth import User, UserRole
+from music_assistant_models.config_entries import ProviderAccess
+from music_assistant_models.enums import MediaType, ProviderFeature, ProviderSharing, ProviderType
 from music_assistant_models.errors import (
     MusicAssistantError,
+    RateLimited,
     ResourceTemporarilyUnavailable,
 )
 from music_assistant_models.media_items import (
     Artist,
     Genre,
     ProviderMapping,
+    Radio,
     SearchResults,
     Track,
 )
@@ -27,10 +31,18 @@ from music_assistant.controllers.music.constants import (
     SEARCH_CACHE_EXPIRATION_LOCAL_PROVIDER,
     SEARCH_CACHE_EXPIRATION_STREAMING_PROVIDER,
 )
+from music_assistant.helpers.throttle_retry import _give_up
 from music_assistant.models.music_provider import MusicProvider
+from tests.common import set_music_source_access
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+# a rate limit as a provider raises it, and as the retry helper gives up on a long one
+_RATE_LIMIT_ERRORS = [
+    pytest.param(RateLimited("Rate limited", backoff_time=90), id="rate-limited"),
+    pytest.param(_give_up(RateLimited("Rate limited", backoff_time=90), 90), id="given-up"),
+]
 
 
 def _make_track(item_id: str, provider: str, name: str) -> Track:
@@ -72,6 +84,7 @@ def _make_search_provider(instance_id: str, domain: str | None = None) -> Mock:
     prov.domain = domain or instance_id
     prov.name = instance_id
     prov.available = True
+    prov.type = ProviderType.MUSIC
     prov.supported_features = {ProviderFeature.SEARCH}
     prov.is_streaming_provider = True
     prov.search = AsyncMock(return_value=SearchResults())
@@ -81,6 +94,7 @@ def _make_search_provider(instance_id: str, domain: str | None = None) -> Mock:
 def _make_controller(providers: list[Mock]) -> MusicController:
     """Return a music controller wired to the given mocked providers."""
     mass = Mock()
+    mass.providers = providers
     mass.cache.get = AsyncMock(return_value=None)
     mass.cache.set = AsyncMock(return_value=None)
     mass.get_providers_supporting_feature.return_value = []
@@ -116,9 +130,6 @@ def _make_controller(providers: list[Mock]) -> MusicController:
     controller.mass = mass
     controller.domain = "music"
     controller.logger = logging.getLogger(__name__)
-    controller.get_unique_providers = Mock(  # type: ignore[method-assign]
-        return_value=[p.instance_id for p in providers]
-    )
     controller.search_library = AsyncMock(return_value=SearchResults())  # type: ignore[method-assign]
     return controller
 
@@ -159,6 +170,7 @@ async def test_search_provider_uses_centralized_provider_search() -> None:
         [MediaType.TRACK],
         limit=5,
         strict_provider_instance=True,
+        raise_rate_limited=True,
     )
 
 
@@ -185,6 +197,7 @@ async def test_search_provider_resolves_domain_within_explicit_scope() -> None:
         [MediaType.TRACK],
         limit=5,
         strict_provider_instance=True,
+        raise_rate_limited=True,
     )
 
 
@@ -264,6 +277,7 @@ async def test_search_provider_unscoped_domain_skips_unavailable_sibling() -> No
         [MediaType.TRACK],
         limit=10,
         strict_provider_instance=True,
+        raise_rate_limited=True,
     )
 
 
@@ -315,14 +329,47 @@ async def test_search_provider_returns_none_on_provider_error() -> None:
         assert result is None
 
 
-async def test_global_search_returns_partial_results_when_provider_fails() -> None:
-    """One failing provider must not break the entire global search."""
+@pytest.mark.parametrize("error", _RATE_LIMIT_ERRORS)
+async def test_search_provider_raises_a_rate_limit_only_when_asked(
+    error: Exception, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A rate limit is no result for a plain search, and raised for a caller that asks."""
+    prov = _make_search_provider("prov_a")
+    prov.search.side_effect = error
+    controller = _make_controller([prov])
+
+    assert await controller._search_provider("query", "prov_a", [MediaType.TRACK]) is None
+    with pytest.raises(type(error)) as raised:
+        await controller._search_provider(
+            "query", "prov_a", [MediaType.TRACK], raise_rate_limited=True
+        )
+    assert raised.value is error
+    # the lookup used for matching raises it rather than "failed or timed out"
+    with pytest.raises(type(error)) as raised:
+        await controller.search_provider(
+            "query", "prov_a", [MediaType.TRACK], allowed_provider_instances={"prov_a"}
+        )
+    assert raised.value is error
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+    # the caller reports the rate limit, so the search task does not log it again
+    create_task = cast("Mock", controller.mass.create_task)
+    assert create_task.call_args.kwargs["log_exceptions"] is False
+
+
+@pytest.mark.parametrize(
+    "error",
+    [pytest.param(MusicAssistantError("provider down"), id="error"), *_RATE_LIMIT_ERRORS],
+)
+async def test_global_search_returns_partial_results_when_provider_fails(
+    error: Exception, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One failing or rate limited provider must not break the entire global search."""
     prov_ok = _make_search_provider("prov_ok")
     prov_ok.search.return_value = SearchResults(
         tracks=[_make_track("track1", "prov_ok", "My Song")]
     )
     prov_bad = _make_search_provider("prov_bad")
-    prov_bad.search.side_effect = MusicAssistantError("provider down")
+    prov_bad.search.side_effect = error
     controller = _make_controller([prov_ok, prov_bad])
 
     result = await controller.search("My Song", media_types=[MediaType.TRACK], limit=5)
@@ -331,6 +378,7 @@ async def test_global_search_returns_partial_results_when_provider_fails() -> No
     prov_bad.search.assert_awaited_once()
     # an incomplete result may not be cached so the failed provider is retried
     assert not _cache_writes(controller, "music")
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
 
 
 async def test_global_search_soft_timeout_returns_partial_and_caches_late(
@@ -367,6 +415,34 @@ async def test_global_search_soft_timeout_returns_partial_and_caches_late(
     late_writes = _cache_writes(controller, "prov_slow")
     assert len(late_writes) == 1
     assert late_writes[0].kwargs["data"] == slow_results.to_dict()
+
+
+async def test_search_provider_waits_for_slow_provider_beyond_soft_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A single-provider lookup waits for a slow (throttled) provider instead of failing."""
+    monkeypatch.setattr(
+        "music_assistant.controllers.music.controller.SEARCH_PROVIDER_SOFT_TIMEOUT", 0.05
+    )
+    provider = _make_search_provider("prov_slow")
+    expected = SearchResults(tracks=[_make_track("track1", "prov_slow", "My Song")])
+
+    async def _slow_search(*_args: Any, **_kwargs: Any) -> SearchResults:
+        await asyncio.sleep(0.2)
+        return expected
+
+    provider.search.side_effect = _slow_search
+    controller = _make_controller([provider])
+
+    result = await controller.search_provider(
+        "My Song",
+        provider.instance_id,
+        [MediaType.TRACK],
+        allowed_provider_instances={provider.instance_id},
+    )
+
+    assert [track.item_id for track in result.tracks] == ["track1"]
+    provider.search.assert_awaited_once()
 
 
 async def test_global_search_hard_timeout_aborts_provider_search(
@@ -451,10 +527,12 @@ async def test_search_provider_without_streaming_attribute_gets_local_expiration
     """Providers lacking is_streaming_provider (e.g. plugins) get the short cache expiration."""
     prov = _make_search_provider("prov_plugin")
     del prov.is_streaming_provider
+    prov.type = ProviderType.PLUGIN
     prov.search.return_value = SearchResults(
         tracks=[_make_track("track1", "prov_plugin", "My Song")]
     )
     controller = _make_controller([prov])
+    cast("Mock", controller.mass.get_providers_supporting_feature).return_value = [prov]
 
     result = await controller.search("My Song", media_types=[MediaType.TRACK], limit=5)
 
@@ -525,6 +603,80 @@ async def test_search_dedup_filters_provider_items_already_in_library() -> None:
     result = await controller.search("My Song", media_types=[MediaType.TRACK], limit=5)
 
     assert [track.item_id for track in result.tracks] == ["lib1", "track2"]
+
+
+async def test_search_dedup_filters_provider_radio_already_in_library() -> None:
+    """Provider radio stations that map to a library radio station are filtered."""
+    library_radio = Radio(
+        item_id="lib1",
+        provider="library",
+        name="My Station",
+        provider_mappings={
+            ProviderMapping(
+                item_id="radio1",
+                provider_domain="prov_a",
+                provider_instance="prov_a",
+            )
+        },
+    )
+    prov = _make_search_provider("prov_a")
+    prov.search.return_value = SearchResults(
+        radio=[
+            Radio(
+                item_id=item_id,
+                provider="prov_a",
+                name=name,
+                provider_mappings={
+                    ProviderMapping(
+                        item_id=item_id, provider_domain="prov_a", provider_instance="prov_a"
+                    )
+                },
+            )
+            for item_id, name in (("radio1", "My Station"), ("radio2", "My Station 2"))
+        ]
+    )
+    controller = _make_controller([prov])
+    controller.search_library = AsyncMock(  # type: ignore[method-assign]
+        return_value=SearchResults(radio=[library_radio])
+    )
+
+    result = await controller.search(
+        "My Station", media_types=[MediaType.RADIO], limit=5, providers=["library", "prov_a"]
+    )
+
+    assert [radio.item_id for radio in result.radio] == ["lib1", "radio2"]
+
+
+async def test_search_keeps_provider_items_in_library_when_library_excluded() -> None:
+    """Without the library in the selection, provider items that are in the library are kept."""
+    prov = _make_search_provider("prov_a")
+    prov.search.return_value = SearchResults(tracks=[_make_track("track1", "prov_a", "My Song")])
+    controller = _make_controller([prov])
+    controller.search_library = AsyncMock(  # type: ignore[method-assign]
+        return_value=SearchResults(
+            tracks=[
+                Track(
+                    item_id="lib1",
+                    provider="library",
+                    name="My Song",
+                    provider_mappings={
+                        ProviderMapping(
+                            item_id="track1",
+                            provider_domain="prov_a",
+                            provider_instance="prov_a",
+                        )
+                    },
+                )
+            ]
+        )
+    )
+
+    result = await controller.search(
+        "My Song", media_types=[MediaType.TRACK], limit=5, providers=["prov_a"]
+    )
+
+    assert [track.item_id for track in result.tracks] == ["track1"]
+    controller.search_library.assert_not_awaited()
 
 
 async def test_search_includes_genre_results_from_library() -> None:
@@ -617,7 +769,151 @@ async def test_search_exact_match_shortcut_skipped_for_explicit_providers() -> N
     )
 
     await controller.search(
-        "Nirvana", media_types=[MediaType.ARTIST], limit=5, providers=["prov_a"]
+        "Nirvana", media_types=[MediaType.ARTIST], limit=5, providers=["library", "prov_a"]
     )
 
     prov.search.assert_awaited_once()
+
+
+async def test_search_station_share_url_returns_radio() -> None:
+    """A pasted Apple Music station share link returns the station as a radio result."""
+    controller = _make_controller([])
+    station = Radio(
+        item_id="ra.123",
+        provider="apple_music",
+        name="Chill",
+        is_dynamic=True,
+        provider_mappings={
+            ProviderMapping(
+                item_id="ra.123", provider_domain="apple_music", provider_instance="apple_music"
+            )
+        },
+    )
+    controller.get_item = AsyncMock(return_value=station)  # type: ignore[method-assign]
+
+    result = await controller._search_shareable_url(
+        "https://music.apple.com/us/station/chill/ra.123"
+    )
+
+    assert result is not None
+    assert result.radio == [station]
+    controller.get_item.assert_awaited_once_with(
+        media_type=MediaType.RADIO,
+        item_id="ra.123",
+        provider_instance_id_or_domain="apple_music",
+    )
+
+
+@patch("music_assistant.controllers.music.controller.get_current_user")
+async def test_plugin_search_leaves_out_tracks_on_hidden_sources(mock_get_user: Mock) -> None:
+    """A plugin's search results on a source the user may not see are left out, cached or not."""
+    plugin = _make_search_provider("plugin_a")
+    plugin.type = ProviderType.PLUGIN
+    results = SearchResults(
+        tracks=[_make_track("t1", "open_1", "My Song"), _make_track("t2", "hidden_1", "My Song")]
+    )
+    plugin.search.return_value = results
+    sources = [
+        Mock(
+            instance_id=source,
+            type=ProviderType.MUSIC,
+            is_streaming_provider=False,
+            available=True,
+            supported_features=set(),
+            domain=source,
+        )
+        for source in ("open_1", "hidden_1")
+    ]
+    controller = _make_controller([plugin, *sources])
+    cast("Mock", controller.mass.get_providers_supporting_feature).return_value = [plugin]
+    set_music_source_access(
+        controller.mass,
+        {
+            "open_1": None,
+            "hidden_1": ProviderAccess(owner="user-b", sharing=ProviderSharing.PRIVATE),
+        },
+    )
+    mock_get_user.return_value = User(user_id="user-a", username="user-a", role=UserRole.USER)
+
+    fresh = await controller.search("My Song", media_types=[MediaType.TRACK], limit=5)
+    assert [track.item_id for track in fresh.tracks] == ["t1"]
+
+    # the per-provider cache is shared by all users and holds the full result
+    cast("AsyncMock", controller.mass.cache.get).side_effect = lambda *_a, provider, **_k: (
+        results if provider == "plugin_a" else None
+    )
+    cached = await controller.search("My Song", media_types=[MediaType.TRACK], limit=5)
+    assert [track.item_id for track in cached.tracks] == ["t1"]
+    plugin.search.assert_awaited_once()
+
+
+@patch("music_assistant.controllers.music.controller.parse_uri", new_callable=AsyncMock)
+async def test_search_shareable_url_resolves_once_across_scoped_searches(
+    mock_parse: AsyncMock,
+) -> None:
+    """A pasted URL resolves only on the scoped search that targets its service."""
+    mock_parse.return_value = (MediaType.TRACK, "spotify", "t1")
+    spotify = _make_search_provider("spotify--abc", domain="spotify")
+    prov_a = _make_search_provider("prov_a")
+    controller = _make_controller([spotify, prov_a])
+    track = _make_track("t1", "spotify--abc", "My Song")
+    controller.get_item = AsyncMock(return_value=track)  # type: ignore[method-assign]
+    url = "https://open.spotify.com/track/t1"
+
+    # one search per target, like the frontend's progressive search
+    results = {
+        target: await controller.search(url, media_types=[MediaType.TRACK], providers=[target])
+        for target in ("library", "prov_a", "spotify")
+    }
+
+    assert results["spotify"].tracks == [track]
+    assert results["library"] == SearchResults()
+    assert results["prov_a"] == SearchResults()
+    controller.get_item.assert_awaited_once_with(
+        media_type=MediaType.TRACK,
+        item_id="t1",
+        provider_instance_id_or_domain="spotify--abc",
+    )
+    spotify.search.assert_not_awaited()
+    prov_a.search.assert_not_awaited()
+
+    # an unscoped search resolves the URL as well
+    result = await controller.search(url, media_types=[MediaType.TRACK])
+    assert result.tracks == [track]
+
+
+@patch("music_assistant.controllers.music.controller.parse_uri", new_callable=AsyncMock)
+async def test_search_shareable_url_skipped_when_media_type_excluded(
+    mock_parse: AsyncMock,
+) -> None:
+    """A URL resolving to a type not in media_types returns empty without a lookup."""
+    mock_parse.return_value = (MediaType.PLAYLIST, "spotify", "pl1")
+    controller = _make_controller([])
+    controller.get_item = AsyncMock()  # type: ignore[method-assign]
+
+    result = await controller._search_shareable_url(
+        "https://open.spotify.com/playlist/pl1", media_types=[MediaType.TRACK]
+    )
+
+    assert result == SearchResults()
+    controller.get_item.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "requested",
+    [
+        ["service--second"],
+        ["service--first", "service--second"],
+    ],
+)
+async def test_search_keeps_requested_account_instances(requested: list[str]) -> None:
+    """Search every explicitly requested account, even if it shares a service."""
+    first = _make_search_provider("service--first", domain="service")
+    second = _make_search_provider("service--second", domain="service")
+    controller = _make_controller([first, second])
+
+    await controller.search("My Song", media_types=[MediaType.TRACK], providers=requested)
+
+    assert {
+        p.instance_id for p in (first, second) if cast("AsyncMock", p.search).await_count
+    } == set(requested)

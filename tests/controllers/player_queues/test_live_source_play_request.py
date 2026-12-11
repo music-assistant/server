@@ -3,8 +3,7 @@ Tests for what a play request naming a live audio source does to the queue.
 
 A live source is not queue content: it plays on the player while the queue keeps
 its own items, so selecting it is the real operation and a play request naming one
-is forwarded there. Replaces the queue-release tests, which covered a source
-leaving a queue it can no longer be in.
+is forwarded there.
 """
 
 from typing import Any
@@ -57,6 +56,7 @@ def _controller(*items: QueueItem) -> Any:
     """Build a bare controller holding a queue with the given items."""
     ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
     ctrl.mass = MagicMock()
+    ctrl.mass.players.get_player.return_value.offline_by_power_control = False
     ctrl.logger = MagicMock()
     ctrl.mass.players.select_source = AsyncMock()
     queue = PlayerQueue(
@@ -100,8 +100,8 @@ async def test_a_source_media_item_is_selected_too() -> None:
     ctrl._handle_play_media.assert_not_awaited()
 
 
-async def test_ordinary_media_still_goes_to_the_queue() -> None:
-    """Anything that is not a live source is enqueued as before."""
+async def test_ordinary_media_goes_to_the_queue() -> None:
+    """Anything that is not a live source is enqueued."""
     ctrl = _controller()
 
     await ctrl.play_media(QUEUE_ID, _track(), QueueOption.PLAY)
@@ -141,7 +141,9 @@ async def test_two_sources_at_once_are_refused() -> None:
     """A player plays one source at a time, so two in a request is not a choice to make."""
     ctrl = _controller()
 
-    with pytest.raises(InvalidCommand, match="plays on its own"):
+    with pytest.raises(InvalidCommand, match="plays on its own") as error:
         await ctrl.play_media(QUEUE_ID, [_audio_source(), _audio_source()], QueueOption.PLAY)
 
+    assert error.value.translation_key == "live_input_plays_alone"
+    assert error.value.translation_owner == "core.player_queues"
     ctrl.mass.players.select_source.assert_not_awaited()

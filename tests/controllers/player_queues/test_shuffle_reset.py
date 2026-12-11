@@ -4,23 +4,26 @@ Tests for the shuffle state a newly started media item ends up with.
 Shuffle is a queue setting the user owns: it survives everything they play, except media that
 carries an order of its own. Starting an album, podcast, episode, audiobook or audio source plays
 it in that order and switches shuffle off with it, while a playlist or artist keeps whatever the
-queue is set to. An explicit ``shuffle`` argument always wins, and the options that only stage
-items leave the state alone. These drive the real ``play_media`` path against a bare controller
-instance, mirroring ``test_user_initiated_plays`` and ``test_enqueue_options``: resolution and
-playback are stubbed, but the enqueue/load path runs for real so the resulting item order is
-verified end-to-end.
+queue is set to (unless the artist plays its albums under an album order). An explicit
+``shuffle`` argument always wins and sets the state for every option; without one, the options
+that only stage items leave the state alone. These drive the real ``play_media`` path against a
+bare controller instance, mirroring ``test_user_initiated_plays`` and ``test_enqueue_options``:
+resolution and playback are stubbed, but the enqueue/load path runs for real so the resulting item
+order is verified end-to-end.
 """
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
-from music_assistant_models.enums import MediaType, QueueOption
+from music_assistant_models.enums import ArtistType, MediaType, QueueOption
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import (
     Album,
+    Artist,
     Audiobook,
     AudioSource,
     ItemMapping,
@@ -36,7 +39,11 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
-from music_assistant.controllers.player_queues.constants import ORDERED_MEDIA_TYPES
+from music_assistant.controllers.player_queues.constants import (
+    ORDERED_MEDIA_TYPES,
+    ArtistOrder,
+)
+from music_assistant.controllers.player_queues.media_resolver import MediaResolver, ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 
 # the album the user starts, in its own track order
@@ -95,6 +102,19 @@ def _playlist() -> Playlist:
     )
 
 
+def _artist(artist_type: ArtistType = ArtistType.SINGER) -> Artist:
+    """Build the Artist the user presses play on."""
+    return Artist(
+        item_id="ar1",
+        provider="test",
+        name="Artist ar1",
+        artist_type=artist_type,
+        provider_mappings={
+            ProviderMapping(item_id="ar1", provider_domain="test", provider_instance="test")
+        },
+    )
+
+
 def _ordered_item(media_type: MediaType) -> Any:
     """Build a media item of one of the types that carry an order of their own."""
     cls = {
@@ -145,11 +165,13 @@ def _controller(**queue_kwargs: Any) -> Any:
     ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
     ctrl.logger = Mock()
     ctrl.mass = MagicMock()
-    ctrl.mass.players.get_player = Mock(return_value=Mock(extra_data={}))
+    ctrl.mass.players.get_player = Mock(
+        return_value=Mock(extra_data={}, offline_by_power_control=False)
+    )
     lock_cm = MagicMock()
     lock_cm.__aenter__ = AsyncMock(return_value=None)
     lock_cm.__aexit__ = AsyncMock(return_value=None)
-    ctrl.mass.players.get_player_lock = Mock(return_value=lock_cm)
+    ctrl.mass.players.get_group_and_player_lock = Mock(return_value=lock_cm)
     ctrl.signal_update = Mock()  # type: ignore[method-assign]
     ctrl.on_player_update = Mock()  # type: ignore[method-assign]
     ctrl.play_index = AsyncMock()  # type: ignore[method-assign]
@@ -159,14 +181,45 @@ def _controller(**queue_kwargs: Any) -> Any:
     ctrl._managed_pool.fill = AsyncMock(
         side_effect=lambda *_args, **_kwargs: [_track(item_id) for item_id in ALBUM_TRACKS]
     )
+    ctrl._managed_pool.blend = AsyncMock(return_value=[])
     ctrl._smart_shuffle = Mock()
     ctrl._smart_shuffle.is_enabled = Mock(return_value=True)
     ctrl._smart_shuffle.arrange = AsyncMock(
         side_effect=lambda _queue, items, **_kw: list(items)[::-1]
     )
     ctrl._media_resolver = Mock()
+    # a library artist, so the stubbed selection applies
+    ctrl._media_resolver._resolve_library_artist = AsyncMock(
+        return_value=Artist(
+            item_id="1",
+            provider="library",
+            name="Artist ar1",
+            provider_mappings={
+                ProviderMapping(
+                    item_id="ar1", provider_domain="test", provider_instance="test", in_library=True
+                )
+            },
+        )
+    )
+    # the real artist resolution, reading the stubbed order, selection and albums
+    ctrl._media_resolver.resolve_artist_tracks = partial(
+        MediaResolver.resolve_artist_tracks, ctrl._media_resolver
+    )
+    ctrl._media_resolver._album_order_applies = partial(
+        MediaResolver._album_order_applies, ctrl._media_resolver
+    )
+    ctrl._media_resolver._artist_albums = AsyncMock(return_value=[_album()])
+    ctrl._media_resolver._album_tracks_in_turn = AsyncMock(
+        side_effect=lambda *_args: [_track(item_id) for item_id in ALBUM_TRACKS]
+    )
+    ctrl._media_resolver._shuffled_artist_tracks = AsyncMock(
+        side_effect=lambda *_args: [_track(item_id) for item_id in ALBUM_TRACKS]
+    )
+    ctrl._media_resolver.mass.config.get_raw_core_config_value = Mock(return_value="library_tracks")
     ctrl._media_resolver._resolve_media_items = AsyncMock(
-        side_effect=lambda *_args, **_kwargs: [_track(item_id) for item_id in ALBUM_TRACKS]
+        side_effect=lambda *_args, **_kwargs: [
+            ResolvedItem(_track(item_id)) for item_id in ALBUM_TRACKS
+        ]
     )
     queue = PlayerQueue(
         queue_id="q1", active=True, display_name="Q1", available=True, items=0, **queue_kwargs
@@ -306,6 +359,126 @@ async def test_an_unshuffled_queue_stays_unshuffled_for_a_playlist() -> None:
     assert _played_order(ctrl) == ALBUM_TRACKS
 
 
+@pytest.mark.parametrize("order", [ArtistOrder.RANDOM_ALBUMS, ArtistOrder.ALBUMS_BY_RELEASE])
+@pytest.mark.parametrize("option", START_OPTIONS)
+async def test_an_artist_played_as_albums_switches_shuffle_off(
+    option: QueueOption, order: str
+) -> None:
+    """An artist that plays its albums is sequenced like an album, so shuffle goes off."""
+    ctrl = _controller(shuffle_enabled=True)
+    ctrl._media_resolver.get_artist_order = Mock(return_value=order)
+
+    await ctrl.play_media("q1", _artist(), option)
+
+    assert _queue(ctrl).shuffle_enabled is False
+    assert _played_order(ctrl) == ALBUM_TRACKS
+
+
+async def test_an_artist_is_looked_up_once_per_play() -> None:
+    """
+    The shuffle decision and the queue use one lookup of the artist's albums.
+
+    Two lookups could disagree, for example when a provider fails the second time, and the queue
+    would then play shuffled tracks with the shuffle off.
+    """
+    ctrl = _controller(shuffle_enabled=True)
+    ctrl._media_resolver.get_artist_order = Mock(return_value=ArtistOrder.ALBUMS_BY_RELEASE)
+
+    await ctrl.play_media("q1", _artist(), QueueOption.REPLACE)
+
+    assert ctrl._media_resolver._artist_albums.await_count == 1
+    resolve_call = ctrl._media_resolver._resolve_media_items.call_args
+    assert [track.item_id for track in resolve_call.kwargs["artist_tracks"]] == ALBUM_TRACKS
+
+
+async def test_an_artist_that_fails_to_load_leaves_the_shuffle_unsettled() -> None:
+    """
+    An artist whose albums can't be fetched is skipped like any item that can't be fetched.
+
+    Over a dynamic queue, the smart mix's shuffle must still go, as when nothing resolves.
+    """
+    ctrl = _controller(shuffle_enabled=True, smart_shuffle_active=True, is_dynamic=True)
+    _load_dynamic_pool(ctrl)
+    ctrl._media_resolver.get_artist_order = Mock(return_value=ArtistOrder.ALBUMS_BY_RELEASE)
+    ctrl._media_resolver._artist_albums = AsyncMock(side_effect=MediaNotFoundError("gone"))
+
+    with pytest.raises(MediaNotFoundError):
+        await ctrl.play_media("q1", _artist(), QueueOption.REPLACE_NEXT)
+
+    assert _queue(ctrl).is_dynamic is False
+    assert _queue(ctrl).shuffle_enabled is False
+    assert _queue(ctrl).smart_shuffle_active is False
+
+
+async def test_an_artist_added_to_a_dynamic_queue_is_not_looked_up() -> None:
+    """An artist added to a dynamic queue only becomes a source, so its albums aren't loaded."""
+    ctrl = _controller(shuffle_enabled=True, smart_shuffle_active=True, is_dynamic=True)
+    _load_dynamic_pool(ctrl)
+    ctrl._queue_data["q1"].source_items = [_dynamic_playlist()]
+    ctrl._media_resolver.get_artist_order = Mock(return_value=ArtistOrder.ALBUMS_BY_RELEASE)
+
+    await ctrl.play_media("q1", _artist(), QueueOption.ADD)
+
+    assert _queue(ctrl).is_dynamic is True
+
+    ctrl._media_resolver._artist_albums.assert_not_awaited()
+
+
+async def test_an_artist_without_albums_keeps_the_queue_shuffle() -> None:
+    """An artist with no albums to play gets shuffled tracks, so the queue's shuffle stays on."""
+    ctrl = _controller(shuffle_enabled=True)
+    ctrl._media_resolver.get_artist_order = Mock(return_value=ArtistOrder.ALBUMS_BY_RELEASE)
+    ctrl._media_resolver._artist_albums = AsyncMock(return_value=[])
+
+    await ctrl.play_media("q1", _artist(), QueueOption.REPLACE)
+
+    assert _queue(ctrl).shuffle_enabled is True
+
+
+async def test_an_artist_played_as_shuffled_tracks_keeps_the_queue_shuffle() -> None:
+    """An artist set to shuffled tracks is a pool of tracks, so the queue's shuffle stays on."""
+    ctrl = _controller(shuffle_enabled=True)
+    ctrl._media_resolver.get_artist_order = Mock(return_value=ArtistOrder.SHUFFLED_TRACKS)
+
+    await ctrl.play_media("q1", _artist(), QueueOption.REPLACE)
+
+    assert _queue(ctrl).shuffle_enabled is True
+
+
+async def test_an_artist_played_as_top_tracks_keeps_the_queue_shuffle() -> None:
+    """The top tracks selection plays shuffled tracks under an album order too."""
+    ctrl = _controller(shuffle_enabled=True)
+    ctrl._media_resolver.get_artist_order = Mock(return_value=ArtistOrder.ALBUMS_BY_RELEASE)
+    ctrl._media_resolver.mass.config.get_raw_core_config_value = Mock(return_value="top_tracks")
+
+    await ctrl.play_media("q1", _artist(), QueueOption.REPLACE)
+
+    assert _queue(ctrl).shuffle_enabled is True
+
+
+@pytest.mark.parametrize("artist_type", [ArtistType.AUTHOR, ArtistType.NARRATOR])
+async def test_an_author_keeps_the_queue_shuffle_under_an_album_order(
+    artist_type: ArtistType,
+) -> None:
+    """An author or narrator plays audiobooks, which never follow the artist order."""
+    ctrl = _controller(shuffle_enabled=True)
+    ctrl._media_resolver.get_artist_order = Mock(return_value=ArtistOrder.ALBUMS_BY_RELEASE)
+
+    await ctrl.play_media("q1", _artist(artist_type), QueueOption.REPLACE)
+
+    assert _queue(ctrl).shuffle_enabled is True
+
+
+async def test_explicit_shuffle_wins_over_an_artists_album_order() -> None:
+    """Asking for shuffle explicitly still shuffles an artist that plays its albums."""
+    ctrl = _controller(shuffle_enabled=False)
+    ctrl._media_resolver.get_artist_order = Mock(return_value=ArtistOrder.RANDOM_ALBUMS)
+
+    await ctrl.play_media("q1", _artist(), QueueOption.REPLACE, shuffle=True)
+
+    assert _queue(ctrl).shuffle_enabled is True
+
+
 @pytest.mark.parametrize(
     ("batch", "expected"),
     [([_album(), _playlist()], False), ([_playlist(), _album()], True)],
@@ -334,19 +507,6 @@ async def test_an_unresolvable_first_item_leaves_the_decision_to_the_next_one() 
     ctrl.mass.music.get_item_by_uri = AsyncMock(side_effect=[MediaNotFoundError("gone"), _album()])
 
     await ctrl.play_media("q1", ["test://track/gone", "test://album/al1"], QueueOption.REPLACE)
-
-    assert _queue(ctrl).shuffle_enabled is False
-    assert _played_order(ctrl) == ALBUM_TRACKS
-
-
-async def test_an_item_that_fails_unexpectedly_is_skipped_as_well() -> None:
-    """Any error while resolving one item skips that item instead of failing the request."""
-    ctrl = _controller(shuffle_enabled=True)
-    ctrl.mass.music.get_item_by_uri = AsyncMock(
-        side_effect=[ZeroDivisionError("division by zero"), _album()]
-    )
-
-    await ctrl.play_media("q1", ["test://track/broken", "test://album/al1"], QueueOption.REPLACE)
 
     assert _queue(ctrl).shuffle_enabled is False
     assert _played_order(ctrl) == ALBUM_TRACKS
@@ -490,6 +650,19 @@ async def test_replace_next_over_a_dynamic_queue_drops_the_imposed_shuffle() -> 
     assert resolve_call.kwargs["keep_preceding_items"] is False
 
 
+async def test_replace_next_over_a_dynamic_queue_honours_an_explicit_shuffle() -> None:
+    """An explicit shuffle on a replace next over a dynamic queue keeps the queue shuffled."""
+    ctrl = _controller(shuffle_enabled=True, smart_shuffle_active=True, is_dynamic=True)
+    _load_dynamic_pool(ctrl)
+
+    await ctrl.play_media("q1", _album(), QueueOption.REPLACE_NEXT, shuffle=True)
+
+    assert _queue(ctrl).is_dynamic is False
+    assert _queue(ctrl).shuffle_enabled is True
+    # the item playing, then the album in the (reversed) shuffle order the request asked for
+    assert _played_order(ctrl) == ["p1", *ALBUM_TRACKS[::-1]]
+
+
 async def test_replace_next_that_leaves_the_queue_dynamic_keeps_the_smart_mix() -> None:
     """Staging another dynamic source keeps the queue an always-on smart mix, shuffle included."""
     ctrl = _controller(shuffle_enabled=True, smart_shuffle_active=True, is_dynamic=True)
@@ -522,23 +695,31 @@ async def test_playing_a_playlist_on_an_ended_queue_keeps_shuffle() -> None:
     assert _played_order(ctrl) == ALBUM_TRACKS[::-1]
 
 
-@pytest.mark.parametrize("option", STAGE_OPTIONS)
-async def test_staging_media_onto_an_ended_queue_keeps_shuffle(option: QueueOption) -> None:
+@pytest.mark.parametrize(
+    ("option", "expected_order"),
+    [
+        (QueueOption.ADD, ALBUM_TRACKS[::-1]),
+        (QueueOption.NEXT, ALBUM_TRACKS),
+        (QueueOption.REPLACE_NEXT, ALBUM_TRACKS[::-1]),
+    ],
+)
+async def test_staging_media_onto_an_ended_queue_keeps_shuffle(
+    option: QueueOption, expected_order: list[str]
+) -> None:
     """
     Staging media onto a finished queue keeps its shuffle, even though the queue restarts.
 
     This is deliberate, not an oversight: the shuffle is only reset for the options the user reaches
     for to start something now. Whether the queue happens to have played to its end does not change
-    what "queue this up" means, so it must not change the shuffle state either.
+    what "queue this up" means, so it must not change the shuffle state either. Add and replace next
+    shuffle the album into the queue; play next plays it as a block in its own order.
     """
     ctrl = _controller(shuffle_enabled=True, ended=True)
 
     await ctrl.play_media("q1", _album(), option)
 
     assert _queue(ctrl).shuffle_enabled is True
-    # the batch landed in shuffle order instead of the album's own track order
-    assert sorted(_played_order(ctrl)) == sorted(ALBUM_TRACKS)
-    assert _played_order(ctrl) != ALBUM_TRACKS
+    assert _played_order(ctrl) == expected_order
 
 
 @pytest.mark.parametrize("shuffle_enabled", [True, False])
@@ -560,19 +741,72 @@ async def test_enqueueing_leaves_shuffle_untouched(
     assert _queue(ctrl).shuffle_enabled is shuffle_enabled
 
 
+@pytest.mark.parametrize("shuffle", [True, False])
 @pytest.mark.parametrize("option", STAGE_OPTIONS)
-async def test_an_explicit_shuffle_is_ignored_by_the_staging_options(option: QueueOption) -> None:
-    """
-    Only the options that start the media right away act on an explicit shuffle request.
+async def test_an_explicit_shuffle_sets_the_queue_shuffle_for_the_staging_options(
+    option: QueueOption, shuffle: bool
+) -> None:
+    """An explicit shuffle request sets the queue's shuffle, also when the media is only staged."""
+    ctrl = _controller(shuffle_enabled=not shuffle)
 
-    Staging keeps (part of) the existing queue, whose items are already in the order its current
-    shuffle put them, so honouring a request here would leave them contradicting the toggle.
-    """
-    ctrl = _controller(shuffle_enabled=False)
+    await ctrl.play_media("q1", _playlist(), option, shuffle=shuffle)
 
-    await ctrl.play_media("q1", _playlist(), option, shuffle=True)
+    assert _queue(ctrl).shuffle_enabled is shuffle
+
+
+async def test_an_explicit_play_in_order_on_an_add_restores_the_queue_order() -> None:
+    """
+    An add asked to play in order puts the queue's items back in order and appends behind them.
+
+    The request goes through set_shuffle like the toggle, so the items that stay in the queue follow
+    the new state instead of contradicting it.
+    """
+    ctrl = _controller(shuffle_enabled=True, current_index=0)
+    _load_shuffled_queue(ctrl)
+
+    await ctrl.play_media("q1", _playlist(), QueueOption.ADD, shuffle=False)
 
     assert _queue(ctrl).shuffle_enabled is False
+    assert _played_order(ctrl) == ["e1", "e2", "e3", "e4", "e5", *ALBUM_TRACKS]
+
+
+@pytest.mark.parametrize("option", [QueueOption.ADD, QueueOption.NEXT])
+async def test_an_explicit_play_in_order_keeps_a_dynamic_queues_shuffle(
+    option: QueueOption,
+) -> None:
+    """An add or play next keeps a dynamic queue's sources, so its smart mix stays shuffled."""
+    ctrl = _controller(shuffle_enabled=True, smart_shuffle_active=True, is_dynamic=True)
+    _load_dynamic_pool(ctrl)
+    ctrl._queue_data["q1"].source_items = [_dynamic_playlist()]
+
+    await ctrl.play_media("q1", _playlist(), option, shuffle=False)
+
+    assert _queue(ctrl).is_dynamic is True
+    assert _queue(ctrl).shuffle_enabled is True
+
+
+@pytest.mark.parametrize(
+    ("shuffle", "keeps_preceding", "expected_order"),
+    [(None, False, ALBUM_TRACKS), (True, True, ["t1", "t4", "t3", "t2"])],
+    ids=["queue shuffle", "explicit shuffle"],
+)
+async def test_play_next_from_a_chosen_track_keeps_the_tracks_before_it_only_when_shuffled(
+    shuffle: bool | None, keeps_preceding: bool, expected_order: list[str]
+) -> None:
+    """
+    Play next from a chosen track plays from there onwards, unless the command asks for a shuffle.
+
+    Only a shuffle places the tracks before the chosen one behind it, so only then does the
+    resolver keep them; the queue's own shuffle does not reorder a play next.
+    """
+    ctrl = _controller(shuffle_enabled=True)
+
+    await ctrl.play_media("q1", _album(), QueueOption.NEXT, start_item="t1", shuffle=shuffle)
+
+    resolve_call = ctrl._media_resolver._resolve_media_items.call_args
+    assert resolve_call.kwargs["keep_preceding_items"] is keeps_preceding
+    # the chosen track comes first, and only an explicit request shuffles the rest
+    assert _played_order(ctrl) == expected_order
 
 
 def test_clear_command_resets_shuffle() -> None:

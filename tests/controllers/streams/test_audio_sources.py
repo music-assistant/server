@@ -13,8 +13,7 @@ from music_assistant_models.enums import (
     ContentType,
     MediaType,
     PlaybackState,
-    PlayerFeature,
-    PlayerType,
+    ProtocolRole,
     SourceControl,
     StreamType,
     VolumeNormalizationMode,
@@ -35,9 +34,12 @@ from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 from music_assistant.constants import CONF_VOLUME_NORMALIZATION_TARGET
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.streams.constants import LIVE_SOURCE_INPUT_BURST
+from music_assistant.controllers.streams.live_sources import AudioSourceStream
 from music_assistant.mass import MusicAssistant
+from music_assistant.models.player import Player
 from music_assistant.models.plugin import PluginProvider
-from tests.common import MockPlayer, MockProvider
+from tests.common import MockProtocol, MockProvider, attach_mock, virtual_loop_clock
 
 # -------------------------------------------------------------------- fixtures
 
@@ -50,7 +52,7 @@ def mock_mass() -> MagicMock:
     mass.loop = None
     mass.config = MagicMock()
     mass.config.get = MagicMock(return_value=[])
-    mass.config.get_raw_player_config_value = MagicMock(
+    mass.config.get_player_value = mass.config.get_protocol_value = MagicMock(
         side_effect=lambda _player_id, _key, default=None: default
     )
     mass.config.get_raw_core_config_value = MagicMock(return_value="GLOBAL")
@@ -79,12 +81,13 @@ def provider(mock_mass: MagicMock) -> MockProvider:
 
 
 @pytest.fixture
-def player(provider: MockProvider, controller: PlayerController) -> MockPlayer:
-    """Create and register a mock player."""
-    p = MockPlayer(provider, "player_1", "Test Player")
-    p._attr_supported_features = {PlayerFeature.VOLUME_SET}
-    controller._players = {"player_1": p}
-    return p
+def player(provider: MockProvider, controller: PlayerController) -> Player:
+    """Create an available player with the protocol of its device attached."""
+    # attach_mock() registers in the players controller of the provider's mass
+    assert provider.mass.players is controller
+    player, protocol = attach_mock(provider, "device_1", "Test Player", player_id="player_1")
+    protocol.update_state(signal_event=False)
+    return player
 
 
 def _audio_format() -> AudioFormat:
@@ -241,17 +244,17 @@ class TestAudioSourceContract:
     @pytest.mark.asyncio
     async def test_get_stream_details_is_side_effect_free(self) -> None:
         """get_stream_details must not claim the lock — that lives in on_source_selected."""
-        # This is the core invariant that lets queue preload fetch streamdetails
-        # without blocking a later cross-queue handoff at the actual stream
-        # request. See PluginProvider.get_stream_details docstring.
+        # MA fetches streamdetails once per session but selects the source for
+        # every stream request, so the claim belongs in on_source_selected.
+        # See the PluginProvider.get_audio_sources docstring.
         prov = _FakePluginProvider(_audio_source())
         sd = await prov.get_stream_details("main", MediaType.AUDIO_SOURCE)
         assert sd.media_type == MediaType.AUDIO_SOURCE
         assert sd.stream_type == StreamType.CUSTOM
         assert sd.stream_metadata is not None
         assert prov._in_use_by_player is None
-        # Calling it again from a different queue must also be side-effect-free
-        # — no busy raise, no claim — so preload from any queue is safe.
+        # Calling it again must also be side-effect-free — no busy raise, no
+        # claim.
         sd2 = await prov.get_stream_details("main", MediaType.AUDIO_SOURCE)
         assert sd2.media_type == MediaType.AUDIO_SOURCE
         assert prov._in_use_by_player is None
@@ -367,11 +370,11 @@ class TestAudioSourceContract:
     @pytest.mark.asyncio
     async def test_reconnect_with_cached_streamdetails_reclaims_lock(self) -> None:
         """A follow-up GET that reuses cached streamdetails must re-fire the claim."""
-        # The streams controller fires on_source_selected for every AudioSource
-        # GET, regardless of whether streamdetails are cached from a previous
-        # request. So a disconnect/reconnect for the same queue item re-claims
+        # The streams controller fires on_source_selected for every stream
+        # request of a live source, also when its session holds the
+        # streamdetails of an earlier request. So a disconnect/reconnect re-claims
         # the lock with a fresh session id, even though get_stream_details is
-        # skipped via the cache. Verify the provider-level invariant: a new
+        # not called again. Verify the provider-level invariant: a new
         # on_source_selected fully re-establishes ownership.
         prov = _FakePluginProvider(_audio_source())
         # Request 1 — full lifecycle
@@ -392,21 +395,17 @@ class TestAudioSourceContract:
 
     @pytest.mark.asyncio
     async def test_preload_get_stream_details_does_not_block_handoff(self) -> None:
-        """Queue preload must not claim the source and block a later handoff."""
-        # Reviewer-flagged scenario: player_queues._load_item calls
-        # audio.get_stream_details during queue preparation, BEFORE the HTTP
-        # stream request reaches serve_queue_item_stream. If get_stream_details
-        # claimed the lock, a cross-queue takeover would fail here with
-        # ResourceBusyError before the new queue's on_source_selected ever
-        # gets a chance to do the handoff. Pushing the claim into
-        # on_source_selected keeps preload side-effect-free.
+        """Fetching streamdetails must not claim the source and block a later handoff."""
+        # If get_stream_details claimed the lock, a fetch while another player
+        # holds the source would raise ResourceBusyError or take it over before
+        # the new player's on_source_selected gets a chance to do the handoff.
         prov = _FakePluginProvider(_audio_source())
         # Queue A is actively streaming
         await prov.on_source_selected("main", "player_a", "queue_a", "session_1")
         await prov.get_stream_details("main", MediaType.AUDIO_SOURCE)
         assert prov._in_use_by_player == "queue_a"
-        # Queue B's preload fetches streamdetails — must NOT raise busy, must
-        # NOT alter ownership.
+        # Queue B fetches streamdetails — must NOT raise busy, must NOT alter
+        # ownership.
         sd = await prov.get_stream_details("main", MediaType.AUDIO_SOURCE)
         assert sd.media_type == MediaType.AUDIO_SOURCE
         assert prov._in_use_by_player == "queue_a"
@@ -456,7 +455,7 @@ class TestAudioSourceContract:
 
 class TestTransportCommandsRedirectToQueue:
     """
-    players/cmd next/previous/seek hand off to the queue controller.
+    players/cmd next/previous/seek/skip hand off to the queue controller.
 
     With no live source playing, the queue is what the player is playing, so the
     command is its business. A live source takes the command first — see
@@ -471,7 +470,7 @@ class TestTransportCommandsRedirectToQueue:
     async def test_cmd_next_redirects_to_the_queue_controller(
         self,
         controller: PlayerController,
-        player: MockPlayer,
+        player: Player,
         mock_mass: MagicMock,
     ) -> None:
         """players/cmd/next reaches player_queues.next for the active queue."""
@@ -486,7 +485,7 @@ class TestTransportCommandsRedirectToQueue:
     async def test_cmd_previous_redirects_to_the_queue_controller(
         self,
         controller: PlayerController,
-        player: MockPlayer,
+        player: Player,
         mock_mass: MagicMock,
     ) -> None:
         """players/cmd/previous reaches player_queues.previous for the active queue."""
@@ -501,7 +500,7 @@ class TestTransportCommandsRedirectToQueue:
     async def test_cmd_seek_redirects_to_the_queue_controller(
         self,
         controller: PlayerController,
-        player: MockPlayer,
+        player: Player,
         mock_mass: MagicMock,
     ) -> None:
         """players/cmd/seek reaches player_queues.seek for the active queue."""
@@ -511,6 +510,23 @@ class TestTransportCommandsRedirectToQueue:
         await controller.cmd_seek("player_1", 42)
 
         mock_mass.player_queues.seek.assert_awaited_once_with("player_1", 42)
+
+    @pytest.mark.asyncio
+    async def test_cmd_skip_redirects_to_the_queue_controller(
+        self,
+        controller: PlayerController,
+        player: Player,
+        mock_mass: MagicMock,
+    ) -> None:
+        """players/cmd/skip reaches player_queues.skip for the active queue, without a seek."""
+        self._wire_active_queue(mock_mass)
+        mock_mass.player_queues.skip = AsyncMock()
+        mock_mass.player_queues.seek = AsyncMock()
+
+        await controller.cmd_skip("player_1", -10)
+
+        mock_mass.player_queues.skip.assert_awaited_once_with("player_1", -10)
+        mock_mass.player_queues.seek.assert_not_awaited()
 
 
 # ------------------------------------------------------------- update_stream_metadata
@@ -540,11 +556,32 @@ def _make_audio_source_session(
     return session
 
 
+def _attach_device(provider: MockProvider) -> tuple[Player, MockProtocol]:
+    """Return player `player_1` with the native protocol of its device, playing its own queue."""
+    player, protocol = attach_mock(provider, "device_1", "Test Player", player_id="player_1")
+    protocol._attr_active_source = "device_1"
+    return player, protocol
+
+
+def _attach_airplay(mass: MagicMock, player: Player) -> MockProtocol:
+    """Return an AirPlay protocol attached to the player as an audio protocol."""
+    airplay_provider = MockProvider("airplay", instance_id="airplay_prov", mass=mass)
+    _player, airplay = attach_mock(
+        airplay_provider, "airplay_1", "AirPlay", role=ProtocolRole.AUDIO, player=player
+    )
+    return airplay
+
+
+def _start_session(mass: MagicMock, session: MagicMock) -> None:
+    """Make the live source session the one that plays on its player."""
+    mass.players.audio_sources.get = MagicMock(side_effect={session.player_id: session}.get)
+
+
 class TestAudioSourceElapsedTimeOverride:
     """
     Verify PlayerState.elapsed_time prefers what the live source reports.
 
-    The override is load-bearing — player.state.corrected_elapsed_time is
+    The override is load-bearing — player.corrected_elapsed_time is
     consumed by the queue controller's resume logic and several player
     providers; without it those flows would run against the byte-consumed
     clock and lose upstream seeks / pause-resume on a live source.
@@ -557,21 +594,17 @@ class TestAudioSourceElapsedTimeOverride:
         mock_mass: MagicMock,
     ) -> None:
         """AudioSource stream_metadata.elapsed_time overrides the player clock."""
-        player = MockPlayer(provider, "player_1", "Test Player")
-        player._attr_playback_state = PlaybackState.PLAYING
-        player._attr_elapsed_time = 10.0  # physical player reports 10s
-        player._attr_elapsed_time_last_updated = time.time() - 5
-        player._attr_active_source = "player_1"
+        player, protocol = _attach_device(provider)
+        protocol._attr_playback_state = PlaybackState.PLAYING
+        protocol._attr_elapsed_time = 10.0  # physical player reports 10s
+        protocol._attr_elapsed_time_last_updated = time.time() - 5
 
-        controller._players = {"player_1": player}
-
-        session = _make_audio_source_session(elapsed_time=42)
-        mock_mass.players.get_audio_source_session = MagicMock(return_value=session)
+        _start_session(mock_mass, _make_audio_source_session(elapsed_time=42))
 
         player.update_state(signal_event=False)
 
         # Override wins over the player's own elapsed_time
-        assert player.state.elapsed_time == 42
+        assert player.elapsed_time == 42
 
     def test_audio_source_no_elapsed_time_falls_through(
         self,
@@ -580,20 +613,16 @@ class TestAudioSourceElapsedTimeOverride:
         mock_mass: MagicMock,
     ) -> None:
         """Without stream_metadata.elapsed_time, use the player's own clock."""
-        player = MockPlayer(provider, "player_1", "Test Player")
-        player._attr_playback_state = PlaybackState.PLAYING
-        player._attr_elapsed_time = 10.0
-        player._attr_elapsed_time_last_updated = time.time()
-        player._attr_active_source = "player_1"
+        player, protocol = _attach_device(provider)
+        protocol._attr_playback_state = PlaybackState.PLAYING
+        protocol._attr_elapsed_time = 10.0
+        protocol._attr_elapsed_time_last_updated = time.time()
 
-        controller._players = {"player_1": player}
-
-        session = _make_audio_source_session(elapsed_time=None)
-        mock_mass.players.get_audio_source_session = MagicMock(return_value=session)
+        _start_session(mock_mass, _make_audio_source_session(elapsed_time=None))
 
         player.update_state(signal_event=False)
 
-        assert player.state.elapsed_time == 10.0
+        assert player.elapsed_time == 10.0
 
     def test_audio_source_elapsed_time_with_output_protocol(
         self,
@@ -602,35 +631,28 @@ class TestAudioSourceElapsedTimeOverride:
         mock_mass: MagicMock,
     ) -> None:
         """Override wins even when an output protocol is active."""
-        # Protocol player (e.g. AirPlay) reporting bytes-consumed
-        protocol_player = MockPlayer(
-            provider, "airplay_1", "AirPlay", player_type=PlayerType.PROTOCOL
-        )
-        protocol_player._attr_playback_state = PlaybackState.PLAYING
-        protocol_player._attr_elapsed_time = 5.0
-        protocol_player._attr_elapsed_time_last_updated = time.time()
-        # Main player with active output protocol
-        player = MockPlayer(provider, "player_1", "Test Player")
-        player._attr_playback_state = PlaybackState.PLAYING
-        player._attr_elapsed_time = 8.0
-        player._attr_elapsed_time_last_updated = time.time()
-        player._attr_active_source = "player_1"
+        player, protocol = _attach_device(provider)
+        protocol._attr_playback_state = PlaybackState.PLAYING
+        protocol._attr_elapsed_time = 8.0
+        protocol._attr_elapsed_time_last_updated = time.time()
+        # audio protocol (e.g. AirPlay) reporting bytes-consumed, the active output
+        airplay = _attach_airplay(mock_mass, player)
+        airplay._attr_playback_state = PlaybackState.PLAYING
+        airplay._attr_elapsed_time = 5.0
+        airplay._attr_elapsed_time_last_updated = time.time()
         player.set_active_output_protocol("airplay_1")
 
-        controller._players = {"player_1": player, "airplay_1": protocol_player}
+        _start_session(mock_mass, _make_audio_source_session(elapsed_time=42))
 
-        session = _make_audio_source_session(elapsed_time=42)
-        mock_mass.players.get_audio_source_session = MagicMock(return_value=session)
-
-        protocol_player.update_state(signal_event=False)
-        # refresh: the mocked queue/protocol player are cross-source state and the
+        airplay.update_state(signal_event=False)
+        # refresh: the mocked queue/session are cross-source state and the
         # production fan-out (which marks the player dirty) is suppressed here
         player.refresh_state(signal_event=False)
 
         # The override is layered AFTER protocol/sync resolution, so it wins
-        assert player.state.elapsed_time == 42
-        assert player.state.current_media is not None
-        assert player.state.current_media.elapsed_time == 42
+        assert player.elapsed_time == 42
+        assert player.current_media is not None
+        assert player.current_media.elapsed_time == 42
 
     def test_audio_source_elapsed_time_last_updated_fallback(
         self,
@@ -639,27 +661,25 @@ class TestAudioSourceElapsedTimeOverride:
         mock_mass: MagicMock,
     ) -> None:
         """When stream_metadata.elapsed_time_last_updated is None, use time.time()."""
-        player = MockPlayer(provider, "player_1", "Test Player")
-        player._attr_playback_state = PlaybackState.PLAYING
-        player._attr_elapsed_time = 10.0
+        player, protocol = _attach_device(provider)
+        protocol._attr_playback_state = PlaybackState.PLAYING
+        protocol._attr_elapsed_time = 10.0
         old_timestamp = time.time() - 100
-        player._attr_elapsed_time_last_updated = old_timestamp
-        player._attr_active_source = "player_1"
+        protocol._attr_elapsed_time_last_updated = old_timestamp
 
-        controller._players = {"player_1": player}
-
-        session = _make_audio_source_session(elapsed_time=42, elapsed_time_last_updated=None)
-        mock_mass.players.get_audio_source_session = MagicMock(return_value=session)
+        _start_session(
+            mock_mass, _make_audio_source_session(elapsed_time=42, elapsed_time_last_updated=None)
+        )
 
         before = time.time()
         player.update_state(signal_event=False)
         after = time.time()
 
-        assert player.state.elapsed_time == 42
+        assert player.elapsed_time == 42
         # Should snap to time.time() — not inherit the stale player timestamp
-        assert player.state.elapsed_time_last_updated is not None
-        assert player.state.elapsed_time_last_updated >= before
-        assert player.state.elapsed_time_last_updated <= after
+        assert player.elapsed_time_last_updated is not None
+        assert player.elapsed_time_last_updated >= before
+        assert player.elapsed_time_last_updated <= after
 
     def test_audio_source_media_position_follows_the_player(
         self,
@@ -668,35 +688,26 @@ class TestAudioSourceElapsedTimeOverride:
         mock_mass: MagicMock,
     ) -> None:
         """A source reporting no position of its own reports the player's own position."""
-        protocol_player = MockPlayer(
-            provider, "airplay_1", "AirPlay", player_type=PlayerType.PROTOCOL
-        )
-        protocol_player._attr_playback_state = PlaybackState.PLAYING
-        protocol_player._attr_elapsed_time = 5.0
-        protocol_player._attr_elapsed_time_last_updated = time.time()
-        # the owner's own clock is stale: the audio is rendered by the protocol player
-        player = MockPlayer(provider, "player_1", "Test Player")
-        player._attr_playback_state = PlaybackState.PLAYING
-        player._attr_elapsed_time = 8.0
-        player._attr_elapsed_time_last_updated = time.time()
-        player._attr_active_source = "player_1"
+        # the native protocol's clock is stale: the audio is rendered by the audio protocol
+        player, protocol = _attach_device(provider)
+        protocol._attr_playback_state = PlaybackState.PLAYING
+        protocol._attr_elapsed_time = 8.0
+        protocol._attr_elapsed_time_last_updated = time.time()
+        airplay = _attach_airplay(mock_mass, player)
+        airplay._attr_playback_state = PlaybackState.PLAYING
+        airplay._attr_elapsed_time = 5.0
+        airplay._attr_elapsed_time_last_updated = time.time()
         player.set_active_output_protocol("airplay_1")
 
-        controller._players = {"player_1": player, "airplay_1": protocol_player}
+        _start_session(mock_mass, _make_audio_source_session(elapsed_time=None))
 
-        session = _make_audio_source_session(elapsed_time=None)
-        mock_mass.players.get_audio_source_session = MagicMock(return_value=session)
-
-        protocol_player.update_state(signal_event=False)
+        airplay.update_state(signal_event=False)
         player.refresh_state(signal_event=False)
 
-        assert player.state.current_media is not None
-        assert player.state.elapsed_time == 5.0
-        assert player.state.current_media.elapsed_time == 5
-        assert (
-            player.state.current_media.elapsed_time_last_updated
-            == player.state.elapsed_time_last_updated
-        )
+        assert player.current_media is not None
+        assert player.elapsed_time == 5.0
+        assert player.current_media.elapsed_time == 5
+        assert player.current_media.elapsed_time_last_updated == player.elapsed_time_last_updated
 
 
 # ----------------------------------------------- silence-keepalive wrapper
@@ -720,6 +731,7 @@ class TestAudioSourceSilenceKeepalive:
         assert out == [b"chunk1", b"chunk2"]
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("virtual_clock")
     async def test_inserts_silence_during_idle_gap(self) -> None:
         """A producer that stalls longer than the threshold should see silence inserted."""
         from music_assistant.helpers.audio import (  # noqa: PLC0415
@@ -747,6 +759,82 @@ class TestAudioSourceSilenceKeepalive:
         )
         silence_chunk = b"\x00" * (bytes_per_second * 10 // 1000)
         assert silence_chunk in out
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stall_s", [0.085, 0.11, 0.35])
+    async def test_loop_stall_inserts_no_silence(self, stall_s: float) -> None:
+        """A brief event loop stall during live audio must not inject silence."""
+        from music_assistant.helpers.audio import (  # noqa: PLC0415
+            audio_source_silence_keepalive,
+        )
+
+        pcm_format = _audio_format()
+        chunk = b"\x01" * (pcm_format.sample_rate * 4 * 20 // 1000)
+
+        async def _inner() -> AsyncGenerator[bytes]:
+            loop = asyncio.get_running_loop()
+            start = loop.time()
+            for index in range(1, 51):
+                await asyncio.sleep(max(0.0, start + index * 0.02 - loop.time()))
+                yield chunk
+
+        # a callback that moves the clock on stalls the loop as one that blocks does, while
+        # the stalls of a busy machine leave this clock alone
+        with virtual_loop_clock() as stall_loop:
+            asyncio.get_running_loop().call_later(0.3, stall_loop, stall_s)
+            out = [c async for c in audio_source_silence_keepalive(_inner(), pcm_format)]
+
+        assert out == [chunk] * 50
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("virtual_clock")
+    async def test_idle_source_gets_realtime_silence(self) -> None:
+        """Silence keeps pace with the idle time, also when each write costs the consumer time."""
+        from music_assistant.helpers.audio import (  # noqa: PLC0415
+            audio_source_silence_keepalive,
+        )
+
+        idle_s = 0.0
+
+        async def _inner() -> AsyncGenerator[bytes]:
+            nonlocal idle_s
+            loop = asyncio.get_running_loop()
+            yield b"\x01"
+            start = loop.time()
+            await asyncio.sleep(1.05)
+            idle_s = loop.time() - start
+            yield b"\x01"
+
+        pcm_format = _audio_format()
+        bytes_per_second = pcm_format.sample_rate * 4
+        silence_s = 0.0
+        async for chunk in audio_source_silence_keepalive(_inner(), pcm_format):
+            if chunk[0] == 0:
+                silence_s += len(chunk) / bytes_per_second
+            await asyncio.sleep(0.01)
+
+        assert idle_s - 0.1 <= silence_s <= idle_s + 0.02
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("virtual_clock")
+    async def test_queued_audio_goes_out_before_catch_up_silence(self) -> None:
+        """Audio that arrived while the consumer was busy is relayed ahead of further silence."""
+        from music_assistant.helpers.audio import (  # noqa: PLC0415
+            audio_source_silence_keepalive,
+        )
+
+        async def _inner() -> AsyncGenerator[bytes]:
+            yield b"\x01"
+            await asyncio.sleep(0.5)
+            yield b"\x02"
+
+        out: list[bytes] = []
+        async for chunk in audio_source_silence_keepalive(_inner(), _audio_format()):
+            out.append(chunk)
+            if chunk[0] == 0:
+                await asyncio.sleep(1.0)
+
+        assert [chunk[0] for chunk in out] == [1, 0, 2]
 
     @pytest.mark.asyncio
     async def test_completes_when_inner_finishes(self) -> None:
@@ -783,6 +871,7 @@ class TestAudioSourceSilenceKeepalive:
             await anext(stream)
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("virtual_clock")
     async def test_cancellation_with_full_queue_completes(self) -> None:
         """Cancelling the wrapper also closes a source blocked on a full queue."""
         from music_assistant.helpers.audio import (  # noqa: PLC0415
@@ -805,11 +894,15 @@ class TestAudioSourceSilenceKeepalive:
         assert await anext(stream) == b"audio"
         await asyncio.wait_for(queue_full.wait(), timeout=1)
 
-        await asyncio.wait_for(stream.aclose(), timeout=1)
+        async with asyncio.timeout(1) as guard:
+            await stream.aclose()
 
+        # the stream swallows the cancellation of the guard, so the guard tells whether it fired
+        assert not guard.expired()
         assert source_closed.is_set()
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("virtual_clock")
     async def test_cancellation_with_full_queue_propagates_cleanup_error(self) -> None:
         """Source cleanup errors propagate without blocking wrapper cancellation."""
         from music_assistant.helpers.audio import (  # noqa: PLC0415
@@ -854,7 +947,7 @@ class TestAudioSourceSilenceKeepalive:
     async def test_custom_audio_source_path_applies_wrapper(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """CUSTOM AudioSources are wrapped using the format their bytes arrive in."""
+        """CUSTOM AudioSources are wrapped and paced using the format their bytes arrive in."""
         decoded_format = _audio_format()
         wrapped_formats: list[AudioFormat] = []
 
@@ -868,9 +961,22 @@ class TestAudioSourceSilenceKeepalive:
             async for chunk in inner:
                 yield chunk
 
+        paced: list[tuple[AudioFormat, float]] = []
+
+        async def _pacer(
+            inner: AsyncGenerator[bytes], pcm_format: AudioFormat, initial_burst_s: float
+        ) -> AsyncGenerator[bytes]:
+            paced.append((pcm_format, initial_burst_s))
+            async for chunk in inner:
+                yield chunk
+
         monkeypatch.setattr(
             "music_assistant.controllers.streams.audio.audio_source_silence_keepalive",
             _keepalive,
+        )
+        monkeypatch.setattr(
+            "music_assistant.controllers.streams.audio.realtime_pcm_pacer",
+            _pacer,
         )
         provider = MagicMock()
         provider.available = True
@@ -894,8 +1000,207 @@ class TestAudioSourceSilenceKeepalive:
         assert not isinstance(source, str)
         assert [chunk async for chunk in source] == [b"audio"]
         assert wrapped_formats == [decoded_format]
+        # -readrate does not stop the pipe into ffmpeg from filling, so the source is
+        # paced before it
+        assert paced == [(decoded_format, LIVE_SOURCE_INPUT_BURST)]
         assert seek_position == 0
         assert extra_input_args == []
+
+    @pytest.mark.asyncio
+    async def test_source_read_without_ffmpeg_is_paced(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A source that delivers the format the stream reads is paced as well."""
+        pcm_format = _audio_format()
+        paced: list[tuple[AudioFormat, float]] = []
+
+        async def _pipe(_path: str) -> AsyncGenerator[bytes]:
+            yield b"audio"
+
+        async def _pacer(
+            inner: AsyncGenerator[bytes], pcm_format: AudioFormat, initial_burst_s: float
+        ) -> AsyncGenerator[bytes]:
+            paced.append((pcm_format, initial_burst_s))
+            async for chunk in inner:
+                yield chunk
+
+        monkeypatch.setattr("music_assistant.controllers.streams.audio.read_named_pipe", _pipe)
+        monkeypatch.setattr(
+            "music_assistant.controllers.streams.audio.realtime_pcm_pacer",
+            _pacer,
+        )
+        controller = StreamsAudio(MagicMock())
+        streamdetails = StreamDetails(
+            provider="fake_plugin",
+            item_id="main",
+            audio_format=pcm_format,
+            media_type=MediaType.AUDIO_SOURCE,
+            stream_type=StreamType.NAMED_PIPE,
+            path="/fake/fifo",
+        )
+
+        chunks = [
+            chunk async for chunk in controller._iter_audio_source_pcm(streamdetails, pcm_format)
+        ]
+
+        assert chunks == [b"audio"]
+        assert paced == [(pcm_format, LIVE_SOURCE_INPUT_BURST)]
+
+
+def _live_source_audio(
+    events: list[str], audio_format: AudioFormat
+) -> tuple[StreamsAudio, StreamDetails]:
+    """
+    Return streams audio over an endless live source that records when it is closed.
+
+    :param events: The list the source records its close in.
+    :param audio_format: The format the source states it delivers.
+    """
+
+    async def _provider_pcm() -> AsyncGenerator[bytes]:
+        try:
+            while True:
+                yield b"\x00" * 4096
+        finally:
+            events.append("source closed")
+
+    provider = MagicMock()
+    provider.available = True
+    provider.get_audio_stream.side_effect = lambda *_args, **_kwargs: _provider_pcm()
+    mass = MagicMock()
+    mass.get_provider.return_value = provider
+    streamdetails = StreamDetails(
+        provider="fake_plugin",
+        item_id="main",
+        audio_format=audio_format,
+        media_type=MediaType.AUDIO_SOURCE,
+        stream_type=StreamType.CUSTOM,
+    )
+    return StreamsAudio(mass), streamdetails
+
+
+class TestLiveSourceClose:
+    """A live source's stream closes what is behind it, down to the provider, when it ends."""
+
+    @pytest.mark.asyncio
+    async def test_a_live_source_stream_closes_its_source_at_once(self) -> None:
+        """A consumer that stops closes the provider's stream before its close returns."""
+        events: list[str] = []
+        audio, streamdetails = _live_source_audio(events, _audio_format())
+        stream = audio.get_audio_source_stream(
+            streamdetails=streamdetails, pcm_format=_audio_format()
+        )
+
+        assert await anext(stream)
+        await stream.aclose()
+
+        assert events == ["source closed"]
+
+    @pytest.mark.asyncio
+    async def test_a_resampled_live_source_closes_its_media_stream_at_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A live source in another format closes the stream that resamples it when it ends."""
+        events: list[str] = []
+        audio, streamdetails = _live_source_audio(
+            events, AudioFormat(content_type=ContentType.FLAC)
+        )
+
+        async def _media_stream(**_kwargs: object) -> AsyncGenerator[bytes]:
+            try:
+                while True:
+                    yield b"\x00" * 4096
+            finally:
+                events.append("media stream closed")
+
+        monkeypatch.setattr(audio, "get_media_stream", _media_stream)
+        stream = audio.get_audio_source_stream(
+            streamdetails=streamdetails, pcm_format=_audio_format()
+        )
+
+        assert await anext(stream)
+        await stream.aclose()
+
+        assert events == ["media stream closed"]
+
+
+class TestAudioSourceStreamClose:
+    """The raw PCM stream of a live source for one consumer, and when it releases the source."""
+
+    @staticmethod
+    def _source_stream(
+        events: list[str], live_source: tuple[StreamsAudio, StreamDetails] | None = None
+    ) -> tuple[AudioSourceStream, MagicMock]:
+        """
+        Return a source stream over an endless source that records when it is closed.
+
+        :param events: The list the source and the release record their order in.
+        :param live_source: Streams audio and stream details to read the source through,
+            instead of a stand-in for the whole source stream.
+        """
+
+        async def _source_pcm() -> AsyncGenerator[bytes]:
+            try:
+                while True:
+                    yield b"audio"
+            finally:
+                events.append("source closed")
+
+        session = MagicMock(playback_session_id="playback-1", stream_session_id="stream-1")
+        streams = MagicMock()
+        streamdetails: StreamDetails | MagicMock = MagicMock()
+        if live_source is None:
+            streams.audio.get_audio_source_stream = lambda **_kwargs: _source_pcm()
+        else:
+            streams.audio, streamdetails = live_source
+        streams.mass.players.audio_sources.get.return_value = session
+        streams._count_as_output_stream = lambda chunks: chunks
+        streams._live_sources._close_audio_source = AsyncMock(
+            side_effect=lambda *_args, **_kwargs: events.append("released")
+        )
+        source_stream = AudioSourceStream(
+            streams, session, MagicMock(), streamdetails, "playback-1", "stream-1"
+        )
+        return source_stream, session
+
+    @pytest.mark.asyncio
+    async def test_the_provider_stream_is_closed_before_the_source_is_released(self) -> None:
+        """Everything behind the source's stream, down to the provider, closes before release."""
+        events: list[str] = []
+        live_source = _live_source_audio(events, _audio_format())
+        source_stream, _session = self._source_stream(events, live_source)
+        stream = source_stream.stream(_audio_format())
+
+        assert await anext(stream)
+        await stream.aclose()
+
+        assert events == ["source closed", "released"]
+
+    @pytest.mark.asyncio
+    async def test_a_consumer_that_stops_closes_the_source_before_it_is_released(self) -> None:
+        """The source's stream is closed before the provider hears the source is released."""
+        events: list[str] = []
+        source_stream, _session = self._source_stream(events)
+        stream = source_stream.stream(_audio_format())
+
+        assert await anext(stream) == b"audio"
+        await stream.aclose()
+
+        assert events == ["source closed", "released"]
+
+    @pytest.mark.asyncio
+    async def test_a_stream_claimed_again_closes_the_source_before_it_is_released(self) -> None:
+        """A stream that ends because its source was claimed again closes the source first."""
+        events: list[str] = []
+        source_stream, session = self._source_stream(events)
+        stream = source_stream.stream(_audio_format())
+
+        assert await anext(stream) == b"audio"
+        session.stream_session_id = "stream-2"
+        with pytest.raises(StopAsyncIteration):
+            await anext(stream)
+
+        assert events == ["source closed", "released"]
 
 
 class TestAudioSourceLibraryRejection:

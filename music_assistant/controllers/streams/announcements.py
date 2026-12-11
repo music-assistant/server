@@ -104,15 +104,19 @@ class AnnouncementRender:
         :param output_format: The format to deliver the audio in.
         """
         if output_format == ANNOUNCEMENT_PCM_FORMAT:
-            async for chunk in self._read():
-                yield chunk
+            async with aclosing(self._read()) as pcm_stream:
+                async for chunk in pcm_stream:
+                    yield chunk
             return
-        async for chunk in get_ffmpeg_stream(
-            audio_input=self._read(),
-            input_format=ANNOUNCEMENT_PCM_FORMAT,
-            output_format=output_format,
-        ):
-            yield chunk
+        async with aclosing(
+            get_ffmpeg_stream(
+                audio_input=self._read(),
+                input_format=ANNOUNCEMENT_PCM_FORMAT,
+                output_format=output_format,
+            )
+        ) as stream:
+            async for chunk in stream:
+                yield chunk
 
     async def wait_ready(self, timeout: float = DEFAULT_RENDER_TIMEOUT) -> bool:
         """
@@ -197,6 +201,9 @@ class AnnouncementRender:
             output_format=ANNOUNCEMENT_PCM_FORMAT,
             chunk_size=calculate_content_length(ANNOUNCEMENT_PCM_FORMAT, 1),
             extra_input_args=["-t", str(max_seconds)],
+            # the clip comes from Home Assistant, a TTS engine or a user url without a provider
+            # setting to consult, and self-signed certificates are common on those hosts
+            verify_ssl=False,
         )
         # aclosing guarantees the ffmpeg process is torn down immediately when the
         # render is cancelled, instead of lingering until garbage collection

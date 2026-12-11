@@ -8,29 +8,43 @@ from typing import Final
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType, ImageType
 
-CONF_MISSING_ALBUM_ARTIST_ACTION = "missing_album_artist_action"
 CONF_CONTENT_TYPE = "content_type"
+CONF_REREAD_ALL_FILES = "reread_all_files"
 
-CONF_ENTRY_MISSING_ALBUM_ARTIST = ConfigEntry(
-    key=CONF_MISSING_ALBUM_ARTIST_ACTION,
-    type=ConfigEntryType.STRING,
-    default_value="various_artists",
-    help_link="https://music-assistant.io/music-providers/local-files/#tagging-files",
-    required=False,
-    options=[
-        ConfigValueOption("track_artist"),
-        ConfigValueOption("various_artists"),
-        ConfigValueOption("folder_name"),
-    ],
-    depends_on=CONF_CONTENT_TYPE,
-    depends_on_value="music",
-)
+# Hidden conf: Do we still need to promote authors/ narrators to full artists?
+CONF_AUTHOR_NARRATOR_REPARSE_DONE = "author_narrator_reparse_done"
 
+# Hidden conf: Do we still need to store the folder signature of multi-file audiobooks?
+CONF_CHAPTER_FOLDER_REPARSE_DONE = "chapter_folder_reparse_done"
+
+# Hidden conf: Do we still need to prune dead mappings/ images of albums and artists?
+CONF_STALE_REFS_PRUNE_DONE = "stale_refs_prune_done"
+
+# Hidden conf: Read every file again in the next sync, instead of only the new and changed ones?
+CONF_REREAD_ALL_FILES_DUE = "reread_all_files_due"
+
+# Hidden conf: Read the files of the Various Artists albums again in the next sync, so they get
+# the album artist their tracks agree on?
+CONF_VARIOUS_ARTISTS_REREAD_DUE = "various_artists_reread_due"
+
+# Hidden conf: Read the files again whose title or artist an earlier version took from the file
+# name, so they get what the names of their folder say now?
+CONF_FILE_NAMES_REREAD_DUE = "file_names_reread_due"
+
+# Hidden conf: Read the files again that may take their album or artist from their folder now?
+CONF_FOLDER_NAMES_REREAD_DUE = "folder_names_reread_due"
+
+# Use a prefix: Authors/ narrators cannot be distinguished by their file path, like music artists.
+AUTHOR_ID_PREFIX: Final[str] = "author:"
+NARRATOR_ID_PREFIX: Final[str] = "narrator:"
+
+
+# the folder a new source is offered by default, where the caller may use it
+DEFAULT_MEDIA_FOLDER: Final[str] = "/media"
 
 CONF_ENTRY_PATH = ConfigEntry(
     key="path",
-    type=ConfigEntryType.STRING,
-    default_value="/media",
+    type=ConfigEntryType.FOLDER,
 )
 
 CONF_ENTRY_CONTENT_TYPE = ConfigEntry(
@@ -99,6 +113,16 @@ CONF_ENTRY_PROPAGATE_GENRES = ConfigEntry(
     category="sync_options",
     depends_on=CONF_CONTENT_TYPE,
     depends_on_value="music",
+)
+
+CONF_ENTRY_REREAD_ALL_FILES = ConfigEntry(
+    key=CONF_REREAD_ALL_FILES,
+    type=ConfigEntryType.ACTION,
+    action=CONF_REREAD_ALL_FILES,
+    category="sync_options",
+    required=False,
+    depends_on=CONF_CONTENT_TYPE,
+    depends_on_value_not="sound_effects",
 )
 
 CONF_ENTRY_IGNORE_ALBUM_PLAYLISTS = ConfigEntry(
@@ -188,6 +212,14 @@ CACHE_CATEGORY_PODCAST_EPISODES: Final[int] = 8
 # tracks the current change token + representative track of a local metadata file (NFO or
 # folder image); derivative and non-authoritative, so a cache miss is simply ignored
 CACHE_CATEGORY_METADATA_FILE: Final[int] = 9
+# what the tags of the audio files of a folder say about their album, per file and checksum
+CACHE_CATEGORY_TRACK_SUMMARIES: Final[int] = 10
+# the MusicBrainz release found (or not) for a folder of files without album tags, per folder
+CACHE_CATEGORY_FOLDER_RELEASES: Final[int] = 11
+# the MusicBrainz release found (or not) for an album with gaps in its tags, per folder and album
+CACHE_CATEGORY_ALBUM_RELEASES: Final[int] = 12
+# the folders and albums MusicBrainz could not be asked for yet, in one entry
+CACHE_CATEGORY_RELEASES_TO_ASK: Final[int] = 13
 
 # a registration is only ever refreshed by actually reading the file again, never on a timer,
 # so it must not expire under normal operation: an infrequently-touched item (an unchanged NFO
@@ -197,8 +229,6 @@ METADATA_FILE_CACHE_EXPIRATION: Final[int] = 86400 * 365 * 10  # ~permanent for 
 # how long a podcast episode listing that lost a file to a parse failure is cached for:
 # the missing episode cannot reappear any sooner than this
 PARTIAL_LISTING_CACHE_EXPIRATION: Final[int] = 300
-
-DEFAULT_AUDIOBOOK_PODCAST_GENRE: Final[str] = "Spoken Word"
 
 # how often storage that went away during a scan is re-checked, so the provider comes
 # back within minutes instead of waiting for the next scheduled sync

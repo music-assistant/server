@@ -5,7 +5,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from music_assistant_models.auth import UserRole
+from music_assistant_models.auth import AuthProviderType, UserRole
 from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.helpers import guest_access
@@ -21,6 +21,8 @@ def _create_mock_mass() -> MagicMock:
     auth.generate_join_code = AsyncMock()
     auth.revoke_join_codes = AsyncMock(return_value=0)
     auth.revoke_tokens_for_user = AsyncMock(return_value=0)
+    auth.unlink_provider = AsyncMock(return_value=True)
+    mass.webserver.external_url = None
     return mass
 
 
@@ -43,6 +45,24 @@ async def test_get_or_create_guest_user_rejects_non_guest() -> None:
 
     with pytest.raises(InvalidDataError):
         await guest_access.get_or_create_guest_user(mass, "party_guest", "Party Guest")
+    mass.webserver.auth.create_user.assert_not_awaited()
+
+
+async def test_get_or_create_guest_user_refuses_disabled_guest() -> None:
+    """A disabled guest account is refused, never re-created or re-enabled."""
+    mass = _create_mock_mass()
+    mass.webserver.auth.get_user_by_username.return_value = MagicMock(
+        role=UserRole.GUEST, enabled=False, display_name="Party Guest"
+    )
+
+    with pytest.raises(InvalidDataError) as exc_info:
+        await guest_access.get_or_create_guest_user(mass, "party_guest", "Party Guest")
+
+    assert exc_info.value.translation_key == "guest_account_disabled"
+    assert exc_info.value.translation_args == ["Party Guest"]
+    mass.webserver.auth.get_user_by_username.assert_awaited_once_with(
+        "party_guest", include_disabled=True
+    )
     mass.webserver.auth.create_user.assert_not_awaited()
 
 
@@ -114,6 +134,19 @@ def test_build_join_url_local() -> None:
     assert url == "http://192.168.1.2:8095/?join=ABC123"
 
 
+def test_build_join_url_external_url_wins() -> None:
+    """The external URL is preferred over both remote access and the local base URL."""
+    mass = _create_mock_mass()
+    mass.webserver.external_url = "https://ma.example.com/music"
+    mass.webserver.remote_access.is_enabled = True
+    mass.webserver.remote_access.remote_id = "remote123"
+    mass.webserver.base_url = "http://192.168.1.2:8095"
+
+    url = guest_access.build_join_url(mass, "ABC123")
+
+    assert url == "https://ma.example.com/music/?join=ABC123"
+
+
 async def test_revoke_guest_access() -> None:
     """Join codes and tokens of the guest user are revoked."""
     mass = _create_mock_mass()
@@ -127,6 +160,37 @@ async def test_revoke_guest_access() -> None:
     assert result == (2, 3)
     mass.webserver.auth.revoke_join_codes.assert_awaited_once_with(user)
     mass.webserver.auth.revoke_tokens_for_user.assert_awaited_once_with(user)
+
+
+async def test_revoke_guest_access_disabled_guest() -> None:
+    """Join codes and tokens of a disabled guest user are revoked too."""
+    mass = _create_mock_mass()
+    user = MagicMock(role=UserRole.GUEST, enabled=False, display_name="Party Guest")
+    mass.webserver.auth.get_user_by_username.return_value = user
+    mass.webserver.auth.revoke_join_codes.return_value = 1
+    mass.webserver.auth.revoke_tokens_for_user.return_value = 2
+
+    result = await guest_access.revoke_guest_access(mass, "party_guest")
+
+    assert result == (1, 2)
+    mass.webserver.auth.get_user_by_username.assert_awaited_once_with(
+        "party_guest", include_disabled=True
+    )
+    mass.webserver.auth.revoke_join_codes.assert_awaited_once_with(user)
+    mass.webserver.auth.revoke_tokens_for_user.assert_awaited_once_with(user)
+
+
+async def test_revoke_guest_access_removes_password() -> None:
+    """A password set on the guest user does not outlive its revoked access."""
+    mass = _create_mock_mass()
+    user = MagicMock(user_id="guest_1", role=UserRole.GUEST)
+    mass.webserver.auth.get_user_by_username.return_value = user
+
+    await guest_access.revoke_guest_access(mass, "party_guest")
+
+    mass.webserver.auth.unlink_provider.assert_awaited_once_with(
+        "guest_1", AuthProviderType.BUILTIN
+    )
 
 
 async def test_revoke_guest_access_no_user() -> None:

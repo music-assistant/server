@@ -39,8 +39,11 @@ export URLLIB3_NO_OVERRIDE=1
 [[ -f requirements_all.txt ]] && uv pip install --index-strategy unsafe-best-match -r requirements_all.txt
 
 
-# Install pre-commit hooks if pre-commit is available
-if command -v pre-commit &>/dev/null; then
+# Install pre-commit hooks if pre-commit is available. A worktree shares the main checkout's hook
+# and leaves it alone, so the hook never points at a venv that goes away with the worktree.
+if [[ "$(git rev-parse --path-format=absolute --git-dir)" != "$(git rev-parse --path-format=absolute --git-common-dir)" ]]; then
+  echo "Skipping pre-commit install: this worktree shares the hook of the main checkout, where scripts/setup.sh installs it."
+elif command -v pre-commit &>/dev/null; then
   pre-commit install
 else
   echo "⚠️  pre-commit not available. Install with: uv pip install pre-commit"
@@ -93,11 +96,11 @@ check_native_lib() {
 # test run: the provider just refuses to load. Check here so that shows up during setup
 # instead of at first use.
 echo "Checking OS-level dependencies..."
-command -v ffmpeg &>/dev/null || warn_missing "ffmpeg not found in PATH (6.1 minimum, 7.x recommended)." ffmpeg ffmpeg
+command -v ffmpeg &>/dev/null || warn_missing "ffmpeg not found in PATH (8.0 minimum)." ffmpeg ffmpeg
 check_native_lib chromaprint chromaprint libchromaprint1
 
 if [[ "$missing_prereqs" -eq 1 ]]; then
-  echo "⚠️  Some tests and providers may not work until the above is resolved (see DEVELOPMENT.md)."
+  echo "⚠️  Some tests and providers may not work until the above is resolved (see https://contributors.music-assistant.io/server/set-up/#optional-native-libraries)."
 fi
 
 echo "✅ Done. Interpreter: $(python -V). Package manager: $(uv --version)"

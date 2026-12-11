@@ -6,6 +6,7 @@ import asyncio
 import logging
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
+from unittest.mock import Mock
 
 from aiosendspin.noise.keys import generate_psk, psk_id_for
 from aiosendspin.noise.trust_store import InMemoryServerPairingStore, ServerPairingRecord
@@ -53,6 +54,9 @@ class _EvictionServerApi:
         await self.pairing_store.remove_record(client_id)
         self.unpaired.append(client_id)
 
+    async def revoke_unpaired(self, client_id: str) -> None:
+        await self.pairing_store.remove_unpaired_approval(client_id)
+
 
 class _FakeAuth:
     """Auth stand-in resolving only the account lookup the reconciliation needs."""
@@ -84,6 +88,14 @@ def _make_provider(
     provider._unloading = False
     provider._pending_pairing_evictions = set()
     provider._running_pairing_evictions = set()
+    provider._held_elsewhere = set()
+    provider._held_unapproved = set()
+    provider._held_paired = set()
+    provider._refused_here = {}
+    provider._unencrypted_clients = set()
+    provider._multi_channel_speakers = {}
+    provider._bridge_receiver_pairer = Mock()
+    provider._bridge_receiver_keys = {}
     refreshed: list[str] = []
 
     async def _record_refresh(client_id: str) -> None:

@@ -66,7 +66,7 @@ async def run_setup(session: SetupSession) -> None:
     )
     locale = str(values[CONF_LOCALE])
 
-    errors: dict[str, str] | None = None
+    errors: dict[str, str | SetupFlowError] | None = None
     while True:
         # a fresh authorize URL (+ PKCE verifier + device serial) per attempt, since the
         # pasted redirect carries a single-use authorization code
@@ -87,18 +87,19 @@ async def run_setup(session: SetupSession) -> None:
             step_id="authenticate",
             last_step=True,
             errors=errors,
+            copy_text=login_url,
         )
         post_login_url = str(values[CONF_POST_LOGIN_URL])
         try:
             auth = await audible_custom_login(code_verifier, post_login_url, serial, locale)
             if not (auth.adp_token and auth.device_private_key):
-                raise LoginFailed(
+                raise LoginFailed(  # noqa: TRY301 - shown as form error
                     "Registration succeeded but signing keys were not obtained. Please try again."
                 )
         except LoginFailed as err:
             errors = {"base": err.translation_key or str(err)}
             continue
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - any login error is shown in the form
             errors = {"base": str(err)}
             continue
         auth_file_path = os.path.join(session.mass.storage_path, f"audible_auth_{uuid4().hex}.json")
@@ -113,7 +114,7 @@ async def run_setup(session: SetupSession) -> None:
             # the just-written token file is unusable if the load failed; drop it
             evict_cached_authenticator(auth_file_path)
             await remove_file(auth_file_path)
-            errors = {"base": err.translation_key or str(err)}
+            errors = {"base": err}
             continue
         # the new registration replaces the previous one; retire the old device
         # registration and its token file

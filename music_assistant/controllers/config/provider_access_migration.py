@@ -28,6 +28,8 @@ from music_assistant.constants import (
     CONF_PROVIDER_ACCESS_MIGRATED,
     CONF_PROVIDERS,
 )
+from music_assistant.controllers.community_catalog.constants import MOVED_PROVIDER_DOMAINS
+from music_assistant.controllers.config.filesystem_consolidation import REMOVED_PROVIDER_DOMAINS
 from music_assistant.helpers.json import json_loads
 
 if TYPE_CHECKING:
@@ -70,7 +72,7 @@ async def migrate_provider_access(mass: MusicAssistant) -> None:
         for instance_id, raw_conf in mass.config.get(CONF_PROVIDERS, {}).items():
             try:
                 access = _access_for_source(mass, instance_id, raw_conf, users)
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - stored data of any shape, one bad source must not stop the rest
                 # fail closed: the source stays hidden until an admin sets its access
                 LOGGER.warning(
                     "Unable to convert the access of music source %s, it is hidden until an "
@@ -111,7 +113,14 @@ def _access_for_source(
     """
     if raw_conf.get("type") != ProviderType.MUSIC or raw_conf.get("access") is not None:
         return None
-    if mass.get_provider_manifest(raw_conf["domain"]).builtin:
+    domain = raw_conf["domain"]
+    # an SMB or NFS source becomes a Local files source, on this start or a later one, so it
+    # gets the record of one although its provider is gone; a provider that moved to the
+    # community catalog is not registered until it is installed, after this conversion
+    if (
+        domain not in REMOVED_PROVIDER_DOMAINS | MOVED_PROVIDER_DOMAINS
+        and mass.get_provider_manifest(domain).builtin
+    ):
         # the builtin provider serves the entire household and carries no access record
         return None
     listed_by = [user_id for user_id, user in users.items() if instance_id in user.sources]

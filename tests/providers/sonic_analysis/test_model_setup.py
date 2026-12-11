@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from music_assistant_models.enums import ContentType
+from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.errors import SetupFailedError, UnsupportedSystemError
 from music_assistant_models.media_items import AudioFormat
 
@@ -98,6 +98,7 @@ def _make_streamdetails(item_id: str = "track-1", duration: float | None = 60.0)
     sd = MagicMock()
     sd.item_id = item_id
     sd.provider = "test_provider"
+    sd.media_type = MediaType.TRACK
     sd.duration = duration
     return sd
 
@@ -320,3 +321,8 @@ async def test_start_analysis_declines_without_duration(duration: float | None) 
 
     assert result is False
     assert provider._sessions == {}
+
+
+def test_offered_music_tracks_only() -> None:
+    """The provider is offered music tracks only, never audiobooks, podcasts or radio."""
+    assert SonicAnalysisProvider.media_types == frozenset({MediaType.TRACK})

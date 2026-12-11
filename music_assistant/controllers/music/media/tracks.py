@@ -2,29 +2,37 @@
 
 from __future__ import annotations
 
+import time
+from collections import Counter
 from collections.abc import Iterable
+from contextlib import suppress
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from itertools import groupby
-from typing import TYPE_CHECKING, Any, Never, cast
+from typing import TYPE_CHECKING, Any, Final, Never, cast
 
 from aiohttp import ClientError
 from music_assistant_models.auth import Scope
 from music_assistant_models.enums import (
     ExternalID,
-    ImageType,
+    ListingType,
     MediaType,
     ProviderFeature,
     ProviderType,
+    SortDirection,
+    SortField,
 )
 from music_assistant_models.errors import (
     InvalidDataError,
     InvalidProviderID,
+    LoginFailed,
     MediaNotFoundError,
     MusicAssistantError,
+    ProviderPermissionDenied,
     ProviderUnavailableError,
     ResourceTemporarilyUnavailable,
+    RetriesExhausted,
     UnsupportedFeaturedException,
 )
 from music_assistant_models.helpers import create_safe_string
@@ -33,7 +41,6 @@ from music_assistant_models.media_items import (
     Artist,
     ItemMapping,
     ItemMappingSummary,
-    MediaItemImage,
     ProviderMapping,
     Track,
     TrackSummary,
@@ -46,10 +53,16 @@ from music_assistant.constants import (
     DB_TABLE_TRACK_ARTISTS,
     DB_TABLE_TRACKS,
 )
+from music_assistant.controllers.metadata.constants import MUSICBRAINZ_LINK_DOMAINS
+from music_assistant.controllers.music.constants import MATCH_SEARCH_LIMIT, SIMILAR_ITEMS_LIMIT
 from music_assistant.controllers.music.helpers import (
     provider_mappings_for_update,
     search_name_match_clause,
 )
+from music_assistant.controllers.music.listing import apply_listing, resolve_listing_sort
+from music_assistant.controllers.music.listing_cache import Listing, invalidate_listings
+from music_assistant.controllers.provider_proxy.aggregate import AggregateEvidence
+from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.compare import (
     TrackMatchConfidence,
     compare_artists,
@@ -57,21 +70,57 @@ from music_assistant.helpers.compare import (
     compare_track,
     compare_track_evidence,
     compare_track_title,
+    get_keep_remasters_apart,
     loose_compare_strings,
+    track_durations_agree,
+    tracks_share_title_or_artist,
 )
 from music_assistant.helpers.database import UNSET
+from music_assistant.helpers.external_ids import is_valid_isrc, normalize_external_id
 from music_assistant.helpers.json import json_loads, serialize_to_json
 from music_assistant.helpers.lyrics import extract_lrc_lyrics, normalize_lrc_lyrics
+from music_assistant.helpers.provider_access import visible_items
+from music_assistant.helpers.throttle_retry import is_rate_limit_error
 from music_assistant.models.music_provider import MusicProvider
+from music_assistant.providers.musicbrainz.provider import recording_matches_track
 
-from .base import MediaControllerBase, TrackSyncDetails
+from .base import (
+    EXTERNAL_ID_LOOKUP_ERRORS,
+    MAX_EXTERNAL_ID_MATCH_LOOKUPS,
+    MediaControllerBase,
+    TrackSyncDetails,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from music_assistant import MusicAssistant
-    from music_assistant.models.metadata_provider import MetadataProvider
-    from music_assistant.models.plugin import PluginProvider
+    from music_assistant.models.media_capabilities import MusicDiscoveryMixin
+    from music_assistant.providers.musicbrainz.models import MusicBrainzRecording
+
+
+# a provider that fails this many items in a row is dropped from the rest of a matching
+# run, so the remaining items do not each pay the same timeout or retry cycle
+MAX_CONSECUTIVE_PROVIDER_FAILURES: Final[int] = 3
+# how long a rate limited provider is left alone when it named no Retry-After
+DEFAULT_RATE_LIMIT_PAUSE: Final[int] = 60
+# the failures that say the provider itself can serve no item at all: it is unreachable
+# or it does not accept our credentials. A caller that walks many items stops asking it
+# instead of paying the same failure once per remaining item
+PROVIDER_UNUSABLE_ERRORS: Final[tuple[type[Exception], ...]] = (
+    LoginFailed,
+    ProviderUnavailableError,
+)
+# the ways a match attempt on one provider is expected to fail
+PROVIDER_MATCH_ERRORS: Final[tuple[type[Exception], ...]] = (
+    *PROVIDER_UNUSABLE_ERRORS,
+    ClientError,
+    OSError,
+    ProviderPermissionDenied,
+    ResourceTemporarilyUnavailable,
+    RetriesExhausted,
+    TimeoutError,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +144,93 @@ class TrackProviderMatchResult:
     ambiguous_confidence: TrackMatchConfidence | None = None
 
 
+@dataclass
+class ProviderMatchFailures:
+    """
+    Per-provider failure state shared by every item of one matching run.
+
+    A failed attempt marks the item it happened on, while a provider that can serve no
+    item at all is dropped for the rest of the run.
+    """
+
+    unusable: set[str] = field(default_factory=set)
+    consecutive_failures: Counter[str] = field(default_factory=Counter)
+    # monotonic deadline until which a rate limited provider is not asked again
+    rate_limited_until: dict[str, float] = field(default_factory=dict)
+
+    def blocked(self, provider_instance_id: str) -> bool:
+        """
+        Return whether a provider may no longer be asked for a match.
+
+        :param provider_instance_id: Provider instance to check.
+        """
+        return provider_instance_id in self.unusable
+
+    def mark_unusable(self, provider_instance_id: str) -> None:
+        """
+        Drop a provider from the remainder of this matching run.
+
+        :param provider_instance_id: Provider instance that can serve no further item.
+        """
+        self.unusable.add(provider_instance_id)
+
+    def rate_limited(self, provider_instance_id: str) -> bool:
+        """
+        Return whether a provider is still held back by a rate limit.
+
+        :param provider_instance_id: Provider instance to check.
+        """
+        deadline = self.rate_limited_until.get(provider_instance_id)
+        if deadline is None:
+            return False
+        if deadline <= time.monotonic():
+            # the wait is over, the provider takes part in the run again
+            del self.rate_limited_until[provider_instance_id]
+            return False
+        return True
+
+    def record_success(self, provider_instance_id: str) -> None:
+        """
+        Clear the failure streak of a provider that answered.
+
+        :param provider_instance_id: Provider instance that answered an attempt.
+        """
+        self.consecutive_failures.pop(provider_instance_id, None)
+
+    def record_failure(self, provider_instance_id: str, error: BaseException) -> None:
+        """
+        Record one failed attempt.
+
+        :param provider_instance_id: Provider instance the attempt was made on.
+        :param error: Error the attempt failed with.
+        """
+        if is_rate_limit_error(error):
+            # a rate limit lifts by itself, so the provider is held back for the wait it
+            # asked for rather than dropped. Not every provider paces itself behind a
+            # cooldown of its own, so the remaining items must not keep asking it
+            pause = getattr(error, "backoff_time", 0) or DEFAULT_RATE_LIMIT_PAUSE
+            self.rate_limited_until[provider_instance_id] = max(
+                self.rate_limited_until.get(provider_instance_id, 0.0),
+                time.monotonic() + pause,
+            )
+            return
+        if isinstance(error, PROVIDER_UNUSABLE_ERRORS):
+            self.mark_unusable(provider_instance_id)
+            return
+        self.consecutive_failures[provider_instance_id] += 1
+        if self.consecutive_failures[provider_instance_id] >= MAX_CONSECUTIVE_PROVIDER_FAILURES:
+            self.mark_unusable(provider_instance_id)
+
+
+def rate_limit_issue(provider_name: str) -> str:
+    """
+    Return the report text for an item a rate limited provider was not asked about.
+
+    :param provider_name: Display name of the rate limited provider.
+    """
+    return f"Rate limited on {provider_name}"
+
+
 @dataclass(frozen=True, slots=True)
 class TrackProviderEnrichment:
     """Track enriched with provider matches without changing the library."""
@@ -104,6 +240,7 @@ class TrackProviderEnrichment:
     ambiguous_providers: tuple[str, ...]
     failed_providers: tuple[str, ...]
     used_library_item: bool
+    rate_limited_providers: tuple[str, ...] = ()
 
 
 class TracksController(MediaControllerBase[Track]):
@@ -113,12 +250,19 @@ class TracksController(MediaControllerBase[Track]):
     media_type = MediaType.TRACK
     item_cls = Track
     summary_item_cls = TrackSummary
+    not_available_translation_key = "track_not_available_on_music_services"
 
     def __init__(self, mass: MusicAssistant) -> None:
         """Initialize class."""
         super().__init__(mass)
         # register (extra) api handlers
         api_base = self.api_base
+        self.mass.register_api_command(
+            f"music/{api_base}/letter_index",
+            self.letter_index,
+            required_scope=Scope.LIBRARY_READ,
+            allow_impersonation=True,
+        )
         self.mass.register_api_command(
             f"music/{api_base}/track_versions", self.versions, required_scope=Scope.LIBRARY_READ
         )
@@ -146,6 +290,7 @@ class TracksController(MediaControllerBase[Track]):
         SELECT
             tracks.*,
             {self._external_ids_query()} AS external_ids,
+            {self._favorite_query()} AS favorite,
             {self._provider_mappings_query()} AS provider_mappings,
 
             (SELECT JSON_GROUP_ARRAY(
@@ -162,10 +307,12 @@ class TracksController(MediaControllerBase[Track]):
                 'item_id', albums.item_id,
                 'provider', 'library',
                     'name', albums.name,
+                    'version', COALESCE(albums.version, ''),
                     'sort_name', albums.sort_name,
                     'media_type', 'album',
                     'year', albums.year,
                     'disc_number', album_tracks.disc_number,
+                    'disc_subtitle', album_tracks.disc_subtitle,
                     'track_number', album_tracks.track_number,
                     'images', json_extract(albums.metadata, '$.images')
                 ) FROM album_tracks
@@ -198,6 +345,7 @@ class TracksController(MediaControllerBase[Track]):
                     'sort_name', albums.sort_name,
                     'year', albums.year,
                     'disc_number', album_tracks.disc_number,
+                    'disc_subtitle', album_tracks.disc_subtitle,
                     'track_number', album_tracks.track_number,
                     'images', json_extract(albums.metadata, '$.images')
                 ) FROM album_tracks
@@ -236,14 +384,18 @@ class TracksController(MediaControllerBase[Track]):
                 item = await self.mass.music.get_item_by_uri(album_uri, allow_update_metadata=False)
                 if isinstance(item, Album):
                     track.album = item
-            elif provider_instance_id_or_domain == "library":
-                # grab the first album this track is attached to
+            elif track.provider == "library":
+                # grab the first album this track is attached to, on the user's sources; the
+                # row's album mapping is dropped when none is
+                track.album = None
                 for album_track_row in await self.mass.music.database.get_rows(
-                    DB_TABLE_ALBUM_TRACKS, {"track_id": int(item_id)}, limit=1
+                    DB_TABLE_ALBUM_TRACKS, {"track_id": int(track.item_id)}
                 ):
-                    track.album = await self.mass.music.albums.get_library_item(
-                        album_track_row["album_id"]
-                    )
+                    if album := await self.mass.music.albums.get_visible_library_item_by_prov_id(
+                        str(album_track_row["album_id"]), "library"
+                    ):
+                        track.album = album
+                        break
             elif isinstance(track.album, ItemMapping) or (track.album and not track.album.image):
                 track.album = await self.mass.music.albums.get(
                     track.album.item_id,
@@ -284,61 +436,58 @@ class TracksController(MediaControllerBase[Track]):
         search: str | None = None,
         limit: int = 500,
         offset: int = 0,
-        order_by: str = "sort_name",
+        order_by: str | None = None,
         provider: str | list[str] | None = None,
         genre: int | list[int] | None = None,
         played_only: bool = False,
         explicit: bool | None = None,
         *,
+        sort_field: SortField | None = None,
+        sort_direction: SortDirection | None = None,
         summary: bool = True,
         reachable_via: list[str] | None = None,
+        random_seed: int | None = None,
         **kwargs: Any,
     ) -> list[Track]:
         """
         Get in-database tracks.
 
-        :param favorite: Filter by favorite status.
+        :param favorite: Only include the current user's likes (True) or dislikes (False).
         :param search: Filter by search query.
         :param limit: Maximum number of items to return.
         :param offset: Number of items to skip.
-        :param order_by: Order by field (e.g. 'sort_name', 'timestamp_added').
+        :param random_seed: Keep random ordering stable across pages with the same seed.
+        :param order_by: DEPRECATED - use sort_field and sort_direction instead.
         :param provider: Filter by provider instance ID (single string or list).
         :param genre: Filter by genre id(s).
         :param played_only: Filter to only played tracks.
         :param explicit: Filter by explicit content (True=only explicit, False=no explicit, None=all).
+        :param sort_field: Sort field to use.
+        :param sort_direction: Sort direction, the field's default when omitted.
         :param summary: When True (default), return slim summary items containing only the
             fields needed for a list view. Set to False to get fully hydrated items.
         :param reachable_via: Restrict results to items with a provider mapping reachable
             through one of these provider instance ids (OR semantics). See
             `MediaControllerBase.library_items` for the full semantics.
         """
+        field, direction = self.resolve_sort(sort_field, sort_direction, order_by)
         reachable_via = self._resolve_reachable_via(reachable_via)
         if reachable_via is not None and not reachable_via:
             return []
         extra_query_params: dict[str, Any] = {}
-        extra_query_parts: list[str] = []
+        # Apply explicit content filter
+        extra_query_parts = self._library_filter_parts(explicit)
         extra_join_parts: list[str] = []
 
-        # Apply explicit content filter
-        if explicit is not None:
-            if explicit:
-                # Only explicit tracks
-                extra_query_parts.append("json_extract(tracks.metadata, '$.explicit') = 1")
-            else:
-                # No explicit tracks (null or false)
-                extra_query_parts.append(
-                    "(json_extract(tracks.metadata, '$.explicit') IS NULL "
-                    "OR json_extract(tracks.metadata, '$.explicit') = 0)"
-                )
-
-        if (order_by and "track_artist_name" in order_by) or (search and " - " in search):
+        artist_join_added = False
+        if field == SortField.ARTIST_NAME:
             extra_join_parts.append(
                 "JOIN track_artists ON track_artists.track_id = tracks.item_id "
-                "JOIN artists ON artists.item_id = track_artists.artist_id "
+                "JOIN artists ON artists.item_id = track_artists.artist_id"
             )
+            artist_join_added = True
 
         if search and " - " in search:
-            # handle combined artist + title search
             artist_str, title_str = search.split(" - ", 1)
             search = None
             title_str = create_safe_string(title_str, True, True)
@@ -346,16 +495,30 @@ class TracksController(MediaControllerBase[Track]):
             extra_query_parts.append(
                 search_name_match_clause("tracks", title_str, "search_title", extra_query_params)
             )
-            extra_query_parts.append(
-                search_name_match_clause("artists", artist_str, "search_artist", extra_query_params)
-            )
+            if not artist_join_added:
+                extra_join_parts.append(
+                    "JOIN track_artists ON track_artists.track_id = tracks.item_id "
+                    "JOIN artists ON artists.item_id = track_artists.artist_id "
+                    "AND "
+                    + search_name_match_clause(
+                        "artists", artist_str, "search_artist", extra_query_params
+                    )
+                )
+                artist_join_added = True
+            else:
+                extra_query_parts.append(
+                    search_name_match_clause(
+                        "artists", artist_str, "search_artist", extra_query_params
+                    )
+                )
         result = await self.get_library_items_by_query(
             favorite=favorite,
             search=search,
             genre_ids=genre,
             limit=limit,
             offset=offset,
-            order_by=order_by,
+            sort_field=field,
+            sort_direction=direction,
             provider_filter=self._provider_filter_considering_reachability(provider, reachable_via),
             extra_query_parts=extra_query_parts,
             extra_query_params=extra_query_params,
@@ -364,11 +527,12 @@ class TracksController(MediaControllerBase[Track]):
             in_library_only=True,
             summary=summary,
             reachable_via=reachable_via,
+            random_seed=random_seed,
         )
         if search and len(result) < 25 and not offset:
             # append artist items to result
             artist_search_str = create_safe_string(search, True, True)
-            if order_by and "track_artist_name" in order_by:
+            if artist_join_added:
                 # JOIN already exists for sorting, only add WHERE clause
                 extra_query_parts.append(
                     search_name_match_clause(
@@ -391,7 +555,8 @@ class TracksController(MediaControllerBase[Track]):
                 search=None,
                 genre_ids=genre,
                 limit=limit,
-                order_by=order_by,
+                sort_field=field,
+                sort_direction=direction,
                 provider_filter=self._provider_filter_considering_reachability(
                     provider, reachable_via
                 ),
@@ -401,44 +566,129 @@ class TracksController(MediaControllerBase[Track]):
                 in_library_only=True,
                 summary=summary,
                 reachable_via=reachable_via,
+                random_seed=random_seed,
             ):
                 # prevent duplicates (when artist is also in the title)
                 if _track.uri not in existing_uris:
                     result.append(_track)
         return result
 
+    async def letter_index(
+        self,
+        favorite: bool | None = None,
+        search: str | None = None,
+        provider: str | list[str] | None = None,
+        genre: int | list[int] | None = None,
+        played_only: bool = False,
+        explicit: bool | None = None,
+        *,
+        sort_field: SortField | None = None,
+        sort_direction: SortDirection | None = None,
+        reachable_via: list[str] | None = None,
+    ) -> list[dict[str, str | int]]:
+        """
+        Return where each starting letter begins in the in-database tracks listing.
+
+        Each entry holds a letter ("A" to "Z", or "#" for anything else) and the offset of
+        its first track in ``library_items`` for the same arguments, in listing order.
+        Empty when sorted on anything but name or sort name, or when searching.
+
+        :param favorite: Only include the current user's likes (True) or dislikes (False).
+        :param search: Filter by search query.
+        :param provider: Filter by provider instance ID (single string or list).
+        :param genre: Filter by genre id(s).
+        :param played_only: Filter to only played tracks.
+        :param explicit: Filter by explicit content (True=only explicit, False=no explicit, None=all).
+        :param sort_field: Sort field to use.
+        :param sort_direction: Sort direction, the field's default when omitted.
+        :param reachable_via: Restrict results to items with a provider mapping reachable
+            through one of these provider instance ids, see `library_items`.
+        """
+        query_params: dict[str, Any] = {}
+        return await self._library_letter_index(
+            self._library_filter_parts(explicit),
+            query_params,
+            favorite=favorite,
+            search=search,
+            provider=provider,
+            genre=genre,
+            played_only=played_only,
+            sort_field=sort_field,
+            sort_direction=sort_direction,
+            reachable_via=reachable_via,
+        )
+
     async def versions(
         self,
         item_id: str,
         provider_instance_id_or_domain: str,
-    ) -> UniqueList[Track]:
-        """Return all versions of a track we can find on all providers."""
-        track = await self.get(item_id, provider_instance_id_or_domain)
-        search_query = f"{track.artist_str} - {track.name}"
-        result: UniqueList[Track] = UniqueList()
-        for provider_id in self.mass.music.get_unique_providers():
-            provider = self.mass.get_provider(provider_id)
-            if not isinstance(provider, MusicProvider):
-                continue
-            if MediaType.TRACK not in provider.supported_media_types:
-                continue
-            result.extend(
-                prov_item
-                for prov_item in await self.search(search_query, provider_id)
-                if loose_compare_strings(track.name, prov_item.name)
-                and compare_artists(prov_item.artists, track.artists, any_match=True)
-                # make sure that the 'base' version is NOT included
-                and not track.provider_mappings.intersection(prov_item.provider_mappings)
-            )
-        return result
+        search: str | None = None,
+        sort_field: SortField | None = None,
+        sort_direction: SortDirection | None = None,
+        limit: int | None = 500,
+        offset: int = 0,
+        random_seed: int | None = None,
+    ) -> list[Track]:
+        """
+        Return the versions of a track on all providers, searched, sorted and paged.
+
+        :param item_id: The track id on the provider, or its library id.
+        :param provider_instance_id_or_domain: The provider the id belongs to, or "library".
+        :param search: Only list the versions whose name, album name or artist name contains
+            this text.
+        :param sort_field: Sort field, the order the providers list them in (ORIGINAL) when
+            omitted.
+        :param sort_direction: Sort direction, the field's default when omitted.
+        :param limit: Maximum number of versions to return; 0 returns them all.
+        :param offset: Number of versions to skip.
+        :param random_seed: Keep random ordering stable across pages with the same seed.
+        :raises InvalidDataError: When the sort field is not offered for versions.
+        """
+        return await self._versions_listing(
+            item_id,
+            provider_instance_id_or_domain,
+            lambda provider_id: self._assemble_versions(item_id, provider_id),
+            search=search,
+            sort_field=sort_field,
+            sort_direction=sort_direction,
+            limit=limit,
+            offset=offset,
+            random_seed=random_seed,
+        )
 
     async def albums(
         self,
         item_id: str,
         provider_instance_id_or_domain: str,
         in_library_only: bool = False,
-    ) -> UniqueList[Album]:
-        """Return all albums the track appears on."""
+        search: str | None = None,
+        sort_field: SortField | None = None,
+        sort_direction: SortDirection | None = None,
+        limit: int | None = 500,
+        offset: int = 0,
+        random_seed: int | None = None,
+    ) -> list[Album]:
+        """
+        Return the albums a track appears on, searched, sorted and paged.
+
+        The albums are found through a search on the library and all providers, whose
+        results the search keeps for a while.
+
+        :param item_id: The track id on the provider, or its library id.
+        :param provider_instance_id_or_domain: The provider the id belongs to, or "library".
+        :param in_library_only: Only list the albums that are in the library.
+        :param search: Only list the albums whose name or artist name contains this text.
+        :param sort_field: Sort field, the order the search finds them in (ORIGINAL) when
+            omitted.
+        :param sort_direction: Sort direction, the field's default when omitted.
+        :param limit: Maximum number of albums to return; 0 returns them all.
+        :param offset: Number of albums to skip.
+        :param random_seed: Keep random ordering stable across pages with the same seed.
+        :raises InvalidDataError: When the sort field is not offered for track albums.
+        """
+        sort_field, sort_direction = resolve_listing_sort(
+            ListingType.TRACK_ALBUMS, sort_field, sort_direction
+        )
         full_track = await self.get(item_id, provider_instance_id_or_domain)
         db_items = (
             await self.get_library_track_albums(full_track.item_id)
@@ -471,125 +721,191 @@ class TracksController(MediaControllerBase[Track]):
                 continue
             unique_ids.add(unique_id)
             # prefer db item
-            if db_item := await self.mass.music.albums.get_library_item_by_prov_id(
+            if db_item := await self.mass.music.albums.get_visible_library_item_by_prov_id(
                 prov_item.album.item_id, prov_item.album.provider
             ):
                 result.append(db_item)
             elif not in_library_only and isinstance(prov_item.album, Album):
                 result.append(prov_item.album)
-        return result
+        return apply_listing(
+            result,
+            ListingType.TRACK_ALBUMS,
+            search=search,
+            sort_field=sort_field,
+            sort_direction=sort_direction,
+            limit=limit,
+            offset=offset,
+            random_seed=random_seed,
+        )
 
     async def similar_tracks(
         self,
         item_id: str,
         provider_instance_id_or_domain: str,
-        limit: int = 25,
+        limit: int | None = 500,
         allow_lookup: bool = False,
         preferred_provider_instances: list[str] | None = None,
+        search: str | None = None,
+        sort_field: SortField | None = None,
+        sort_direction: SortDirection | None = None,
+        offset: int = 0,
+        random_seed: int | None = None,
     ) -> list[Track]:
         """
-        Get a list of similar tracks for the given track.
+        Return the tracks similar to a track, searched, sorted and paged.
+
+        The listing holds at most SIMILAR_ITEMS_LIMIT tracks, from the first provider to answer.
+        Asked without a lookup or preferred providers, it is assembled once and served from
+        the cache for a while.
 
         :param item_id: The item ID of the track.
         :param provider_instance_id_or_domain: The provider instance ID or domain.
-        :param limit: Maximum number of similar tracks to return.
+        :param limit: Maximum number of similar tracks to return; 0 returns them all.
         :param allow_lookup: Allow lookup on other providers if not found.
         :param preferred_provider_instances: List of preferred provider instance IDs to use.
-            When provided, these providers will be tried first before falling back to others.
+            When provided, these are tried first among the track's own music providers.
+        :param search: Only list the tracks whose name, album name or artist name contains
+            this text.
+        :param sort_field: Sort field, the provider's ranking (ORIGINAL) when omitted.
+        :param sort_direction: Sort direction, the field's default when omitted.
+        :param offset: Number of similar tracks to skip.
+        :param random_seed: Keep random ordering stable across pages with the same seed.
         :raises MusicAssistantError: When no provider can complete the request.
+        :raises InvalidDataError: When the sort field is not offered for similar tracks.
         """
-        ref_item = await self.get(item_id, provider_instance_id_or_domain)
-
-        # Sort provider mappings to prefer user's provider instances
-        def sort_key(mapping: ProviderMapping) -> tuple[int, int]:
-            # Primary sort: preferred providers first (0), then others (1)
-            preferred = (
-                0
-                if preferred_provider_instances
-                and mapping.provider_instance in preferred_provider_instances
-                else 1
-            )
-            # Secondary sort: by quality (higher is better, so negate)
-            quality = -(mapping.quality or 0)
-            return (preferred, quality)
-
-        sorted_mappings = sorted(ref_item.provider_mappings, key=sort_key)
-        last_provider_error: MusicAssistantError | ClientError | OSError | TimeoutError | None = (
-            None
+        sort_field, sort_direction = resolve_listing_sort(
+            ListingType.SIMILAR_TRACKS, sort_field, sort_direction
         )
-        provider_responded = False
-
-        # Try preferred providers first, then fall back to others
-        for prov_mapping in sorted_mappings:
-            prov = self.mass.get_provider(prov_mapping.provider_instance)
-            if (
-                not isinstance(prov, MusicProvider)
-                or ProviderFeature.SIMILAR_TRACKS not in prov.supported_features
-            ):
-                continue
-            result, error = await self._get_similar_tracks_from_provider(
-                prov, ref_item, limit, provider_track_id=prov_mapping.item_id
+        if allow_lookup or preferred_provider_instances:
+            # a lookup or a preference changes what is assembled, so that listing is not kept
+            assembled = await self._assemble_similar_tracks(
+                item_id,
+                provider_instance_id_or_domain,
+                allow_lookup=allow_lookup,
+                preferred_provider_instances=preferred_provider_instances,
             )
-            if error is not None:
-                last_provider_error = error
-                continue
-            if result is None:
-                continue
-            provider_responded = True
-            if result:
-                return result
-
-        # Fallback: consult metadata/plugin providers that claim SIMILAR_TRACKS
-        for prov in self.mass.get_providers_supporting_feature(
-            ProviderFeature.SIMILAR_TRACKS,
-            priority=(ProviderType.METADATA, ProviderType.PLUGIN),
-        ):
-            cross_prov = cast("MetadataProvider | PluginProvider", prov)
-            result, error = await self._get_similar_tracks_from_provider(
-                cross_prov, ref_item, limit
+            tracks = assembled.items
+        else:
+            tracks = await self._cached_item_listing(
+                ListingType.SIMILAR_TRACKS,
+                item_id,
+                provider_instance_id_or_domain,
+                lambda instance_id: self._assemble_similar_tracks(item_id, instance_id),
+                item_type=Track,
             )
-            if error is not None:
-                last_provider_error = error
-                continue
-            if result is None:
-                continue
-            provider_responded = True
-            if result:
-                return result
+        # the cached listing is shared by all users, so it is narrowed on every read
+        return apply_listing(
+            visible_items(self.mass, tracks, get_current_user()),
+            ListingType.SIMILAR_TRACKS,
+            search=search,
+            sort_field=sort_field,
+            sort_direction=sort_direction,
+            limit=limit,
+            offset=offset,
+            random_seed=random_seed,
+        )
 
-        if not allow_lookup:
-            if not provider_responded and last_provider_error is not None:
-                self._raise_similar_tracks_provider_error(ref_item, last_provider_error)
-            return []
+    def can_look_up_recordings(self) -> bool:
+        """Return whether a track can be looked up by its recording id for the current user."""
+        # the music sources the lookup asks: the ones MusicBrainz links a recording to, and
+        # the ones that find a track by the ISRC of the recording
+        return any(
+            provider.domain in MUSICBRAINZ_LINK_DOMAINS
+            or ProviderFeature.TRACK_BY_EXTERNAL_ID in provider.supported_features
+            for provider in self.mass.music.providers
+        )
 
+    async def resolve_musicbrainz_recording(
+        self,
+        recording: MusicBrainzRecording,
+        accept: Callable[[Track], bool] | None = None,
+    ) -> Track | None:
+        """
+        Return the track MusicBrainz links a recording to on one of the user's music providers.
+
+        Only the first provider the recording is linked to is asked.
+
+        :param recording: The MusicBrainz recording, with its links and artist credits.
+        :param accept: Tells whether the linked track is the one looked for; one that is the
+            recording by title and credited artist is when omitted.
+        :raises MusicAssistantError: The linked provider could not hand the track over, which
+            says nothing about whether it has it.
+        """
+        linked = await self._linked_provider_mappings(recording.relations)
+        if not linked:
+            return None
+        mapping = linked[0]
         try:
-            result, error = await self._lookup_similar_tracks_provider(ref_item, limit)
-        except UnsupportedFeaturedException:
-            if provider_responded:
-                return []
-            if last_provider_error is not None:
-                self._raise_similar_tracks_provider_error(ref_item, last_provider_error)
-            raise
-        if error is not None:
-            last_provider_error = error
-        if result is not None:
-            provider_responded = True
-            if result:
-                return result
-
-        if not provider_responded and last_provider_error is not None:
-            self._raise_similar_tracks_provider_error(ref_item, last_provider_error)
-        return []
+            track = await self.get_provider_item(
+                mapping.item_id,
+                mapping.provider_instance,
+                allow_fallback=False,
+                strict_provider_instance=True,
+            )
+        except MediaNotFoundError:
+            self.logger.debug(
+                "%s no longer has the track MusicBrainz links recording %s to",
+                mapping.provider_instance,
+                recording.id,
+            )
+            return None
+        if not (accept(track) if accept else recording_matches_track(recording, track)):
+            self.logger.debug(
+                "Track %s on %s is not what recording %s was looked up for",
+                track.name,
+                mapping.provider_instance,
+                recording.id,
+            )
+            return None
+        return track
 
     async def remove_item_from_library(self, item_id: str | int, recursive: bool = True) -> None:
         """Delete record from the database."""
         db_id = int(item_id)  # ensure integer
+        # remove the item before its relations so failed analysis cleanup leaves it intact
+        await super().remove_item_from_library(db_id)
         # delete entry(s) from albumtracks table
         await self.mass.music.database.delete(DB_TABLE_ALBUM_TRACKS, {"track_id": db_id})
         # delete entry(s) from trackartists table
         await self.mass.music.database.delete(DB_TABLE_TRACK_ARTISTS, {"track_id": db_id})
-        # delete the track itself from db
-        await super().remove_item_from_library(db_id)
+
+    async def remove_album_link(self, item_id: str | int, album_id: str | int) -> None:
+        """
+        Remove a library track from a library album, keeping both items.
+
+        :param item_id: The library item id of the track.
+        :param album_id: The library item id of the album.
+        """
+        db_id = int(item_id)  # ensure integer
+        db_album_id = int(album_id)  # ensure integer
+        await self.mass.music.database.delete(
+            DB_TABLE_ALBUM_TRACKS, {"track_id": db_id, "album_id": db_album_id}
+        )
+        with suppress(MediaNotFoundError):
+            await invalidate_listings(
+                self.mass, await self.mass.music.albums.get_library_item(db_album_id)
+            )
+        with suppress(MediaNotFoundError):
+            await invalidate_listings(self.mass, await self.get_library_item(db_id))
+
+    async def clear_album_track_number(self, item_id: str | int, album_id: str | int) -> None:
+        """
+        Clear the track number of a library track on a library album.
+
+        :param item_id: The library item id of the track.
+        :param album_id: The library item id of the album.
+        """
+        db_id = int(item_id)  # ensure integer
+        db_album_id = int(album_id)  # ensure integer
+        await self.mass.music.database.update(
+            DB_TABLE_ALBUM_TRACKS, {"track_id": db_id, "album_id": db_album_id}, {"track_number": 0}
+        )
+        with suppress(MediaNotFoundError):
+            await invalidate_listings(
+                self.mass, await self.mass.music.albums.get_library_item(db_album_id)
+            )
+        with suppress(MediaNotFoundError):
+            await invalidate_listings(self.mass, await self.get_library_item(db_id))
 
     async def set_identifiers(
         self,
@@ -642,7 +958,43 @@ class TracksController(MediaControllerBase[Track]):
         if not changed:
             return
 
+        await self.merge_recording_duplicates(track)
         await self.update_item_in_library(int(track.item_id), track)
+
+    async def merge_recording_duplicates(self, track: Track) -> set[str]:
+        """
+        Merge other library tracks of the same MusicBrainz recording into this track.
+
+        :param track: The library track whose recording id to look for.
+        :return: The library ids of the tracks that were merged into it.
+        """
+        recording_ids = self._recording_ids(track)
+        if len(recording_ids) != 1:
+            return set()
+        merged: set[str] = set()
+        for other in await self.get_library_items_by_external_id(
+            recording_ids.pop(), ExternalID.MB_RECORDING, limit=None
+        ):
+            if (
+                int(other.item_id) == int(track.item_id)
+                or len(self._recording_ids(other)) != 1
+                or not track_durations_agree(other, track)
+                or not await self._confirm_library_candidate(other, track)
+            ):
+                continue
+            self.logger.debug(
+                "Merging track item id %s into item id %s: both are recording %s",
+                other.item_id,
+                track.item_id,
+                track.mbid,
+            )
+            merged_item = await self.merge_library_items(track.item_id, other.item_id)
+            track.provider_mappings.update(merged_item.provider_mappings)
+            if merged_item.duration > 0:
+                track.duration = merged_item.duration
+            track.date_added = merged_item.date_added
+            merged.add(other.item_id)
+        return merged
 
     async def get_preview_url(self, provider_instance_id_or_domain: str, item_id: str) -> str:
         """Return url to short preview sample."""
@@ -665,8 +1017,10 @@ class TracksController(MediaControllerBase[Track]):
         )
         query = f"{DB_TABLE_ALBUMS}.item_id in ({subquery})"
         return await self.mass.music.albums.get_library_items_by_query(
+            limit=0,
             extra_query_parts=[query],
             extra_query_params={"track_id": db_id},
+            provider_filter=self._ensure_provider_filter(None),
             in_library_only=True,
         )
 
@@ -796,10 +1150,11 @@ class TracksController(MediaControllerBase[Track]):
         minimum_confidence: TrackMatchConfidence = TrackMatchConfidence.LIKELY,
         provider_instance_ids: set[str] | None = None,
         trust_track_mappings: bool = True,
-        failed_provider_instances: set[str] | None = None,
+        provider_failures: ProviderMatchFailures | None = None,
         evidence_provider_instances: set[str] | None = None,
         known_dead_mappings: frozenset[tuple[str, str]] | None = None,
         search_non_streaming_without_mapping: bool = False,
+        skip_streaming_after_local_match: bool = False,
     ) -> TrackProviderEnrichment:
         """
         Resolve missing provider mappings without updating the library.
@@ -808,13 +1163,16 @@ class TracksController(MediaControllerBase[Track]):
         :param minimum_confidence: Lowest confidence that may be accepted.
         :param provider_instance_ids: Provider instances to search for a match.
         :param trust_track_mappings: Treat mappings attached to the source track as exact.
-        :param failed_provider_instances: Provider instances already known unavailable.
+        :param provider_failures: Per-provider failure state shared with the other items
+            of this matching run.
         :param evidence_provider_instances: Provider instances allowed for album-evidence
             hydration. Defaults to ``provider_instance_ids``.
         :param known_dead_mappings: Exact ``(instance_id, item_id)`` pairs already
             confirmed unresolvable.
         :param search_non_streaming_without_mapping: Search non-streaming targets even
             without an existing mapping. Only use with an explicit target set.
+        :param skip_streaming_after_local_match: Leave streaming providers out when the
+            track already has, or gets, a match on a non-streaming provider.
         """
         library_track = await self.get_library_match(track)
         enriched_track = deepcopy(track)
@@ -836,13 +1194,15 @@ class TracksController(MediaControllerBase[Track]):
         if evidence_provider_instances is None:
             evidence_provider_instances = provider_instance_ids
         matches: list[TrackProviderMatch] = []
+        failures = provider_failures if provider_failures is not None else ProviderMatchFailures()
         providers, failed_providers = self._resolve_allowed_providers(
-            provider_instance_ids, failed_provider_instances
+            provider_instance_ids, failures
         )
         (
             provider_matches,
             ambiguous_providers,
             ambiguous_confidence,
+            rate_limited_providers,
         ) = await self._query_provider_matches(
             track,
             providers,
@@ -851,10 +1211,11 @@ class TracksController(MediaControllerBase[Track]):
             evidence_provider_instances=evidence_provider_instances,
             trust_track_mappings=trust_track_mappings,
             existing_domains=existing_domains,
-            failed_provider_instances=failed_provider_instances,
+            provider_failures=failures,
             failed_providers=failed_providers,
             known_dead_mappings=known_dead_mappings,
             search_non_streaming_without_mapping=search_non_streaming_without_mapping,
+            skip_streaming_after_local_match=skip_streaming_after_local_match,
         )
         (
             provider_matches,
@@ -886,6 +1247,7 @@ class TracksController(MediaControllerBase[Track]):
             ambiguous_providers=tuple(ambiguous_providers),
             failed_providers=tuple(failed_providers),
             used_library_item=library_track is not None,
+            rate_limited_providers=tuple(rate_limited_providers),
         )
 
     async def match_provider(
@@ -894,21 +1256,31 @@ class TracksController(MediaControllerBase[Track]):
         provider: MusicProvider,
         strict: bool = True,
         ref_albums: list[Album] | None = None,
+        *,
+        match_remasters: bool = False,
     ) -> list[ProviderMapping]:
         """
         Try to find match on (streaming) provider for the provided track.
 
-        This is used to link objects of different providers/qualities together.
+        This is used to link objects of different providers/qualities together. A provider
+        that supports ISRC lookups is asked for the track by ISRC before it is searched.
+
+        :param match_remasters: Ignore the option that keeps remastered versions apart. Do not
+            link such a match to the track.
         """
         if ref_albums is None:
-            ref_albums = await self.albums(base_track.item_id, base_track.provider)
+            ref_albums = await self.albums(base_track.item_id, base_track.provider, limit=None)
         self.logger.debug("Trying to match track %s on provider %s", base_track.name, provider.name)
         matches: list[ProviderMapping] = []
+        if ProviderFeature.TRACK_BY_EXTERNAL_ID in provider.supported_features:
+            matches = await self._match_provider_by_isrc(
+                base_track, provider, strict, ref_albums, match_remasters
+            )
         for artist in base_track.artists:
             if matches:
                 break
             search_str = f"{artist.name} - {base_track.name}"
-            search_result = await self.search(search_str, provider.domain)
+            search_result = await self.search(search_str, provider.domain, limit=MATCH_SEARCH_LIMIT)
             for search_result_item in search_result:
                 if not search_result_item.available:
                     continue
@@ -921,7 +1293,13 @@ class TracksController(MediaControllerBase[Track]):
                     search_result_item.provider,
                     fallback=search_result_item,
                 )
-                if compare_track(base_track, prov_track, strict=strict, track_albums=ref_albums):
+                if compare_track(
+                    base_track,
+                    prov_track,
+                    strict=strict,
+                    track_albums=ref_albums,
+                    match_remasters=match_remasters,
+                ):
                     matches.extend(prov_track.provider_mappings)
 
         if not matches:
@@ -941,11 +1319,13 @@ class TracksController(MediaControllerBase[Track]):
         if db_track.provider != "library":
             return  # Matching only supported for database items
 
-        track_albums = await self.albums(db_track.item_id, db_track.provider)
+        track_albums = await self.albums(db_track.item_id, db_track.provider, limit=None)
         # try to find match on all providers
-        processed_domains = set()
+        cur_provider_domains = {
+            x.provider_domain for x in db_track.provider_mappings if x.available
+        }
         for provider in self.mass.music.providers:
-            if provider.domain in processed_domains:
+            if provider.domain in cur_provider_domains:
                 continue
             if ProviderFeature.SEARCH not in provider.supported_features:
                 continue
@@ -959,7 +1339,60 @@ class TracksController(MediaControllerBase[Track]):
             ):
                 # 100% match, we update the db with the additional provider mapping(s)
                 await self.add_provider_mappings(db_track.item_id, match)
-                processed_domains.add(provider.domain)
+                cur_provider_domains.add(provider.domain)
+
+    async def _match_provider_by_isrc(
+        self,
+        base_track: Track,
+        provider: MusicProvider,
+        strict: bool,
+        ref_albums: list[Album],
+        match_remasters: bool,
+    ) -> list[ProviderMapping]:
+        """Return the mappings of the provider track one of the base track's ISRCs resolves to."""
+        # the order only makes the choice of looked-up ISRCs deterministic
+        isrcs = sorted(
+            {
+                normalize_external_id(ExternalID.ISRC, value)
+                for external_id_type, value in base_track.external_ids
+                if external_id_type == ExternalID.ISRC and is_valid_isrc(value)
+            }
+        )
+        for isrc in isrcs[:MAX_EXTERNAL_ID_MATCH_LOOKUPS]:
+            try:
+                prov_track = await provider.get_track_by_external_id(isrc, ExternalID.ISRC)
+            except EXTERNAL_ID_LOOKUP_ERRORS as err:
+                self.logger.debug(
+                    "ISRC %s lookup on provider %s failed: %s", isrc, provider.name, err
+                )
+                continue
+            if prov_track is None or not prov_track.available:
+                continue
+            # the hit carries the queried ISRC by construction, which the track comparison
+            # accepts on its own, so the basic comparison a search result gets is made
+            # without it: a wrongly tagged ISRC must not map an unrelated song
+            candidate = replace(
+                prov_track,
+                external_ids={
+                    (kind, value)
+                    for kind, value in prov_track.external_ids
+                    if not (
+                        kind == ExternalID.ISRC
+                        and normalize_external_id(ExternalID.ISRC, value) == isrc
+                    )
+                },
+            )
+            if not compare_media_item(base_track, candidate, strict=False):
+                continue
+            if compare_track(
+                base_track,
+                prov_track,
+                strict=strict,
+                track_albums=ref_albums,
+                match_remasters=match_remasters,
+            ):
+                return list(prov_track.provider_mappings)
+        return []
 
     async def _search_provider_track_matches(
         self,
@@ -994,8 +1427,10 @@ class TracksController(MediaControllerBase[Track]):
                     limit=5,
                     allowed_provider_instances=allowed_provider_instances,
                 )
-            except ResourceTemporarilyUnavailable:
-                if candidates:
+            except ResourceTemporarilyUnavailable as err:
+                # a rate limit is raised even with a candidate in hand, so the caller
+                # pauses the provider instead of asking it again for the next item
+                if candidates and not is_rate_limit_error(err):
                     break
                 raise
             for search_result in search_results.tracks:
@@ -1198,6 +1633,8 @@ class TracksController(MediaControllerBase[Track]):
                 MediaNotFoundError,
                 ProviderUnavailableError,
                 ResourceTemporarilyUnavailable,
+                # a rate limit the retry helper gave up on, album evidence is optional
+                RetriesExhausted,
                 ClientError,
                 OSError,
                 TimeoutError,
@@ -1313,36 +1750,61 @@ class TracksController(MediaControllerBase[Track]):
         evidence_provider_instances: set[str] | None,
         trust_track_mappings: bool,
         existing_domains: set[str],
-        failed_provider_instances: set[str] | None,
+        provider_failures: ProviderMatchFailures,
         failed_providers: list[str],
         known_dead_mappings: frozenset[tuple[str, str]] | None = None,
         search_non_streaming_without_mapping: bool = False,
+        skip_streaming_after_local_match: bool = False,
     ) -> tuple[
-        list[tuple[MusicProvider, TrackProviderMatch]], list[str], TrackMatchConfidence | None
+        list[tuple[MusicProvider, TrackProviderMatch]],
+        list[str],
+        TrackMatchConfidence | None,
+        list[str],
     ]:
         """
         Query every allowed provider for a match, deferring accept/reject decisions.
 
-        Returns matches plus ambiguous providers and the highest ambiguous tier.
+        Returns matches plus ambiguous providers, the highest ambiguous tier and the
+        providers that are rate limiting us.
         """
         base_album: Album | ItemMapping | None = None
         base_album_loaded = False
         provider_matches: list[tuple[MusicProvider, TrackProviderMatch]] = []
         ambiguous_providers: list[str] = []
         ambiguous_confidence: TrackMatchConfidence | None = None
+        rate_limited_providers: list[str] = []
+        has_local_copy = False
+        if skip_streaming_after_local_match:
+            # non-streaming providers first, so their matches are known before streaming ones
+            providers = sorted(providers, key=lambda provider: provider.is_streaming_provider)
+            has_local_copy = any(
+                not provider.is_streaming_provider and provider.domain in existing_domains
+                for provider in providers
+            )
         for provider in providers:
-            if (
-                failed_provider_instances is not None
-                and provider.instance_id in failed_provider_instances
-            ):
+            if provider_failures.blocked(provider.instance_id):
                 continue
             if provider.domain in existing_domains:
                 continue
+            if (
+                skip_streaming_after_local_match
+                and provider.is_streaming_provider
+                and (
+                    has_local_copy
+                    or any(not prov.is_streaming_provider for prov, _ in provider_matches)
+                )
+            ):
+                break
             if (
                 not provider.is_streaming_provider
                 and not search_non_streaming_without_mapping
                 and not self._get_provider_mapping(mapping_source, provider)
             ):
+                continue
+            if provider_failures.rate_limited(provider.instance_id):
+                # the provider asked to be left alone, so this item is reported as
+                # skipped instead of costing a request the provider would refuse
+                rate_limited_providers.append(provider.name)
                 continue
             if not base_album_loaded:
                 base_album = await self._get_full_track_album(
@@ -1360,15 +1822,17 @@ class TracksController(MediaControllerBase[Track]):
                     trust_base_mapping=trust_track_mappings,
                     known_dead_mappings=known_dead_mappings,
                 )
-            except (
-                ResourceTemporarilyUnavailable,
-                ProviderUnavailableError,
-                ClientError,
-                OSError,
-                TimeoutError,
-            ) as err:
-                if failed_provider_instances is not None:
-                    failed_provider_instances.add(provider.instance_id)
+            except PROVIDER_MATCH_ERRORS as err:
+                provider_failures.record_failure(provider.instance_id, err)
+                if is_rate_limit_error(err):
+                    self.logger.info(
+                        "Rate limited matching %s on provider %s: %s",
+                        track.name,
+                        provider.name,
+                        err,
+                    )
+                    rate_limited_providers.append(provider.name)
+                    continue
                 self.logger.warning(
                     "Failed to match %s on provider %s: %s",
                     track.name,
@@ -1386,6 +1850,7 @@ class TracksController(MediaControllerBase[Track]):
                 )
                 failed_providers.append(provider.name)
                 continue
+            provider_failures.record_success(provider.instance_id)
             if result.match:
                 provider_matches.append((provider, result.match))
             elif result.ambiguous:
@@ -1395,46 +1860,43 @@ class TracksController(MediaControllerBase[Track]):
                     or result.ambiguous_confidence > ambiguous_confidence
                 ):
                     ambiguous_confidence = result.ambiguous_confidence
-        return provider_matches, ambiguous_providers, ambiguous_confidence
+        return provider_matches, ambiguous_providers, ambiguous_confidence, rate_limited_providers
 
     def _resolve_allowed_providers(
         self,
         provider_instance_ids: set[str] | None,
-        failed_provider_instances: set[str] | None,
+        provider_failures: ProviderMatchFailures,
     ) -> tuple[list[MusicProvider], list[str]]:
         """
         Return the providers to query and any allowed instance that cannot be queried.
 
         :param provider_instance_ids: Allowed provider instances, or ``None`` for all.
-        :param failed_provider_instances: Instances already known failed; updated in
-            place with any new failures found here.
+        :param provider_failures: Failure state of this matching run, updated in place
+            with any new failure found here.
         """
         if provider_instance_ids is None:
             return list(self.mass.music.providers), []
         providers: list[MusicProvider] = []
         failed_providers: list[str] = []
         for provider_instance_id in sorted(provider_instance_ids):
-            if (
-                failed_provider_instances is not None
-                and provider_instance_id in failed_provider_instances
-            ):
-                # Keep reporting a known-failed instance for each skipped entry.
-                failed_providers.append(provider_instance_id)
-                continue
             candidate = self.mass.get_provider(provider_instance_id, return_unavailable=True)
+            if provider_failures.blocked(provider_instance_id):
+                # Keep reporting a known-failed instance for each skipped entry.
+                failed_providers.append(
+                    candidate.name if candidate is not None else provider_instance_id
+                )
+                continue
             if not (
                 isinstance(candidate, MusicProvider)
                 and candidate.instance_id == provider_instance_id
             ):
                 # Treat fully missing instances as failed instead of silently dropping them.
-                if failed_provider_instances is not None:
-                    failed_provider_instances.add(provider_instance_id)
+                provider_failures.mark_unusable(provider_instance_id)
                 failed_providers.append(provider_instance_id)
                 continue
             if not candidate.available:
                 # Report unavailable instances so callers can retry them.
-                if failed_provider_instances is not None:
-                    failed_provider_instances.add(candidate.instance_id)
+                provider_failures.mark_unusable(candidate.instance_id)
                 failed_providers.append(candidate.name)
                 continue
             providers.append(candidate)
@@ -1460,7 +1922,6 @@ class TracksController(MediaControllerBase[Track]):
                 "sort_name": item.sort_name,
                 "version": item.version,
                 "duration": item.duration,
-                "favorite": item.favorite,
                 "metadata": serialize_to_json(item.metadata),
                 "search_name": create_safe_string(item.name, True, True),
                 "search_sort_name": create_safe_string(item.sort_name or "", True, True),
@@ -1479,6 +1940,7 @@ class TracksController(MediaControllerBase[Track]):
                 db_id=db_id,
                 album=item.album,
                 disc_number=getattr(item, "disc_number", 0),
+                disc_subtitle=item.disc_subtitle,
                 track_number=getattr(item, "track_number", 0),
             )
         self.logger.debug("added %s to database (id: %s)", item.name, db_id)
@@ -1536,6 +1998,7 @@ class TracksController(MediaControllerBase[Track]):
                 db_id=db_id,
                 album=update.album,
                 disc_number=update.disc_number or cur_item.disc_number,
+                disc_subtitle=update.disc_subtitle,
                 track_number=update.track_number or cur_item.track_number,
                 overwrite=overwrite,
             )
@@ -1545,6 +2008,136 @@ class TracksController(MediaControllerBase[Track]):
         """Merge track model state without replacing existing album relations."""
         await self._update_library_item(item_id, update, set_album=False)
 
+    async def _update_library_item_from_provider(self, item_id: int, update: Track) -> None:
+        """Replace the track's data with the given provider track, keeping its album relations."""
+        await self._update_library_item(item_id, update, overwrite=True, set_album=False)
+
+    async def _after_provider_mapping_removed(self, db_id: int, provider_instance_id: str) -> None:
+        """Drop album mappings to the same provider that went away along with the track's."""
+        album_rows = await self.mass.music.database.get_rows_from_query(
+            f"SELECT album_id FROM {DB_TABLE_ALBUM_TRACKS} WHERE track_id = :track_id",
+            {"track_id": db_id},
+            limit=0,
+        )
+        for row in album_rows:
+            await self.mass.music.albums.remove_missing_provider_mappings(
+                row["album_id"], provider_instance_id
+            )
+
+    async def _resolve_external_id(
+        self, external_id: str, external_id_type: ExternalID
+    ) -> Track | None:
+        """
+        Return the track an external id names, if the library or a music provider has it.
+
+        :param external_id: The external identifier.
+        :param external_id_type: Type of the identifier.
+        :raises ProviderUnavailableError: A MusicBrainz id is asked for while the MusicBrainz
+            provider is not loaded.
+        :raises MusicAssistantError: One of TEMPORARY_LOOKUP_ERRORS, when the track was not
+            found while a music provider or MusicBrainz could not answer.
+        """
+        if external_id_type == ExternalID.MB_RECORDING:
+            return await self._track_by_recording_id(external_id)
+        return await super()._resolve_external_id(external_id, external_id_type)
+
+    async def _track_by_recording_id(self, recording_id: str) -> Track | None:
+        """
+        Return the track a MusicBrainz recording is, if the library or a music provider has it.
+
+        :param recording_id: MusicBrainz recording id.
+        :raises ProviderUnavailableError: The MusicBrainz provider is not loaded.
+        :raises MusicAssistantError: One of TEMPORARY_LOOKUP_ERRORS, when the track was not
+            found while a music provider or MusicBrainz could not answer.
+        """
+        musicbrainz = self.mass.metadata.musicbrainz
+        if musicbrainz is None:
+            raise ProviderUnavailableError("MusicBrainz is not available")
+        try:
+            with self._musicbrainz_request():
+                async with musicbrainz.aggregate_answer(
+                    MediaType.TRACK, AggregateEvidence(mbid=recording_id)
+                ):
+                    recording = await musicbrainz.get_recording_details(recording_id)
+        except InvalidDataError as err:
+            self.logger.debug("Recording %s could not be looked up: %s", recording_id, err)
+            return None
+        isrcs = sorted(
+            {
+                normalize_external_id(ExternalID.ISRC, isrc)
+                for isrc in recording.isrcs or ()
+                if is_valid_isrc(isrc)
+            }
+        )
+        # an ISRC is occasionally reused, so whatever carries one only counts when it is
+        # the recording, in the library as much as on a provider
+        for isrc in isrcs:
+            for library_track in await self.get_library_items_by_external_id(
+                isrc, ExternalID.ISRC, limit=None
+            ):
+                if self._has_visible_source(library_track) and recording_matches_track(
+                    recording, library_track
+                ):
+                    return library_track
+        could_not_answer: MusicAssistantError | None = None
+        try:
+            if track := await self.resolve_musicbrainz_recording(recording):
+                return track
+        except EXTERNAL_ID_LOOKUP_ERRORS as err:
+            # a linked provider in trouble is still asked by ISRC, as are the others
+            self.logger.debug("Linked track of recording %s not fetched: %s", recording_id, err)
+            # which linked provider failed is not known here
+            could_not_answer = self._unanswered_lookup_error(
+                err, "the linked music provider", named=False
+            )
+        track = None
+        if isrcs:
+            # one ISRC keeps this to a single request per provider
+            track = await self._provider_item_by_external_id(
+                isrcs[0],
+                ExternalID.ISRC,
+                accept=lambda track: recording_matches_track(recording, track),
+            )
+        if track is None and could_not_answer is not None:
+            raise could_not_answer
+        return track
+
+    async def _confirm_library_candidate(self, db_item: Track, item: Track | ItemMapping) -> bool:
+        """Return True if a library track is the same track as the given one."""
+        if not await super()._confirm_library_candidate(db_item, item):
+            return False
+        if not isinstance(item, Track):
+            return True
+        # an id in the tags of a user's own file may be wrong or reused, so a match that
+        # involves such a file also needs the title or an artist to agree
+        instances = {
+            mapping.provider_instance
+            for mapping in (*db_item.provider_mappings, *item.provider_mappings)
+        }
+        if not any(self._serves_own_files(instance) for instance in instances):
+            return True
+        return tracks_share_title_or_artist(db_item, item)
+
+    def _serves_own_files(self, provider_instance: str) -> bool:
+        """Return True if a provider instance serves the user's own files."""
+        provider = self.mass.get_provider(
+            provider_instance, return_unavailable=True, provider_type=MusicProvider
+        )
+        return provider is not None and not provider.is_streaming_provider
+
+    async def _verify_musicbrainz_mapping(self, db_item: Track, mapping: ProviderMapping) -> bool:
+        """Return True if a linked track may be added, checked while remasters are kept apart."""
+        if not get_keep_remasters_apart():
+            return True
+        # a MusicBrainz recording also covers its remasters, so its link names no version
+        try:
+            prov_track = await self.get_provider_item(
+                mapping.item_id, mapping.provider_instance, allow_fallback=False
+            )
+        except MusicAssistantError, ClientError, TimeoutError:
+            return False
+        return compare_track(db_item, prov_track, strict=True)
+
     async def _set_track_album(
         self,
         db_id: int,
@@ -1552,6 +2145,7 @@ class TracksController(MediaControllerBase[Track]):
         disc_number: int,
         track_number: int,
         overwrite: bool = False,
+        disc_subtitle: str | None = None,
     ) -> None:
         """
         Store Track Album info.
@@ -1579,6 +2173,11 @@ class TracksController(MediaControllerBase[Track]):
                     album,
                     overwrite_existing=overwrite,
                 )
+        if not overwrite and not disc_subtitle:
+            if existing_relation := await self.mass.music.database.get_row(
+                DB_TABLE_ALBUM_TRACKS, {"track_id": db_id, "album_id": int(db_album.item_id)}
+            ):
+                disc_subtitle = existing_relation["disc_subtitle"]
         # write (or update) record in album_tracks table
         await self.mass.music.database.insert_or_replace(
             DB_TABLE_ALBUM_TRACKS,
@@ -1586,6 +2185,7 @@ class TracksController(MediaControllerBase[Track]):
                 "track_id": db_id,
                 "album_id": int(db_album.item_id),
                 "disc_number": disc_number,
+                "disc_subtitle": disc_subtitle,
                 "track_number": track_number,
             },
         )
@@ -1602,57 +2202,40 @@ class TracksController(MediaControllerBase[Track]):
         An empty set of artists never clears the stored rows: a track without any
         artist can not be played or resolved.
         """
-        all_artists = list(artists)
-        if not all_artists:
-            if overwrite:
-                # a caller asking to replace all artists with none is a bug,
-                # so keep the stored rows and make the attempt visible
-                self.logger.warning("Ignoring request to clear all artists of track id %s", db_id)
-            return
-        if overwrite:
-            # on overwrite, clear the track_artists table first
-            await self.mass.music.database.delete(
-                DB_TABLE_TRACK_ARTISTS,
-                {
-                    "track_id": db_id,
-                },
-            )
-        for artist in all_artists:
-            await self._set_track_artist(db_id, artist=artist, overwrite=overwrite)
+        await self._set_main_artists(DB_TABLE_TRACK_ARTISTS, "track_id", db_id, artists, overwrite)
 
-    async def _set_track_artist(
-        self, db_id: int, artist: Artist | ItemMapping, overwrite: bool = False
-    ) -> ItemMapping:
-        """Store Track Artist info."""
-        db_artist: Artist | ItemMapping | None = None
-        if artist.provider == "library":
-            db_artist = artist
-        elif existing := await self.mass.music.artists.get_library_item_by_prov_id(
-            artist.item_id, artist.provider
-        ):
-            db_artist = existing
+    @staticmethod
+    def _library_filter_parts(explicit: bool | None) -> list[str]:
+        """Return the WHERE conditions of the track-specific library listing filters."""
+        if explicit is None:
+            return []
+        if explicit:
+            return ["json_extract(tracks.metadata, '$.explicit') = 1"]
+        return [
+            "(json_extract(tracks.metadata, '$.explicit') IS NULL "
+            "OR json_extract(tracks.metadata, '$.explicit') = 0)"
+        ]
 
-        if not db_artist or overwrite:
-            # Convert ItemMapping to Artist if needed
-            artist_to_add = (
-                self.mass.music.artists.artist_from_item_mapping(artist)
-                if isinstance(artist, ItemMapping)
-                else artist
-            )
-            db_artist = await self.mass.music.artists.add_item_to_library(
-                artist_to_add, overwrite_existing=overwrite
-            )
-        # write (or update) record in track_artists table
-        await self.mass.music.database.insert_or_replace(
-            DB_TABLE_TRACK_ARTISTS,
-            {
-                "track_id": db_id,
-                "artist_id": int(db_artist.item_id),
-            },
-        )
-        return ItemMapping.from_item(db_artist)
+    @staticmethod
+    def _recording_ids(track: Track) -> set[str]:
+        """Return the distinct MusicBrainz recording ids of a track."""
+        return {
+            normalize_external_id(ExternalID.MB_RECORDING, value)
+            for id_type, value in track.external_ids
+            if id_type == ExternalID.MB_RECORDING
+        }
 
-    def _sync_details_query_parts(self) -> tuple[str, str, dict[str, Any]]:
+    def _get_sort_sql(self, field: SortField, direction: SortDirection | None) -> str:
+        """Return the ORDER BY clause for a sort field, ARTIST_NAME through the artists join."""
+        if field == SortField.ARTIST_NAME:
+            if direction == SortDirection.DESC:
+                return "artists.search_name DESC, tracks.search_name ASC"
+            return "artists.search_name ASC, tracks.search_name ASC"
+        return super()._get_sort_sql(field, direction)
+
+    async def _sync_details_query_parts(
+        self, provider_mappings: Iterable[ProviderMapping]
+    ) -> tuple[str, str, dict[str, Any]]:
         """Return extra (columns, joins, params) for the tracks sync-details query."""
         # the sync loop needs to know if the track has (valid) album and artist links
         # to be able to backfill missing ones on existing library tracks
@@ -1674,16 +2257,18 @@ class TracksController(MediaControllerBase[Track]):
         """Parse a raw sync-details db row into a TrackSyncDetails object."""
         return TrackSyncDetails(
             item_id=db_row["item_id"],
-            favorite=bool(db_row["favorite"]),
             date_added=datetime.fromtimestamp(db_row["timestamp_added"], tz=UTC),
             provider_mappings=self._parse_sync_details_mappings(db_row),
+            images=self._parse_sync_details_images(db_row),
             has_album=bool(db_row["has_album"]),
             has_artists=bool(db_row["has_artists"]),
         )
 
-    def _parse_summary_row(self, db_row: Mapping[str, Any]) -> TrackSummary:
+    def _parse_summary_row(
+        self, db_row: Mapping[str, Any], hidden_sources: set[str]
+    ) -> TrackSummary:
         """Parse a raw summary db row into a TrackSummary object."""
-        item = cast("TrackSummary", super()._parse_summary_row(db_row))
+        item = cast("TrackSummary", super()._parse_summary_row(db_row, hidden_sources))
         item.version = db_row["version"] or ""
         item.duration = db_row["duration"] or 0
         item.metadata.explicit = None if db_row["explicit"] is None else bool(db_row["explicit"])
@@ -1692,18 +2277,7 @@ class TracksController(MediaControllerBase[Track]):
         item.artists = self._parse_summary_artist_mappings(db_row)
         if raw_album := db_row["track_album"]:
             album: dict[str, Any] = json_loads(raw_album)
-            album_thumb: MediaItemImage | None = None
-            if album_images := album.get("images"):
-                for image in album_images:
-                    if image["type"] != ImageType.THUMB.value:
-                        continue
-                    album_thumb = MediaItemImage(
-                        type=ImageType.THUMB,
-                        path=image["path"],
-                        provider=image["provider"],
-                        remotely_accessible=image.get("remotely_accessible", False),
-                    )
-                    break
+            album_thumb = self._summary_thumb(album.get("images"), hidden_sources)
             item.album = ItemMappingSummary(
                 media_type=MediaType.ALBUM,
                 item_id=str(album["item_id"]),
@@ -1714,15 +2288,151 @@ class TracksController(MediaControllerBase[Track]):
                 image=album_thumb,
             )
             item.disc_number = album["disc_number"] or 0
+            item.disc_subtitle = album.get("disc_subtitle")
             item.track_number = album["track_number"] or 0
-            if album_thumb:
-                # always prefer album image over track image
-                item.metadata.images = UniqueList([album_thumb])
         return item
+
+    async def _assemble_versions(
+        self, item_id: str, provider_instance_id_or_domain: str
+    ) -> UniqueList[Track]:
+        """Return all versions of a track we can find on all providers."""
+        track = await self.get(item_id, provider_instance_id_or_domain)
+        search_query = f"{track.artist_str} - {track.name}"
+        result: UniqueList[Track] = UniqueList()
+        for provider_id in self.mass.music.get_unique_providers():
+            provider = self.mass.music.get_visible_provider(provider_id)
+            if not isinstance(provider, MusicProvider):
+                continue
+            if MediaType.TRACK not in provider.supported_media_types:
+                continue
+            result.extend(
+                prov_item
+                for prov_item in await self.search(search_query, provider.instance_id)
+                if loose_compare_strings(track.name, prov_item.name)
+                and compare_artists(prov_item.artists, track.artists, any_match=True)
+                # make sure that the 'base' version is NOT included
+                and not track.provider_mappings.intersection(prov_item.provider_mappings)
+            )
+        return result
+
+    async def _assemble_similar_tracks(
+        self,
+        item_id: str,
+        provider_instance_id_or_domain: str,
+        *,
+        allow_lookup: bool = False,
+        preferred_provider_instances: list[str] | None = None,
+    ) -> Listing[Track]:
+        """
+        Return the similar tracks of the first provider that has any for the given track.
+
+        Plugin providers are asked first, then the track's own music providers, then metadata
+        providers and, when allowed, a lookup match on another music provider. A similarity
+        plugin is installed to improve on what the streaming service returns, while metadata
+        providers stay a fallback.
+
+        A provider that failed before the answer, or a mapped source that is not loaded,
+        might have answered first, which leaves the listing incomplete.
+
+        :param item_id: The item ID of the track.
+        :param provider_instance_id_or_domain: The provider instance ID or domain.
+        :param allow_lookup: Allow lookup on other providers if not found.
+        :param preferred_provider_instances: List of preferred provider instance IDs to use.
+            When provided, these are tried first among the track's own music providers.
+        :raises MusicAssistantError: When no provider can complete the request.
+        """
+        ref_item = await self.get(item_id, provider_instance_id_or_domain)
+
+        # Sort provider mappings to prefer user's provider instances
+        def sort_key(mapping: ProviderMapping) -> tuple[int, int]:
+            # Primary sort: preferred providers first (0), then others (1)
+            preferred = (
+                0
+                if preferred_provider_instances
+                and mapping.provider_instance in preferred_provider_instances
+                else 1
+            )
+            # Secondary sort: by quality (higher is better, so negate)
+            quality = -(mapping.quality or 0)
+            return (preferred, quality)
+
+        sorted_mappings = sorted(ref_item.provider_mappings, key=sort_key)
+        last_provider_error: MusicAssistantError | ClientError | OSError | TimeoutError | None = (
+            None
+        )
+        provider_responded = False
+        unanswered = False
+        hidden_sources = self._hidden_sources()
+
+        def cross_type_candidates(
+            prov_type: ProviderType,
+        ) -> list[tuple[MusicProvider | MusicDiscoveryMixin | None, str | None]]:
+            return [
+                (cast("MusicDiscoveryMixin", prov), None)
+                for prov in self.mass.get_providers_supporting_feature(
+                    ProviderFeature.SIMILAR_TRACKS, priority=(prov_type,)
+                )
+            ]
+
+        candidates = cross_type_candidates(ProviderType.PLUGIN)
+        for prov_mapping in sorted_mappings:
+            prov = self.mass.music.get_visible_provider(prov_mapping.provider_instance)
+            if prov is None and prov_mapping.provider_instance in hidden_sources:
+                # a source the user may not use is no gap in their listing
+                continue
+            # an unloaded source keeps its place, as it leaves any later answer incomplete
+            if prov is None or (
+                isinstance(prov, MusicProvider)
+                and ProviderFeature.SIMILAR_TRACKS in prov.supported_features
+            ):
+                candidates.append((prov, prov_mapping.item_id))
+        candidates += cross_type_candidates(ProviderType.METADATA)
+
+        for candidate, provider_track_id in candidates:
+            if candidate is None:
+                unanswered = True
+                continue
+            result, error = await self._get_similar_tracks_from_provider(
+                candidate, ref_item, SIMILAR_ITEMS_LIMIT, provider_track_id=provider_track_id
+            )
+            if error is not None:
+                last_provider_error = error
+                continue
+            if result is None:
+                continue
+            provider_responded = True
+            if result:
+                return Listing(result, complete=last_provider_error is None and not unanswered)
+
+        if not allow_lookup:
+            if not provider_responded and last_provider_error is not None:
+                self._raise_similar_tracks_provider_error(ref_item, last_provider_error)
+            return Listing([], complete=last_provider_error is None and not unanswered)
+
+        try:
+            result, error = await self._lookup_similar_tracks_provider(
+                ref_item, SIMILAR_ITEMS_LIMIT
+            )
+        except UnsupportedFeaturedException:
+            if provider_responded:
+                return Listing([], complete=last_provider_error is None and not unanswered)
+            if last_provider_error is not None:
+                self._raise_similar_tracks_provider_error(ref_item, last_provider_error)
+            raise
+        if error is not None:
+            last_provider_error = error
+        if result is not None:
+            provider_responded = True
+            if result:
+                return Listing(result, complete=last_provider_error is None and not unanswered)
+
+        if not provider_responded and last_provider_error is not None:
+            self._raise_similar_tracks_provider_error(ref_item, last_provider_error)
+        return Listing([], complete=last_provider_error is None and not unanswered)
 
     async def _get_similar_tracks_from_provider(
         self,
-        provider: MusicProvider | MetadataProvider | PluginProvider,
+        provider: MusicProvider | MusicDiscoveryMixin,
         ref_item: Track,
         limit: int,
         provider_track_id: str | None = None,
@@ -1759,7 +2469,7 @@ class TracksController(MediaControllerBase[Track]):
         return result, None
 
     async def _match_similar_tracks_provider(
-        self, ref_item: Track, provider: MusicProvider
+        self, ref_item: Track, provider: MusicProvider, *, match_remasters: bool = False
     ) -> tuple[
         list[ProviderMapping] | None,
         MusicAssistantError | ClientError | OSError | TimeoutError | None,
@@ -1769,9 +2479,12 @@ class TracksController(MediaControllerBase[Track]):
 
         :param ref_item: Track to match.
         :param provider: Provider to search for a matching track.
+        :param match_remasters: Ignore the option that keeps remastered versions apart.
         """
         try:
-            return await self.match_provider(ref_item, provider), None
+            return await self.match_provider(
+                ref_item, provider, match_remasters=match_remasters
+            ), None
         except (MusicAssistantError, ClientError, OSError, TimeoutError) as err:
             self.logger.warning(
                 "Failed to match %s on provider %s for similar tracks: %s",
@@ -1811,14 +2524,21 @@ class TracksController(MediaControllerBase[Track]):
         provider_responded = False
         for provider in providers:
             mappings, error = await self._match_similar_tracks_provider(ref_item, provider)
+            if mappings:
+                if ref_item.provider == "library":
+                    await self.add_provider_mappings(ref_item.item_id, mappings)
+                ref_item.provider_mappings.update(mappings)
+            elif error is None and get_keep_remasters_apart():
+                # a remaster kept apart from the track is not linked to it, but may still seed
+                # its similar tracks
+                mappings, error = await self._match_similar_tracks_provider(
+                    ref_item, provider, match_remasters=True
+                )
             if error is not None:
                 last_error = error
                 continue
             if not mappings:
                 continue
-            if ref_item.provider == "library":
-                await self.add_provider_mappings(ref_item.item_id, mappings)
-            ref_item.provider_mappings.update(mappings)
             result, error = await self._get_similar_tracks_from_provider(
                 provider, ref_item, limit, provider_track_id=mappings[0].item_id
             )

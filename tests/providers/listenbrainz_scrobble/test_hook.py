@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Self
 from unittest.mock import AsyncMock, Mock, patch
@@ -9,7 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import aiohttp
 import pytest
 from music_assistant_models.enums import MediaType, ProviderFeature
-from music_assistant_models.errors import InvalidToken, SetupFailedError
+from music_assistant_models.errors import InvalidToken, LoginFailed, SetupFailedError
 from music_assistant_models.playback_progress_report import MediaItemPlaybackProgressReport
 
 from music_assistant.providers.listenbrainz_scrobble import (
@@ -65,6 +66,7 @@ class _FakeSession:
         *,
         payload: dict[str, bool] | None = None,
         error: Exception | None = None,
+        status: int = 200,
         json_error: Exception | None = None,
         post_error: Exception | None = None,
         post_statuses: list[int] | None = None,
@@ -72,6 +74,7 @@ class _FakeSession:
     ) -> None:
         self._payload = payload or {}
         self._error = error
+        self._status = status
         self._json_error = json_error
         self._post_error = post_error
         # one status per POST attempt; the last value is reused once the list is exhausted
@@ -99,7 +102,9 @@ class _FakeSession:
         self.requested_timeout = timeout
         if self._error is not None:
             raise self._error
-        return _FakeResponse(payload=self._payload, json_error=self._json_error)
+        return _FakeResponse(
+            status=self._status, payload=self._payload, json_error=self._json_error
+        )
 
     def post(
         self,
@@ -164,13 +169,13 @@ def _handler(session: _FakeSession) -> ListenBrainzEventHandler:
     )
 
 
-def _report() -> MediaItemPlaybackProgressReport:
+def _report(duration: float = 180) -> MediaItemPlaybackProgressReport:
     """Build a playback progress report for a fully played track."""
     return MediaItemPlaybackProgressReport(
         uri="library://track/1",
         media_type=MediaType.TRACK,
         name="track",
-        duration=180,
+        duration=duration,
         seconds_played=180,
         fully_played=True,
         is_playing=False,
@@ -226,15 +231,60 @@ async def test_an_invalid_token_fails_setup() -> None:
         await provider.handle_async_init()
 
 
-async def test_an_unreachable_service_fails_setup() -> None:
-    """A ListenBrainz that cannot be reached surfaces as a setup error, not a raw one."""
+async def test_an_unauthorized_response_is_retryable() -> None:
+    """An ambiguous HTTP rejection does not permanently disable the provider."""
     provider = _provider(
-        {CONF_USER_TOKEN: "token"},
-        http_session=_FakeSession(error=aiohttp.ClientConnectionError()),
+        {CONF_USER_TOKEN: "token", CONF_API_BASE_URL: "https://lb.example.com"},
+        http_session=_FakeSession(status=401),
     )
 
-    with pytest.raises(SetupFailedError):
+    with pytest.raises(SetupFailedError, match="refused access") as exc_info:
         await provider.handle_async_init()
+
+    assert exc_info.value.translation_key == "access_denied"
+    assert exc_info.value.translation_owner == "provider.listenbrainz_scrobble"
+
+
+async def test_a_missing_endpoint_reports_the_bad_base_url() -> None:
+    """An HTTP 404 tells the setup form that the configured API base URL is wrong."""
+    provider = _provider(
+        {CONF_USER_TOKEN: "token", CONF_API_BASE_URL: "https://lb.example.com/wrong"},
+        http_session=_FakeSession(status=404),
+    )
+
+    with pytest.raises(SetupFailedError, match="endpoint was not found") as exc_info:
+        await provider.handle_async_init()
+
+    assert exc_info.value.translation_key == "endpoint_not_found"
+    assert exc_info.value.translation_owner == "provider.listenbrainz_scrobble"
+
+
+@pytest.mark.parametrize(
+    ("error", "error_name"),
+    [
+        (aiohttp.ClientConnectionError(), "ClientConnectionError"),
+        (TimeoutError(), "TimeoutError"),
+    ],
+    ids=["connection-error", "timeout"],
+)
+async def test_an_unreachable_custom_service_logs_the_setup_failure(
+    error: Exception,
+    error_name: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An unreachable custom server leaves a useful diagnostic in the log."""
+    provider = _provider(
+        {CONF_USER_TOKEN: "token", CONF_API_BASE_URL: "https://lb.example.com"},
+        http_session=_FakeSession(error=error),
+    )
+
+    with pytest.raises(SetupFailedError) as exc_info:
+        await provider.handle_async_init()
+
+    assert exc_info.value.translation_key == "connection_failed"
+    assert exc_info.value.translation_owner == "provider.listenbrainz_scrobble"
+    assert "Unable to validate ListenBrainz token at https://lb.example.com" in caplog.text
+    assert error_name in caplog.text
 
 
 async def test_a_malformed_response_fails_setup() -> None:
@@ -253,6 +303,22 @@ async def test_an_unexpected_response_is_a_setup_error() -> None:
 
     with pytest.raises(SetupFailedError):
         await provider.handle_async_init()
+
+
+async def test_an_unexpected_response_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    """An incompatible custom server response leaves a useful diagnostic in the log."""
+    provider = _provider(
+        {CONF_USER_TOKEN: "token", CONF_API_BASE_URL: "https://lb.example.com"},
+        http_session=_FakeSession(payload={}),
+    )
+
+    with pytest.raises(SetupFailedError):
+        await provider.handle_async_init()
+
+    assert (
+        "Unexpected response while validating ListenBrainz token at https://lb.example.com"
+        in caplog.text
+    )
 
 
 async def test_a_trailing_slash_in_the_base_url_is_normalized() -> None:
@@ -326,13 +392,11 @@ async def test_a_successful_submission_marks_the_track_scrobbled() -> None:
         _FakeSession(post_error=aiohttp.ClientConnectionError()),
         # a request that stalls until the timeout fires: the case this fix exists for
         _FakeSession(post_error=TimeoutError()),
-        # a non-transient rejection (e.g. a revoked token)
-        _FakeSession(post_statuses=[401]),
     ],
-    ids=["connection-error", "timeout", "auth-error"],
+    ids=["connection-error", "timeout"],
 )
 async def test_a_failed_submission_is_swallowed(session: _FakeSession) -> None:
-    """A transport, timeout, or non-retryable error while scrobbling is swallowed, not raised."""
+    """A transport or timeout error while scrobbling is swallowed, not raised."""
     handler = _handler(session)
 
     await handler.on_media_item_played(_report())
@@ -389,3 +453,73 @@ async def test_the_hook_forwards_the_report_to_the_handler() -> None:
     await provider.on_media_item_played(report)
 
     provider._handler.on_media_item_played.assert_awaited_once_with(report)
+
+
+@pytest.mark.parametrize("report", [_report(), _playing_report()], ids=["scrobble", "now-playing"])
+async def test_a_rejected_token_stops_scrobbling_and_asks_for_reconfigure(
+    report: MediaItemPlaybackProgressReport, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A revoked token logs one warning, stops all submissions and unloads for reconfigure."""
+    session = _FakeSession(payload={"valid": True}, post_statuses=[401])
+    provider = _provider({CONF_USER_TOKEN: "token"}, http_session=session)
+    await provider.handle_async_init()
+    await provider.loaded_in_mass()
+
+    with patch.object(provider, "unload_with_error") as unload_with_error:
+        await provider.on_media_item_played(report)
+        await provider.on_media_item_played(report)
+
+    # the rejected submission is not retried and nothing is sent after it
+    assert session.post_calls == 1
+    assert provider._handler is None
+    unload_with_error.assert_called_once()
+    err = unload_with_error.call_args.args[0]
+    assert isinstance(err, LoginFailed)
+    assert err.translation_key == "token_invalid"
+    assert err.translation_owner == "provider.listenbrainz_scrobble"
+    assert [r.levelno for r in caplog.records if r.levelno >= logging.WARNING] == [logging.WARNING]
+
+
+async def test_overlapping_rejected_reports_unload_only_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Reports racing on the same rejected token warn and unload exactly once."""
+    provider = _provider({CONF_USER_TOKEN: "token"})
+
+    # a barrier holds both reports inside the handler until each has captured it, so the
+    # identity guard's race — not the plain None check — is what stops the second unload
+    barrier = asyncio.Barrier(2)
+
+    class _GatedHandler:
+        async def on_media_item_played(self, _report: MediaItemPlaybackProgressReport) -> None:
+            await barrier.wait()
+            raise LoginFailed(
+                "ListenBrainz rejected the user token",
+                translation_key="token_invalid",
+                translation_owner="provider.listenbrainz_scrobble",
+            )
+
+    provider._handler = _GatedHandler()  # type: ignore[assignment]
+
+    with patch.object(provider, "unload_with_error") as unload_with_error:
+        await asyncio.gather(
+            provider.on_media_item_played(_report()),
+            provider.on_media_item_played(_report()),
+        )
+
+    assert provider._handler is None
+    unload_with_error.assert_called_once()
+    assert [r.levelno for r in caplog.records if r.levelno >= logging.WARNING] == [logging.WARNING]
+
+
+@pytest.mark.parametrize(("duration", "submitted"), [(180, 180), (180.0, 180), (180.6, 181)])
+async def test_the_duration_is_submitted_in_whole_seconds(duration: float, submitted: int) -> None:
+    """ListenBrainz gets a whole duration as it is, one with a fraction as the nearest second."""
+    session = _FakeSession()
+
+    await _handler(session)._scrobble(_report(duration))
+
+    assert session.posted_json is not None
+    sent = session.posted_json["payload"][0]["track_metadata"]["additional_info"]["duration"]
+    assert sent == submitted
+    assert type(sent) is int

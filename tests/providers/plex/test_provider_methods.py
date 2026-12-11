@@ -13,10 +13,12 @@ import plexapi.exceptions
 import pytest
 from music_assistant_models.enums import ContentType, MediaType, ProviderFeature, StreamType
 from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.media_items import Artist, ItemMapping, ProviderMapping
 
 from music_assistant.providers.plex import PlexProvider
 from music_assistant.providers.plex.constants import (
     CONF_STREAM_QUALITY,
+    FAKE_ARTIST_PREFIX,
     STREAM_QUALITY_128,
     STREAM_QUALITY_ORIGINAL,
 )
@@ -473,6 +475,7 @@ class TestStreamDetailsGuards:
         plex_track = _make_stream_track(has_audio_streams=False)
         provider._get_data = AsyncMock(return_value=plex_track)
         provider._plex_server.url.return_value = "http://plex.local/file.flac?download=1"
+        provider._verify_ssl = False
 
         result = await provider.get_stream_details("/library/metadata/1", MediaType.TRACK)
 
@@ -480,6 +483,7 @@ class TestStreamDetailsGuards:
         assert result.path == "http://plex.local/file.flac?download=1"
         assert result.audio_format.content_type == ContentType.FLAC
         assert result.audio_format.bit_rate is None
+        assert result.verify_ssl is False
 
     @pytest.mark.asyncio
     async def test_music_stream_transcode_without_size_uses_download(self) -> None:
@@ -713,6 +717,8 @@ class TestSupportedFeaturesProperty:
         assert ProviderFeature.LIBRARY_ALBUMS in result
         assert ProviderFeature.LIBRARY_TRACKS in result
         assert ProviderFeature.LIBRARY_PLAYLISTS in result
+        assert ProviderFeature.PLAYLIST_TRACKS_EDIT in result
+        assert ProviderFeature.PLAYLIST_TRACKS_MOVE in result
         assert ProviderFeature.LIBRARY_AUDIOBOOKS not in result
         assert ProviderFeature.LIBRARY_PODCASTS not in result
 
@@ -727,6 +733,8 @@ class TestSupportedFeaturesProperty:
         assert ProviderFeature.LIBRARY_ALBUMS not in result
         assert ProviderFeature.LIBRARY_TRACKS not in result
         assert ProviderFeature.LIBRARY_PLAYLISTS not in result
+        assert ProviderFeature.PLAYLIST_TRACKS_EDIT not in result
+        assert ProviderFeature.PLAYLIST_TRACKS_MOVE not in result
         assert ProviderFeature.LIBRARY_PODCASTS not in result
 
     def test_podcasts_returns_only_podcast_features(self) -> None:
@@ -740,6 +748,8 @@ class TestSupportedFeaturesProperty:
         assert ProviderFeature.LIBRARY_ALBUMS not in result
         assert ProviderFeature.LIBRARY_TRACKS not in result
         assert ProviderFeature.LIBRARY_PLAYLISTS not in result
+        assert ProviderFeature.PLAYLIST_TRACKS_EDIT not in result
+        assert ProviderFeature.PLAYLIST_TRACKS_MOVE not in result
         assert ProviderFeature.LIBRARY_AUDIOBOOKS not in result
 
 
@@ -1095,3 +1105,127 @@ class TestCleanupStaleLibraryMappings:
         await provider._cleanup_stale_library_mappings()
 
         provider.mass.music.get_controller.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# artist lookup / fake artist creation
+# ---------------------------------------------------------------------------
+
+
+class TestGetOrCreateArtistByName:
+    """Tests for _get_or_create_artist_by_name matching."""
+
+    @pytest.mark.asyncio
+    async def test_substring_match_returns_fake_artist(self) -> None:
+        """When query returns a substring match (e.g. 'Air Supply' for 'Air'), create a fake Artist."""
+        provider = _make_provider()
+        partial_match_artist = Artist(
+            item_id="102",
+            provider="plex_instance_1",
+            name="Air Supply",
+            provider_mappings={
+                ProviderMapping(
+                    item_id="102",
+                    provider_domain="plex",
+                    provider_instance="plex_instance_1",
+                )
+            },
+        )
+        provider.mass.music.artists.get_library_items_by_query = AsyncMock(
+            return_value=[partial_match_artist]
+        )
+
+        result = await provider._get_or_create_artist_by_name("Air")
+
+        assert isinstance(result, Artist)
+        assert result.name == "Air"
+        assert result.item_id == f"{FAKE_ARTIST_PREFIX}Air"
+
+    @pytest.mark.asyncio
+    async def test_capitalization_difference_returns_existing_artist_mapping(self) -> None:
+        """A capitalization-only difference (e.g. 'Air' vs 'AIR') reuses the library artist."""
+        provider = _make_provider()
+        existing_artist = Artist(
+            item_id="101",
+            provider="plex_instance_1",
+            name="Air",
+            provider_mappings={
+                ProviderMapping(
+                    item_id="101",
+                    provider_domain="plex",
+                    provider_instance="plex_instance_1",
+                )
+            },
+        )
+        provider.mass.music.artists.get_library_items_by_query = AsyncMock(
+            return_value=[existing_artist]
+        )
+
+        result = await provider._get_or_create_artist_by_name("AIR")
+
+        assert isinstance(result, ItemMapping)
+        assert result.name == "Air"
+        assert result.item_id == "101"
+
+
+@pytest.mark.parametrize(
+    "path", ["/library/metadata/42/thumb/1700000001", "/library/metadata/7/thumb/1"]
+)
+def test_accepts_stored_image_path_thumbnails(music_provider: Any, path: str) -> None:
+    """Thumbnails of Plex library items are accepted as stored image paths."""
+    assert music_provider.accepts_stored_image_path(path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        "@evil.com/x",
+        "//evil.com/x",
+        "http://evil/x",
+        "library/metadata/42/thumb/1",
+        "/library/metadata/42/thumb/1?X-Plex-Token=x",
+        "/library/metadata/42/thumb/1#x",
+        "/library/metadata/42/thumb/1/../../../sections/1/refresh",
+        "/library/metadata/42/thumb/1\n",
+        "/library/metadata/42\\thumb/1",
+        "/library/sections/1/refresh",
+        "/:/scrobble?key=42&identifier=com.plexapp.plugins.library",
+        "/playlists/42/composite/1700000000",
+    ],
+)
+def test_accepts_stored_image_path_refuses_paths(music_provider: Any, path: str) -> None:
+    """Anything but a library item thumbnail is refused."""
+    assert not music_provider.accepts_stored_image_path(path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/library/metadata/42/thumb/1700000001",
+        "/library/collections/9/composite/1700000002",
+        "/playlists/42/composite/1700000000",
+    ],
+)
+async def test_resolve_image_signs_plex_artwork(music_provider: Any, path: str) -> None:
+    """Artwork paths the provider stores are resolved with the Plex token."""
+    music_provider._plex_server.url.return_value = f"http://plex.local{path}?X-Plex-Token=t"
+
+    assert await music_provider.resolve_image(path) == f"http://plex.local{path}?X-Plex-Token=t"
+    music_provider._plex_server.url.assert_called_once_with(path, True)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "@evil.com/x.jpg",
+        "/library/sections/1/refresh",
+        "/library/metadata/42/thumb/1/../../../sections/1/refresh",
+        "/library/metadata/42",
+        "https://elsewhere.example/cover.jpg",
+    ],
+)
+async def test_resolve_image_refuses_other_paths(music_provider: Any, path: str) -> None:
+    """Any other path resolves to no image and is never signed."""
+    assert await music_provider.resolve_image(path) is None
+    music_provider._plex_server.url.assert_not_called()

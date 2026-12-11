@@ -2,9 +2,9 @@
 Stream feeding for the Player Queues controller.
 
 Handles handing the next queue item to the player and preparing its audio: enqueuing the upcoming
-item on the player, preloading its stream details, warming the next track's AudioBuffer ahead of
-playback, and cleaning up stale buffers. Owns no per-queue state; it is mixed into the controller
-and reads/mutates the controller's `PlayerQueueData` records.
+item on the player, preloading its stream details and warming the next track's AudioBuffer ahead
+of playback. Owns no per-queue state; it is mixed into the controller and reads/mutates the
+controller's `PlayerQueueData` records.
 """
 
 from __future__ import annotations
@@ -20,39 +20,44 @@ from music_assistant_models.errors import (
     AudioError,
     MediaNotFoundError,
     QueueEmpty,
+    ResourceBusyError,
 )
 
-from music_assistant.constants import (
-    VERBOSE_LOG_LEVEL,
-)
+from music_assistant.constants import PlaybackMethod
 from music_assistant.controllers.player_queues.base import _PlayerQueuesBase
+from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.controllers.streams.constants import STREAM_SLOT_WAIT_TIMEOUT
 
 if TYPE_CHECKING:
+    from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.queue_item import QueueItem
 
 
 class StreamFeederMixin(_PlayerQueuesBase):
-    """Feed the player's stream: enqueue the next item, preload/prepare its audio, clean up."""
+    """Feed the player's stream: enqueue the next item, preload/prepare its audio."""
 
-    def prepare_next_audio_buffer(self, queue_id: str) -> None:
+    def prepare_next_audio_buffer(
+        self,
+        queue_id: str,
+        queue_item_id: str,
+        capacity_wait_timeout: float = STREAM_SLOT_WAIT_TIMEOUT,
+    ) -> asyncio.Task[None] | None:
         """
-        Prepare the AudioBuffer for the next track in the queue.
+        Prepare the AudioBuffer of the item that follows the given item in the queue.
 
-        Called ~30-60 seconds before the current track ends to ensure
-        the buffer is warm when the next track starts playing.
+        Call when the stream of the given item nears its end, or when its audio has fully
+        arrived, so the next item's audio is ready by the time it is streamed.
+
+        :param queue_id: The queue the item belongs to.
+        :param queue_item_id: The item whose audio is being streamed or has fully arrived.
+        :param capacity_wait_timeout: Seconds the preparation may wait for a free source
+            stream slot before it gives up.
+        :return: The preparation of the next item's audio, or None when nothing needs preparing.
         """
-        queue = self.get(queue_id)
-        if not queue or not queue.next_item:
-            return
-        next_item = queue.next_item
-        # AudioSource items are realtime/live and bypass the AudioBuffer
-        if next_item.media_type == MediaType.AUDIO_SOURCE:
-            return
-        # guard against race condition where queue.next_item still points to the
-        # currently playing track because the player state hasn't been updated yet
-        if queue.current_item and next_item.queue_item_id == queue.current_item.queue_item_id:
-            return
+        next_item = self.get_next_item(queue_id, queue_item_id)
+        if next_item is None or next_item.queue_item_id == queue_item_id:
+            return None
+        queue_data = self._queue_data[queue_id]
         # check if buffer already exists and is valid
         if (
             next_item.streamdetails
@@ -61,55 +66,85 @@ class StreamFeederMixin(_PlayerQueuesBase):
         ):
             # reusing audio an earlier session left behind claims it for this one, so its
             # stop releases it and the earlier session's stop no longer can
-            next_item.streamdetails.queue_session_id = self._queue_data[queue_id].session_id
-            return
+            next_item.streamdetails.queue_session_id = queue_data.session_id
+            return None
 
         async def _do_prepare() -> None:
             try:
-                # fetch streamdetails if not yet available
-                if not next_item.streamdetails:
-                    next_item.streamdetails = await self.mass.streams.audio.get_stream_details(
-                        queue_item=next_item
+                try:
+                    prepared_item = await self.load_next_queue_item(queue_id, queue_item_id)
+                except QueueEmpty:
+                    return
+                # unplayable items are skipped, so the prepared item can be a later one
+                queue_data.next_item_id_preparing = prepared_item.queue_item_id
+                # the queue can be replaced while the details are fetched: an item that left
+                # it no longer plays next, so it is not prepared
+                if self.get_item(queue_id, prepared_item.queue_item_id) is None:
+                    return
+                # nor is anything prepared for a queue whose playback ended meanwhile
+                if queue_data.session_id is None:
+                    return
+                if (streamed_item := self.get_item(queue_id, queue_item_id)) and (
+                    holder := self._single_source_slot_holder(streamed_item, prepared_item)
+                ):
+                    # the streamed item frees that slot only when its source is done, and that
+                    # schedules this preparation again, so waiting for it here is pointless
+                    self.logger.debug(
+                        "Not preparing %s yet: the streamed item holds the only %s source slot",
+                        prepared_item.name,
+                        holder.name,
                     )
-                    # the queue can be replaced while the details are fetched, and audio warmed
-                    # for an item that left it would sit on a buffer no cleanup reaches
-                    if self.get_item(queue_id, next_item.queue_item_id) is None:
-                        return
+                    return
                 self.logger.debug(
                     "Preparing audio buffer for next track %s on queue %s",
-                    next_item.name,
-                    queue.display_name,
+                    prepared_item.name,
+                    queue_data.queue.display_name,
                 )
                 await self.mass.streams.audio.get_audio_buffer(
-                    next_item,
+                    prepared_item,
                     reason="prepare_next",
-                    capacity_wait_timeout=STREAM_SLOT_WAIT_TIMEOUT,
-                    # speculative preparation gives up softly, so it must stay cheap:
-                    # leave the cross-provider search to the actual playback start
+                    capacity_wait_timeout=capacity_wait_timeout,
+                    # speculative preparation gives up softly, so it must stay cheap and
+                    # harmless: leave the cross-provider search around a stream limit and
+                    # taking another queue's slot over to the actual playback start
                     allow_provider_match=False,
+                    take_over_slots=False,
                 )
-                # removal paths that do not cancel this task (replace_next, delete) can take
-                # the item off the queue while the buffer fills; the stale-buffer sweep walks
-                # only current items, so a buffer left here would sit until its inactivity
-                # timeout. Detached before releasing, as everywhere a buffer is cleared.
-                if self.get_item(queue_id, next_item.queue_item_id) is None:
-                    if (details := next_item.streamdetails) and (orphan := details.buffer):
-                        details.buffer = None
-                        await orphan.clear()
             except (AudioError, MediaNotFoundError) as err:
                 self.logger.debug("Failed to prepare next audio buffer: %s", err)
-            except asyncio.CancelledError:
-                # a replacement prepare aborted this one: release the half-filled source
-                # so its slot is not pinned until the inactivity sweep
-                if (sd := next_item.streamdetails) and (buf := sd.buffer) and buf.is_buffering:
-                    await asyncio.shield(buf.clear())
-                raise
 
-        self.mass.create_task(
-            _do_prepare,
-            task_id=f"prepare_next_audio_buffer_{queue_id}",
-            abort_existing=True,
+        # a call for the same item joins the preparation that is already running,
+        # one for another item replaces it
+        target_changed = queue_data.next_item_id_preparing != next_item.queue_item_id
+        queue_data.next_item_id_preparing = next_item.queue_item_id
+        task_id = f"prepare_next_audio_buffer_{queue_id}"
+        return self.mass.create_task(
+            _do_prepare(),
+            task_id=task_id,
+            task_name=task_id,
+            abort_existing=target_changed,
         )
+
+    def track_fully_buffered(self, queue_id: str, item_id: str) -> None:
+        """
+        Call when the source of a queue item has delivered all of its audio.
+
+        :param queue_id: The queue the item belongs to.
+        :param item_id: The queue item whose audio has fully arrived.
+        """
+        queue_data = self._queue_data.get(queue_id)
+        item = self.get_item(queue_id, item_id)
+        if queue_data is None or item is None or (streamdetails := item.streamdetails) is None:
+            return
+        # a source that fills ahead of playback is done long before its item ends; its
+        # successor is prepared when the stream of the item nears its end
+        if not streamdetails.is_realtime or streamdetails.media_type != MediaType.TRACK:
+            return
+        # only the item the player is fetching may chain into preparing its successor,
+        # so the fills cannot run ahead of the player on their own
+        if queue_data.last_served_item_id != item_id:
+            return
+        self.prepare_next_audio_buffer(queue_id, item_id)
 
     def update_next_item_on_player(self, queue_id: str, force: bool = False) -> None:
         """
@@ -146,9 +181,63 @@ class StreamFeederMixin(_PlayerQueuesBase):
         queue_data = self._queue_data[queue_id]
         queue = queue_data.queue
         session_id = queue_data.session_id
-        if queue.flow_mode:
-            # ignore this for flow mode
+        if not self._hands_over_next_item(queue):
             return
+
+        async def _hand_over_to_player(next_item: QueueItem) -> None:
+            player = self.mass.players.get_player(queue_id)
+            hands_over = self._hands_over_next_item(queue)
+            if (
+                player is None
+                or player.playback_state != PlaybackState.PLAYING
+                or player.active_source not in (queue.queue_id, None)
+                or queue_data.session_id != session_id
+                or not hands_over
+            ):
+                # nothing re-attempts this handover, so a skip here means the player runs out
+                # of audio when the current track ends - leave a trace of why it was skipped
+                self.logger.debug(
+                    "Not enqueuing next track %s on queue %s "
+                    "(state: %s, source: %s, same session: %s, takes a next track: %s)",
+                    next_item.name,
+                    queue.display_name,
+                    player.playback_state if player else "player unavailable",
+                    player.active_source if player else None,
+                    queue_data.session_id == session_id,
+                    hands_over,
+                )
+                return
+
+            current_item = queue.current_item
+            if current_item is None:
+                return
+            current_next = self.get_next_item(queue_id, current_item.queue_item_id)
+            if current_next is None or current_next.queue_item_id != next_item.queue_item_id:
+                # this handover can have replaced the scheduled one of the item that follows now
+                self.update_next_item_on_player(queue_id)
+                return
+            if (
+                next_item.queue_item_id == current_item.queue_item_id
+                and next_item.streamdetails is not None
+                and next_item.streamdetails.seek_position
+            ):
+                # a repeat plays the item over from the start, not from where this pass started
+                await self._load_item(next_item)
+
+            await self.mass.players.enqueue_next_media(
+                player_id=queue_id,
+                media=await self.player_media_from_queue_item(next_item),
+            )
+            if queue_data.next_item_id_enqueued != next_item.queue_item_id:
+                queue_data.next_item_id_enqueued = next_item.queue_item_id
+                self.logger.debug(
+                    "Enqueued next track %s on queue %s",
+                    next_item.name,
+                    queue.display_name,
+                )
+            # a queue edit made during the call compared the queue against the track the player
+            # held before this one, so it can have left this track in place of the real next one
+            self.update_next_item_on_player(queue_id)
 
         async def _enqueue_next_item_on_player(next_item: QueueItem) -> None:
             # Player state updates can lag behind queue loading, so wait before validating.
@@ -159,43 +248,15 @@ class StreamFeederMixin(_PlayerQueuesBase):
             ):
                 pass
 
-            player = self.mass.players.get_player(queue_id)
-            if (
-                player is None
-                or player.state.playback_state != PlaybackState.PLAYING
-                or player.state.active_source not in (queue.queue_id, None)
-                or queue_data.session_id != session_id
-                or queue.flow_mode
-            ):
-                # nothing re-attempts this handover, so a skip here means the player runs out
-                # of audio when the current track ends - leave a trace of why it was skipped
+            # the checks must see the queue as a play action that holds the lock leaves it,
+            # so they only run once this holds the lock too. A handover that cannot get it
+            # in time is dropped: a changed queue schedules a fresh one, replacing this one.
+            try:
+                async with self.mass.players.get_player_lock(queue_id, PlayerLockPurpose.PLAYBACK):
+                    await _hand_over_to_player(next_item)
+            except ResourceBusyError:
                 self.logger.debug(
-                    "Not enqueuing next track %s on queue %s "
-                    "(state: %s, source: %s, same session: %s, flow mode: %s)",
-                    next_item.name,
-                    queue.display_name,
-                    player.state.playback_state if player else "player unavailable",
-                    player.state.active_source if player else None,
-                    queue_data.session_id == session_id,
-                    queue.flow_mode,
-                )
-                return
-
-            current_item = queue.current_item
-            if current_item is None:
-                return
-            current_next = self.get_next_item(queue_id, current_item.queue_item_id)
-            if current_next is None or current_next.queue_item_id != next_item.queue_item_id:
-                return
-
-            await self.mass.players.enqueue_next_media(
-                player_id=queue_id,
-                media=await self.player_media_from_queue_item(next_item),
-            )
-            if queue_data.next_item_id_enqueued != next_item.queue_item_id:
-                queue_data.next_item_id_enqueued = next_item.queue_item_id
-                self.logger.debug(
-                    "Enqueued next track %s on queue %s",
+                    "Not enqueuing next track %s on queue %s: the player is still busy",
                     next_item.name,
                     queue.display_name,
                 )
@@ -251,100 +312,22 @@ class StreamFeederMixin(_PlayerQueuesBase):
 
         task_id = f"preload_next_item_{queue_id}"
         self.mass.create_task(
-            _preload_streamdetails,
-            item_id_in_buffer,
+            _preload_streamdetails(item_id_in_buffer),
             task_id=task_id,
+            task_name=task_id,
             abort_existing=True,
         )
 
-    async def _cleanup_stale_queue_buffers(self, queue_id: str, current_index: int) -> None:
+    def _hands_over_next_item(self, queue: PlayerQueue) -> bool:
         """
-        Clean up audio buffers for queue items that are no longer needed.
+        Return whether the queue hands its next item to its player ahead of time.
 
-        This clears buffers for items at index <= current_index - 2, keeping only:
-        - The previous track (current_index - 1)
-        - The current track (current_index)
-        - The next track (current_index + 1, handled by preloading)
+        A flow stream has none to hand over, and a player that plays track by track gets its
+        next item from the queue once the current one ended.
 
-        :param queue_id: The queue ID to clean up buffers for.
-        :param current_index: The current playing index in the queue.
+        :param queue: The queue.
         """
-        if current_index < 2:
-            return  # Nothing to clean up yet
-
-        queue_items = queue_data.items if (queue_data := self._queue_data.get(queue_id)) else []
-        cleanup_threshold = current_index - 2
-        buffers_cleared = 0
-
-        for idx, item in enumerate(queue_items):
-            if idx > cleanup_threshold:
-                break  # No need to check further
-            if (streamdetails := item.streamdetails) and (buffer := streamdetails.buffer):
-                self.logger.log(
-                    VERBOSE_LOG_LEVEL,
-                    "Clearing stale audio buffer for queue item %s (index %d) in queue %s",
-                    item.name,
-                    idx,
-                    queue_id,
-                )
-                # detached before releasing, as in _cleanup_queue_audio_data
-                streamdetails.buffer = None
-                await buffer.clear()
-                buffers_cleared += 1
-
-        if buffers_cleared > 0:
-            self.logger.debug(
-                "Cleared %d stale audio buffer(s) for queue %s (items before index %d)",
-                buffers_cleared,
-                queue_id,
-                cleanup_threshold + 1,
-            )
-
-    async def _cleanup_queue_audio_data(self, queue_id: str, session_id: str | None = None) -> None:
-        """
-        Clean up all audio-related data for a queue when it is stopped or cleared.
-
-        This clears:
-        - All audio buffers attached to queue item streamdetails
-        - Any pending crossfade data for the queue
-
-        :param queue_id: The queue ID to clean up.
-        :param session_id: The playback session being stopped. Audio the queue's currently
-            playing session claimed is left alone; everything else is released, including
-            what sessions that ended earlier left behind. None clears every buffer.
-        """
-        self.mass.streams.audio.clear_crossfade_handover(queue_id)
-
-        queue_data = self._queue_data.get(queue_id)
-        queue_items = queue_data.items if queue_data else []
-        buffers_cleared = 0
-
-        for item in queue_items:
-            if not (streamdetails := item.streamdetails) or not (buffer := streamdetails.buffer):
-                continue
-            # read the playing session per item rather than once: releasing a buffer suspends,
-            # and a session that starts during one of those waits owns what it attaches after.
-            # A session id only protects audio while that session is the one playing - sessions
-            # rotate without a stop, so a claim that is no longer current marks audio nobody
-            # will come back for.
-            playing_session = queue_data.session_id if queue_data else None
-            if (
-                session_id is not None
-                and playing_session not in (None, session_id)
-                and streamdetails.queue_session_id == playing_session
-            ):
-                # playback restarted here while this stop was still running; killing its
-                # producer would strand the session that is playing now
-                continue
-            # detach before releasing: clearing suspends on the producer's cancellation, and a
-            # session starting in that window attaches its own buffer here
-            streamdetails.buffer = None
-            await buffer.clear()
-            buffers_cleared += 1
-
-        if buffers_cleared > 0:
-            self.logger.debug(
-                "Cleared %d audio buffer(s) for stopped/cleared queue %s",
-                buffers_cleared,
-                queue_id,
-            )
+        if queue.flow_mode:
+            return False
+        protocol = self.get_playback_protocol(queue.queue_id)
+        return protocol is None or protocol.playback_method is not PlaybackMethod.TRACK_BY_TRACK

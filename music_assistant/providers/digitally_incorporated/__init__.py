@@ -226,6 +226,11 @@ class DigitallyImportedProvider(MusicProvider):
         """Return True if the provider is a streaming provider."""
         return True
 
+    @property
+    def max_concurrent_streams(self) -> int:
+        """Premium subscriptions allow one stream at a time (DI.FM Terms of Use, section 4)."""
+        return 1
+
     async def search(
         self,
         search_query: str,
@@ -324,24 +329,6 @@ class DigitallyImportedProvider(MusicProvider):
         msg = f"{self.domain}: Radio station not found: {prov_radio_id}"
         raise MediaNotFoundError(msg)
 
-    def _validate_item_id(self, item_id: str) -> tuple[str, str]:
-        """Validate and parse item ID into network and channel keys."""
-        try:
-            network_key, channel_key = item_id.split(":", 1)
-        except ValueError as err:
-            msg = f"{self.domain}: Invalid item ID format: {item_id} (expected 'network:channel')"
-            raise MediaNotFoundError(msg) from err
-
-        if network_key not in NETWORKS:
-            msg = f"{self.domain}: Invalid network key: {network_key}"
-            raise MediaNotFoundError(msg)
-
-        if not channel_key.strip():
-            msg = f"{self.domain}: Empty channel key in item ID: {item_id}"
-            raise MediaNotFoundError(msg)
-
-        return network_key, channel_key
-
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Get streamdetails for a radio station."""
         if media_type != MediaType.RADIO:
@@ -392,6 +379,24 @@ class DigitallyImportedProvider(MusicProvider):
 
         self.logger.debug("%s: No matching path found, returning empty list", self.domain)
         return []
+
+    def _validate_item_id(self, item_id: str) -> tuple[str, str]:
+        """Validate and parse item ID into network and channel keys."""
+        try:
+            network_key, channel_key = item_id.split(":", 1)
+        except ValueError as err:
+            msg = f"{self.domain}: Invalid item ID format: {item_id} (expected 'network:channel')"
+            raise MediaNotFoundError(msg) from err
+
+        if network_key not in NETWORKS:
+            msg = f"{self.domain}: Invalid network key: {network_key}"
+            raise MediaNotFoundError(msg)
+
+        if not channel_key.strip():
+            msg = f"{self.domain}: Empty channel key in item ID: {item_id}"
+            raise MediaNotFoundError(msg)
+
+        return network_key, channel_key
 
     async def _browse_networks(self, base_path: str) -> list[MediaItemType | BrowseFolder]:
         """Browse available networks."""
@@ -808,7 +813,7 @@ class DigitallyImportedProvider(MusicProvider):
 
             if not playlist or not isinstance(playlist, list):
                 msg = f"{self.domain}: No stream URLs returned from Digitally Imported API"
-                raise MediaNotFoundError(msg)
+                raise MediaNotFoundError(msg)  # noqa: TRY301 - re-raised by except below
 
             stream_list: list[str] = [url for url in playlist if url and isinstance(url, str)]
             self.logger.debug(
@@ -820,7 +825,7 @@ class DigitallyImportedProvider(MusicProvider):
 
             if not stream_list:
                 msg = f"{self.domain}: No valid stream URLs found in the playlist"
-                raise MediaNotFoundError(msg)
+                raise MediaNotFoundError(msg)  # noqa: TRY301 - re-raised by except below
 
             # Log all available URLs
             for i, url in enumerate(stream_list):

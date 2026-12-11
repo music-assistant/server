@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from typing import Final
 
-from ya_passport_auth.ma import BORROW_SOURCE_OWN
-
 # Ynison WebSocket endpoints
 YNISON_REDIRECT_URL: Final[str] = (
     "wss://ynison.music.yandex.ru/redirector.YnisonRedirectService/GetRedirectToYnison"
@@ -16,10 +14,6 @@ YNISON_STATE_PATH: Final[str] = "/ynison_state.YnisonStateService/PutYnisonState
 YNISON_ORIGIN: Final[str] = "https://music.yandex.ru"
 
 # Configuration keys
-CONF_TOKEN: Final[str] = "token"
-CONF_X_TOKEN: Final[str] = "x_token"
-CONF_ACCOUNT_LOGIN: Final[str] = "account_login"
-CONF_REMEMBER_SESSION: Final[str] = "remember_session"
 CONF_YM_INSTANCE: Final[str] = "ym_instance"
 CONF_MASS_PLAYER_ID: Final[str] = "mass_player_id"
 CONF_ALLOW_PLAYER_SWITCH: Final[str] = "allow_player_switch"
@@ -27,22 +21,21 @@ CONF_DEVICE_ID: Final[str] = "device_id"
 CONF_OUTPUT_SAMPLE_RATE: Final[str] = "output_sample_rate"
 CONF_OUTPUT_BIT_DEPTH: Final[str] = "output_bit_depth"
 
-# Action keys (own-mode QR auth flow)
-CONF_ACTION_AUTH_QR: Final[str] = "auth_qr"
-CONF_ACTION_CLEAR_AUTH: Final[str] = "clear_auth"
-
 # Special value for "auto" config options
 OUTPUT_AUTO: Final[str] = "auto"
 
-# Sentinel value for CONF_YM_INSTANCE — use own manually entered token
-# Sentinel for "use own credentials" — canonical value lives in the shared
-# auth layer (same literal the plugin has always persisted).
-YM_INSTANCE_OWN: Final[str] = BORROW_SOURCE_OWN
+# Legacy sentinel and auth keys retained only to reject/clear old own-mode setup data.
+LEGACY_YM_INSTANCE_OWN: Final[str] = "__own__"
+LEGACY_AUTH_KEYS: Final[tuple[str, ...]] = (
+    "token",
+    "x_token",
+    "account_login",
+    "remember_session",
+)
 
-# yandex_music provider config keys (read via provider.config.get_value)
-YANDEX_MUSIC_CONF_QUALITY: Final[str] = "quality"
-YANDEX_MUSIC_CONF_TOKEN: Final[str] = "token"
-YANDEX_MUSIC_CONF_X_TOKEN: Final[str] = "x_token"
+# yandex_music provider config keys
+YANDEX_MUSIC_CONF_TOKEN: Final[str] = "token"  # noqa: S105 - config key
+YANDEX_MUSIC_CONF_X_TOKEN: Final[str] = "x_token"  # noqa: S105 - config key
 YANDEX_MUSIC_LOSSLESS_QUALITIES: Final[frozenset[str]] = frozenset({"superb", "lossless"})
 
 # Defaults
@@ -52,21 +45,31 @@ DEFAULT_APP_VERSION: Final[str] = "1.0.0"
 
 # Device types (from Ynison protobuf DeviceType enum)
 DEVICE_TYPE_WEB: Final[str] = "WEB"
+YNISON_DEVICE_SERVER_DISCONNECT: Final[str] = "server-paused-on-active-device-disconnecting"
 
-# Reconnect settings — indexed by attempt number; attempts past the tuple
-# saturate at the last entry (so reconnect continues forever at 60 s intervals).
-RECONNECT_DELAYS: Final[tuple[float, ...]] = (5.0, 10.0, 30.0, 60.0)
+# Reconnect ladder used when the server supplies none (official client default).
+RECONNECT_DELAYS: Final[tuple[float, ...]] = (1.0, 5.0, 30.0)
+# Wait between attempts once a ladder is exhausted or the server status is not
+# retryable. The official client stops until a network/foreground/account
+# trigger; a long-running plugin has none, so it keeps trying slowly.
+RECONNECT_IDLE_DELAY: Final[float] = 300.0
+
+# How long a delivery-critical send waits for a reconnecting channel (official
+# client: 5 s before an event is dropped).
+STRICT_SEND_WAIT: Final[float] = 5.0
+# A best-effort status within this distance of the extrapolated server status
+# is not re-sent (official client: ±2000 ms).
+STATUS_DEDUP_WINDOW_MS: Final[int] = 2000
 
 # WebSocket timeouts
 WS_CONNECT_TIMEOUT: Final[float] = 15.0
 WS_HEARTBEAT: Final[float] = 30.0
+WS_MIN_HEARTBEAT: Final[float] = 5.0
 
-# Ynison error codes that require immediate reconnection
-YNISON_ERROR_REBALANCED: Final[str] = "300100001"
-YNISON_ERROR_NOT_SERVED: Final[str] = "300100002"
+# Ynison error codes that require immediate reconnection (rebalanced / not served)
 YNISON_RECONNECT_ERROR_CODES: Final[frozenset[str]] = frozenset(
     {
-        YNISON_ERROR_REBALANCED,
-        YNISON_ERROR_NOT_SERVED,
+        "300100001",
+        "300100002",
     }
 )

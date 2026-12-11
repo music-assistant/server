@@ -21,6 +21,7 @@ from music_assistant_models.media_items import (
 )
 from music_assistant_models.unique_list import UniqueList
 
+from music_assistant.constants import DEFAULT_AUDIOBOOK_PODCAST_GENRE
 from music_assistant.helpers.util import infer_album_type, parse_title_and_version
 
 if TYPE_CHECKING:
@@ -101,7 +102,7 @@ def parse_album(album_obj: dict[str, Any], provider: SpotifyProvider) -> Album:
                 item_id=album_obj["id"],
                 provider_domain=provider.domain,
                 provider_instance=provider.instance_id,
-                audio_format=AudioFormat(content_type=ContentType.OGG, bit_rate=320),
+                audio_format=provider.catalog_audio_format,
                 url=album_obj["external_urls"]["spotify"],
             )
         },
@@ -152,13 +153,13 @@ def parse_track(
         provider=provider.instance_id,
         name=name,
         version=version,
-        duration=int(track_obj["duration_ms"] / 1000),
+        duration=track_obj["duration_ms"] / 1000,
         provider_mappings={
             ProviderMapping(
                 item_id=track_obj["id"],
                 provider_domain=provider.domain,
                 provider_instance=provider.instance_id,
-                audio_format=AudioFormat(content_type=ContentType.OGG, bit_rate=320),
+                audio_format=provider.catalog_audio_format,
                 url=track_obj["external_urls"]["spotify"],
                 available=not track_obj["is_local"] and track_obj["is_playable"],
             )
@@ -181,11 +182,10 @@ def parse_track(
     track.metadata.explicit = track_obj["explicit"]
     if "preview_url" in track_obj:
         track.metadata.preview = track_obj["preview_url"]
-    if "album" in track_obj:
-        track.album = parse_album(track_obj["album"], provider)
-        track.metadata.images = parse_images(
-            track_obj["album"].get("images", []), provider.instance_id
-        )
+    # Spotify can send a placeholder album without an id
+    if (album_obj := track_obj.get("album")) and album_obj.get("id"):
+        track.album = parse_album(album_obj, provider)
+        track.metadata.images = parse_images(album_obj.get("images", []), provider.instance_id)
     if track_obj.get("copyright"):
         track.metadata.copyright = track_obj["copyright"]
     if track_obj.get("explicit"):
@@ -264,7 +264,7 @@ def parse_podcast(podcast_obj: dict[str, Any], provider: SpotifyProvider) -> Pod
     if podcast_obj.get("languages"):
         podcast.metadata.languages = UniqueList(podcast_obj["languages"])
 
-    podcast.metadata.genres = {"Spoken Word"}
+    podcast.metadata.genres = {DEFAULT_AUDIOBOOK_PODCAST_GENRE}
 
     return podcast
 
@@ -291,7 +291,7 @@ def parse_podcast_episode(
         item_id=episode_obj["id"],
         provider=provider.instance_id,
         name=episode_obj["name"],
-        duration=episode_obj["duration_ms"] // 1000 if episode_obj.get("duration_ms") else 0,
+        duration=episode_obj["duration_ms"] / 1000 if episode_obj.get("duration_ms") else 0,
         podcast=podcast,
         position=0,
         provider_mappings={
@@ -357,9 +357,9 @@ def parse_audiobook(audiobook_obj: dict[str, Any], provider: SpotifyProvider) ->
 
     if "duration_ms" in audiobook_obj:
         provider.logger.debug(
-            f"Found duration_ms in audiobook object: {audiobook_obj['duration_ms']}"
+            "Found duration_ms in audiobook object: %s", audiobook_obj["duration_ms"]
         )
-        audiobook.duration = audiobook_obj["duration_ms"] // 1000
+        audiobook.duration = audiobook_obj["duration_ms"] / 1000
     else:
         provider.logger.debug(
             "No duration_ms found in main audiobook object - will calculate from chapters"
@@ -394,7 +394,7 @@ def parse_audiobook(audiobook_obj: dict[str, Any], provider: SpotifyProvider) ->
     if audiobook_obj.get("languages"):
         audiobook.metadata.languages = UniqueList(audiobook_obj["languages"])
 
-    audiobook.metadata.genres = {"Spoken Word"}
+    audiobook.metadata.genres = {DEFAULT_AUDIOBOOK_PODCAST_GENRE}
 
     # Set publication date if available
     if audiobook_obj.get("publication_date"):

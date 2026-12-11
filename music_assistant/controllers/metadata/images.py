@@ -3,24 +3,31 @@ Image handling for the Metadata Controller.
 
 Provides the ImageProxyMixin, mixed into the MetaDataController, which resolves
 media images to (proxied) URLs, renders and caches thumbnails, serves the
-``/imageproxy`` HTTP endpoint, extracts colour palettes and builds playlist
-collage images.
+``/imageproxy`` HTTP endpoint, extracts colour palettes and stores custom images.
 """
 
 from __future__ import annotations
 
+import asyncio
 import os
-import random
 import threading
 import time
-from base64 import b64encode
+from base64 import b64decode, b64encode
+from contextlib import suppress
 from typing import TYPE_CHECKING, cast
 
 import aiofiles
+import shortuuid
 from aiohttp import web
 from music_assistant_models.auth import Scope
 from music_assistant_models.enums import ImageType
-from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
+from music_assistant_models.errors import (
+    InvalidDataError,
+    MediaNotFoundError,
+    ProviderUnavailableError,
+    ResourceTemporarilyUnavailable,
+    RetriesExhausted,
+)
 from music_assistant_models.media_items import (
     Album,
     BrowseFolder,
@@ -31,16 +38,18 @@ from music_assistant_models.media_items import (
     Track,
 )
 
-from music_assistant.constants import VERBOSE_LOG_LEVEL
+from music_assistant.constants import CUSTOM_IMAGES_DIRNAME, VERBOSE_LOG_LEVEL
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.colors import get_palette, invalidate_cached_palette
 from music_assistant.helpers.images import (
-    create_collage,
+    MAX_CUSTOM_IMAGE_BYTES,
     create_thumb_hash,
     detect_image_content_format,
     get_image_data,
     get_image_thumb,
     invalidate_cached_image,
+    is_svg_data,
+    validate_custom_image,
 )
 from music_assistant.helpers.security import is_safe_path
 
@@ -71,8 +80,7 @@ class ImageProxyMixin:
     Image/imageproxy functionality for the MetaDataController.
 
     Expects to be mixed with a class providing ``mass``, ``cache``, ``logger``,
-    ``domain``, the ``_collage_images_dir`` set during setup and the image-id
-    LRU bookkeeping attributes initialised in ``__init__``.
+    ``domain`` and the image-id LRU bookkeeping attributes initialised in ``__init__``.
     """
 
     if TYPE_CHECKING:
@@ -80,7 +88,6 @@ class ImageProxyMixin:
         cache: CacheController
         logger: logging.Logger
         domain: str
-        _collage_images_dir: str
         _image_id_forward: dict[tuple[str, str], str]
         _image_id_lru: OrderedDict[str, tuple[str, str]]
         _image_id_persisted: dict[str, float]
@@ -136,6 +143,23 @@ class ImageProxyMixin:
         else:
             self.mass.loop.call_soon_threadsafe(self.mass.create_task, coro)
         return image_id
+
+    def get_image_proxy_id(self, provider: str, path: str) -> str | None:
+        """
+        Return the imageproxy id for an image the server can serve right now, or None.
+
+        Use this as the IMAGE_PROXY_ID_RESOLVER for outbound serialization, so a client
+        gets no `proxy_id` for a local image whose provider is not loaded or not available.
+        URLs and data URIs always get an id.
+
+        Safe to call from any thread.
+
+        :param provider: Provider id that owns / can resolve the image.
+        :param path: Image path or URL as the provider knows it.
+        """
+        if not path.startswith(("http", "data:image")) and self.mass.get_provider(provider) is None:
+            return None
+        return self.compute_image_id(provider, path)
 
     async def resolve_image_id(self, image_id: str) -> tuple[str, str] | None:
         """
@@ -213,14 +237,17 @@ class ImageProxyMixin:
                 return None  # can not happen, but guard for type checker
             media_item = retrieved_item
 
-        if media_item and media_item.metadata.images:
-            for img in media_item.metadata.images:
-                if img.type != img_type:
-                    continue
-                if not img.remotely_accessible and not resolve:
-                    # ignore image if its not remotely accessible and we don't allow resolving
-                    continue
-                return self.get_image_url(img, prefer_proxy=not img.remotely_accessible)
+        images: list[MediaItemImage] = list(media_item.metadata.images or [])
+        if isinstance(media_item, Track) and media_item.album and media_item.album.image:
+            # always prefer the album image for tracks
+            images.insert(0, media_item.album.image)
+        for img in images:
+            if img.type != img_type:
+                continue
+            if not img.remotely_accessible and not resolve:
+                # ignore image if its not remotely accessible and we don't allow resolving
+                continue
+            return self.get_image_url(img, prefer_proxy=not img.remotely_accessible)
 
         # retry with track's album
         if isinstance(media_item, Track) and media_item.album:
@@ -297,6 +324,68 @@ class ImageProxyMixin:
         await invalidate_cached_image(self.mass, provider, path)
         await invalidate_cached_palette(self.mass, provider, path)
 
+    async def store_custom_image(self, data: str, name_prefix: str) -> MediaItemImage:
+        """
+        Validate and store base64 image data, return the image that references it.
+
+        PNG, JPEG, WebP, GIF or BMP is accepted; the format is detected from the
+        actual content. Each upload gets a unique path.
+
+        :param data: Base64 encoded image bytes, optionally as a data-URL.
+        :param name_prefix: Prefix of the generated filename, e.g. `genre.12`.
+        """
+        # a data-URL prefix is allowed for convenience (that's what a browser
+        # FileReader produces); only the base64 payload after the comma is used
+        if data.startswith("data:"):
+            data = data.split(",", 1)[-1]
+        # base64 inflates by roughly 4/3, so bound the encoded input before decoding
+        # to cap memory, then confirm the decoded size against the real limit
+        if len(data) > MAX_CUSTOM_IMAGE_BYTES // 3 * 4 + 8:
+            raise InvalidDataError("Image exceeds the size limit")
+        try:
+            raw = b64decode(data, validate=True)
+        except ValueError as err:
+            raise InvalidDataError("Image data is not valid base64") from err
+        ext = await asyncio.to_thread(validate_custom_image, raw)
+        images_dir = os.path.join(self.mass.storage_path, CUSTOM_IMAGES_DIRNAME)
+        await asyncio.to_thread(os.makedirs, images_dir, exist_ok=True)
+        # a new path per upload keeps stale cached variants from ever being served
+        filename = f"{name_prefix}.{shortuuid.random(8).lower()}.{ext}"
+        async with aiofiles.open(os.path.join(images_dir, filename), "wb") as outfile:
+            await outfile.write(raw)
+        return MediaItemImage(
+            type=ImageType.THUMB,
+            path=f"{CUSTOM_IMAGES_DIRNAME}/{filename}",
+            provider="builtin",
+            remotely_accessible=False,
+        )
+
+    async def delete_custom_image(self, image: MediaItemImage) -> None:
+        """
+        Delete a stored custom image and its cached variants.
+
+        A no-op for an image that is not a stored custom image.
+
+        :param image: The image to delete.
+        """
+        if not self.is_custom_image(image):
+            return
+        await self.invalidate_image_cache(image.provider, image.path)
+        images_dir = os.path.join(self.mass.storage_path, CUSTOM_IMAGES_DIRNAME)
+        filename = image.path.removeprefix(f"{CUSTOM_IMAGES_DIRNAME}/")
+        if not is_safe_path(filename, images_dir):
+            return
+        with suppress(FileNotFoundError):
+            await asyncio.to_thread(os.remove, os.path.join(images_dir, filename))
+
+    def is_custom_image(self, image: MediaItemImage) -> bool:
+        """
+        Return True when the image is a user-uploaded custom image.
+
+        :param image: The image to check.
+        """
+        return image.provider == "builtin" and image.path.startswith(f"{CUSTOM_IMAGES_DIRNAME}/")
+
     async def get_thumbnail(
         self,
         path: str,
@@ -361,45 +450,6 @@ class ImageProxyMixin:
         ) or _detect_image_format(path)
         return await self._serve_thumbnail(path, provider, size, image_format)
 
-    async def create_collage_image(
-        self,
-        images: list[MediaItemImage],
-        filename: str,
-        fanart: bool = False,
-    ) -> MediaItemImage | None:
-        """Create collage thumb/fanart image for (in-library) playlist."""
-        if (len(images) < 8 and fanart) or len(images) < 3:
-            # require at least some images otherwise this does not make a lot of sense
-            return None
-        # limit to 50 images to prevent we're going OOM
-        if len(images) > 50:
-            images = random.sample(images, 50)
-        else:
-            random.shuffle(images)
-        try:
-            # create collage thumb from playlist tracks
-            # if playlist has no default image (e.g. a local playlist)
-            dimensions = (2500, 1750) if fanart else (1500, 1500)
-            img_data = await create_collage(self.mass, images, dimensions)
-            # always overwrite existing path
-            file_path = os.path.join(self._collage_images_dir, filename)
-            async with aiofiles.open(file_path, "wb") as _file:
-                await _file.write(img_data)
-            del img_data
-            return MediaItemImage(
-                type=ImageType.FANART if fanart else ImageType.THUMB,
-                path=f"/collage/{filename}",
-                provider="builtin",
-                remotely_accessible=False,
-            )
-        except Exception as err:
-            self.logger.warning(
-                "Error while creating playlist image: %s",
-                str(err),
-                exc_info=err if self.logger.isEnabledFor(10) else None,
-            )
-        return None
-
     async def _resolve_thumbnail(
         self,
         path: str,
@@ -421,14 +471,11 @@ class ImageProxyMixin:
         :param image_format: Requested output format (jpg/jpeg/png/svg).
         :param flatten_transparency: Composite alpha onto white and keep JPEG when True.
         """
-        if provider == "builtin" and path.startswith("/collage/"):
-            # special case for collage images
-            collage_rel = path.rsplit("/collage/", maxsplit=1)[-1]
-            if not is_safe_path(collage_rel):
-                raise FileNotFoundError("Invalid collage path")
-            path = os.path.join(self._collage_images_dir, collage_rel)
         if image_format == "svg":
-            return await get_image_data(self.mass, path, provider), "svg"
+            image_data = await get_image_data(self.mass, path, provider)
+            if not is_svg_data(image_data):
+                raise FileNotFoundError(f"Image is not an SVG: {path}")
+            return image_data, "svg"
         thumbnail_bytes = await get_image_thumb(
             self.mass,
             path,
@@ -456,6 +503,9 @@ class ImageProxyMixin:
             # broadly catch all exceptions here to ensure we dont crash the request handler
             if isinstance(err, (MediaNotFoundError, FileNotFoundError)):
                 self.logger.log(VERBOSE_LOG_LEVEL, "Image not found: %s", path)
+            elif isinstance(err, (RetriesExhausted, ResourceTemporarilyUnavailable)):
+                # an upstream outage is expected now and then, a trace would only add noise
+                self.logger.warning("Error while fetching image %s: %s", path, str(err))
             else:
                 self.logger.warning(
                     "Error while fetching image %s: %s",

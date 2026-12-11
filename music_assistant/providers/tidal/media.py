@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
 from aiohttp.client_exceptions import ClientError
 from music_assistant_models.enums import ExternalID, MediaType
 from music_assistant_models.errors import (
     MediaNotFoundError,
-    MusicAssistantError,
 )
 from music_assistant_models.media_items import SearchResults
 
@@ -19,6 +19,7 @@ from music_assistant.helpers.external_ids import (
     is_valid_isrc,
     normalize_external_id,
 )
+from music_assistant.models.music_provider import ARTIST_ALBUMS_LIMIT
 
 from .constants import FAVORITE_TRACKS_PLAYLIST_ID, PAGES_MIX, PLAYLISTS, SKIPPABLE_ITEM_ERRORS
 from .parsers import (
@@ -42,11 +43,18 @@ from .parsers_v2 import (
 from .parsers_v2 import (
     parse_track as parse_track_v2,
 )
+from .quality_variants import Variant, album_variant_key, group_quality_variants, track_variant_key
 
 if TYPE_CHECKING:
     from music_assistant_models.media_items import Album, Artist, Playlist, Track
 
+    from .jsonapi import JsonApiDocument
     from .provider import TidalProvider
+
+
+SEARCH_MEDIA_TYPES = frozenset(
+    {MediaType.TRACK, MediaType.ALBUM, MediaType.ARTIST, MediaType.PLAYLIST}
+)
 
 
 class TidalMediaManager:
@@ -66,18 +74,23 @@ class TidalMediaManager:
         wanted = set(media_types)
 
         # Build the includes for the requested types only, keeping under the
-        # official API's 10-included-resource cap. Track album covers are
-        # included so track results carry artwork; standalone album results
-        # trade artist names for staying within the cap.
+        # official API's include cap. Track album covers are included so track
+        # results carry artwork; album artist names and playlist owners only fit
+        # when not every type is requested.
+        enrich = not wanted >= SEARCH_MEDIA_TYPES
         includes: list[str] = []
         if MediaType.TRACK in wanted:
             includes += ["tracks.artists", "tracks.albums.coverArt"]
         if MediaType.ALBUM in wanted:
             includes.append("albums.coverArt")
+            if enrich:
+                includes.append("albums.artists")
         if MediaType.ARTIST in wanted:
             includes.append("artists.profileArt")
         if MediaType.PLAYLIST in wanted:
             includes.append("playlists.coverArt")
+            if enrich:
+                includes.append("playlists.owners")
         if not includes:
             return results
 
@@ -176,19 +189,22 @@ class TidalMediaManager:
             # track carries an image, matching the unofficial API's behaviour.
             doc = await self.api.get_jsonapi(
                 f"tracks/{prov_track_id}",
-                include=["artists", "albums", "albums.coverArt", "genres", "credits"],
+                include=["artists", "albums", "albums.coverArt", "genres", "credits", "lyrics"],
             )
             track = parse_track_v2(self.provider, doc, doc.data)
         except (ClientError, KeyError, ValueError) as err:
             raise MediaNotFoundError(f"Track {prov_track_id} not found") from err
 
-        # Lyrics remain on the unofficial API (not exposed at the official
-        # third-party tier). A lyrics failure must not fail the track lookup.
-        if lyrics := await self._get_lyrics(prov_track_id):
-            if plain := lyrics.get("lyrics"):
-                track.metadata.lyrics = plain
-            if synced := lyrics.get("subtitles"):
-                track.metadata.lrc_lyrics = synced
+        # Lyrics arrive via the "lyrics" include, so no extra API call is needed.
+        # The resource can carry plain text ("text"), time-synced LRC ("lrcText"),
+        # or both. It may also be absent if the track has no lyrics.
+        if lyrics := doc.related_one(doc.data, "lyrics"):
+            attributes = lyrics.get("attributes") or {}
+            if attributes.get("technicalStatus") in (None, "OK"):
+                if plain := attributes.get("text"):
+                    track.metadata.lyrics = plain
+                if synced := attributes.get("lrcText"):
+                    track.metadata.lrc_lyrics = synced
 
         return track
 
@@ -211,12 +227,25 @@ class TidalMediaManager:
     async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
         """Get album tracks."""
         tracks: list[Track] = []
+        # Tidal numbers album items across the whole album rather than per
+        # volume, so each volume is offset by the last number before it.
+        # A volume that already restarts its numbering is kept as is.
+        volume_number: int | None = None
+        last_number = volume_offset = 0
         async for doc in self.api.paginate_jsonapi(
             f"albums/{prov_album_id}/relationships/items",
             include=["items.artists", "items.albums.coverArt"],
             replace_media="items",
         ):
             for item in doc.data_list:
+                item_meta = item.get("meta") or {}
+                item_number = item_meta.get("trackNumber", 0) or 0
+                # an item without a number keeps 0 and leaves the volume's numbering alone
+                if item_number:
+                    if item_meta.get("volumeNumber") != volume_number:
+                        volume_number = item_meta.get("volumeNumber")
+                        volume_offset = last_number if item_number > last_number else 0
+                    last_number = item_number
                 # The items relationship is mixed-type: an album's music
                 # videos appear here too, and parsing one as a track would
                 # yield an id that 404s on playback and shift trackNumber.
@@ -226,33 +255,46 @@ class TidalMediaManager:
                     continue
                 if (track := _parse_or_skip(parse_track_v2, self.provider, doc, resource)) is None:
                     continue
-                item_meta = item.get("meta") or {}
-                track.track_number = item_meta.get("trackNumber", 0) or 0
+                track.track_number = item_number - volume_offset if item_number else 0
                 track.disc_number = item_meta.get("volumeNumber", 0) or 0
                 tracks.append(track)
         return tracks
 
     async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
         """Get artist albums."""
-        albums: list[Album] = []
+        # Tidal lists an album once per quality tier; keep one per album.
+        pages: list[JsonApiDocument] = []
+        groups: list[list[Variant]] = []
         async for doc in self.api.paginate_jsonapi(
             f"artists/{prov_artist_id}/relationships/albums",
             include=["albums.artists", "albums.coverArt"],
             replace_media="albums",
         ):
-            albums.extend(_parse_items(parse_album_v2, self.provider, doc))
+            pages.append(doc)
+            groups = group_quality_variants(pages, album_variant_key)
+            if len(groups) >= ARTIST_ALBUMS_LIMIT:
+                break
+        albums: list[Album] = []
+        for group in groups[:ARTIST_ALBUMS_LIMIT]:
+            if (album := _parse_first_variant(parse_album_v2, self.provider, group)) is not None:
+                albums.append(album)
         return albums
 
     async def get_artist_tracks(self, prov_artist_id: str) -> list[Track]:
         """Get all artist tracks."""
+        pages = [
+            doc
+            async for doc in self.api.paginate_jsonapi(
+                f"artists/{prov_artist_id}/relationships/tracks",
+                params={"collapseBy": "FINGERPRINT"},
+                include=["tracks.artists", "tracks.albums.coverArt"],
+                replace_media="tracks",
+            )
+        ]
         tracks: list[Track] = []
-        async for doc in self.api.paginate_jsonapi(
-            f"artists/{prov_artist_id}/relationships/tracks",
-            params={"collapseBy": "FINGERPRINT"},
-            include=["tracks.artists", "tracks.albums.coverArt"],
-            replace_media="tracks",
-        ):
-            tracks.extend(_parse_items(parse_track_v2, self.provider, doc))
+        for group in group_quality_variants(pages, track_variant_key):
+            if (track := _parse_first_variant(parse_track_v2, self.provider, group)) is not None:
+                tracks.append(track)
         return tracks
 
     async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
@@ -264,7 +306,11 @@ class TidalMediaManager:
             include=["tracks.artists", "tracks.albums.coverArt"],
             replace_media="tracks",
         )
-        return _parse_items(parse_track_v2, self.provider, doc)
+        tracks: list[Track] = []
+        for group in group_quality_variants([doc], track_variant_key):
+            if (track := _parse_first_variant(parse_track_v2, self.provider, group)) is not None:
+                tracks.append(track)
+        return tracks
 
     async def get_similar_tracks(self, prov_track_id: str, limit: int = 25) -> list[Track]:
         """Get similar tracks."""
@@ -364,16 +410,6 @@ class TidalMediaManager:
         except (KeyError, ValueError) as err:
             raise MediaNotFoundError(f"Mix {mix_id} not found") from err
 
-    async def _get_lyrics(self, prov_track_id: str) -> dict[str, str] | None:
-        """Get lyrics for a track, returning None when unavailable."""
-        # Lyrics are optional enrichment: never fail the track lookup on
-        # a missing/failed lyrics response.
-        try:
-            return await self.api.get(f"tracks/{prov_track_id}/lyrics")
-        except (ClientError, MusicAssistantError) as err:
-            self.logger.debug("Failed to fetch lyrics for track %s: %s", prov_track_id, err)
-            return None
-
     def _process_tracks(self, items: list[dict[str, Any]], offset: int) -> list[Track]:
         result = []
         for idx, item in enumerate(items, 1):
@@ -424,3 +460,15 @@ class TidalMediaManager:
                 if key in module:
                     return cast("dict[str, Any]", module)
         return None
+
+
+def _parse_first_variant[ItemT](
+    parser: Callable[[TidalProvider, JsonApiDocument, dict[str, Any]], ItemT],
+    provider: TidalProvider,
+    group: list[Variant],
+) -> ItemT | None:
+    """Return the first candidate of a variant group that parses, or None."""
+    for doc, resource in group:
+        if (item := _parse_or_skip(parser, provider, doc, resource)) is not None:
+            return item
+    return None

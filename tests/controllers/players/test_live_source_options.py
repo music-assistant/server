@@ -12,27 +12,36 @@ from unittest.mock import MagicMock
 from music_assistant_models.enums import RepeatMode
 from music_assistant_models.media_items import AudioSource
 
-from music_assistant.controllers.players.audio_sources import (
-    AudioSourceMixin,
+from music_assistant.controllers.players.audio_source_sessions import (
     AudioSourceSession,
+    AudioSourceSessions,
 )
+from music_assistant.controllers.players.audio_sources import PlayerAudioSourcesMixin
+from music_assistant.controllers.players.state_updates import PLAYER_UPDATE_DEBOUNCE
 
 PLAYER_ID = "player_1"
 SOURCE_ID = "main"
 INSTANCE_ID = "spotify_connect--test"
 
 
-class _Controller(AudioSourceMixin):
+class _Controller(PlayerAudioSourcesMixin):
     """Minimal stand-in for the parts of PlayerController the mixin relies on."""
 
     def __init__(self) -> None:
-        self._source_sessions: dict[str, AudioSourceSession] = {}
         self.mass = MagicMock()
+        # the sessions reach this stand-in as the players controller
+        self.mass.players = self
+        self.audio_sources = AudioSourceSessions(self.mass)
         self.log_mock = MagicMock()
         self.logger = self.log_mock
         self.updated_players: list[str] = []
 
-    def trigger_player_update(self, player_id: str) -> None:
+    def trigger_player_update(
+        self,
+        player_id: str,
+        force_update: bool = False,
+        debounce_delay: float = PLAYER_UPDATE_DEBOUNCE,
+    ) -> None:
         """Record that a player update was signalled."""
         self.updated_players.append(player_id)
 
@@ -41,7 +50,7 @@ def _with_session(
     *, provider: str = INSTANCE_ID, item_id: str = SOURCE_ID
 ) -> tuple[_Controller, AudioSourceSession]:
     ctrl = _Controller()
-    session = ctrl._start_audio_source_session(
+    session = ctrl.audio_sources.start(
         PLAYER_ID,
         AudioSource(item_id=item_id, provider=provider, name="live", provider_mappings=set()),
         provider,
@@ -53,7 +62,7 @@ def test_a_matching_update_records_both_options_and_signals_once() -> None:
     """The session carries what the source reported, and clients are told once."""
     ctrl, session = _with_session()
 
-    ctrl.update_source_options(
+    ctrl.audio_sources.update_options(
         PLAYER_ID, SOURCE_ID, INSTANCE_ID, shuffle_enabled=True, repeat_mode=RepeatMode.ALL
     )
 
@@ -68,7 +77,7 @@ def test_no_change_signals_nothing() -> None:
     session.shuffle_enabled = True
     session.repeat_mode = RepeatMode.ALL
 
-    ctrl.update_source_options(
+    ctrl.audio_sources.update_options(
         PLAYER_ID, SOURCE_ID, INSTANCE_ID, shuffle_enabled=True, repeat_mode=RepeatMode.ALL
     )
 
@@ -80,7 +89,7 @@ def test_none_leaves_an_option_as_it_was() -> None:
     ctrl, session = _with_session()
     session.repeat_mode = RepeatMode.ONE
 
-    ctrl.update_source_options(
+    ctrl.audio_sources.update_options(
         PLAYER_ID, SOURCE_ID, INSTANCE_ID, shuffle_enabled=True, repeat_mode=None
     )
 
@@ -93,7 +102,7 @@ def test_an_unknown_repeat_mode_is_not_a_report() -> None:
     ctrl, session = _with_session()
     session.repeat_mode = RepeatMode.ALL
 
-    ctrl.update_source_options(
+    ctrl.audio_sources.update_options(
         PLAYER_ID, SOURCE_ID, INSTANCE_ID, shuffle_enabled=None, repeat_mode=RepeatMode.UNKNOWN
     )
 
@@ -105,7 +114,7 @@ def test_options_for_another_source_are_rejected() -> None:
     """A source that is not the one playing does not get to set the session's ordering."""
     ctrl, session = _with_session()
 
-    ctrl.update_source_options(
+    ctrl.audio_sources.update_options(
         PLAYER_ID, "some-other-source", INSTANCE_ID, shuffle_enabled=True, repeat_mode=None
     )
 
@@ -118,7 +127,7 @@ def test_options_from_another_provider_are_rejected() -> None:
     """A provider that does not own the session does not get to set its ordering."""
     ctrl, session = _with_session()
 
-    ctrl.update_source_options(
+    ctrl.audio_sources.update_options(
         PLAYER_ID, SOURCE_ID, "airplay_receiver--xyz", shuffle_enabled=True, repeat_mode=None
     )
 
@@ -131,11 +140,11 @@ def test_options_for_a_player_with_nothing_playing_are_dropped() -> None:
     """A late callback for a player that moved on is dropped without raising."""
     ctrl = _Controller()
 
-    ctrl.update_source_options(
+    ctrl.audio_sources.update_options(
         PLAYER_ID, SOURCE_ID, INSTANCE_ID, shuffle_enabled=True, repeat_mode=RepeatMode.ALL
     )
 
-    assert ctrl.get_audio_source_session(PLAYER_ID) is None
+    assert ctrl.audio_sources.get(PLAYER_ID) is None
     assert ctrl.updated_players == []
     assert ctrl.log_mock.debug.called
 
@@ -144,7 +153,7 @@ def test_options_are_accepted_before_any_stream_exists() -> None:
     """A provider can report the session's ordering the moment it claims the player."""
     ctrl, session = _with_session()
 
-    ctrl.update_source_options(
+    ctrl.audio_sources.update_options(
         PLAYER_ID, SOURCE_ID, INSTANCE_ID, shuffle_enabled=True, repeat_mode=RepeatMode.ALL
     )
 

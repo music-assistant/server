@@ -9,27 +9,37 @@ Boots a hermetic MusicAssistant (fake `test` music provider + demo players) and 
 
 from __future__ import annotations
 
+import logging
 import time
 from typing import TYPE_CHECKING, cast
+from unittest.mock import MagicMock
 
 import pytest
+from music_assistant_models.auth import User, UserRole
+from music_assistant_models.config_entries import ProviderAccess
 from music_assistant_models.enums import MediaType
-from music_assistant_models.media_items import Playlist
+from music_assistant_models.errors import MediaNotFoundError, ResourceTemporarilyUnavailable
+from music_assistant_models.media_items import Album, Playlist, ProviderMapping, Track
 from music_assistant_models.queue_item import QueueItem
 
-from music_assistant.constants import DB_TABLE_PLAYLOG
+from music_assistant.constants import CONF_PROVIDERS, DB_TABLE_MEDIA_PROGRESS
 from music_assistant.controllers.player_queues import managed_pool
 from music_assistant.controllers.player_queues.constants import (
     MANAGED_POOL_MAX,
     MANAGED_POOL_TARGET,
 )
+from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
+from music_assistant.helpers.provider_access import exact_provider
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.radio_playlist import radio_playlist_uri
+from tests.common import set_music_source_access
 
 from .conftest import demo_players, wait_for
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from music_assistant_models.media_items import ItemMapping, MediaItemType
 
 HOUR = 3600
@@ -37,10 +47,28 @@ DAY = 24 * HOUR
 TEST_USER = "e2e-user"
 
 
+def _fail_fetches(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, failures: dict[int, Exception]
+) -> Callable[[MediaItemType], Awaitable[list[Track]]]:
+    """Make the given (1-based) calls of the queue's track fetch raise, the others run for real."""
+    real_fetch = mass.player_queues.get_tracks_for_playback
+    calls = 0
+
+    async def _fetch(media_item: MediaItemType) -> list[Track]:
+        nonlocal calls
+        calls += 1
+        if (err := failures.get(calls)) is not None:
+            raise err
+        return await real_fetch(media_item)
+
+    monkeypatch.setattr(mass.player_queues, "get_tracks_for_playback", _fetch)
+    return _fetch
+
+
 async def _insert_play(mass: MusicAssistant, item_id: str, timestamp: int, userid: str) -> None:
     """Insert a fully-played track row into the playlog for the given user."""
     await mass.music.database.insert(
-        DB_TABLE_PLAYLOG,
+        DB_TABLE_MEDIA_PROGRESS,
         {
             "item_id": item_id,
             "provider": "test",
@@ -94,7 +122,7 @@ async def test_refill_gates_recent_and_weights_by_multiplicity(e2e_mass: MusicAs
     sources = cast("list[MediaItemType]", [album_single, album_double, album_double])
     e2e_mass.player_queues.queue_data(queue_id).source_items = sources
 
-    # singleton album: 5 tracks played a day ago -> within the 1-week song window -> hard-gated
+    # singleton album: 5 tracks played a day ago -> within the 1-week song window -> offered last
     now = int(time.time())
     gated = [f"0_0_{i}" for i in range(5)]
     for item_id in gated:
@@ -107,7 +135,7 @@ async def test_refill_gates_recent_and_weights_by_multiplicity(e2e_mass: MusicAs
     ids = [track.item_id for track in pool]
 
     assert 0 < len(pool) <= MANAGED_POOL_TARGET
-    # recency hard gate: the within-window singleton tracks are excluded entirely
+    # the singleton's fresh tracks fill its share, so its within-window tracks wait
     assert not any(item_id in ids for item_id in gated)
     # per-base quota: the album added twice contributes more than the one added once
     single_count = sum(1 for tid in ids if tid.startswith("0_0_"))
@@ -194,11 +222,11 @@ async def test_recency_denied_track_rotates_to_back_not_dropped(e2e_mass: MusicA
     assert uri is not None
     e2e_mass.player_queues.queue_data(queue_id).source_items = cast("list[MediaItemType]", [album])
 
-    # 5 tracks played a day ago -> within the 1-week song window -> recency-denied this round
+    # 5 tracks played an hour ago -> within the 3h duplicate gap -> recency-denied this round
     now = int(time.time())
     denied = [f"0_0_{i}" for i in range(5)]
     for item_id in denied:
-        await _insert_play(e2e_mass, item_id, now - DAY, TEST_USER)
+        await _insert_play(e2e_mass, item_id, now - HOUR, TEST_USER)
 
     pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=True)
     ids = [track.item_id for track in pool]
@@ -215,13 +243,69 @@ async def test_recency_denied_track_rotates_to_back_not_dropped(e2e_mass: MusicA
 
     # once the recency block lifts, the held tracks get their second chance and the source exhausts
     await e2e_mass.music.database.delete(
-        DB_TABLE_PLAYLOG, {"provider": "test", "userid": TEST_USER}
+        DB_TABLE_MEDIA_PROGRESS, {"provider": "test", "userid": TEST_USER}
     )
     pool2 = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=False)
     ids2 = sorted(track.item_id for track in pool2)
 
     assert ids2 == sorted(denied)
     assert not e2e_mass.player_queues.queue_data(queue_id).source_items
+
+
+@pytest.mark.asyncio
+async def test_source_heard_this_week_keeps_share_until_played_through(
+    e2e_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A finite source heard this week keeps its share and retires only once all of it played."""
+    monkeypatch.setattr(managed_pool, "MANAGED_POOL_TARGET", 6)
+    queue_id = demo_players(e2e_mass)[0].player_id
+    test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
+    assert test_prov is not None
+    e2e_mass.player_queues.queue_data(queue_id).userid = TEST_USER
+
+    # a dynamic radio playlist next to a finite album added once, as in a mixed queue
+    seed = await test_prov.get_track("2_0_0")
+    radio = await e2e_mass.music.get_item_by_uri(radio_playlist_uri(seed))
+    assert isinstance(radio, Playlist)
+    album = await test_prov.get_album("0_0")  # tracks 0_0_0 .. 0_0_19
+    uri = album.uri
+    assert uri is not None
+    e2e_mass.player_queues.queue_data(queue_id).source_items = cast(
+        "list[MediaItemType]", [radio, album]
+    )
+
+    # every album track was heard this week; 0_0_19 an hour ago, within the 3h duplicate gap
+    now = int(time.time())
+    for i in range(19):
+        await _insert_play(e2e_mass, f"0_0_{i}", now - DAY - i * 5 * HOUR, TEST_USER)
+    await _insert_play(e2e_mass, "0_0_19", now - HOUR, TEST_USER)
+    oldest_first = [f"0_0_{i}" for i in range(18, -1, -1)]
+
+    from_album: list[str] = []
+    fills = 0
+    while len(from_album) < len(oldest_first) and fills < 20:
+        pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=False)
+        batch = [track.item_id for track in pool if track.item_id.startswith("0_0_")]
+        # the album keeps its half of every refill, least recently played first
+        assert len(batch) == min(3, len(oldest_first) - len(from_album))
+        from_album += batch
+        assert set(from_album) == set(oldest_first[: len(from_album)])
+        fills += 1
+
+    # the track within the gap is held back, and the album stays until it has played
+    pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=False)
+    assert "0_0_19" not in [track.item_id for track in pool]
+    mat = e2e_mass.player_queues._managed_pool._materialized[queue_id][uri]
+    assert [track.item_id for track in mat.tracks] == ["0_0_19"]
+    assert album in e2e_mass.player_queues.queue_data(queue_id).source_items
+
+    # once it is out of the gap, the album plays it and retires
+    await e2e_mass.music.database.delete(
+        DB_TABLE_MEDIA_PROGRESS, {"provider": "test", "userid": TEST_USER, "item_id": "0_0_19"}
+    )
+    pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=False)
+    assert "0_0_19" in [track.item_id for track in pool]
+    assert e2e_mass.player_queues.queue_data(queue_id).source_items == [radio]
 
 
 @pytest.mark.asyncio
@@ -270,8 +354,9 @@ async def test_dynamic_source_is_not_materialized(e2e_mass: MusicAssistant) -> N
     assert queue is not None
     e2e_mass.player_queues.queue_data(queue_id).userid = TEST_USER
 
-    # a dynamic radio playlist (self-managing) mixed with a finite album (materialized)
-    seed = await test_prov.get_track("4_4_0")
+    # a dynamic radio playlist (self-managing) mixed with a finite album (materialized); the seed
+    # sits mid-catalogue so its forward similar-track walk never reaches (and drains) the album
+    seed = await test_prov.get_track("2_0_0")
     radio = await e2e_mass.music.get_item_by_uri(radio_playlist_uri(seed))
     assert isinstance(radio, Playlist)
     assert radio.is_dynamic
@@ -286,3 +371,209 @@ async def test_dynamic_source_is_not_materialized(e2e_mass: MusicAssistant) -> N
     materialized = e2e_mass.player_queues._managed_pool._materialized.get(queue_id, {})
     assert album.uri in materialized  # the finite source is materialized into a deque
     assert radio.uri not in materialized  # the dynamic playlist is left to self-manage
+
+
+@pytest.mark.asyncio
+async def test_failed_fetch_keeps_finite_source(
+    e2e_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A finite source whose fetch fails stays in the mix and plays once a later fetch succeeds."""
+    queue_id = demo_players(e2e_mass)[0].player_id
+    test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
+    assert test_prov is not None
+    e2e_mass.player_queues.queue_data(queue_id).userid = TEST_USER
+
+    album = await test_prov.get_album("0_0")  # tracks 0_0_0 .. 0_0_19
+    sources = cast("list[MediaItemType]", [album])
+    e2e_mass.player_queues.queue_data(queue_id).source_items = sources
+    _fail_fetches(e2e_mass, monkeypatch, {1: ResourceTemporarilyUnavailable("throttled")})
+    store_sources = MagicMock(wraps=e2e_mass.player_queues.store_sources)
+    monkeypatch.setattr(e2e_mass.player_queues, "store_sources", store_sources)
+
+    with caplog.at_level(logging.WARNING):
+        pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=True)
+
+    assert pool == []
+    assert e2e_mass.player_queues.queue_data(queue_id).source_items == sources
+    store_sources.assert_not_called()
+    assert album.uri not in e2e_mass.player_queues._managed_pool._materialized.get(queue_id, {})
+    assert any(
+        record.levelno == logging.WARNING and album.name in record.getMessage()
+        for record in caplog.records
+    )
+
+    # the next refill fetches the source again and brings its tracks in
+    pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=False)
+
+    assert sorted(track.item_id for track in pool) == sorted(f"0_0_{i}" for i in range(20))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome",
+    [[], MediaNotFoundError("playlist was deleted")],
+    ids=["empty", "gone"],
+)
+async def test_finite_source_without_tracks_is_retired(
+    e2e_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, outcome: list[Track] | Exception
+) -> None:
+    """A finite source that has no tracks, or no longer exists, leaves the mix."""
+    queue_id = demo_players(e2e_mass)[0].player_id
+    test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
+    assert test_prov is not None
+    e2e_mass.player_queues.queue_data(queue_id).userid = TEST_USER
+
+    album = await test_prov.get_album("0_0")
+    e2e_mass.player_queues.queue_data(queue_id).source_items = cast("list[MediaItemType]", [album])
+
+    async def _fetch(_media_item: MediaItemType) -> list[Track]:
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(e2e_mass.player_queues, "get_tracks_for_playback", _fetch)
+
+    pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=True)
+
+    assert pool == []
+    assert not e2e_mass.player_queues.queue_data(queue_id).source_items
+    assert queue_id not in e2e_mass.player_queues._managed_pool._materialized
+
+
+@pytest.mark.asyncio
+async def test_failed_page_in_keeps_the_rest_of_a_large_source(
+    e2e_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A page-in that fails is retried on the next refill, so a large source still plays through."""
+    monkeypatch.setattr(managed_pool, "MANAGED_POOL_SOURCE_CAP", 5)
+    queue_id = demo_players(e2e_mass)[0].player_id
+    test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
+    assert test_prov is not None
+    e2e_mass.player_queues.queue_data(queue_id).userid = TEST_USER
+
+    album = await test_prov.get_album("0_0")  # 20 tracks, well over the patched cap of 5
+    e2e_mass.player_queues.queue_data(queue_id).source_items = cast("list[MediaItemType]", [album])
+    # the first fetch materializes the source, the second (its first page-in) fails
+    _fail_fetches(e2e_mass, monkeypatch, {2: ResourceTemporarilyUnavailable("throttled")})
+
+    played: list[str] = []
+    fills = 0
+    while e2e_mass.player_queues.queue_data(queue_id).source_items and fills < 20:
+        pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=False)
+        played += [track.item_id for track in pool]
+        fills += 1
+
+    assert sorted(played) == sorted(f"0_0_{i}" for i in range(20))
+    assert not e2e_mass.player_queues.queue_data(queue_id).source_items
+
+
+@pytest.mark.asyncio
+async def test_not_found_while_its_service_is_not_loaded_keeps_source(
+    e2e_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A source reported not found while none of its services is loaded stays in the mix."""
+    queue_id = demo_players(e2e_mass)[0].player_id
+    test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
+    assert test_prov is not None
+    e2e_mass.player_queues.queue_data(queue_id).userid = TEST_USER
+
+    album = await test_prov.get_album("0_0")  # tracks 0_0_0 .. 0_0_19
+    sources = cast("list[MediaItemType]", [album])
+    e2e_mass.player_queues.queue_data(queue_id).source_items = sources
+    # what the library raises for an item whose services are not loaded
+    not_loaded = MediaNotFoundError(f"{album.name} is currently not available on any provider")
+    _fail_fetches(e2e_mass, monkeypatch, {1: not_loaded})
+    service_loaded = False
+    monkeypatch.setattr(
+        "music_assistant.controllers.player_queues.managed_pool.exact_provider",
+        lambda mass, instance_id: exact_provider(mass, instance_id) if service_loaded else None,
+    )
+    store_sources = MagicMock(wraps=e2e_mass.player_queues.store_sources)
+    monkeypatch.setattr(e2e_mass.player_queues, "store_sources", store_sources)
+
+    with caplog.at_level(logging.WARNING):
+        pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=True)
+
+    assert pool == []
+    assert e2e_mass.player_queues.queue_data(queue_id).source_items == sources
+    store_sources.assert_not_called()
+    assert any(
+        record.levelno == logging.WARNING and album.name in record.getMessage()
+        for record in caplog.records
+    )
+
+    # once its service is loaded again, the next refill brings the source's tracks in
+    service_loaded = True
+    pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=False)
+
+    assert sorted(track.item_id for track in pool) == sorted(f"0_0_{i}" for i in range(20))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mappings", "kept"),
+    [
+        # their own account is not loaded; another user's account that holds it is
+        ({"tidal--own": True, "test": False}, True),
+        # their own account is loaded and does not find it
+        ({"test": True}, False),
+        # it is only on accounts this user may not use
+        ({"test": False, "tidal--other": False}, False),
+    ],
+    ids=["own-account-not-loaded", "own-account-loaded", "no-own-account"],
+)
+async def test_not_found_for_a_limited_user_counts_only_their_services(
+    e2e_mass: MusicAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    mappings: dict[str, bool],
+    kept: bool,
+) -> None:
+    """For a user limited to some music sources, only their own services can report a source gone."""
+    queue_id = demo_players(e2e_mass)[0].player_id
+    test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
+    assert test_prov is not None
+    user = User(user_id="limited", username="limited", role=UserRole.USER)
+    e2e_mass.player_queues.queue_data(queue_id).userid = user.user_id
+    # the "test" key stands for the loaded test provider, the others are accounts never loaded
+    access = {
+        test_prov.instance_id if key == "test" else key: ProviderAccess(
+            owner=user.user_id if own else "someone-else"
+        )
+        for key, own in mappings.items()
+    }
+    set_music_source_access(
+        e2e_mass, {key: value for key, value in access.items() if key != test_prov.instance_id}
+    )
+    e2e_mass.config.set(
+        f"{CONF_PROVIDERS}/{test_prov.instance_id}/access", access[test_prov.instance_id].to_dict()
+    )
+
+    # a library album on exactly these accounts
+    album = Album.from_dict((await test_prov.get_album("0_0")).to_dict())
+    album.item_id = "1"
+    album.provider = "library"
+    album.provider_mappings = {
+        ProviderMapping(
+            item_id="0_0", provider_domain=instance.split("--")[0], provider_instance=instance
+        )
+        for instance in access
+    }
+    sources = cast("list[MediaItemType]", [album])
+    e2e_mass.player_queues.queue_data(queue_id).source_items = sources
+    _fail_fetches(e2e_mass, monkeypatch, {1: MediaNotFoundError(f"{album.name} was not found")})
+
+    set_current_user(user)
+    try:
+        with caplog.at_level(logging.WARNING):
+            pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=True)
+    finally:
+        set_current_user(None)
+
+    assert pool == []
+    assert (e2e_mass.player_queues.queue_data(queue_id).source_items == sources) is kept
+    warned = any(
+        record.levelno == logging.WARNING and album.name in record.getMessage()
+        for record in caplog.records
+    )
+    assert warned is kept

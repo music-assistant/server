@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from music_assistant_models.media_items import ItemMapping
 
+from music_assistant.providers.tidal.api_client import TidalAPIClient
 from music_assistant.providers.tidal.media import TidalMediaManager
 
 if TYPE_CHECKING:
@@ -38,6 +39,7 @@ def provider_mock() -> Mock:
     # Churn-healing collaborators: the cache-only redirect defaults to identity
     # (id is not known-stale) and the reactive resolver to unresolvable.
     provider.redirect_cached_id = AsyncMock(side_effect=lambda item_id: item_id)
+    provider.get_collection_original_id = AsyncMock(return_value=None)
     provider.resolve_live_track_id = AsyncMock(return_value=None)
 
     def get_item_mapping(media_type: MediaType, key: str, name: str) -> ItemMapping:
@@ -73,8 +75,8 @@ def no_throttling() -> Generator[None]:
     Disable rate limiting and retry backoff during tests.
 
     The API client's throttler is class-level shared state: its real-time
-    rate window would otherwise carry over between tests and make every
-    test wait it out.
+    rate window and a rate limit cooldown would otherwise carry over between
+    tests and make every test wait it out, or fail on it.
 
     Note: the sleep patch targets the attribute on the shared asyncio
     module, so asyncio.sleep is mocked process-wide while each test in
@@ -89,5 +91,6 @@ def no_throttling() -> Generator[None]:
             "music_assistant.helpers.throttle_retry.asyncio.sleep",
             new_callable=AsyncMock,
         ),
+        patch.object(TidalAPIClient.throttler, "_cooldown_until", 0.0),
     ):
         yield

@@ -1,5 +1,6 @@
 """Test Tidal Media Manager."""
 
+import itertools
 import json
 import pathlib
 from typing import Any, cast
@@ -13,7 +14,6 @@ from music_assistant_models.errors import (
     MediaNotFoundError,
     RateLimited,
     ResourceTemporarilyUnavailable,
-    RetriesExhausted,
 )
 from music_assistant_models.media_items import Playlist
 
@@ -22,6 +22,8 @@ from music_assistant.providers.tidal.media import TidalMediaManager
 
 FIXTURES_DIR = pathlib.Path(__file__).parent / "fixtures" / "v2"
 LEGACY_FIXTURES_DIR = pathlib.Path(__file__).parent / "fixtures"
+# Tidal rejects a search whose includes expand to more relationship paths than this
+MAX_SEARCH_INCLUDES = 10
 
 
 def _load_raw(name: str) -> dict[str, Any]:
@@ -107,6 +109,58 @@ async def test_search_single_type_passes_query_verbatim(
     )
 
 
+@pytest.mark.parametrize(
+    ("media_types", "expected_include"),
+    [
+        ([MediaType.ALBUM], ["albums.coverArt", "albums.artists"]),
+        ([MediaType.PLAYLIST], ["playlists.coverArt", "playlists.owners"]),
+        (
+            [MediaType.ALBUM, MediaType.PLAYLIST],
+            ["albums.coverArt", "albums.artists", "playlists.coverArt", "playlists.owners"],
+        ),
+    ],
+)
+async def test_search_adds_optional_includes_when_room(
+    media_manager: TidalMediaManager,
+    provider_mock: Mock,
+    media_types: list[MediaType],
+    expected_include: list[str],
+) -> None:
+    """Test search enriches albums and playlists when the include cap leaves room."""
+    provider_mock.api.get_jsonapi.return_value = _load_doc("search.json")
+
+    await media_manager.search("x", media_types)
+
+    assert provider_mock.api.get_jsonapi.call_args.kwargs["include"] == expected_include
+
+
+@pytest.mark.parametrize(
+    "media_types",
+    [
+        list(combo)
+        for size in range(1, 5)
+        for combo in itertools.combinations(
+            [MediaType.TRACK, MediaType.ALBUM, MediaType.ARTIST, MediaType.PLAYLIST], size
+        )
+    ],
+)
+async def test_search_includes_stay_under_cap(
+    media_manager: TidalMediaManager, provider_mock: Mock, media_types: list[MediaType]
+) -> None:
+    """Test no combination of media types exceeds the expanded paths Tidal allows."""
+    provider_mock.api.get_jsonapi.return_value = _load_doc("search.json")
+
+    await media_manager.search("x", media_types)
+
+    includes = provider_mock.api.get_jsonapi.call_args.kwargs["include"]
+    expanded = {
+        tuple(path.split(".")[: depth + 1])
+        for path in includes
+        for depth in range(len(path.split(".")))
+    }
+    assert len(expanded) <= MAX_SEARCH_INCLUDES
+
+
 async def test_search_no_types_short_circuits(
     media_manager: TidalMediaManager, provider_mock: Mock
 ) -> None:
@@ -153,44 +207,79 @@ async def test_get_album(
     mock_parse_album.assert_called_once_with(provider_mock, doc, doc.data)
 
 
-@patch("music_assistant.providers.tidal.media.parse_track_v2")
-async def test_get_track(
-    mock_parse_track: Mock, media_manager: TidalMediaManager, provider_mock: Mock
-) -> None:
-    """Test get_track fetches the official track and applies unofficial lyrics."""
-    doc = Mock()
-    provider_mock.api.get_jsonapi.return_value = doc
-    track = Mock(item_id="1")
-    track.metadata = Mock()
-    mock_parse_track.return_value = track
-    provider_mock.api.get.return_value = {"lyrics": "Test Lyrics", "subtitles": "Synced"}
+async def test_get_track(media_manager: TidalMediaManager, provider_mock: Mock) -> None:
+    """Test get_track fetches the track and its lyrics from the official API only."""
+    provider_mock.api.get_jsonapi.return_value = _load_doc("track.json")
 
-    result = await media_manager.get_track("1")
+    track = await media_manager.get_track("58756128")
 
-    assert result.item_id == "1"
-    provider_mock.api.get_jsonapi.assert_called_with(
-        "tracks/1", include=["artists", "albums", "albums.coverArt", "genres", "credits"]
+    assert track.item_id == "58756128"
+    provider_mock.api.get_jsonapi.assert_called_once_with(
+        "tracks/58756128",
+        include=["artists", "albums", "albums.coverArt", "genres", "credits", "lyrics"],
     )
-    provider_mock.api.get.assert_called_with("tracks/1/lyrics")
-    assert track.metadata.lyrics == "Test Lyrics"
-    assert track.metadata.lrc_lyrics == "Synced"
+    provider_mock.api.get.assert_not_called()
 
 
-@patch("music_assistant.providers.tidal.media.parse_track_v2")
-async def test_get_track_tolerates_lyrics_failure(
-    mock_parse_track: Mock, media_manager: TidalMediaManager, provider_mock: Mock
+@pytest.mark.parametrize(
+    ("attributes", "expected_lyrics", "expected_lrc_lyrics"),
+    [
+        (
+            {"text": "Plain", "lrcText": "[00:01.00]Synced", "technicalStatus": "OK"},
+            "Plain",
+            "[00:01.00]Synced",
+        ),
+        ({"text": "Plain", "lrcText": "[00:01.00]Synced"}, "Plain", "[00:01.00]Synced"),
+        ({"text": "Plain", "technicalStatus": "OK"}, "Plain", None),
+        ({"lrcText": "[00:01.00]Synced", "technicalStatus": "OK"}, None, "[00:01.00]Synced"),
+        (
+            {"text": "Plain", "lrcText": "[00:01.00]Synced", "technicalStatus": "ERROR"},
+            None,
+            None,
+        ),
+        (None, None, None),
+    ],
+    ids=["ok", "no_status", "text_only", "lrc_only", "not_ok", "null_attributes"],
+)
+async def test_get_track_lyrics(
+    media_manager: TidalMediaManager,
+    provider_mock: Mock,
+    attributes: dict[str, Any] | None,
+    expected_lyrics: str | None,
+    expected_lrc_lyrics: str | None,
 ) -> None:
-    """Test get_track still returns the track when the lyrics lookup fails."""
-    doc = Mock()
-    provider_mock.api.get_jsonapi.return_value = doc
-    track = Mock(item_id="1")
-    mock_parse_track.return_value = track
-    provider_mock.api.get.side_effect = RetriesExhausted("lyrics lookup failed")
+    """Test get_track applies the lyrics resource included with the track."""
+    raw = _load_raw("track.json")
+    raw["data"]["relationships"]["lyrics"] = {"data": [{"id": "1", "type": "lyrics"}]}
+    raw["included"].append({"id": "1", "type": "lyrics", "attributes": attributes})
+    provider_mock.api.get_jsonapi.return_value = JsonApiDocument(raw)
 
-    result = await media_manager.get_track("1")
+    track = await media_manager.get_track("58756128")
 
-    assert result.item_id == "1"
-    mock_parse_track.assert_called_once_with(provider_mock, doc, doc.data)
+    assert track.metadata.lyrics == expected_lyrics
+    assert track.metadata.lrc_lyrics == expected_lrc_lyrics
+
+
+@pytest.mark.parametrize(
+    "relationship",
+    [None, {"data": []}, {"data": [{"id": "1", "type": "lyrics"}]}],
+    ids=["no_relationship", "empty_linkage", "not_included"],
+)
+async def test_get_track_without_lyrics(
+    media_manager: TidalMediaManager,
+    provider_mock: Mock,
+    relationship: dict[str, Any] | None,
+) -> None:
+    """Test get_track returns a track without lyrics when none are available."""
+    raw = _load_raw("track.json")
+    if relationship is not None:
+        raw["data"]["relationships"]["lyrics"] = relationship
+    provider_mock.api.get_jsonapi.return_value = JsonApiDocument(raw)
+
+    track = await media_manager.get_track("58756128")
+
+    assert track.metadata.lyrics is None
+    assert track.metadata.lrc_lyrics is None
 
 
 async def test_get_track_id_by_isrc(media_manager: TidalMediaManager, provider_mock: Mock) -> None:
@@ -518,6 +607,97 @@ async def test_get_album_tracks_keeps_tracks_from_earlier_pages(
     assert tracks[-1].track_number == 13
 
 
+@pytest.mark.parametrize(
+    "item_numbers",
+    [(1, 2, 3, 4, 5), (1, 2, 1, 2, 1)],
+    ids=["album_wide", "per_volume"],
+)
+async def test_get_album_tracks_numbers_tracks_per_volume(
+    media_manager: TidalMediaManager, provider_mock: Mock, item_numbers: tuple[int, ...]
+) -> None:
+    """Test track numbers restart on each volume whichever way Tidal numbers them."""
+    volumes = (1, 1, 2, 2, 3)
+    doc = JsonApiDocument(
+        {
+            "data": [
+                {
+                    "id": str(idx),
+                    "type": "tracks",
+                    "meta": {"volumeNumber": volume, "trackNumber": number},
+                }
+                for idx, (volume, number) in enumerate(zip(volumes, item_numbers, strict=True))
+            ],
+            "included": [
+                {
+                    "id": str(idx),
+                    "type": "tracks",
+                    "attributes": {"title": f"Track {idx}", "duration": "PT3M0S"},
+                }
+                for idx in range(len(volumes))
+            ],
+        }
+    )
+
+    async def _pages(*_a: Any, **_k: Any) -> Any:
+        yield doc
+
+    provider_mock.api.paginate_jsonapi = _pages
+
+    tracks = await media_manager.get_album_tracks("107050976")
+
+    assert [(track.disc_number, track.track_number) for track in tracks] == [
+        (1, 1),
+        (1, 2),
+        (2, 1),
+        (2, 2),
+        (3, 1),
+    ]
+
+
+@pytest.mark.parametrize("missing_number", [{"trackNumber": None}, {}], ids=["null", "absent"])
+async def test_get_album_tracks_keeps_zero_for_a_missing_track_number(
+    media_manager: TidalMediaManager, provider_mock: Mock, missing_number: dict[str, Any]
+) -> None:
+    """Test an item without a track number gets 0 and leaves its volume's numbering intact."""
+    metas = [
+        {"volumeNumber": 1, "trackNumber": 1},
+        {"volumeNumber": 1, "trackNumber": 2},
+        {"volumeNumber": 2, "trackNumber": 3},
+        {"volumeNumber": 2, **missing_number},
+        {"volumeNumber": 2, "trackNumber": 4},
+    ]
+    doc = JsonApiDocument(
+        {
+            "data": [
+                {"id": str(idx), "type": "tracks", "meta": meta} for idx, meta in enumerate(metas)
+            ],
+            "included": [
+                {
+                    "id": str(idx),
+                    "type": "tracks",
+                    "attributes": {"title": f"Track {idx}", "duration": "PT3M0S"},
+                }
+                for idx in range(len(metas))
+            ],
+        }
+    )
+
+    async def _pages(*_a: Any, **_k: Any) -> Any:
+        yield doc
+
+    provider_mock.api.paginate_jsonapi = _pages
+
+    tracks = await media_manager.get_album_tracks("107050976")
+
+    assert [(track.disc_number, track.track_number) for track in tracks] == [
+        (1, 1),
+        (1, 2),
+        (2, 1),
+        (2, 0),
+        (2, 2),
+    ]
+
+
 async def test_get_album_tracks_fetch_failure_propagates(
     media_manager: TidalMediaManager, provider_mock: Mock
 ) -> None:
@@ -560,7 +740,8 @@ async def test_get_artist_albums(media_manager: TidalMediaManager, provider_mock
 
     albums = await media_manager.get_artist_albums("4184211")
 
-    assert len(albums) == 20
+    # 20 resources, 8 real albums; the rest are quality-tier duplicates
+    assert len(albums) == 8
     assert all(album.item_id for album in albums)
 
 
@@ -570,7 +751,8 @@ async def test_get_artist_toptracks(media_manager: TidalMediaManager, provider_m
 
     tracks = await media_manager.get_artist_toptracks("4184211")
 
-    assert len(tracks) == 20
+    # one isrc collision in the fixture
+    assert len(tracks) == 19
     provider_mock.api.get_jsonapi.assert_called_with(
         "artists/4184211/relationships/tracks",
         params={"collapseBy": "FINGERPRINT"},
@@ -593,7 +775,8 @@ async def test_get_artist_tracks(media_manager: TidalMediaManager, provider_mock
 
     tracks = await media_manager.get_artist_tracks("4184211")
 
-    assert len(tracks) == 40
+    # same page twice: cross-page duplicates collapse too
+    assert len(tracks) == 19
     assert all(track.item_id for track in tracks)
     assert calls == [
         (
@@ -610,8 +793,12 @@ async def test_get_artist_tracks(media_manager: TidalMediaManager, provider_mock
 async def test_get_artist_albums_skips_unparsable_album(
     media_manager: TidalMediaManager, provider_mock: Mock
 ) -> None:
-    """Test one unusable album does not empty the artist's discography."""
-    doc = JsonApiDocument(_break_resource(_load_raw("artist_albums.json"), "541774424"))
+    """
+    Test one unusable album does not empty the artist's discography.
+
+    Album 402225791 has no quality variants, so the collapse cannot swap in a sibling.
+    """
+    doc = JsonApiDocument(_break_resource(_load_raw("artist_albums.json"), "402225791"))
 
     async def _pages(*_a: Any, **_k: Any) -> Any:
         yield doc
@@ -620,22 +807,97 @@ async def test_get_artist_albums_skips_unparsable_album(
 
     albums = await media_manager.get_artist_albums("4184211")
 
-    assert len(albums) == 19
-    assert all(album.item_id != "541774424" for album in albums)
+    assert len(albums) == 7
+    assert all(album.item_id != "402225791" for album in albums)
 
 
 async def test_get_artist_toptracks_skips_unparsable_track(
     media_manager: TidalMediaManager, provider_mock: Mock
 ) -> None:
-    """Test one unusable track does not empty the artist's top tracks."""
+    """
+    Test one unusable track does not empty the artist's top tracks.
+
+    Track 58503071 has a unique isrc, so the collapse cannot swap in a sibling.
+    """
     provider_mock.api.get_jsonapi.return_value = JsonApiDocument(
         _break_resource(_load_raw("artist_toptracks.json"), "58503071")
     )
 
     tracks = await media_manager.get_artist_toptracks("4184211")
 
-    assert len(tracks) == 19
+    assert len(tracks) == 18
     assert all(track.item_id != "58503071" for track in tracks)
+
+
+async def test_get_artist_albums_skips_resource_with_null_attributes(
+    media_manager: TidalMediaManager, provider_mock: Mock
+) -> None:
+    """Test a resource with null attributes cannot abort the whole listing."""
+    raw = _load_raw("artist_albums.json")
+    broken = {"type": "albums", "id": "999999999", "attributes": None}
+    raw["data"].append({"type": "albums", "id": "999999999"})
+    raw["included"].append(broken)
+    doc = JsonApiDocument(raw)
+
+    async def _pages(*_a: Any, **_k: Any) -> Any:
+        yield doc
+
+    provider_mock.api.paginate_jsonapi = _pages
+
+    albums = await media_manager.get_artist_albums("4184211")
+
+    assert len(albums) == 8
+    provider_mock.logger.warning.assert_called_once()
+
+
+async def test_get_artist_albums_stops_paging_at_limit(
+    media_manager: TidalMediaManager, provider_mock: Mock
+) -> None:
+    """Test a large discography stops paging once the album limit is reached."""
+    pages_served = 0
+
+    async def _pages(*_a: Any, **_k: Any) -> Any:
+        nonlocal pages_served
+        for page in range(50):
+            pages_served += 1
+            ids = [str(page * 20 + idx) for idx in range(20)]
+            yield JsonApiDocument(
+                {
+                    "data": [{"id": album_id, "type": "albums"} for album_id in ids],
+                    "included": [
+                        {
+                            "id": album_id,
+                            "type": "albums",
+                            "attributes": {"title": f"Album {album_id}", "albumType": "ALBUM"},
+                        }
+                        for album_id in ids
+                    ],
+                }
+            )
+
+    provider_mock.api.paginate_jsonapi = _pages
+
+    albums = await media_manager.get_artist_albums("4184211")
+
+    assert len(albums) == 100
+    assert albums[-1].item_id == "99"
+    assert pages_served == 5
+
+
+async def test_get_artist_toptracks_falls_back_to_sibling_variant(
+    media_manager: TidalMediaManager, provider_mock: Mock
+) -> None:
+    """Test a broken winner falls back to its sibling (title is not part of the isrc key)."""
+    provider_mock.api.get_jsonapi.return_value = JsonApiDocument(
+        _break_resource(_load_raw("artist_toptracks.json"), "242149003")
+    )
+
+    tracks = await media_manager.get_artist_toptracks("4184211")
+
+    assert len(tracks) == 19
+    ids = {track.item_id for track in tracks}
+    assert "242744824" in ids
+    assert "242149003" not in ids
 
 
 async def test_get_artist_toptracks_fetch_failure_propagates(

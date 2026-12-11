@@ -19,6 +19,7 @@ from music_assistant.providers.filesystem_google_drive.provider import (
     GoogleDriveFileSystemProvider,
     _translate_errors,
 )
+from music_assistant.providers.filesystem_local import LocalFileSystemProvider
 
 
 def _make_provider(
@@ -154,3 +155,14 @@ async def test_async_init_with_whole_drive_root() -> None:
 
     mocks.auth.get_json.assert_not_called()
     assert provider.instance_name_postfix is None
+
+
+async def test_options_match_local_files() -> None:
+    """The options are those of a Local files source."""
+    provider, mocks = _make_provider()
+    mocks.mass.config.get.return_value = {"content_type": "podcasts"}
+    mocks.mass.config.decrypt_string.side_effect = lambda value: value
+
+    entries = await provider.get_config_entries()
+
+    assert entries == await LocalFileSystemProvider.get_config_entries(provider)

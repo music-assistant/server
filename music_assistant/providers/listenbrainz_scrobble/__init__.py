@@ -14,6 +14,7 @@ from music_assistant_models.constants import SECURE_STRING_SUBSTITUTE
 from music_assistant_models.enums import MediaType, ProviderFeature
 from music_assistant_models.errors import (
     InvalidToken,
+    LoginFailed,
     RateLimited,
     ResourceTemporarilyUnavailable,
     RetriesExhausted,
@@ -36,7 +37,7 @@ if TYPE_CHECKING:
     from music_assistant_models.playback_progress_report import MediaItemPlaybackProgressReport
     from music_assistant_models.provider import ProviderManifest
 
-CONF_USER_TOKEN = "_user_token"
+CONF_USER_TOKEN = "_user_token"  # noqa: S105 - config key
 CONF_API_BASE_URL = "api_base_url"
 LISTENBRAINZ_API_URL = "https://api.listenbrainz.org"
 SUPPORTED_FEATURES: set[ProviderFeature] = {ProviderFeature.SCROBBLE}
@@ -87,8 +88,18 @@ class ListenBrainzScrobbleProvider(PluginProvider):
 
     async def on_media_item_played(self, report: MediaItemPlaybackProgressReport) -> None:
         """Forward a playback progress report to ListenBrainz."""
-        if self._handler is not None:
-            await self._handler.on_media_item_played(report)
+        handler = self._handler
+        if handler is None:
+            return
+        try:
+            await handler.on_media_item_played(report)
+        except LoginFailed as err:
+            # overlapping reports can each hit the rejection; only the first tears the
+            # handler down, warns and unloads, so the rest don't pile up duplicates
+            if self._handler is handler:
+                self._handler = None
+                self.logger.warning("%s, reconfigure this plugin to resume scrobbling", err)
+                self.unload_with_error(err)
 
     async def _validate_token(self, api_base_url: str, token: str) -> None:
         """
@@ -104,15 +115,52 @@ class ListenBrainzScrobbleProvider(PluginProvider):
                 headers={"Authorization": f"Token {token}"},
                 timeout=_REQUEST_TIMEOUT,
             ) as response:
+                if response.status in (401, 403):
+                    self.logger.warning(
+                        "ListenBrainz server refused access at %s (HTTP %s)",
+                        api_base_url,
+                        response.status,
+                    )
+                    raise SetupFailedError(
+                        "ListenBrainz server refused access",
+                        translation_key="access_denied",
+                        translation_owner="provider.listenbrainz_scrobble",
+                    )
+                if response.status == 404:
+                    self.logger.warning("ListenBrainz endpoint was not found at %s", url)
+                    raise SetupFailedError(
+                        "ListenBrainz endpoint was not found; check the configured Base URL",
+                        translation_key="endpoint_not_found",
+                        translation_owner="provider.listenbrainz_scrobble",
+                    )
                 response.raise_for_status()
                 result = await response.json()
-        except (aiohttp.ClientError, TimeoutError, ValueError) as err:
+        except (aiohttp.ClientConnectionError, TimeoutError) as err:
+            error = str(err) or err.__class__.__name__
+            self.logger.warning(
+                "Unable to validate ListenBrainz token at %s: %s", api_base_url, error
+            )
+            raise SetupFailedError(
+                f"Unable to connect to ListenBrainz: {error}",
+                translation_key="connection_failed",
+                translation_owner="provider.listenbrainz_scrobble",
+            ) from err
+        except (aiohttp.ClientError, ValueError) as err:
             # ValueError covers a malformed JSON body from response.json()
-            raise SetupFailedError(f"Unable to connect to ListenBrainz: {err}") from err
+            error = str(err) or err.__class__.__name__
+            self.logger.warning(
+                "Unable to validate ListenBrainz token at %s: %s", api_base_url, error
+            )
+            raise SetupFailedError(f"Unable to connect to ListenBrainz: {error}") from err
         # only an explicit boolean valid=false proves the token is bad; any other
         # shape is a response we can't trust, so keep setup retryable
         valid = result.get("valid") if isinstance(result, dict) else None
         if not isinstance(valid, bool):
+            self.logger.warning(
+                "Unexpected response while validating ListenBrainz token at %s: "
+                "expected a boolean 'valid' field",
+                api_base_url,
+            )
             raise SetupFailedError("Unexpected response from ListenBrainz")
         if not valid:
             raise InvalidToken("Invalid ListenBrainz user token")
@@ -167,7 +215,7 @@ class ListenBrainzEventHandler(ScrobblerHelper):
         additional_info = {}
 
         if report.duration:
-            additional_info["duration"] = report.duration
+            additional_info["duration"] = round(report.duration)
 
         if report.seconds_played:
             additional_info["duration_played"] = report.seconds_played
@@ -233,5 +281,14 @@ class ListenBrainzEventHandler(ScrobblerHelper):
                 raise ResourceTemporarilyUnavailable(
                     "ListenBrainz is temporarily unavailable",
                     backoff_time=parse_retry_after(response.headers.get("Retry-After")),
+                )
+            # a rejected token never recovers by retrying: surface it so the provider unloads
+            # with an auth error and the UI asks the user to reconfigure, instead of retrying
+            # (and logging a traceback) on every played track
+            if response.status == 401:
+                raise LoginFailed(
+                    "ListenBrainz rejected the user token",
+                    translation_key="token_invalid",
+                    translation_owner="provider.listenbrainz_scrobble",
                 )
             response.raise_for_status()

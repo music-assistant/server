@@ -5,7 +5,8 @@
   "documentation": "https://music-assistant.io/music-providers/pandora/",
   "type": "music",
   "requirements": [],
-  "codeowners": ["@ozgav"],
+  "codeowners": ["@chrisuthe"],
+  "provides": ["album", "track", "radio"],
   "multi_instance": true,
   "stage": "beta"
 }

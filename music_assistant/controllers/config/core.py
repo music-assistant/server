@@ -20,11 +20,18 @@ from music_assistant.constants import (
     DEFAULT_CORE_CONFIG_ENTRIES,
 )
 from music_assistant.controllers.config.constants import _ConfigValueT
-from music_assistant.controllers.config.helpers import _with_translation_owner
+from music_assistant.controllers.config.helpers import (
+    _mask_encrypted,
+    _raw_config_to_store,
+    _reject_encrypted_values,
+    _with_translation_owner,
+)
 from music_assistant.controllers.player_queues.constants import CONF_AUTOPLAY_PLAYLIST
 from music_assistant.helpers.api import api_command
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from music_assistant import MusicAssistant
     from music_assistant.models.core_controller import CoreController
 
@@ -56,6 +63,16 @@ class CoreConfigMixin:
         ]
 
     @api_command("config/core/get", required_scope=Scope.CONFIG_CORE_READ)
+    async def get_core_config_for_api(self, domain: str) -> CoreConfig:
+        """
+        Return configuration for a single core controller, with dynamic options populated.
+
+        :param domain: The core controller domain.
+        """
+        config = await self.get_core_config(domain)
+        await self._populate_dynamic_options(domain, config.values.values())
+        return config
+
     async def get_core_config(self, domain: str) -> CoreConfig:
         """Return configuration for a single core controller."""
         raw_conf = self._get_raw_core_config(domain)
@@ -117,14 +134,14 @@ class CoreConfigMixin:
         """
         # prefer stored value so we don't have to retrieve all config entries every time
         if (raw_value := self.get_raw_core_config_value(domain, key)) is not None:
-            return raw_value
+            return _mask_encrypted(raw_value)
         conf = await self.get_core_config(domain)
         if key not in conf.values:
             if default is not None:
                 return default
             msg = f"Config key {key} not found for core controller {domain}"
             raise KeyError(msg)
-        return (
+        return _mask_encrypted(
             conf.values[key].value
             if conf.values[key].value is not None
             else conf.values[key].default_value
@@ -171,19 +188,29 @@ class CoreConfigMixin:
         values: dict[str, ConfigValueType],
     ) -> CoreConfig:
         """Save CoreController Config values."""
+        _reject_encrypted_values(values)
         config = await self.get_core_config(domain)
-        prev_config = config.to_raw()
+        stored_conf = self._get_raw_core_config(domain)
+        stored_values = stored_conf.get("values", {})
         changed_keys = config.update(values)
         # validate the new config
         config.validate()
-        if not changed_keys:
+        raw_conf = _raw_config_to_store(config, stored_values, values)
+        if not changed_keys and raw_conf["values"] == stored_values:
             # no changes
             return config
         # save the config first before reloading to avoid issues on reload
         # for example when reloading the webserver we might be cancelled here
         conf_key = f"{CONF_CORE}/{domain}"
-        self.set(conf_key, config.to_raw())
+        # Preserve the keys the stored block keeps next to the values (state a controller
+        # writes at runtime, e.g. the scheduler state of the tasks controller) - to_raw()
+        # only rebuilds the config itself.
+        raw_conf.update({k: v for k, v in stored_conf.items() if k not in raw_conf})
+        self.set(conf_key, raw_conf)
         self.save(immediate=True)
+        if not changed_keys:
+            # only the storage changed, not the config: nothing to apply
+            return config
         try:
             controller: CoreController = getattr(self.mass, domain)
             await controller.update_config(config, changed_keys)
@@ -191,11 +218,9 @@ class CoreConfigMixin:
             pass
         except Exception:
             # revert to previous config on error
-            self.set(conf_key, prev_config)
+            self.set(conf_key, stored_conf)
             self.save(immediate=True)
             raise
-        # reload succeeded; clear last_error and persist the final state
-        config.last_error = None
         # return full config
         return await self.get_core_config(domain)
 
@@ -276,11 +301,21 @@ class CoreConfigMixin:
     ) -> list[ConfigEntry]:
         """Append the server default entries, resolve dynamic options and stamp the owner."""
         all_entries = list(entries + DEFAULT_CORE_CONFIG_ENTRIES)
-        if domain == CONF_PLAYER_QUEUES:
-            # populate the global autoplay playlist dropdown for the UI here (not in get_core_config),
-            # so the config value/parse path stays free of a library lookup
-            playlist_options = await self.mass.config._library_playlist_options()
-            for entry in all_entries:
-                if entry.key == CONF_AUTOPLAY_PLAYLIST:
-                    entry.options = playlist_options
+        await self._populate_dynamic_options(domain, all_entries)
         return _with_translation_owner(all_entries, f"core.{domain}")
+
+    async def _populate_dynamic_options(self, domain: str, entries: Iterable[ConfigEntry]) -> None:
+        """
+        Fill the options of the entries that are only resolved for the UI.
+
+        :param domain: The core controller domain.
+        :param entries: The config entries of that core controller.
+        """
+        if domain != CONF_PLAYER_QUEUES:
+            return
+        # populate the global autoplay playlist dropdown for the UI here (not in get_core_config),
+        # so the config value/parse path stays free of a library lookup
+        playlist_options = await self.mass.config._library_playlist_options()
+        for entry in entries:
+            if entry.key == CONF_AUTOPLAY_PLAYLIST:
+                entry.options = playlist_options

@@ -24,19 +24,21 @@ from music_assistant_models.media_items import (
 )
 
 from music_assistant.constants import CONF_ENTRY_UNOFFICIAL_PROVIDER
-from music_assistant.controllers.cache import use_cache
+from music_assistant.controllers.cache import forget_cached, use_cache
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.recommendation_payload import RecommendationPayloadMixin
 
 from .api_client import TidalAPIClient
 from .auth_manager import TidalAuthManager
 from .constants import (
+    CACHE_CATEGORY_COLLECTION_ORIGINAL_ID,
     CACHE_CATEGORY_ISRC_MAP,
     CONF_AUTH_TOKEN,
     CONF_EXPIRY_TIME,
     CONF_QUALITY,
     CONF_REFRESH_TOKEN,
     CONF_USER_ID,
+    TRACK_REDIRECT_EXPIRATION,
 )
 from .library import TidalLibraryManager
 from .media import TidalMediaManager
@@ -46,7 +48,7 @@ from .recommendations import TidalRecommendationManager
 from .streaming import TidalStreamingManager
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Sequence
 
     from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.provider import ProviderManifest
@@ -73,6 +75,7 @@ SUPPORTED_FEATURES = {
     ProviderFeature.SIMILAR_ARTISTS,
     ProviderFeature.BROWSE,
     ProviderFeature.PLAYLIST_TRACKS_EDIT,
+    ProviderFeature.PLAYLIST_TRACKS_MOVE,
     ProviderFeature.RECOMMENDATIONS,
     ProviderFeature.LYRICS,
     ProviderFeature.TRACK_BY_EXTERNAL_ID,
@@ -101,6 +104,21 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
         self.recommendations_manager = TidalRecommendationManager(self)
         self.streaming = TidalStreamingManager(self)
         self.play_reporting = TidalPlayReportingManager(self)
+
+    @property
+    def stream_format_supersedes_catalog(self) -> bool:
+        """Return True: Tidal's catalog carries a hi-res flag but no sample rate."""
+        return True
+
+    @property
+    def account_id(self) -> str | None:
+        """Return the Tidal user id of the logged-in account."""
+        return str(self.auth.user_id) if self.auth.user_id else None
+
+    @property
+    def max_concurrent_streams(self) -> int:
+        """Tidal accounts allow a single active playback stream."""
+        return 1
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """
@@ -230,10 +248,14 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
         """Get a list of 10 most popular tracks for the given artist."""
         return await self.media.get_artist_toptracks(prov_artist_id)
 
-    @use_cache(3600 * 3, allow_expired_cache=True)
     async def get_playlist_tracks(self, prov_playlist_id: str, page: int = 0) -> list[Track]:
         """Get playlist tracks."""
-        return await self.media.get_playlist_tracks(prov_playlist_id, page)
+        if prov_playlist_id.startswith("mix_"):
+            # Tidal replaces the tracks of a mix on its own schedule: a stale list would show
+            # other tracks than the ones that play, so a mix is only read from the cache of
+            # its feed, which is never served stale
+            return await self.media.get_playlist_tracks(prov_playlist_id, page)
+        return await self._get_cached_playlist_tracks(prov_playlist_id, page)
 
     async def get_stream_details(
         self, item_id: str, media_type: MediaType = MediaType.TRACK
@@ -315,6 +337,22 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
         """Remove track(s) from playlist."""
         await self.playlists.remove_tracks(prov_playlist_id, positions_to_remove)
 
+    async def move_playlist_track(
+        self, prov_playlist_id: str, from_position: int, to_position: int
+    ) -> None:
+        """Move one track of a playlist to another position (both 1-based)."""
+        await self.playlists.move_track(prov_playlist_id, from_position, to_position)
+
+    async def move_playlist_tracks(
+        self, prov_playlist_id: str, positions: Sequence[int], to_position: int | None = None
+    ) -> None:
+        """Move tracks of a playlist as one block to another position (all 1-based)."""
+        await self.playlists.move_tracks(prov_playlist_id, positions, to_position)
+
+    async def forget_playlist_tracks(self, prov_playlist_id: str) -> None:
+        """Drop the cached tracks of a playlist, so the next read fetches them anew."""
+        await forget_cached(self._get_cached_playlist_tracks, prov_playlist_id)
+
     async def get_recommendations(self) -> list[RecommendationFolder]:
         """Get this provider's available recommendation rows, without items."""
         return await self._recommendation_rows_from_payload()
@@ -344,6 +382,17 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
         )
         return cached_id or item_id
 
+    async def get_collection_original_id(self, live_id: str) -> str | None:
+        """
+        Return the original id a replaced track is still stored under in the user collection.
+
+        :param live_id: The live provider track id.
+        """
+        original_id = await self.mass.cache.get(
+            live_id, provider=self.instance_id, category=CACHE_CATEGORY_COLLECTION_ORIGINAL_ID
+        )
+        return str(original_id) if original_id else None
+
     def note_replaced_track(self, item: dict[str, Any]) -> None:
         """
         Record a replacement Tidal already resolved for us on a read.
@@ -351,7 +400,8 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
         Reads that pass `replaceMedia` come back with the live id plus the id it
         replaced, which is the same (stale -> live) pair the ISRC resolver works
         to reconstruct. Taking it from the response caches the redirect and heals
-        the library mapping without a single extra request.
+        the library mapping without a single extra request. It also remembers the
+        original id, which the user collection keeps storing the track under.
 
         :param item: A resource identifier from a replaceMedia-projected read.
         """
@@ -420,7 +470,7 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
             provider=self.instance_id,
             category=CACHE_CATEGORY_ISRC_MAP,
             persistent=True,
-            expiration=86400 * 90,
+            expiration=TRACK_REDIRECT_EXPIRATION,
         )
 
         self.mass.create_task(
@@ -431,20 +481,33 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
         return live_id
 
     async def _apply_replacement(self, stale_id: str, live_id: str) -> None:
-        """Cache a Tidal-supplied redirect and heal the library mapping behind it."""
+        """Cache a Tidal-supplied redirect in both directions and heal the library mapping."""
         await self.mass.cache.set(
             key=stale_id,
             data=live_id,
             provider=self.instance_id,
             category=CACHE_CATEGORY_ISRC_MAP,
             persistent=True,
-            expiration=86400 * 90,
+            expiration=TRACK_REDIRECT_EXPIRATION,
+        )
+        await self.mass.cache.set(
+            key=live_id,
+            data=stale_id,
+            provider=self.instance_id,
+            category=CACHE_CATEGORY_COLLECTION_ORIGINAL_ID,
+            persistent=True,
+            expiration=TRACK_REDIRECT_EXPIRATION,
         )
         lib_track = await self.mass.music.tracks.get_library_item_by_prov_id(
             stale_id, self.instance_id
         )
         if lib_track:
             await self._heal_track_mapping(lib_track.item_id, stale_id, live_id)
+
+    @use_cache(3600 * 3, allow_expired_cache=True)
+    async def _get_cached_playlist_tracks(self, prov_playlist_id: str, page: int) -> list[Track]:
+        """Get the tracks of a playlist that is not a mix."""
+        return await self.media.get_playlist_tracks(prov_playlist_id, page)
 
     async def _fetch_recommendation_payload(self) -> list[RecommendationFolder]:
         """Fetch and parse the full recommendations payload (folders WITH items)."""

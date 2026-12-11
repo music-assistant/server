@@ -8,13 +8,16 @@ import pytest
 from aiohttp import ClientPayloadError, ClientResponseError, ServerDisconnectedError
 from aiohttp.client_reqrep import RequestInfo
 from multidict import CIMultiDict, CIMultiDictProxy
+from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import (
     LoginFailed,
+    RateLimited,
     ResourceTemporarilyUnavailable,
     RetriesExhausted,
 )
 from yarl import URL
 
+from music_assistant.helpers.throttle_retry import ThrottlerManager
 from music_assistant.providers.apple_music.api_client import (
     _LIBRARY_PAGE_SIZE,
     _PAGE_TRUNCATION_RETRIES,
@@ -60,8 +63,8 @@ def _make_client() -> tuple[AppleMusicAPIClient, MagicMock]:
     """Return an API client together with its mock provider (for session stubbing)."""
     provider = MagicMock()
     provider.logger = MagicMock()
-    provider._music_app_token = "app-token"
-    provider._music_user_token = "user-token"
+    provider.music_app_token = "app-token"
+    provider.music_user_token = "user-token"
     return AppleMusicAPIClient(provider), provider
 
 
@@ -263,6 +266,141 @@ async def test_get_all_items_persistent_truncation_raises() -> None:
         await client.get_all_items("me/library/songs")
 
 
+def _library_with_bad_items(total: int, bad: set[int]) -> Callable[..., Awaitable[dict[str, Any]]]:
+    """Return a get_data stand-in for a library whose pages fail on any of the bad items."""
+
+    async def _get_data(_endpoint: str, **kwargs: Any) -> dict[str, Any]:
+        limit, offset = kwargs["limit"], kwargs.get("offset", 0)
+        if bad & set(range(offset, offset + limit)) and "offset" in kwargs:
+            raise RetriesExhausted("Retries exhausted, failed after 3 attempts")
+        result: dict[str, Any] = {
+            "data": [{"id": str(i)} for i in range(offset, min(offset + limit, total))],
+            "meta": {"total": total},
+        }
+        if offset + limit < total:
+            result["next"] = f"/v1/me/library/songs?offset={offset + limit}"
+        return result
+
+    return _get_data
+
+
+@pytest.mark.parametrize(("total", "bad_item"), [(250, 137), (201, 200)])
+@pytest.mark.asyncio
+async def test_iter_all_items_skips_only_the_items_apple_cannot_serve(
+    total: int, bad_item: int
+) -> None:
+    """A page that keeps failing costs only its unservable items, which hold back deletions."""
+    client, provider = _make_client()
+    client.get_data = AsyncMock(  # type: ignore[method-assign]
+        side_effect=_library_with_bad_items(total, {bad_item})
+    )
+    items = [
+        item async for item in client.iter_all_items("me/library/songs", media_type=MediaType.TRACK)
+    ]
+    assert [item["id"] for item in items] == [str(i) for i in range(total) if i != bad_item]
+    provider.report_skipped_sync_item.assert_called_once()
+    assert provider.report_skipped_sync_item.call_args.args[:2] == (MediaType.TRACK, None)
+
+
+@pytest.mark.asyncio
+async def test_iter_all_items_failing_page_aborts_when_apple_is_down() -> None:
+    """When even a lean request fails, the listing aborts instead of slicing every page."""
+    client, provider = _make_client()
+    client.get_data = AsyncMock(  # type: ignore[method-assign]
+        side_effect=RetriesExhausted("Retries exhausted, failed after 3 attempts")
+    )
+    with pytest.raises(RetriesExhausted):
+        await client.get_all_items("me/library/songs", media_type=MediaType.TRACK)
+    assert client.get_data.call_count == 2
+    provider.report_skipped_sync_item.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_iter_all_items_page_without_servable_items_aborts() -> None:
+    """A page Apple cannot serve a single item of aborts the listing as before."""
+    client, _ = _make_client()
+    client.get_data = AsyncMock(  # type: ignore[method-assign]
+        side_effect=_library_with_bad_items(250, set(range(100, 200)))
+    )
+    with pytest.raises(RetriesExhausted):
+        await client.get_all_items("me/library/songs", media_type=MediaType.TRACK)
+
+
+@pytest.mark.asyncio
+async def test_iter_all_items_stops_slicing_when_no_first_slice_is_servable() -> None:
+    """When only the lean request works, a page costs its first-level slices, not every item."""
+    client, provider = _make_client()
+    client.get_data = AsyncMock(  # type: ignore[method-assign]
+        side_effect=_library_with_bad_items(250, set(range(250)))
+    )
+    with pytest.raises(RetriesExhausted):
+        await client.get_all_items("me/library/songs", media_type=MediaType.TRACK)
+    # the page, the lean total request and the four 25-item slices
+    assert client.get_data.call_count == 6
+    provider.report_skipped_sync_item.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_iter_all_items_slices_page_that_timed_out_before_a_rate_limit() -> None:
+    """A page that keeps timing out is sliced, also when its last attempt hit a short rate limit."""
+    client, provider = _make_client()
+    # an own throttler, so this test's cooldown does not leak into the class-level one
+    client.throttler = ThrottlerManager(rate_limit=1, period=0.001, retry_attempts=3)
+    total = 250
+    page_statuses = iter([504, 504, 429])
+
+    def _get(_url: str, *, params: dict[str, Any], **_kwargs: Any) -> _FakeRequestCtx:
+        limit, offset = params["limit"], params.get("offset", 0)
+        if (limit, offset) == (_LIBRARY_PAGE_SIZE, 100):
+            return _FakeRequestCtx(_make_response(status=next(page_statuses)))
+        data: dict[str, Any] = {
+            "data": [{"id": str(i)} for i in range(offset, min(offset + limit, total))],
+            "meta": {"total": total},
+        }
+        if offset + limit < total:
+            data["next"] = f"/v1/me/library/songs?offset={offset + limit}"
+        return _FakeRequestCtx(_make_response(json_data=data))
+
+    provider.mass.http_session.get = MagicMock(side_effect=_get)
+    with patch(_SLEEP_TARGET, new=AsyncMock()):
+        items = await client.get_all_items("me/library/songs", media_type=MediaType.TRACK)
+    assert [item["id"] for item in items] == [str(i) for i in range(total)]
+    provider.report_skipped_sync_item.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_iter_all_items_rate_limited_slice_aborts() -> None:
+    """A slice that is rate limited aborts the listing instead of skipping its items."""
+    client, provider = _make_client()
+    limited = RetriesExhausted("limited", translation_key=RateLimited.translation_key)
+    client.get_data = AsyncMock(  # type: ignore[method-assign]
+        side_effect=[
+            limited,  # the page
+            {"meta": {"total": 250}},  # the lean total request
+            {"data": [{"id": str(i)} for i in range(25)]},  # the first slice
+            limited,  # the second slice
+        ]
+    )
+    with pytest.raises(RetriesExhausted):
+        await client.get_all_items("me/library/songs", media_type=MediaType.TRACK)
+    assert client.get_data.call_count == 4
+    provider.report_skipped_sync_item.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_iter_all_items_rate_limited_page_is_not_sliced() -> None:
+    """A page that stays rate limited aborts the listing at the lean request, before any slice."""
+    client, provider = _make_client()
+    client.get_data = AsyncMock(  # type: ignore[method-assign]
+        side_effect=RetriesExhausted("limited", translation_key=RateLimited.translation_key)
+    )
+    with pytest.raises(RetriesExhausted):
+        await client.get_all_items("me/library/songs", media_type=MediaType.TRACK)
+    # the page and the lean total request
+    assert client.get_data.call_count == 2
+    provider.report_skipped_sync_item.assert_not_called()
+
+
 # ---------------------------------------------------------------------------
 # P4: a rejected music user token surfaces as an auth error
 # ---------------------------------------------------------------------------
@@ -280,6 +418,21 @@ async def test_get_data_auth_error_raises_login_failed(status: int) -> None:
         await client.get_data("me/storefront")
     # the token will not become valid on its own, so this must not be retried
     assert provider.mass.http_session.get.call_count == 1
+
+
+@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.asyncio
+async def test_get_data_catalog_auth_error_blames_app_token(status: int) -> None:
+    """Catalog requests carry only the app token, so a rejection there does not ask to sign in."""
+    client, provider = _make_client()
+    provider.mass.http_session.get = MagicMock(
+        return_value=_FakeRequestCtx(_make_response(status=status))
+    )
+    with (
+        patch(_SLEEP_TARGET, new=AsyncMock()),
+        pytest.raises(LoginFailed, match="app token is invalid or expired"),
+    ):
+        await client.get_data("catalog/us/songs/1")
 
 
 @pytest.mark.parametrize("status", [401, 403])
@@ -340,3 +493,94 @@ async def test_get_data_sustained_429_is_ridden_out_for_minutes() -> None:
         await client.get_data("me/library/songs", limit=50, offset=0)
     sleeps = [call.args[0] for call in sleep_mock.await_args_list]
     assert sum(sleeps) > 100
+
+
+# ---------------------------------------------------------------------------
+# P6: catalog and library data is requested in the user's language
+# ---------------------------------------------------------------------------
+
+
+def _storefront_response(supported_tags: list[str]) -> MagicMock:
+    return _make_response(
+        json_data={
+            "data": [
+                {
+                    "id": "jp",
+                    "attributes": {
+                        "defaultLanguageTag": "ja",
+                        "supportedLanguageTags": supported_tags,
+                    },
+                }
+            ]
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("locale", "supported_tags", "expected_language"),
+    [
+        ("en_US", ["ja", "en-US"], "en-US"),
+        ("en_GB", ["ja", "en-US"], "en-US"),
+        ("nl_NL", ["ja", "en-US"], None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_get_data_requests_supported_user_language(
+    locale: str, supported_tags: list[str], expected_language: str | None
+) -> None:
+    """GET requests ask for the user's language when the storefront supports it."""
+    client, provider = _make_client()
+    # the class-level throttler may still be cooling down from an earlier 429 test
+    client.throttler = ThrottlerManager(rate_limit=1, period=0.25)
+    provider.mass.metadata.locale = locale
+    provider.mass.http_session.get = MagicMock(
+        side_effect=[
+            _FakeRequestCtx(_storefront_response(supported_tags)),
+            _FakeRequestCtx(_make_response(json_data={"data": []})),
+        ]
+    )
+    with patch(_SLEEP_TARGET, new=AsyncMock()):
+        assert await client.get_user_storefront() == "jp"
+        await client.get_data("catalog/jp/artists/159260351")
+    params = provider.mass.http_session.get.call_args.kwargs["params"]
+    assert params.get("l") == expected_language
+
+
+@pytest.mark.asyncio
+async def test_get_data_counts_attempts_429s_and_retries_exhausted() -> None:
+    """Every attempt, every 429 and the final give-up are counted against the endpoint family."""
+    client, provider = _make_client()
+    # an own throttler, so this test's cooldown does not leak into the class-level one
+    client.throttler = ThrottlerManager(rate_limit=1, period=0.25, retry_attempts=3)
+    provider.mass.http_session.get = MagicMock(
+        return_value=_FakeRequestCtx(_make_response(status=429))
+    )
+    with patch(_SLEEP_TARGET, new=AsyncMock()), pytest.raises(RetriesExhausted):
+        await client.get_data("catalog/us/songs/1440857781")
+    attempts = 3
+    assert client.request_counter.as_dict() == {
+        "catalog/songs/{id}": {
+            "attempts": attempts,
+            "rate_limited": attempts,
+            "retries_exhausted": 1,
+        }
+    }
+
+
+@pytest.mark.asyncio
+async def test_catalog_requests_omit_music_user_token() -> None:
+    """Catalog requests carry only the developer token, user requests carry both tokens."""
+    client, provider = _make_client()
+    client.throttler = ThrottlerManager(rate_limit=1, period=0.25)
+    provider.mass.http_session.get = MagicMock(
+        side_effect=lambda *_a, **_kw: _FakeRequestCtx(_make_response(json_data={}))
+    )
+    with patch(_SLEEP_TARGET, new=AsyncMock()):
+        await client.get_data("catalog/us/songs/1")
+        await client.get_data("me/storefront")
+    catalog_call, me_call = provider.mass.http_session.get.call_args_list
+    assert catalog_call.kwargs["headers"] == {"Authorization": "Bearer app-token"}
+    assert me_call.kwargs["headers"] == {
+        "Authorization": "Bearer app-token",
+        "Music-User-Token": "user-token",
+    }

@@ -5,17 +5,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-import itertools
 import logging
 import os
-import random
 import re
 import tempfile
 import time
 import urllib.parse
 from base64 import b64decode
 from collections import OrderedDict
-from collections.abc import Iterable
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -25,22 +22,22 @@ import aiofiles.os
 from aiohttp.client_exceptions import ClientError
 from music_assistant_models.enums import ProviderIconVariant
 from music_assistant_models.errors import (
+    InvalidDataError,
     MediaNotFoundError,
-    MusicAssistantError,
     ProviderUnavailableError,
 )
+from music_assistant_models.unique_list import UniqueList
 from PIL import Image, UnidentifiedImageError
 
-from music_assistant.constants import APPLICATION_NAME
-from music_assistant.helpers.security import is_safe_path
+from music_assistant.constants import APPLICATION_NAME, CONF_PROVIDERS
+from music_assistant.helpers.diagnostics import redact_url_credentials
+from music_assistant.helpers.security import has_control_chars, is_safe_path
 from music_assistant.helpers.tags import get_embedded_image
 from music_assistant.helpers.util import join_task
-from music_assistant.models.metadata_provider import MetadataProvider
-from music_assistant.models.music_provider import MusicProvider
-from music_assistant.models.player_provider import PlayerProvider
-from music_assistant.models.plugin import PluginProvider
 
 if TYPE_CHECKING:
+    from collections.abc import Collection, Iterable
+
     from music_assistant_models.media_items import MediaItemImage
     from PIL.Image import Image as ImageClass
 
@@ -49,10 +46,17 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
+
+class _NoImageError(MediaNotFoundError):
+    """A provider has no image at the requested path, which it reported by resolving to None."""
+
+
 # Thumbnail cache: on-disk (persistent) + small in-memory FIFO (hot path)
 _THUMB_CACHE_DIR = "thumbnails"
 _THUMB_MEMORY_CACHE_MAX = 50
 _ALLOWED_THUMB_FORMATS: frozenset[str] = frozenset({"PNG", "JPEG"})
+# what detect_image_content_format() reports for a source already in each output format
+_CONTENT_FORMAT: dict[str, str] = {"PNG": "png", "JPEG": "jpg"}
 
 # Bump on encoding-rule changes so stale entries (e.g. old black-bg JPEGs for
 # transparent logos) aren't served from a colliding filename after upgrade.
@@ -87,16 +91,38 @@ _MAX_IMAGEPROXY_RECURSION_DEPTH = 5
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _JPEG_MAGIC = b"\xff\xd8\xff"
 
+# User-uploaded custom media item images. Uploads travel base64-encoded (about 4/3
+# the size) inside one websocket API message, which must fit aiohttp's default
+# 4 MiB message limit.
+MAX_CUSTOM_IMAGE_BYTES = 2 * 1024 * 1024
+# Pillow only rejects decompression bombs far above this, and a small highly
+# compressed file can still decode to hundreds of MB when thumbnailed.
+MAX_CUSTOM_IMAGE_PIXELS = 25_000_000
+# Only these Pillow decoders are tried for an upload, which keeps formats that need
+# an external decoder (EPS runs Ghostscript) away from untrusted data.
+_CUSTOM_IMAGE_FORMATS: tuple[str, ...] = ("PNG", "JPEG", "WEBP", "GIF", "BMP")
+_UNSUPPORTED_IMAGE_MESSAGE = (
+    f"Uploaded data is not a supported image ({', '.join(_CUSTOM_IMAGE_FORMATS)})"
+)
+# Overrides for Pillow format names whose canonical file extension differs from
+# format.lower() (MPO is the multi-picture jpeg variant many phone cameras produce).
+_CUSTOM_IMAGE_FORMAT_EXTENSIONS: dict[str, str] = {"JPEG": "jpg", "MPO": "jpg"}
+
 
 def is_svg_data(data: bytes) -> bool:
     """Return True when the given bytes appear to be an SVG image."""
-    if not data:
-        return False
-    # the root <svg> may be preceded by an xml declaration, doctype or comment
-    sample = data[:1024].lstrip()
-    if not sample[:64].lower().startswith((b"<?xml", b"<svg", b"<!--", b"<!doctype")):
-        return False
-    return b"<svg" in sample.lower()
+    # the root <svg> may be preceded by a byte order mark, xml declaration, comments and
+    # an svg doctype; each of those is skipped by finding its end, which keeps this linear
+    sample = data[:1024].removeprefix(b"\xef\xbb\xbf").lower()
+    pos = 0
+    while pos >= 0:
+        while sample[pos : pos + 1].isspace():
+            pos += 1
+        if sample.startswith(b"<svg", pos):
+            after_name = sample[pos + 4 : pos + 5]
+            return after_name in (b">", b"/") or after_name.isspace()
+        pos = _svg_prolog_end(sample, pos)
+    return False
 
 
 def detect_image_content_format(data: bytes) -> str | None:
@@ -116,10 +142,66 @@ def detect_image_content_format(data: bytes) -> str | None:
     return None
 
 
+def validate_custom_image(data: bytes) -> str:
+    """
+    Validate user-uploaded image bytes and return the canonical file extension.
+
+    Only PNG, JPEG, WebP, GIF and BMP are accepted, and the image is fully
+    decoded (which guarantees the imageproxy can thumbnail it later). The format
+    is detected from the actual content, never from a client-supplied hint. This
+    is blocking CPU work, so call it from an executor thread.
+
+    :param data: Raw image bytes to validate.
+    """
+    if len(data) > MAX_CUSTOM_IMAGE_BYTES:
+        raise InvalidDataError("Image exceeds the size limit")
+    if is_svg_data(data):
+        raise InvalidDataError("SVG images are not supported for custom images")
+    try:
+        with Image.open(BytesIO(data), formats=_CUSTOM_IMAGE_FORMATS) as img:
+            image_format = img.format
+            if img.width * img.height > MAX_CUSTOM_IMAGE_PIXELS:
+                raise InvalidDataError("Image dimensions exceed the limit")
+            # a full decode proves the image can be thumbnailed later
+            img.load()
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as err:
+        raise InvalidDataError(_UNSUPPORTED_IMAGE_MESSAGE) from err
+    if not image_format:
+        raise InvalidDataError(_UNSUPPORTED_IMAGE_MESSAGE)
+    return _CUSTOM_IMAGE_FORMAT_EXTENSIONS.get(image_format, image_format.lower())
+
+
 def create_thumb_hash(provider: str, path_or_url: str) -> str:
     """Create a safe filesystem hash from provider and image path."""
     raw = f"{provider}/{path_or_url}"
     return hashlib.sha256(raw.encode(), usedforsecurity=False).hexdigest()
+
+
+def replace_provider_images(
+    images: Iterable[MediaItemImage],
+    provider_ids: Collection[str],
+    new_images: Iterable[MediaItemImage],
+) -> UniqueList[MediaItemImage] | None:
+    """
+    Return the images with a provider's images swapped for the ones it supplies now.
+
+    Only the image types in the new images are swapped, so an empty list of new images keeps
+    everything. The new images take the place of the provider's first swapped image. Images
+    of other providers and of other types stay. Returns None when nothing changes.
+
+    :param images: The stored images.
+    :param provider_ids: The ids the provider's images are tagged with.
+    :param new_images: The images the provider supplies now.
+    """
+    stored = list(images)
+    new_own = [img for img in new_images if img.provider in provider_ids]
+    new_types = {img.type for img in new_own}
+    old_own = [img for img in stored if img.provider in provider_ids and img.type in new_types]
+    if old_own == new_own:
+        return None
+    position = stored.index(old_own[0]) if old_own else len(stored)
+    kept = [img for img in stored if img not in old_own]
+    return UniqueList([*kept[:position], *new_own, *kept[position:]])
 
 
 def _thumb_cache_filename(
@@ -302,6 +384,9 @@ async def get_image_data(
     if _depth >= _MAX_IMAGEPROXY_RECURSION_DEPTH:
         msg = f"Maximum recursion depth exceeded when fetching image: {path_or_url}"
         raise FileNotFoundError(msg)
+    if has_control_chars(path_or_url):
+        msg = f"Invalid image reference: {path_or_url!r}"
+        raise FileNotFoundError(msg)
     # base64 data URIs carry their content inline; just decode them
     if path_or_url.startswith("data:image"):
         return b64decode(path_or_url.rsplit(",", maxsplit=1)[-1])
@@ -321,12 +406,7 @@ async def get_image_data(
         raise FileNotFoundError(failure)
     # fetch de-duplicated across concurrent requests for the same source
     task: asyncio.Task[bytes] = mass.create_task(
-        _fetch_and_cache_source_image,
-        mass,
-        path_or_url,
-        provider,
-        cache_key,
-        _depth,
+        _fetch_and_cache_source_image(mass, path_or_url, provider, cache_key, _depth),
         task_id=f"imgsrc.{cache_key}",
         abort_existing=False,
         # the failure reaches every waiter below; a fetch failure is reported here anyway,
@@ -419,7 +499,9 @@ async def _fetch_and_cache_source_image(
         # a provider signals a missing source with MediaNotFoundError, which is not an
         # OSError and would otherwise bypass this negative cache entirely
         _store_failed_source(cache_key, str(err))
-        LOGGER.warning("%s (not retrying for %s seconds)", err, _FAILED_SOURCE_TTL)
+        # a provider that has no image at a path reports a plain miss, which is no warning
+        level = logging.DEBUG if isinstance(err, _NoImageError) else logging.WARNING
+        LOGGER.log(level, "%s (not retrying for %s seconds)", err, _FAILED_SOURCE_TTL)
         raise
     _failed_sources.pop(cache_key, None)
     _source_memory_cache.put(cache_key, img_data)
@@ -452,8 +534,23 @@ async def _fetch_source_image(
     :param depth: Recursion depth of the originating get_image_data call.
     """
     if prov := mass.get_provider(provider):
-        assert isinstance(prov, MusicProvider | MetadataProvider | PlayerProvider | PluginProvider)
-        if resolved_image := await prov.resolve_image(path_or_url):
+        resolved_image = await prov.resolve_image(path_or_url)
+        if resolved_image is None:
+            # the provider looked and has nothing at this path: a miss, not a failed fetch
+            msg = f"{provider} has no image at {path_or_url}"
+            raise _NoImageError(msg)
+        # an accepted stored path must resolve to image data or a remote URL, never fall
+        # through to the local file and ffmpeg routes below
+        if prov.accepts_stored_image_path(path_or_url) and not (
+            (isinstance(resolved_image, bytes) and resolved_image)
+            or (
+                isinstance(resolved_image, str)
+                and resolved_image.startswith(("http://", "https://", "data:image"))
+            )
+        ):
+            msg = f"{provider} resolved image {path_or_url} to neither image data nor a URL"
+            raise FileNotFoundError(msg)
+        if resolved_image:
             if isinstance(resolved_image, bytes):
                 return resolved_image, True
             if isinstance(resolved_image, str):
@@ -461,7 +558,11 @@ async def _fetch_source_image(
     elif (
         not path_or_url.startswith(("http", "data:image"))
         and not Path(path_or_url).is_absolute()
-        and mass.get_provider(provider, return_unavailable=True)
+        and (
+            mass.get_provider(provider, return_unavailable=True)
+            # configured but not loaded (yet), e.g. a source on a network share at startup
+            or mass.config.get(f"{CONF_PROVIDERS}/{provider}") is not None
+        )
     ):
         # a relative path means only the provider can say what it is relative to, so a
         # registered provider that is momentarily down leaves nothing to try: the routes
@@ -470,6 +571,10 @@ async def _fetch_source_image(
         # unknown provider does fall through - it is gone for good, so missing is honest.
         msg = f"{provider} is not available to resolve image {path_or_url}"
         raise ProviderUnavailableError(msg)
+    # a provider may have resolved the path to anything, so check its result as well
+    if has_control_chars(path_or_url):
+        msg = f"Invalid image reference: {path_or_url!r}"
+        raise FileNotFoundError(msg)
     # handle HTTP location
     if path_or_url.startswith("http"):
         # handle imageproxy URLs pointing to our own server
@@ -484,7 +589,8 @@ async def _fetch_source_image(
         try:
             return await _fetch_remote_image(mass, path_or_url), True
         except ClientError as err:
-            msg = f"Failed to fetch image from {path_or_url}: {err}"
+            # the URL and the aiohttp error text may carry a provider token (Plex, Jellyfin)
+            msg = redact_url_credentials(f"Failed to fetch image from {path_or_url}: {err}")
             raise FileNotFoundError(msg) from err
     # handle base64 embedded images
     if path_or_url.startswith("data:image"):
@@ -513,7 +619,7 @@ async def _fetch_remote_image(mass: MusicAssistant, url: str) -> bytes:
     # Bot-protected CDNs (e.g. Akamai) reject our normal self-identifying User-Agent,
     # and even regular browser User-Agents, while still serving well-known fetch tools.
     # We keep identifying as Music Assistant but carry a Wget compatibility token, which
-    # such CDNs allowlist, so artwork is served on the first (and only) request.
+    # such CDNs allowlist, so artwork is served on the first (and only) request (#4243).
     user_agent = f"{APPLICATION_NAME}/{mass.version} (Wget/1.24.5; +https://music-assistant.io)"
     async with mass.http_session_no_ssl.get(
         url, raise_for_status=True, headers={"User-Agent": user_agent}
@@ -643,14 +749,15 @@ async def _get_image_thumb(
 
     # 3. Generate thumbnail (de-duplicated across concurrent requests)
     task: asyncio.Task[bytes] = mass.create_task(
-        _generate_and_cache_thumb,
-        mass,
-        path_or_url,
-        size,
-        provider,
-        image_format,
-        cache_filepath,
-        flatten_transparency,
+        _generate_and_cache_thumb(
+            mass,
+            path_or_url,
+            size,
+            provider,
+            image_format,
+            cache_filepath,
+            flatten_transparency,
+        ),
         task_id=f"thumb.{cache_filename}",
         abort_existing=False,
         # the failure reaches every waiter, which is where it belongs; a task that lost
@@ -690,7 +797,8 @@ async def _generate_and_cache_thumb(
     if is_svg_data(img_data):
         # Pillow can't decode SVG; pass it through unchanged.
         thumb_data = img_data
-    elif not size and image_format.encode() in img_data:
+    elif not size and detect_image_content_format(img_data) == _CONTENT_FORMAT[image_format]:
+        # original size in the source's own format: skip the decode/re-encode round trip
         thumb_data = img_data
     else:
 
@@ -793,70 +901,6 @@ async def invalidate_cached_image(mass: MusicAssistant, provider: str, path_or_u
                     Path(entry.path).unlink()
 
     await asyncio.to_thread(_remove_disk_entries)
-
-
-async def create_collage(
-    mass: MusicAssistant,
-    images: Iterable[MediaItemImage],
-    dimensions: tuple[int, int] = (1500, 1500),
-) -> bytes:
-    """Create a basic collage image from multiple image urls."""
-    image_size = 250
-
-    def _new_collage() -> ImageClass:
-        return Image.new("RGB", (dimensions[0], dimensions[1]), color=(255, 255, 255, 255))
-
-    collage = await asyncio.to_thread(_new_collage)
-
-    def _add_to_collage(img_data: bytes, coord_x: int, coord_y: int) -> None:
-        data = BytesIO(img_data)
-        photo = Image.open(data).convert("RGB")
-        photo = photo.resize((image_size, image_size))
-        collage.paste(photo, (coord_x, coord_y))
-        del data
-
-    # prevent duplicates with a set
-    images = list(set(images))
-    # warm the source cache with bounded concurrency and drop images that can't
-    # be fetched, so the (serial) tile loop below is served from cache
-    fetch_limiter = asyncio.Semaphore(8)
-
-    async def _warm_source_cache(img: MediaItemImage) -> MediaItemImage | None:
-        async with fetch_limiter:
-            try:
-                await get_image_data(mass, img.path, img.provider)
-            except FileNotFoundError, MusicAssistantError:
-                return None
-            return img
-
-    usable_images = [
-        img for img in await asyncio.gather(*map(_warm_source_cache, images)) if img is not None
-    ]
-    if not usable_images:
-        msg = "None of the collage images could be fetched"
-        raise FileNotFoundError(msg)
-    random.shuffle(usable_images)
-    iter_images = itertools.cycle(usable_images)
-
-    for x_co in range(0, dimensions[0], image_size):
-        for y_co in range(0, dimensions[1], image_size):
-            # try a few candidates per tile: a fetched image can still fail to decode
-            for _ in range(5):
-                img = next(iter_images)
-                try:
-                    img_data = await get_image_data(mass, img.path, img.provider)
-                    await asyncio.to_thread(_add_to_collage, img_data, x_co, y_co)
-                except FileNotFoundError, MusicAssistantError, UnidentifiedImageError:
-                    continue
-                del img_data
-                break
-
-    def _save_collage() -> bytes:
-        final_data = BytesIO()
-        collage.convert("RGB").save(final_data, "JPEG", optimize=True)
-        return final_data.getvalue()
-
-    return await asyncio.to_thread(_save_collage)
 
 
 async def load_provider_icon(icon_path: str) -> tuple[str, bytes]:
@@ -965,3 +1009,23 @@ async def _write_thumb_to_disk(
     finally:
         with contextlib.suppress(OSError):
             await asyncio.to_thread(Path(temp_filepath).unlink)
+
+
+def _svg_prolog_end(sample: bytes, pos: int) -> int:
+    """Return the index after the svg prolog part at pos, or -1 when there is none."""
+    if sample.startswith(b"<?xml", pos):
+        end = sample.find(b"?>", pos)
+        return -1 if end < 0 else end + 2
+    if sample.startswith(b"<!--", pos):
+        end = sample.find(b"-->", pos + 4)
+        return -1 if end < 0 else end + 3
+    if sample.startswith(b"<!doctype", pos) and sample[pos + 9 : pos + 20].lstrip().startswith(
+        b"svg"
+    ):
+        end = sample.find(b">", pos)
+        # an internal subset in [...] may hold '>' characters of its own
+        if end >= 0 and (subset := sample.find(b"[", pos, end)) >= 0:
+            subset_end = sample.find(b"]", subset)
+            end = sample.find(b">", subset_end) if subset_end >= 0 else -1
+        return -1 if end < 0 else end + 1
+    return -1

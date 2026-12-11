@@ -8,13 +8,29 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from music_assistant_models.auth import UserRole
 from music_assistant_models.enums import PlayerFeature
-from music_assistant_models.errors import SetupFailedError, UnsupportedFeaturedException
+from music_assistant_models.errors import (
+    InsufficientPermissions,
+    SetupFailedError,
+    UnsupportedFeaturedException,
+)
 
-from music_assistant.helpers.shared_playback import SharedPlaybackMode, SharedPlaybackSession
-from tests.common import collect_loop_errors
+from music_assistant.helpers.shared_playback import (
+    SharedPlaybackMode,
+    SharedPlaybackSession,
+    check_listen_in_access,
+)
+from tests.common import (
+    MockProvider,
+    as_user,
+    attach_mock,
+    collect_loop_errors,
+    grouping_player_controller,
+)
 
 if TYPE_CHECKING:
+    from music_assistant.controllers.players import PlayerController
     from music_assistant.mass import MusicAssistant
     from music_assistant.providers.sendspin.provider import SendspinProvider
 
@@ -55,10 +71,10 @@ def _create_venue_player(
 ) -> MagicMock:
     """Create a mock venue player with the given grouping capabilities."""
     player = MagicMock()
-    player.state.available = True
-    player.state.supported_features = {PlayerFeature.SET_MEMBERS} if supports_set_members else set()
-    player.state.can_group_with = can_group_with or set()
-    player.state.group_members = group_members or []
+    player.available = True
+    player.supported_features = {PlayerFeature.SET_MEMBERS} if supports_set_members else set()
+    player.can_group_with = can_group_with or set()
+    player.group_members = group_members or []
     return player
 
 
@@ -93,6 +109,16 @@ async def test_create_venue_unknown_player() -> None:
 
     with pytest.raises(SetupFailedError):
         await SharedPlaybackSession.create_venue(mass, "unknown_player")
+
+
+async def test_create_venue_unavailable_player() -> None:
+    """Creating a venue session for a registered but unavailable player raises."""
+    venue_player = _create_venue_player()
+    venue_player.available = False
+    mass = _create_mock_mass(venue_player)
+
+    with pytest.raises(SetupFailedError):
+        await SharedPlaybackSession.create_venue(mass, "venue_player")
 
 
 async def test_venue_can_listen_in_feature_detection() -> None:
@@ -150,13 +176,13 @@ async def test_venue_restores_remembered_listener_only_when_missing() -> None:
     )
     session = await SharedPlaybackSession.create_venue(mass, "venue_player")
     await session.add_guest_listener("web_player_1")
-    venue_player.state.group_members = ["venue_player", "web_player_1"]
+    venue_player.group_members = ["venue_player", "web_player_1"]
     mass.players.cmd_set_members.reset_mock()
 
     await session.restore_guest_listeners()
     mass.players.cmd_set_members.assert_not_awaited()
 
-    venue_player.state.group_members = ["venue_player"]
+    venue_player.group_members = ["venue_player"]
     await session.restore_guest_listeners()
 
     mass.players.cmd_set_members.assert_awaited_once_with(
@@ -244,6 +270,49 @@ async def test_venue_close_without_listeners() -> None:
     mass.players.cmd_set_members.assert_not_awaited()
 
 
+# ==================== Listen-in access ====================
+
+
+@pytest.fixture
+def players_with_client_player() -> PlayerController:
+    """Return a players controller with regular player "a" and private client player "pl_w"."""
+    controller = grouping_player_controller("a")
+    provider = cast("MockProvider", controller._protocols["proto_a"].provider)
+    _, web_protocol = attach_mock(provider, "w", "Player W")
+    web_protocol._attr_private = True
+    for player in controller._players.values():
+        player.refresh_state(signal_event=False)
+    return controller
+
+
+def test_listen_in_access_refuses_another_player_without_player_control(
+    players_with_client_player: PlayerController,
+) -> None:
+    """A guest, who can not control players, can not use a player other than their own device."""
+    mass = players_with_client_player.mass
+    with (
+        as_user([], role=UserRole.GUEST, client_player_id="w"),
+        pytest.raises(InsufficientPermissions),
+    ):
+        check_listen_in_access(mass, "a")
+
+
+def test_listen_in_access_accepts_the_own_client_player(
+    players_with_client_player: PlayerController,
+) -> None:
+    """A guest may use the client player they connected on."""
+    mass = players_with_client_player.mass
+    with as_user([], role=UserRole.GUEST, client_player_id="w"):
+        check_listen_in_access(mass, "pl_w")
+
+
+def test_listen_in_access_passes_without_a_current_user(
+    players_with_client_player: PlayerController,
+) -> None:
+    """A server-internal call, without a current user, may use any player."""
+    check_listen_in_access(players_with_client_player.mass, "a")
+
+
 # ==================== REMOTE mode ====================
 
 
@@ -259,7 +328,7 @@ async def test_create_remote_session(mass: MusicAssistant) -> None:
     assert session.mode == SharedPlaybackMode.REMOTE
     player = mass.players.get_player(session.player_id)
     assert player is not None
-    assert player.hidden_by_default is True
+    assert player._hide_in_ui is True
     assert mass.player_queues.get(session.queue_id) is not None
     # listen-in is only possible for real, groupable sendspin players
     guest_player_id = await sendspin.create_virtual_player(
@@ -300,17 +369,17 @@ async def test_remote_session_restores_listener_before_next_track(
 
     try:
         await session.add_guest_listener(guest_player_id)
-        await _wait_for(lambda: guest_player_id in host_player.state.group_members)
+        await _wait_for(lambda: guest_player_id in host_player.group_members)
         await mass.player_queues.play_media(session.queue_id, "test://track/0_0_0")
         await mass.player_queues.stop(session.queue_id)
         await mass.players.cmd_set_members(
             session.player_id,
             player_ids_to_remove=[guest_player_id],
         )
-        await _wait_for(lambda: guest_player_id not in host_player.state.group_members)
+        await _wait_for(lambda: guest_player_id not in host_player.group_members)
 
         await session.restore_guest_listeners()
-        await _wait_for(lambda: guest_player_id in host_player.state.group_members)
+        await _wait_for(lambda: guest_player_id in host_player.group_members)
         await mass.player_queues.play_media(session.queue_id, "test://track/0_0_1")
 
         queue = mass.player_queues.get(session.queue_id)

@@ -7,12 +7,14 @@ from pathlib import Path
 from typing import Any, Self, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from music_assistant_models.enums import ExternalID, ImageType, MediaType, PlaylistMatchPolicy
 from music_assistant_models.errors import (
     InvalidDataError,
     InvalidProviderID,
     MediaNotFoundError,
     ResourceTemporarilyUnavailable,
+    RetriesExhausted,
 )
 from music_assistant_models.media_items import (
     AudioFormat,
@@ -35,6 +37,7 @@ from music_assistant.helpers.playlists import (
     PlaylistItem,
     ProviderMappingInfo,
     generate_m3u,
+    sanitize_playlist_filename,
 )
 from music_assistant.providers.builtin import BuiltinProvider
 
@@ -299,6 +302,34 @@ async def test_reserve_playlist_file_waits_for_in_flight_edit_on_same_id() -> No
     assert order == ["add", "reserve"]
 
 
+async def test_add_playlist_tracks_reports_unresolvable_uri_as_task_failure() -> None:
+    """A URI that can not be resolved is reported on the task instead of dropped silently."""
+    prov = _make_provider()
+    prov_any = cast("Any", prov)
+    prov_any._playlists_dir = "stubbed-playlists-dir"
+    prov_any._playlist_generations = {}
+    prov_any._read_m3u_file = AsyncMock(return_value="")
+    prov_any.get_playlist = AsyncMock(side_effect=lambda pid: _make_playlist(pid))
+    prov_any._write_m3u_file = AsyncMock()
+
+    async def build_entry(uri: str) -> PlaylistItem:
+        if uri.startswith("bandcamp://"):
+            raise MediaNotFoundError(uri)
+        return PlaylistItem(path=uri, title=uri)
+
+    prov_any._build_m3u_entry_from_uri = AsyncMock(side_effect=build_entry)
+
+    with patch("music_assistant.providers.builtin.report_current_task_failure") as reported:
+        await prov.add_playlist_tracks(
+            "foo", ["deezer://track/1", "bandcamp://track/2", "deezer://track/3"]
+        )
+
+    written_entries = prov_any._write_m3u_file.await_args.args[2]
+    assert [entry.path for entry in written_entries] == ["deezer://track/1", "deezer://track/3"]
+    reported.assert_called_once()
+    assert "bandcamp://track/2" in reported.call_args.args[0]
+
+
 async def test_remove_playlist_tracks_preserves_playlist_image() -> None:
     """Test that rewriting a playlist after track removal keeps the playlist image."""
     prov = _make_provider()
@@ -429,9 +460,16 @@ async def test_transient_stream_failure_retains_original_without_confirmation() 
     assert "| Retained | 1 |" in report_markdown
 
 
-async def test_transient_source_failure_is_not_reprobed_per_entry() -> None:
+@pytest.mark.parametrize(
+    "error",
+    [
+        ResourceTemporarilyUnavailable("Timed out"),
+        RetriesExhausted("Not retrying, asked to wait 3600 seconds"),
+    ],
+)
+async def test_transient_source_failure_is_not_reprobed_per_entry(error: Exception) -> None:
     """A transient source-provider error is remembered, not retried once per entry."""
-    get_provider_item = AsyncMock(side_effect=ResourceTemporarilyUnavailable("Timed out"))
+    get_provider_item = AsyncMock(side_effect=error)
     prov = _make_provider(
         loaded_provider_domains={"builtin"},
         provider_entries=[("spotify", "spotify_1", True)],
@@ -1991,6 +2029,36 @@ async def test_no_acceptable_match_is_reported_as_unmatched() -> None:
     assert "No acceptable match" in report_markdown
 
 
+async def test_rate_limited_entry_is_reported_with_the_rate_limit() -> None:
+    """An entry a rate limited provider was not asked about is not reported as unmatchable."""
+    prov = _make_provider()
+    item = _make_playlist_item(
+        artists=[ArtistInfo(name="Artist", provider_domain="", item_id="", provider_instance="")]
+    )
+    prov_any = _prepare(prov, generate_m3u("Imported", [item]))
+    enrichment = TrackProviderEnrichment(
+        track=_make_track("Song", artists=["Artist"]),
+        matches=(),
+        ambiguous_providers=(),
+        failed_providers=(),
+        used_library_item=False,
+        rate_limited_providers=("Qobuz",),
+    )
+    prov_any.mass.music.tracks.enrich_provider_mappings = AsyncMock(return_value=enrichment)
+
+    with patch("music_assistant.providers.builtin.set_current_task_report") as set_report:
+        await prov.match_imported_playlist_tracks(
+            "playlist_1", 1, PlaylistMatchPolicy.BEST_EFFORT, _allowed(prov, "qobuz--1")
+        )
+
+    prov_any._write_m3u_file.assert_not_awaited()
+    report_markdown = set_report.call_args.args[0]
+    assert "| Unmatched | 1 |" in report_markdown
+    # the reason of the unmatched entry and its provider lookup issue
+    assert report_markdown.count("Rate limited on Qobuz") == 2
+    assert "No acceptable match" not in report_markdown
+
+
 async def test_provider_error_is_reported_as_unmatched_with_issue() -> None:
     """A transient provider failure during matching is surfaced as a provider issue."""
     prov = _make_provider()
@@ -2016,7 +2084,7 @@ async def test_provider_error_is_reported_as_unmatched_with_issue() -> None:
 async def test_extinf_title_without_structured_artist_is_split_for_matching() -> None:
     """A foreign M3U8 entry with only a combined EXTINF title still gets matched."""
     prov = _make_provider()
-    # no #EXTARTIST tag: only a combined "Artist - Title" EXTINF string is available
+    # without an #EXTARTIST tag only a combined "Artist - Title" EXTINF string is available
     item = _make_playlist_item(
         path="/music/song.mp3", title="Radiohead - Everything In Its Right Place"
     )
@@ -2383,7 +2451,7 @@ async def test_create_playlist_generation_survives_inode_reuse(tmp_path: Path) -
     prov_any.get_playlist = AsyncMock(return_value=_make_playlist("Test"))
 
     await prov.create_playlist("Test", {MediaType.TRACK})
-    playlist_id = prov._sanitize_playlist_id("Test")
+    playlist_id = sanitize_playlist_filename("Test")
     playlist_file = tmp_path / f"{playlist_id}.m3u"
     first_generation = await prov._get_playlist_generation(playlist_id)
     assert first_generation == 1

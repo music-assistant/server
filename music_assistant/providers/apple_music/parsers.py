@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import suppress
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
@@ -16,6 +16,7 @@ from music_assistant_models.media_items import (
     MediaItemImage,
     Playlist,
     ProviderMapping,
+    Radio,
     Track,
     UniqueList,
 )
@@ -186,6 +187,14 @@ def parse_album(
         album.artists = album_artists
     if release_date := attributes.get("releaseDate"):
         album.year = int(release_date.split("-")[0])
+        # Apple sends the full date (YYYY-MM-DD) when it is known; for pre-added
+        # albums this is the expected release date in the future, so clients can
+        # surface upcoming releases instead of only the (misleading) year.
+        if len(release_date) == 10:
+            with suppress(ValueError):
+                album.metadata.release_date = datetime.strptime(release_date, "%Y-%m-%d").replace(
+                    tzinfo=UTC
+                )
     if genres := attributes.get("genreNames"):
         album.metadata.genres = set(genres)
     if image := parse_artwork_image(provider, MediaType.ALBUM, album_id, attributes):
@@ -210,7 +219,7 @@ def parse_album(
     inferred_type = infer_album_type(album.name, "")
     if inferred_type in (AlbumType.SOUNDTRACK, AlbumType.LIVE):
         album.album_type = inferred_type
-    album.favorite = is_favourite or False
+    album.favorite = is_favourite
     return album
 
 
@@ -240,7 +249,7 @@ def parse_track(
         provider=provider.domain,
         name=cast("str", normalize_unicode(name)),
         version=version,
-        duration=int(attributes.get("durationInMillis", 0) / 1000),
+        duration=attributes.get("durationInMillis", 0) / 1000,
         provider_mappings={
             ProviderMapping(
                 item_id=track_id,
@@ -301,7 +310,7 @@ def parse_track(
     with suppress(TypeError, ValueError):
         if added := raw_attributes.get("dateAdded"):
             track.date_added = datetime.fromisoformat(added).replace(microsecond=0)
-    track.favorite = is_favourite or False
+    track.favorite = is_favourite
     return track
 
 
@@ -343,23 +352,23 @@ def parse_playlist(
         playlist.metadata.add_image(image)
     if description := attributes.get("description"):
         playlist.metadata.description = description.get("standard")
-    playlist.favorite = is_favourite or False
+    playlist.favorite = is_favourite
     return playlist
 
 
-def parse_station_as_playlist(
+def parse_station(
     provider: AppleMusicProvider,
     station_obj: dict[str, Any],
-) -> Playlist:
-    """Parse a station object into a dynamic Playlist."""
+) -> Radio:
+    """Parse a station object into a Radio: a live stream, or dynamic for track based stations."""
     station_id = station_obj["id"]
     attributes = station_obj.get("attributes", {})
     name = attributes.get("name", station_id)
-    playlist = Playlist(
+    radio = Radio(
         item_id=station_id,
         provider=provider.instance_id,
         name=name,
-        is_dynamic=True,
+        is_dynamic=not attributes.get("isLive", False),
         provider_mappings={
             ProviderMapping(
                 item_id=station_id,
@@ -368,9 +377,9 @@ def parse_station_as_playlist(
             )
         },
     )
-    if image := parse_artwork_image(provider, MediaType.PLAYLIST, station_id, attributes):
-        playlist.metadata.add_image(image)
-    return playlist
+    if image := parse_artwork_image(provider, MediaType.RADIO, station_id, attributes):
+        radio.metadata.add_image(image)
+    return radio
 
 
 def _parse_album_artists(
@@ -420,13 +429,13 @@ def _has_artist_details(artist_obj: dict[str, Any]) -> bool:
 
 def _is_available(attributes: dict[str, Any]) -> bool:
     """
-    Return whether Apple will actually serve a stream for this item.
+    Return whether Apple will serve a stream for this item, judged on its metadata alone.
 
-    ``playParams`` is absent entirely for items Apple has withdrawn. It is present
-    but carries a ``purchasedId`` with no ``catalogId`` for purchase-only items
-    (iTunes purchases, and the 2014 U2 giveaway), which the stream endpoint also
-    refuses. Uploads carry neither marker, so they stay available - see
-    music-assistant/support#6032 and #4108.
+    ``playParams`` is absent entirely for items Apple has withdrawn. It is present but
+    carries a ``purchasedId`` with no ``catalogId`` for purchase-only items (iTunes
+    purchases, and the 2014 U2 giveaway), which are reported unavailable here; the ones
+    Apple still sells are marked available by ``mark_purchases_on_sale``. Uploads carry
+    neither marker, so they stay available - see music-assistant/support#6032 and #4108.
     """
     play_params = attributes.get("playParams") or {}
     if play_params.get("id") is None:

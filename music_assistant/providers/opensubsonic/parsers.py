@@ -6,7 +6,7 @@ import logging
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from music_assistant_models.enums import ContentType, ImageType, LinkType, MediaType
+from music_assistant_models.enums import AlbumType, ContentType, ImageType, LinkType, MediaType
 from music_assistant_models.errors import InvalidDataError, MediaNotFoundError
 from music_assistant_models.media_items import (
     Album,
@@ -24,9 +24,9 @@ from music_assistant_models.media_items import (
     Track,
 )
 
-from music_assistant.constants import UNKNOWN_ARTIST
+from music_assistant.constants import DEFAULT_AUDIOBOOK_PODCAST_GENRE, UNKNOWN_ARTIST
 from music_assistant.helpers.tags import clean_mbid
-from music_assistant.helpers.util import parse_title_and_version
+from music_assistant.helpers.util import infer_album_type, parse_title_and_version
 
 if TYPE_CHECKING:
     from libopensonic.media import AlbumID3 as SonicAlbum
@@ -69,7 +69,7 @@ def get_item_mapping(instance_id: str, media_type: MediaType, key: str, name: st
     )
 
 
-def parse_track(  # noqa: PLR0915
+def parse_track(  # noqa: C901, PLR0912, PLR0915
     logger: logging.Logger,
     instance_id: str,
     sonic_song: SonicSong,
@@ -146,7 +146,7 @@ def parse_track(  # noqa: PLR0915
         album=album,
         duration=sonic_song.duration or 0,
         disc_number=sonic_song.disc_number or 0,
-        favorite=bool(sonic_song.starred),
+        favorite=True if sonic_song.starred else None,
         metadata=metadata,
         provider_mappings={
             ProviderMapping(
@@ -257,35 +257,16 @@ def parse_artist(
             )
         )
 
-    if sonic_artist.artist_image_url:
-        metadata.add_image(
-            MediaItemImage(
-                type=ImageType.THUMB,
-                path=sonic_artist.artist_image_url,
-                provider=instance_id,
-                remotely_accessible=True,
-            )
-        )
-
     if sonic_info:
         if sonic_info.biography:
             metadata.description = sonic_info.biography
-        if sonic_info.small_image_url:
-            metadata.add_image(
-                MediaItemImage(
-                    type=ImageType.THUMB,
-                    path=sonic_info.small_image_url,
-                    provider=instance_id,
-                    remotely_accessible=True,
-                )
-            )
 
     artist = Artist(
         item_id=sonic_artist.id,
         name=sonic_artist.name,
         metadata=metadata,
         provider=SUBSONIC_DOMAIN,
-        favorite=bool(sonic_artist.starred),
+        favorite=True if sonic_artist.starred else None,
         provider_mappings={
             ProviderMapping(
                 item_id=sonic_artist.id,
@@ -300,6 +281,25 @@ def parse_artist(
         artist.mbid = mbid
 
     return artist
+
+
+def _map_release_type(sonic_album: SonicAlbum) -> AlbumType | None:
+    """Map a release_type into AlbumType."""
+    if sonic_album.release_types:
+        # Convert release_types to lowercase, for comparisons
+        lower_types = [item.lower() for item in sonic_album.release_types]
+
+        for ma_album_type in (
+            AlbumType.LIVE,
+            AlbumType.SOUNDTRACK,
+            AlbumType.COMPILATION,
+            AlbumType.EP,
+            AlbumType.SINGLE,
+            AlbumType.ALBUM,
+        ):
+            if ma_album_type.value in lower_types:
+                return ma_album_type
+    return None
 
 
 def parse_album(
@@ -322,15 +322,6 @@ def parse_album(
         )
 
     if sonic_info:
-        if sonic_info.small_image_url:
-            metadata.add_image(
-                MediaItemImage(
-                    type=ImageType.THUMB,
-                    path=sonic_info.small_image_url,
-                    remotely_accessible=True,
-                    provider=instance_id,
-                )
-            )
         if sonic_info.notes:
             metadata.description = sonic_info.notes
 
@@ -360,7 +351,7 @@ def parse_album(
         metadata=metadata,
         name=name,
         version=version,
-        favorite=bool(sonic_album.starred),
+        favorite=True if sonic_album.starred else None,
         provider_mappings={
             ProviderMapping(
                 item_id=sonic_album.id,
@@ -417,6 +408,19 @@ def parse_album(
                 )
             )
 
+    album_type = _map_release_type(sonic_album)
+
+    if (album_type is None or album_type == AlbumType.ALBUM) and (
+        sonic_album.is_compilation or sonic_album.artist == "Various Artists"
+    ):
+        album.album_type = AlbumType.COMPILATION
+    elif album_type is not None:
+        album.album_type = album_type
+
+    inferred_type = infer_album_type(name, version)
+    if inferred_type in (AlbumType.SOUNDTRACK, AlbumType.LIVE):
+        album.album_type = inferred_type
+
     return album
 
 
@@ -472,6 +476,9 @@ def parse_playlist(instance_id: str, sonic_playlist: SonicPlaylist) -> Playlist:
         },
     )
 
+    if sonic_playlist.comment:
+        playlist.metadata.description = sonic_playlist.comment
+
     if sonic_playlist.cover_art:
         playlist.metadata.add_image(
             MediaItemImage(
@@ -507,6 +514,7 @@ def parse_podcast(instance_id: str, sonic_podcast: SonicPodcast) -> Podcast:
     )
 
     podcast.metadata.description = sonic_podcast.description
+    podcast.metadata.genres = {DEFAULT_AUDIOBOOK_PODCAST_GENRE}
 
     if sonic_podcast.cover_art:
         podcast.metadata.add_image(
