@@ -75,6 +75,12 @@ _FEATURED_ARTIST_SPLITTER = re.compile(
 )
 # Split structured artist lists conservatively; '&' and 'with' often belong to band names.
 _ARTIST_LIST_SPLITTER = re.compile(r"\s*,\s*")
+# How a station joins the artists of one credit into a single name, where a provider lists
+# them separately ("FISHER & LAUREL", "Calvin Harris feat. Rihanna").
+_CREDIT_ARTIST_SPLITTER = re.compile(
+    r"\s*(?:,|&|\+|\band\b|\bwith\b|\bfeat(?:uring)?\b\.?|\bft\b\.?)\s*",
+    re.IGNORECASE,
+)
 
 # retail suffixes a provider (notably Apple Music) appends to an EP/single title.
 # Entries must be a single ASCII alphanumeric word: album_retail_suffix_sql_match matches
@@ -1100,6 +1106,21 @@ def compare_strings(str1: str, str2: str, strict: bool = True) -> bool:
     return SequenceMatcher(a=str1_lower, b=str2_lower).ratio() > required_accuracy
 
 
+def compare_artist_credit(artist_name: str, artists: Sequence[Artist | ItemMapping]) -> bool:
+    """
+    Return whether an artist credit names the artists of a track.
+
+    A station may credit several artists as one name ("FISHER & LAUREL",
+    "Calvin Harris feat. Rihanna") where a provider lists them as separate artists.
+
+    :param artist_name: The artist credit, as one string.
+    :param artists: The artists of the track, as a track lists them.
+    """
+    credited = _credit_artist_parts(artist_name)
+    named = {part for artist in artists for part in _credit_artist_parts(artist.name)}
+    return bool(credited) and credited <= named
+
+
 def compare_version(base_version: str, compare_version: str) -> bool:
     """Compare version string."""
     return _normalize_version_tokens(base_version) == _normalize_version_tokens(compare_version)
@@ -1407,6 +1428,11 @@ def _artist_credited(name: str, credit_groups: set[frozenset[str]]) -> bool:
 def _artist_credit_key(name: str) -> str:
     """Return a stable key for an artist credit."""
     return create_safe_string(name, True, True) or "".join(name.split()).casefold()
+
+
+def _credit_artist_parts(name: str) -> set[str]:
+    """Return the normalized artist names of one credit string."""
+    return {_artist_credit_key(part) for part in _CREDIT_ARTIST_SPLITTER.split(name) if part}
 
 
 def _track_versions_conflict(base_version: str, compare_version_value: str) -> bool:

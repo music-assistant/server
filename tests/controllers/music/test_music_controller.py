@@ -15,7 +15,14 @@ from music_assistant_models.errors import (
     ProviderUnavailableError,
     UnsupportedFeaturedException,
 )
-from music_assistant_models.media_items import Radio, SearchResults, SoundEffect, Track
+from music_assistant_models.media_items import (
+    Artist,
+    Radio,
+    SearchResults,
+    SoundEffect,
+    Track,
+    UniqueList,
+)
 
 from music_assistant.constants import VACUUM_MIN_RECLAIM_RATIO
 from music_assistant.controllers.music import MusicController
@@ -217,6 +224,29 @@ async def test_get_track_by_name_library_only_never_asks_a_provider() -> None:
     searches = controller.mass.music.search.await_args_list
     assert len(searches) == 2
     assert all(search.kwargs["providers"] == ["library"] for search in searches)
+
+
+async def test_get_track_by_name_matches_a_combined_artist_credit() -> None:
+    """A station crediting two artists as one name finds the track that lists them apart."""
+    controller = MusicController.__new__(MusicController)
+    track = Track(
+        item_id="1",
+        provider="test",
+        name="Staring At The Sun",
+        provider_mappings=set(),
+        artists=UniqueList(
+            [
+                Artist(item_id="a", provider="test", name="FISHER", provider_mappings=set()),
+                Artist(item_id="b", provider="test", name="LAUREL", provider_mappings=set()),
+            ]
+        ),
+    )
+    controller.mass = MagicMock()
+    controller.mass.music.search = AsyncMock(return_value=SearchResults(tracks=[track]))
+
+    assert await controller.get_track_by_name("Staring At The Sun", "FISHER & LAUREL") is track
+    assert await controller.get_track_by_name("Staring At The Sun", "FISHER feat. LAUREL") is track
+    assert await controller.get_track_by_name("Staring At The Sun", "Someone Else") is None
 
 
 async def test_add_to_favorites_rejects_sound_effect() -> None:

@@ -2390,3 +2390,35 @@ def test_compare_track_duration_tolerance_counts_the_fraction(
     compare_item = _albumless_track("2", "test2", compare_duration)
 
     assert compare.compare_track(base_item, compare_item, strict=False) is expected
+
+
+def _credit_artists(*names: str) -> list[media_items.Artist]:
+    """Return the separately listed artists of one credit."""
+    return [
+        media_items.Artist(item_id=str(index), provider="test", name=name, provider_mappings=set())
+        for index, name in enumerate(names)
+    ]
+
+
+def test_compare_artist_credit_combined_credit_matches_separate_artists() -> None:
+    """A station credits several artists as one name where a provider lists them apart."""
+    artists = _credit_artists("FISHER", "LAUREL")
+
+    assert compare.compare_artist_credit("FISHER & LAUREL", artists) is True
+    assert compare.compare_artist_credit("LAUREL & FISHER", artists) is True
+    assert compare.compare_artist_credit("FISHER feat. LAUREL", artists) is True
+    assert compare.compare_artist_credit("FISHER FT LAUREL", artists) is True
+    assert compare.compare_artist_credit("FISHER", artists) is True
+    # artists the track does not credit are no match
+    assert compare.compare_artist_credit("FISHER & SOMEONE", artists) is False
+    assert compare.compare_artist_credit("", artists) is False
+    assert compare.compare_artist_credit("FISHER & LAUREL", []) is False
+
+
+def test_compare_artist_credit_combined_artist_name_matches_a_single_credit() -> None:
+    """A provider that names a duo as one artist matches the station's own credit."""
+    artists = _credit_artists("FISHER & LAUREL")
+
+    assert compare.compare_artist_credit("FISHER & LAUREL", artists) is True
+    assert compare.compare_artist_credit("FISHER", artists) is True
+    assert compare.compare_artist_credit("SOMEONE", artists) is False
