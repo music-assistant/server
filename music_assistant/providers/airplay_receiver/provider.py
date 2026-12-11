@@ -939,7 +939,7 @@ class AirPlayReceiverProvider(PluginProvider):
         """
         prev_player_id = daemon.active_player_id
         source_session = (
-            self.mass.players.get_audio_source_session(prev_player_id) if prev_player_id else None
+            self.mass.players.audio_sources.get(prev_player_id) if prev_player_id else None
         )
         daemon.active_player_id = None
         daemon.in_use_by_player = None
@@ -1001,7 +1001,7 @@ class AirPlayReceiverProvider(PluginProvider):
 
         # Push the metadata update through to the active queue item's streamdetails
         if daemon.in_use_by_player:
-            self.mass.players.update_source_metadata(
+            self.mass.players.audio_sources.update_metadata(
                 daemon.in_use_by_player,
                 daemon.player_id,
                 self.instance_id,

@@ -17,6 +17,7 @@ from tests.providers.filesystem_local.test_album_artist_from_tracks import (
     _load_provider,
     _sync,
 )
+from tests.providers.filesystem_local.test_folder_release import _without_musicbrainz
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -166,7 +167,8 @@ async def test_names_without_a_number_need_no_read_of_their_folder(
     )
     provider = await _load_provider(mass, library)
 
-    with patch.object(AlbumTracks, "_read_folder") as read_folder:
+    # MusicBrainz, which reads the folder of an album with gaps in its tags, is not loaded
+    with _without_musicbrainz(mass), patch.object(AlbumTracks, "_read_folder") as read_folder:
         await _sync(provider, library)
 
     read_folder.assert_not_called()

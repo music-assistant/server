@@ -170,6 +170,9 @@ class _FakeServerApi:
     def get_client(self, client_id: str) -> SendspinClient | None:
         return self._client
 
+    def external_player_key(self, client_id: str) -> str | None:
+        return None
+
     async def initiate_pairing(self, client_id: str, attempt: PairingAttempt) -> None:
         self.calls.append("pair")
         self.initiate_calls += 1

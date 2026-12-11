@@ -144,7 +144,7 @@ if TYPE_CHECKING:
     )
     from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
-    from music_assistant.controllers.players.audio_sources import AudioSourceSession
+    from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
     from music_assistant.controllers.streams.audio_buffer import AudioBuffer
     from music_assistant.controllers.streams.controller import StreamsController
     from music_assistant.helpers.database import DatabaseConnection
@@ -153,6 +153,8 @@ if TYPE_CHECKING:
 class RelatedLoudnessBasis(StrEnum):
     """What a loudness estimate of an item is taken from."""
 
+    # a radio station's own loudness, measured on an earlier play
+    STATION = "station"
     ALBUM = "album"
     ARTIST = "artist"
     PODCAST = "podcast"
@@ -562,8 +564,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         :param pcm_format: PCM format of the audio that will be fed.
         """
         if (
-            self.mass.players.get_audio_source_session(source_session.player_id)
-            is not source_session
+            self.mass.players.audio_sources.get(source_session.player_id) is not source_session
             or source_session.stream_session_id != stream_session_id
         ):
             return None
@@ -653,7 +654,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         if not self._takes_part(session_key, provider):
             return False
         if (live := self._live_sources.get(session_key)) is not None:
-            if not self.mass.players.show_analysis_metadata(
+            if not self.mass.players.audio_sources.show_analysis_metadata(
                 live.source_session,
                 live.playback_session_id,
                 live.stream_session_id,
@@ -1207,10 +1208,11 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         Return a loudness estimate for an item from the loudness of related items.
 
         Meant for an item without a loudness value of its own. The first available basis
-        wins: the other tracks of its album, the tracks of its artists, the other episodes
-        of its podcast, the other items of its provider, all other items of its media type.
-        An estimate is the mean of a sample of at most RELATED_LOUDNESS_MAX_ROWS stored
-        values; the last two need RELATED_LOUDNESS_MIN_MEASUREMENTS items in it.
+        wins: for a radio station its own loudness from an earlier play, the other tracks
+        of its album, the tracks of its artists, the other episodes of its podcast, the
+        other items of its provider, all other items of its media type. An estimate is the
+        mean of a sample of at most RELATED_LOUDNESS_MAX_ROWS stored values; the last two
+        need RELATED_LOUDNESS_MIN_MEASUREMENTS items in it.
 
         :param streamdetails: The stream details of the item.
         :param media_item: The media item the stream details were made for.
@@ -1220,6 +1222,15 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             return None
         if (item_key := self._stream_item_key(streamdetails)) is None:
             return None
+        if streamdetails.media_type == MediaType.RADIO:
+            station = await self.get_audio_analysis(
+                streamdetails.item_id,
+                streamdetails.provider,
+                media_type=MediaType.RADIO,
+                priority=LOUDNESS_PROVIDER_PRIORITY,
+            )
+            if station is not None and station.loudness_integrated is not None:
+                return RelatedLoudness(station.loudness_integrated, RelatedLoudnessBasis.STATION, 1)
         related_keys = self._related_item_keys(item_key, media_item)
         for basis, min_items in (
             (RelatedLoudnessBasis.ALBUM, 1),
@@ -2544,7 +2555,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         """Withdraw what the analysis of a live source reported, if the source still shows it."""
         if live.reported is None:
             return
-        self.mass.players.withdraw_analysis_metadata(live.source_session, live.reported)
+        self.mass.players.audio_sources.withdraw_analysis_metadata(
+            live.source_session, live.reported
+        )
         live.reported = live.reported_by = None
 
     def _stream_item_key(self, streamdetails: StreamDetails) -> tuple[MediaType, str, str] | None:

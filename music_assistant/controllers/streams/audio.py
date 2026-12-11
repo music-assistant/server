@@ -87,6 +87,7 @@ from music_assistant.constants import (
     EXTERNAL_ID_PROVIDER,
     INTERNAL_PCM_FORMAT,
     MASS_LOGGER_NAME,
+    MIN_CROSSFADE_DURATION,
     STREAM_STALL_TIMEOUT,
     STREAM_START_TIMEOUT,
     VERBOSE_LOG_LEVEL,
@@ -214,7 +215,7 @@ if TYPE_CHECKING:
     from music_assistant_models.queue_item import QueueItem
     from music_assistant_models.streamdetails import StreamDetails, TailOverlap
 
-    from music_assistant.controllers.players.audio_sources import AudioSourceSession
+    from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
     from music_assistant.controllers.streams.audio_analysis import (
         AudioAnalysisController,
         RelatedLoudness,
@@ -223,11 +224,6 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.player_protocol import PlayerProtocol
     from music_assistant.models.provider import Provider
-
-# Minimum overlap worth blending; below this the tail plays out and the boundary
-# is a hard cut. The configured mode picks the fade, this only decides whether a
-# boundary can carry one at all.
-MIN_CROSSFADE_DURATION = 3
 
 # Bounded wait for the fade-in prefetcher to release a stream at the handover. In
 # normal operation it returns on its next chunk; only a stalled source takes longer,
@@ -1773,7 +1769,9 @@ class StreamsAudio:
             # completed during a previous play is picked up here). A live analyzer run
             # may have already populated streamdetails.loudness in memory — don't clobber
             # that, and don't clobber a value set upstream by the music provider.
-            if streamdetails.loudness is None:
+            if streamdetails.loudness is None and not self._stored_loudness_is_estimate(
+                streamdetails
+            ):
                 if analysis := await self.mass.streams.audio_analysis.get_audio_analysis(
                     streamdetails.item_id,
                     streamdetails.provider,
@@ -3558,6 +3556,27 @@ class StreamsAudio:
             track, allowed, preferred
         )
 
+    def volume_normalization_applies(self, streamdetails: StreamDetails) -> bool:
+        """
+        Return whether volume normalization applies to a stream once its loudness is known.
+
+        Stream details that were not resolved for a queue, such as those of a background
+        scan, count as normalized.
+
+        :param streamdetails: The stream details of the item.
+        """
+        mode = streamdetails.volume_normalization_mode
+        if (
+            mode == VolumeNormalizationMode.DISABLED
+            and streamdetails.loudness is None
+            and streamdetails.queue_id is not None
+        ):
+            # Measured loudness plays an item without a value of its own unadjusted:
+            # resolve it as it will be once measured
+            measured = replace(streamdetails, loudness=streamdetails.target_loudness)
+            mode = self._resolve_normalization_mode(measured, streamdetails.queue_id)
+        return mode not in (VolumeNormalizationMode.DISABLED, VolumeNormalizationMode.SOURCE)
+
     # --- Private methods ---
 
     def _notify_provider_stream_started(
@@ -3851,6 +3870,20 @@ class StreamsAudio:
         if preference in OUTCOME_ONLY_NORMALIZATION_MODES:
             return DEFAULT_VOLUME_NORMALIZATION_MODE
         return preference
+
+    def _stored_loudness_is_estimate(self, streamdetails: StreamDetails) -> bool:
+        """
+        Return whether the stored loudness of an item is only the estimate its gain starts at.
+
+        That holds for a radio station under Automatic, which is measured again on every play.
+
+        :param streamdetails: The stream details of the item.
+        """
+        return (
+            streamdetails.media_type == MediaType.RADIO
+            and self._get_volume_normalization_preference(streamdetails)
+            == VolumeNormalizationMode.FALLBACK_DYNAMIC
+        )
 
     async def _get_stream_details(  # noqa: PLR0915
         self,

@@ -801,7 +801,7 @@ def parse_title_and_version(
     for extract_parts in (
         lambda t: _balanced_bracket_groups(t, "(", ")"),
         lambda t: _balanced_bracket_groups(t, "[", "]"),
-        lambda t: re.findall(r" - .*", t),
+        _hyphen_suffix_outside_brackets,
     ):
         for title_part in extract_parts(title):
             # skip parts already consumed by an earlier removal in this pass
@@ -864,6 +864,19 @@ def _balanced_bracket_groups(text: str, open_char: str, close_char: str) -> list
     return groups
 
 
+def _hyphen_suffix_outside_brackets(text: str) -> list[str]:
+    """Return the part of the text from its first " - " outside brackets, if any."""
+    depth = 0
+    for idx, char in enumerate(text):
+        if char in "([":
+            depth += 1
+        elif char in ")]" and depth > 0:
+            depth -= 1
+        elif depth == 0 and text.startswith(" - ", idx):
+            return [text[idx:]]
+    return []
+
+
 def _strip_outer_markers(part: str) -> str:
     """
     Strip the outer brackets or leading hyphen from a parsed title part.
@@ -894,6 +907,8 @@ _DISC_DIR_RE = re.compile(r"^(?:disc|disk|cd|dvd|vol(?:ume)?)[\s._-]*\d+\b", re.
 _DISC_MARKER_RE = re.compile(
     r"(?<![a-z])(?:(?:disc|disk|vol(?:ume)?)(?![a-z])|(?:cd|dvd)[\s._-]*\d)", re.IGNORECASE
 )
+# a volume is left out, as "Vol. 2" in a longer name mostly belongs to the album title
+_NUMBERED_DISC_RE = re.compile(r"(?<![a-z])(?:disc|disk|cd|dvd)[\s._-]*\d", re.IGNORECASE)
 
 
 def is_disc_dir(name: str) -> bool:
@@ -904,6 +919,11 @@ def is_disc_dir(name: str) -> bool:
 def has_disc_marker(name: str) -> bool:
     """Return True when a folder name mentions a disc anywhere (e.g. ``Album CD1``, ``Bonus Disc``)."""
     return bool(_DISC_MARKER_RE.search(name))
+
+
+def has_numbered_disc(name: str) -> bool:
+    """Return True when a folder name numbers a CD, disc or DVD (e.g. ``CD1``, ``Album Disc 2``)."""
+    return bool(_NUMBERED_DISC_RE.search(name))
 
 
 def strip_ads(line: str) -> str:

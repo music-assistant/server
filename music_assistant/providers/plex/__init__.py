@@ -218,6 +218,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
     _unsubscribe_sync_completed: Callable[[], None] | None = None
     _content_changed_at: str | None = None
     _recheck_after_sync: bool = False
+    _refresh_recommendations_after_sync: bool = False
     _verify_ssl: bool = True
 
     def __init__(
@@ -1441,6 +1442,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         changed_at = await self._get_content_changed_at()
         if changed_at is not None and changed_at == self._content_changed_at:
             return
+        self._refresh_recommendations_after_sync = True
         if any(
             task.metadata.get("provider_instance") == self.instance_id
             for task in self.mass.music.active_sync_tasks
@@ -1453,7 +1455,10 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         await self.mass.music.start_sync(providers=[self.instance_id])
 
     async def _on_music_sync_completed(self, _event: MassEvent) -> None:
-        """Check the library again if it changed while it was being synced."""
+        """Refresh the hub rows once a change is synced, and check again for a newer change."""
+        if self._refresh_recommendations_after_sync:
+            self._refresh_recommendations_after_sync = False
+            self._schedule_recommendation_refresh()
         if self._recheck_after_sync:
             self._recheck_after_sync = False
             await self._sync_if_library_changed()

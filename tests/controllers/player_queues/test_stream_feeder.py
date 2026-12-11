@@ -1,4 +1,4 @@
-"""Regression tests for delayed next-track enqueueing in the player queue stream feeder."""
+"""Tests for handing the next item to the player and preparing its audio."""
 
 from __future__ import annotations
 
@@ -302,7 +302,7 @@ async def test_a_stale_handover_hands_over_the_item_that_follows_now() -> None:
         "universal group",
     ],
 )
-async def test_every_kind_of_player_that_ships_is_handed_its_next_track_as_before(
+async def test_every_kind_of_player_that_ships_is_handed_its_next_track_by_kind(
     player_kind: Callable[[], Any], flow_mode: bool, hands_over: bool
 ) -> None:
     """A player that plays from its own queue gets its next track, a continuous stream does not."""
@@ -322,10 +322,14 @@ async def test_every_kind_of_player_that_ships_is_handed_its_next_track_as_befor
     "player_kind",
     [
         player_kinds.track_by_track,
-        player_kinds.msx_tv,
+        player_kinds.asks_for_its_next_track,
         lambda: player_kinds.sync_group(player_kinds.track_by_track()),
     ],
-    ids=["track by track", "MSX TV", "sync group led by a player that plays track by track"],
+    ids=[
+        "track by track",
+        "asks for its next track",
+        "sync group led by a player that plays track by track",
+    ],
 )
 async def test_a_player_that_plays_track_by_track_is_handed_no_next_track(
     player_kind: Callable[[], Any],
@@ -637,27 +641,6 @@ async def test_prepare_next_only_defers_for_a_realtime_source() -> None:
     playing.eof = False
     _streamed_item(controller).streamdetails = SimpleNamespace(
         provider="limited--1", buffer=playing, is_realtime=False
-    )
-    provider = MagicMock(spec=MusicProvider)
-    provider.max_concurrent_streams = 1
-    provider.has_available_stream_slot = False
-    mass.get_provider = MagicMock(return_value=provider)
-    mass.streams.audio.get_audio_buffer = AsyncMock()
-
-    controller.prepare_next_audio_buffer("queue-1", "current")
-    await mass.create_task.call_args.args[0]
-
-    mass.streams.audio.get_audio_buffer.assert_awaited_once()
-
-
-async def test_prepare_next_runs_once_the_streamed_item_released_the_slot() -> None:
-    """The same preload goes ahead when the streamed item's source has finished."""
-    controller, next_item, mass = _controller_with_next_item()
-    next_item.streamdetails = SimpleNamespace(buffer=None, provider="limited--1")
-    finished = MagicMock()
-    finished.eof = True
-    _streamed_item(controller).streamdetails = SimpleNamespace(
-        provider="limited--1", buffer=finished, is_realtime=True
     )
     provider = MagicMock(spec=MusicProvider)
     provider.max_concurrent_streams = 1

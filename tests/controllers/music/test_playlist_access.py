@@ -1109,3 +1109,71 @@ async def test_release_user_playlists(
     assert (await playlists.get_library_item(untouched.item_id)).access == untouched.access
     # the record only we write never looks like this, so the row must not outlive the test
     await playlists.remove_item_from_library(unreadable.item_id)
+
+
+@pytest.fixture
+def plugin_provider(music_mass_module: MusicAssistant, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Serve a plugin provider that composes playlists, such as the smart playlists, by its id."""
+    instance_id = "smart_playlist"
+    provider = MagicMock()
+    provider.domain = provider.instance_id = instance_id
+    provider.type = ProviderType.PLUGIN
+    monkeypatch.setattr(
+        music_mass_module,
+        "get_provider",
+        lambda requested, *_args, **_kwargs: provider if requested == instance_id else None,
+    )
+    return instance_id
+
+
+async def test_a_plugin_playlist_keeps_its_record_and_is_shared_by_its_owner(
+    playlists: PlaylistController, plugin_provider: str
+) -> None:
+    """A playlist Music Assistant composes through a plugin carries a record of its own."""
+    added = await _add(
+        playlists,
+        _playlist("Plugin", PlaylistAccess(owner=OWNER.user_id), provider_domain=plugin_provider),
+    )
+    assert added.access == PlaylistAccess(owner=OWNER.user_id)
+
+    with _as_user(OWNER):
+        updated = await playlists.set_access(
+            added.item_id, ProviderSharing.MEMBERS, owner=OWNER.user_id
+        )
+
+    assert updated.access == PlaylistAccess(owner=OWNER.user_id, sharing=ProviderSharing.MEMBERS)
+
+
+async def test_tracks_by_plugin_id_hide_a_playlist_the_caller_may_not_see(
+    playlists: PlaylistController, plugin_provider: str
+) -> None:
+    """The items of a private plugin playlist can not be read by its id on the plugin."""
+    added = await _add(
+        playlists,
+        _playlist(
+            "Plugin hidden", PlaylistAccess(owner=OWNER.user_id), provider_domain=plugin_provider
+        ),
+    )
+    plugin_id = next(iter(added.provider_mappings)).item_id
+
+    with _as_user(MEMBER), pytest.raises(MediaNotFoundError):
+        await playlists.tracks(plugin_id, plugin_provider)
+
+
+async def test_owner_renames_its_plugin_playlist(
+    playlists: PlaylistController, plugin_provider: str
+) -> None:
+    """A member may change the name of a plugin playlist it owns, like a built-in one."""
+    added = await _add(
+        playlists,
+        _playlist(
+            "Plugin before", PlaylistAccess(owner=OWNER.user_id), provider_domain=plugin_provider
+        ),
+    )
+    update = deepcopy(added)
+    update.name = "Plugin after"
+
+    with _as_user(OWNER):
+        await playlists.update_playlist(added.item_id, update, overwrite=True)
+
+    assert (await playlists.get_library_item(added.item_id)).name == "Plugin after"

@@ -98,6 +98,7 @@ def _make_provider(api: _HeldServerApi) -> tuple[SendspinProvider, Mock]:
     provider._announced_clients = set()
     provider._hass_auto_pairer = Mock()
     provider._local_auto_pairer = Mock()
+    provider._bridge_receiver_pairer = Mock()
     provider._pending_pairing_evictions = set()
     provider._multi_channel_speakers = {}
     provider._sent_groups = {}

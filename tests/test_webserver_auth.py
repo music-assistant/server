@@ -720,6 +720,42 @@ async def test_cannot_disable_own_account(auth_manager: AuthenticationManager) -
         await auth_manager.disable_user(admin.user_id)
 
 
+@pytest.mark.parametrize("operation", ["disable", "delete"])
+async def test_admins_removing_each_other_at_once_keep_one_enabled_admin(
+    auth_manager: AuthenticationManager, operation: str
+) -> None:
+    """
+    Test that two admins disabling or deleting each other at once leave one enabled admin.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param operation: Whether the admins disable or delete each other.
+    """
+    first = await auth_manager.create_user(username="firstadmin", role=UserRole.ADMIN)
+    second = await auth_manager.create_user(username="secondadmin", role=UserRole.ADMIN)
+
+    async def remove(acting_admin: User, target: User) -> None:
+        set_current_user(acting_admin)
+        if operation == "disable":
+            await auth_manager.disable_user(target.user_id)
+        else:
+            await auth_manager.delete_user(target.user_id)
+
+    results = await asyncio.gather(
+        remove(first, second), remove(second, first), return_exceptions=True
+    )
+
+    refused = [result for result in results if isinstance(result, InvalidDataError)]
+    assert len(refused) == 1
+    assert refused[0].translation_key == "last_admin"
+    assert (
+        await auth_manager.database.get_count_from_query(
+            "SELECT user_id FROM users WHERE role = :role AND enabled = 1",
+            {"role": UserRole.ADMIN.value},
+        )
+        == 1
+    )
+
+
 async def test_user_preferences(auth_manager: AuthenticationManager) -> None:
     """
     Test updating user preferences.

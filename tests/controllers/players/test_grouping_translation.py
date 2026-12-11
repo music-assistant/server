@@ -611,15 +611,12 @@ class _SessionBoundGroup:
             self.orphan, orphan_native = attach_mock(speaker, "speaker_orphan", "Bedroom")
             orphan_native._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
         self.airplay_leader: MockProtocol | None = None
-        self.airplay_member: MockProtocol | None = None
         if with_airplay:
             airplay = MockProvider("airplay", instance_id="airplay_instance", mass=mass)
             self.airplay_leader = _attach_audio(
                 airplay, "airplay_leader", self.leader, "Living Room (AirPlay)"
             )
-            self.airplay_member = _attach_audio(
-                airplay, "airplay_member", self.member, "Kitchen (AirPlay)"
-            )
+            _attach_audio(airplay, "airplay_member", self.member, "Kitchen (AirPlay)")
         _refresh(mass.players)
 
 
@@ -1620,7 +1617,6 @@ class TestPreferNativeGrouping:
         assert parent.own_protocol is not None
         parent.own_protocol._attr_can_group_with = set()  # does not accept the cross-backend child
         # the parent groups natively: its own protocol says so, as the selector was told
-        assert parent.own_protocol is not None
         parent.own_protocol._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
         _protocol_members, native_members, _, _ = _grouping(controller, parent, [child.player_id])
 

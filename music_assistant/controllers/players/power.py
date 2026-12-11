@@ -428,7 +428,9 @@ class PowerMixin(_PlayerControllerBase):
         """
         Handle player power on/off command.
 
-        Skips permission checks and locking (internal use only).
+        Checks no permissions and takes no lock itself (internal use only); the ungroup at
+        power off goes through cmd_ungroup, and powering on a player that is switched off at
+        its power control checks the current user's access to it.
 
         :param player_id: The player ID to power on/off.
         :param powered: True to power on, False to power off.
@@ -599,10 +601,7 @@ class PowerMixin(_PlayerControllerBase):
         if not switched_off:
             return player
         player_id = player.player_id
-        current_user = get_current_user()
-        if current_user and not has_player_access(current_user, player.player_id, player):
-            msg = f"{current_user.username} does not have access to player {player.name}"
-            raise InsufficientPermissions(msg)
+        self.check_player_access(player_id)
         # publish first: what the player published last may name another control while a
         # change of this setting is still being applied
         player.refresh_state()

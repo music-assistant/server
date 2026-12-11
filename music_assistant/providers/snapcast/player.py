@@ -11,7 +11,7 @@ from music_assistant_models.errors import MusicAssistantError
 from music_assistant_models.player import DeviceInfo, PlayerMedia
 from propcache import under_cached_property as cached_property
 
-from music_assistant.constants import PlaybackMethod, PlaybackQuality
+from music_assistant.constants import OUTPUT_PROTOCOL_NATIVE, PlaybackMethod, PlaybackQuality
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 from music_assistant.providers.snapcast.constants import (
@@ -124,6 +124,11 @@ class SnapCastPlayer(PlayerProtocol):
     def playback_methods(self) -> set[PlaybackMethod]:
         """Return the playback methods, without track by track: the audio is one stream."""
         return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
+
+    @property
+    def uses_http_streaming(self) -> bool:
+        """Return False: the audio is fed to the Snapcast server stream."""
+        return False
 
     @property
     def synced_to(self) -> str | None:
@@ -740,7 +745,10 @@ class SnapCastPlayer(PlayerProtocol):
     async def _stop_playing_queue(self) -> None:
         """Stop this player's own queue if it plays on the snapclient."""
         # the snapserver keeps an MA stream playing without clients, unlike other outputs
-        if self.player is None or self.player.active_output_protocol not in (None, "native"):
+        if self.player is None or self.player.active_output_protocol not in (
+            None,
+            OUTPUT_PROTOCOL_NATIVE,
+        ):
             return
         queue = self.mass.player_queues.get(self.player.player_id)
         if not queue or not queue.active or queue.state != PlaybackState.PLAYING:

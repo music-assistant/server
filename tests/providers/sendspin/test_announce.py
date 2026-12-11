@@ -44,6 +44,8 @@ ANNOUNCE_DATA = {
 START_US = 50_000_000
 CLIP_SECONDS = 2.0
 
+pytestmark = pytest.mark.usefixtures("virtual_clock")
+
 
 class _FakeSession:
     """Stands in for a playback session that starts every announcement at START_US."""

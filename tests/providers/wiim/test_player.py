@@ -72,6 +72,8 @@ def mock_wiim_device() -> MagicMock:
     device.async_play = AsyncMock()
     device.async_pause = AsyncMock()
     device.async_stop = AsyncMock()
+    device.async_next = AsyncMock()
+    device.async_previous = AsyncMock()
     device.async_set_volume = AsyncMock()
     device.async_set_mute = AsyncMock()
     device.async_set_play_mode = AsyncMock()
@@ -873,13 +875,54 @@ class TestErrorHandling:
     async def test_pause_error_refreshes_state(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
     ) -> None:
-        """Pause command error should refresh state without marking unavailable."""
+        """Pause command error should raise and refresh state without marking unavailable."""
         mock_wiim_device.async_pause.side_effect = WiimDeviceException("timeout")
         player = _wiim_player(
             provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device
         )
         player.update_state = MagicMock()  # type: ignore[misc,method-assign]
-        await player.pause()
+        with pytest.raises(PlayerCommandFailed):
+            await player.pause()
+        assert player._attr_available is True
+        player.update_state.assert_called()
+
+    def test_stops_on_pause_while_loading(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A device loading our stream should stop on pause, any other state should pause."""
+        player = _wiim_player(
+            provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device
+        )
+        owner = _attach(player)
+        player._attr_active_source = owner.player_id
+        mock_wiim_device.playing_status = PlayingStatus.LOADING
+        loading_ours = player.stops_on_pause
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+        playing_ours = player.stops_on_pause
+        player._attr_active_source = "spotify"
+        mock_wiim_device.playing_status = PlayingStatus.LOADING
+        loading_other = player.stops_on_pause
+        assert (loading_ours, playing_ours, loading_other) == (True, False, False)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("command", "device_command"),
+        [("next_track", "async_next"), ("previous_track", "async_previous")],
+    )
+    async def test_skip_error_refreshes_state(
+        self,
+        mock_provider: MagicMock,
+        mock_wiim_device: MagicMock,
+        command: str,
+        device_command: str,
+    ) -> None:
+        """Skip command error should refresh state without marking unavailable."""
+        getattr(mock_wiim_device, device_command).side_effect = WiimDeviceException("timeout")
+        player = _wiim_player(
+            provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device
+        )
+        player.update_state = MagicMock()  # type: ignore[misc,method-assign]
+        await getattr(player, command)()
         assert player._attr_available is True
         player.update_state.assert_called()
 
@@ -2101,6 +2144,25 @@ class TestExternalSessionFromThePolledStatus:
         mock_wiim_device.current_media = None
         mock_wiim_device.playing_status = PlayingStatus.PLAYING
         mock_wiim_device.supports_http_api = False
+        player = self._make_player(mock_provider, mock_wiim_device)
+        owner = _attach(player)
+
+        player._update_ma_state_from_sdk_cache()
+
+        assert player._attr_active_source == owner.player_id
+
+    @pytest.mark.asyncio
+    async def test_the_unknown_uri_placeholder_is_no_external_stream(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """The device reports URI "unknown" as a stream starts on its Squeezelite client."""
+        mock_provider.mass.player_queues.get = MagicMock(
+            return_value=MagicMock(current_item=MagicMock())
+        )
+        mock_wiim_device.play_mode = SOURCE_NETWORK
+        mock_wiim_device.current_media = MagicMock(uri="unknown")
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+        mock_wiim_device._player_properties = {"mode": "34", "vendor": ""}
         player = self._make_player(mock_provider, mock_wiim_device)
         owner = _attach(player)
 

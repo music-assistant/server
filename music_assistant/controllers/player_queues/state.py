@@ -77,6 +77,13 @@ class PlayerQueueData:
     # pinned autoplay/crossfade toggle overrides; None = follow the global default. Persisted.
     autoplay_override: bool | None = None
     crossfade_override: bool | None = None
+    # queue_item_id of the last upcoming item placed by Smart Fades ordering; playback orders the
+    # next batch behind it. Persisted.
+    fade_ordered_until: str | None = None
+    # queue_item_ids a "play next" placed right behind what the player holds; what an add mixes in,
+    # or a dynamic queue rebuilds, goes behind those still upcoming. May name items that went or
+    # played. Persisted.
+    play_next_item_ids: set[str] = field(default_factory=set)
 
     # runtime-only fields below; not persisted, reset to these defaults on restart
     prev_state: CompareState | None = None
@@ -114,6 +121,9 @@ class PlayerQueueData:
     session_id: str | None = None
     # per-item play log for the active flow-mode stream
     flow_mode_stream_log: list[PlayLogEntry] = field(default_factory=list)
+    # the play log entry the player's flow stream position was last found in; each pass of a
+    # repeating item has an entry of its own
+    flow_log_entry_playing: PlayLogEntry | None = None
     # queue_item_id most recently handed to the player as the next item
     next_item_id_enqueued: str | None = None
     # the player can still replace the next item it was handed, until shortly before it plays
@@ -123,13 +133,6 @@ class PlayerQueueData:
     # the audio buffers made for items of this queue: an item that left the queue keeps its
     # buffer here. A buffer that was cleared goes the next time the record is read
     audio_buffers: list[AudioBuffer] = field(default_factory=list)
-    # queue_item_id of the last upcoming item placed by Smart Fades ordering; playback orders the
-    # next batch behind it
-    fade_ordered_until: str | None = None
-    # queue_item_ids a "play next" placed right behind what the player holds; what an add mixes in,
-    # or a dynamic queue rebuilds, goes behind those still upcoming. May name items that went or
-    # played
-    play_next_item_ids: set[str] = field(default_factory=set)
     # queue_item_id whose audio the player last started fetching. Unlike index_in_buffer,
     # which the crossfade preload raises to a track the player was never given, this only
     # moves when audio actually goes out
@@ -192,6 +195,8 @@ class PlayerQueueData:
             "userid": self.userid,
             "autoplay_override": self.autoplay_override,
             "crossfade_override": self.crossfade_override,
+            "fade_ordered_until": self.fade_ordered_until,
+            "play_next_item_ids": sorted(self.play_next_item_ids),
         }
 
     @staticmethod
@@ -227,8 +232,8 @@ class PlayerQueueData:
                 f"incompatible queue cache format {stored_version} "
                 f"(expected {CACHE_FORMAT_VERSION})"
             )
-        # the nested layout keeps the wire snapshot under `queue`; caches written before this
-        # refactor stored the wire fields at the top level, so fall back to the whole dict for them
+        # the nested layout keeps the wire snapshot under `queue`; a cache in the flat layout holds
+        # the wire fields at the top level, so fall back to the whole dict for it
         queue_data = state_data.get("queue", state_data)
         # The scalar settings (shuffle/repeat/crossfade/autoplay/...) live on the wire queue and are
         # the part that must survive a restart; deserialize them first and independently of the
@@ -278,6 +283,7 @@ class PlayerQueueData:
         # keep the wire-facing count consistent with the items actually restored (some may have been
         # skipped above), so refill / "running low" logic reads the right number
         queue.items = len(items)
+        fade_ordered_until = state_data.get("fade_ordered_until")
         return cls(
             queue=queue,
             items=items,
@@ -287,6 +293,8 @@ class PlayerQueueData:
             userid=state_data.get("userid"),
             autoplay_override=state_data.get("autoplay_override"),
             crossfade_override=state_data.get("crossfade_override"),
+            fade_ordered_until=fade_ordered_until if isinstance(fade_ordered_until, str) else None,
+            play_next_item_ids=cls._item_ids_from_cache(state_data.get("play_next_item_ids")),
         )
 
     @staticmethod
@@ -303,6 +311,13 @@ class PlayerQueueData:
             except Exception as err:  # noqa: BLE001 - one unreadable item must not drop the queue
                 LOGGER.warning("Skipping unreadable %s for %s: %s", label, queue_id, err)
         return result
+
+    @staticmethod
+    def _item_ids_from_cache(raw: Any) -> set[str]:
+        """Return the cached queue item ids, or none when the value is not a list of ids."""
+        if isinstance(raw, list) and all(isinstance(item_id, str) for item_id in raw):
+            return set(raw)
+        return set()
 
     @staticmethod
     def _source_items_from_cache(

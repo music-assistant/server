@@ -221,6 +221,9 @@ def _item(item_id: str, provider: str | None = None) -> QueueItem:
         return queue_item
     audio_buffer = MagicMock(spec=AudioBuffer)
     audio_buffer.is_buffering = True
+    # no audio to play yet, so a request for the item still needs its source
+    audio_buffer.is_playable = False
+    audio_buffer.is_valid.return_value = True
 
     async def _clear() -> None:
         # clearing cancels the producer, so the buffer no longer fills
@@ -313,6 +316,94 @@ async def test_a_track_dropped_earlier_hands_its_slot_to_the_next_request() -> N
     _buffer(dropped).clear.assert_awaited_once()
     # freed before the requested track resolves its own audio
     assert harness.calls == ["release:dropped", "details:upcoming"]
+
+
+@pytest.mark.parametrize(
+    ("has_own_audio", "holds_start"),
+    [(True, True), (True, False), (False, True)],
+    ids=["own-audio", "start-dropped", "no-audio"],
+)
+async def test_asking_for_the_playing_track_after_the_next_one_frees_a_slot_only_when_needed(
+    has_own_audio: bool, holds_start: bool
+) -> None:
+    """A new group leader asks again for the playing track after the old one fetched the next."""
+    playing, upcoming = _item("playing", LIMITED), _item("upcoming", LIMITED)
+    harness = _Harness(playing, upcoming)
+    # the source of the playing track delivered all of its audio
+    _buffer(playing).is_buffering = False
+    _buffer(playing).is_playable = has_own_audio
+    _buffer(playing).is_valid.return_value = holds_start
+    # the old leader's short (HLS-like) requests for both tracks ended
+    harness.queue_data.last_served_item_id = "upcoming"
+
+    stream, player = harness.start("playing")
+    await player.next_write()
+
+    if has_own_audio and holds_start:
+        harness.release.assert_not_awaited()
+        _buffer(upcoming).clear.assert_not_awaited()
+    else:
+        harness.release.assert_awaited_once_with(QUEUE_ID, "upcoming")
+        _buffer(upcoming).clear.assert_awaited_once()
+    player.drop()
+    await stream
+    await harness.settle()
+
+
+@pytest.mark.parametrize("has_own_audio", [True, False], ids=["own-audio", "no-audio"])
+async def test_a_next_track_request_ending_after_the_playing_one_frees_a_slot_only_when_needed(
+    has_own_audio: bool,
+) -> None:
+    """The old group leader's last request ends after the new leader asked for the playing track."""
+    playing, upcoming = _item("playing", LIMITED), _item("upcoming", LIMITED)
+    harness = _Harness(playing, upcoming)
+    _buffer(playing).is_buffering = False
+    _buffer(playing).is_playable = has_own_audio
+    old_leader_stream, old_leader = harness.start("upcoming")
+    await _stream_first_chunk(old_leader)
+    new_leader_stream, new_leader = harness.start("playing")
+    await new_leader.next_write()
+
+    old_leader.drop()
+    await old_leader_stream
+    await harness.settle()
+
+    if has_own_audio:
+        harness.release.assert_not_awaited()
+        _buffer(upcoming).clear.assert_not_awaited()
+    else:
+        harness.release.assert_awaited_once_with(QUEUE_ID, "upcoming")
+        _buffer(upcoming).clear.assert_awaited_once()
+    new_leader.drop()
+    await new_leader_stream
+    await harness.settle()
+
+
+@pytest.mark.parametrize("upcoming_fills", [True, False], ids=["still-filling", "filled"])
+async def test_a_next_track_kept_for_the_new_leader_is_freed_for_a_track_without_audio(
+    upcoming_fills: bool,
+) -> None:
+    """A skip after a new group leader asked again for the playing track still frees the slot."""
+    playing, upcoming = _item("playing", LIMITED), _item("upcoming", LIMITED)
+    harness = _Harness(playing, upcoming, _item("third"))
+    harness.details_released.set()
+    _buffer(playing).is_buffering = False
+    _buffer(playing).is_playable = True
+    # a source that filled its buffer holds no slot, so it is not kept on record
+    _buffer(upcoming).is_buffering = upcoming_fills
+    harness.queue_data.last_served_item_id = "upcoming"
+    replay, new_leader = harness.start("playing")
+    await _stream_first_chunk(new_leader)
+    new_leader.drop()
+    await replay
+    await harness.settle()
+    harness.release.assert_not_awaited()
+
+    with pytest.raises(web.HTTPNotFound):
+        await harness.start("third")[0]
+    await harness.settle()
+
+    assert ("release:upcoming" in harness.calls) is upcoming_fills
 
 
 async def test_a_track_dropped_after_the_next_request_hands_its_slot_over() -> None:

@@ -238,7 +238,7 @@ class BridgedDevice:
         self._underlying_ids: dict[str, str] = {}
         # client id -> the protocol the Sendspin protocol of the client rides on
         self.sendspin_protocols: dict[str, str] = {}
-        sendspin = MagicMock()
+        sendspin = MagicMock(forget_bridge_receiver=AsyncMock())
         sendspin.mass = mass
         sendspin.server_api = self.server
         sendspin.instance_id = "sendspin"

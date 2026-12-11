@@ -30,6 +30,7 @@ share of the pool target, which the queue mixes into its upcoming items.
 
 from __future__ import annotations
 
+import logging
 import math
 from collections import deque
 from contextlib import suppress
@@ -37,7 +38,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from music_assistant_models.errors import MusicAssistantError
+from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
 from music_assistant_models.media_items import Track
 
 from music_assistant.controllers.music.favorites import without_disliked_tracks
@@ -53,6 +54,8 @@ from music_assistant.controllers.player_queues.helpers import (
     space_by_artist,
 )
 from music_assistant.controllers.player_queues.smart_fade_ordering import order_tracks
+from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
+from music_assistant.helpers.provider_access import exact_provider, hidden_music_sources
 from music_assistant.helpers.track_filter import track_filter
 
 if TYPE_CHECKING:
@@ -140,7 +143,8 @@ class ManagedPool:
         Build (or top up) the managed pool and return the tracks to add.
 
         :param queue_id: The queue to fill.
-        :param is_initial: True when seeding a fresh pool, False when topping up an existing one.
+        :param is_initial: True seeds a full batch from the finite sources only, which the server
+            never does; False tops the pool up to its target from all of its sources.
         :param preceding_items: The queue items the tracks will be placed behind, which the batch
             is sized and deduped against. Defaults to all of the queue's items.
         """
@@ -148,8 +152,8 @@ class ManagedPool:
             # the queue was removed while this background refill was starting up
             return []
         queue = queue_data.queue
-        # the initial fill skips dynamic playlists (each seeds its own first batch directly); a
-        # top-up folds them in so all sources are mixed, weighted and recency-gated together
+        # a top-up folds the dynamic playlists in so all sources are mixed, weighted and
+        # recency-gated together; the initial fill, which only the tests run, skips them
         sources, snapshot, windows = await self._gather(
             queue_id, queue_data.userid, include_dynamic=not is_initial
         )
@@ -283,8 +287,8 @@ class ManagedPool:
         Group the queue's source items into dynamic sources and fetch each one's candidates.
 
         :param queue_id: The queue being filled.
-        :param include_dynamic: Whether to include dynamic sources; skipped on the initial
-            fill, where each dynamic source seeds its own first batch directly.
+        :param include_dynamic: Whether to include dynamic sources; the initial fill, which only
+            the tests run, skips them.
         :param uris: Collect only the sources with these uris; None collects all of them.
         """
         if (queue_data := self.queues.queue_data_or_none(queue_id)) is None:
@@ -315,7 +319,10 @@ class ManagedPool:
                 fill_mode = DynamicFillMode.TRACKS
                 source = materialized.get(uri)
                 if source is None:
-                    source = await self._materialize(media_item, counts[uri])
+                    if (source := await self._materialize(media_item, counts[uri])) is None:
+                        # the fetch failed: the source sits this round out and is fetched again
+                        # on the next refill
+                        continue
                     materialized[uri] = source
                 else:
                     source.multiplicity = counts[uri]
@@ -340,20 +347,40 @@ class ManagedPool:
             return [track for track in tracks if track.available]
         return []
 
-    async def _fetch_tracks(self, media_item: MediaItemType) -> list[Track]:
-        """Fetch a TRACKS source's own (playable) tracks, honoring the user's selection prefs."""
-        with suppress(MusicAssistantError):
+    async def _fetch_tracks(self, media_item: MediaItemType) -> list[Track] | None:
+        """Fetch a TRACKS source's own (playable) tracks per the user's prefs, None if it failed."""
+        try:
             tracks = await self.queues.get_tracks_for_playback(media_item)
-            return [
-                track for track in tracks if isinstance(track, Track) and can_be_enqueued(track)
-            ]
-        return []
+        except MusicAssistantError as err:
+            # "not found" means the source is gone only when a service that serves it is loaded
+            # to say so; any other failure (throttled, unreachable, its service not loaded)
+            # leaves the source in place to be fetched again
+            gone = isinstance(err, MediaNotFoundError) and self._has_loaded_service(media_item)
+            self.logger.log(
+                logging.DEBUG if gone else logging.WARNING,
+                "Unable to fetch the tracks of %s for the managed pool: %s",
+                media_item.name,
+                err,
+            )
+            return [] if gone else None
+        return [track for track in tracks if isinstance(track, Track) and can_be_enqueued(track)]
+
+    def _has_loaded_service(self, media_item: MediaItemType) -> bool:
+        """Return whether a service the user may play the source from is loaded, True if none."""
+        instances = {mapping.provider_instance for mapping in media_item.provider_mappings}
+        if media_item.provider != "library":
+            instances.add(media_item.provider)
+        # the services the library picks from for this user: no user means no restriction
+        if user := get_current_user():
+            instances -= hidden_music_sources(self.mass, user)
+        return not instances or any(exact_provider(self.mass, instance) for instance in instances)
 
     async def _materialize(
         self, media_item: MediaItemType, multiplicity: int
-    ) -> _MaterializedSource:
-        """Fetch a finite source's tracks once into a bounded deque for progressive dequeue."""
-        tracks = await self._fetch_tracks(media_item)
+    ) -> _MaterializedSource | None:
+        """Fetch a finite source's tracks once into a bounded deque, None when the fetch failed."""
+        if (tracks := await self._fetch_tracks(media_item)) is None:
+            return None
         return _MaterializedSource(
             media_item=media_item,
             multiplicity=multiplicity,
@@ -406,8 +433,11 @@ class ManagedPool:
 
     async def _page_in(self, mat: _MaterializedSource) -> None:
         """Pull the next as-yet-unseen tracks from a larger-than-cap source as its deque drains."""
+        if (tracks := await self._fetch_tracks(mat.media_item)) is None:
+            # paged in again on the next refill
+            return
         have = {track.item_id for track in mat.tracks}
-        for track in await self._fetch_tracks(mat.media_item):
+        for track in tracks:
             if len(mat.tracks) >= MANAGED_POOL_SOURCE_CAP:
                 break
             if track.item_id in mat.dispatched or track.item_id in have:

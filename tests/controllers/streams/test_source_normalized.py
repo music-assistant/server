@@ -126,6 +126,8 @@ async def test_the_analyzer_declines_a_stream_it_must_not_measure(
 
     provider = object.__new__(LoudnessAnalysisProvider)
     provider.logger = MagicMock()
+    provider.mass = MagicMock()
+    provider.mass.streams.audio = object.__new__(StreamsAudio)
     streamdetails = _streamdetails()
     streamdetails.volume_normalization_mode = mode
     assert await provider._start_analysis("session-1", streamdetails, PCM_FORMAT) is False

@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
+import copy
 from typing import TYPE_CHECKING
 
 from music_assistant_models.enums import RepeatMode
-from music_assistant_models.media_items import ProviderMapping, Track
-from music_assistant_models.player_queue import PlayerQueue
-from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues.constants import (
     CACHE_CATEGORY_PLAYER_QUEUE_ITEMS,
     CACHE_CATEGORY_PLAYER_QUEUE_STATE,
 )
-from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.controllers.player_queues.saved_queue_rows import ITEMS_2_10, STATE_2_10
 
 # the real server with fake providers, which migrates the stored config at its boot
 from tests.scenarios.conftest import scenario  # noqa: F401
@@ -66,7 +64,7 @@ async def test_saved_queues_of_a_browser_and_a_wrapper_survive_the_upgrade(
 
 async def _save_queue_before_the_split(scene: Scenario, queue_id: str) -> None:
     """
-    Store the saved queue of a player as a version from before the split stored it.
+    Store the saved queue of a player as 2.10, a release from before the split, saved it.
 
     Two tracks, the second one current and part way in, repeat and shuffle on and the
     crossfade pinned.
@@ -74,40 +72,30 @@ async def _save_queue_before_the_split(scene: Scenario, queue_id: str) -> None:
     :param scene: The running scenario.
     :param queue_id: The id of the queue, which is the id of its player.
     """
+    state = copy.deepcopy(STATE_2_10)
+    state["queue"].update(
+        queue_id=queue_id,
+        display_name=queue_id,
+        active=False,
+        available=False,
+        items=2,
+        current_index=1,
+        resume_pos=37,
+        repeat_mode="all",
+        shuffle_enabled=True,
+        state="idle",
+        sources=[],
+        is_dynamic=False,
+    )
+    state.update(enqueued_media_items=[], source_items=[], crossfade_override=True)
     items = []
     for index in (1, 2):
-        track_id = f"{queue_id}_track_{index}"
-        item = QueueItem(
-            queue_id=queue_id, queue_item_id=f"{queue_id}_{index}", name=track_id, duration=180
-        )
-        item.media_item = Track(
-            item_id=track_id,
-            provider="test",
-            name=track_id,
-            duration=180,
-            provider_mappings={
-                ProviderMapping(item_id=track_id, provider_domain="test", provider_instance="test")
-            },
-        )
+        item = copy.deepcopy(ITEMS_2_10[0])
+        item.update(queue_id=queue_id, queue_item_id=f"{queue_id}_{index}")
         items.append(item)
-    saved = PlayerQueueData(
-        queue=PlayerQueue(
-            queue_id=queue_id,
-            active=False,
-            display_name=queue_id,
-            available=False,
-            items=len(items),
-            current_index=1,
-            resume_pos=37,
-            repeat_mode=RepeatMode.ALL,
-            shuffle_enabled=True,
-        ),
-        items=items,
-        crossfade_override=True,
-    )
     for category, data in (
-        (CACHE_CATEGORY_PLAYER_QUEUE_STATE, saved.to_cache()),
-        (CACHE_CATEGORY_PLAYER_QUEUE_ITEMS, saved.items_to_cache()),
+        (CACHE_CATEGORY_PLAYER_QUEUE_STATE, state),
+        (CACHE_CATEGORY_PLAYER_QUEUE_ITEMS, items),
     ):
         await scene.mass.cache.set(
             key=queue_id,

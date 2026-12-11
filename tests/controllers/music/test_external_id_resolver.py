@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import ExitStack, asynccontextmanager
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import aiohttp
 import pytest
@@ -128,6 +128,10 @@ async def music(mass_minimal: MusicAssistant) -> AsyncGenerator[MusicController]
     mass_minimal.streams = MagicMock()
     mass_minimal.streams.audio_analysis.get_track_audio_metadata = AsyncMock(return_value=None)
     mass_minimal.metadata = MagicMock()
+    # MusicBrainz as the real controller finds it: on the providers this server loaded
+    type(mass_minimal.metadata).musicbrainz = PropertyMock(
+        side_effect=lambda: mass_minimal.get_provider("musicbrainz")
+    )
     await mass_minimal.cache._setup_database()
     await controller._setup_database()
     mass_minimal._providers = {}
@@ -294,19 +298,24 @@ def _load(
     return musicbrainz
 
 
-def _record_aggregate_scopes(musicbrainz: MagicMock, lookup: str) -> list[Any]:
+def _record_aggregate_scopes(
+    musicbrainz: MagicMock, lookup: str, options: list[dict[str, Any]] | None = None
+) -> list[Any]:
     """
     Record the aggregate scopes the MusicBrainz mock opens, and the scope a lookup ran in.
 
     :param musicbrainz: The MusicBrainz provider mock.
     :param lookup: The name of the lookup method whose scope is recorded.
+    :param options: When given, receives the keyword options each scope was opened with.
     :return: Each scope's kind and evidence as it opens, then the scope the lookup ran in.
     """
     scopes: list[Any] = []
     active: list[Any] = []
 
     @asynccontextmanager
-    async def _scope(kind: MediaType, evidence: AggregateEvidence, **_kwargs: Any) -> Any:
+    async def _scope(kind: MediaType, evidence: AggregateEvidence, **kwargs: Any) -> Any:
+        if options is not None:
+            options.append(kwargs)
         scopes.append((kind, evidence))
         active.append((kind, evidence))
         try:
@@ -654,12 +663,14 @@ async def test_release_is_fetched_through_its_link(music: MusicController) -> No
 async def test_release_is_read_through_the_aggregate_of_its_id(music: MusicController) -> None:
     """A release opened by its id is read through the provider proxy's aggregate of that id."""
     musicbrainz = _load(music, _album_provider("spotify_1"), release=_release())
-    scopes = _record_aggregate_scopes(musicbrainz, "get_release_details")
+    options: list[dict[str, Any]] = []
+    scopes = _record_aggregate_scopes(musicbrainz, "get_release_details", options)
 
     await _resolve_release(music)
 
     scope = (MediaType.ALBUM, AggregateEvidence(mbid=RELEASE_ID))
     assert scopes == [scope, ("lookup in", scope)]
+    assert options == [{"group_listing": False}]
 
 
 async def test_recording_is_read_through_the_aggregate_of_its_id(music: MusicController) -> None:

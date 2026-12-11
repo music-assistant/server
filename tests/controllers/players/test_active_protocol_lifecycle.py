@@ -1,14 +1,13 @@
 """
 Tests for the active output protocol lifecycle in play/stop command handling.
 
-Covers two regressions from support#5771:
+Covers two rules, both from support#5771:
 - a leftover ``active_output_protocol`` from a previous session must not be
-  reused on a fresh playback start (it bypassed protocol selection entirely,
-  e.g. a Sonos kept playing via AirPlay after leaving a sync group);
+  reused on a fresh playback start: protocol selection runs again, so a Sonos
+  that left a sync group it played in over AirPlay plays natively again;
 - a stop command arriving when the player already reports IDLE must still
-  forward the stop to the pinned protocol and schedule the protocol clear
-  (previously it returned early, leaving a stale session on the device and
-  the protocol pinned forever).
+  forward the stop to the pinned protocol and schedule the protocol clear, so
+  no stale session stays on the device and the protocol is not pinned forever.
 """
 
 from __future__ import annotations
@@ -130,9 +129,8 @@ class TestPlayMediaProtocolSelection:
         """
         An idle player with a leftover active protocol re-runs selection.
 
-        Regression: a Sonos grouped via AirPlay kept the AirPlay protocol pinned
-        after leaving the group, so the next standalone playback used AirPlay
-        instead of native playback.
+        A Sonos that was grouped via AirPlay plays natively again once it left the
+        group, instead of on the AirPlay protocol it kept.
         """
         player, native, audio = _make_player_with_protocol(
             mock_mass, controller, PlaybackState.IDLE
@@ -430,10 +428,9 @@ class TestCmdStopWithPinnedProtocol:
         """
         Stop on an idle player with a pinned protocol stops the protocol.
 
-        Regression: when the source stream ended on its own before the stop
-        command arrived, the early idle-return skipped the protocol stop, so the
-        device kept a stale session (reported "playing" while silent) and the
-        protocol stayed pinned forever.
+        The source stream can end on its own before the stop command arrives: the
+        protocol still gets the stop, so the device keeps no stale session (reported
+        "playing" while silent) and the protocol does not stay pinned.
         """
         player, native, audio = _make_player_with_protocol(
             mock_mass, controller, PlaybackState.IDLE
@@ -486,7 +483,7 @@ class TestCmdStopWithPinnedProtocol:
     async def test_playing_stop_delegates_and_schedules_clear(
         self, mock_mass: MagicMock, controller: PlayerController
     ) -> None:
-        """The regular stop path (player playing) is unchanged."""
+        """A stop of a playing player goes to its active protocol and schedules the clear."""
         player, native, audio = _make_player_with_protocol(
             mock_mass, controller, PlaybackState.PLAYING
         )

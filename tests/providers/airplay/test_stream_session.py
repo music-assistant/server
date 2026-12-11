@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -25,6 +25,8 @@ from music_assistant.providers.airplay.constants import (
     AIRPLAY_LATE_JOIN_RING_MARGIN_SECONDS,
     AIRPLAY_LATE_JOIN_RING_MAX_BYTES,
     AIRPLAY_LATE_JOIN_RING_MIN_SECONDS,
+    AIRPLAY_MEMBER_WRITE_GRACE,
+    AIRPLAY_MEMBER_WRITE_GRACE_STEP,
     AIRPLAY_PCM_FORMAT,
     AIRPLAY_SILENT_MEMBER_RESET_WINDOW,
     AIRPLAY_SPLICE_LEAD_MARGIN_MS,
@@ -3171,7 +3173,7 @@ async def test_an_apple_tv_that_takes_no_audio_never_holds_the_speakers_for_long
     """The speakers are fed while the Apple TV does not take its audio; it leaves the session."""
     session, speaker, apple_tv = _make_set_session()
     session.sync_clients.append(apple_tv)
-    session._started_silent_members.add(apple_tv.protocol_id)
+    session._started_members.add(apple_tv.protocol_id)
     speaker_ffmpeg = MagicMock(closed=False, write=AsyncMock())
     session._player_ffmpeg = {
         speaker.protocol_id: speaker_ffmpeg,
@@ -3256,7 +3258,7 @@ async def test_an_apple_tv_that_waits_for_its_start_is_not_taken_for_a_stalled_o
     session, speaker, apple_tv = _make_set_session()
     session.sync_clients.append(apple_tv)
     # started in the cycle before this seek
-    session._started_silent_members.add(apple_tv.protocol_id)
+    session._started_members.add(apple_tv.protocol_id)
     speaker.stream.wait_audio_present = AsyncMock(return_value=True)
 
     async def backed_up(*_args: Any) -> None:
@@ -3286,7 +3288,7 @@ async def test_an_apple_tv_that_waits_for_its_start_is_not_taken_for_a_stalled_o
     ):
         assert await session.replace(MagicMock(), MagicMock(elapsed_time=0))
         assert apple_tv in session.sync_clients
-        assert apple_tv.protocol_id in session._started_silent_members
+        assert apple_tv.protocol_id in session._started_members
         wire_ffmpegs()
         assert await session._write_chunk_to_all_players(b"\0" * 4)
 
@@ -4073,7 +4075,7 @@ async def test_a_live_resync_of_a_set_waits_for_its_apple_tv_as_a_seek_does() ->
     session, speaker, apple_tv = _make_set_session()
     _feed_live_source(session)
     session.sync_clients.append(apple_tv)
-    session._started_silent_members.add(apple_tv.protocol_id)
+    session._started_members.add(apple_tv.protocol_id)
     speaker.stream.wait_audio_present = AsyncMock(return_value=True)
     speaker.stream.announce_position_at = MagicMock()
 
@@ -4105,7 +4107,7 @@ async def test_a_live_resync_of_a_set_waits_for_its_apple_tv_as_a_seek_does() ->
         await session.resync_live(10_000)
         assert apple_tv in session.sync_clients
         apple_tv.stream.start.assert_awaited_once()
-        assert apple_tv.protocol_id in session._started_silent_members
+        assert apple_tv.protocol_id in session._started_members
         wire_ffmpegs()
         assert await session._write_chunk_to_all_players(b"\0" * 4)
 
@@ -4152,3 +4154,288 @@ async def test_a_live_resync_of_a_set_goes_on_without_an_apple_tv_that_misses_th
     apple_tv.stream.start.assert_not_awaited()
     rejoin.assert_called_once_with(apple_tv)
     assert session.sync_clients == [speaker]
+
+
+class _LoopClock:
+    """Event loop clock that stands still until a test moves it on."""
+
+    def __init__(self, now: float) -> None:
+        """
+        Initialize the clock.
+
+        :param now: Time to stand at.
+        """
+        self.now = now
+
+    def time(self) -> float:
+        """Return the current time, as loop.time() of the session."""
+        return self.now
+
+
+@contextlib.contextmanager
+def _frozen_loop_clock() -> Iterator[_LoopClock]:
+    """Run the event loop on a clock that only moves when the test moves it."""
+    loop = asyncio.get_running_loop()
+    clock = _LoopClock(loop.time())
+    with patch.object(loop, "time", clock.time):
+        yield clock
+
+
+async def _settle() -> None:
+    """Let everything run that is ready at the current time."""
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+
+async def _move_on(clock: _LoopClock, seconds: float) -> None:
+    """Let time pass in grace steps on a loop that runs on time."""
+    for _ in range(round(seconds / AIRPLAY_MEMBER_WRITE_GRACE_STEP)):
+        clock.now += AIRPLAY_MEMBER_WRITE_GRACE_STEP
+        await _settle()
+
+
+def _make_playing_group(
+    *writes: Callable[..., Awaitable[None]] | None,
+) -> tuple[AirPlayStreamSession, list[Any]]:
+    """
+    Create a session of a group whose members play, each with its own audio write.
+
+    :param writes: Side effect of each member's audio write; None takes the audio at once.
+    :return: The session and its members, in the order of the writes.
+    """
+    session = _make_session(time.time(), 0)
+    mass: Any = session.mass
+    mass.create_task = lambda coro: asyncio.get_running_loop().create_task(coro)
+    members: list[Any] = []
+    for index, write in enumerate(writes):
+        player: Any
+        if index:
+            player = MagicMock(protocol=StreamingProtocol.RAOP, sync_offset_ms=0)
+            player.stream = _stream_defaults(MagicMock(running=True, connected=True))
+            session.sync_clients.append(player)
+        else:
+            player = session.sync_clients[0]
+        player.protocol_id = f"member{index}"
+        player.renders_audio = True
+        # a speaker of its own, not one of a set
+        player.owner = None
+        player.speakers = []
+        player.stream.session = session
+        player.stream.start_pending = False
+        session._started_members.add(player.protocol_id)
+        session._player_ffmpeg[player.protocol_id] = MagicMock(
+            closed=False, write=AsyncMock(side_effect=write)
+        )
+        members.append(player)
+    return session, members
+
+
+async def _start_feed_round(session: AirPlayStreamSession) -> asyncio.Task[bool]:
+    """Start one round of the feed, and let it hand out its writes."""
+    feeding = asyncio.create_task(session._write_chunk_to_all_players(b"\0" * 4))
+    await _settle()
+    return feeding
+
+
+def _writes_of(session: AirPlayStreamSession, player: Any) -> int:
+    """Return how many audio writes a member was given."""
+    ffmpeg: Any = session._player_ffmpeg[player.protocol_id]
+    return cast("int", ffmpeg.write.await_count)
+
+
+@pytest.mark.asyncio
+async def test_a_member_that_stops_taking_audio_is_taken_out_and_the_others_play_on() -> None:
+    """
+    A playing member that keeps the others waiting leaves the group to re-join it.
+
+    Its binary still runs, so no stderr reader reports the loss: the session hands it over.
+    """
+    session, (first, second, stuck) = _make_playing_group(None, None, _never)
+
+    with (
+        _frozen_loop_clock() as clock,
+        patch.object(session, "_cleanup_after_removal", new_callable=AsyncMock) as cleanup,
+    ):
+        feeding = await _start_feed_round(session)
+        await _move_on(clock, AIRPLAY_MEMBER_WRITE_GRACE - AIRPLAY_MEMBER_WRITE_GRACE_STEP)
+        assert not feeding.done()
+        await _move_on(clock, AIRPLAY_MEMBER_WRITE_GRACE_STEP)
+        assert feeding.done()
+        assert feeding.result()
+        for _ in range(2):
+            assert await session._write_chunk_to_all_players(b"\0" * 4)
+
+    assert session.sync_clients == [first, second]
+    assert [_writes_of(session, player) for player in (first, second, stuck)] == [3, 3, 1]
+    stuck.stream.handle_stream_loss.assert_called_once_with(rejoin=True)
+    first.stream.handle_stream_loss.assert_not_called()
+    second.stream.handle_stream_loss.assert_not_called()
+    cleanup.assert_awaited_once_with(stuck, reason="audio write held up the group")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start", ["not acked", "not sent"])
+async def test_a_member_that_waits_for_its_start_is_not_taken_out(start: str) -> None:
+    """
+    Before it plays a member backs up the feed: the others wait for it as long as it takes.
+
+    That is a START that was sent but did not play yet, or the feed of a seek or a resume that
+    runs before the START that follows it.
+    """
+    taken = asyncio.Event()
+
+    async def backed_up(*_args: Any) -> None:
+        await taken.wait()
+
+    session, (first, second, starting) = _make_playing_group(None, None, backed_up)
+    if start == "not acked":
+        starting.stream.start_pending = True
+    else:
+        session._started_members.discard(starting.protocol_id)
+
+    with (
+        _frozen_loop_clock() as clock,
+        patch.object(session, "_cleanup_after_removal", new_callable=AsyncMock) as cleanup,
+    ):
+        feeding = await _start_feed_round(session)
+        await _move_on(clock, 4 * AIRPLAY_MEMBER_WRITE_GRACE)
+        assert not feeding.done()
+        taken.set()
+        await _settle()
+        assert feeding.done()
+
+    assert session.sync_clients == [first, second, starting]
+    cleanup.assert_not_awaited()
+    starting.stream.handle_stream_loss.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on_time_before", [0.0, AIRPLAY_MEMBER_WRITE_GRACE - 0.5])
+async def test_a_stall_of_the_event_loop_takes_no_member_out(on_time_before: float) -> None:
+    """
+    A stall of the event loop holds up every write alike, so it is not held against a member.
+
+    The loop stalls past the grace while the writes wait; once it runs again the grace has
+    run out on the clock before the writes, which needed the loop, could complete.
+    """
+    taken = asyncio.Event()
+
+    async def tight(*_args: Any) -> None:
+        await taken.wait()
+
+    session, members = _make_playing_group(None, tight, tight)
+
+    with (
+        _frozen_loop_clock() as clock,
+        patch.object(session, "_cleanup_after_removal", new_callable=AsyncMock) as cleanup,
+    ):
+        feeding = await _start_feed_round(session)
+        await _move_on(clock, on_time_before)
+        clock.now += 10 * AIRPLAY_MEMBER_WRITE_GRACE
+        await _settle()
+        taken.set()
+        await _settle()
+        assert feeding.done()
+
+    assert session.sync_clients == members
+    cleanup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_member_alone_keeps_the_long_bound() -> None:
+    """A member with no other member to hold up is waited for as long as before."""
+    taken = asyncio.Event()
+
+    async def slow(*_args: Any) -> None:
+        await taken.wait()
+
+    session, (alone,) = _make_playing_group(slow)
+
+    with (
+        _frozen_loop_clock() as clock,
+        patch.object(session, "_cleanup_after_removal", new_callable=AsyncMock) as cleanup,
+    ):
+        feeding = await _start_feed_round(session)
+        await _move_on(clock, 4 * AIRPLAY_MEMBER_WRITE_GRACE)
+        assert not feeding.done()
+        taken.set()
+        await _settle()
+        assert feeding.result()
+
+    assert session.sync_clients == [alone]
+    cleanup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_member_whose_write_times_out_leaves_the_group_to_re_join_it() -> None:
+    """A member that never takes its audio before it plays leaves its group like a lost one."""
+    session, (first, stuck) = _make_playing_group(None, _never)
+    stuck.stream.start_pending = True
+
+    with (
+        _frozen_loop_clock() as clock,
+        patch.object(session, "_cleanup_after_removal", new_callable=AsyncMock) as cleanup,
+    ):
+        feeding = await _start_feed_round(session)
+        await _move_on(clock, 35.0)
+        assert feeding.result()
+
+    assert session.sync_clients == [first]
+    stuck.stream.handle_stream_loss.assert_called_once_with(rejoin=True)
+    cleanup.assert_awaited_once_with(stuck, reason="audio write timeout")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["write fails", "dies in the grace"])
+async def test_a_member_whose_binary_died_is_left_to_its_own_loss_report(ending: str) -> None:
+    """The stderr reader of a binary that exited reports the loss, so the session does not."""
+    session, (first, second, lost) = _make_playing_group(None, None, _never)
+    if ending == "write fails":
+        ffmpeg: Any = session._player_ffmpeg[lost.protocol_id]
+        ffmpeg.write.side_effect = BrokenPipeError
+
+    with (
+        _frozen_loop_clock() as clock,
+        patch.object(session, "_cleanup_after_removal", new_callable=AsyncMock) as cleanup,
+    ):
+        feeding = await _start_feed_round(session)
+        # the process exited, and its stream stopped running
+        lost.stream.running = False
+        await _move_on(clock, AIRPLAY_MEMBER_WRITE_GRACE)
+        assert feeding.result()
+
+    assert session.sync_clients == [first, second]
+    cleanup.assert_awaited_once()
+    lost.stream.handle_stream_loss.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_park_cancels_a_write_in_flight_without_taking_anyone_out() -> None:
+    """The feed that a park cancels takes its writes along and leaves the members be."""
+    write_cancelled = asyncio.Event()
+
+    async def stuck_write(*_args: Any) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            write_cancelled.set()
+            raise
+
+    session, (first, stuck) = _make_playing_group(None, stuck_write)
+
+    with (
+        _frozen_loop_clock() as clock,
+        patch.object(session, "_cleanup_after_removal", new_callable=AsyncMock) as cleanup,
+    ):
+        feeding = await _start_feed_round(session)
+        await _move_on(clock, AIRPLAY_MEMBER_WRITE_GRACE / 2)
+        feeding.cancel()
+        await _settle()
+        assert feeding.cancelled()
+        assert write_cancelled.is_set()
+        await _move_on(clock, AIRPLAY_MEMBER_WRITE_GRACE)
+
+    assert session.sync_clients == [first, stuck]
+    assert not session._lock.locked()
+    cleanup.assert_not_awaited()
+    stuck.stream.handle_stream_loss.assert_not_called()

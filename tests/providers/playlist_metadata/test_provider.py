@@ -355,6 +355,43 @@ async def test_get_playlist_metadata_skips_builtin_system_playlists(
     assert (result is not None) is is_editable
 
 
+@pytest.mark.parametrize("served", [True, False])
+@pytest.mark.asyncio
+async def test_get_playlist_metadata_drops_unservable_builtin_artwork(
+    tmp_path: Any, served: bool
+) -> None:
+    """A builtin image the server refuses to serve is taken off the playlist."""
+    provider = _make_provider(tmp_path)
+    await provider.handle_async_init()
+    builtin = MagicMock()
+    builtin.domain = "builtin"
+    if served:
+        builtin.resolve_image = AsyncMock(return_value=b"image_data")
+    else:
+        builtin.resolve_image = AsyncMock(side_effect=FileNotFoundError("Invalid image reference"))
+    provider.mass.get_provider = MagicMock(return_value=builtin)  # type: ignore[method-assign]
+
+    # artwork an older version wrote to a directory of its own, kept as a builtin image
+    playlist = _make_playlist("smart_playlist")
+    legacy = MediaItemImage(
+        type=ImageType.THUMB,
+        path="/data/playlist_art/1_1234567890.jpg",
+        provider="builtin",
+        remotely_accessible=False,
+    )
+    playlist.metadata.images = UniqueList([legacy])
+
+    with (
+        patch.object(provider._ai, "cover", AsyncMock(return_value=None)),
+        patch.object(provider, "_generate_and_write", AsyncMock(return_value=None)),
+        patch.object(provider, "_analyze_playlist_genres", AsyncMock(return_value=None)),
+    ):
+        await provider.get_playlist_metadata(playlist)
+
+    # a servable builtin image stays, as it is real artwork
+    assert (legacy in (playlist.metadata.images or [])) is served
+
+
 @pytest.mark.asyncio
 async def test_get_playlist_metadata_cleans_up_old_files(
     tmp_path: Any,

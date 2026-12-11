@@ -456,7 +456,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
             # when manually creating a playlist, it's always in the library
             prov_mapping.in_library = True
         if provider.domain == "builtin":
-            playlist.access = self._new_playlist_access(get_current_user())
+            playlist.access = self.new_playlist_access(get_current_user())
         # add the new playlist to the library
         return await self.add_item_to_library(playlist, False)
 
@@ -684,7 +684,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
         playlist, playlist_generation = await builtin_prov.import_playlist(m3u_data)
         for prov_mapping in playlist.provider_mappings:
             prov_mapping.in_library = True
-        playlist.access = self._new_playlist_access(get_current_user())
+        playlist.access = self.new_playlist_access(get_current_user())
         db_playlist = await self.add_item_to_library(playlist, False)
         effective_match_policy = match_policy or (
             PlaylistMatchPolicy.BEST_EFFORT if library_matching else None
@@ -868,7 +868,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
         if user is not None and not has_scope(user, Scope.LIBRARY_MANAGE):
             playlist = await self.get_library_item(item_id)
             self._check_may_manage(playlist)
-            if not self._is_builtin_playlist(playlist) or not playlist.is_editable:
+            if not self._is_music_assistant_playlist(playlist) or not playlist.is_editable:
                 raise InsufficientPermissions(
                     f"The {Scope.LIBRARY_MANAGE.value} scope is required to change this playlist"
                 )
@@ -906,7 +906,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
         playlist = await self.get_library_item(item_id)
         if not manages_library:
             self._check_visible(playlist)
-        if not self._is_builtin_playlist(playlist):
+        if not self._is_music_assistant_playlist(playlist):
             raise InvalidDataError(
                 f"{playlist.name} follows the sharing of its music source",
                 translation_key="playlist_follows_source",
@@ -990,6 +990,30 @@ class PlaylistController(MediaControllerBase[Playlist]):
         """
         self._check_may_manage(item)
 
+    def check_edit_allowed(self, item: Playlist) -> None:
+        """
+        Raise when the calling user may not change the contents of the given playlist.
+
+        :param item: The library playlist about to be changed.
+        :raises MediaNotFoundError: The caller may not see the playlist.
+        :raises InsufficientPermissions: The caller may see, but not edit the playlist.
+        """
+        # a library manager is never masked, anyone else must be able to see it first
+        if not self._may_manage(item):
+            self._check_visible(item)
+        self._check_may_edit_items(item)
+
+    def new_playlist_access(self, user: User | None) -> PlaylistAccess | None:
+        """
+        Return the access record for a Music Assistant playlist the given user creates.
+
+        :param user: The creating user, None for an internal caller.
+        :return: A record that makes the user the owner, None for a playlist of the whole home.
+        """
+        if user is None or user.username == HOMEASSISTANT_SYSTEM_USER:
+            return None
+        return PlaylistAccess(owner=user.user_id)
+
     def visible_to_caller(self, playlist: Playlist) -> bool:
         """
         Return whether the calling user may see the given playlist.
@@ -1027,7 +1051,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
         # source, or its rights, since the task was queued
         user = await self._task_user(user_id)
         set_current_user(user)
-        destination_access = self._new_playlist_access(user)
+        destination_access = self.new_playlist_access(user)
         source_playlist = await self._get_visible_library_item(source_playlist_id)
         if source_playlist.is_dynamic:
             raise InvalidDataError("Dynamic playlists can not be migrated")
@@ -1388,6 +1412,9 @@ class PlaylistController(MediaControllerBase[Playlist]):
                     provider_instance_ids=allowed_provider_instances,
                     trust_track_mappings=trust_source_mappings,
                     provider_failures=provider_failures,
+                    # the library row of the track may come from another (or a disabled)
+                    # local source, so a local copy elsewhere is only found by searching
+                    search_non_streaming_without_mapping=True,
                     # a local copy always plays first in this mode, so a streaming copy
                     # is not worth the extra searches
                     skip_streaming_after_local_match=(
@@ -1708,7 +1735,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 # only a Music Assistant playlist carries a record of its own; a playlist of a
                 # music service follows the access of that service
                 "access": serialize_to_json(item.access)
-                if item.access and self._is_builtin_playlist(item)
+                if item.access and self._is_music_assistant_playlist(item)
                 else None,
             },
         )
@@ -1796,14 +1823,14 @@ class PlaylistController(MediaControllerBase[Playlist]):
             library_item = await self._get_visible_library_item(item_id)
             provider_instance_id_or_domain, item_id = self._select_provider_id(library_item)
             return item_id, provider_instance_id_or_domain, library_item
-        if self._is_builtin_provider(provider_instance_id_or_domain) and (
-            builtin_item := await self.get_library_item_by_prov_id(
+        if self._is_music_assistant_provider(provider_instance_id_or_domain) and (
+            composed_item := await self.get_library_item_by_prov_id(
                 item_id, provider_instance_id_or_domain
             )
         ):
             # the access record of a Music Assistant playlist lives on its library row
-            self._check_visible(builtin_item)
-            return item_id, provider_instance_id_or_domain, builtin_item
+            self._check_visible(composed_item)
+            return item_id, provider_instance_id_or_domain, composed_item
         return item_id, provider_instance_id_or_domain, None
 
     def _playlist_provider(
@@ -2448,10 +2475,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
     async def _get_editable_library_item(self, item_id: int | str) -> Playlist:
         """Return the library playlist, if the caller may change its items."""
         playlist = await self.get_library_item(item_id)
-        # a library manager is never masked, anyone else must be able to see it first
-        if not self._may_manage(playlist):
-            self._check_visible(playlist)
-        self._check_may_edit_items(playlist)
+        self.check_edit_allowed(playlist)
         return playlist
 
     def _check_visible(self, playlist: Playlist) -> None:
@@ -2507,12 +2531,6 @@ class PlaylistController(MediaControllerBase[Playlist]):
             raise InsufficientPermissions("The user that queued this change may no longer do so")
         return user
 
-    def _new_playlist_access(self, user: User | None) -> PlaylistAccess | None:
-        """Return the access record for a playlist the given user creates, None for the whole home."""
-        if user is None or user.username == HOMEASSISTANT_SYSTEM_USER:
-            return None
-        return PlaylistAccess(owner=user.user_id)
-
     async def _validate_access_user(
         self, user_id: str, on_record: bool, owner: bool = False
     ) -> None:
@@ -2553,14 +2571,18 @@ class PlaylistController(MediaControllerBase[Playlist]):
         self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, playlist.uri, playlist)
         return playlist
 
-    def _is_builtin_provider(self, provider_instance_id_or_domain: str) -> bool:
-        """Return whether the given provider instance id or domain is the builtin provider."""
+    def _is_music_assistant_provider(self, provider_instance_id_or_domain: str) -> bool:
+        """Return whether the given provider is the builtin provider or a plugin provider."""
         if provider_instance_id_or_domain == "builtin":
             return True
-        provider = self.mass.get_provider(provider_instance_id_or_domain)
-        return provider is not None and provider.domain == "builtin"
+        provider = self.mass.get_provider(provider_instance_id_or_domain, return_unavailable=True)
+        return provider is not None and (
+            provider.domain == "builtin" or provider.type == ProviderType.PLUGIN
+        )
 
-    @staticmethod
-    def _is_builtin_playlist(playlist: Playlist) -> bool:
-        """Return whether the playlist is one Music Assistant keeps itself."""
-        return any(x.provider_domain == "builtin" for x in playlist.provider_mappings)
+    def _is_music_assistant_playlist(self, playlist: Playlist) -> bool:
+        """Return whether the playlist is one Music Assistant composes itself."""
+        return any(
+            x.provider_domain == "builtin" or self._is_music_assistant_provider(x.provider_instance)
+            for x in playlist.provider_mappings
+        )

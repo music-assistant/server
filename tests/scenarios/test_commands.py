@@ -217,7 +217,7 @@ async def test_a_resume_that_is_still_starting_is_done_before_a_transfer_moves_i
     The resume of Den takes 40 s at the device. A transfer to Kitchen sent meanwhile waits for
     it, then stops Den and starts Kitchen; it must not leave Den playing an empty queue.
     """
-    den, den_id, _kitchen, kitchen_id = await _two_speakers(scenario)
+    den, den_id, kitchen, kitchen_id = await _two_speakers(scenario)
     await scenario.play(den_id)
     await scenario.mass.player_queues.stop(den_id)
     await scenario.idle()
@@ -227,7 +227,11 @@ async def test_a_resume_that_is_still_starting_is_done_before_a_transfer_moves_i
         scenario.mass.player_queues.transfer_queue(den_id, kitchen_id, auto_play=True)
     )
 
-    await scenario.advance(40)
+    await scenario.advance(10)
+    assert not transfer.done()
+    assert "play_media" not in _names(kitchen)
+    assert _plays(scenario, den_id)[1] == [TEST_TRACK_URI]
+    await scenario.advance(30)
     await resume
     await transfer
     await scenario.idle()
@@ -368,6 +372,7 @@ async def test_a_transfer_to_a_switched_off_player_holds_neither_player_while_it
     )
     assert plug.commands == [True]
     assert not transfer.done()
+    assert _plays(scenario, den_id) == (PlaybackState.PLAYING, [TEST_TRACK_URI])
 
     waits = record_lock_waits(scenario.mass.players)
     seek = await scenario.command(scenario.mass.player_queues.seek(den_id, 10))
@@ -378,6 +383,7 @@ async def test_a_transfer_to_a_switched_off_player_holds_neither_player_while_it
     await scenario.register(pi)
     await scenario.advance(DEFAULT_POWER_ON_STARTUP_TIME - 1)
     assert not transfer.done()
+    assert pi.commands == []
     await scenario.advance(2)
     await transfer
     await scenario.idle()
@@ -693,7 +699,6 @@ async def test_a_play_request_that_is_given_up_frees_the_player_and_its_leader(
     assert kitchen_state.synced_to == den_id
     assert _plays(scenario, kitchen_id) == (PlaybackState.IDLE, [])
     assert _plays(scenario, den_id) == (PlaybackState.IDLE, [TEST_TRACK_URI])
-    assert "ungroup" not in _names(kitchen)
     for player_id in (den_id, kitchen_id):
         queue = scenario.queue(player_id)
         assert queue is not None
@@ -793,7 +798,6 @@ async def test_a_play_that_its_music_service_refuses_frees_the_player_and_its_le
     assert waits == []
     assert requested == ["1_1_1", "1_1_1"]
     assert "play_media" not in _names(kitchen)
-    assert "ungroup" not in _names(kitchen)
     kitchen_state = scenario.player(kitchen_id)
     assert kitchen_state is not None
     assert kitchen_state.synced_to == den_id

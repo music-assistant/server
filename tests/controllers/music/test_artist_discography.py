@@ -160,11 +160,11 @@ def _harness(
     # loaded, yet nothing on it may be called: a listing costs the archive no lookups
     coverartarchive = Mock(spec=[])
     providers = {
-        "musicbrainz": musicbrainz if musicbrainz_loaded else None,
         "coverartarchive": coverartarchive if coverartarchive_loaded else None,
     }
     mass = Mock()
     mass.get_provider = Mock(side_effect=lambda domain, **_kwargs: providers.get(domain))
+    mass.metadata.musicbrainz = musicbrainz if musicbrainz_loaded else None
     mass.metadata.link_item_to_musicbrainz = AsyncMock()
     ctrl = ArtistsController.__new__(ArtistsController)
     ctrl.logger = logging.getLogger("test.artists.discography")
@@ -562,14 +562,10 @@ async def test_discography_keeps_musicbrainz_reference_if_provider_unloads_durin
     ) as harness:
         musicbrainz = harness.musicbrainz
 
-        def _get_provider(domain: str, **_kwargs: Any) -> Any:
-            return musicbrainz if domain == "musicbrainz" else None
-
         async def _browse_and_unload(_artist_mbid: str) -> list[MusicBrainzReleaseGroup]:
-            harness.mass.get_provider.side_effect = lambda _domain, **_kwargs: None
+            harness.mass.metadata.musicbrainz = None
             return [_release_group(RG_IN_RAINBOWS, "In Rainbows")]
 
-        harness.mass.get_provider.side_effect = _get_provider
         musicbrainz.browse_release_groups_by_artist.side_effect = _browse_and_unload
 
         albums = await harness.ctrl.discography(LIBRARY_ARTIST_ID, "library")

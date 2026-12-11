@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, Any, Concatenate, NotRequired, TypedDict, over
 
 from music_assistant_models.enums import PlaybackState, PlayerType
 from music_assistant_models.errors import (
-    InsufficientPermissions,
     MusicAssistantError,
     PlayerCommandFailed,
     PlayerUnavailableError,
@@ -27,10 +26,7 @@ from music_assistant.controllers.players.constants import (
     PlayerLockPurpose,
     SwitchedOffAction,
 )
-from music_assistant.controllers.webserver.helpers.auth_middleware import (
-    get_current_user,
-    has_player_access,
-)
+from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 
 if TYPE_CHECKING:
     import logging
@@ -154,9 +150,7 @@ def handle_player_command[PlayerControllerT: "_PlayerControllerBase", **P, R](  
                 args = (player.player_id, *args[1:])  # type: ignore[assignment]
 
             current_user = get_current_user()
-            if current_user and not has_player_access(current_user, player.player_id, player):
-                msg = f"{current_user.username} does not have access to player {player.name}"
-                raise InsufficientPermissions(msg)
+            self.check_player_access(player.player_id)
             if to_playback_owner and (owner := self.get_playback_owner(player)) is not player:
                 self.check_player_access(owner.player_id)
 

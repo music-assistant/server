@@ -19,6 +19,7 @@ on:
       - "pyproject.toml"
     branches:
       - stable
+      - rc
       - dev
 
 permissions:
@@ -85,7 +86,7 @@ jobs:
       - name: Detect dependency changes
         id: deps_check
         run: |
-          # Get base branch (dev or stable)
+          # Get base branch (dev, rc or stable)
           BASE_BRANCH="${{ github.base_ref }}"
 
           # Check for changes in requirements_all.txt

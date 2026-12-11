@@ -200,7 +200,7 @@ def _make_provider(
     output.resync_live_source = AsyncMock(return_value=None)
     output.resolve_output_protocol.return_value = output
     # no live source session yet: every stream request starts a fresh selection
-    mass.players.get_audio_source_session.return_value = None
+    mass.players.audio_sources.get.return_value = None
     provider = object.__new__(SpotifyConnectProvider)
     provider.mass = mass
     provider.logger = MagicMock()
@@ -232,7 +232,7 @@ def _make_provider(
 def _source_session(mass: MagicMock, owner_player_id: str, playback_session_id: str) -> None:
     """Give the given player a live source session with the given playback session id."""
     session = MagicMock(playback_session_id=playback_session_id)
-    mass.players.get_audio_source_session.side_effect = lambda player_id: (
+    mass.players.audio_sources.get.side_effect = lambda player_id: (
         session if player_id == owner_player_id else None
     )
 
@@ -479,7 +479,7 @@ async def test_metadata_event_updates_stream_metadata_and_pushes() -> None:
     assert daemon.stream_metadata.elapsed_time == 5
     assert daemon.last_context_uri == "spotify:playlist:ctx"
     assert daemon.last_track_uri == "spotify:track:tr"
-    mass.players.update_source_metadata.assert_called_once_with(
+    mass.players.audio_sources.update_metadata.assert_called_once_with(
         "queue1", _PLAYER_ID, _INSTANCE_ID, daemon.stream_metadata
     )
 
@@ -934,7 +934,7 @@ async def test_options_changed_pushes_options_to_the_claiming_player() -> None:
         ),
     )
 
-    mass.players.update_source_options.assert_called_once_with(
+    mass.players.audio_sources.update_options.assert_called_once_with(
         "queue1",
         _PLAYER_ID,
         _INSTANCE_ID,
@@ -942,7 +942,7 @@ async def test_options_changed_pushes_options_to_the_claiming_player() -> None:
         repeat_mode=RepeatMode.ALL,
     )
     # an options report is no reason to re-push the (unchanged) stream metadata
-    mass.players.update_source_metadata.assert_not_called()
+    mass.players.audio_sources.update_metadata.assert_not_called()
 
 
 async def test_options_changed_without_claiming_queue_pushes_nothing() -> None:
@@ -958,7 +958,7 @@ async def test_options_changed_without_claiming_queue_pushes_nothing() -> None:
         ),
     )
 
-    mass.players.update_source_options.assert_not_called()
+    mass.players.audio_sources.update_options.assert_not_called()
     # the options are cached for the push that follows once a queue claims the source
     assert daemon.last_playback_options == BackendPlaybackOptions(
         shuffle=True, repeat=RepeatMode.ALL
@@ -978,11 +978,11 @@ async def test_options_cached_before_claim_are_pushed_on_claim() -> None:
             options=BackendPlaybackOptions(shuffle=True, repeat=RepeatMode.ALL),
         ),
     )
-    mass.players.update_source_options.assert_not_called()
+    mass.players.audio_sources.update_options.assert_not_called()
 
     await provider.on_source_selected(_PLAYER_ID, "proto1", "queue1", "sess1")
 
-    mass.players.update_source_options.assert_called_once_with(
+    mass.players.audio_sources.update_options.assert_called_once_with(
         "queue1",
         _PLAYER_ID,
         _INSTANCE_ID,
@@ -1079,8 +1079,8 @@ async def test_queue_changed_event_is_ignored_for_now() -> None:
         ),
     )
 
-    mass.players.update_source_metadata.assert_not_called()
-    mass.players.update_source_options.assert_not_called()
+    mass.players.audio_sources.update_metadata.assert_not_called()
+    mass.players.audio_sources.update_options.assert_not_called()
     # the context memo still applies: it piggybacks on every event type
     assert daemon.last_context_uri == "spotify:playlist:ctx"
 

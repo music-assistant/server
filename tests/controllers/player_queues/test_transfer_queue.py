@@ -27,6 +27,9 @@ from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from tests.common import bare_player_controller, virtual_loop_clock
 
+from .test_queue_snapshot import QUEUE_ID, _track
+from .test_queue_snapshot import _controller as _content_controller
+
 
 class _DummyACM:
     """Minimal async context manager stand-in for wait_for_player_update."""
@@ -57,15 +60,14 @@ def _fake_controller(source_id: str, target_player: MagicMock) -> MagicMock:
     fake._resolve_queue_id = lambda queue_id: queue_id
     fake.get = MagicMock(side_effect=lambda qid: source_queue if qid == source_id else target_queue)
     fake.stop = AsyncMock()
-    fake.load = AsyncMock()
     fake.resume = AsyncMock()
     fake.clear = MagicMock()
     fake.update_items = MagicMock()
-    fake._notify_audio_source_transferred = AsyncMock()
     fake.mass.players.get_player = MagicMock(return_value=target_player)
     fake.mass.players.cmd_ungroup = AsyncMock()
     fake.mass.players.wait_for_player_update = MagicMock(return_value=_DummyACM())
     fake.mass.streams.is_smart_fades_active = MagicMock(return_value=False)
+    _bind_transfer_steps(fake)
     return fake
 
 
@@ -110,7 +112,7 @@ async def test_transfer_queue_refuses_non_audio_target() -> None:
 
     fake.stop.assert_not_awaited()
     fake._clear.assert_not_called()
-    fake.load.assert_not_awaited()
+    fake.update_items.assert_not_called()
     fake.mass.players.cmd_ungroup.assert_not_awaited()
 
 
@@ -193,11 +195,9 @@ def _shuffle_controller(
         ),
     }
     fake.stop = AsyncMock()
-    fake.load = AsyncMock()
     fake.resume = AsyncMock()
     fake._clear = MagicMock()
     fake.update_items = MagicMock()
-    fake._notify_audio_source_transferred = AsyncMock()
     fake.is_smart_shuffle_active = MagicMock(side_effect=lambda queue: queue.is_dynamic)
     # bind the real toggle resolver (with stubbed globals) so the handover under test
     # exercises actual logic
@@ -215,6 +215,7 @@ def _shuffle_controller(
     target_player.offline_by_power_control = False
     fake.mass.players.get_player = MagicMock(return_value=target_player)
     fake.mass.streams.is_smart_fades_active = MagicMock(return_value=False)
+    _bind_transfer_steps(fake)
     return fake
 
 
@@ -388,7 +389,6 @@ async def test_transfer_queue_resumes_a_replacement_for_a_missing_item_from_the_
     """
     fake = _shuffle_controller(source_shuffle_enabled=False)
     for name in (
-        "load",
         "update_items",
         "_resync_position",
         "index_by_id",
@@ -593,21 +593,24 @@ async def test_a_play_action_on_the_target_waits_for_the_whole_transfer() -> Non
     """
     A play action on the target does not run in the middle of a transfer onto it.
 
-    Without the lock, a play on the target while the transfer loads it would be replaced by
-    the transfer's own start.
+    Without the lock, a play on the target while the transfer stops the source would be
+    replaced by the transfer's own start.
     """
     fake = _shuffle_controller(source_shuffle_enabled=False)
     _with_real_locks(fake)
+    source_queue = fake.get("src")
+    source_queue.state = PlaybackState.PLAYING
+    source_queue.elapsed_time_last_updated = time.time()
     order: list[str] = []
-    loading = asyncio.Event()
+    stopping = asyncio.Event()
     release = asyncio.Event()
 
-    async def _load(*_args: object, **_kwargs: object) -> None:
-        loading.set()
+    async def _stop(_queue_id: str) -> None:
+        stopping.set()
         await release.wait()
         order.append("transfer")
 
-    fake.load = AsyncMock(side_effect=_load)
+    fake.stop = AsyncMock(side_effect=_stop)
 
     async def _play() -> None:
         order.append("play")
@@ -617,7 +620,7 @@ async def test_a_play_action_on_the_target_waits_for_the_whole_transfer() -> Non
             cast("PlayerQueuesController", fake), "src", "tgt", auto_play=False
         )
     )
-    await loading.wait()
+    await stopping.wait()
     play = asyncio.create_task(_play_action(cast("PlayerQueuesController", fake), "tgt", _play))
     for _ in range(5):
         await asyncio.sleep(0)
@@ -732,7 +735,7 @@ async def test_transfer_queue_reports_a_source_that_went_away_while_it_waited() 
 
     with pytest.raises(PlayerUnavailableError):
         await transfer
-    fake.load.assert_not_awaited()
+    fake.update_items.assert_not_called()
 
 
 async def test_transfer_queue_onto_the_same_player_keeps_a_play_action_waiting() -> None:
@@ -741,11 +744,11 @@ async def test_transfer_queue_onto_the_same_player_keeps_a_play_action_waiting()
     fake, _item = _playing_transfer(PlaybackState.IDLE, track)
     _with_real_locks(fake)
     order: list[str] = []
-    loading = asyncio.Event()
+    stopping = asyncio.Event()
     release = asyncio.Event()
 
-    async def _load(*_args: object, **_kwargs: object) -> None:
-        loading.set()
+    async def _stop(_queue_id: str) -> None:
+        stopping.set()
         await release.wait()
 
     async def _start(*_args: object) -> None:
@@ -754,14 +757,14 @@ async def test_transfer_queue_onto_the_same_player_keeps_a_play_action_waiting()
     async def _play() -> None:
         order.append("play")
 
-    fake.load = AsyncMock(side_effect=_load)
+    fake.stop = AsyncMock(side_effect=_stop)
     fake.play_index = AsyncMock(side_effect=_start)
     transfer = asyncio.create_task(
         PlayerQueuesController.transfer_queue(
             cast("PlayerQueuesController", fake), "src", "src", auto_play=True
         )
     )
-    await loading.wait()
+    await stopping.wait()
     play = asyncio.create_task(_play_action(cast("PlayerQueuesController", fake), "src", _play))
     for _ in range(5):
         await asyncio.sleep(0)
@@ -807,7 +810,7 @@ async def test_a_transfer_that_can_not_get_a_player_fails_as_busy_and_changes_no
     assert {qid: fake.get(qid).to_dict() for qid in ("src", "tgt")} == queues_before
     fake.stop.assert_not_awaited()
     fake._clear.assert_not_called()
-    fake.load.assert_not_awaited()
+    fake.update_items.assert_not_called()
     fake.play_index.assert_not_awaited()
     fake.mass.players.cmd_ungroup.assert_not_called()
 
@@ -852,7 +855,7 @@ async def test_a_transfer_powers_a_switched_off_target_on_before_it_takes_the_lo
             )
         fake.stop.assert_not_awaited()
         fake._clear.assert_not_called()
-        fake.load.assert_not_awaited()
+        fake.update_items.assert_not_called()
     assert locked_at_power_on == [False]
 
 
@@ -869,7 +872,7 @@ async def test_a_transfer_that_does_not_play_leaves_a_switched_off_target_off() 
     )
 
     fake.mass.players._power_on_switched_off_player.assert_not_awaited()
-    fake.load.assert_awaited_once()
+    fake.update_items.assert_called_once()
 
 
 @pytest.mark.parametrize("wait", ["starts up", "fails"])
@@ -934,7 +937,7 @@ async def test_a_transfer_starts_a_target_a_group_took_once_it_let_go_of_the_pla
     A target that a group took while the transfer held it is started once the transfer let go
     of both players, as a play action that takes the group's lock first.
 
-    :param taken: Whether a group takes the target while the transfer loads it.
+    :param taken: Whether a group takes the target while the transfer hands it the items.
     """
     track = Track(item_id="t1", provider="library", name="T1", provider_mappings=set())
     fake, item = _playing_transfer(PlaybackState.IDLE, track)
@@ -944,7 +947,7 @@ async def test_a_transfer_starts_a_target_a_group_took_once_it_let_go_of_the_pla
     fake.mass.players.holds_playback_owner_lock = players.holds_playback_owner_lock
     locked_at_start: list[bool] = []
 
-    async def _load(*_args: object, **_kwargs: object) -> None:
+    def _update_items(*_args: object) -> None:
         if taken:
             owners["tgt"] = "group"
 
@@ -953,13 +956,24 @@ async def test_a_transfer_starts_a_target_a_group_took_once_it_let_go_of_the_pla
             any(lock.locked() for lock in players._player_command_locks.values())
         )
 
-    fake.load = AsyncMock(side_effect=_load)
+    fake.update_items = MagicMock(side_effect=_update_items)
     fake.play_index = AsyncMock(side_effect=_start)
 
     await PlayerQueuesController.transfer_queue(cast("PlayerQueuesController", fake), "src", "tgt")
 
     fake.play_index.assert_awaited_once_with("tgt", item.queue_item_id, 20)
     assert locked_at_start == [not taken]
+
+
+def _bind_transfer_steps(fake: MagicMock) -> None:
+    """Let the controller stand-in run the real private steps of a transfer."""
+    for name in (
+        "_prepare_transfer_target",
+        "_hand_over_queue",
+        "_position_to_keep",
+        "_put_content_state",
+    ):
+        setattr(fake, name, getattr(PlayerQueuesController, name).__get__(fake))
 
 
 def _with_real_locks(fake: MagicMock) -> PlayerController:
@@ -976,3 +990,97 @@ async def _play_action(
 ) -> None:
     """Run the body as a play action on the queue, under its playback lock."""
     await body()
+
+
+def _content_transfer() -> tuple[PlayerQueuesController, list[QueueItem]]:
+    """
+    Build a real controller whose source queue holds full content, next to a target with its own.
+
+    The source is the dynamic, shuffled queue of the snapshot tests, with a play-next pick; the
+    target holds an item, a position, seeds, a credited album and an owner of its own.
+    """
+    ctrl = _content_controller()
+    source_data = ctrl._queue_data[QUEUE_ID]
+    source_items = list(source_data.items)
+    source_data.play_next_item_ids = {source_items[2].queue_item_id}
+    target_item = QueueItem.from_media_item("tgt", _track("own"))
+    target_queue = PlayerQueue(
+        queue_id="tgt", active=True, display_name="Tgt", available=True, items=1
+    )
+    target_queue.current_index = 0
+    target_queue.current_item = target_item
+    target_queue.resume_pos = 7
+    ctrl._queue_data["tgt"] = PlayerQueueData(
+        queue=target_queue,
+        items=[target_item],
+        enqueued_media_items=[_track("own")],
+        credited_albums={"test://album/own"},
+        userid="user-2",
+        fade_ordered_until=target_item.queue_item_id,
+        play_next_item_ids={target_item.queue_item_id},
+    )
+    target_player = MagicMock()
+    target_player.type = PlayerType.PLAYER
+    target_player.synced_to = None
+    target_player.active_group = None
+    target_player.offline_by_power_control = False
+    ctrl.mass.players.get_player.return_value = target_player
+    ctrl.mass.streams.is_smart_fades_active.return_value = False
+    return ctrl, source_items
+
+
+async def test_transfer_queue_moves_the_whole_content_and_empties_the_source() -> None:
+    """Items, position, shuffle, sources, seeds, credits, owner and picks replace the target's."""
+    ctrl, source_items = _content_transfer()
+    source_ids = [item.queue_item_id for item in source_items]
+
+    await ctrl.transfer_queue(QUEUE_ID, "tgt", auto_play=False)
+
+    target_data = ctrl._queue_data["tgt"]
+    target_queue = target_data.queue
+    # the items move, they are not copied
+    assert [id(item) for item in target_data.items] == [id(item) for item in source_items]
+    assert {item.queue_id for item in target_data.items} == {"tgt"}
+    assert target_queue.items == 3
+    assert target_queue.current_index == 1
+    assert target_queue.current_item is source_items[1]
+    assert target_queue.resume_pos == 42
+    assert target_queue.elapsed_time == 42
+    assert target_queue.ended is False
+    assert target_queue.shuffle_enabled is True
+    assert target_queue.is_dynamic is True
+    assert target_queue.smart_shuffle_active is True
+    assert [source.uri for source in target_queue.sources] == ["test://playlist/radio"]
+    assert [item.uri for item in target_data.source_items] == ["test://playlist/radio"]
+    assert [item.uri for item in target_data.enqueued_media_items] == ["test://playlist/radio"]
+    assert target_data.credited_albums == {"test://album/1"}
+    assert target_data.userid == "user-1"
+    assert target_data.fade_ordered_until == source_ids[2]
+    assert target_data.play_next_item_ids == {source_ids[2]}
+
+    source_data = ctrl._queue_data[QUEUE_ID]
+    source_queue = source_data.queue
+    assert source_data.items == []
+    assert source_queue.items == 0
+    assert source_queue.current_index is None
+    assert source_queue.current_item is None
+    assert source_queue.sources == []
+    assert source_data.source_items == []
+    assert source_queue.is_dynamic is False
+    assert source_queue.shuffle_enabled is False
+    assert source_data.play_next_item_ids == set()
+
+
+async def test_transfer_queue_moves_a_queue_that_played_to_its_end() -> None:
+    """A queue that had played to its end arrives finished, on its last item, without a position."""
+    ctrl, source_items = _content_transfer()
+    ctrl.mark_ended(QUEUE_ID)
+
+    await ctrl.transfer_queue(QUEUE_ID, "tgt", auto_play=False)
+
+    target_queue = ctrl._queue_data["tgt"].queue
+    assert target_queue.ended is True
+    assert target_queue.current_index == 2
+    assert target_queue.current_item is source_items[2]
+    assert target_queue.resume_pos == 0
+    assert target_queue.elapsed_time == 0

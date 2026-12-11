@@ -853,15 +853,12 @@ class LocalFileSystemProvider(MusicProvider):
                     for item, prev_checksum in items_to_process:
                         await tm.create_task_with_limit(_process(item, prev_checksum))
                 # an album without album artist tags follows the files it has now: its other
-                # files are read again as changed (a first sync has none to read again)
-                if (
-                    self.media_content_type == "music"
-                    and prev_filenames
-                    and not self._reread_all_files
-                    and (
-                        files_to_read_again := await self._album_tracks.files_to_read_again(
-                            set() if scan_errors.incomplete else prev_filenames - cur_filenames
-                        )
+                # files are read again as changed (a first sync, and one that read all files,
+                # only read again the files of an album whose release changed)
+                if self.media_content_type == "music" and (
+                    files_to_read_again := await self._album_tracks.files_to_read_again(
+                        set() if scan_errors.incomplete else prev_filenames - cur_filenames,
+                        releases_only=not prev_filenames or self._reread_all_files,
                     )
                 ):
                     await self._drop_stale_album_artist_caches()
@@ -869,6 +866,8 @@ class LocalFileSystemProvider(MusicProvider):
                     async with TaskManager(self.mass, concurrency) as tm:
                         for item in files_to_read_again:
                             await tm.create_task_with_limit(_process(item, item.checksum))
+                if self.media_content_type == "music":
+                    await self._album_tracks.store_albums_to_ask()
             await self._refresh_changed_artists()
         finally:
             self._album_tracks.end_sync()
@@ -1911,45 +1910,41 @@ class LocalFileSystemProvider(MusicProvider):
 
     async def _resolve_artist_representative_track(self, artist: Artist) -> str | None:
         """
-        Return one of this artist's own track paths, to register a metadata-file baseline.
+        Return the path of one available file of this artist, to register its metadata files.
 
-        Needed for a manual "Refresh item", which doesn't go through `_parse_track`/
-        `_parse_album` and would otherwise leave a freshly read artist.nfo/image
-        unregistered. Falls back to an album-only artist's own albums (e.g. credited only
-        as ALBUMARTIST, never as a track artist) - a bounded, first-success lookup; not
-        optimized further since this only runs for a one-off manual refresh.
+        Prefers a track the artist is credited on, else a track of an album of this provider the
+        artist is the album artist of. None when this provider has no such file.
 
-        :param artist: The library artist whose own tracks are searched.
+        :param artist: The library artist to find a file for.
         """
-        for track in await self.mass.music.artists.get_library_artist_tracks(
-            artist.item_id, provider_filter=self.instance_id
-        ):
-            if path := self._track_representative_path(track):
-                return path
-        for album in await self.mass.music.artists.get_library_artist_albums(
-            artist.item_id, provider_filter=self.instance_id
-        ):
-            for track in await self.mass.music.albums.get_library_album_tracks(
-                album.item_id, provider_filter=[self.instance_id]
-            ):
-                if path := self._track_representative_path(track):
-                    return path
-        return None
-
-    def _track_representative_path(self, track: Track) -> str | None:
-        """Return this instance's own resolvable path (or CUE sheet path) for one track."""
-        for prov_mapping in track.provider_mappings:
-            if prov_mapping.provider_instance != self.instance_id or not prov_mapping.available:
-                # an unavailable mapping is a stale library row, not a resolvable path: using
-                # it anyway could point the caller's next `_scandir`/`exists` at an already
-                # removed folder instead of trying another candidate track
-                continue
-            # a CUE-derived track's mapping is a synthetic "<cue path>::<track>" id, not
-            # itself a resolvable path; its CUE sheet is, and reprocessing that sheet
-            # already refreshes every track (and this artist) it describes
-            if parsed := parse_cue_track_id(prov_mapping.item_id):
-                return parsed[0]
-            return prov_mapping.item_id
+        assert self.mass.music.database
+        own_tracks = f"SELECT track_id FROM {DB_TABLE_TRACK_ARTISTS} WHERE artist_id = :artist_id"
+        own_albums = (
+            f"SELECT album_id FROM {DB_TABLE_ALBUM_ARTISTS} WHERE artist_id = :artist_id "
+            f"AND album_id IN (SELECT item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+            "WHERE media_type = 'album' AND provider_instance = :instance_id AND in_library = 1)"
+        )
+        album_tracks = (
+            f"SELECT track_id FROM {DB_TABLE_ALBUM_TRACKS} WHERE album_id IN ({own_albums})"
+        )
+        for track_ids in (own_tracks, album_tracks):
+            # an unavailable mapping is a stale library row, not a resolvable path: using it
+            # could point the caller's next `_scandir`/`exists` at an already removed folder
+            query = (
+                f"SELECT provider_item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+                "WHERE media_type = 'track' AND provider_instance = :instance_id "
+                f"AND in_library = 1 AND available = 1 AND item_id IN ({track_ids})"
+            )
+            rows = await self.mass.music.database.get_rows_from_query(
+                query, {"instance_id": self.instance_id, "artist_id": int(artist.item_id)}, limit=1
+            )
+            if rows:
+                # a CUE-derived track's mapping is a synthetic "<cue path>::<track>" id, not
+                # itself a resolvable path; its CUE sheet is, and reprocessing that sheet
+                # already refreshes every track (and this artist) it describes
+                item_id = str(rows[0]["provider_item_id"])
+                parsed = parse_cue_track_id(item_id)
+                return parsed[0] if parsed else item_id
         return None
 
     async def _find_artist_by_folder_name(self, folder_name: str) -> Artist | None:
@@ -3428,11 +3423,12 @@ class LocalFileSystemProvider(MusicProvider):
         """Parse full track details from file tags (implementation, see :meth:`_parse_track`)."""
         # ruff: noqa: PLR0915
         fields = await self._album_tracks.track_fields(file_item, tags)
-        if not tags.album and (
-            release := await self._album_tracks.folder_release(file_item.relative_parent_path)
-        ):
-            # parsed as if the file carried the release in its tags
-            tags, fields = release.fill(file_item.filename, tags, fields)
+        album_file = None if tags.album else await self._album_tracks.album_file(file_item)
+        has_album_artist_tag = bool(tags.album_artists)
+        # parsed as if the file carried the release of its album in its tags
+        tags, fields = await self._album_tracks.fill_from_release(
+            file_item, tags, fields, album_file[1].album if album_file else None
+        )
         name, version = parse_title_and_version(fields.title or tags.title, tags.version)
         track = Track(
             item_id=file_item.relative_path,
@@ -3474,16 +3470,18 @@ class LocalFileSystemProvider(MusicProvider):
             track.external_ids.add((ExternalID.ACOUSTID, acoustid))
 
         # album, of the file itself or else that of another file of its folder
-        album = track.album = (
-            await self._parse_album(
+        album: Album | None = None
+        if tags.album:
+            album = await self._parse_album(
                 track_path=file_item.relative_path,
                 track_tags=tags,
                 track_created_at=file_item.created_at,
                 track_fields=fields,
+                album_artists_from_release=not has_album_artist_tag,
             )
-            if tags.album
-            else await self._album_from_folder(file_item)
-        )
+        elif album_file:
+            album = await self._album_from_folder(*album_file)
+        track.album = album
 
         # track artist(s)
         track_artists = fields.artists
@@ -4170,6 +4168,7 @@ class LocalFileSystemProvider(MusicProvider):
         track_created_at: int | None = None,
         representative_track: str | None = None,
         track_fields: TrackFields | None = None,
+        album_artists_from_release: bool = False,
     ) -> Album:
         """
         Parse Album metadata from Track tags.
@@ -4184,6 +4183,8 @@ class LocalFileSystemProvider(MusicProvider):
             NFO or images change). Defaults to `track_path`.
         :param track_fields: The title, artists, disc and track of the track, when more than its
             tags hold them.
+        :param album_artists_from_release: Whether any album artists of the tags are those of
+            the MusicBrainz release of the album, as the file itself has none.
         """
         assert track_tags.album
         representative_track = representative_track or track_path
@@ -4238,7 +4239,15 @@ class LocalFileSystemProvider(MusicProvider):
         # resolved (e.g. no matching album.nfo), so the artist can still be found independently
         artist_lookup_dir = album_dir or track_dir
         album_artists: UniqueList[Artist | ItemMapping] = UniqueList()
-        if track_tags.album_artists:
+        album_nfo: tuple[FileSystemItem, dict[str, Any]] | None = None
+        nfo_artist_name: str | None = None
+        # what the album.nfo says beats the album artists of a MusicBrainz release
+        if album_dir and (album_artists_from_release or not track_tags.album_artists):
+            album_nfo = await self._album_nfo_for(
+                album_dir, nfo_item, nfo_root, rejected_nfo_folders, loaded_album_nfos
+            )
+            nfo_artist_name = nfo_album_artist(album_nfo[1]) if album_nfo else None
+        if track_tags.album_artists and not nfo_artist_name:
             resolved_album_artists = await self._resolve_artists_with_mbids(
                 track_tags.album_artists,
                 track_tags.musicbrainz_albumartistids,
@@ -4265,15 +4274,7 @@ class LocalFileSystemProvider(MusicProvider):
                 else self.logger.warning
             )
             self._missing_album_artist_warned.add(warn_key)
-            if (
-                album_dir
-                and (
-                    album_nfo := await self._album_nfo_for(
-                        album_dir, nfo_item, nfo_root, rejected_nfo_folders, loaded_album_nfos
-                    )
-                )
-                and (nfo_artist_name := nfo_album_artist(album_nfo[1]))
-            ):
+            if album_nfo and nfo_artist_name:
                 # a single album artist named in the album folder's own album.nfo beats the
                 # tracks of the album, a disc subfolder's album.nfo is never consulted here
                 log_missing_tag(
@@ -4394,17 +4395,23 @@ class LocalFileSystemProvider(MusicProvider):
         )
         return album
 
-    async def _album_from_folder(self, file_item: FileSystemItem) -> Album | None:
-        """Return the album a file without an album tag takes from another file of its folder."""
-        if not (album_file := await self._album_tracks.album_file(file_item)):
-            return None
+    async def _album_from_folder(self, other_file: FileSystemItem, tags: AudioTags) -> Album | None:
+        """
+        Return the album a file without an album tag takes from another file of its folder.
+
+        :param other_file: The file of its folder it takes the album from.
+        :param tags: The tags of that file.
+        """
         # the album as that file itself gives it, so both files land on the very same album
-        other_file, tags = album_file
+        fields = await self._album_tracks.track_fields(other_file, tags)
+        has_album_artist_tag = bool(tags.album_artists)
+        tags, fields = await self._album_tracks.fill_from_release(other_file, tags, fields)
         album = await self._parse_album(
             track_path=other_file.relative_path,
             track_tags=tags,
             track_created_at=other_file.created_at,
-            track_fields=await self._album_tracks.track_fields(other_file, tags),
+            track_fields=fields,
+            album_artists_from_release=not has_album_artist_tag,
         )
         # the folder is the second witness, so only an album tied to a folder counts
         return album if any(mapping.url for mapping in album.provider_mappings) else None

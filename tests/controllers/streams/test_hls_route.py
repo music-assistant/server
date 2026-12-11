@@ -144,6 +144,7 @@ def _request(
     )
     if not connected:
         download.hang_up()
+    request["download"] = download
     return request
 
 
@@ -405,10 +406,28 @@ async def test_a_player_that_left_while_its_segment_was_held_gets_nothing() -> N
     """No encode starts for a request whose player hung up."""
     rig = await _hls_rig()
 
-    with pytest.raises(web.HTTPNotFound):
+    with pytest.raises(web.HTTPNotFound, match="The player left before it got segment 1"):
         await _fetch(rig.ctrl, "1.m4s", connected=False)
 
     assert rig.encodes == 0
+
+
+async def test_a_segment_answer_that_breaks_off_is_logged() -> None:
+    """An answer to a segment that breaks off is logged, one that goes out in full is not."""
+    rig = await _hls_rig()
+    segment = bytes(1000)
+    full, cut = _request("0.m4s"), _request("1.m4s")
+    cut["download"].writer.write_eof.side_effect = ConnectionResetError("Connection lost")
+
+    await StreamsController._send_segment(rig.ctrl, full, {}, segment)
+    rig.ctrl.logger.debug.assert_not_called()
+    await StreamsController._send_segment(rig.ctrl, cut, {}, segment)
+
+    full["download"].writer.write_eof.assert_awaited_once_with(segment)
+    message, path, size, _, error = rig.ctrl.logger.debug.call_args.args
+    assert message.startswith("The answer to %s (%s bytes) broke off")
+    assert (path, size) == (cut.path, len(segment))
+    assert isinstance(error, ConnectionResetError)
 
 
 async def test_a_segment_whose_audio_fails_is_refused_and_logged() -> None:

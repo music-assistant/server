@@ -32,6 +32,7 @@ from music_assistant.constants import (
     ATTR_VOLUME_TARGET,
     CONF_PASSWORD,
     CONF_SYNC_ADJUST,
+    OUTPUT_PROTOCOL_NATIVE,
     PlaybackMethod,
 )
 from music_assistant.controllers.streams.audio import overlay_active
@@ -333,6 +334,11 @@ class AirPlayPlayer(PlayerProtocol):
         return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
 
     @property
+    def uses_http_streaming(self) -> bool:
+        """Return False: the audio is pushed to it over RAOP or AirPlay 2."""
+        return False
+
+    @property
     def needs_setup(self) -> bool:
         """Return if the player needs setup."""
         # A stored password satisfies password protection on its own (the binary
@@ -376,11 +382,7 @@ class AirPlayPlayer(PlayerProtocol):
         if self.homepods_only:
             # the device of the set is left out of its sessions
             return False
-        if self._get_flags() & PASSWORD_BIT:
-            return True
-        if raop_info := self.raop_discovery_info:
-            return (raop_info.decoded_properties.get("pw") or "").lower() == "true"
-        return False
+        return self._announces_password()
 
     @property
     def password_invalid(self) -> bool:
@@ -1089,7 +1091,7 @@ class AirPlayPlayer(PlayerProtocol):
                     for endpoint in child_player_to_add.endpoints:
                         if endpoint not in stream_session.sync_clients:
                             await stream_session.add_client(endpoint)
-                elif active_output not in (None, "native", self.protocol_id):
+                elif active_output not in (None, OUTPUT_PROTOCOL_NATIVE, self.protocol_id):
                     # Members can only be attached to this player's own stream session, which
                     # does not exist while it renders through one of its output protocols.
                     self.logger.warning(
@@ -1625,6 +1627,14 @@ class AirPlayPlayer(PlayerProtocol):
         """
         return bool(self._get_flags() & (LEGACY_PAIRING_BIT | PIN_REQUIRED))
 
+    def _announces_password(self) -> bool:
+        """Return if the device itself announces password protection."""
+        if self._get_flags() & PASSWORD_BIT:
+            return True
+        if raop_info := self.raop_discovery_info:
+            return (raop_info.decoded_properties.get("pw") or "").lower() == "true"
+        return False
+
     def _get_credentials_key(self, protocol: StreamingProtocol) -> str:
         """Get the config key for credentials for given protocol."""
         if protocol == StreamingProtocol.RAOP:
@@ -1710,9 +1720,12 @@ class AirPlayPlayer(PlayerProtocol):
         :param collected: The values collected so far; updated in place.
         :return: Whether the device password was collected as part of the pairing.
         """
-        pin_pairing = self._requires_pin_pairing()
         # a password only replaces PIN pairing on the native AirPlay 2 flow
         password_pairing = self.password_required and self.protocol == StreamingProtocol.AIRPLAY2
+        # a Mac that requires a password also announces PIN pairing, but pairs with its password
+        pin_pairing = self._requires_pin_pairing() and not (
+            password_pairing and self._announces_password()
+        )
         if not (pin_pairing or password_pairing):
             for cred_key in (CONF_AIRPLAY_CREDENTIALS, CONF_RAOP_CREDENTIALS):
                 if self.get_setup_value(cred_key) is not None:
