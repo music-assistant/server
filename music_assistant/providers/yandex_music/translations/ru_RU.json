@@ -1,0 +1,24 @@
+{
+  "media": {
+    "folder": {
+      "my_waves_hub": {
+        "name": "Мои волны"
+      },
+      "catalog": {
+        "name": "Каталог музыки"
+      },
+      "my_waves": {
+        "name": "Персональные волны"
+      },
+      "chart": {
+        "name": "Чарт"
+      },
+      "new_releases": {
+        "name": "Новые релизы"
+      },
+      "radio": {
+        "name": "Радиостанции"
+      }
+    }
+  }
+}

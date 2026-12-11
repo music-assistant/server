@@ -15,7 +15,12 @@ import pytest
 from music_assistant_models.errors import LoginFailed, ResourceTemporarilyUnavailable
 from ya_passport_auth import SecretStr
 from yandex_music import ClientAsync
-from yandex_music.exceptions import BadRequestError, NetworkError, UnauthorizedError
+from yandex_music.exceptions import (
+    BadRequestError,
+    NetworkError,
+    NotFoundError,
+    UnauthorizedError,
+)
 from yandex_music.rotor.dashboard import Dashboard
 from yandex_music.rotor.station_result import StationResult
 
@@ -696,6 +701,38 @@ async def test_is_connection_error_excludes_rate_limit() -> None:
     assert client._is_connection_error(err) is False
 
 
+def test_is_connection_error_excludes_not_found() -> None:
+    """A 404 is terminal: retrying it cannot make the missing item appear."""
+    client, _ = _make_client()
+
+    assert client._is_connection_error(NotFoundError("playlist-not-found")) is False
+
+
+async def test_get_playlist_not_found_returns_none() -> None:
+    """A missing playlist is reported as absent instead of a temporary failure."""
+    client, _ = _make_client()
+    with mock.patch.object(
+        client,
+        "_call_with_retry",
+        mock.AsyncMock(side_effect=NotFoundError("playlist-not-found")),
+    ):
+        assert await client.get_playlist("10646541", "9") is None
+
+
+async def test_get_playlist_network_error_raises_temporary() -> None:
+    """A real connection failure still signals a temporary failure."""
+    client, _ = _make_client()
+    with (
+        mock.patch.object(
+            client,
+            "_call_with_retry",
+            mock.AsyncMock(side_effect=NetworkError("Server disconnected")),
+        ),
+        pytest.raises(ResourceTemporarilyUnavailable),
+    ):
+        await client.get_playlist("10646541", "9")
+
+
 async def test_get_dashboard_stations_returns_personalized_stations() -> None:
     """get_dashboard_stations() returns stations from rotor/stations/dashboard."""
     client, underlying = _make_client()
@@ -733,6 +770,43 @@ async def test_get_dashboard_stations_returns_personalized_stations() -> None:
     assert station_id == "mood:sad"
     assert name == "Грустное"  # station.name takes priority over rup_title
     underlying.rotor_stations_dashboard.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("station_name", "rup_title", "expected"),
+    [(None, "Sad Songs", "Sad Songs"), (None, None, "sad")],
+)
+async def test_get_dashboard_stations_name_fallbacks(
+    station_name: str | None, rup_title: str | None, expected: str
+) -> None:
+    """A dashboard station falls back to rup_title, then its rotor tag."""
+    client, underlying = _make_client()
+    station_result = StationResult.de_json(
+        {
+            "station": {
+                "id": {"type": "mood", "tag": "sad"},
+                "name": station_name,
+                "restrictions": {},
+                "restrictions2": {},
+                "full_image_url": None,
+                "id_for_from": "mood-sad",
+                "icon": None,
+            },
+            "settings": None,
+            "settings2": None,
+            "ad_params": None,
+            "rup_title": rup_title,
+            "rup_description": "",
+        },
+        ClientAsync(),
+    )
+    dashboard = mock.MagicMock(spec=Dashboard)
+    dashboard.stations = [station_result]
+    underlying.rotor_stations_dashboard.return_value = dashboard
+
+    stations = await client.get_dashboard_stations()
+
+    assert stations[0][1] == expected
 
 
 # -- get_track_file_info: response key normalization -------------------------

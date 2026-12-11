@@ -12,6 +12,7 @@ from music_assistant_models.media_items import BrowseFolder, ItemMapping, MediaI
 from music_assistant.models.music_provider import MusicProvider
 
 from .constants import (
+    CATALOG_FOLDER_ID,
     COLLECTION_FOLDER_ID,
     FOR_YOU_FOLDER_ID,
     LIKED_TRACKS_PLAYLIST_ID,
@@ -20,6 +21,7 @@ from .constants import (
     MY_WAVE_PLAYLIST_ID,
     MY_WAVE_PRESETS_FOLDER_ID,
     MY_WAVES_FOLDER_ID,
+    MY_WAVES_HUB_FOLDER_ID,
     MY_WAVES_SET_FOLDER_ID,
     PINNED_ITEMS_FOLDER_ID,
     RADIO_FOLDER_ID,
@@ -37,6 +39,19 @@ if TYPE_CHECKING:
 type _BrowseResult = Sequence[MediaItemType | ItemMapping | BrowseFolder]
 
 _LIBRARY_FOLDERS = frozenset({"tracks", "artists", "albums", "playlists", "audiobooks", "podcasts"})
+_MY_WAVES_HUB_LEGACY: dict[str, str] = {
+    "personal": f"{RADIO_FOLDER_ID}/{MY_WAVES_FOLDER_ID}",
+    "modes": MY_WAVE_MODES_FOLDER_ID,
+    "presets": MY_WAVE_PRESETS_FOLDER_ID,
+}
+_CATALOG_LEGACY: dict[str, str] = {
+    "picks": "picks",
+    "mixes": "mixes",
+    "featured_waves": WAVES_LANDING_FOLDER_ID,
+    "ai_sets": MY_WAVES_SET_FOLDER_ID,
+    "radio": RADIO_FOLDER_ID,
+}
+
 _KNOWN_FOLDERS = _LIBRARY_FOLDERS | {
     LIKED_TRACKS_PLAYLIST_ID,
     WAVES_FOLDER_ID,
@@ -92,6 +107,8 @@ class _BrowseRouter:
             tuple(routes)
             if routes is not None
             else (
+                _BrowseRoute(lambda p: p.subpath == MY_WAVES_HUB_FOLDER_ID, self._my_waves_hub),
+                _BrowseRoute(lambda p: p.subpath == CATALOG_FOLDER_ID, self._catalog),
                 _BrowseRoute(lambda p: p.subpath == MY_WAVE_PLAYLIST_ID, self._my_wave),
                 _BrowseRoute(
                     lambda p: (
@@ -227,51 +244,32 @@ class _BrowseRouter:
         return await MusicProvider.browse(self.provider, path)
 
     async def _root(self, path: _BrowsePath) -> _BrowseResult:
-        """Build the provider root using the current account and enabled features."""
-        # The English name on each folder doubles as the fallback; translation_key localizes
-        # it for the connection locale at serialization (the server is the single source).
+        """Build the provider root: two hubs plus the library folders."""
         items: list[MediaItemType | ItemMapping | BrowseFolder] = []
         base = path.path if path.path.endswith("//") else path.path.rstrip("/") + "/"
-        # My Wave is a dynamic playlist so the queue can request refills.
-        items.append(await self.provider.get_playlist(MY_WAVE_PLAYLIST_ID))
-        # Wave modes folder (P4): discover / calm / active / language presets
         items.append(
             BrowseFolder(
-                item_id=MY_WAVE_MODES_FOLDER_ID,
+                item_id=MY_WAVES_HUB_FOLDER_ID,
                 provider=self.provider.instance_id,
-                path=f"{base}{MY_WAVE_MODES_FOLDER_ID}",
-                name="Wave Modes",
-                translation_key=MY_WAVE_MODES_FOLDER_ID,
+                path=f"{base}{MY_WAVES_HUB_FOLDER_ID}",
+                name="My Waves",
+                translation_key=MY_WAVES_HUB_FOLDER_ID,
                 is_playable=False,
             )
         )
-        # User-defined wave presets (P8) — shown only when any configured.
-        if self.provider._get_user_wave_presets():
-            items.append(
-                BrowseFolder(
-                    item_id=MY_WAVE_PRESETS_FOLDER_ID,
-                    provider=self.provider.instance_id,
-                    path=f"{base}{MY_WAVE_PRESETS_FOLDER_ID}",
-                    name="My Presets",
-                    translation_key=MY_WAVE_PRESETS_FOLDER_ID,
-                    is_playable=False,
-                )
-            )
-        # For You folder — Picks + Mixes (Яндекс «Для вас»)
         items.append(
             BrowseFolder(
-                item_id=FOR_YOU_FOLDER_ID,
+                item_id=CATALOG_FOLDER_ID,
                 provider=self.provider.instance_id,
-                path=f"{base}{FOR_YOU_FOLDER_ID}",
-                name="For You",
-                translation_key=FOR_YOU_FOLDER_ID,
+                path=f"{base}{CATALOG_FOLDER_ID}",
+                name="Music Catalog",
+                translation_key=CATALOG_FOLDER_ID,
                 is_playable=False,
             )
         )
-        # Collection folder — library items (Яндекс «Коллекция»)
         has_library = any(
-            f in self.provider.supported_features
-            for f in (
+            feature in self.provider.supported_features
+            for feature in (
                 ProviderFeature.LIBRARY_ARTISTS,
                 ProviderFeature.LIBRARY_ALBUMS,
                 ProviderFeature.LIBRARY_TRACKS,
@@ -289,29 +287,6 @@ class _BrowseRouter:
                     is_playable=False,
                 )
             )
-        # Radio folder — rotor stations (Яндекс волны, shown as Radio)
-        items.append(
-            BrowseFolder(
-                item_id=RADIO_FOLDER_ID,
-                provider=self.provider.instance_id,
-                path=f"{base}{RADIO_FOLDER_ID}",
-                name="Radio",
-                translation_key=RADIO_FOLDER_ID,
-                is_playable=False,
-            )
-        )
-        # AI Wave Sets — parametric stations from /landing-blocks/mixes-waves
-        items.append(
-            BrowseFolder(
-                item_id=MY_WAVES_SET_FOLDER_ID,
-                provider=self.provider.instance_id,
-                path=f"{base}{MY_WAVES_SET_FOLDER_ID}",
-                name="AI Wave Sets",
-                translation_key=MY_WAVES_SET_FOLDER_ID,
-                is_playable=False,
-            )
-        )
-        # Pinned items — user-pinned artists/albums/playlists/waves
         items.append(
             BrowseFolder(
                 item_id=PINNED_ITEMS_FOLDER_ID,
@@ -322,7 +297,6 @@ class _BrowseRouter:
                 is_playable=False,
             )
         )
-        # Listening history — recently played tracks/albums
         items.append(
             BrowseFolder(
                 item_id=LISTENING_HISTORY_FOLDER_ID,
@@ -333,6 +307,149 @@ class _BrowseRouter:
                 is_playable=False,
             )
         )
-        if len(items) == 1 and isinstance(items[0], BrowseFolder):
-            return await self.provider.browse(items[0].path)
+        return items
+
+    async def _my_waves_hub(self, path: _BrowsePath) -> _BrowseResult:
+        """Build the personal waves hub and its nested content."""
+        if len(path.path_parts) > 1:
+            return await self._browse_hub(path, MY_WAVES_HUB_FOLDER_ID, _MY_WAVES_HUB_LEGACY)
+        base = path.path.rstrip("/") + "/"
+        items: list[MediaItemType | ItemMapping | BrowseFolder] = [
+            await self.provider.get_playlist(MY_WAVE_PLAYLIST_ID)
+        ]
+        items.append(
+            BrowseFolder(
+                item_id=MY_WAVES_FOLDER_ID,
+                provider=self.provider.instance_id,
+                path=f"{base}personal",
+                name="Personal Waves",
+                translation_key=MY_WAVES_FOLDER_ID,
+                is_playable=False,
+            )
+        )
+        items.append(
+            BrowseFolder(
+                item_id=MY_WAVE_MODES_FOLDER_ID,
+                provider=self.provider.instance_id,
+                path=f"{base}modes",
+                name="Wave Modes",
+                translation_key=MY_WAVE_MODES_FOLDER_ID,
+                is_playable=False,
+            )
+        )
+        if self.provider._get_user_wave_presets():
+            items.append(
+                BrowseFolder(
+                    item_id=MY_WAVE_PRESETS_FOLDER_ID,
+                    provider=self.provider.instance_id,
+                    path=f"{base}presets",
+                    name="My Presets",
+                    translation_key=MY_WAVE_PRESETS_FOLDER_ID,
+                    is_playable=False,
+                )
+            )
+        return items
+
+    async def _catalog(self, path: _BrowsePath) -> _BrowseResult:
+        """Build the shared music catalog and its nested content."""
+        if len(path.path_parts) > 1:
+            child = path.path_parts[1]
+            if child == "chart":
+                return await self.provider._browse_chart()
+            if child == "new_releases":
+                return await self.provider._browse_new_releases()
+            return await self._browse_hub(
+                path,
+                CATALOG_FOLDER_ID,
+                _CATALOG_LEGACY,
+                exclude_root_ids={"my_waves", "waves_landing"} if child == "radio" else None,
+            )
+        base = path.path.rstrip("/") + "/"
+        return [
+            BrowseFolder(
+                item_id="chart",
+                provider=self.provider.instance_id,
+                path=f"{base}chart",
+                name="Chart",
+                translation_key="chart",
+                is_playable=True,
+            ),
+            BrowseFolder(
+                item_id="new_releases",
+                provider=self.provider.instance_id,
+                path=f"{base}new_releases",
+                name="New Releases",
+                translation_key="new_releases",
+                is_playable=False,
+            ),
+            BrowseFolder(
+                item_id="picks",
+                provider=self.provider.instance_id,
+                path=f"{base}picks",
+                name="Picks",
+                translation_key="picks",
+                is_playable=False,
+            ),
+            BrowseFolder(
+                item_id="mixes",
+                provider=self.provider.instance_id,
+                path=f"{base}mixes",
+                name="Mixes",
+                translation_key="mixes",
+                is_playable=False,
+            ),
+            BrowseFolder(
+                item_id=WAVES_LANDING_FOLDER_ID,
+                provider=self.provider.instance_id,
+                path=f"{base}featured_waves",
+                name="Featured Waves",
+                translation_key=WAVES_LANDING_FOLDER_ID,
+                is_playable=False,
+            ),
+            BrowseFolder(
+                item_id=MY_WAVES_SET_FOLDER_ID,
+                provider=self.provider.instance_id,
+                path=f"{base}ai_sets",
+                name="AI Wave Sets",
+                translation_key=MY_WAVES_SET_FOLDER_ID,
+                is_playable=False,
+            ),
+            BrowseFolder(
+                item_id=RADIO_FOLDER_ID,
+                provider=self.provider.instance_id,
+                path=f"{base}radio",
+                name="Radio Stations",
+                translation_key=RADIO_FOLDER_ID,
+                is_playable=False,
+            ),
+        ]
+
+    async def _browse_hub(
+        self,
+        path: _BrowsePath,
+        hub_id: str,
+        legacy_map: dict[str, str],
+        exclude_root_ids: set[str] | None = None,
+    ) -> _BrowseResult:
+        """Delegate a hub path to its legacy handler and rewrite child paths."""
+        child = path.path_parts[1]
+        legacy_prefix = legacy_map.get(child)
+        if legacy_prefix is None:
+            return []
+        prefix, _, rest = path.path.partition("://")
+        new_prefix = f"{hub_id}/{child}"
+        suffix = rest[len(new_prefix) :]
+        legacy_path = f"{prefix}://{legacy_prefix}{suffix}"
+        items = await self.dispatch(legacy_path)
+        if exclude_root_ids and not suffix:
+            items = [
+                item
+                for item in items
+                if not (isinstance(item, BrowseFolder) and item.item_id in exclude_root_ids)
+            ]
+        legacy_base = f"{prefix}://{legacy_prefix}"
+        new_base = f"{prefix}://{new_prefix}"
+        for item in items:
+            if isinstance(item, BrowseFolder) and item.path and item.path.startswith(legacy_base):
+                item.path = new_base + item.path[len(legacy_base) :]
         return items
