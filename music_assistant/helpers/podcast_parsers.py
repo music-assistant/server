@@ -34,6 +34,7 @@ from music_assistant_models.media_items import (
 from yarl import URL
 
 from music_assistant.constants import DEFAULT_AUDIOBOOK_PODCAST_GENRE
+from music_assistant.helpers.aiohttp_client import encoded_request_url
 from music_assistant.helpers.transcripts import (
     cues_to_text,
     document_to_text,
@@ -273,7 +274,7 @@ async def resolve_login_protected_stream_url(
     for _ in range(_MAX_STREAM_REDIRECTS):
         try:
             async with session.get(
-                current_url,
+                encoded_request_url(current_url),
                 headers={hdrs.AUTHORIZATION: authorization} if login_sent else None,
                 allow_redirects=False,
                 timeout=_STREAM_RESOLVE_TIMEOUT,
