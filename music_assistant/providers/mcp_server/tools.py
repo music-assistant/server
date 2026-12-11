@@ -259,7 +259,7 @@ async def search_history_candidates(
 
     Results follow the input order. Null means no candidate was found in incomplete results.
     Candidate lists may be incomplete, and a single candidate is not proof of identity.
-    Unmatched tracks may be searched by artist and title when an artist search is capped.
+    Unmatched tracks may be searched by artist and title when an artist search may be truncated.
 
     :param titles: Track titles.
     :param artists: Corresponding artists; at most five distinct artists.

@@ -353,10 +353,11 @@ async def test_history_candidates_report_incomplete_and_provider_failures(
             )
 
 
+@pytest.mark.parametrize("result_count", [20, 25, 50])
 async def test_history_candidates_fall_back_only_for_capped_provider(
-    mass: MusicAssistant,
+    mass: MusicAssistant, result_count: int
 ) -> None:
-    """Search distinct missing titles only on providers whose artist search was full."""
+    """Search distinct missing titles when the artist results may be truncated."""
     user = await mass.webserver.auth.create_user("fallback-history-search")
     provider = Mock(spec=MusicProvider)
     provider.instance_id = "test-provider"
@@ -393,7 +394,7 @@ async def test_history_candidates_fall_back_only_for_capped_provider(
             album=album,
             provider_mappings={_provider_mapping(str(index))},
         )
-        for index in range(49)
+        for index in range(result_count - 1)
     ]
 
     async def search_provider(
@@ -487,7 +488,10 @@ async def test_history_fallback_stops_on_provider_rate_limit(mass: MusicAssistan
     assert [call.args[0] for call in search.await_args_list] == ["Artist", "Artist First"]
 
 
-async def test_history_fallback_reuses_standard_search_cache(mass: MusicAssistant) -> None:
+@pytest.mark.parametrize("result_count", [20, 25, 50])
+async def test_history_fallback_reuses_standard_search_cache(
+    mass: MusicAssistant, result_count: int
+) -> None:
     """Preview and import reuse the artist and title searches already cached by MA."""
     user = await mass.webserver.auth.create_user("cached-history-fallback")
     provider = Mock(spec=MusicProvider)
@@ -518,7 +522,7 @@ async def test_history_fallback_reuses_standard_search_cache(mass: MusicAssistan
                 artists=UniqueList([artist]),
                 provider_mappings={_provider_mapping(str(index))},
             )
-            for index in range(50)
+            for index in range(result_count)
         ]
     )
     title_results = SearchResults(tracks=[hidden])
@@ -602,6 +606,35 @@ async def test_history_fallback_import_stops_when_artist_results_are_no_longer_f
             fallback_title="Hidden",
         )
     assert [call.args[0] for call in search.await_args_list] == ["Artist"]
+
+
+async def test_history_candidates_do_not_fall_back_below_threshold(mass: MusicAssistant) -> None:
+    """Do not search by title when fewer than 20 artist results are returned."""
+    provider = Mock(spec=MusicProvider)
+    provider.supported_features = {ProviderFeature.SEARCH}
+    provider.supported_media_types = {MediaType.TRACK}
+    results = SearchResults(
+        tracks=[
+            Track(
+                item_id=str(index),
+                provider="test-provider",
+                name=f"Other {index}",
+                provider_mappings={_provider_mapping(str(index))},
+            )
+            for index in range(19)
+        ]
+    )
+    with (
+        patch.object(mass.music, "resolve_visible_provider", return_value=provider),
+        patch.object(
+            mass.music, "search_provider", new_callable=AsyncMock, return_value=results
+        ) as search,
+    ):
+        matches = await mass.statistics.search_history_candidates(
+            ["Missing"], ["Artist"], [""], [""], ["test-provider"]
+        )
+    assert matches == [SearchResults()]
+    assert search.await_count == 1
 
 
 async def test_selected_history_track_uses_artist_and_title_search(mass: MusicAssistant) -> None:
