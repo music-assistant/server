@@ -89,7 +89,6 @@ from music_assistant.controllers.music.helpers import (
     fuzzy_search_clause,
     fuzzy_search_items,
     mappings_within_sources,
-    normalize_number_words,
     number_search_fallback_variants,
     number_search_variants,
     preferred_thumb,
@@ -947,7 +946,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             return exact_items
         # avoid fuzzy fallback for "artist - title" searches: a title-only fuzzy hit
         # from a different artist is worse than returning no additional results
-        if self.media_type == MediaType.TRACK and " - " in search_query:
+        if self.media_type in (MediaType.TRACK, MediaType.ALBUM) and " - " in search_query:
             return exact_items
 
         normalize_numbers = self.media_type in (MediaType.ARTIST, MediaType.ALBUM)
