@@ -2575,6 +2575,10 @@ class Player:
             power_control=self._power_control,
             volume_control=self._volume_control,
             volume_control_features=self._volume_control_features,
+            volume_control_disabled=(
+                self._stored_control_conf(CONF_VOLUME_CONTROL, PlayerFeature.VOLUME_SET)
+                == PLAYER_CONTROL_NONE
+            ),
             mute_control=self._mute_control,
             powered=self._power_control_state(),
             volume_level=self._volume_control_level(),

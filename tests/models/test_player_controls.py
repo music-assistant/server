@@ -492,8 +492,17 @@ class TestVolumeControlExplicitConfig:
         mock_mass.config.get_player_value = MagicMock(
             side_effect=_make_config_side_effect({CONF_VOLUME_CONTROL: PLAYER_CONTROL_NONE})
         )
-        player = _create_player(mock_mass, features={PlayerFeature.VOLUME_SET})
+        player = _create_player(
+            mock_mass,
+            features={PlayerFeature.VOLUME_SET, PlayerFeature.VOLUME_STEP},
+        )
         assert player._volume_control == PLAYER_CONTROL_NONE
+
+        player.set_initialized()
+        player.update_state(signal_event=False)
+
+        assert PlayerFeature.VOLUME_SET not in player.supported_features
+        assert PlayerFeature.VOLUME_STEP not in player.supported_features
 
     def test_explicit_protocol_id(self, mock_mass: MagicMock) -> None:
         """Volume control returns protocol when set and available."""

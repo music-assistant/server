@@ -1488,6 +1488,32 @@ class TestMuteControlGuard:
         assert error.value.translation_key == "player_no_volume_control"
         assert error.value.translation_args == ["Player 1"]
 
+    @pytest.mark.parametrize(
+        ("command", "step_method"),
+        [("cmd_volume_up", "volume_up"), ("cmd_volume_down", "volume_down")],
+    )
+    async def test_step_volume_without_control_is_rejected(
+        self,
+        mock_mass: MagicMock,
+        command: str,
+        step_method: str,
+    ) -> None:
+        """A disabled volume control does not fall through to native relative volume."""
+        controller, _player, protocol = self._make_player(
+            mock_mass,
+            mute_control=PLAYER_CONTROL_NONE,
+            volume_control=PLAYER_CONTROL_NONE,
+            features={PlayerFeature.VOLUME_STEP},
+        )
+        controller.config = _volume_step_config(5)
+        step_callback = AsyncMock()
+        setattr(protocol, step_method, step_callback)
+
+        with pytest.raises(UnsupportedFeaturedException):
+            await getattr(controller, command)("player_1")
+
+        step_callback.assert_not_awaited()
+
     async def test_fake_mute_without_volume_control_raises(self, mock_mass: MagicMock) -> None:
         """Fake mute needs a volume control to drive, so it rejects the command outright."""
         controller, player, protocol = self._make_player(
