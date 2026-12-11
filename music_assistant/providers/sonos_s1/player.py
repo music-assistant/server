@@ -47,6 +47,7 @@ from .constants import (
     PLAYER_SOURCE_MAP,
     POLL_INTERVAL,
     POSITION_SECONDS,
+    RADIO_URI_SCHEME,
     RESUB_COOLDOWN_SECONDS,
     SONOS_STATE_TRANSITIONING,
     SOURCE_LINEIN,
@@ -931,7 +932,7 @@ class SonosPlayer(PlayerProtocol):
             return
 
         current_media = PlayerMedia(
-            uri=uri,
+            uri=_stream_url(uri),
             artist=track_info.get("artist"),
             album=track_info.get("album"),
             title=track_info.get("title"),
@@ -1013,6 +1014,15 @@ def _convert_state(sonos_state: str | None) -> PlayerState:
     if sonos_state == "PAUSED_PLAYBACK":
         return PlayerState.PAUSED
     return PlayerState.IDLE
+
+
+def _stream_url(uri: str) -> str:
+    """Return the url the speaker fetches, also for a stream SoCo started as radio."""
+    # play_uri with force_radio swaps the scheme for x-rincon-mp3radio, which the speaker
+    # reports back and which the queue cannot match to its stream url
+    if uri.startswith(f"{RADIO_URI_SCHEME}:"):
+        return f"http{uri.removeprefix(RADIO_URI_SCHEME)}"
+    return uri
 
 
 def _timespan_secs(timespan: str | None) -> int | None:
