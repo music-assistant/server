@@ -165,6 +165,34 @@ async def test_rejected_login_raises_login_failed() -> None:
             )
 
 
+async def test_signed_episode_link_reaches_the_host_unchanged() -> None:
+    """A percent-encoded signature in the episode link is sent exactly as the feed gives it."""
+    signed_query = "sig=a%2Fb%3D"
+
+    async def login_host(request: web.Request) -> web.Response:
+        if request.raw_path.partition("?")[2] != signed_query:
+            return web.Response(status=403)
+        if request.headers.get("Authorization") != LOGIN:
+            return web.Response(status=401, headers={"WWW-Authenticate": 'Basic realm="Members"'})
+        return web.Response(body=b"audio", content_type="audio/mpeg")
+
+    app = web.Application()
+    app.router.add_get("/ep1.mp3", login_host)
+    server = TestServer(app)
+    await server.start_server()
+    episode_url = f"{str(server.make_url('')).rstrip('/')}/ep1.mp3?{signed_query}"
+    try:
+        async with aiohttp.ClientSession() as session:
+            stream_url, login_needed = await resolve_login_protected_stream_url(
+                session=session, url=episode_url, authorization=LOGIN
+            )
+    finally:
+        await server.close()
+
+    assert stream_url == episode_url
+    assert login_needed
+
+
 async def test_episode_without_login_keeps_its_enclosure_url() -> None:
     """Without a login the enclosure url is streamed as is, without resolving it first."""
     chain = _HostChain()
