@@ -130,7 +130,7 @@ def _mass(
     setup_data: dict[str, str] | None = None, *, http_session: _FakeSession | None = None
 ) -> Mock:
     """Mock the server, holding the given setup data of the provider."""
-    mass = Mock()
+    mass = Mock(version="1.2.3")
     mass.config.get.return_value = setup_data or {}
     mass.config.decrypt_string.side_effect = lambda value: value
     if http_session is not None:
@@ -372,6 +372,23 @@ async def test_a_scrobble_is_submitted_with_a_bounded_request() -> None:
     assert session.posted_json is not None
     assert session.posted_json["listen_type"] == "single"
     assert isinstance(session.posted_json["payload"][0]["listened_at"], int)
+
+
+@pytest.mark.parametrize("report", [_report(), _playing_report()], ids=["single", "playing-now"])
+async def test_submissions_identify_music_assistant(
+    report: MediaItemPlaybackProgressReport,
+) -> None:
+    """Both listen types report the application and its version in the posted JSON."""
+    session = _FakeSession()
+    await _handler(session).on_media_item_played(report)
+
+    assert session.posted_json is not None
+    info = session.posted_json["payload"][0]["track_metadata"]["additional_info"]
+    assert info["media_player"] == "Music Assistant"
+    assert info["media_player_version"] == "1.2.3"
+    assert info["submission_client"] == "Music Assistant"
+    assert info["submission_client_version"] == "1.2.3"
+    assert info["listening_from"] == "music-assistant"
 
 
 async def test_a_successful_submission_marks_the_track_scrobbled() -> None:
