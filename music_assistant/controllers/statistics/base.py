@@ -17,6 +17,7 @@ from music_assistant_models.errors import (
 from music_assistant_models.helpers import get_global_cache_value
 
 from music_assistant.constants import DB_TABLE_PROVIDER_MAPPINGS
+from music_assistant.controllers.statistics.queries import HISTORY_IMPORT_PROVIDER
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     has_scope,
@@ -82,7 +83,10 @@ class _StatisticsBase(CoreController):
         library_items: dict[MediaType, list[ItemMapping]] = {}
         provider_items: dict[MediaType, list[ItemMapping]] = {}
         for item in items:
-            if item.provider == "library":
+            if item.provider == HISTORY_IMPORT_PROVIDER:
+                item.available = False
+                item.is_playable = False
+            elif item.provider == "library":
                 item.available = False
                 library_items.setdefault(item.media_type, []).append(item)
             else:

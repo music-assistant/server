@@ -949,6 +949,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         media_types: list[MediaType],
         limit: int = 10,
         allowed_provider_instances: set[str] | None = None,
+        cache_only: bool = False,
     ) -> SearchResults:
         """
         Search one provider within the allowed scope.
@@ -958,6 +959,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         :param media_types: Media types to include.
         :param limit: Maximum results per media type.
         :param allowed_provider_instances: Provider instances allowed for this search.
+        :param cache_only: Require cached results without making a provider request.
         """
         domain_in_scope = False
         if allowed_provider_instances is not None:
@@ -1012,8 +1014,11 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             # the caller resolves one item against many providers and pauses a rate
             # limited one, so a rate limit must not arrive as a plain failure
             raise_rate_limited=True,
+            cache_only=cache_only,
         )
         if result is None:
+            if cache_only:
+                raise ResourceTemporarilyUnavailable("Provider search results are not cached")
             raise ResourceTemporarilyUnavailable(
                 f"Search on provider {provider.name} failed or timed out"
             )
@@ -3569,6 +3574,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         strict_provider_instance: bool = False,
         soft_timeout: float | None = None,
         raise_rate_limited: bool = False,
+        cache_only: bool = False,
     ) -> SearchResults | None:
         """
         Perform search on given provider, returns None if the search failed or timed out.
@@ -3587,6 +3593,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                                    when the provider asked us to wait. For a caller that
                                    searches provider after provider and pauses a rate
                                    limited one.
+        :param cache_only: Return None if no cached result exists, without contacting the provider.
         """
         prov = visible_provider(
             self.mass, provider_instance_id_or_domain, get_current_user(), strict_provider_instance
@@ -3613,6 +3620,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             return self._visible_search_results(
                 filter_search_results(cast("SearchResults", cache), prov.domain, skip_item_ids)
             )
+        if cache_only:
+            return None
         # run the provider search as a separate task (deduplicated by task_id so
         # identical concurrent searches share a single provider call); with a soft
         # timeout a slow provider contributes no results now, while its search

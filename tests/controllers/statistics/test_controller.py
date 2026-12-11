@@ -4,22 +4,32 @@ import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 import pytest
 from music_assistant_models.auth import Scope, User, UserRole
-from music_assistant_models.enums import ArtistType, ImageType, MediaType
+from music_assistant_models.enums import (
+    ArtistType,
+    ExternalID,
+    ImageType,
+    MediaType,
+    ProviderFeature,
+)
 from music_assistant_models.errors import (
     InsufficientPermissions,
     InvalidDataError,
+    MediaNotFoundError,
+    ResourceTemporarilyUnavailable,
     UserNotFoundError,
 )
 from music_assistant_models.media_items import (
     Artist,
     AudioFormat,
+    ItemMapping,
     MediaItemImage,
     MediaItemMetadata,
     ProviderMapping,
+    SearchResults,
     Track,
 )
 from music_assistant_models.unique_list import UniqueList
@@ -39,6 +49,7 @@ from music_assistant.controllers.statistics.base import MAX_STATISTICS_RESULT_LI
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.helpers.json import serialize_to_json
 from music_assistant.mass import MusicAssistant
+from music_assistant.models.music_provider import MusicProvider
 
 
 @contextmanager
@@ -107,7 +118,28 @@ async def test_statistics_api_registration(mass: MusicAssistant) -> None:
             "played_after_timestamp",
             "offset",
         ),
-        "statistics/import_track_play": ("track_id", "played_at", "dry_run"),
+        "statistics/import_track_play": (
+            "track_id",
+            "played_at",
+            "dry_run",
+            "allow_duplicate",
+            "provider",
+            "search_artist",
+        ),
+        "statistics/import_unmatched_track_play": (
+            "name",
+            "artist",
+            "played_at",
+            "dry_run",
+            "allow_duplicate",
+        ),
+        "statistics/search_history_candidates": (
+            "titles",
+            "artists",
+            "albums",
+            "recording_mbids",
+            "providers",
+        ),
         "statistics/play_count": ("item_id", "provider", "media_type", "users", "all_users"),
     }
     commands = {
@@ -119,7 +151,9 @@ async def test_statistics_api_registration(mass: MusicAssistant) -> None:
     for command, handler in commands.items():
         assert tuple(handler.signature.parameters) == expected_parameters[command]
         assert handler.required_scope == (
-            Scope.LIBRARY_WRITE if command == "statistics/import_track_play" else Scope.LIBRARY_READ
+            Scope.LIBRARY_WRITE
+            if command in ("statistics/import_track_play", "statistics/import_unmatched_track_play")
+            else Scope.LIBRARY_READ
         )
 
 
@@ -139,6 +173,225 @@ async def test_history_events_include_timestamp_without_changing_existing_histor
     assert events[0].played_at == datetime(2025, 1, 2, 10, tzinfo=UTC).timestamp()
     assert events[0].event_id > 0
     assert "played_at" not in old_history[0].to_dict()
+
+
+async def test_history_candidates_reuse_bounded_core_search(mass: MusicAssistant) -> None:
+    """Search once per artist and return only supported matches for each track."""
+    provider = Mock(spec=MusicProvider)
+    provider.supported_features = {ProviderFeature.SEARCH}
+    provider.supported_media_types = {MediaType.TRACK}
+    artist = ItemMapping(
+        item_id="artist", provider="test-provider", media_type=MediaType.ARTIST, name="Artist"
+    )
+    album = ItemMapping(
+        item_id="album", provider="test-provider", media_type=MediaType.ALBUM, name="Album"
+    )
+    tracks = [
+        Track(
+            item_id=item_id,
+            provider="test-provider",
+            name=title,
+            duration=180,
+            artists=UniqueList([artist]),
+            album=album,
+            provider_mappings={_provider_mapping(item_id)},
+            external_ids={(ExternalID.MB_RECORDING, "recording-a")},
+        )
+        for item_id, title in (("one", "First"), ("two", "Second"))
+    ]
+    with (
+        patch(
+            "music_assistant_models.media_items.media_item.get_global_cache_value",
+            return_value={"test-provider"},
+        ),
+        patch.object(mass.music, "resolve_visible_provider", return_value=provider),
+        patch.object(
+            mass.music,
+            "search_provider",
+            new_callable=AsyncMock,
+            return_value=SearchResults(tracks=tracks),
+        ) as search,
+    ):
+        results = await mass.statistics.search_history_candidates(
+            ["First", "Second", "First", "First", "First", "First"],
+            ["Artist", "artist", "Artist", "Artist", "Artist", "Artist"],
+            ["Album", "Album", "Other Album", "Album", "", ""],
+            ["", "", "", "different-recording", "", "recording-a"],
+            ["test-provider"],
+        )
+    assert [
+        None if result is None else [x.item_id for x in result.tracks] for result in results
+    ] == [
+        ["one"],
+        ["two"],
+        [],
+        [],
+        [],
+        ["one"],
+    ]
+    search.assert_awaited_once_with(
+        "Artist",
+        "test-provider",
+        [MediaType.TRACK],
+        limit=50,
+        allowed_provider_instances={"test-provider"},
+    )
+
+
+async def test_history_candidates_report_incomplete_and_provider_failures(
+    mass: MusicAssistant,
+) -> None:
+    """Incomplete results cannot be mistaken for an exhaustive match."""
+    provider = Mock(spec=MusicProvider)
+    provider.supported_features = {ProviderFeature.SEARCH}
+    provider.supported_media_types = {MediaType.TRACK}
+    partial = SearchResults(
+        tracks=[
+            ItemMapping(
+                item_id="1", provider="test-provider", name="Incomplete", media_type=MediaType.TRACK
+            )
+        ]
+    )
+    with (
+        patch.object(mass.music, "resolve_visible_provider", return_value=provider),
+        patch.object(
+            mass.music, "search_provider", new_callable=AsyncMock, return_value=partial
+        ) as search,
+    ):
+        args = (["Track"], ["Artist"], ["Album"], [""], ["test-provider"])
+        assert await mass.statistics.search_history_candidates(*args) == [None]
+        search.return_value = SearchResults(
+            tracks=[
+                Track(
+                    item_id=str(index),
+                    provider="test-provider",
+                    name="Track",
+                    duration=1,
+                    provider_mappings={_provider_mapping(str(index))},
+                )
+                for index in range(50)
+            ]
+        )
+        assert await mass.statistics.search_history_candidates(*args) == [None]
+        search.side_effect = ResourceTemporarilyUnavailable("Provider unavailable")
+        with pytest.raises(ResourceTemporarilyUnavailable):
+            await mass.statistics.search_history_candidates(*args)
+        with pytest.raises(InvalidDataError):
+            await mass.statistics.search_history_candidates(
+                ["Track"] * 6,
+                [str(index) for index in range(6)],
+                ["Album"] * 6,
+                [""] * 6,
+                ["test-provider"],
+            )
+        with pytest.raises(InvalidDataError):
+            await mass.statistics.search_history_candidates(
+                ["Track"], ["Artist"], ["Album"], [""], ["a", "a"]
+            )
+
+
+async def test_history_candidates_selects_all_searchable_music_sources(
+    mass: MusicAssistant,
+) -> None:
+    """Automatic selection searches every visible provider supporting tracks."""
+    providers = []
+    for instance_id in ("first", "second", "third", "no-search"):
+        provider = Mock(spec=MusicProvider)
+        provider.instance_id = instance_id
+        provider.available = True
+        provider.supported_features = (
+            set() if instance_id == "no-search" else {ProviderFeature.SEARCH}
+        )
+        provider.supported_media_types = {MediaType.TRACK}
+        providers.append(provider)
+    with (
+        patch.object(
+            type(mass.music), "providers", new_callable=PropertyMock, return_value=providers
+        ),
+        patch.object(mass.config, "get_provider_configs", new_callable=AsyncMock, return_value=[]),
+        patch.object(
+            mass.music,
+            "resolve_visible_provider",
+            side_effect=lambda instance_id, **_: next(
+                provider for provider in providers if provider.instance_id == instance_id
+            ),
+        ),
+        patch.object(
+            mass.music, "search_provider", new_callable=AsyncMock, return_value=SearchResults()
+        ) as search,
+    ):
+        results = await mass.statistics.search_history_candidates(
+            ["Track"], ["Artist"], ["Album"], [""]
+        )
+    assert results == [SearchResults()]
+    assert [call.args[1] for call in search.await_args_list] == ["first", "second", "third"]
+
+
+async def test_history_candidates_reports_unloaded_music_source(mass: MusicAssistant) -> None:
+    """Automatic selection cannot silently omit an enabled music source."""
+    config = Mock(instance_id="offline", enabled=True)
+    with (
+        patch.object(type(mass.music), "providers", new_callable=PropertyMock, return_value=[]),
+        patch.object(
+            mass.config, "get_provider_configs", new_callable=AsyncMock, return_value=[config]
+        ),
+        patch(
+            "music_assistant.controllers.statistics.history.visible_music_sources",
+            return_value=None,
+        ),
+        pytest.raises(ResourceTemporarilyUnavailable, match="offline"),
+    ):
+        await mass.statistics.search_history_candidates(["Track"], ["Artist"], ["Album"], [""])
+
+
+async def test_import_provider_history_from_cached_search(mass: MusicAssistant) -> None:
+    """Cached candidate imports never fetch individual provider tracks."""
+    user = await mass.webserver.auth.create_user("cached-history-import")
+    provider = Mock(spec=MusicProvider)
+    provider.instance_id = "test-provider"
+    track = Track(
+        item_id="track",
+        provider="test",
+        name="Track",
+        duration=180,
+        provider_mappings={_provider_mapping("track")},
+        artists=UniqueList(
+            [
+                ItemMapping(
+                    item_id="artist", provider="test", media_type=MediaType.ARTIST, name="Artist"
+                )
+            ]
+        ),
+    )
+    with (
+        _as_user(user),
+        patch.object(mass.music, "resolve_visible_provider", return_value=provider),
+        patch.object(
+            mass.music,
+            "search_provider",
+            new_callable=AsyncMock,
+            return_value=SearchResults(tracks=[track]),
+        ) as search,
+        patch.object(mass.music.tracks, "get", new_callable=AsyncMock) as get_track,
+    ):
+
+        async def import_cached(track_id: str = "track", dry_run: bool = True) -> str:
+            return await mass.statistics.import_track_play(
+                track_id, 1_000, dry_run=dry_run, provider="test-provider", search_artist="Artist"
+            )
+
+        assert await import_cached() == "would_import"
+        assert await import_cached(dry_run=False) == "imported"
+        assert await import_cached() == "possible_duplicate"
+        with pytest.raises(MediaNotFoundError):
+            await import_cached("missing")
+        with pytest.raises(InvalidDataError):
+            await mass.statistics.import_track_play("track", 1_000, provider="test-provider")
+        search.side_effect = ResourceTemporarilyUnavailable("Cache expired")
+        with pytest.raises(ResourceTemporarilyUnavailable):
+            await import_cached()
+        assert all(call.kwargs["cache_only"] is True for call in search.await_args_list)
+        get_track.assert_not_awaited()
 
 
 async def test_history_events_filter_and_paginate_independently(mass: MusicAssistant) -> None:
@@ -221,6 +474,197 @@ async def test_import_history_preview_duplicates_and_user_isolation(mass: MusicA
     assert events[0].artists[0].item_id == artist.item_id
     assert ranking[0].play_count == 2
     assert not await mass.music.database.get_rows(DB_TABLE_MEDIA_PROGRESS, {"userid": user.user_id})
+
+
+async def test_import_unmatched_history_and_review_duplicates(mass: MusicAssistant) -> None:
+    """Unmatched plays remain visible and require explicit approval for duplicates."""
+    user = await mass.webserver.auth.create_user("unmatched-history")
+    other_user = await mass.webserver.auth.create_user("other-unmatched-history")
+    with _as_user(user):
+        assert (
+            await mass.statistics.import_unmatched_track_play("A Track", "An Artist", 1_000)
+            == "would_import"
+        )
+        assert await mass.statistics.get_play_history_events() == []
+        results = await asyncio.gather(
+            mass.statistics.import_unmatched_track_play("A Track", "An Artist", 1_000, False),
+            mass.statistics.import_unmatched_track_play("A Track", "An Artist", 1_000, False),
+        )
+        assert sorted(results) == ["imported", "possible_duplicate"]
+        assert (
+            await mass.statistics.import_unmatched_track_play("a track", "an artist", 1_000)
+            == "possible_duplicate"
+        )
+        assert (
+            await mass.statistics.import_unmatched_track_play(
+                "A Track", "An Artist", 1_000, dry_run=False, allow_duplicate=True
+            )
+            == "imported"
+        )
+        first_event = (await mass.statistics.get_play_history_events())[0]
+        await mass.music.database.insert(
+            DB_TABLE_PROVIDER_MAPPINGS,
+            {
+                "media_type": MediaType.TRACK.value,
+                "item_id": 999_999,
+                "provider_domain": first_event.provider,
+                "provider_instance": first_event.provider,
+                "provider_item_id": first_event.item_id,
+            },
+        )
+        await mass.music.database.execute(
+            f"UPDATE {DB_TABLE_PLAY_HISTORY} "
+            "SET artists = json_remove(artists, '$[0].is_playable') "
+            "WHERE provider = :provider",
+            {"provider": first_event.provider},
+        )
+        with (
+            patch(
+                "music_assistant.controllers.statistics.history.get_global_cache_value",
+                return_value={first_event.provider},
+            ),
+            patch(
+                "music_assistant.controllers.statistics.base.get_global_cache_value",
+                return_value={first_event.provider},
+            ),
+            patch(
+                "music_assistant.controllers.statistics.rankings.get_global_cache_value",
+                return_value={first_event.provider},
+            ),
+        ):
+            events = await mass.statistics.get_play_history_events()
+            tracks = await mass.statistics.get_top_items(MediaType.TRACK, period="all_time")
+            artists = await mass.statistics.get_top_items(MediaType.ARTIST, period="all_time")
+        with pytest.raises(InvalidDataError):
+            await mass.statistics.import_unmatched_track_play("  ", "An Artist", 1_000)
+        with pytest.raises(InvalidDataError):
+            await mass.statistics.import_unmatched_track_play("A Track", "An Artist", float("nan"))
+    with _as_user(other_user):
+        assert (
+            await mass.statistics.import_unmatched_track_play("A Track", "An Artist", 1_000)
+            == "would_import"
+        )
+
+    assert len(events) == 2
+    assert all(not event.available and event.name == "A Track" for event in events)
+    assert all(not event.is_playable for event in events)
+    assert events[0].artists[0].name == "An Artist"
+    assert not events[0].artists[0].is_playable
+    assert len(tracks) == len(artists) == 1
+    assert tracks[0].play_count == artists[0].play_count == 2
+    assert tracks[0].item.provider == first_event.provider
+    assert not tracks[0].item.available
+    assert not artists[0].item.available
+    assert not tracks[0].item.is_playable
+    assert not artists[0].item.is_playable
+    assert not await mass.music.database.get_rows(DB_TABLE_MEDIA_PROGRESS, {"userid": user.user_id})
+
+
+async def test_import_provider_history_without_adding_to_library(mass: MusicAssistant) -> None:
+    """A provider track can be imported without creating a library item."""
+    user = await mass.webserver.auth.create_user("provider-history")
+    track = Track(
+        item_id="remote-track",
+        provider="test-provider",
+        name="Provider Track",
+        duration=180,
+        provider_mappings={_provider_mapping("remote-track")},
+        artists=UniqueList(
+            [
+                Artist(
+                    item_id="remote-artist",
+                    provider="test-provider",
+                    name="Provider Artist",
+                    provider_mappings={_provider_mapping("remote-artist")},
+                )
+            ]
+        ),
+    )
+    with (
+        _as_user(user),
+        patch.object(
+            mass.music, "resolve_visible_provider", return_value=Mock(instance_id="test-provider")
+        ),
+        patch.object(
+            mass.music,
+            "search_provider",
+            new_callable=AsyncMock,
+            return_value=SearchResults(tracks=[track]),
+        ),
+    ):
+        assert (
+            await mass.statistics.import_track_play(
+                "remote-track", 1_000, provider="test-provider", search_artist="Provider Artist"
+            )
+            == "would_import"
+        )
+        assert (
+            await mass.statistics.import_track_play(
+                "remote-track",
+                1_000,
+                dry_run=False,
+                provider="test-provider",
+                search_artist="Provider Artist",
+            )
+            == "imported"
+        )
+        assert (
+            await mass.statistics.import_track_play(
+                "remote-track", 1_000, provider="test-provider", search_artist="Provider Artist"
+            )
+            == "possible_duplicate"
+        )
+        events = await mass.statistics.get_play_history_events()
+    assert len(events) == 1
+    assert (events[0].provider, events[0].item_id) == ("test-provider", "remote-track")
+    assert events[0].artists[0].name == "Provider Artist"
+    assert not await mass.music.database.get_rows(DB_TABLE_TRACKS)
+    assert not await mass.music.database.get_rows(DB_TABLE_MEDIA_PROGRESS, {"userid": user.user_id})
+
+
+async def test_unmatched_and_library_import_detect_each_other(mass: MusicAssistant) -> None:
+    """A matching historical import is reviewed regardless of import order."""
+    user = await mass.webserver.auth.create_user("cross-source-history")
+    artist = await mass.music.artists.add_item_to_library(
+        Artist(
+            item_id="0",
+            provider="library",
+            name="Cross Artist",
+            provider_mappings={_provider_mapping("cross-artist")},
+        )
+    )
+    track = await mass.music.tracks.add_item_to_library(
+        Track(
+            item_id="0",
+            provider="library",
+            name="Cross Track",
+            duration=180,
+            provider_mappings={_provider_mapping("cross-track")},
+            artists=UniqueList([artist]),
+        )
+    )
+    with _as_user(user):
+        assert (
+            await mass.statistics.import_track_play(track.item_id, 1_000, dry_run=False)
+            == "imported"
+        )
+        assert (
+            await mass.statistics.import_unmatched_track_play("Cross Track", "Cross Artist", 1_000)
+            == "possible_duplicate"
+        )
+        assert (
+            await mass.statistics.import_unmatched_track_play(
+                "Cross Track", "Cross Artist", 2_000, dry_run=False
+            )
+            == "imported"
+        )
+        assert await mass.statistics.import_track_play(track.item_id, 2_000) == "possible_duplicate"
+        assert (
+            await mass.statistics.import_track_play(
+                track.item_id, 2_000, dry_run=False, allow_duplicate=True
+            )
+            == "imported"
+        )
 
 
 async def test_top_items_counts_history_not_media_progress(mass: MusicAssistant) -> None:

@@ -244,23 +244,92 @@ async def get_play_history_events(
     return {"items": [item.to_dict() for item in items]}
 
 
+@mcp_tool("search_history_candidates", Scope.LIBRARY_READ)
+async def search_history_candidates(
+    mass: MusicAssistant,
+    titles: list[str],
+    artists: list[str],
+    albums: list[str],
+    recording_mbids: list[str],
+    providers: list[str] | None = None,
+) -> dict[str, Any]:
+    """
+    Find historical track candidates using bounded searches on selected providers.
+
+    Results follow the input order. Null means the provider results were incomplete.
+    A single candidate is not proof of identity.
+
+    :param titles: Track titles.
+    :param artists: Corresponding artists; at most five distinct artists.
+    :param albums: Corresponding albums; use an empty string when unknown.
+    :param recording_mbids: Corresponding recording MBIDs; use an empty string when unknown.
+    :param providers: Provider instance IDs, or None for all searchable music sources.
+    """
+    results = await mass.statistics.search_history_candidates(
+        titles, artists, albums, recording_mbids, providers
+    )
+    return {"results": [result.to_dict() if result is not None else None for result in results]}
+
+
 @mcp_tool("import_track_play", Scope.LIBRARY_WRITE)
 async def import_track_play(
-    mass: MusicAssistant, track_id: str, played_at: float, dry_run: bool = True
+    mass: MusicAssistant,
+    track_id: str,
+    played_at: float,
+    dry_run: bool = True,
+    allow_duplicate: bool = False,
+    provider: str = "library",
+    search_artist: str | None = None,
 ) -> dict[str, str]:
     """
-    Preview or import one historical play of a library track.
+    Preview or import one historical play of a library or provider track.
 
     An exact track and timestamp match is reported as a possible duplicate. Other duplicates
     cannot be detected automatically.
 
-    :param track_id: The library track ID.
+    :param track_id: Track ID on the selected provider.
     :param played_at: The play time in Unix seconds.
     :param dry_run: Preview without changing history; defaults to True.
+    :param allow_duplicate: Import a possible duplicate after explicit user approval.
+    :param provider: Provider instance or domain, or ``library`` for a library track.
+    :param search_artist: Artist from a prior candidate search, required for provider imports.
     """
     return {
         "status": await mass.statistics.import_track_play(
-            track_id=track_id, played_at=played_at, dry_run=dry_run
+            track_id=track_id,
+            played_at=played_at,
+            dry_run=dry_run,
+            allow_duplicate=allow_duplicate,
+            provider=provider,
+            search_artist=search_artist,
+        )
+    }
+
+
+@mcp_tool("import_unmatched_track_play", Scope.LIBRARY_WRITE)
+async def import_unmatched_track_play(
+    mass: MusicAssistant,
+    name: str,
+    artist: str,
+    played_at: float,
+    dry_run: bool = True,
+    allow_duplicate: bool = False,
+) -> dict[str, str]:
+    """
+    Preview or import a historical play without a music-provider item.
+
+    The item is not playable. A matching title and timestamp can be a possible duplicate,
+    not proof of one. Use allow_duplicate only with explicit user approval.
+
+    :param name: Track title.
+    :param artist: Artist credited on the play.
+    :param played_at: Play time in Unix seconds.
+    :param dry_run: Preview without changing history; defaults to True.
+    :param allow_duplicate: Import a possible duplicate after explicit user approval.
+    """
+    return {
+        "status": await mass.statistics.import_unmatched_track_play(
+            name, artist, played_at, dry_run=dry_run, allow_duplicate=allow_duplicate
         )
     }
 

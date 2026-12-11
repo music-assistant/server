@@ -150,7 +150,61 @@ async def test_import_history_tool_previews_by_default(
         )
 
     assert _body(response)["result"]["structuredContent"] == {"status": "would_import"}
-    importer.assert_awaited_once_with(track_id="42", played_at=1_000.25, dry_run=True)
+    importer.assert_awaited_once_with(
+        track_id="42",
+        played_at=1_000.25,
+        dry_run=True,
+        allow_duplicate=False,
+        provider="library",
+        search_artist=None,
+    )
+
+
+async def test_history_candidates_tool_forwards_results(
+    mass: MusicAssistant, admin_token: str
+) -> None:
+    """The MCP tool forwards bounded search inputs and incomplete results."""
+    arguments = {
+        "titles": ["Title"],
+        "artists": ["Artist"],
+        "albums": ["Album"],
+        "recording_mbids": [""],
+        "providers": ["test-provider"],
+    }
+    with patch.object(
+        mass.statistics, "search_history_candidates", AsyncMock(return_value=[None])
+    ) as search:
+        response = await _post(
+            mass,
+            _call("search_history_candidates", arguments),
+            admin_token,
+            headers={"MCP-Protocol-Version": "2025-06-18"},
+        )
+    assert _body(response)["result"]["structuredContent"] == {"results": [None]}
+    search.assert_awaited_once_with(["Title"], ["Artist"], ["Album"], [""], ["test-provider"])
+
+
+async def test_import_unmatched_history_tool_previews_by_default(
+    mass: MusicAssistant, admin_token: str
+) -> None:
+    """The unmatched import tool previews without accepting duplicates by default."""
+    with patch.object(
+        mass.statistics, "import_unmatched_track_play", AsyncMock(return_value="would_import")
+    ) as importer:
+        response = await _post(
+            mass,
+            _call(
+                "import_unmatched_track_play",
+                {"name": "Track", "artist": "Artist", "played_at": 1_000.25},
+            ),
+            admin_token,
+            headers={"MCP-Protocol-Version": "2025-06-18"},
+        )
+
+    assert _body(response)["result"]["structuredContent"] == {"status": "would_import"}
+    importer.assert_awaited_once_with(
+        "Track", "Artist", 1_000.25, dry_run=True, allow_duplicate=False
+    )
 
 
 async def test_control_player(mass: MusicAssistant, admin_token: str) -> None:
