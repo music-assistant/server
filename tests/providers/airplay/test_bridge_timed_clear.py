@@ -19,10 +19,11 @@ from aiosendspin.noise.trust_store import InMemoryServerPairingStore
 from aiosendspin.server import SendspinServer
 from aiosendspin.server.audio import AudioFormat
 
-from music_assistant.providers.airplay.constants import ClockReadiness
+from music_assistant.providers.airplay.constants import AIRPLAY_GROUP_START_LEAD_MS, ClockReadiness
 from music_assistant.providers.airplay.sendspin_bridge import (
     BRIDGE_COLD_START_LEAD_MS,
-    BRIDGE_WARM_START_LEAD_MS,
+    BRIDGE_MIN_BUFFER_MS,
+    BRIDGE_REPLACE_MARGIN_MS,
     MAX_DEVICE_BUFFER_SECONDS,
     SendspinAirPlayBridge,
 )
@@ -292,24 +293,27 @@ async def test_once_the_cli_plays_a_cut_can_come_as_close_as_a_warm_start() -> N
     """
     The lead of a cold start only holds until the CLI is connected and anchored.
 
-    The stream then takes a cut the lead of a connected CLI ahead, and none closer.
+    The stream then takes a cut the lead of a connected CLI ahead, or the buffer it keeps
+    the bridge supplied with when that is longer, and none closer.
     """
     rig = _Rig()
     await rig.start()
     try:
         await rig.commit(20, level=0)
-        await rig.advance(3)
-        warm_lead_s = BRIDGE_WARM_START_LEAD_MS / 1000
+        await rig.advance(4)
+        connected_lead_s = (
+            max(AIRPLAY_GROUP_START_LEAD_MS + BRIDGE_REPLACE_MARGIN_MS, BRIDGE_MIN_BUFFER_MS) / 1000
+        )
         held = len(rig.heard())
 
-        assert not await rig.cut(seconds_ahead=warm_lead_s - 0.1)
+        assert not await rig.cut(seconds_ahead=connected_lead_s - 0.1)
         assert len(rig.heard()) == held
         rig.cli.stream.replace_written_audio.assert_not_called()
 
-        assert warm_lead_s + 0.1 < BRIDGE_COLD_START_LEAD_MS / 1000
-        assert await rig.cut(seconds_ahead=warm_lead_s + 0.1)
+        assert connected_lead_s + 0.1 < BRIDGE_COLD_START_LEAD_MS / 1000
+        assert await rig.cut(seconds_ahead=connected_lead_s + 0.1)
 
-        cut_frame = round((3 + warm_lead_s + 0.1 - BRIDGE_COLD_START_LEAD_MS / 1000) * 44100)
+        cut_frame = round((4 + connected_lead_s + 0.1 - BRIDGE_COLD_START_LEAD_MS / 1000) * 44100)
         await rig.commit(20, level=20_000)
         await rig.advance(6)
         heard = rig.heard()
