@@ -48,6 +48,7 @@ class HistoryMixin(_StatisticsBase):
         albums: list[str],
         recording_mbids: list[str],
         providers: list[str] | None = None,
+        search_by_title: bool = False,
     ) -> list[SearchResults | None]:
         """
         Find provider candidates for historical tracks using bounded artist searches.
@@ -62,9 +63,12 @@ class HistoryMixin(_StatisticsBase):
         :param albums: Corresponding album titles, or an empty string when unknown.
         :param recording_mbids: Corresponding MusicBrainz recording IDs, or empty strings.
         :param providers: Visible provider instance IDs, or None for all searchable music sources.
+        :param search_by_title: Search for one selected track by artist and title.
         """
         if not 1 <= len(titles) <= 200:
             raise InvalidDataError("Provide between 1 and 200 tracks")
+        if search_by_title and len(titles) != 1:
+            raise InvalidDataError("A title search requires exactly one selected track")
         if (
             len(artists) != len(titles)
             or len(albums) != len(titles)
@@ -117,9 +121,10 @@ class HistoryMixin(_StatisticsBase):
         incomplete: set[str] = set()
         for key, artist in artist_names.items():
             found[key] = []
+            search_query = f"{artist} {titles[0].strip()}" if search_by_title else artist
             for instance_id in providers:
                 results = await self.mass.music.search_provider(
-                    artist,
+                    search_query,
                     instance_id,
                     [MediaType.TRACK],
                     limit=50,
@@ -163,7 +168,8 @@ class HistoryMixin(_StatisticsBase):
                     )
                 )
                 and (
-                    (
+                    search_by_title
+                    or (
                         bool(mbid)
                         and any(
                             kind == ExternalID.MB_RECORDING and value.casefold() == mbid.casefold()
@@ -272,6 +278,7 @@ class HistoryMixin(_StatisticsBase):
         allow_duplicate: bool = False,
         provider: str = "library",
         search_artist: str | None = None,
+        search_title: str | None = None,
     ) -> Literal["would_import", "imported", "possible_duplicate"]:
         """
         Preview or import one completed play of a library or provider track.
@@ -289,6 +296,7 @@ class HistoryMixin(_StatisticsBase):
         :param allow_duplicate: Import a possible duplicate after explicit user approval.
         :param provider: Provider instance or domain, or ``library`` for a library track.
         :param search_artist: Artist from a prior candidate search, required for provider imports.
+        :param search_title: Title from a prior single-track search, if applicable.
         """
         user = get_current_user()
         if user is None:
@@ -298,7 +306,7 @@ class HistoryMixin(_StatisticsBase):
         if not math.isfinite(played_at) or played_at <= 0 or played_at > time.time():
             raise InvalidDataError("Play timestamp must be in the past")
         if provider == "library":
-            if search_artist is not None:
+            if search_artist is not None or search_title is not None:
                 raise InvalidDataError("Candidate imports require a provider instance")
             track = await self.mass.music.tracks.get_visible_library_item_by_prov_id(
                 track_id, "library"
@@ -308,9 +316,14 @@ class HistoryMixin(_StatisticsBase):
         else:
             if search_artist is None or not search_artist.strip():
                 raise InvalidDataError("Provider imports require a prior artist search")
+            if search_title is not None and not search_title.strip():
+                raise InvalidDataError("Search title must not be empty")
             provider = self.mass.music.resolve_visible_provider(provider, strict=True).instance_id
+            search_query = search_artist.strip()
+            if search_title is not None:
+                search_query = f"{search_query} {search_title.strip()}"
             results = await self.mass.music.search_provider(
-                search_artist.strip(),
+                search_query,
                 provider,
                 [MediaType.TRACK],
                 limit=50,
