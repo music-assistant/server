@@ -59,3 +59,14 @@ async def test_catalog_rows_are_empty_when_the_api_has_nothing() -> None:
 
     assert await YandexMusicProvider.browse(provider, f"{INSTANCE}://catalog/chart") == []
     assert await YandexMusicProvider.browse(provider, f"{INSTANCE}://catalog/new_releases") == []
+
+
+@pytest.mark.asyncio
+async def test_chart_folder_can_be_played_by_item_id() -> None:
+    """Playing the folder by its item id resolves the chart tracks, not the library."""
+    provider = _provider()
+    track = Mock()
+    provider._get_chart_recommendations = AsyncMock(return_value=Mock(items=[track]))
+
+    assert await YandexMusicProvider.browse(provider, f"{INSTANCE}://chart") == [track]
+    assert await YandexMusicProvider.browse(provider, f"{INSTANCE}://chart/next") == []

@@ -109,6 +109,7 @@ class _BrowseRouter:
             else (
                 _BrowseRoute(lambda p: p.subpath == MY_WAVES_HUB_FOLDER_ID, self._my_waves_hub),
                 _BrowseRoute(lambda p: p.subpath == CATALOG_FOLDER_ID, self._catalog),
+                _BrowseRoute(lambda p: p.subpath == "chart", self._chart),
                 _BrowseRoute(lambda p: p.subpath == MY_WAVE_PLAYLIST_ID, self._my_wave),
                 _BrowseRoute(
                     lambda p: (
@@ -453,3 +454,9 @@ class _BrowseRouter:
             if isinstance(item, BrowseFolder) and item.path and item.path.startswith(legacy_base):
                 item.path = new_base + item.path[len(legacy_base) :]
         return items
+
+    async def _chart(self, path: _BrowsePath) -> _BrowseResult:
+        """Resolve the playable Chart folder by its item id."""
+        if path.sub_subpath:
+            return []
+        return await self.provider._browse_chart()
