@@ -167,6 +167,7 @@ TRACK_EXTENSIONS = {
     "ts",
     "m2ts",
     "mp+",
+    "mka",
 }
 PLAYLIST_EXTENSIONS = {"m3u", "pls", "m3u8"}
 CUE_EXTENSIONS = {"cue"}

@@ -25,6 +25,7 @@ from music_assistant_models.errors import InvalidDataError
 if TYPE_CHECKING:
     from mutagen._vorbis import VCommentDict
     from mutagen.apev2 import APEv2
+    from mutagen.asf import ASFTags
     from mutagen.id3 import ID3Tags
     from mutagen.mp4 import MP4Tags
 
@@ -68,6 +69,28 @@ _ALBUM_DATE_TAGS = ("date", "originaldate", "tdor", "originalyear", "tory")
 # ffprobe surfaces these but keeps only the first value, so we read them with mutagen instead.
 _NARRATOR_TAGS = ("narrator", "narratedby")
 _WRITER_TAGS = ("writers", "writer")
+
+# ASF attributes ffprobe leaves under their raw name or cuts down to their first value:
+# (attribute, result key)
+_ASF_SINGLE_ATTRIBUTES = (
+    ("WM/Year", "date"),
+    ("WM/OriginalReleaseTime", "originaldate"),
+    ("WM/OriginalReleaseYear", "originalyear"),
+    ("WM/Lyrics", "lyrics"),
+    ("WM/TitleSortOrder", "titlesort"),
+    ("WM/AlbumSortOrder", "albumsort"),
+)
+_ASF_LIST_ATTRIBUTES = (
+    ("WM/ARTISTS", "artists"),
+    ("WM/ALBUMARTISTS", "albumartists"),
+    ("WM/Genre", "genre"),
+    ("MusicBrainz/Artist Id", "musicbrainzartistid"),
+    ("MusicBrainz/Album Artist Id", "musicbrainzalbumartistid"),
+    ("WM/Barcode", "barcode"),
+    ("WM/ISRC", "isrc"),
+    ("WM/ArtistSortOrder", "artistsort"),
+    ("WM/AlbumArtistSortOrder", "albumartistsort"),
+)
 
 # MP4 atoms copied straight into the result: (atom, result key)
 _MP4_SINGLE_ATOMS = (
@@ -1720,12 +1743,59 @@ def _parse_apev2_tags(tags: APEv2) -> dict[str, Any]:
     return result
 
 
+def _asf_get_values(tags: ASFTags, name: str) -> list[str]:
+    """
+    Get the values of an ASF attribute as text.
+
+    :param tags: ASFTags from mutagen.
+    :param name: Attribute name (case sensitive).
+    """
+    values = tags.get(name, [])  # type: ignore[no-untyped-call]
+    return [text for value in values if (text := str(value))]
+
+
+def _parse_asf_tags(tags: ASFTags) -> dict[str, Any]:
+    """
+    Parse ASF tags (WMA files) from mutagen ASFTags object.
+
+    Only the tags ffprobe does not read in full are parsed here.
+    See: https://picard-docs.musicbrainz.org/en/appendices/tag_mapping.html
+
+    :param tags: The ASFTags object from mutagen.
+    """
+    result: dict[str, Any] = {}
+
+    # Author and WM/AlbumArtist may hold one value per artist, of which ffprobe keeps the first
+    if len(artists := _asf_get_values(tags, "Author")) > 1:
+        result["artists"] = artists
+    if len(albumartists := _asf_get_values(tags, "WM/AlbumArtist")) > 1:
+        result["albumartists"] = albumartists
+
+    # the explicit WM/ARTISTS and WM/ALBUMARTISTS take precedence over these
+    for name, key in _ASF_LIST_ATTRIBUTES:
+        if values := _asf_get_values(tags, name):
+            result[key] = values
+    for name, key in _ASF_SINGLE_ATTRIBUTES:
+        if values := _asf_get_values(tags, name):
+            result[key] = values[0]
+
+    # Compilation flag, which Picard writes as text instead of a bool
+    if compilation := _asf_get_values(tags, "WM/IsCompilation"):
+        result["compilation"] = "1" if compilation[0] in ("1", "True") else "0"
+
+    # album type may be multi-value; join them
+    if albumtypes := _asf_get_values(tags, "MusicBrainz/Album Type"):
+        result["musicbrainzalbumtype"] = ";".join(albumtypes)
+
+    return result
+
+
 def parse_tags_mutagen(input_file: str, fd: int | None = None) -> dict[str, Any]:
     """
     Parse tags from an audio file using Mutagen.
 
     Supports Vorbis comments (FLAC, OGG), ID3 tags (MP3), MP4 tags (AAC/M4A/ALAC),
-    and APEv2 tags (WavPack, Musepack, Monkey's Audio).
+    APEv2 tags (WavPack, Musepack, Monkey's Audio) and ASF tags (WMA).
 
     :param input_file: Path to the audio file.
     :param fd: An open descriptor of the audio file to read it through instead of its path.
@@ -1733,6 +1803,7 @@ def parse_tags_mutagen(input_file: str, fd: int | None = None) -> dict[str, Any]
     import mutagen  # noqa: PLC0415
     from mutagen._vorbis import VCommentDict  # noqa: PLC0415
     from mutagen.apev2 import APEv2  # noqa: PLC0415
+    from mutagen.asf import ASFTags  # noqa: PLC0415
     from mutagen.id3 import ID3Tags  # noqa: PLC0415
     from mutagen.mp4 import MP4Tags  # noqa: PLC0415
 
@@ -1759,6 +1830,9 @@ def parse_tags_mutagen(input_file: str, fd: int | None = None) -> dict[str, Any]
         # Check if ID3 tags (MP3, AIFF, WAV, etc.)
         elif isinstance(audio.tags, ID3Tags):
             result = _parse_id3_tags(audio.tags)
+        # Check if ASF tags (WMA)
+        elif isinstance(audio.tags, ASFTags):
+            result = _parse_asf_tags(audio.tags)
 
         return result
     except Exception as err:  # noqa: BLE001 - mutagen raises undocumented errors

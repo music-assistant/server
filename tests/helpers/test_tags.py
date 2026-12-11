@@ -20,6 +20,7 @@ from aiohttp.test_utils import TestServer
 from music_assistant_models.errors import InvalidDataError
 from mutagen._vorbis import VCommentDict
 from mutagen.apev2 import APEv2
+from mutagen.asf import ASF, ASFTags
 from mutagen.flac import FLAC
 from mutagen.id3 import ID3, TCOM, TDOR, TDRC, TPE2, TSST, TXXX, UFID
 from mutagen.mp4 import MP4, MP4FreeForm
@@ -30,6 +31,7 @@ from music_assistant.helpers import tags
 from music_assistant.helpers.process import AsyncProcess
 from music_assistant.helpers.tags import (
     _parse_apev2_tags,
+    _parse_asf_tags,
     _parse_id3_tags,
     _parse_mp4_tags,
     _parse_vorbis_tags,
@@ -2007,3 +2009,82 @@ def test_split_items_splits_on_nul() -> None:
         "Disco",
         "Funk",
     )
+
+
+WMA_ARTIST_MBIDS = ("b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d", "0383dadf-2a4e-4d10-a46a-e9e041da8eb3")
+
+
+def _make_wma(path: pathlib.Path) -> None:
+    """Create a short WMA file without tags."""
+    subprocess.run(  # noqa: S603
+        [  # noqa: S607
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "0.5",
+            "-c:a", "wmav2", "-fflags", "+bitexact", "-map_metadata", "-1", str(path),
+        ],
+        check=True,
+    )  # fmt: skip
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+async def test_wma_tags_written_by_picard_are_read_in_full(tmp_path: pathlib.Path) -> None:
+    """The tags Picard writes to a WMA file are read in full, also those ffprobe drops."""
+    dest = tmp_path / "track.wma"
+    _make_wma(dest)
+    asf = ASF(str(dest))  # type: ignore[no-untyped-call]
+    asf["Author"] = "Artist One & Artist Two"
+    asf["WM/ARTISTS"] = ["Artist One", "Artist Two"]
+    asf["MusicBrainz/Artist Id"] = list(WMA_ARTIST_MBIDS)
+    asf["WM/Genre"] = ["Rock", "Pop"]
+    asf["WM/Year"] = "2015-03-07"
+    asf["WM/OriginalReleaseTime"] = "1978-06-01"
+    asf["WM/ISRC"] = "USRC17607839"
+    asf["WM/Barcode"] = "012345678905"
+    asf["WM/Lyrics"] = "Some lyrics"
+    asf["WM/IsCompilation"] = "1"
+    asf["WM/TitleSortOrder"] = "Title, The"
+    asf["WM/ArtistSortOrder"] = ["One, Artist", "Two, Artist"]
+    asf.save()
+
+    _tags = await tags.async_parse_tags(str(dest))
+
+    assert _tags.artists == ("Artist One", "Artist Two")
+    assert _tags.musicbrainz_artistids == WMA_ARTIST_MBIDS
+    assert _tags.genres == ("Rock", "Pop")
+    assert _tags.year == 2015
+    assert _tags.release_date == datetime(1978, 6, 1, tzinfo=UTC)
+    assert _tags.isrc == ("USRC17607839",)
+    assert _tags.barcode == "0012345678905"
+    assert _tags.lyrics == "Some lyrics"
+    assert _tags.is_compilation
+    assert _tags.title_sort == "Title, The"
+    assert _tags.artist_sort_names == ("One, Artist", "Two, Artist")
+
+
+def test_parse_asf_tags_multi_value_author_and_album_artist() -> None:
+    """Several values of Author or WM/AlbumArtist name one artist each."""
+    asf_tags = ASFTags()
+    asf_tags["Author"] = ["Artist One", "Artist Two"]
+    asf_tags["WM/AlbumArtist"] = ["Album Artist One", "Album Artist Two"]
+
+    result = _parse_asf_tags(asf_tags)
+
+    assert result["artists"] == ["Artist One", "Artist Two"]
+    assert result["albumartists"] == ["Album Artist One", "Album Artist Two"]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("1", True),
+        ("0", False),
+        (True, True),
+        (False, False),
+    ],
+)
+def test_parse_asf_tags_compilation_flag(value: str | bool, expected: bool) -> None:
+    """The compilation flag is read as the text Picard writes and as the bool ASF defines."""
+    asf_tags = ASFTags()
+    asf_tags["WM/IsCompilation"] = [value]
+
+    assert _tags_with(_parse_asf_tags(asf_tags)).is_compilation is expected
