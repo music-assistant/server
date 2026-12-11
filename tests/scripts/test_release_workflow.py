@@ -1258,77 +1258,76 @@ def test_release_workflow_resolves_the_exact_source_of_its_version() -> None:
 
 
 @pytest.mark.parametrize(
-    ("channel", "version", "branch", "requested", "expected"),
+    ("channel", "version"),
     [
-        ("stable", "2.10.17", "stable", "", "BASE_IMAGE_VERSION_STABLE"),
-        ("stable", "2.11.0", "rc", "", "BASE_IMAGE_VERSION_RC"),
-        ("rc", "2.11.0rc2", "rc", "", "BASE_IMAGE_VERSION_RC"),
-        ("beta", "2.12.0b1", "dev", "", "BASE_IMAGE_VERSION_BETA"),
-        ("nightly", "2.12.0.dev2026121004", "dev", "", "BASE_IMAGE_VERSION_NIGHTLY"),
-        ("stable", "2.10.17", "stable", "1.6.2", "1.6.2"),
+        ("stable", "2.10.17"),
+        ("rc", "2.11.0rc2"),
+        ("beta", "2.12.0b1"),
+        ("nightly", "2.12.0.dev2026121004"),
     ],
 )
-def test_release_builds_on_the_base_image_of_its_branch(
-    tmp_path: Path, channel: str, version: str, branch: str, requested: str, expected: str
+def test_release_publishes_all_but_stable_as_prerelease(
+    tmp_path: Path, channel: str, version: str
 ) -> None:
-    """A release builds on its branch's pin: a stable X.Y.0 on the RC pin, as it ships an RC."""
+    """Every release except a stable one is published as a prerelease."""
     returncode, outputs, log = _run_release_step(
-        tmp_path,
-        "resolve",
-        "Validate version",
-        {
-            "BRANCH": branch,
-            "CHANNEL": channel,
-            "VERSION": version,
-            "REQUESTED_BASE_IMAGE_VERSION": requested,
-        },
+        tmp_path, "resolve", "Validate version", {"CHANNEL": channel, "VERSION": version}
     )
 
     assert returncode == 0, log
-    assert outputs["base_image_version"] == expected
-    assert outputs["is_prerelease"] == str(channel != "stable").lower()
+    assert outputs == {"is_prerelease": str(channel != "stable").lower()}
+
+
+def test_release_tests_and_builds_on_the_base_image_of_its_source() -> None:
+    """The release tests and builds its exact source on the base image its Dockerfile pins."""
+    workflow = cast("dict[str, Any]", yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8")))
+    checkout_step = _workflow_step(workflow, "exact_image", "Check out release source")
+    build_step = _workflow_step(workflow, "exact_image", "Build and push exact image")
+
+    assert workflow["jobs"]["preflight"]["with"] == {
+        "ref": "${{ needs.resolve.outputs.source_sha }}"
+    }
+    assert checkout_step["with"]["ref"] == "${{ needs.resolve.outputs.source_sha }}"
+    assert build_step["with"]["file"] == "source/Dockerfile"
+    assert "BASE_IMAGE_VERSION" not in build_step["with"]["build-args"]
 
 
 @pytest.mark.parametrize(
-    ("target_branch", "pin"),
+    ("base_image_arg", "version"),
     [
-        ("stable", "BASE_IMAGE_VERSION_STABLE"),
-        ("refs/heads/stable", "BASE_IMAGE_VERSION_STABLE"),
-        ("rc", "BASE_IMAGE_VERSION_RC"),
-        ("refs/heads/rc", "BASE_IMAGE_VERSION_RC"),
-        ("dev", "BASE_IMAGE_VERSION_NIGHTLY"),
-        ("refs/heads/dev", "BASE_IMAGE_VERSION_NIGHTLY"),
+        ("ARG BASE_IMAGE_VERSION=1.2.3", "1.2.3"),
+        ("ARG BASE_IMAGE_VERSION=latest", None),
+        ("", None),
     ],
 )
-def test_tests_run_on_the_base_image_their_branch_releases_with(
-    tmp_path: Path, target_branch: str, pin: str
+def test_tests_run_on_the_base_image_the_dockerfile_pins(
+    tmp_path: Path, base_image_arg: str, version: str | None
 ) -> None:
-    """The test workflow reads the pin of its target branch from the release workflow."""
-    # each pin gets its own name as value, so the test tells them apart
-    release, pins = re.subn(
-        r'^(  (BASE_IMAGE_VERSION_\w+): )"[^"]*"',
-        r'\1"\2"',
-        RELEASE_WORKFLOW.read_text(encoding="utf-8"),
-        flags=re.MULTILINE,
-    )
-    assert pins == 4
-    (tmp_path / ".github" / "workflows").mkdir(parents=True)
-    (tmp_path / ".github" / "workflows" / "release.yml").write_text(release, encoding="utf-8")
-    test_workflow = yaml.safe_load(
-        (ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
-    )
-    step = next(
-        step for step in test_workflow["jobs"]["changes"]["steps"] if step.get("id") == "pytest"
+    """The test workflow runs in the base image version the Dockerfile pins, and needs one."""
+    (tmp_path / "Dockerfile").write_text(
+        f"{base_image_arg}\nFROM ghcr.io/music-assistant/base:$BASE_IMAGE_VERSION\n",
+        encoding="utf-8",
     )
 
-    returncode, outputs, log = _run_script(
-        tmp_path,
-        step["run"],
-        {"MODE": "full", "INPUT_VERSION": "", "TARGET_BRANCH": target_branch},
-    )
+    returncode, outputs, log = _run_test_container_step(tmp_path)
+
+    if version is None:
+        assert returncode == 1, log
+        assert "::error::Dockerfile must pin ARG BASE_IMAGE_VERSION" in log
+        assert "base_image_version" not in outputs
+    else:
+        assert returncode == 0, log
+        assert outputs == {"base_image_version": version, "shards": "[1,2,3]"}
+
+
+def test_dockerfile_pins_the_base_image_its_tests_run_on(tmp_path: Path) -> None:
+    """The repository's Dockerfile pins a base image version the test workflow accepts."""
+    shutil.copy(ROOT / "Dockerfile", tmp_path / "Dockerfile")
+
+    returncode, outputs, log = _run_test_container_step(tmp_path)
 
     assert returncode == 0, log
-    assert outputs["base_image_version"] == pin
+    assert re.fullmatch(r"\d+\.\d+\.\d+", outputs["base_image_version"])
 
 
 def test_release_workflow_moves_stable_after_the_release() -> None:
@@ -1615,6 +1614,15 @@ def _run_release_step(
     )
     (tmp_path / ".release-workflow").symlink_to(ROOT)
     return _run_script(tmp_path, script, env)
+
+
+def _run_test_container_step(tmp_path: Path) -> tuple[int, dict[str, str], str]:
+    workflow = cast(
+        "dict[str, Any]",
+        yaml.safe_load((ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")),
+    )
+    step = _workflow_step(workflow, "changes", "Determine test container and shards")
+    return _run_script(tmp_path, step["run"], {"MODE": "full"})
 
 
 def _run_script(

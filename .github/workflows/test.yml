@@ -22,10 +22,6 @@ on:
         description: "Git ref to checkout"
         required: false
         type: string
-      base_image_version:
-        description: "Base image version to run the tests in (default: the target branch's pin in release.yml)"
-        required: false
-        type: string
 
 permissions:
   contents: read
@@ -80,27 +76,16 @@ jobs:
           gh api --paginate \
             "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" \
             --jq '.[] | .filename, (.previous_filename // empty)' | python3 scripts/ci_test_scope.py
-      # Tests run in the production base image (Dockerfile.base) pinned in release.yml for
-      # the branch this code ships from: stable's pin for stable, the RC pin for rc, the nightly
-      # pin otherwise.
+      # Tests run in the production base image (Dockerfile.base) that the code's own
+      # Dockerfile builds on.
       - name: Determine test container and shards
         id: pytest
         env:
           MODE: ${{ steps.scope.outputs.mode }}
-          INPUT_VERSION: ${{ inputs.base_image_version }}
-          TARGET_BRANCH: ${{ github.base_ref || github.event.merge_group.base_ref || github.ref }}
         run: |
-          case "$TARGET_BRANCH" in
-            stable | refs/heads/stable) pin=BASE_IMAGE_VERSION_STABLE ;;
-            rc | refs/heads/rc) pin=BASE_IMAGE_VERSION_RC ;;
-            *) pin=BASE_IMAGE_VERSION_NIGHTLY ;;
-          esac
-          version="$INPUT_VERSION"
-          if [ -z "$version" ]; then
-            version=$(sed -n "s/^ *$pin: *\"\([^\"]*\)\".*/\1/p" .github/workflows/release.yml)
-          fi
-          if [ -z "$version" ]; then
-            echo "::error::Could not read $pin from .github/workflows/release.yml"
+          version=$(sed -n 's/^ARG BASE_IMAGE_VERSION=//p' Dockerfile)
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Dockerfile must pin ARG BASE_IMAGE_VERSION to a version like 1.7.4, found '$version'"
             exit 1
           fi
           if [ "$MODE" = "full" ]; then shards="[1,2,3]"; else shards="[1]"; fi
