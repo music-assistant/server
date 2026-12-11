@@ -15,6 +15,7 @@ from music_assistant.constants import CONF_PROVIDERS
 from music_assistant.helpers.tags import AudioTags
 from music_assistant.mass import MusicAssistant
 from music_assistant.providers.filesystem_local import LocalFileSystemProvider
+from music_assistant.providers.filesystem_local.constants import CACHE_CATEGORY_LYRICS_FILES
 
 INSTANCE_ID = "filesystem_local--music"
 PARSE_TAGS_TARGET = "music_assistant.providers.filesystem_local.async_parse_tags"
@@ -231,19 +232,69 @@ async def test_a_track_with_an_upper_case_extension_gets_its_lyrics_file(
     assert await _stored_lyrics(mass, track_path) == LYRICS
 
 
-async def test_refreshing_a_track_reads_a_lyrics_file_added_since_the_sync(
-    mass: MusicAssistant, tmp_path: Path
+@pytest.mark.parametrize("lyrics_file", ["First Song.lrc", "First Song.LRC"])
+async def test_reading_a_track_outside_a_sync_leaves_its_new_lyrics_file_to_the_sync(
+    mass: MusicAssistant, tmp_path: Path, lyrics_file: str
 ) -> None:
-    """Refreshing a track reads its new .lrc file right away, so the next sync leaves it be."""
+    """A track read outside a sync gets its new .lrc file, and the next sync still stores it."""
     music = tmp_path / "music"
     _write(music / TRACK_PATH, b"dummy audio", 1_900_000_000)
     provider = await _load_provider(mass, music)
     await _sync(provider)
-    _write(music / TRACK_PATH.replace(".mp3", ".LRC"), LYRICS.encode(), 1_950_000_000)
+    _write(
+        music / TRACK_PATH.replace("First Song.mp3", lyrics_file),
+        LYRICS.encode(),
+        1_950_000_000,
+    )
 
     with patch(PARSE_TAGS_TARGET, new=AsyncMock(side_effect=_tags(None))):
-        async with mass.cache.handle_refresh(True):
-            track = await provider.get_track(TRACK_PATH)
+        track = await provider.get_track(TRACK_PATH)
 
     assert track.metadata.lrc_lyrics == LYRICS
+    assert await _sync(provider) == 1
+    assert await _stored_lyrics(mass) == LYRICS
+
+
+@pytest.mark.parametrize("new_lyrics", [OTHER_LYRICS, None], ids=["changed", "removed"])
+async def test_a_lyrics_file_change_waits_for_its_track_to_be_stored(
+    mass: MusicAssistant, tmp_path: Path, new_lyrics: str | None
+) -> None:
+    """A sync that fails to store the track of a changed .lrc file leaves it to the next sync."""
+    music = tmp_path / "music"
+    lyrics_path = music / TRACK_PATH.replace(".mp3", ".lrc")
+    _write(music / TRACK_PATH, b"dummy audio", 1_900_000_000)
+    _write(lyrics_path, LYRICS.encode(), 1_900_000_000)
+    provider = await _load_provider(mass, music)
+    await _sync(provider)
+    if new_lyrics is None:
+        lyrics_path.unlink()
+    else:
+        _write(lyrics_path, new_lyrics.encode(), 2_000_000_000)
+
+    store = AsyncMock(side_effect=RuntimeError("database is locked"))
+    with patch.object(provider, "_add_track_to_library", new=store):
+        assert await _sync(provider) == 1
+    assert await _stored_lyrics(mass) == LYRICS
+
+    assert await _sync(provider) == 1
+    assert await _stored_lyrics(mass) == new_lyrics
     assert await _sync(provider) == 0
+
+
+async def test_a_lyrics_file_removed_with_its_track_leaves_nothing_behind(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """Removing a track together with its .lrc file leaves no lyrics change to later syncs."""
+    music = tmp_path / "music"
+    lyrics_path = music / TRACK_PATH.replace(".mp3", ".lrc")
+    _write(music / TRACK_PATH, b"dummy audio", 1_900_000_000)
+    _write(lyrics_path, LYRICS.encode(), 1_900_000_000)
+    _write(music / "The Band/Second Album/Other Song.mp3", b"dummy audio", 1_900_000_000)
+    provider = await _load_provider(mass, music)
+    await _sync(provider)
+
+    (music / TRACK_PATH).unlink()
+    lyrics_path.unlink()
+    await _sync(provider)
+
+    assert await mass.cache.get_all(INSTANCE_ID, CACHE_CATEGORY_LYRICS_FILES) == {}
