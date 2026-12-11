@@ -52,9 +52,10 @@ class HistoryMixin(_StatisticsBase):
         """
         Find provider candidates for historical tracks using bounded artist searches.
 
-        The result corresponds to the input order. None means a provider result reached
-        the search limit or lacks full track details. An empty result means no sufficiently
-        supported candidate was found, not that none exists.
+        The result corresponds to the input order. None means no candidate was found and
+        a provider result reached the search limit or lacks full track details. An empty
+        result means no sufficiently supported candidate was found. Candidate lists may
+        be incomplete and do not prove that no other matches exist.
 
         :param titles: Track titles.
         :param artists: Corresponding credited artists, at most five distinct artists.
@@ -136,9 +137,6 @@ class HistoryMixin(_StatisticsBase):
         ):
             await asyncio.sleep(0)
             key = artist.strip().casefold()
-            if key in incomplete:
-                matched.append(None)
-                continue
             candidates = [
                 track
                 for track in found[key]
@@ -175,7 +173,9 @@ class HistoryMixin(_StatisticsBase):
                     or bool(album)
                 )
             ]
-            matched.append(SearchResults(tracks=candidates))
+            matched.append(
+                None if not candidates and key in incomplete else SearchResults(tracks=candidates)
+            )
         return matched
 
     @api_command("statistics/play_history", required_scope=Scope.LIBRARY_READ)
