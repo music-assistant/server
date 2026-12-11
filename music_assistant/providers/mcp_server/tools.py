@@ -256,8 +256,8 @@ async def search_history_candidates(
     """
     Find historical track candidates using bounded searches on selected providers.
 
-    Results follow the input order. Null means the provider results were incomplete.
-    A single candidate is not proof of identity.
+    Results follow the input order. Null means no candidate was found in incomplete results.
+    Candidate lists may be incomplete, and a single candidate is not proof of identity.
 
     :param titles: Track titles.
     :param artists: Corresponding artists; at most five distinct artists.

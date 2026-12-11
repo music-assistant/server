@@ -230,6 +230,73 @@ async def test_history_candidates_reuse_bounded_core_search(mass: MusicAssistant
     )
 
 
+@pytest.mark.parametrize("partial_mapping", [False, True])
+async def test_history_candidates_include_matches_in_incomplete_provider_results(
+    mass: MusicAssistant, partial_mapping: bool
+) -> None:
+    """Return a match from incomplete results without declaring missing tracks absent."""
+    user = await mass.webserver.auth.create_user("full-history-search")
+    provider = Mock(spec=MusicProvider)
+    provider.instance_id = "test-provider"
+    provider.supported_features = {ProviderFeature.SEARCH}
+    provider.supported_media_types = {MediaType.TRACK}
+    artist = ItemMapping(
+        item_id="artist", provider="test-provider", media_type=MediaType.ARTIST, name="Artist"
+    )
+    album = ItemMapping(
+        item_id="album", provider="test-provider", media_type=MediaType.ALBUM, name="Album"
+    )
+    tracks = [
+        Track(
+            item_id=str(index),
+            provider="test-provider",
+            name="Found" if index == 49 else f"Other {index}",
+            artists=UniqueList([artist]),
+            album=album,
+            provider_mappings={_provider_mapping(str(index))},
+        )
+        for index in range(50)
+    ]
+    provider_results = SearchResults(
+        tracks=(
+            [tracks[-1], ItemMapping(item_id="partial", provider="test-provider", name="Partial")]
+            if partial_mapping
+            else tracks
+        )
+    )
+    with (
+        _as_user(user),
+        patch(
+            "music_assistant_models.media_items.media_item.get_global_cache_value",
+            return_value={"test-provider"},
+        ),
+        patch.object(mass.music, "resolve_visible_provider", return_value=provider),
+        patch.object(
+            mass.music,
+            "search_provider",
+            new_callable=AsyncMock,
+            return_value=provider_results,
+        ) as search,
+    ):
+        results = await mass.statistics.search_history_candidates(
+            ["Found", "Missing"],
+            ["Artist", "Artist"],
+            ["Album", "Album"],
+            ["", ""],
+            ["test-provider"],
+        )
+        assert results[0] is not None
+        assert [track.item_id for track in results[0].tracks] == ["49"]
+        assert results[1] is None
+        search.assert_awaited_once()
+        assert (
+            await mass.statistics.import_track_play(
+                "49", 1_000, provider="test-provider", search_artist="Artist"
+            )
+            == "would_import"
+        )
+
+
 async def test_history_candidates_report_incomplete_and_provider_failures(
     mass: MusicAssistant,
 ) -> None:
