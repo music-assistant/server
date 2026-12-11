@@ -171,25 +171,7 @@ async def test_search_provider_uses_centralized_provider_search() -> None:
         limit=5,
         strict_provider_instance=True,
         raise_rate_limited=True,
-        cache_only=False,
     )
-
-
-async def test_cache_only_provider_search_never_contacts_provider() -> None:
-    """Cache misses fail explicitly and cached searches do not fetch from providers."""
-    provider = _make_search_provider("prov_a")
-    controller = _make_controller([provider])
-    expected = SearchResults(tracks=[_make_track("track1", "prov_a", "My Song")])
-    with pytest.raises(ResourceTemporarilyUnavailable, match="not cached"):
-        await controller.search_provider("Artist", "prov_a", [MediaType.TRACK], cache_only=True)
-    provider.search.assert_not_awaited()
-
-    cast("AsyncMock", controller.mass.cache.get).return_value = expected
-    result = await controller.search_provider(
-        "Artist", "prov_a", [MediaType.TRACK], cache_only=True
-    )
-    assert result == expected
-    provider.search.assert_not_awaited()
 
 
 async def test_search_provider_resolves_domain_within_explicit_scope() -> None:
@@ -216,7 +198,6 @@ async def test_search_provider_resolves_domain_within_explicit_scope() -> None:
         limit=5,
         strict_provider_instance=True,
         raise_rate_limited=True,
-        cache_only=False,
     )
 
 
@@ -297,7 +278,6 @@ async def test_search_provider_unscoped_domain_skips_unavailable_sibling() -> No
         limit=10,
         strict_provider_instance=True,
         raise_rate_limited=True,
-        cache_only=False,
     )
 
 

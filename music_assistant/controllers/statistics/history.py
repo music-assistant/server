@@ -311,7 +311,7 @@ class HistoryMixin(_StatisticsBase):
             raise InvalidDataError("Play timestamp must be in the past")
         if provider == "library":
             if search_artist is not None:
-                raise InvalidDataError("Cached candidate imports require a provider instance")
+                raise InvalidDataError("Candidate imports require a provider instance")
             track = await self.mass.music.tracks.get_visible_library_item_by_prov_id(
                 track_id, "library"
             )
@@ -327,7 +327,6 @@ class HistoryMixin(_StatisticsBase):
                 [MediaType.TRACK],
                 limit=50,
                 allowed_provider_instances={provider},
-                cache_only=True,
             )
             track = next(
                 (
@@ -343,7 +342,7 @@ class HistoryMixin(_StatisticsBase):
                 None,
             )
             if track is None:
-                raise MediaNotFoundError("Track not found in cached provider search results")
+                raise MediaNotFoundError("Track not found in provider search results")
         if track.provider == "library":
             provider = "library"
 
