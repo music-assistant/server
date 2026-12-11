@@ -125,8 +125,11 @@ async def get_podcastparser_dict(
         if authorization is None
         else URL(feed_url, encoded="%" in feed_url).with_user(None)
     )
+    redirect_retried = False
     # reports on discord show that some feeds need the opposite, so also try without any UA
-    for headers in [_BROWSER_UA_HEADERS, {}]:
+    headers_to_try = [_BROWSER_UA_HEADERS, {}]
+    while headers_to_try:
+        headers = headers_to_try.pop(0)
         # raises ClientError on status failure
         # ClientError is the base class of all possible Error, i.e. not authorized,
         # url doesn't exist etc. The body is read inside the context manager, so a
@@ -147,6 +150,19 @@ async def get_podcastparser_dict(
                 and isinstance(err, ClientResponseError)
                 and err.status == 401
             ):
+                challenge = err.headers.get(hdrs.WWW_AUTHENTICATE, "") if err.headers else ""
+                moved_url = err.request_info.real_url
+                if (
+                    not redirect_retried
+                    and moved_url.origin() != URL(request_url).origin()
+                    and challenge.lower().startswith("basic")
+                ):
+                    # aiohttp drops the login when a redirect leaves the feed's origin,
+                    # so the address the feed moved to is asked again with the login
+                    redirect_retried = True
+                    request_url = moved_url
+                    headers_to_try.insert(0, headers)
+                    continue
                 raise LoginFailed("The podcast feed rejected the username or password.") from err
             if isinstance(err, ClientResponseError) and err.status in _FEED_GONE_STATUSES:
                 feed_gone = True
@@ -290,7 +306,7 @@ async def resolve_login_protected_stream_url(
             raise ProviderUnavailableError("Could not resolve the episode url") from err
         if status in _REDIRECT_STATUSES and location:
             next_url = urljoin(current_url, location)
-            if login_sent:
+            if login_sent and URL(next_url).origin() != URL(current_url).origin():
                 # the host that checked the login hands out a link that works on its own,
                 # so the rest of the chain is left to the stream reader without the login
                 return next_url, False
