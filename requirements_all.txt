@@ -39,7 +39,7 @@ duration-parser==1.0.1
 getmac==0.9.6
 gql[all]==4.4.0
 hass-client==1.4.1
-hue-entertainment==0.6.1
+hue-entertainment==0.6.2
 huggingface-hub==2.4.0
 ibroadcastaio==0.8.0
 ifaddr==0.2.0
