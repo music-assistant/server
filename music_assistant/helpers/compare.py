@@ -76,7 +76,9 @@ _FEATURED_ARTIST_SPLITTER = re.compile(
 # Split structured artist lists conservatively; '&' and 'with' often belong to band names.
 _ARTIST_LIST_SPLITTER = re.compile(r"\s*,\s*")
 # How a station joins the artists of one credit into a single name, where a provider lists
-# them separately ("FISHER & LAUREL", "Calvin Harris feat. Rihanna").
+# them separately ("FISHER & LAUREL", "Calvin Harris feat. Rihanna"). Only a credited string
+# is split this way: a provider's artist name may hold '&' or 'with' as part of a band name,
+# so a structured artist is split on commas only (see _ARTIST_LIST_SPLITTER).
 _CREDIT_ARTIST_SPLITTER = re.compile(
     r"\s*(?:,|&|\+|\band\b|\bwith\b|\bfeat(?:uring)?\b\.?|\bft\b\.?)\s*",
     re.IGNORECASE,
@@ -1117,7 +1119,9 @@ def compare_artist_credit(artist_name: str, artists: Sequence[Artist | ItemMappi
     :param artists: The artists of the track, as a track lists them.
     """
     credited = _credit_artist_parts(artist_name)
-    named = {part for artist in artists for part in _credit_artist_parts(artist.name)}
+    # a provider's artist name is one credit, so only a comma-separated list splits it:
+    # 'Mumford & Sons' is one band, not 'Mumford' and 'Sons'
+    named = {part for artist in artists for part in _artist_credit_list_group(artist.name)}
     return bool(credited) and credited <= named
 
 

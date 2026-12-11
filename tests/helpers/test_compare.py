@@ -2415,10 +2415,12 @@ def test_compare_artist_credit_combined_credit_matches_separate_artists() -> Non
     assert compare.compare_artist_credit("FISHER & LAUREL", []) is False
 
 
-def test_compare_artist_credit_combined_artist_name_matches_a_single_credit() -> None:
-    """A provider that names a duo as one artist matches the station's own credit."""
-    artists = _credit_artists("FISHER & LAUREL")
-
-    assert compare.compare_artist_credit("FISHER & LAUREL", artists) is True
-    assert compare.compare_artist_credit("FISHER", artists) is True
-    assert compare.compare_artist_credit("SOMEONE", artists) is False
+def test_compare_artist_credit_never_splits_a_band_name() -> None:
+    """A band name is one artist: part of it is not a credit of that band."""
+    # 'Mumford & Sons' and 'FISHER & LAUREL' are band names, not two artists each
+    assert compare.compare_artist_credit("Mumford", _credit_artists("Mumford & Sons")) is False
+    assert compare.compare_artist_credit("FISHER", _credit_artists("FISHER & LAUREL")) is False
+    # a structured artist list is comma-separated, so those are separate artists
+    assert (
+        compare.compare_artist_credit("FISHER & LAUREL", _credit_artists("FISHER, LAUREL")) is True
+    )

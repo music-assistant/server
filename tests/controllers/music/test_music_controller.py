@@ -249,6 +249,24 @@ async def test_get_track_by_name_matches_a_combined_artist_credit() -> None:
     assert await controller.get_track_by_name("Staring At The Sun", "Someone Else") is None
 
 
+async def test_get_track_by_name_does_not_match_part_of_a_band_name() -> None:
+    """A credit naming part of a band does not resolve that band's track."""
+    controller = MusicController.__new__(MusicController)
+    track = Track(
+        item_id="1",
+        provider="test",
+        name="The Cave",
+        provider_mappings=set(),
+        artists=UniqueList(
+            [Artist(item_id="a", provider="test", name="Mumford & Sons", provider_mappings=set())]
+        ),
+    )
+    controller.mass = MagicMock()
+    controller.mass.music.search = AsyncMock(return_value=SearchResults(tracks=[track]))
+
+    assert await controller.get_track_by_name("The Cave", "Mumford") is None
+
+
 async def test_add_to_favorites_rejects_sound_effect() -> None:
     """add_item_to_favorites raises UnsupportedFeaturedException for SOUND_EFFECT."""
     controller = MusicController.__new__(MusicController)
