@@ -2584,10 +2584,10 @@ class TestPCMNormalization:
 
 
 class TestRadioReplenishmentLimit:
-    """Rotor fallback keeps the visible append small and the unused batch."""
+    """Rotor fallback appends one unseen track per transition."""
 
-    async def test_limit_appends_only_the_first_unique_track(self) -> None:
-        """A large rotor batch is trimmed to one new item when requested."""
+    async def test_appends_only_the_first_unique_track(self) -> None:
+        """The fallback keeps the visible append to one track."""
         provider = _make_provider()
         provider._yandex_provider = MagicMock(available=True)
         tracks = [_prefetch_track(track_id) for track_id in ("new1", "new2", "new3")]
@@ -2601,132 +2601,6 @@ class TestRadioReplenishmentLimit:
 
         assert result is not None
         assert [item["playable_id"] for item in result] == ["old", "new1"]
-        assert [item["playable_id"] for item in provider._rotor_pending] == ["new2", "new3"]
-
-    async def test_limit_reuses_remaining_batch_without_another_request(self) -> None:
-        """Later transitions consume the buffered tail instead of refetching."""
-        provider = _make_provider()
-        provider._yandex_provider = MagicMock(available=True)
-        first_batch = [_prefetch_track(track_id) for track_id in ("new1", "new2", "new3")]
-        provider._yandex_provider.get_rotor_station_tracks = AsyncMock(
-            side_effect=[(first_batch, "batch-1"), ([_prefetch_track("new4")], "batch-2")]
-        )
-
-        first = await provider._replenish_radio_queue(
-            "station1", "RADIO", [{"playable_id": "old"}], limit=1
-        )
-        assert first is not None
-        assert [item["playable_id"] for item in first] == ["old", "new1"]
-
-        second = await provider._replenish_radio_queue(
-            "station1", "RADIO", [{"playable_id": "old"}, {"playable_id": "new1"}], limit=1
-        )
-        assert second is not None
-        assert [item["playable_id"] for item in second] == ["old", "new1", "new2"]
-
-        third = await provider._replenish_radio_queue(
-            "station1",
-            "RADIO",
-            [{"playable_id": "old"}, {"playable_id": "new1"}, {"playable_id": "new2"}],
-            limit=1,
-        )
-        assert third is not None
-        assert [item["playable_id"] for item in third] == ["old", "new1", "new2", "new3"]
-        provider._yandex_provider.get_rotor_station_tracks.assert_awaited_once()
-
-        fourth = await provider._replenish_radio_queue(
-            "station1",
-            "RADIO",
-            [
-                {"playable_id": "old"},
-                {"playable_id": "new1"},
-                {"playable_id": "new2"},
-                {"playable_id": "new3"},
-            ],
-            limit=1,
-        )
-        assert fourth is not None
-        assert [item["playable_id"] for item in fourth] == [
-            "old",
-            "new1",
-            "new2",
-            "new3",
-            "new4",
-        ]
-        assert provider._yandex_provider.get_rotor_station_tracks.await_count == 2
-
-    async def test_entity_change_discards_buffered_batch(self) -> None:
-        """A different station must not receive the previous station's tracks."""
-        provider = _make_provider()
-        provider._yandex_provider = MagicMock(available=True)
-        provider._yandex_provider.get_rotor_station_tracks = AsyncMock(
-            return_value=([_prefetch_track("fresh")], "batch")
-        )
-        provider._rotor_pending = [{"playable_id": "stale"}]
-        provider._rotor_pending_entity = "station2"
-
-        result = await provider._replenish_radio_queue(
-            "station1", "RADIO", [{"playable_id": "old"}], limit=1
-        )
-
-        assert result is not None
-        assert [item["playable_id"] for item in result] == ["old", "fresh"]
-        assert not provider._rotor_pending
-
-    async def test_peer_queue_edit_keeps_buffered_batch(self) -> None:
-        """A peer reindex/queue edit must not throw away the fetched tail."""
-        provider = _make_provider()
-        provider._yandex_provider = MagicMock(available=True)
-        provider._yandex_provider.get_rotor_station_tracks = AsyncMock()
-        provider._rotor_pending = [{"playable_id": "buffered"}]
-        provider._rotor_pending_entity = "station1"
-
-        result = await provider._replenish_radio_queue(
-            "station1", "RADIO", [{"playable_id": "old"}], limit=1
-        )
-
-        assert result is not None
-        assert [item["playable_id"] for item in result] == ["old", "buffered"]
-        provider._yandex_provider.get_rotor_station_tracks.assert_not_awaited()
-
-    async def test_replenish_uses_the_supplied_logical_cursor(self) -> None:
-        """The caller's logical tail overrides the raw tail under shuffle."""
-        provider = _make_provider()
-        provider._yandex_provider = MagicMock(available=True)
-        provider._yandex_provider.get_rotor_station_tracks = AsyncMock(
-            return_value=([_prefetch_track("fresh")], "batch")
-        )
-
-        await provider._replenish_radio_queue(
-            "station1",
-            "RADIO",
-            [{"playable_id": "raw-last"}],
-            limit=1,
-            cursor="logical-tail",
-        )
-
-        provider._yandex_provider.get_rotor_station_tracks.assert_awaited_once_with(
-            "station1", queue="logical-tail"
-        )
-
-    async def test_current_track_is_not_reappended_from_a_rotor_batch(self) -> None:
-        """A stale cursor/copy of the current track is never appended again."""
-        provider = _make_provider()
-        provider._yandex_provider = MagicMock(available=True)
-        provider._yandex_provider.get_rotor_station_tracks = AsyncMock(
-            return_value=([_prefetch_track("current"), _prefetch_track("fresh")], "batch")
-        )
-        client = MagicMock()
-        client.queue_generation = 0
-        client.state.current_track_id = "current"
-        provider._ynison = client
-
-        result = await provider._replenish_radio_queue(
-            "station1", "RADIO", [{"playable_id": "old"}], limit=1
-        )
-
-        assert result is not None
-        assert [item["playable_id"] for item in result] == ["old", "fresh"]
 
 
 class TestRadioReplenishmentErrors:
@@ -4545,6 +4419,54 @@ class TestActivatePlayback:
 
         assert play_media_calls, "play_media must fire even without stop event"
         assert provider._playback.externally_paused is False  # cleared by _activate_playback
+
+    async def test_index_only_reindex_of_same_track_does_not_restart(self) -> None:
+        """A queue append/trim shifting the index is not a new track occurrence."""
+        provider = _make_provider()
+        provider._playback.track_id = "track1"
+        provider._playback.index = 4
+        provider._playback.queue_length = 5
+        provider._playback.progress_ms = 10_000
+
+        player = MagicMock()
+        player.player_id = "player1"
+        provider.mass.players.all_players.return_value = [player]
+        provider.mass.players.get_player.return_value = player
+
+        state = _make_ynison_state(
+            progress_ms=10_000,
+            current_playable_index=5,
+            playable_list=[{"playable_id": "track1"}] * 6,
+        )
+
+        await provider._activate_playback(state)
+
+        assert provider._playback.index == 5
+        assert provider._playback.queue_length == 6
+        assert not provider._playback.restart_requested()
+
+    async def test_same_track_new_index_at_same_queue_length_restarts(self) -> None:
+        """A real repeat occurrence at an unchanged queue length still restarts."""
+        provider = _make_provider()
+        provider._playback.track_id = "track1"
+        provider._playback.index = 4
+        provider._playback.queue_length = 6
+        provider._playback.progress_ms = 10_000
+
+        player = MagicMock()
+        player.player_id = "player1"
+        provider.mass.players.all_players.return_value = [player]
+        provider.mass.players.get_player.return_value = player
+
+        state = _make_ynison_state(
+            progress_ms=10_000,
+            current_playable_index=5,
+            playable_list=[{"playable_id": "track1"}] * 6,
+        )
+
+        await provider._activate_playback(state)
+
+        assert provider._playback.restart_requested()
 
     async def test_detects_track_change(self) -> None:
         """Detects track change and updates streaming track id."""

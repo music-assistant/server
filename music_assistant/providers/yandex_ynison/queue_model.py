@@ -106,29 +106,6 @@ class YnisonQueueView:
         return None
 
 
-def last_logical_playable_id(queue: Mapping[str, Any]) -> str | None:
-    """
-    Return the last playable id in logical playback order.
-
-    The raw ``playable_list`` order differs from the shuffle order, so a rotor
-    cursor must use the logical tail, not ``playable_list[-1]``.
-
-    :param queue: Complete Ynison ``player_queue`` payload.
-    :return: Playable id of the last item in playback order, or ``None``.
-    """
-    playables = queue.get("playable_list")
-    if not isinstance(playables, list) or not playables:
-        return None
-    view = YnisonQueueView(queue)
-    if not view.order:
-        return None
-    last_index = view.order[-1]
-    if not 0 <= last_index < len(playables) or not isinstance(playables[last_index], Mapping):
-        return None
-    playable_id = playables[last_index].get("playable_id")
-    return str(playable_id) if playable_id else None
-
-
 def repeat_from_ynison(queue: Mapping[str, Any]) -> RepeatMode:
     """Return the Music Assistant repeat mode of a Ynison player queue."""
     options = queue.get("options")
