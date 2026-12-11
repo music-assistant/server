@@ -74,6 +74,20 @@ async def test_new_queue_follows_the_global_defaults() -> None:
     assert queue.crossfade_enabled is False
 
 
+async def test_new_queue_without_stored_defaults_has_autoplay_on() -> None:
+    """A queue on an install that never saved the global defaults has Autoplay on, crossfade off."""
+    queues = _controller()
+    queues.mass.config.get_raw_core_config_value.side_effect = lambda _core_module, _key, default: (
+        default
+    )
+
+    await PlayerQueuesController.on_player_register(queues, _player(queues))
+
+    queue = queues._queue_data["p1"].queue
+    assert queue.autoplay_enabled is True
+    assert queue.crossfade_enabled is False
+
+
 async def test_new_queue_follows_a_flipped_global_default() -> None:
     """A new queue reflects whatever the global defaults are currently set to."""
     queues = _controller(global_autoplay=False, global_crossfade=True)

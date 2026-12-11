@@ -775,7 +775,7 @@ the global value.
 | `default_play_action_album_track`, `default_play_action_playlist_track` | global | `play_from_here` | clients only |
 | `smart_shuffle_enabled` | global and per queue | off | `smart_shuffle.py` |
 | `smart_shuffle_song_recency`, `smart_shuffle_artist_recency`, `smart_shuffle_duplicate_gap` | global | 1 week, 30 minutes, 3 hours | `smart_shuffle.py`, for Smart Shuffle, the managed pool and Autoplay |
-| `autoplay_enabled` | global | off | `controller.py`, for a queue without a pinned override |
+| `autoplay_enabled` | global | on | `controller.py`, for a queue without a pinned override |
 | `autoplay_mode` | global and per queue | `auto` | `autoplay.py` |
 | `autoplay_playlist` | global and per queue | none | `autoplay.py`, from the level the mode comes from |
 | `crossfade_enabled` | global | off | `controller.py`, for a queue without a pinned override |
