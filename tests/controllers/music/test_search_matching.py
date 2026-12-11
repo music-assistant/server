@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from music_assistant_models.enums import MediaType
-from music_assistant_models.media_items import Artist, Track
+from music_assistant_models.media_items import Album, Artist, Track
 
 from music_assistant.controllers.music.helpers import (
     MAX_FUZZY_SEARCH_CANDIDATES,
@@ -149,6 +149,108 @@ async def test_search_skips_fuzzy_lookup_when_exact_results_fill_limit() -> None
     controller.get_library_items_by_query.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("query", "artist_queries", "title_query"),
+    [
+        ("21 Pilots - Blurryface", ["21 Pilots"], "Blurryface"),
+        ("Artist - Live - EP", ["Artist", "Artist - Live"], "EP"),
+    ],
+)
+async def test_compound_search_resolves_artist_before_fuzzy_title_matching(
+    query: str, artist_queries: list[str], title_query: str
+) -> None:
+    """Each spaced-dash boundary is validated through its related artist and title."""
+    artist = Artist(
+        item_id="42", provider="library", name="Twenty One Pilots", provider_mappings=set()
+    )
+    related_album = Album(
+        item_id="related", provider="library", name="Fuzzy title", provider_mappings=set()
+    )
+    controller = cast("Any", AlbumsController.__new__(AlbumsController))
+    controller.media_type = MediaType.ALBUM
+    controller.library_items = AsyncMock()
+    controller.mass = Mock()
+    controller.mass.music.artists.search_library_items = AsyncMock(
+        side_effect=lambda value, *_args: [artist] if value == artist_queries[-1] else []
+    )
+    controller._search_library_items_by_artists = AsyncMock(
+        side_effect=lambda value, matched, _limit, *_args: (
+            [related_album] if value == title_query and matched == [artist] else []
+        )
+    )
+
+    results = await controller.search_library_items(query, 5)
+
+    assert [item.item_id for item in results] == ["related"]
+    assert (
+        controller.mass.music.artists.search_library_items.await_args_list[-1].args[0]
+        == (artist_queries[-1])
+    )
+    assert any(
+        call.args[0] == title_query and call.args[1] == [artist]
+        for call in controller._search_library_items_by_artists.await_args_list
+    )
+    controller.library_items.assert_not_awaited()
+
+
+async def test_artist_search_adds_related_albums_when_title_search_misses() -> None:
+    """An artist match still contributes its albums when generic title matching misses."""
+    artist = Artist(
+        item_id="42", provider="library", name="Twenty One Pilots", provider_mappings=set()
+    )
+    album = Album(
+        item_id="related", provider="library", name="Related album", provider_mappings=set()
+    )
+    controller = cast("Any", AlbumsController.__new__(AlbumsController))
+    controller.media_type = MediaType.ALBUM
+    controller.db_table = "albums"
+    controller.library_items = AsyncMock(return_value=[])
+    controller.get_library_items_by_query = AsyncMock(return_value=[])
+    controller._ensure_provider_filter = Mock(return_value=None)
+    controller.listing_filter = Mock(return_value=[])
+    controller.mass = Mock()
+    controller.mass.music.artists.search_library_items = AsyncMock(return_value=[artist])
+    controller._search_library_items_by_artists = AsyncMock(return_value=[album])
+
+    with patch(
+        "music_assistant.controllers.music.media.base.fuzzy_search_clause", return_value=None
+    ):
+        assert await controller.search_library_items("21 Pilots", 5) == [album]
+
+    controller.mass.music.artists.search_library_items.assert_awaited_once_with(
+        "21 Pilots", 5, None
+    )
+    controller._search_library_items_by_artists.assert_awaited_once_with(None, [artist], 5, None)
+
+
+async def test_related_title_fuzzy_search_is_scoped_to_artist_id_and_name() -> None:
+    """Fuzzy title candidates are constrained to the resolved artist relationship."""
+    artist = Artist(
+        item_id="42", provider="library", name="Twenty One Pilots", provider_mappings=set()
+    )
+    candidate = Album(item_id="5", provider="library", name="Blurryface", provider_mappings=set())
+    controller = cast("Any", AlbumsController.__new__(AlbumsController))
+    controller.media_type = MediaType.ALBUM
+    controller.db_table = "albums"
+    controller.get_library_items_by_query = AsyncMock(side_effect=[[], [candidate]])
+    controller._ensure_provider_filter = Mock(return_value=None)
+    controller.listing_filter = Mock(return_value=[])
+    controller.get_library_item = AsyncMock(return_value=candidate)
+
+    results = await controller._search_library_items_by_artists("Blurryfce", [artist], 5)
+
+    assert results == [candidate]
+    fuzzy_call = controller.get_library_items_by_query.await_args_list[1]
+    assert (
+        fuzzy_call.kwargs["extra_query_parts"][1].find(
+            "related_artist.artist_id = :search_artist_id_0"
+        )
+        >= 0
+    )
+    assert fuzzy_call.kwargs["extra_query_params"]["artist_name_0"] == '"twentyonepilots"'
+    controller.get_library_item.assert_awaited_once_with("5")
+
+
 async def test_number_variants_are_skipped_when_literal_search_has_results() -> None:
     """Number expansion is reserved for searches with no literal results."""
     controller = cast("Any", ArtistsController.__new__(ArtistsController))
@@ -207,30 +309,23 @@ async def test_ambiguous_number_fallback_runs_only_after_primary_miss(primary_ma
     assert controller.get_library_items_by_query.await_count == (1 if primary_match else 2)
 
 
-async def test_track_artist_title_query_skips_fuzzy_fallback() -> None:
-    """Artist-title searches do not return a title match from another artist."""
+async def test_track_artist_title_search_resolves_artist_before_title_lookup() -> None:
+    """An unmatched artist prevents title-only fallback for a compound query."""
     controller = cast("Any", TracksController.__new__(TracksController))
     controller.media_type = MediaType.TRACK
     controller.db_table = "tracks"
+    controller.mass = Mock()
+    controller.mass.music.artists.search_library_items = AsyncMock(return_value=[])
+    controller._search_library_items_by_artists = AsyncMock(return_value=[])
     controller.library_items = AsyncMock(return_value=[])
-    controller.get_library_items_by_query = AsyncMock()
 
     assert await controller.search_library_items("Coldplay - Yellow", 5) == []
 
-    controller.get_library_items_by_query.assert_not_awaited()
-
-
-async def test_album_artist_title_query_skips_fuzzy_fallback() -> None:
-    """Artist-album searches do not return a title match from another artist."""
-    controller = cast("Any", AlbumsController.__new__(AlbumsController))
-    controller.media_type = MediaType.ALBUM
-    controller.db_table = "albums"
-    controller.library_items = AsyncMock(return_value=[])
-    controller.get_library_items_by_query = AsyncMock()
-
-    assert await controller.search_library_items("Coldplay - Parachutes", 5) == []
-
-    controller.get_library_items_by_query.assert_not_awaited()
+    controller.mass.music.artists.search_library_items.assert_awaited_once_with("Coldplay", 5, None)
+    controller._search_library_items_by_artists.assert_awaited_once_with("Yellow", [], 5, None)
+    controller.library_items.assert_awaited_once_with(
+        search="Coldplay - Yellow", limit=5, provider=None, summary=False
+    )
 
 
 async def test_number_variants_are_not_added_for_track_search() -> None:
@@ -246,6 +341,8 @@ async def test_number_variants_are_not_added_for_track_search() -> None:
     controller.get_library_item = AsyncMock(return_value=candidate)
     controller._ensure_provider_filter = Mock(return_value=None)
     controller.listing_filter = Mock(return_value=[])
+    controller.mass = Mock()
+    controller.mass.music.artists.search_library_items = AsyncMock(return_value=[])
     clause_builder = Mock(return_value="candidate_clause")
 
     with patch("music_assistant.controllers.music.media.base.fuzzy_search_clause", clause_builder):

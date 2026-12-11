@@ -17,8 +17,7 @@ Music Assistant's core controller for the music library. It aggregates and norma
 
 ## Library Search
 
-Library searches try literal matches first. If that leaves room, the shared media controller retrieves candidates from the trigram FTS index, ranked by trigram overlap and capped per query, then uses RapidFuzz (80% cutoff) to fill the remaining results. Artist and album searches additionally normalize number words only when the literal search has no matches; ambiguous spoken-number phrases can get a second, alternate grouping pass after the primary fuzzy pass misses. Fuzzy fallback is skipped for combined `artist - title` track and album queries so a title-only match cannot select an item by another artist.
-
+Library searches try literal matches first. If that leaves room, the shared media controller retrieves candidates from the trigram FTS index, ranked by trigram overlap and capped per query, then uses RapidFuzz (80% cutoff) to fill the remaining results. Artist and album searches additionally normalize number words only when the literal search has no matches; ambiguous spoken-number phrases can get a second, alternate grouping pass after the primary fuzzy pass misses. Album and track searches resolve matching library artists and search related items by artist ID and canonical name. For spaced-dash queries, each possible boundary is tried; a boundary is accepted only when fuzzy or literal title matching finds an item related to its resolved artist, preventing title-only matches from another artist while allowing dashes in artist names.
 
 ## Architecture & Design Notes
 

@@ -273,10 +273,7 @@ def normalize_number_words(value: str, *, alternate_ambiguous: bool = False) -> 
             2 <= len(number_words) <= 3
             and 1 <= _NUMBER_WORD_VALUES.get(number_words[0], 0) <= 9
             and _NUMBER_WORD_VALUES.get(number_words[1], 0) in range(20, 100, 10)
-            and (
-                len(number_words) == 2
-                or 0 <= _NUMBER_WORD_VALUES.get(number_words[2], -1) < 10
-            )
+            and (len(number_words) == 2 or 0 <= _NUMBER_WORD_VALUES.get(number_words[2], -1) < 10)
         ):
             return str(
                 _NUMBER_WORD_VALUES[number_words[0]] * 100
