@@ -1998,7 +1998,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         # optionally import all album tracks into the library, mirroring the behavior
         # of the library sync (which only triggers on a (scheduled) full sync run)
         if full_item.media_type == MediaType.ALBUM:
-            self._import_album_tracks_if_enabled(cast("Album", library_item))
+            await self._import_album_tracks_if_enabled(cast("Album", library_item))
         # perform full metadata scan
         await self.mass.metadata.update_metadata(library_item, overwrite_existing)
         if isinstance(library_item, Artist):
@@ -3750,8 +3750,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     covered.add((item.media_type, prov_mapping.provider_instance))
         return covered
 
-    def _import_album_tracks_if_enabled(self, album: Album) -> None:
-        """Import all album tracks into the library for providers that have this enabled."""
+    async def _import_album_tracks_if_enabled(self, album: Album) -> None:
+        """Import all album tracks for providers that have this enabled and wait until done."""
+        tasks: list[asyncio.Task[None]] = []
         for prov_mapping in album.provider_mappings:
             # only consider mappings the album was actually added on; additional
             # mappings auto-created for other instances of the same provider
@@ -3763,7 +3764,11 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 continue
             if not provider.library_sync_album_tracks_enabled():
                 continue
-            self.mass.create_task(provider.import_album_tracks(prov_mapping.item_id, album))
+            tasks.append(
+                self.mass.create_task(provider.import_album_tracks(prov_mapping.item_id, album))
+            )
+        if tasks:
+            await asyncio.wait(tasks)
 
     async def _shortcut_library_uri(
         self, media_type: MediaType, item_id: str, provider_instance: str
