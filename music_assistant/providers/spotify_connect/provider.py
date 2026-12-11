@@ -485,7 +485,7 @@ class SpotifyConnectProvider(PluginProvider):
         # gets the silent stream but no claim: it must not resume or take back playback,
         # and its teardown must not release anything. Every selection from MA starts a new
         # playback session. Read before any await, while the session is still this one.
-        source_session = self.mass.players.get_audio_source_session(owner_player_id)
+        source_session = self.mass.players.audio_sources.get(owner_player_id)
         playback_session_id = source_session.playback_session_id if source_session else None
         reopened = (
             playback_session_id is not None
@@ -529,7 +529,7 @@ class SpotifyConnectProvider(PluginProvider):
         # Push the options the session reported before this claim existed, so the
         # queue mirrors the session's shuffle/repeat state from the start.
         if daemon.last_playback_options is not None:
-            self.mass.players.update_source_options(
+            self.mass.players.audio_sources.update_options(
                 owner_player_id,
                 daemon.player_id,
                 self.instance_id,
@@ -1190,7 +1190,7 @@ class SpotifyConnectProvider(PluginProvider):
         """Clear the active player and reset playback state when a session ends."""
         prev_player_id = daemon.active_player_id
         source_session = (
-            self.mass.players.get_audio_source_session(prev_player_id) if prev_player_id else None
+            self.mass.players.audio_sources.get(prev_player_id) if prev_player_id else None
         )
         daemon.active_player_id = None
         daemon.in_use_by_player = None
@@ -1342,7 +1342,7 @@ class SpotifyConnectProvider(PluginProvider):
 
         # push metadata update to the active queue item's streamdetails
         if daemon.in_use_by_player:
-            self.mass.players.update_source_metadata(
+            self.mass.players.audio_sources.update_metadata(
                 daemon.in_use_by_player,
                 daemon.player_id,
                 self.instance_id,
@@ -1395,7 +1395,7 @@ class SpotifyConnectProvider(PluginProvider):
         daemon.last_playback_options = event.options
         if not daemon.in_use_by_player:
             return
-        self.mass.players.update_source_options(
+        self.mass.players.audio_sources.update_options(
             daemon.in_use_by_player,
             daemon.player_id,
             self.instance_id,

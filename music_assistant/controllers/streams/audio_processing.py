@@ -372,7 +372,7 @@ class AudioProcessingManager:
         del self._source_sessions[player_id]
         if preserve_details:
             return
-        source_session = self.mass.players.get_audio_source_session(player_id)
+        source_session = self.mass.players.audio_sources.get(player_id)
         if (
             source_session is None
             or source_session.active_source_audio is None
@@ -439,7 +439,7 @@ class AudioProcessingManager:
         create: bool,
     ) -> _AudioSourceProcessingSession | None:
         """Return processing state only when the producer owns the source selection."""
-        source_session = self.mass.players.get_audio_source_session(player_id)
+        source_session = self.mass.players.audio_sources.get(player_id)
         if source_session is None or source_session.playback_session_id != session_id:
             return None
         processing = self._source_sessions.get(player_id)
@@ -517,7 +517,7 @@ class AudioProcessingManager:
         processing: _AudioSourceProcessingSession,
     ) -> bool:
         """Attach live source audio details to the active source session."""
-        source_session = self.mass.players.get_audio_source_session(player_id)
+        source_session = self.mass.players.audio_sources.get(player_id)
         if (
             source_session is None
             or source_session.playback_session_id != processing.session_id

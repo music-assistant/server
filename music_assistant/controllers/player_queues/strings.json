@@ -166,7 +166,9 @@
     },
     "default_enqueue_option_track": {
       "label": "Pressing play on a track",
+      "description": "Automatic keeps the queue while something is playing or paused, and replaces it otherwise.",
       "options": {
+        "auto": "Automatic",
         "play": "Keep the queue",
         "replace": "Replace the queue"
       }

@@ -85,13 +85,13 @@ class LiveSource:
         """
         players = self.scenario.mass.players
         await players.select_source(player_id, SOURCE_URI)
-        session = players.get_audio_source_session(player_id)
+        session = players.audio_sources.get(player_id)
         assert session is not None
         # no fake device fetches the stream, which is what claims the source
-        assert players.claim_audio_source_session(
+        assert players.audio_sources.claim(
             session, session.playback_session_id, f"stream-{session.playback_session_id}"
         )
-        players.update_source_metadata(
+        players.audio_sources.update_metadata(
             player_id, SOURCE_ID, INSTANCE_ID, StreamMetadata(title="Song", artist="Artist")
         )
         await self.scenario.advance(1)
@@ -342,7 +342,7 @@ async def test_a_source_that_ends_while_paused_leaves_its_player_idle(
     await live_source.play(player_id)
     await live_source.pause(player_id)
     await scenario.advance(5)
-    session = scenario.mass.players.get_audio_source_session(player_id)
+    session = scenario.mass.players.audio_sources.get(player_id)
     assert session is not None
 
     await scenario.mass.players.deselect_source(
@@ -808,7 +808,7 @@ async def test_a_sync_group_whose_source_ends_while_paused_goes_idle(
     """A session that ends upstream leaves the group and its speakers idle at once."""
     _, player_ids, group_id = await _paused_sync_group(scenario, live_source)
     await scenario.advance(5)
-    session = scenario.mass.players.get_audio_source_session(group_id)
+    session = scenario.mass.players.audio_sources.get(group_id)
     assert session is not None
 
     await scenario.mass.players.deselect_source(

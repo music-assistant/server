@@ -240,12 +240,15 @@ async def test_add_album_imports_tracks_when_enabled() -> None:
     provider_mock.library_sync_album_tracks_enabled.return_value = True
     sentinel = object()
     provider_mock.import_album_tracks = Mock(return_value=sentinel)
+    mass_task = asyncio.get_running_loop().create_future()
+    mass_task.set_result(None)
 
     music_ctrl = MusicController.__new__(MusicController)
     music_ctrl.mass = mass
     music_ctrl.genres = AsyncMock()
     _answer_lookups_with(mass, provider_mock)
     mass.metadata = AsyncMock()
+    mass.create_task.return_value = mass_task
 
     with (
         patch.object(music_ctrl, "get_controller", return_value=ctrl_mock),
@@ -322,12 +325,15 @@ async def test_add_album_only_imports_tracks_for_added_instance() -> None:
     provider_mock.library_sync_album_tracks_enabled.return_value = True
     sentinel = object()
     provider_mock.import_album_tracks = Mock(return_value=sentinel)
+    mass_task = asyncio.get_running_loop().create_future()
+    mass_task.set_result(None)
 
     music_ctrl = MusicController.__new__(MusicController)
     music_ctrl.mass = mass
     music_ctrl.genres = AsyncMock()
     _answer_lookups_with(mass, provider_mock)
     mass.metadata = AsyncMock()
+    mass.create_task.return_value = mass_task
 
     with (
         patch.object(music_ctrl, "get_controller", return_value=ctrl_mock),

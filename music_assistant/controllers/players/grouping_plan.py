@@ -24,6 +24,7 @@ from music_assistant_models.errors import (
     UnsupportedFeaturedException,
 )
 
+from music_assistant.constants import OUTPUT_PROTOCOL_NATIVE
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 
 if TYPE_CHECKING:
@@ -251,7 +252,7 @@ class GroupingSnapshot:
         :param player: The player.
         :param output_id: "native" or the id of a protocol.
         """
-        if output_id == "native":
+        if output_id == OUTPUT_PROTOCOL_NATIVE:
             own = self.own(player)
             return own if own and PlayerFeature.PLAY_MEDIA in own.features else None
         return self.attached(player, output_id)
@@ -632,7 +633,7 @@ def elect_ad_hoc_leader(
     ]
     leader = snapshot.player(leader_id)
     active_domain: str | None = None
-    if leader and leader.active_output and leader.active_output != "native":
+    if leader and leader.active_output and leader.active_output != OUTPUT_PROTOCOL_NATIVE:
         if protocol := snapshot.attached(leader, leader.active_output):
             active_domain = protocol.domain
     if active_domain:
@@ -735,7 +736,11 @@ class GroupRules:
         protocol: ProtocolView | None = None
         domain: str | None = None
         active = self.active_output(leader)
-        if active and active != "native" and (protocol := self.snapshot.attached(leader, active)):
+        if (
+            active
+            and active != OUTPUT_PROTOCOL_NATIVE
+            and (protocol := self.snapshot.attached(leader, active))
+        ):
             domain = protocol.domain
         protocol_add, native_add, protocol, domain = self._translate_adds(
             leader, add, protocol, domain
@@ -835,13 +840,13 @@ class GroupRules:
         was_rendering = leader.playback_state in RENDERING
         # the group is on the parent's own protocol
         is_own = protocol_id == leader.own_protocol
-        already_native = previous in (None, "native")
+        already_native = previous in (None, OUTPUT_PROTOCOL_NATIVE)
         already_this = previous == protocol_id
         switching = not ((is_own and already_native) or already_this)
         handing_over = was_rendering and switching
         moves = not (is_own and already_native)
         if moves:
-            self.outputs[leader.player_id] = "native" if is_own else protocol_id
+            self.outputs[leader.player_id] = OUTPUT_PROTOCOL_NATIVE if is_own else protocol_id
         note: Note | None = None
         if handing_over:
             protocol = self.snapshot.held_protocol(protocol_id)
@@ -950,7 +955,7 @@ class GroupRules:
         if leader.playback_state in RENDERING:
             return False
         active = self.active_output(leader)
-        if active is None or active == "native":
+        if active is None or active == OUTPUT_PROTOCOL_NATIVE:
             return False
         protocol = self.snapshot.attached(leader, active)
         return protocol is not None and len(protocol.group_members) <= 1
@@ -1106,7 +1111,7 @@ class GroupRules:
         :return: Whether it was grouped, and the protocol the group is on with its domain.
         """
         preferred = child.preferred_output
-        if not preferred or preferred in {"auto", "native"}:
+        if not preferred or preferred in {"auto", OUTPUT_PROTOCOL_NATIVE}:
             return False, protocol, domain
         child_output = next(
             (output for output in child.outputs if output.output_id == preferred), None
@@ -1223,7 +1228,7 @@ class GroupRules:
         own = self.snapshot.own(parent)
         if own is None or protocol.protocol_id == own.protocol_id or not own.needs_own_stream:
             return []
-        if self.active_output(parent) not in (None, "native"):
+        if self.active_output(parent) not in (None, OUTPUT_PROTOCOL_NATIVE):
             return []
         stranded = [member_id for member_id in own.group_members if member_id != own.protocol_id]
         for protocol_id in self._move_to_domain(parent, protocol.domain, stranded):
@@ -1257,7 +1262,7 @@ class GroupRules:
         :param previous: Its active output before the switch.
         :param protocol_id: The protocol taking the output over.
         """
-        if previous is None or previous == "native":
+        if previous is None or previous == OUTPUT_PROTOCOL_NATIVE:
             return None
         old = self.snapshot.attached(parent, previous)
         if old is None or old.protocol_id == protocol_id:
@@ -1363,7 +1368,10 @@ class GroupRules:
 
         :param parent: The leader.
         """
-        return self.active_output(parent) == "native" and parent.playback_state in RENDERING
+        return (
+            self.active_output(parent) == OUTPUT_PROTOCOL_NATIVE
+            and parent.playback_state in RENDERING
+        )
 
     def _group_protocol_output(
         self, child: PlayerView, protocol: ProtocolView | None, domain: str | None
@@ -1744,7 +1752,7 @@ class _Planner(GroupRules):
         preferred = player.preferred_output
         if (
             preferred
-            and preferred not in ("auto", "native")
+            and preferred not in ("auto", OUTPUT_PROTOCOL_NATIVE)
             and (preferred_protocol := self._linked(player, str(preferred)))
             and preferred_protocol.domain != protocol_domain
         ):

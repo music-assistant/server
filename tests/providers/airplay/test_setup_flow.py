@@ -739,6 +739,61 @@ async def test_streaming_password_pairing_uses_a_password_form() -> None:
     pairing.start_pin_pairing.assert_not_awaited()
 
 
+async def test_password_wins_over_pin_when_a_device_announces_both() -> None:
+    """A Mac that requires a password also announces PIN pairing; it still gets the password form."""
+
+    async def finish(_session: SetupSession, _values: dict[str, Any]) -> dict[str, str]:
+        return {"player_id": "test_player"}
+
+    session, mass = _make_session(finish)
+    player = _password_player()
+    # PIN_REQUIRED (0x8) on top of the password bit (0x80)
+    player.airplay_discovery_info = _service_info(
+        AIRPLAY_DISCOVERY_TYPE, {"features": AP2_FEATURES, "flags": "0x88"}
+    )
+    pairing = AsyncMock()
+    pairing.finish_pairing = AsyncMock(return_value=FAKE_AP2_CREDS)
+
+    with patch(_PAIRING_TARGET, return_value=pairing):
+        task = asyncio.create_task(player.run_setup_flow(session))
+        await _pump(session, task, lambda _step: {CONF_PAIRING_PASSWORD: "not-a-pin"})
+
+    forms = [step for step in _published_steps(mass) if step.type == FlowStepType.FORM]
+    assert [step.step_id for step in forms] == ["pair_password"]
+    pairing.finish_pairing.assert_awaited_once_with(pin="not-a-pin")
+
+
+async def test_password_of_set_speakers_does_not_replace_pin_pairing() -> None:
+    """An Apple TV without a password of its own still pairs by PIN when its speakers have one."""
+
+    async def finish(_session: SetupSession, _values: dict[str, Any]) -> dict[str, str]:
+        return {"player_id": "test_player"}
+
+    session, mass = _make_session(finish)
+    player = _password_player()
+    player.airplay_discovery_info = _service_info(
+        AIRPLAY_DISCOVERY_TYPE, {"features": AP2_FEATURES, "flags": "0x8"}
+    )
+    pairing = AsyncMock()
+    pairing.finish_pairing = AsyncMock(return_value=FAKE_AP2_CREDS)
+
+    with (
+        patch.object(
+            AirPlayPlayer,
+            "speakers",
+            new_callable=PropertyMock,
+            return_value=[MagicMock(password_required=True)],
+        ),
+        patch(_PAIRING_TARGET, return_value=pairing),
+    ):
+        task = asyncio.create_task(player.run_setup_flow(session))
+        await _pump(session, task, lambda _step: {CONF_PAIRING_PIN: "1234"})
+
+    forms = [step for step in _published_steps(mass) if step.type == FlowStepType.FORM]
+    assert forms[0].step_id == "pair_pin"
+    pairing.start_pin_pairing.assert_awaited_once()
+
+
 async def test_raop_password_device_is_asked_for_its_password_without_pairing() -> None:
     """A legacy RAOP receiver has no pairing to do, but still needs its password."""
     collected: dict[str, Any] = {}

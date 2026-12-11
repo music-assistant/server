@@ -35,7 +35,7 @@ from music_assistant_models.errors import (
 from music_assistant_models.media_items import Track
 from music_assistant_models.player import PlayerOptionValueType  # noqa: TC002
 
-from music_assistant.constants import CONF_PLAY_MEDIA_OVERRIDES_GROUP
+from music_assistant.constants import CONF_PLAY_MEDIA_OVERRIDES_GROUP, OUTPUT_PROTOCOL_NATIVE
 from music_assistant.controllers.player_queues.constants import SKIP_END_MARGIN
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
@@ -86,7 +86,7 @@ class PlaybackMixin(_PlayerControllerBase):
             if active_queue := self.get_active_queue(player):
                 await self.mass.player_queues.stop(active_queue.queue_id)
                 return
-            session = self._source_sessions.get(player.player_id)
+            session = self.audio_sources.get(player.player_id)
             # Delegate to internal handler for actual implementation
             await self._handle_cmd_stop(player.player_id)
             if session is not None and session.paused:
@@ -839,7 +839,7 @@ class PlaybackMixin(_PlayerControllerBase):
         if (
             not is_fresh_start
             and player.active_output_protocol
-            and player.active_output_protocol != "native"
+            and player.active_output_protocol != OUTPUT_PROTOCOL_NATIVE
             and (protocol_player := player.attached_protocols.get(player.active_output_protocol))
         ):
             # Use the already-set protocol directly
@@ -877,7 +877,7 @@ class PlaybackMixin(_PlayerControllerBase):
                 player.name,
                 player.group_members,
             )
-            await self._activate_output_protocol(player, "native")
+            await self._activate_output_protocol(player, OUTPUT_PROTOCOL_NATIVE)
         if is_fresh_start:
             # members that kept their output in this group while it played nothing took
             # their level and mute on their own protocol, so that output starts at them too
@@ -894,10 +894,6 @@ class PlaybackMixin(_PlayerControllerBase):
             # skip auto-play since we're about to start playback
             await self._power_on_for_playback(player, skip_auto_play=True)
             await target_player.play_media(media)
-            if own is not None and target_player is not own:
-                # notify the native protocol that protocol playback started
-                assert output_protocol is not None
-                await own.on_protocol_playback(output_protocol=output_protocol)
 
     async def _handle_enqueue_next_media(self, player_id: str, media: PlayerMedia) -> None:
         """
@@ -939,7 +935,10 @@ class PlaybackMixin(_PlayerControllerBase):
             player.set_fake_paused(False)
             self.mass.cancel_timer(self._fake_pause_task_id(player_id))
             protocol_player = player.foreign_protocol
-            if player.active_output_protocol and player.active_output_protocol != "native":
+            if (
+                player.active_output_protocol
+                and player.active_output_protocol != OUTPUT_PROTOCOL_NATIVE
+            ):
                 protocol_player = player.attached_protocols.get(player.active_output_protocol)
             if player.playback_state == PlaybackState.IDLE:
                 # The player already reports idle but an output protocol is still marked

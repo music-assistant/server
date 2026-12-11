@@ -64,6 +64,7 @@ from music_assistant.constants import (
     CONF_VOLUME_NORMALIZATION,
     CONF_VOLUME_NORMALIZATION_RADIO,
     CONF_VOLUME_NORMALIZATION_TRACKS,
+    MIN_CROSSFADE_DURATION,
     SAME_AS_PLAYBACK_QUALITY,
     PlaybackMethod,
     PlaybackQuality,
@@ -913,6 +914,12 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # the other files of their folder now.
     # TODO: remove after 2.13 release
     if _migrate_local_files_folder_names(data):
+        changed = True
+
+    # Raise a stored crossfade duration below the shortest one the setting offers to that minimum:
+    # a shorter crossfade was never played.
+    # TODO: remove after 2.13 release
+    if _migrate_crossfade_duration_minimum(data):
         changed = True
 
     return changed
@@ -2284,6 +2291,25 @@ def _migrate_dynamic_volume_normalization_to_automatic(data: dict[str, Any]) -> 
     if changed:
         LOGGER.info("Moved the Dynamic volume normalization method to Automatic")
     return changed
+
+
+def _migrate_crossfade_duration_minimum(data: dict[str, Any]) -> bool:
+    """Raise a stored crossfade duration below MIN_CROSSFADE_DURATION to that minimum."""
+    core_cfg = data.get(CONF_CORE)
+    queues_cfg = core_cfg.get(CONF_PLAYER_QUEUES) if isinstance(core_cfg, dict) else None
+    values = queues_cfg.get("values") if isinstance(queues_cfg, dict) else None
+    if not isinstance(values, dict):
+        return False
+    duration = values.get(CONF_CROSSFADE_DURATION)
+    if not isinstance(duration, int | float) or duration >= MIN_CROSSFADE_DURATION:
+        return False
+    values[CONF_CROSSFADE_DURATION] = MIN_CROSSFADE_DURATION
+    LOGGER.info(
+        "Raised the crossfade duration from %s to %s seconds, the shortest one offered",
+        duration,
+        MIN_CROSSFADE_DURATION,
+    )
+    return True
 
 
 def _migrate_remove_retired_builtin_providers(data: dict[str, Any]) -> bool:

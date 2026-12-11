@@ -97,7 +97,6 @@ if TYPE_CHECKING:
     from music_assistant import MusicAssistant
     from music_assistant.models.media_capabilities import MusicDiscoveryMixin
     from music_assistant.providers.musicbrainz.models import MusicBrainzRecording
-    from music_assistant.providers.musicbrainz.provider import MusicbrainzProvider
 
 
 # a provider that fails this many items in a row is dropped from the rest of a matching
@@ -1009,8 +1008,16 @@ class TracksController(MediaControllerBase[Track]):
     async def get_library_track_albums(
         self,
         item_id: str | int,
+        *,
+        in_library_only: bool = True,
     ) -> list[Album]:
-        """Return all in-library albums for a track."""
+        """
+        Return all library albums for a track.
+
+        :param item_id: Library id of the track.
+        :param in_library_only: Only return albums that are in the library, not every album
+            the track is stored on.
+        """
         db_id = int(item_id)  # ensure integer
         subquery = (
             f"SELECT album_id FROM {DB_TABLE_ALBUM_TRACKS} "
@@ -1022,7 +1029,7 @@ class TracksController(MediaControllerBase[Track]):
             extra_query_parts=[query],
             extra_query_params={"track_id": db_id},
             provider_filter=self._ensure_provider_filter(None),
-            in_library_only=True,
+            in_library_only=in_library_only,
         )
 
     async def get_library_match(self, item: Track) -> Track | None:
@@ -2051,7 +2058,7 @@ class TracksController(MediaControllerBase[Track]):
         :raises MusicAssistantError: One of TEMPORARY_LOOKUP_ERRORS, when the track was not
             found while a music provider or MusicBrainz could not answer.
         """
-        musicbrainz = cast("MusicbrainzProvider | None", self.mass.get_provider("musicbrainz"))
+        musicbrainz = self.mass.metadata.musicbrainz
         if musicbrainz is None:
             raise ProviderUnavailableError("MusicBrainz is not available")
         try:

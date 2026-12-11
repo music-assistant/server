@@ -99,7 +99,7 @@ into accounts, the private things of other members or the server itself (`users.
 `users.impersonate`, `library.manage`, `config.providers.write`, `config.core.write` and
 `system.manage`) stay with the builtin admin role. The live sessions of a user are closed
 when its role, or the scopes of its custom role, change, so its clients reconnect with the
-new scopes. The last enabled admin can not lose the admin role.
+new scopes. The last enabled admin can not lose the admin role, be disabled or be deleted.
 
 ### 3. RemoteAccessManager ([remote_access/](remote_access/))
 

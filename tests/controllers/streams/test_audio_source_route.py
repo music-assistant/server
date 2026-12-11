@@ -21,10 +21,11 @@ from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.errors import AudioError, MediaNotFoundError
 from music_assistant_models.media_items import AudioFormat, AudioSource
 
-from music_assistant.controllers.players.audio_sources import (
+from music_assistant.controllers.players.audio_source_sessions import (
     AudioSourceSession,
-    PlayerAudioSourcesMixin,
+    AudioSourceSessions,
 )
+from music_assistant.controllers.players.audio_sources import PlayerAudioSourcesMixin
 from music_assistant.controllers.players.state_updates import PLAYER_UPDATE_DEBOUNCE
 from music_assistant.controllers.streams import StreamsController
 from music_assistant.controllers.streams.constants import PacingProfile, output_pacing_args
@@ -53,8 +54,10 @@ class _SessionStore(PlayerAudioSourcesMixin):
     """Real session bookkeeping for the mocked player controller."""
 
     def __init__(self) -> None:
-        self._source_sessions: dict[str, AudioSourceSession] = {}
         self.mass = MagicMock()
+        # the sessions reach this stand-in as the players controller
+        self.mass.players = self
+        self.audio_sources = AudioSourceSessions(self.mass)
         self.logger = MagicMock()
         self.updated_players: list[str] = []
 
@@ -103,9 +106,9 @@ def _controller(
     ctrl.mass.get_provider = MagicMock(return_value=provider)
     store = _SessionStore()
     if session is not None:
-        store._source_sessions[session.player_id] = session
-    ctrl.mass.players.get_audio_source_session = store.get_audio_source_session
-    ctrl.mass.players.claim_audio_source_session = store.claim_audio_source_session
+        store.audio_sources._source_sessions[session.player_id] = session
+    ctrl.mass.players.audio_sources.get = store.audio_sources.get
+    ctrl.mass.players.audio_sources.claim = store.audio_sources.claim
     ctrl.mass.players.get_audio_source_name = store.get_audio_source_name
     player = MagicMock()
     player.protocol_id = CONSUMER_ID
@@ -719,7 +722,7 @@ async def test_a_session_already_superseded_is_not_released() -> None:
 
     async def supersede_session(*_args: Any) -> None:
         # another selection landed on the player while this request was setting up
-        store._source_sessions[OWNER_ID] = _session()
+        store.audio_sources._source_sessions[OWNER_ID] = _session()
 
     provider.on_source_selected = AsyncMock(side_effect=supersede_session)
 
@@ -846,7 +849,7 @@ async def test_the_pcm_claim_evicts_the_other_player() -> None:
     session = _session()
     session.streamdetails = MagicMock()
     ctrl, _provider, _player, store = _controller(session)
-    store._source_sessions["old_player"] = _session("old_player")
+    store.audio_sources._source_sessions["old_player"] = _session("old_player")
     ctrl.audio = MagicMock()
 
     async def chunks() -> AsyncGenerator[bytes]:
@@ -856,7 +859,7 @@ async def test_the_pcm_claim_evicts_the_other_player() -> None:
     stream = ctrl._live_sources.get_audio_source_session_stream(session, AudioFormat(), CONSUMER_ID)
 
     assert await anext(stream) == b"first"
-    assert store.get_audio_source_session("old_player") is None
+    assert store.audio_sources.get("old_player") is None
     assert store.updated_players == ["old_player"]
 
     with pytest.raises(StopAsyncIteration):
@@ -1001,7 +1004,9 @@ async def test_a_stream_without_audio_ends_once_a_newer_request_takes_the_source
     request, teardown = _serve_silent_source(ctrl, provider, session)
     loop = asyncio.get_running_loop()
     take_over_at = loop.time() + 5
-    loop.call_at(take_over_at, lambda: store._source_sessions.update({OWNER_ID: _session()}))
+    loop.call_at(
+        take_over_at, lambda: store.audio_sources._source_sessions.update({OWNER_ID: _session()})
+    )
 
     await asyncio.wait_for(ctrl.serve_audio_source_stream(request), 30)
 

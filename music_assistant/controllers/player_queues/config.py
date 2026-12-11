@@ -70,6 +70,7 @@ from music_assistant.controllers.player_queues.constants import (
     DEFAULT_AUTOPLAY_ENABLED,
     DEFAULT_CROSSFADE_ENABLED,
     DEFAULT_PAUSE_TIMEOUT,
+    ENQUEUE_OPTION_AUTO,
     ENQUEUE_ORDER_ARTIST_DEFAULT_VALUE,
     ENQUEUE_SELECT_ALBUM_DEFAULT_VALUE,
     ENQUEUE_SELECT_ARTIST_DEFAULT_VALUE,
@@ -193,12 +194,18 @@ def _enqueue_default_entries() -> list[ConfigEntry]:
         ConfigValueOption(QueueOption.REPLACE.value),
     ]
 
-    def _option_entry(key: str, default: str, *, hidden: bool = False) -> ConfigEntry:
+    def _option_entry(
+        key: str,
+        default: str,
+        *,
+        hidden: bool = False,
+        options: list[ConfigValueOption] | None = None,
+    ) -> ConfigEntry:
         return ConfigEntry(
             key=key,
             type=ConfigEntryType.STRING,
             default_value=default,
-            options=enqueue_options,
+            options=options or enqueue_options,
             category=CATEGORY_DEFAULT_ENQUEUE_OPTION,
             hidden=hidden,
             advanced=True,
@@ -207,7 +214,11 @@ def _enqueue_default_entries() -> list[ConfigEntry]:
     return [
         _option_entry(CONF_DEFAULT_ENQUEUE_OPTION_ARTIST, QueueOption.REPLACE.value),
         _option_entry(CONF_DEFAULT_ENQUEUE_OPTION_ALBUM, QueueOption.REPLACE.value),
-        _option_entry(CONF_DEFAULT_ENQUEUE_OPTION_TRACK, QueueOption.PLAY.value),
+        _option_entry(
+            CONF_DEFAULT_ENQUEUE_OPTION_TRACK,
+            ENQUEUE_OPTION_AUTO,
+            options=[ConfigValueOption(ENQUEUE_OPTION_AUTO), *enqueue_options],
+        ),
         _option_entry(CONF_DEFAULT_ENQUEUE_OPTION_GENRE, QueueOption.REPLACE.value),
         _option_entry(CONF_DEFAULT_ENQUEUE_OPTION_LIVE_SOURCES, QueueOption.REPLACE.value),
         _option_entry(CONF_DEFAULT_ENQUEUE_OPTION_PLAYLIST, QueueOption.REPLACE.value),

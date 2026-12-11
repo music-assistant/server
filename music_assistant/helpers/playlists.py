@@ -7,11 +7,17 @@ import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 from urllib.parse import urlparse
 
 from aiohttp import ClientTimeout, client_exceptions
-from music_assistant_models.enums import ContentType, ExternalID, ImageType, MediaType
+from music_assistant_models.enums import (
+    ContentType,
+    ExternalID,
+    ImageType,
+    MediaType,
+    ProviderType,
+)
 from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.helpers import create_uri
 from music_assistant_models.media_items import (
@@ -30,6 +36,7 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 
+from music_assistant.constants import CONF_PROVIDERS
 from music_assistant.helpers.aiohttp_client import encoded_request_url
 from music_assistant.helpers.external_ids import normalize_external_id
 from music_assistant.helpers.uri import BUILTIN_URL_SCHEMES
@@ -39,6 +46,7 @@ if TYPE_CHECKING:
     from aiohttp import StreamReader
 
     from music_assistant.mass import MusicAssistant
+    from music_assistant.models.music_provider import MusicProvider
 
 
 LOGGER = logging.getLogger(__name__)
@@ -736,9 +744,16 @@ def _resolve_provider_mappings(item: PlaylistItem, mass: MusicAssistant) -> set[
             prov = mass.get_provider(prov_info.instance_id)
         if not prov:
             prov = mass.get_provider(prov_info.domain)
-            # item ids can differ per instance, so don't move this one onto an
-            # instance that has its own line in this entry
-            if prov and prov.instance_id in loaded_instances:
+            # item ids can differ per instance, so don't move this one onto an instance that
+            # has its own line in this entry, nor onto another file source unless it is the only one
+            if prov and (
+                prov.instance_id in loaded_instances
+                or (
+                    prov.type == ProviderType.MUSIC
+                    and not cast("MusicProvider", prov).is_streaming_provider
+                    and _count_configured_sources(mass, prov.domain) > 1
+                )
+            ):
                 prov = None
         audio_format = AudioFormat(
             content_type=ContentType.try_parse(prov_info.content_type),
@@ -756,6 +771,13 @@ def _resolve_provider_mappings(item: PlaylistItem, mass: MusicAssistant) -> set[
             )
         )
     return provider_mappings
+
+
+def _count_configured_sources(mass: MusicAssistant, domain: str) -> int:
+    """Return how many provider instances of the domain are configured, loaded or not."""
+    return sum(
+        conf.get("domain") == domain for conf in mass.config.get(CONF_PROVIDERS, {}).values()
+    )
 
 
 def _builtin_fallback_mappings(path: str, mass: MusicAssistant) -> set[ProviderMapping]:

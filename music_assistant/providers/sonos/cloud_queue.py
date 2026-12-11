@@ -27,6 +27,9 @@ if TYPE_CHECKING:
 
 # stands in for "the speaker named no ceiling", so our own window size decides
 _NO_CEILING = 1000
+# how long a speaker plays on in an item after it reported a failure in an update, before its
+# final report counts as one of an item it played on in rather than one it gave up on
+_PLAYED_ON_AFTER_FAILURE_MS = 10_000
 
 
 def _requested_max(requested: str | None) -> int:
@@ -323,20 +326,29 @@ class SonosCloudQueue:
             return
         report_id = item.get("reportId")
         playing_on = item.get("type") == "update"
-        reported_before = False
+        played_ms = int(item.get("durationPlayedMillis") or 0)
+        # what the speaker had played when it sent the other report of this failure
+        played_ms_before: int | None = None
         if report_id:
             # the speaker reports a failure in an update while it plays on in the item, and
             # again under the same report id in its final report once it is done with it
-            if (report_id, playing_on) in player.reported_playback_errors:
+            earlier = {
+                was_update: played
+                for reported_id, was_update, played in player.reported_playback_errors
+                if reported_id == report_id
+            }
+            if playing_on in earlier:
                 return
-            reported_before = (report_id, not playing_on) in player.reported_playback_errors
-            player.reported_playback_errors.append((report_id, playing_on))
+            played_ms_before = earlier.get(not playing_on)
+            player.reported_playback_errors.append((report_id, playing_on, played_ms))
+        reported_before = played_ms_before is not None
         wire_id = item.get("id", "")
         title = (
             player.current_media.title
             if player.current_media and player.reports_current_item(wire_id)
             else wire_id
         )
+        self.logger.debug("Speaker %s reported failed item %s", player.display_name, item)
         # nothing else tells us of a real failure. Playback stops while Music Assistant
         # still believes the track is playing
         self.logger.log(
@@ -350,6 +362,11 @@ class SonosCloudQueue:
             error.get("type", "unknown"),
             title,
         )
-        player.note_failure(error.get("status"), wire_id)
+        # a speaker that gives up on an item can send an update just before its final report
+        played_on = playing_on or (
+            played_ms_before is not None
+            and played_ms - played_ms_before >= _PLAYED_ON_AFTER_FAILURE_MS
+        )
+        player.note_failure(error.get("status"), wire_id, played_on=played_on)
         if wire_id:
             player.release_failed_item(wire_id, playing_on=playing_on)

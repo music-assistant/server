@@ -801,7 +801,7 @@ def parse_title_and_version(
     for extract_parts in (
         lambda t: _balanced_bracket_groups(t, "(", ")"),
         lambda t: _balanced_bracket_groups(t, "[", "]"),
-        lambda t: re.findall(r" - .*", t),
+        _hyphen_suffix_outside_brackets,
     ):
         for title_part in extract_parts(title):
             # skip parts already consumed by an earlier removal in this pass
@@ -862,6 +862,19 @@ def _balanced_bracket_groups(text: str, open_char: str, close_char: str) -> list
             if depth == 0:
                 groups.append(text[start : idx + 1])
     return groups
+
+
+def _hyphen_suffix_outside_brackets(text: str) -> list[str]:
+    """Return the part of the text from its first " - " outside brackets, if any."""
+    depth = 0
+    for idx, char in enumerate(text):
+        if char in "([":
+            depth += 1
+        elif char in ")]" and depth > 0:
+            depth -= 1
+        elif depth == 0 and text.startswith(" - ", idx):
+            return [text[idx:]]
+    return []
 
 
 def _strip_outer_markers(part: str) -> str:

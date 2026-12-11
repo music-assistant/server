@@ -53,7 +53,7 @@ if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.controllers.players import PlayerController
-    from music_assistant.controllers.players.audio_sources import AudioSourceSession
+    from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
     from music_assistant.controllers.streams.controller import StreamsController
     from music_assistant.models.player_protocol import PlayerProtocol
 
@@ -213,7 +213,7 @@ class LiveSources:
                     player_id=source_player_id,
                     consumer_id=player.protocol_id,
                 )
-                if not self.mass.players.claim_audio_source_session(
+                if not self.mass.players.audio_sources.claim(
                     session, playback_session_id, stream_session_id
                 ):
                     raise web.HTTPNotFound(reason="AudioSource session was superseded")
@@ -323,7 +323,7 @@ class LiveSources:
             media.media_type != MediaType.AUDIO_SOURCE
             or media.queue_item_id
             or not media.source_id
-            or not (session := self.mass.players.get_audio_source_session(media.source_id))
+            or not (session := self.mass.players.audio_sources.get(media.source_id))
         ):
             return None
         if media.queue_session_id != session.playback_session_id:
@@ -369,7 +369,7 @@ class LiveSources:
         source_player_id = request.match_info["source_player_id"]
         player_id = request.match_info["player_id"]
         session_id = request.match_info["session_id"]
-        session = self.mass.players.get_audio_source_session(source_player_id)
+        session = self.mass.players.audio_sources.get(source_player_id)
         if session is None:
             raise web.HTTPNotFound(reason=f"No audio source playing on {source_player_id}")
         if session_id != session.playback_session_id:
@@ -397,7 +397,7 @@ class LiveSources:
         :param session: The session whose stream failed before any audio flowed.
         :param playback_session_id: Playback session active when stream setup started.
         """
-        current_session = self.mass.players.get_audio_source_session(session.player_id)
+        current_session = self.mass.players.audio_sources.get(session.player_id)
         if (
             current_session is not session
             or current_session.playback_session_id != playback_session_id
@@ -584,7 +584,7 @@ class LiveSources:
                 player_id=consumer_player_id,
                 consumer_id=consumer_player_id,
             )
-            if not self.mass.players.claim_audio_source_session(
+            if not self.mass.players.audio_sources.claim(
                 session, playback_session_id, stream_session_id
             ):
                 raise AudioSourceSupersededError("AudioSource session was superseded")
@@ -739,7 +739,7 @@ class LiveSources:
                 output_format.sample_rate,
                 STREAM_HEAD_START[PacingProfile.LOW_LATENCY],
                 lambda: (
-                    self.mass.players.get_audio_source_session(session.player_id) is session
+                    self.mass.players.audio_sources.get(session.player_id) is session
                     and session.playback_session_id == playback_session_id
                 ),
                 self.streams.logger,
@@ -872,7 +872,7 @@ def _stream_owns_session(
     :param stream_session_id: The token the stream request claimed the session with.
     """
     return (
-        players.get_audio_source_session(session.player_id) is session
+        players.audio_sources.get(session.player_id) is session
         and session.playback_session_id == playback_session_id
         and session.stream_session_id == stream_session_id
     )

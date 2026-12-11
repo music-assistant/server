@@ -276,7 +276,7 @@ class CalibrationSession:
     @property
     def streaming(self) -> bool:
         """Return whether the anchor still plays the calibration track."""
-        playing = self.mass.players.get_audio_source_session(self.anchor_player_id)
+        playing = self.mass.players.audio_sources.get(self.anchor_player_id)
         return (
             self._track is not None
             and playing is not None

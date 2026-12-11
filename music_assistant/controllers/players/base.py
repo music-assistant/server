@@ -50,7 +50,7 @@ if TYPE_CHECKING:
     from music_assistant.models.player import PlayerMedia
     from music_assistant.models.player_protocol import PlayerProtocol
 
-    from .audio_sources import AudioSourceSession
+    from .audio_source_sessions import AudioSourceSessions
     from .constants import PlayerLockPurpose
     from .lifecycle import _Attach
     from .matching import DeviceIdentity
@@ -82,7 +82,7 @@ class _PlayerControllerBase(CoreController):
     _lock_holders: weakref.WeakValueDictionary[str, asyncio.Task[Any]]
     _register_lock: asyncio.Lock
     _pending_protocol_evaluations: dict[str, asyncio.TimerHandle]
-    _source_sessions: dict[str, AudioSourceSession]
+    audio_sources: AudioSourceSessions
     _member_power_ons: dict[asyncio.Future[list[bool]], tuple[str, frozenset[str]]]
     _power_on_waits: dict[str, _PowerOnWait]
     _power_cuts: dict[str, bool]

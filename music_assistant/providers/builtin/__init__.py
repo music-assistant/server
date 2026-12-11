@@ -22,6 +22,7 @@ from music_assistant_models.enums import (
     MediaType,
     PlaylistMatchPolicy,
     ProviderFeature,
+    ProviderType,
     SortField,
     StreamType,
 )
@@ -1927,11 +1928,13 @@ class BuiltinProvider(MusicProvider):
         if media_type == MediaType.SOUND_EFFECT:
             return media_item
         media_controller = self.mass.music.get_controller(media_type)
-        for prov_info in item.providers:
+        # the entry's own instances first: another instance of the domain can hold
+        # a different track under the same item id
+        lookups = [(p.item_id, p.instance_id) for p in item.providers if p.instance_id]
+        lookups += [(p.item_id, p.domain) for p in item.providers]
+        for item_id, prov_ref in lookups:
             try:
-                library_item = await media_controller.get_library_item_by_prov_id(
-                    prov_info.item_id, prov_info.domain
-                )
+                library_item = await media_controller.get_library_item_by_prov_id(item_id, prov_ref)
                 if library_item is not None:
                     return library_item
             except InvalidDataError, KeyError, NotImplementedError:
@@ -1952,6 +1955,14 @@ class BuiltinProvider(MusicProvider):
             cache_checksum = str(stat.st_mtime_ns)
         except OSError:
             cache_checksum = "0"
+        # entries resolve against the music sources that are up, so a source loading or
+        # going down builds the page again
+        music_sources = sorted(
+            prov.instance_id
+            for prov in self.mass.providers
+            if prov.type == ProviderType.MUSIC and prov.available
+        )
+        cache_checksum = f"{cache_checksum}|{','.join(music_sources)}"
 
         cache_key = f"playlist_tracks.{prov_playlist_id}.{page}"
         cached = await self.mass.cache.get(

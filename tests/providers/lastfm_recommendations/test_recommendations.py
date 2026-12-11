@@ -293,6 +293,7 @@ async def test_artist_toptracks_rank_library_tracks_with_one_lastfm_request(
     # one library read, no search on a music provider and no MusicBrainz lookup
     assert mass_mock.music.mock_calls == [call.artists.get_library_artist_tracks("1")]
     mass_mock.get_provider.assert_not_called()
+    assert not mass_mock.metadata.musicbrainz.mock_calls
     # the second "Nude" lists the remaining (live) version, "Lucky" falls outside the limit
     assert [track.item_id for track in tracks] == ["2", "4", "5", "3"]
 

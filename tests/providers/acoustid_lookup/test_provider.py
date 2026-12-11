@@ -56,6 +56,7 @@ def _make_provider(
         return None
 
     mass.get_provider = MagicMock(side_effect=_default_get_provider)
+    mass.metadata.musicbrainz = None
     mass.streams.audio_analysis.get_audio_analysis_version = AsyncMock(return_value=None)
     mass.streams.audio_analysis.get_audio_analysis = AsyncMock(return_value=None)
     mass.streams.audio_analysis.set_audio_analysis = AsyncMock()
@@ -781,9 +782,10 @@ async def test_post_analysis_mb_enrichment(
     def _get_provider(provider_id: Any, **_kwargs: Any) -> Any:
         if provider_id == "filesystem_local_test":
             return source_mock
-        return mb_provider
+        return None
 
     provider.mass.get_provider = MagicMock(side_effect=_get_provider)  # type: ignore[method-assign]
+    cast("MagicMock", provider.mass).metadata.musicbrainz = mb_provider
 
     await provider.post_analysis(
         _make_streamdetails(),
@@ -1089,7 +1091,7 @@ def _install_mb_search(
     rg_id: str | None,
     rg_title: str | None,
 ) -> MagicMock:
-    """Wire mass.get_provider('musicbrainz', ...) to a mock with a fake search()."""
+    """Wire mass.metadata.musicbrainz to a mock with a fake search()."""
     mb_provider = MagicMock()
     if rg_id is None:
         mb_provider.search = AsyncMock(return_value=None)
@@ -1098,7 +1100,7 @@ def _install_mb_search(
         artist = MagicMock()
         recording = MagicMock()
         mb_provider.search = AsyncMock(return_value=(artist, rg, recording))
-    cast("MagicMock", provider.mass).get_provider = MagicMock(return_value=mb_provider)
+    cast("MagicMock", provider.mass).metadata.musicbrainz = mb_provider
     return mb_provider
 
 

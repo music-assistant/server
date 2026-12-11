@@ -29,7 +29,7 @@ from music_assistant_models.player import PlayerSoundMode, PlayerSource
 
 from music_assistant.controllers.player_queues.constants import SKIP_END_MARGIN
 from music_assistant.controllers.players import PlayerController
-from music_assistant.controllers.players.audio_sources import AudioSourceSession
+from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
 from music_assistant.models.player import PlayerMedia
 from music_assistant.models.plugin import PluginProvider
 from tests.common import MockProtocol, MockProvider, attach_mock
@@ -74,7 +74,7 @@ def _controller(source: AudioSource | None) -> tuple[Any, MagicMock]:
     provider.on_source_control = AsyncMock()
     mass.get_provider.return_value = provider
     if source is not None:
-        controller._source_sessions[PLAYER_ID] = AudioSourceSession(
+        controller.audio_sources._source_sessions[PLAYER_ID] = AudioSourceSession(
             player_id=PLAYER_ID,
             source=source,
             provider_instance_id=PROVIDER_INSTANCE,
@@ -184,7 +184,7 @@ async def test_a_group_member_is_playing_its_groups_source() -> None:
     """A member hearing its group's audio resolves to the group's source, not its own."""
     controller, provider = _controller(None)
     group_source = _source(can_seek=True)
-    controller._source_sessions["group_1"] = AudioSourceSession(
+    controller.audio_sources._source_sessions["group_1"] = AudioSourceSession(
         player_id="group_1",
         source=group_source,
         provider_instance_id=PROVIDER_INSTANCE,

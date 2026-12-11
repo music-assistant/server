@@ -227,8 +227,8 @@ def test_a_provider_that_is_dropped_passes(catalog: FakeCatalog) -> None:
         (TAGS, "2.11", "2.10"),
         # right after 2.11.0: nightlies are 2.12, the next beta is 2.12.0b1
         ([*TAGS, "2.11.0"], "2.12", "2.11"),
-        # an RC window: stable already carries 2.11
-        ([*TAGS, "2.11.0rc1"], "2.11", "2.11"),
+        # an RC window: rc carries 2.11, stable still patches 2.10
+        ([*TAGS, "2.11.0rc1"], "2.11", "2.10"),
         # the RC window ends with the release
         ([*TAGS, "2.11.0rc1", "2.11.0", "2.11.1"], "2.12", "2.11"),
     ],
@@ -241,6 +241,15 @@ def test_the_channels_a_branch_reaches(
 
     assert channels_for("dev") == ["nightly", "beta", dev_channel]
     assert channels_for("stable") == [stable_channel]
+
+
+def test_a_change_into_rc_reaches_beta_and_the_line_of_the_rc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The RCs read the beta channel, and the X.Y.0 that ships the last RC the channel of its line."""
+    monkeypatch.setattr(check, "_server_tags", lambda: [*TAGS, "2.11.0rc1"])
+
+    assert channels_for("rc") == ["beta", "2.11"]
 
 
 def test_a_renamed_manifest_counts_as_removed() -> None:
