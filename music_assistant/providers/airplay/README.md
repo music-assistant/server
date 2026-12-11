@@ -226,9 +226,9 @@ pair), and the HomePods are fed directly as its speakers.
 - A set plays on all of its speakers or not at all: a speaker whose stream ends, or that stops
   taking audio, stops its set, or takes it out of the group it plays in. A set that joins a group
   that plays and one of whose speakers fails to join does so too, without a return to that group,
-  as a start of the set fails as a whole. A speaker that was away or not found yet when its set
-  started is added to the session once it is there; if it cannot join then, the set plays on what
-  is there.
+  as a start of the set fails as a whole; its speakers that were not started yet are left alone. A
+  speaker that was away or not found yet when its set started is added to the session once it is
+  there; if it cannot join then, the set plays on what is there.
 - When the set protocol is attached and both current records name a speaker, the player that
   speaker had before is removed (`mass.players.remove_absorbed_players()`).
 - While the player of the Apple TV is disabled, its HomePods are players of their own. Without
@@ -476,12 +476,13 @@ for the player: each of those plays a new stream from the source's position anyw
 When the binary of a playing player exits unexpectedly, a group member leaves its group and
 gets a bounded re-join (`schedule_group_rejoin()`, on `AIRPLAY_REJOIN_ATTEMPT_DELAYS`). A
 stream that never connected leaves its group the same way but lines up no re-join of its own,
-so a re-join attempt whose stream fails counts as an attempt and the backoff moves on. A
-solo player that played its own queue asks the queue to restart where it played
-(`player_queues.restart_lost_flow_stream()`); the queue skips that once a command halted or
-moved it on, or when it restarted too often already, and a restart that fails leaves the player
-idle. Neither happens for a stream that ended cleanly or was superseded, nor after another
-sender or source took the receiver over (`[STATUS] receiver_closed`, `device-prevent-playback`).
+so a re-join attempt whose stream fails counts as an attempt and the backoff moves on. A set
+is back only once all of its speakers play in the group's session. A solo player that played its
+own queue asks the queue to restart where it played (`player_queues.restart_lost_flow_stream()`);
+the queue skips that once a command halted or moved it on, or when it restarted too often
+already, and a restart that fails leaves the player idle. Neither happens for a stream that ended
+cleanly or was superseded, nor after another sender or source took the receiver over
+(`[STATUS] receiver_closed`, `device-prevent-playback`).
 
 ## DACP (Digital Audio Control Protocol)
 

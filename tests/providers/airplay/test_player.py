@@ -2413,6 +2413,34 @@ async def test_rejoin_heals_session_when_membership_survived() -> None:
 
 
 @pytest.mark.asyncio
+async def test_rejoin_heal_of_a_set_stops_at_a_speaker_that_cannot_join() -> None:
+    """A set whose first speaker cannot join the session does not start its other speakers."""
+    player = _make_idle_player()
+    speaker = _make_idle_player("speaker")
+    leader = _make_playing_leader()
+    leader._attr_group_members = ["leader", player.protocol_id]
+    _players_mock(player).iter_protocols.return_value = [leader]
+    players_mock = _players_mock(player)
+    players_mock.get_protocol.side_effect = lambda player_id: {"leader": leader}.get(player_id)
+    leader.set_members = AsyncMock()  # type: ignore[method-assign]
+    session = cast("MagicMock", leader.stream).session
+    session.sync_clients = [leader]
+    # the late-join of the first speaker fails internally: it never enters the session
+    session.add_client = AsyncMock()
+
+    with (
+        patch(_NO_DELAYS, (0,)),
+        patch.object(
+            AirPlayPlayer, "endpoints", new_callable=PropertyMock, return_value=[player, speaker]
+        ),
+    ):
+        await player._group_rejoin_attempts(["leader"])
+
+    session.add_client.assert_awaited_once_with(player)
+    leader.set_members.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_rejoin_session_heal_failure_keeps_membership() -> None:
     """A failed session heal never touches the (configured) group membership."""
     player = _make_idle_player()
