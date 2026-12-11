@@ -887,6 +887,15 @@ The bridge consists of:
   each speaker and the Apple TV of a home theater set, each with its own anchor and writer
 - **`SendspinBridgeManager`**: Manages bridges for all AirPlay players
 
+### Start leads
+
+Sendspin schedules the first chunk of a stream as far ahead of now as the lead the bridge reports, and each device is anchored on that chunk. A lead shorter than what an anchor needs cuts the start of every new item on that device.
+
+- **Cold start**: a fresh CLI connects and anchors as a late joiner, no closer than `AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS`, so the bridge reports `BRIDGE_COLD_START_LEAD_MS`: that floor plus the connect budget.
+- **Warm restart** (a seek or next on a connected CLI): the CLI is flushed and re-anchored with one `START` on its locked clock, like a warm native group start, no closer than `AIRPLAY_GROUP_START_LEAD_MS`. A realtime stream first plays out the audio it queued, so it anchors no closer than its warm lead plus `AIRPLAY_SPLICE_LEAD_MARGIN_MS`, and a negative sync offset commands the device earlier and adds to that. The bridge reports that anchor lead plus `BRIDGE_REPLACE_MARGIN_MS` for the flush and the command (`_BridgeTransport.warm_start_lead_ms`).
+
+A bridge that plays on several devices reports what its most demanding speaker needs; the device of a set joins after its speakers and never holds them up. Sendspin also cuts no closer than this lead, so it follows the CLIs while a stream plays: the cold lead again whenever one of them starts over.
+
 ### Replacing audio sent ahead
 
 A Sendspin group can replace audio it sent ahead from a timestamp on while the audio before it plays on: an announcement is mixed into the music, or the items coming up changed. Sendspin delivers the audio again from that timestamp, and the bridge takes that clear (`BridgePlayerRole.take_timed_clears`), which is what lets a group with AirPlay speakers have an announcement mixed into its music, in sync on every member.

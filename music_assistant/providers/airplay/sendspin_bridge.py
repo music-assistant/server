@@ -49,6 +49,7 @@ from music_assistant.providers.sendspin.helpers import (
 from .constants import (
     AIRPLAY_CLOCK_READY_LEAD_MS,
     AIRPLAY_CLOCK_READY_TIMEOUT_MS,
+    AIRPLAY_GROUP_START_LEAD_MS,
     AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS,
     AIRPLAY_SILENT_MEMBER_REJOIN_DELAY,
     AIRPLAY_SILENT_MEMBER_RESET_WINDOW,
@@ -104,12 +105,12 @@ BRIDGE_COLD_CONNECT_BUDGET_MS: int = 2000
 
 # Lead (ms) reported to Sendspin so it schedules the first chunk that far ahead
 # of the instant it wants audible. It has to cover getting the transport ready
-# plus the join floor the anchor can never undercut -- a shorter lead makes the
+# plus the floor the anchor can never undercut -- a shorter lead makes the
 # anchor land past the first chunks and their audio is dropped. A cold start
-# adds its connect budget on top; a kept, already-connected CLI pays no connect,
-# leaving only the floor.
+# anchors as a late joiner and adds its connect budget on top of the join floor.
+# A kept, already-connected CLI re-anchors on a locked clock and reports what that
+# anchor needs (_BridgeTransport.warm_start_lead_ms).
 BRIDGE_COLD_START_LEAD_MS: int = AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS + BRIDGE_COLD_CONNECT_BUDGET_MS
-BRIDGE_WARM_START_LEAD_MS: int = AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS
 
 # Buffer (ms) Sendspin keeps the bridge supplied with for the whole stream, and
 # the only floor a live source honours -- the start lead above is a hint Sendspin
@@ -524,17 +525,21 @@ class SendspinAirPlayBridge:
 
         The lead is how far ahead of the audible instant Sendspin schedules the
         first chunk; a kept, already-connected CLI needs less of it than a cold
-        one. Sendspin also keeps a clear of the audio from a time on that far
-        ahead, so the lead follows the CLI processes while a stream plays: the
-        shorter one once they play, the longer one again when one starts over.
+        one, and the bridge reports what the most demanding of its CLIs needs.
+        Sendspin also keeps a clear of the audio from a time on that far ahead,
+        so the lead follows the CLI processes while a stream plays: the shorter
+        one once they play, the longer one again when one starts over.
         """
         if self._bridge_role is None:
             return
-        lead_ms = (
-            BRIDGE_WARM_START_LEAD_MS
-            if self._can_reuse_stream_warm()
-            else BRIDGE_COLD_START_LEAD_MS
-        )
+        if self._can_reuse_stream_warm():
+            lead_ms = max(
+                transport.warm_start_lead_ms
+                for transport in self._transports.values()
+                if not transport.silent
+            )
+        else:
+            lead_ms = BRIDGE_COLD_START_LEAD_MS
         self._bridge_role.set_timing(
             required_lead_time_ms=lead_ms,
             min_buffer_ms=BRIDGE_MIN_BUFFER_MS,
@@ -1359,6 +1364,12 @@ class _BridgeTransport:
         return stream.delivery_lead_ms - min(0, self.endpoint.sync_offset_ms)
 
     @property
+    def warm_start_lead_ms(self) -> int:
+        """Return the least lead (ms) at which a restart on the kept CLI plays its first audio."""
+        # the flush ahead of the START takes its time out of the lead
+        return self._warm_anchor_lead_ms(self._airplay_stream) + BRIDGE_REPLACE_MARGIN_MS
+
+    @property
     def starting(self) -> bool:
         """Return whether a start was set off for the current stream."""
         return self._airplay_stream_start_task is not None
@@ -1873,28 +1884,17 @@ class _BridgeTransport:
         first_chunk_unix_ms = sendspin_audible_instant_to_unix_ms(
             self._drop_until_us, sendspin_now_us, unix_now
         )
-        anchor_ms = max(now_ms + AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS, first_chunk_unix_ms)
+        adjust_ms = self.endpoint.sync_offset_ms
+        floor_ms = self._warm_anchor_lead_ms(stream) if warm else AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS
+        anchor_ms = max(now_ms + floor_ms, first_chunk_unix_ms)
         if ready_at_unix_ms:
             anchor_ms = max(anchor_ms, ready_at_unix_ms + AIRPLAY_CLOCK_READY_LEAD_MS)
-        adjust_ms = self.endpoint.sync_offset_ms
-        if warm:
-            # A splice-timeline receiver honours the commanded instant only when
-            # it lands beyond the audio still queued behind the flushed head. A
-            # NEGATIVE sync offset moves the commanded instant earlier, eating
-            # into the lead, so it has to be added back to the requirement.
-            if stream.warm_lead_ms > 0:
-                anchor_ms = max(
-                    anchor_ms,
-                    now_ms
-                    + stream.warm_lead_ms
-                    - min(0, adjust_ms)
-                    + AIRPLAY_SPLICE_LEAD_MARGIN_MS,
-                )
-            if stream.flushed_head_unix_ms > 0:
-                anchor_ms = max(
-                    anchor_ms,
-                    stream.flushed_head_unix_ms - adjust_ms + AIRPLAY_SPLICE_LEAD_MARGIN_MS,
-                )
+        if warm and stream.flushed_head_unix_ms > 0:
+            # nor before the audio a splice-timeline receiver still queues behind its flushed head
+            anchor_ms = max(
+                anchor_ms,
+                stream.flushed_head_unix_ms - adjust_ms + AIRPLAY_SPLICE_LEAD_MARGIN_MS,
+            )
         commanded_ms = anchor_ms + adjust_ms
 
         # The writer stays gated until this anchor is settled, so the bridge has
@@ -2412,3 +2412,19 @@ class _BridgeTransport:
             self._write_queue.get_nowait()
         self._bridge._refresh_bridge_timing()
         return stream, writer_task, start_task
+
+    def _warm_anchor_lead_ms(self, stream: AirPlayStream | None) -> int:
+        """
+        Return how far ahead of now (ms) a restart on the kept CLI can anchor.
+
+        :param stream: The kept stream, None when there is none.
+        """
+        # A kept CLI re-anchors on a locked clock, like a warm native group start.
+        lead_ms = AIRPLAY_GROUP_START_LEAD_MS
+        if stream is not None and stream.warm_lead_ms > 0:
+            # A splice-timeline receiver honours the commanded instant only when
+            # it lands beyond the audio still queued behind the flushed head.
+            lead_ms = max(lead_ms, stream.warm_lead_ms + AIRPLAY_SPLICE_LEAD_MARGIN_MS)
+        # A NEGATIVE sync offset moves the commanded instant earlier, eating
+        # into the lead, so it has to be added back to the requirement.
+        return lead_ms - min(0, self.endpoint.sync_offset_ms)
