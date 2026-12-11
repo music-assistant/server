@@ -809,7 +809,7 @@ class QobuzProvider(MusicProvider):
                     available=album_obj["streamable"] and album_obj["displayable"],
                     audio_format=AudioFormat(
                         content_type=ContentType.FLAC,
-                        sample_rate=album_obj["maximum_sampling_rate"] * 1000,
+                        sample_rate=int(album_obj["maximum_sampling_rate"] * 1000),
                         bit_depth=album_obj["maximum_bit_depth"],
                     ),
                     url=f"https://open.qobuz.com/album/{album_obj['id']}",
@@ -883,7 +883,7 @@ class QobuzProvider(MusicProvider):
                     available=track_obj["streamable"] and track_obj["displayable"],
                     audio_format=AudioFormat(
                         content_type=ContentType.FLAC,
-                        sample_rate=track_obj["maximum_sampling_rate"] * 1000,
+                        sample_rate=int(track_obj["maximum_sampling_rate"] * 1000),
                         bit_depth=track_obj["maximum_bit_depth"],
                     ),
                     url=f"https://open.qobuz.com/track/{track_obj['id']}",
