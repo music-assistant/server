@@ -120,7 +120,11 @@ async def get_podcastparser_dict(
     feed_gone = False
     last_error: ClientError | TimeoutError | None = None
     # aiohttp refuses a login in both the url and the header, so the header replaces it
-    request_url = feed_url if authorization is None else URL(feed_url).with_user(None)
+    request_url = (
+        feed_url
+        if authorization is None
+        else URL(feed_url, encoded="%" in feed_url).with_user(None)
+    )
     # reports on discord show that some feeds need the opposite, so also try without any UA
     for headers in [_BROWSER_UA_HEADERS, {}]:
         # raises ClientError on status failure

@@ -207,10 +207,16 @@ async def test_episode_without_login_keeps_its_enclosure_url() -> None:
 
 
 @asynccontextmanager
-async def _serve_feed() -> AsyncIterator[tuple[aiohttp.ClientSession, str]]:
-    """Serve a feed that needs the login."""
+async def _serve_feed(query: str = "") -> AsyncIterator[tuple[aiohttp.ClientSession, str]]:
+    """
+    Serve a feed that needs the login.
+
+    :param query: Query the feed url carries, which the feed only accepts unchanged.
+    """
 
     async def feed(request: web.Request) -> web.Response:
+        if request.raw_path.partition("?")[2] != query:
+            return web.Response(status=403)
         if request.headers.get("Authorization") != LOGIN:
             return web.Response(status=401, headers={"WWW-Authenticate": "Basic"})
         return web.Response(body=FEED, content_type="application/rss+xml")
@@ -221,7 +227,8 @@ async def _serve_feed() -> AsyncIterator[tuple[aiohttp.ClientSession, str]]:
     await server.start_server()
     try:
         async with aiohttp.ClientSession() as session:
-            yield session, str(server.make_url("/feed.xml"))
+            feed_url = str(server.make_url("/feed.xml"))
+            yield session, f"{feed_url}?{query}" if query else feed_url
     finally:
         await server.close()
 
@@ -229,6 +236,15 @@ async def _serve_feed() -> AsyncIterator[tuple[aiohttp.ClientSession, str]]:
 async def test_feed_is_fetched_with_the_login() -> None:
     """A feed behind a login is read with the login."""
     async with _serve_feed() as (session, feed_url):
+        parsed = await get_podcastparser_dict(
+            session=session, feed_url=feed_url, authorization=LOGIN
+        )
+    assert parsed["title"] == "Members Show"
+
+
+async def test_signed_feed_url_reaches_the_host_unchanged() -> None:
+    """A percent-encoded signature in the feed url is sent exactly as it was entered."""
+    async with _serve_feed(query="token=a%2Fb%3D") as (session, feed_url):
         parsed = await get_podcastparser_dict(
             session=session, feed_url=feed_url, authorization=LOGIN
         )
