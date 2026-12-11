@@ -157,6 +157,7 @@ async def test_import_history_tool_previews_by_default(
         allow_duplicate=False,
         provider="library",
         search_artist=None,
+        search_title=None,
     )
 
 
@@ -170,6 +171,7 @@ async def test_history_candidates_tool_forwards_results(
         "albums": ["Album"],
         "recording_mbids": [""],
         "providers": ["test-provider"],
+        "search_by_title": True,
     }
     with patch.object(
         mass.statistics, "search_history_candidates", AsyncMock(return_value=[None])
@@ -181,7 +183,41 @@ async def test_history_candidates_tool_forwards_results(
             headers={"MCP-Protocol-Version": "2025-06-18"},
         )
     assert _body(response)["result"]["structuredContent"] == {"results": [None]}
-    search.assert_awaited_once_with(["Title"], ["Artist"], ["Album"], [""], ["test-provider"])
+    search.assert_awaited_once_with(["Title"], ["Artist"], ["Album"], [""], ["test-provider"], True)
+
+
+async def test_import_history_tool_forwards_single_track_search(
+    mass: MusicAssistant, admin_token: str
+) -> None:
+    """The MCP tool forwards the selected track search for provider validation."""
+    with patch.object(
+        mass.statistics, "import_track_play", AsyncMock(return_value="would_import")
+    ) as importer:
+        response = await _post(
+            mass,
+            _call(
+                "import_track_play",
+                {
+                    "track_id": "42",
+                    "played_at": 1_000.25,
+                    "provider": "test-provider",
+                    "search_artist": "Artist",
+                    "search_title": "Title",
+                },
+            ),
+            admin_token,
+            headers={"MCP-Protocol-Version": "2025-06-18"},
+        )
+    assert _body(response)["result"]["structuredContent"] == {"status": "would_import"}
+    importer.assert_awaited_once_with(
+        track_id="42",
+        played_at=1_000.25,
+        dry_run=True,
+        allow_duplicate=False,
+        provider="test-provider",
+        search_artist="Artist",
+        search_title="Title",
+    )
 
 
 async def test_control_player(mass: MusicAssistant, admin_token: str) -> None:

@@ -252,6 +252,7 @@ async def search_history_candidates(
     albums: list[str],
     recording_mbids: list[str],
     providers: list[str] | None = None,
+    search_by_title: bool = False,
 ) -> dict[str, Any]:
     """
     Find historical track candidates using bounded searches on selected providers.
@@ -264,9 +265,10 @@ async def search_history_candidates(
     :param albums: Corresponding albums; use an empty string when unknown.
     :param recording_mbids: Corresponding recording MBIDs; use an empty string when unknown.
     :param providers: Provider instance IDs, or None for all searchable music sources.
+    :param search_by_title: Search for one selected track by artist and title.
     """
     results = await mass.statistics.search_history_candidates(
-        titles, artists, albums, recording_mbids, providers
+        titles, artists, albums, recording_mbids, providers, search_by_title
     )
     return {"results": [result.to_dict() if result is not None else None for result in results]}
 
@@ -280,6 +282,7 @@ async def import_track_play(
     allow_duplicate: bool = False,
     provider: str = "library",
     search_artist: str | None = None,
+    search_title: str | None = None,
 ) -> dict[str, str]:
     """
     Preview or import one historical play of a library or provider track.
@@ -293,6 +296,7 @@ async def import_track_play(
     :param allow_duplicate: Import a possible duplicate after explicit user approval.
     :param provider: Provider instance or domain, or ``library`` for a library track.
     :param search_artist: Artist from a prior candidate search, required for provider imports.
+    :param search_title: Title from a prior single-track search, if applicable.
     """
     return {
         "status": await mass.statistics.import_track_play(
@@ -302,6 +306,7 @@ async def import_track_play(
             allow_duplicate=allow_duplicate,
             provider=provider,
             search_artist=search_artist,
+            search_title=search_title,
         )
     }
 
