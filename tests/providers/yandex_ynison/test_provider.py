@@ -1884,6 +1884,52 @@ class TestYnisonStateHandling:
         sent_ids = [item["playable_id"] for item in sent_state["player_queue"]["playable_list"]]
         assert sent_ids == ["t1", "t2", "t3", "t4", "t5"]
 
+    async def test_prefetch_skips_recently_appended_recommended_item(self) -> None:
+        """A recommended id already appended for this station is not added again."""
+        provider = _make_provider()
+        mock_ynison = _mock_ynison()
+        mock_ynison.device_id = provider._device_id
+        mock_ynison.connected = True
+        playable_list = [
+            {"playable_id": "t1", "from": "src"},
+            {"playable_id": "t2", "from": "src"},
+            {"playable_id": "t3", "from": "src"},
+            {"playable_id": "t4", "from": "src"},
+        ]
+        mock_ynison.state.active_device_id = provider._device_id
+        mock_ynison.state.player_state["player_queue"] = {
+            "current_playable_index": 2,
+            "playable_list": playable_list,
+            "entity_id": "user:onyourwave",
+            "entity_type": "RADIO",
+            "version": make_version_block(provider._device_id),
+            "queue": {
+                "wave_queue": {
+                    "recommended_playable_list": [{"playable_id": "t5", "from": "src"}],
+                }
+            },
+        }
+        provider._ynison = mock_ynison
+        provider._recommended_appended = {"t5"}
+        provider._recommended_entity = "user:onyourwave"
+        provider._yandex_provider = MagicMock(available=True)
+        provider._yandex_provider.get_rotor_station_tracks = AsyncMock(
+            return_value=([_prefetch_track("t6")], "batch")
+        )
+
+        _stub_attr(provider.mass, "loop", asyncio.get_running_loop())
+        _stub_attr(provider.mass, "_tracked_tasks", {})
+        _stub_attr(provider.mass, "create_task", partial(MusicAssistant.create_task, provider.mass))
+
+        provider._maybe_prefetch(2, playable_list, "user:onyourwave", "RADIO")
+        assert provider._prefetch_task is not None
+        await provider._prefetch_task
+
+        provider._yandex_provider.get_rotor_station_tracks.assert_awaited_once()
+        sent_state = mock_ynison.update_player_state.await_args.kwargs["player_state"]
+        sent_ids = [item["playable_id"] for item in sent_state["player_queue"]["playable_list"]]
+        assert sent_ids == ["t1", "t2", "t3", "t4", "t6"]
+
     async def test_signal_completion_uses_prefetched(self) -> None:
         """Track completion uses pre-fetched data instead of making API call."""
         provider = _make_provider()
@@ -2609,16 +2655,15 @@ class TestRadioReplenishmentLimit:
         ]
         assert provider._yandex_provider.get_rotor_station_tracks.await_count == 2
 
-    async def test_generation_change_discards_buffered_batch(self) -> None:
-        """A stale generation must not leak its buffered rotor tracks."""
+    async def test_entity_change_discards_buffered_batch(self) -> None:
+        """A different station must not receive the previous station's tracks."""
         provider = _make_provider()
         provider._yandex_provider = MagicMock(available=True)
         provider._yandex_provider.get_rotor_station_tracks = AsyncMock(
             return_value=([_prefetch_track("fresh")], "batch")
         )
         provider._rotor_pending = [{"playable_id": "stale"}]
-        provider._rotor_pending_entity = "station1"
-        provider._rotor_pending_generation = 42
+        provider._rotor_pending_entity = "station2"
 
         result = await provider._replenish_radio_queue(
             "station1", "RADIO", [{"playable_id": "old"}], limit=1
@@ -2627,6 +2672,61 @@ class TestRadioReplenishmentLimit:
         assert result is not None
         assert [item["playable_id"] for item in result] == ["old", "fresh"]
         assert not provider._rotor_pending
+
+    async def test_peer_queue_edit_keeps_buffered_batch(self) -> None:
+        """A peer reindex/queue edit must not throw away the fetched tail."""
+        provider = _make_provider()
+        provider._yandex_provider = MagicMock(available=True)
+        provider._yandex_provider.get_rotor_station_tracks = AsyncMock()
+        provider._rotor_pending = [{"playable_id": "buffered"}]
+        provider._rotor_pending_entity = "station1"
+
+        result = await provider._replenish_radio_queue(
+            "station1", "RADIO", [{"playable_id": "old"}], limit=1
+        )
+
+        assert result is not None
+        assert [item["playable_id"] for item in result] == ["old", "buffered"]
+        provider._yandex_provider.get_rotor_station_tracks.assert_not_awaited()
+
+    async def test_replenish_uses_the_supplied_logical_cursor(self) -> None:
+        """The caller's logical tail overrides the raw tail under shuffle."""
+        provider = _make_provider()
+        provider._yandex_provider = MagicMock(available=True)
+        provider._yandex_provider.get_rotor_station_tracks = AsyncMock(
+            return_value=([_prefetch_track("fresh")], "batch")
+        )
+
+        await provider._replenish_radio_queue(
+            "station1",
+            "RADIO",
+            [{"playable_id": "raw-last"}],
+            limit=1,
+            cursor="logical-tail",
+        )
+
+        provider._yandex_provider.get_rotor_station_tracks.assert_awaited_once_with(
+            "station1", queue="logical-tail"
+        )
+
+    async def test_current_track_is_not_reappended_from_a_rotor_batch(self) -> None:
+        """A stale cursor/copy of the current track is never appended again."""
+        provider = _make_provider()
+        provider._yandex_provider = MagicMock(available=True)
+        provider._yandex_provider.get_rotor_station_tracks = AsyncMock(
+            return_value=([_prefetch_track("current"), _prefetch_track("fresh")], "batch")
+        )
+        client = MagicMock()
+        client.queue_generation = 0
+        client.state.current_track_id = "current"
+        provider._ynison = client
+
+        result = await provider._replenish_radio_queue(
+            "station1", "RADIO", [{"playable_id": "old"}], limit=1
+        )
+
+        assert result is not None
+        assert [item["playable_id"] for item in result] == ["old", "fresh"]
 
 
 class TestRadioReplenishmentErrors:

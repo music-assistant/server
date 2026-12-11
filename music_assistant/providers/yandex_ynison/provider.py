@@ -72,6 +72,7 @@ from .queue_model import (
     RADIO_ENTITY_TYPES,
     NavigationOutcome,
     YnisonQueueView,
+    last_logical_playable_id,
     radio_items,
     recommended_playable_items,
     repeat_from_ynison,
@@ -232,11 +233,16 @@ class YandexYnisonProvider(PluginProvider):
         self._last_player_update_time: float = 0.0
         self._prefetched_list: list[dict[str, Any]] | None = None
         self._prefetched_queue_generation: int | None = None
-        # Unpublished tracks from the last rotor fallback batch, keyed by
-        # station and queue generation so a peer edit cannot leak them.
+        # Unpublished tracks from the last rotor fallback batch. Keyed by
+        # station only: Ynison reindexes the queue on ordinary peer edits and
+        # a generation key would discard the tail almost immediately.
         self._rotor_pending: list[dict[str, Any]] = []
         self._rotor_pending_entity: str | None = None
-        self._rotor_pending_generation: int | None = None
+        # Recommended ids this device already appended for the current
+        # station. Ynison keeps returning the same recommended window even
+        # when its queue echo briefly omits our appended item.
+        self._recommended_appended: set[str] = set()
+        self._recommended_entity: str | None = None
         self._queue_navigation_lock = asyncio.Lock()
         self._prefetch_task: asyncio.Task[Any] | None = None
         self._normalized_params: dict[str, Any] = PCM_LOSSY_PARAMS
@@ -2047,6 +2053,13 @@ class YandexYnisonProvider(PluginProvider):
             self._command_idempotency.pop(("on_pause", None), None)
             raise PlayerCommandFailed("Ynison send failed") from exc
 
+    def _recent_recommended_ids(self, entity_id: str) -> set[str]:
+        """Return the recommended ids already appended for this station."""
+        if entity_id != self._recommended_entity:
+            self._recommended_appended.clear()
+            self._recommended_entity = entity_id
+        return self._recommended_appended
+
     def _maybe_prefetch(
         self,
         current_index: int,
@@ -2087,6 +2100,9 @@ class YandexYnisonProvider(PluginProvider):
             for item in snapshot.get("playable_list", [])
             if isinstance(item, dict)
         }
+        existing_ids.update(self._recent_recommended_ids(entity_id))
+        if client.state.current_track_id:
+            existing_ids.add(str(client.state.current_track_id))
         limit = 2 if current_index >= len(playable_list) - 1 else 1
         recommended = recommended_playable_items(snapshot, existing_ids, limit=limit)
 
@@ -2099,6 +2115,9 @@ class YandexYnisonProvider(PluginProvider):
                 for item in fresh.get("playable_list", [])
                 if isinstance(item, dict)
             }
+            fresh_ids.update(self._recent_recommended_ids(entity_id))
+            if client.state.current_track_id:
+                fresh_ids.add(str(client.state.current_track_id))
             items = recommended_playable_items(fresh, fresh_ids, limit=limit)
             if not items:
                 return
@@ -2108,12 +2127,19 @@ class YandexYnisonProvider(PluginProvider):
                 [item.get("playable_id") for item in items],
             )
             await self._update_queue_list(expanded, expected_generation=generation)
+            self._recent_recommended_ids(entity_id).update(
+                str(item.get("playable_id", "")) for item in items
+            )
 
         async def _do_prefetch() -> None:
             if self._ynison is not client or client.queue_generation != generation:
                 return
             result = await self._replenish_radio_queue(
-                entity_id, entity_type, playable_list, limit=1
+                entity_id,
+                entity_type,
+                playable_list,
+                limit=1,
+                cursor=last_logical_playable_id(snapshot),
             )
             if result and self._ynison is client and client.queue_generation == generation:
                 self._prefetched_list = result
@@ -2307,7 +2333,11 @@ class YandexYnisonProvider(PluginProvider):
                 expanded = [*playable_list, *recommended]
             else:
                 expanded = await self._replenish_radio_queue(
-                    entity_id, entity_type, playable_list, limit=1
+                    entity_id,
+                    entity_type,
+                    playable_list,
+                    limit=1,
+                    cursor=last_logical_playable_id(fresh_queue),
                 )
         if client.queue_generation != generation:
             return NavigationOutcome.SUPERSEDED
@@ -2325,7 +2355,13 @@ class YandexYnisonProvider(PluginProvider):
                 len(expanded),
                 expanded_next_index,
             )
-            fresh = await self._replenish_radio_queue(entity_id, entity_type, expanded, limit=1)
+            fresh = await self._replenish_radio_queue(
+                entity_id,
+                entity_type,
+                expanded,
+                limit=1,
+                cursor=last_logical_playable_id(fresh_queue),
+            )
             if client.queue_generation != generation:
                 return NavigationOutcome.SUPERSEDED
             if fresh and expanded_next_index < len(fresh):
@@ -2351,6 +2387,7 @@ class YandexYnisonProvider(PluginProvider):
         playable_list: list[dict[str, Any]],
         *,
         limit: int | None = None,
+        cursor: str | None = None,
     ) -> list[dict[str, Any]] | None:
         """
         Fetch more tracks from Yandex Music API and return expanded playable_list.
@@ -2363,6 +2400,8 @@ class YandexYnisonProvider(PluginProvider):
         :param playable_list: Current playable list the batch extends.
         :param limit: Maximum number of unique tracks to append, or ``None``
             for the complete deduplicated batch.
+        :param cursor: Last playable id in logical playback order. When omitted,
+            the raw tail of ``playable_list`` is used for compatibility.
         """
         if not self._yandex_provider:
             self.logger.warning("No yandex_music provider available for radio replenishment")
@@ -2372,13 +2411,14 @@ class YandexYnisonProvider(PluginProvider):
         generation = client.queue_generation if client else None
 
         if limit is not None:
-            pending = self._take_rotor_pending(entity_id, generation, playable_list)
+            pending = self._take_rotor_pending(entity_id, playable_list)
             if pending is not None:
                 return [*playable_list, pending]
 
-        # Determine the last track ID for pagination
-        last_track_id: str | None = None
-        if playable_list:
+        # Determine the last track ID for pagination. The raw tail is wrong
+        # under shuffle; callers pass the logical tail computed by the view.
+        last_track_id = cursor
+        if last_track_id is None and playable_list:
             last_track_id = playable_list[-1].get("playable_id")
 
         self.logger.info(
@@ -2405,7 +2445,11 @@ class YandexYnisonProvider(PluginProvider):
             self.logger.warning("No tracks returned for station %s", entity_id)
             return None
 
-        existing_ids = [str(item.get("playable_id", "")) for item in playable_list]
+        existing_ids = {str(item.get("playable_id", "")) for item in playable_list}
+        if last_track_id:
+            existing_ids.add(str(last_track_id))
+        if client and client.state.current_track_id:
+            existing_ids.add(str(client.state.current_track_id))
         fetched_ids = [str(getattr(track, "id", "")) for track in tracks]
         seen_ids = set(existing_ids)
         unique_tracks: list[Any] = []
@@ -2418,9 +2462,11 @@ class YandexYnisonProvider(PluginProvider):
             seen_ids.add(track_id)
             unique_tracks.append(track)
         self.logger.debug(
-            "Rotor fallback for %s: cursor=%s fetched=%d unique=%d duplicates=%d batch=%s",
+            "Rotor fallback for %s: cursor=%s current=%s fetched=%d unique=%d "
+            "duplicates=%d batch=%s",
             entity_id,
             last_track_id,
+            client.state.current_track_id if client else None,
             len(fetched_ids),
             len(unique_tracks),
             len(duplicates),
@@ -2438,7 +2484,7 @@ class YandexYnisonProvider(PluginProvider):
             batch_id=batch_id,
         )
         if limit is not None and len(new_items) > limit:
-            self._store_rotor_pending(entity_id, generation, new_items[limit:])
+            self._store_rotor_pending(entity_id, new_items[limit:])
             new_items = new_items[:limit]
         self.logger.info(
             "Fetched %d new tracks for station %s (batch=%s)",
@@ -2452,13 +2498,12 @@ class YandexYnisonProvider(PluginProvider):
     def _take_rotor_pending(
         self,
         entity_id: str,
-        generation: int | None,
         playable_list: list[dict[str, Any]],
     ) -> dict[str, Any] | None:
-        """Return one buffered rotor item for the current queue, if any."""
+        """Return one buffered rotor item for the current station, if any."""
         if not self._rotor_pending:
             return None
-        if entity_id != self._rotor_pending_entity or generation != self._rotor_pending_generation:
+        if entity_id != self._rotor_pending_entity:
             self._rotor_pending.clear()
             return None
         existing_ids = {str(item.get("playable_id", "")) for item in playable_list}
@@ -2478,13 +2523,11 @@ class YandexYnisonProvider(PluginProvider):
     def _store_rotor_pending(
         self,
         entity_id: str,
-        generation: int | None,
         items: list[dict[str, Any]],
     ) -> None:
         """Keep the unpublished tail of a rotor batch for later transitions."""
         self._rotor_pending = items
         self._rotor_pending_entity = entity_id
-        self._rotor_pending_generation = generation
         self.logger.debug(
             "Buffered %d rotor items for station %s",
             len(self._rotor_pending),

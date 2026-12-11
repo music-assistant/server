@@ -11,6 +11,7 @@ from music_assistant_models.enums import RepeatMode
 from music_assistant.providers.yandex_ynison.queue_model import (
     QUEUE_WINDOW,
     YnisonQueueView,
+    last_logical_playable_id,
     plan_navigation,
     radio_items,
     recommended_playable_items,
@@ -339,3 +340,25 @@ def test_recommended_playable_items_fill_required_fields() -> None:
 def test_recommended_playable_items_empty_without_wave_list() -> None:
     """Old or non-wave queues simply yield no recommended items."""
     assert recommended_playable_items({"playable_list": []}, set()) == []
+
+
+def test_last_logical_playable_id_follows_shuffle_order() -> None:
+    """The rotor cursor uses the last item in playback order, not raw order."""
+    queue = {
+        "playable_list": [
+            {"playable_id": "a"},
+            {"playable_id": "b"},
+            {"playable_id": "c"},
+        ],
+        "current_playable_index": 0,
+        "shuffle_optional": {"playable_indices": [2, 0, 1]},
+    }
+
+    assert last_logical_playable_id(queue) == "b"
+
+
+def test_last_logical_playable_id_without_shuffle() -> None:
+    """Sequential queues keep the raw last playable as the cursor."""
+    queue = {"playable_list": [{"playable_id": "a"}, {"playable_id": "b"}]}
+
+    assert last_logical_playable_id(queue) == "b"
