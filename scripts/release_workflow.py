@@ -31,10 +31,11 @@ CHANNEL_PATTERNS = {
 }
 CHANNEL_BRANCHES = {
     "stable": "stable",
-    "rc": "stable",
+    "rc": "rc",
     "beta": "dev",
     "nightly": "dev",
 }
+FULL_SHA_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 SHA256_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
 OCI_REVISION_ANNOTATION = "org.opencontainers.image.revision"
 OCI_WHEEL_ANNOTATION = "io.music-assistant.wheel.sha256"
@@ -58,6 +59,15 @@ class AutoRelease:
     should_release: bool
     previous_tag: str | None
     commits_since: int
+
+
+@dataclass(frozen=True)
+class ReleaseSource:
+    """Describe the exact source commit of a release."""
+
+    sha: str
+    # the head of stable to move to sha once the release is published, None when stable stays
+    stable_sha: str | None
 
 
 @dataclass(frozen=True)
@@ -101,28 +111,31 @@ class GitRepository:
         """Return all tag names."""
         return set(self._run("tag").splitlines())
 
-    def commits_since(self, tag: str | None, source_sha: str, *, allow_diverged: bool) -> int:
+    def is_ancestor(self, ancestor: str, descendant: str) -> bool:
+        """
+        Return whether a commit is part of the history of another commit.
+
+        :param ancestor: Commit, branch, or tag that may be an ancestor.
+        :param descendant: Commit, branch, or tag whose history to search.
+        """
+        result = self._run_result("merge-base", "--is-ancestor", ancestor, descendant)
+        if result.returncode > 1:
+            raise ReleaseWorkflowError(result.stderr.strip() or f"Unable to compare {ancestor}")
+        return result.returncode == 0
+
+    def commits_since(self, tag: str | None, source_sha: str) -> int:
         """
         Count source commits after a previous release tag.
 
         :param tag: Previous release tag, or ``None`` for the full source history.
         :param source_sha: Exact release source commit.
-        :param allow_diverged: Use the merge base when the tag is on a diverged branch.
         """
         if tag is None:
             return int(self._run("rev-list", "--count", source_sha))
-
-        result = self._run_result("merge-base", "--is-ancestor", tag, source_sha)
-        if result.returncode == 0:
-            base = tag
-        elif result.returncode == 1 and allow_diverged:
-            base = self._run("merge-base", tag, source_sha)
-        elif result.returncode == 1:
+        if not self.is_ancestor(tag, source_sha):
             msg = f"Previous {tag} is not an ancestor of source commit {source_sha}"
             raise ReleaseWorkflowError(msg)
-        else:
-            raise ReleaseWorkflowError(result.stderr.strip() or f"Unable to compare {tag}")
-        return int(self._run("rev-list", "--count", f"{base}..{source_sha}"))
+        return int(self._run("rev-list", "--count", f"{tag}..{source_sha}"))
 
     def added_files(self, since: str, source_sha: str, path: str) -> list[str]:
         """
@@ -152,16 +165,83 @@ class GitRepository:
         )
 
 
-def channel_branch(channel: str) -> str:
+def channel_branch(channel: str, version: str | None = None) -> str:
     """
-    Return the source branch for a release channel.
+    Return the source branch of a release.
+
+    A stable ``X.Y.0`` ships from ``rc``; any other stable release from ``stable``.
 
     :param channel: Release channel name.
+    :param version: Version to release; without it, a stable release is a patch release.
     """
     try:
-        return CHANNEL_BRANCHES[channel]
+        branch = CHANNEL_BRANCHES[channel]
     except KeyError as err:
         raise ReleaseWorkflowError(f"Unsupported release channel: {channel}") from err
+    if version is not None:
+        validate_version(channel, version)
+        if _is_stable_minor_release(channel, version):
+            return CHANNEL_BRANCHES["rc"]
+    return branch
+
+
+def resolve_release_source(
+    repository: GitRepository,
+    channel: str,
+    version: str,
+    requested_sha: str = "",
+) -> ReleaseSource:
+    """
+    Return the exact commit a release ships, after checking that it may ship it.
+
+    Without a requested commit, a release ships the head of its branch; a stable ``X.Y.0``
+    ships exactly the commit of its newest ``X.Y.0rcN``, and afterwards ``stable`` moves to it.
+
+    :param repository: Source Git repository, with all tags and branches as ``origin/<branch>``.
+    :param channel: Release channel name.
+    :param version: Version to release.
+    :param requested_sha: Full commit SHA to release, or empty for the default source.
+    """
+    branch = channel_branch(channel, version)
+    branch_sha = repository.resolve_commit(f"refs/remotes/origin/{branch}")
+    newest_rc = (
+        _newest_rc_tag(repository, version) if _is_stable_minor_release(channel, version) else None
+    )
+    default_sha = branch_sha if newest_rc is None else repository.resolve_commit(newest_rc)
+    source_sha = default_sha
+    if requested_sha:
+        if not FULL_SHA_PATTERN.fullmatch(requested_sha.lower()):
+            raise ReleaseWorkflowError("source_sha must be a full commit SHA")
+        source_sha = repository.resolve_commit(requested_sha.lower())
+    if not repository.is_ancestor(source_sha, branch_sha):
+        raise ReleaseWorkflowError(f"{source_sha} is not part of {branch}")
+
+    if newest_rc is not None:
+        if source_sha != default_sha:
+            msg = f"{version} ships {newest_rc} ({default_sha}), not {source_sha}"
+            raise ReleaseWorkflowError(msg)
+        stable_sha = repository.resolve_commit("refs/remotes/origin/stable")
+        # stable carries the release already, e.g. on a rerun after it was moved
+        if repository.is_ancestor(source_sha, stable_sha):
+            return ReleaseSource(source_sha, stable_sha=None)
+        previous_stable = previous_release_tag(repository, channel, version)
+        if previous_stable is not None and (
+            unreleased := repository.commits_since(previous_stable, stable_sha)
+        ):
+            msg = (
+                f"stable has {unreleased} commit(s) after {previous_stable} that no release "
+                f"shipped, and moving stable to {version} would drop them: release them as a "
+                "stable patch or drop them from stable first"
+            )
+            raise ReleaseWorkflowError(msg)
+        return ReleaseSource(source_sha, stable_sha=stable_sha)
+
+    if channel in ("stable", "rc"):
+        previous_tag = previous_release_tag(repository, channel, version)
+        if previous_tag is not None and not repository.is_ancestor(previous_tag, source_sha):
+            msg = f"Previous {previous_tag} is not an ancestor of source commit {source_sha}"
+            raise ReleaseWorkflowError(msg)
+    return ReleaseSource(source_sha, stable_sha=None)
 
 
 def validate_version(channel: str, version: str) -> None:
@@ -207,19 +287,12 @@ def determine_auto_release(
     latest_nightly = _first(nightly_tags)
 
     if channel == "stable":
-        # during an RC window the stable branch already carries next-minor content
-        if _in_rc_window(latest_rc, latest_stable):
-            msg = (
-                f"An RC newer than the latest stable release exists ({latest_rc}); "
-                "create the next stable release manually via the Create Release workflow"
-            )
-            raise ReleaseWorkflowError(msg)
         previous_tag = latest_stable
-        commits_since = repository.commits_since(previous_tag, source_sha, allow_diverged=True)
+        commits_since = repository.commits_since(previous_tag, source_sha)
         version = _next_stable(latest_stable)
     elif channel == "beta":
         previous_tag = latest_beta
-        commits_since = repository.commits_since(previous_tag, source_sha, allow_diverged=False)
+        commits_since = repository.commits_since(previous_tag, source_sha)
         version = _next_beta(latest_beta, latest_stable)
     elif channel == "rc":
         version = _next_rc(latest_rc, latest_beta)
@@ -231,10 +304,10 @@ def determine_auto_release(
             previous_tag = latest_rc
         else:
             previous_tag = latest_beta
-        commits_since = repository.commits_since(previous_tag, source_sha, allow_diverged=False)
+        commits_since = repository.commits_since(previous_tag, source_sha)
     elif channel == "nightly":
         previous_tag = latest_nightly
-        commits_since = repository.commits_since(previous_tag, source_sha, allow_diverged=False)
+        commits_since = repository.commits_since(previous_tag, source_sha)
         version = _next_nightly(
             latest_nightly,
             latest_stable,
@@ -256,10 +329,10 @@ def next_release_line(branch: str, tags: Iterable[str]) -> str:
     """
     Return the ``<major>.<minor>`` line of the next release from a branch, as auto-release names it.
 
-    For ``dev`` that is the line of the next beta; for ``stable`` the line of the next stable
-    release, which in an RC window is the line of the release candidate.
+    For ``stable`` that is the line of the next stable patch release, for ``rc`` the line of the
+    next release candidate, and for ``dev`` the line of the next beta.
 
-    :param branch: ``dev`` or ``stable``.
+    :param branch: ``dev``, ``rc`` or ``stable``.
     :param tags: The tags of the repository.
     """
     tags = list(tags)
@@ -270,10 +343,9 @@ def next_release_line(branch: str, tags: Iterable[str]) -> str:
         for channel, pattern in CHANNEL_PATTERNS.items()
     }
     if branch == channel_branch("stable"):
-        if _in_rc_window(latest["rc"], latest["stable"]):
-            version = _next_rc(latest["rc"], latest["beta"])
-        else:
-            version = _next_stable(latest["stable"])
+        version = _next_stable(latest["stable"])
+    elif branch == channel_branch("rc"):
+        version = _next_rc(latest["rc"], latest["beta"])
     else:
         version = _next_beta(latest["beta"], latest["stable"])
     base = next(
@@ -657,10 +729,15 @@ def set_addon_version(config_path: Path, version: str) -> None:
     config_path.write_text(config, encoding="utf-8")
 
 
-def _in_rc_window(latest_rc: str | None, latest_stable: str | None) -> bool:
-    return latest_rc is not None and (
-        latest_stable is None or compare_release_versions(latest_rc, latest_stable) == "newer"
-    )
+def _is_stable_minor_release(channel: str, version: str) -> bool:
+    return channel == "stable" and _version_tuple(version)[2] == 0
+
+
+def _newest_rc_tag(repository: GitRepository, version: str) -> str:
+    rc_tags = repository.tags(re.compile(rf"^{re.escape(version)}rc\d+$"))
+    if not rc_tags:
+        raise ReleaseWorkflowError(f"{version} ships from an RC: cut {version}rc1 first")
+    return max(rc_tags, key=_release_version_key)
 
 
 def _next_stable(latest_stable: str | None) -> str:
@@ -846,6 +923,13 @@ def _configure_new_providers_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--output", type=Path, required=True)
 
 
+def _configure_channel_version_parser(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--channel", required=True)
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--repository", type=Path, default=Path.cwd())
+    parser.add_argument("--github-output", type=Path)
+
+
 def _configure_compare_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--current", required=True)
     parser.add_argument("--requested", required=True)
@@ -870,7 +954,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
     branch_parser = subparsers.add_parser("branch")
     branch_parser.add_argument("--channel", required=True)
+    branch_parser.add_argument("--version")
     branch_parser.add_argument("--github-output", type=Path)
+
+    source_parser = subparsers.add_parser("resolve-source")
+    _configure_channel_version_parser(source_parser)
+    source_parser.add_argument("--requested-sha", default="")
 
     validate_parser = subparsers.add_parser("validate-version")
     validate_parser.add_argument("--channel", required=True)
@@ -883,17 +972,8 @@ def _build_parser() -> argparse.ArgumentParser:
     auto_parser.add_argument("--timestamp")
     auto_parser.add_argument("--github-output", type=Path)
 
-    previous_parser = subparsers.add_parser("previous-tag")
-    previous_parser.add_argument("--channel", required=True)
-    previous_parser.add_argument("--version", required=True)
-    previous_parser.add_argument("--repository", type=Path, default=Path.cwd())
-    previous_parser.add_argument("--github-output", type=Path)
-
-    current_parser = subparsers.add_parser("current-version")
-    current_parser.add_argument("--channel", required=True)
-    current_parser.add_argument("--version", required=True)
-    current_parser.add_argument("--repository", type=Path, default=Path.cwd())
-    current_parser.add_argument("--github-output", type=Path)
+    _configure_channel_version_parser(subparsers.add_parser("previous-tag"))
+    _configure_channel_version_parser(subparsers.add_parser("current-version"))
 
     _configure_new_providers_parser(subparsers.add_parser("new-providers"))
 
@@ -931,12 +1011,29 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> int:
+def main() -> int:  # noqa: PLR0915
     """Run a release workflow helper command."""
     args = _build_parser().parse_args()
     try:
         if args.command == "branch":
-            _write_outputs({"branch": channel_branch(args.channel)}, args.github_output)
+            _write_outputs(
+                {"branch": channel_branch(args.channel, args.version)}, args.github_output
+            )
+        elif args.command == "resolve-source":
+            source = resolve_release_source(
+                GitRepository(args.repository),
+                args.channel,
+                args.version,
+                args.requested_sha,
+            )
+            _write_outputs(
+                {
+                    "sha": source.sha,
+                    "promote_stable": source.stable_sha is not None,
+                    "stable_sha": source.stable_sha,
+                },
+                args.github_output,
+            )
         elif args.command == "validate-version":
             validate_version(args.channel, args.version)
         elif args.command == "auto-version":

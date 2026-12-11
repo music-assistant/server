@@ -382,11 +382,7 @@ class AirPlayPlayer(PlayerProtocol):
         if self.homepods_only:
             # the device of the set is left out of its sessions
             return False
-        if self._get_flags() & PASSWORD_BIT:
-            return True
-        if raop_info := self.raop_discovery_info:
-            return (raop_info.decoded_properties.get("pw") or "").lower() == "true"
-        return False
+        return self._announces_password()
 
     @property
     def password_invalid(self) -> bool:
@@ -1631,6 +1627,14 @@ class AirPlayPlayer(PlayerProtocol):
         """
         return bool(self._get_flags() & (LEGACY_PAIRING_BIT | PIN_REQUIRED))
 
+    def _announces_password(self) -> bool:
+        """Return if the device itself announces password protection."""
+        if self._get_flags() & PASSWORD_BIT:
+            return True
+        if raop_info := self.raop_discovery_info:
+            return (raop_info.decoded_properties.get("pw") or "").lower() == "true"
+        return False
+
     def _get_credentials_key(self, protocol: StreamingProtocol) -> str:
         """Get the config key for credentials for given protocol."""
         if protocol == StreamingProtocol.RAOP:
@@ -1716,9 +1720,12 @@ class AirPlayPlayer(PlayerProtocol):
         :param collected: The values collected so far; updated in place.
         :return: Whether the device password was collected as part of the pairing.
         """
-        pin_pairing = self._requires_pin_pairing()
         # a password only replaces PIN pairing on the native AirPlay 2 flow
         password_pairing = self.password_required and self.protocol == StreamingProtocol.AIRPLAY2
+        # a Mac that requires a password also announces PIN pairing, but pairs with its password
+        pin_pairing = self._requires_pin_pairing() and not (
+            password_pairing and self._announces_password()
+        )
         if not (pin_pairing or password_pairing):
             for cred_key in (CONF_AIRPLAY_CREDENTIALS, CONF_RAOP_CREDENTIALS):
                 if self.get_setup_value(cred_key) is not None:

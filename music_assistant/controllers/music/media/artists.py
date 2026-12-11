@@ -2118,7 +2118,7 @@ class ArtistsController(MediaControllerBase[Artist]):
             return _same_mbid(db_item.mbid, found.item_mbid)
         if not (conflict := self._same_provider_other_ids(db_item, item)):
             return True
-        musicbrainz = cast("MusicbrainzProvider | None", self.mass.get_provider("musicbrainz"))
+        musicbrainz = self.mass.metadata.musicbrainz
         if musicbrainz is None:
             return True
         mapping, library_mappings = conflict
@@ -2361,7 +2361,7 @@ class ArtistsController(MediaControllerBase[Artist]):
             msg = "A discography is only available for library artists"
             raise InvalidDataError(msg)
         artist = await self._get_visible_library_item(item_id)
-        musicbrainz = cast("MusicbrainzProvider | None", self.mass.get_provider("musicbrainz"))
+        musicbrainz = self.mass.metadata.musicbrainz
         if musicbrainz is None:
             return None
         library_albums = (

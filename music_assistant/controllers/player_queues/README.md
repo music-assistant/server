@@ -767,7 +767,7 @@ the global value.
 
 | Key | Scope | Default | Read by |
 | --- | --- | --- | --- |
-| `default_enqueue_option_<media type>` (artist, album, track, genre, playlist; hidden: collection, audiobook, podcast, podcast episode, sound effect, folder) | global | *play* for a track, *replace* for the others | `queue_loader.py`, for a play request that names no option |
+| `default_enqueue_option_<media type>` (artist, album, track, genre, playlist; hidden: collection, audiobook, podcast, podcast episode, sound effect, folder) | global | *auto* for a track (*play* while the queue plays or is paused, *replace* otherwise), *replace* for the others | `queue_loader.py`, for a play request that names no option |
 | `default_enqueue_option_live_sources` | global | *replace* | `queue_loader.py`, for a radio station |
 | `default_enqueue_select_artist` | global | `prefer_library` | `media_resolver.py` |
 | `default_enqueue_order_artist` | global | `shuffled_tracks` | `media_resolver.py` |
@@ -780,7 +780,7 @@ the global value.
 | `autoplay_playlist` | global and per queue | none | `autoplay.py`, from the level the mode comes from |
 | `crossfade_enabled` | global | off | `controller.py`, for a queue without a pinned override |
 | `crossfade_mode` | global and per queue | smart crossfade when available, else standard | the Streams Controller |
-| `crossfade_duration` | global | 8 seconds (1-15) | the Streams Controller, for a standard crossfade |
+| `crossfade_duration` | global | 8 seconds (3-15) | the Streams Controller, for a standard crossfade |
 | `volume_normalization` | global and per queue | on | the Streams Controller |
 | `pause_timeout` | global | 30 seconds (30-240) | `controller.py`, the pause watcher |
 

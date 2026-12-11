@@ -97,7 +97,6 @@ if TYPE_CHECKING:
     from music_assistant import MusicAssistant
     from music_assistant.models.media_capabilities import MusicDiscoveryMixin
     from music_assistant.providers.musicbrainz.models import MusicBrainzRecording
-    from music_assistant.providers.musicbrainz.provider import MusicbrainzProvider
 
 
 # a provider that fails this many items in a row is dropped from the rest of a matching
@@ -2051,7 +2050,7 @@ class TracksController(MediaControllerBase[Track]):
         :raises MusicAssistantError: One of TEMPORARY_LOOKUP_ERRORS, when the track was not
             found while a music provider or MusicBrainz could not answer.
         """
-        musicbrainz = cast("MusicbrainzProvider | None", self.mass.get_provider("musicbrainz"))
+        musicbrainz = self.mass.metadata.musicbrainz
         if musicbrainz is None:
             raise ProviderUnavailableError("MusicBrainz is not available")
         try:

@@ -260,8 +260,6 @@ def _harness(
     registry.update(provider_registry or {})
 
     def _get_provider(domain: str, return_unavailable: bool = False) -> object | None:
-        if domain == "musicbrainz":
-            return musicbrainz
         provider = registry.get(domain)
         if provider is None:
             return None
@@ -269,6 +267,7 @@ def _harness(
 
     mass = Mock()
     mass.metadata.link_providers_via_musicbrainz = True
+    mass.metadata.musicbrainz = musicbrainz
     mass.provider_proxy.active = False
     mass.get_provider = Mock(side_effect=_get_provider)
     mass.music.providers = list(providers)
@@ -1280,9 +1279,8 @@ async def test_musicbrainz_skipped_without_a_configured_provider() -> None:
 def _mb_evidence_ctrl(musicbrainz: Mock) -> AlbumsController:
     """Return a bare controller wired to a mock MusicBrainz provider."""
     mass = Mock()
-    mass.get_provider = Mock(
-        side_effect=lambda domain: musicbrainz if domain == "musicbrainz" else None
-    )
+    mass.metadata.musicbrainz = musicbrainz
+    mass.get_provider = Mock(return_value=None)
     ctrl = AlbumsController.__new__(AlbumsController)
     ctrl.logger = logging.getLogger("test.albums.mb")
     ctrl.mass = mass
@@ -1405,11 +1403,10 @@ def _insert_harness(
     registry = {"tidal_1": _loaded_provider("tidal_1"), "spotify_1": incoming_provider}
 
     def _get_provider(instance: str, **_kwargs: object) -> object:
-        if instance == "musicbrainz":
-            return musicbrainz
         return registry.get(instance)
 
     mass = Mock()
+    mass.metadata.musicbrainz = musicbrainz
     mass.get_provider = Mock(side_effect=_get_provider)
     ctrl = AlbumsController.__new__(AlbumsController)
     ctrl.logger = logging.getLogger("test.albums.insert")

@@ -295,6 +295,16 @@ class AirPlayStreamSession:
             p.stream is not None and p.stream.accepts_audio and p.stream.connected for p in audible
         )
 
+    def feeds_only(self, airplay_player: AirPlayPlayer) -> bool:
+        """
+        Return whether this session plays for the given player and for no other.
+
+        :param airplay_player: The player, which counts with the devices of its set.
+        """
+        return bool(self.sync_clients) and all(
+            (client.owner or client) is airplay_player for client in self.sync_clients
+        )
+
     async def replace(self, audio_source: AsyncGenerator[bytes], media: PlayerMedia) -> bool:
         """
         Warm-replace the playing media with a new source (seek/next-track).

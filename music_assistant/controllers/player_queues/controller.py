@@ -937,7 +937,7 @@ class PlayerQueuesController(
                         player.type == PlayerType.GROUP
                         and self.mass.players._members_to_power_on(player)
                     )
-                ) and not await self._only_enqueues_by_default(media, option, radio_mode):
+                ) and not await self._only_enqueues_by_default(queue_id, media, option, radio_mode):
                     showing.enter_context(self._show_play_action(queue_id))
                     if player.offline_by_power_control:
                         await self.mass.players._power_on_switched_off_player(queue_id)
@@ -2581,8 +2581,8 @@ class PlayerQueuesController(
         :param option: The enqueue option of the play request, None for the default.
         :param radio_mode: The deprecated radio mode of the play request.
         :return: The queue id and the enqueue option to load the media with. A request
-            without an option for a captured player gets the default the media implies,
-            otherwise the option is returned as given.
+            without an option that goes to the owner's queue gets the default the media
+            implies for that queue, otherwise the option is returned as given.
         :raises InsufficientPermissions: When the request goes to the owner's queue and the
             current user lacks access to the owner.
         """
@@ -2591,10 +2591,14 @@ class PlayerQueuesController(
         owner = self.mass.players.get_playback_owner(player)
         if owner is player or self.get(owner.player_id) is None:
             return queue_id, option
+        requested_option = option
         if option is None and radio_mode:
             # the loader plays a radio mode request as a radio playlist
-            option = self._default_enqueue_option(MediaType.PLAYLIST)
-        if option is None and (option := await self._get_default_play_option(media)) is None:
+            option = self._default_enqueue_option(MediaType.PLAYLIST, owner.player_id)
+        if (
+            option is None
+            and (option := await self._get_default_play_option(media, owner.player_id)) is None
+        ):
             return queue_id, option
         if option in (QueueOption.PLAY, QueueOption.REPLACE) and bool(
             self.mass.config.get_player_value(
@@ -2603,7 +2607,8 @@ class PlayerQueuesController(
                 CONF_ENTRY_PLAY_MEDIA_OVERRIDES_GROUP.default_value,
             )
         ):
-            return queue_id, option
+            # the loader settles a default against the player's own queue, which plays it
+            return queue_id, requested_option
         self._check_player_permission(owner.player_id)
         self.logger.info(
             "Player %s is synced or grouped, its play request goes to the queue of %s",
@@ -2615,11 +2620,13 @@ class PlayerQueuesController(
     async def _get_default_play_option(
         self,
         media: MediaItemType | ItemMapping | str | list[MediaItemType | ItemMapping | str],
+        queue_id: str,
     ) -> QueueOption | None:
         """
         Return the enqueue option a play request that names none loads its media with.
 
         :param media: The media of the play request.
+        :param queue_id: The queue that plays the request.
         :return: The default option of the first entry the request plays, None when it
             plays none.
         """
@@ -2628,7 +2635,7 @@ class PlayerQueuesController(
             # an entry the loader skips does not decide the option
             with suppress(MusicAssistantError):
                 media_item = await self._resolve_play_media_entry(entry, user)
-                return self._default_enqueue_option(media_item.media_type)
+                return self._default_enqueue_option(media_item.media_type, queue_id)
         return None
 
     @handle_play_action(switched_off=SwitchedOffAction.RUN)
@@ -3570,6 +3577,7 @@ class PlayerQueuesController(
 
     async def _only_enqueues_by_default(
         self,
+        queue_id: str,
         media: MediaItemType | ItemMapping | str | list[MediaItemType | ItemMapping | str],
         option: QueueOption | None,
         radio_mode: bool,
@@ -3577,6 +3585,7 @@ class PlayerQueuesController(
         """
         Return whether a request without an option only adds its media, as the user's default says.
 
+        :param queue_id: The queue that plays the request.
         :param media: The media of the play request.
         :param option: The enqueue option of the play request.
         :param radio_mode: The deprecated radio mode of the play request.
@@ -3587,10 +3596,10 @@ class PlayerQueuesController(
             return False
         default: QueueOption | None
         if radio_mode:
-            default = self._default_enqueue_option(MediaType.PLAYLIST)
+            default = self._default_enqueue_option(MediaType.PLAYLIST, queue_id)
         else:
             async with play_request_deadline(self.translation_owner):
-                default = await self._get_default_play_option(media)
+                default = await self._get_default_play_option(media, queue_id)
         return default in (QueueOption.ADD, QueueOption.NEXT, QueueOption.REPLACE_NEXT)
 
     def _resolve_queue_id(self, queue_id: str) -> str:

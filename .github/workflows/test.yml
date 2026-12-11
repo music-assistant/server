@@ -7,10 +7,12 @@ on:
   push:
     branches:
       - stable
+      - rc
       - dev
   pull_request:
     branches:
       - stable
+      - rc
       - dev
   merge_group:
   workflow_dispatch:
@@ -79,7 +81,8 @@ jobs:
             "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" \
             --jq '.[] | .filename, (.previous_filename // empty)' | python3 scripts/ci_test_scope.py
       # Tests run in the production base image (Dockerfile.base) pinned in release.yml for
-      # the branch this code ships from: stable's pin for stable, the nightly pin otherwise.
+      # the branch this code ships from: stable's pin for stable, the RC pin for rc, the nightly
+      # pin otherwise.
       - name: Determine test container and shards
         id: pytest
         env:
@@ -89,6 +92,7 @@ jobs:
         run: |
           case "$TARGET_BRANCH" in
             stable | refs/heads/stable) pin=BASE_IMAGE_VERSION_STABLE ;;
+            rc | refs/heads/rc) pin=BASE_IMAGE_VERSION_RC ;;
             *) pin=BASE_IMAGE_VERSION_NIGHTLY ;;
           esac
           version="$INPUT_VERSION"

@@ -87,6 +87,7 @@ from music_assistant.constants import (
     EXTERNAL_ID_PROVIDER,
     INTERNAL_PCM_FORMAT,
     MASS_LOGGER_NAME,
+    MIN_CROSSFADE_DURATION,
     STREAM_STALL_TIMEOUT,
     STREAM_START_TIMEOUT,
     VERBOSE_LOG_LEVEL,
@@ -223,11 +224,6 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.player_protocol import PlayerProtocol
     from music_assistant.models.provider import Provider
-
-# Minimum overlap worth blending; below this the tail plays out and the boundary
-# is a hard cut. The configured mode picks the fade, this only decides whether a
-# boundary can carry one at all.
-MIN_CROSSFADE_DURATION = 3
 
 # Bounded wait for the fade-in prefetcher to release a stream at the handover. In
 # normal operation it returns on its next chunk; only a stalled source takes longer,

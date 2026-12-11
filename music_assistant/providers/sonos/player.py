@@ -3723,8 +3723,9 @@ class SonosPlayer(PlayerProtocol):
 
     @property
     def _options_device(self) -> SonosDevice:
-        model = self.discovery_info["device"].get("modelDisplayName", "")
-        return SonosDevice(self.client, self.upnp, model)
+        device = self.discovery_info["device"]
+        model = device.get("modelDisplayName", "")
+        return SonosDevice(self.client, self.upnp, model, device["capabilities"])
 
     @property
     def _offered_options(self) -> list[SonosOption]:
