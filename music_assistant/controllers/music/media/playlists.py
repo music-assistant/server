@@ -1008,11 +1008,13 @@ class PlaylistController(MediaControllerBase[Playlist]):
         Return the access record for a Music Assistant playlist the given user creates.
 
         :param user: The creating user, None for an internal caller.
-        :return: A record that makes the user the owner, None for a playlist of the whole home.
+        :return: A record that makes the user the owner and shares the playlist with all users
+            except guests, None for a playlist of the whole home.
         """
         if user is None or user.username == HOMEASSISTANT_SYSTEM_USER:
             return None
-        return PlaylistAccess(owner=user.user_id)
+        # shared by default, so Home Assistant automations and voice can play it too
+        return PlaylistAccess(owner=user.user_id, sharing=ProviderSharing.MEMBERS)
 
     def visible_to_caller(self, playlist: Playlist) -> bool:
         """

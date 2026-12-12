@@ -370,7 +370,11 @@ async def test_sync_lookups_stay_unfiltered(playlists: PlaylistController) -> No
 @pytest.mark.parametrize(
     ("user", "expected"),
     [
-        pytest.param(OWNER, PlaylistAccess(owner=OWNER.user_id), id="member"),
+        pytest.param(
+            OWNER,
+            PlaylistAccess(owner=OWNER.user_id, sharing=ProviderSharing.MEMBERS),
+            id="member",
+        ),
         pytest.param(HA_SYSTEM, None, id="home-assistant-system-user"),
         pytest.param(None, None, id="internal"),
     ],
@@ -381,7 +385,11 @@ async def test_create_playlist_records_the_creator_as_owner(
     user: User | None,
     expected: PlaylistAccess | None,
 ) -> None:
-    """A new Music Assistant playlist is private to its creator; system callers make household ones."""
+    """
+    A new playlist is owned by its creator and shared with all users except guests.
+
+    System callers make playlists of the whole home.
+    """
     provider = MagicMock()
     provider.domain = provider.instance_id = "builtin"
     provider.name = "Music Assistant"
@@ -399,6 +407,48 @@ async def test_create_playlist_records_the_creator_as_owner(
         created = await playlists.create_playlist("Created", media_types=[MediaType.TRACK])
 
     assert created.access == expected
+
+
+async def test_home_assistant_plays_a_new_playlist_until_it_is_made_personal(
+    playlists: PlaylistController, music_mass_module: MusicAssistant
+) -> None:
+    """The Home Assistant account verifies and plays a new playlist, but not a personal one."""
+    provider = MagicMock()
+    provider.domain = provider.instance_id = "builtin"
+    provider.name = "Music Assistant"
+    provider.supported_features = {ProviderFeature.PLAYLIST_CREATE_TRACKS}
+    provider.create_playlist = AsyncMock(return_value=_playlist("For automations"))
+    # a music source of the owner alone narrows the sources of the Home Assistant account
+    sources = {
+        "builtin": None,
+        "spotify--owner": ProviderAccess(owner=OWNER.user_id, sharing=ProviderSharing.PRIVATE),
+    }
+    set_music_source_access(music_mass_module, sources)
+    music = music_mass_module.music
+    try:
+        with (
+            _as_user(OWNER),
+            patch.object(music_mass_module, "get_provider", return_value=provider),
+            patch("music_assistant.controllers.music.media.playlists.MusicProvider", MagicMock),
+        ):
+            created = await playlists.create_playlist("For automations")
+        # the uri Home Assistant builds for a library playlist
+        uri = f"library://playlist/{created.item_id}"
+        with _as_user(HA_SYSTEM):
+            assert await music.verify_item_uri(uri) is True
+        music.check_item_playable_for_user(created, HA_SYSTEM)
+
+        with _as_user(OWNER):
+            personal = await playlists.set_access(
+                created.item_id, ProviderSharing.PRIVATE, owner=OWNER.user_id
+            )
+        with _as_user(HA_SYSTEM):
+            assert await music.verify_item_uri(uri) is False
+        with pytest.raises(MediaNotFoundError):
+            music.check_item_playable_for_user(personal, HA_SYSTEM)
+    finally:
+        for instance_id in sources:
+            music_mass_module.config.remove(f"{CONF_PROVIDERS}/{instance_id}")
 
 
 @pytest.mark.parametrize("strict", [True, False], ids=["strict", "domain-fallback"])

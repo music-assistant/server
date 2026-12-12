@@ -7,6 +7,7 @@ import json
 import logging
 import random
 import time
+from functools import partial
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -42,6 +43,7 @@ from music_assistant_models.media_items.metadata import MediaItemMetadata
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.constants import DYNAMIC_PLAYLIST_SAMPLE_SIZE
+from music_assistant.controllers.music.media.playlists import PlaylistController
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     user_auth_context,
@@ -3601,14 +3603,14 @@ def _library_playlist(name: str, db_id: str) -> Playlist:
 async def test_create_smart_playlist_records_the_creator_as_owner(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A new smart playlist is private to the user that creates it."""
+    """A new smart playlist is owned by its creator and shared with all users except guests."""
     plugin = _make_ai_plugin(tmp_path)
     await plugin.handle_async_init()
     mass = cast("Any", plugin.mass)
     mass.create_task = MagicMock(side_effect=_capture_scheduled([]))
     mass.music.playlists.add_item_to_library = AsyncMock(return_value=MagicMock())
-    mass.music.playlists.new_playlist_access = MagicMock(
-        side_effect=lambda user: PlaylistAccess(owner=user.user_id)
+    mass.music.playlists.new_playlist_access = partial(
+        PlaylistController.new_playlist_access, mass.music.playlists
     )
     creator = User(user_id="user-a", username="a", role=UserRole.USER)
     monkeypatch.setattr(
@@ -3618,7 +3620,7 @@ async def test_create_smart_playlist_records_the_creator_as_owner(
     await plugin.create_smart_playlist("Mine", {"favorites_only": True})
 
     added = mass.music.playlists.add_item_to_library.await_args.args[0]
-    assert added.access == PlaylistAccess(owner=creator.user_id)
+    assert added.access == PlaylistAccess(owner=creator.user_id, sharing=ProviderSharing.MEMBERS)
 
 
 @pytest.mark.asyncio
