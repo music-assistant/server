@@ -10,7 +10,7 @@ it is mixed into the controller and reads/mutates the controller's `PlayerQueueD
 from __future__ import annotations
 
 import random
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, nullcontext, suppress
 from typing import TYPE_CHECKING, cast
 
 from music_assistant_models.enums import (
@@ -99,6 +99,7 @@ from music_assistant.helpers.throttle_retry import (
     request_priority,
     set_request_priority,
     with_request_priority,
+    without_rate_limit_waits,
 )
 from music_assistant.helpers.uri import parse_uri
 from music_assistant.helpers.util import guard_single_request
@@ -1553,9 +1554,14 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         self._set_transitioning(queue_id, True)
         play_action = ExitStack()
         try:
-            pool_tracks = await self._managed_pool.fill(
-                queue_id, is_initial=False, preceding_items=queue_data.items[:insert_at] + picks
-            )
+            # the listener waits for the start, which a service's rate limit could hold up for
+            # minutes: the first batch takes what it gets right away, the refills wait it out
+            with without_rate_limit_waits() if start_playing else nullcontext():
+                pool_tracks = await self._managed_pool.fill(
+                    queue_id,
+                    is_initial=False,
+                    preceding_items=queue_data.items[:insert_at] + picks,
+                )
             if option != QueueOption.REPLACE:
                 # the player may have moved on into the old tail during the fetch: what it holds,
                 # or has asked for and not received audio of yet, stays, so the pool goes in behind
