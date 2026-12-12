@@ -172,6 +172,10 @@ replay of the cached mDNS records (when the provider loads, and on every discove
 players controller, such as when a player is enabled or removed) offers exactly the devices that
 have no attached protocol. A device whose services
 disappear from mDNS is unregistered: its player stays, unavailable, until the device returns.
+Before that, the device is asked for its `_raop._tcp` record at its own address
+(`mass.discovery.async_confirm_mdns_service()`): a record can run out without a goodbye when
+multicast between the server and the device gets lost, as happens over Wi-Fi. A device that
+answers keeps its player, and its answer brings the record back to the mDNS browser.
 
 ### Device Address
 

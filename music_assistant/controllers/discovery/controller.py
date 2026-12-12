@@ -287,6 +287,39 @@ class DiscoveryController(CoreController):
         finally:
             self._mdns_waiters.remove(event)
 
+    async def async_confirm_mdns_service(self, service_type: str, name: str, address: str) -> bool:
+        """
+        Ask a device at its own address whether it still offers an mDNS service.
+
+        Its answer is cached like any other, so a service the browser had removed is reported as
+        added again.
+
+        :param service_type: The mDNS service type, e.g. "_raop._tcp.local.".
+        :param name: The service instance name.
+        :param address: The IP address of the device.
+        """
+        zeroconf = self.aiozc.zeroconf
+        listener = _MdnsAnswerListener({name.lower()})
+        query = DNSOutgoing(_FLAGS_QR_QUERY)
+        # the browser follows a service by its pointer record, so ask that back as well
+        for question in (
+            DNSQuestion(service_type, _TYPE_PTR, _CLASS_IN),
+            DNSQuestion(name, _TYPE_SRV, _CLASS_IN),
+        ):
+            # ask for a unicast answer, which does not depend on multicast
+            question.unicast = True
+            query.add_question(question)
+        zeroconf.async_add_listener(listener, None)
+        try:
+            for timeout in (MDNS_CONFIRM_RESEND, MDNS_CONFIRM_TIMEOUT - MDNS_CONFIRM_RESEND):
+                zeroconf.async_send(query, address)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(listener.all_answered.wait(), timeout)
+                    return True
+        finally:
+            zeroconf.async_remove_listener(listener)
+        return False
+
     def is_seen_on_mdns(self, manifest: ProviderManifest, *, identifying: bool = False) -> bool:
         """
         Return whether a service of one of the provider's mDNS types was seen on the network.
@@ -718,8 +751,10 @@ class _MdnsAnswerListener(RecordUpdateListener):
     def async_update_records(self, zc: Zeroconf, now: float, records: list[RecordUpdate]) -> None:
         """Mark the watched names that received a record."""
         for record_update in records:
-            if (name := record_update.new.key) in self._names:
-                self.answered.add(name)
+            record = record_update.new
+            # an expired record is a goodbye or a cache cleanup, not an answer
+            if record.key in self._names and not record.is_expired(now):
+                self.answered.add(record.key)
         if self.answered == self._names:
             self.all_answered.set()
 
