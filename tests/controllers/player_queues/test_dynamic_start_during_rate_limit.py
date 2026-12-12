@@ -4,6 +4,7 @@ Tests that a play of a dynamic source starts without waiting out a music service
 An Endless Mix of a track looks up tracks similar to its seed. When the service rate limits that
 lookup, the first batch of a play or replace gives up on it at once and playback starts with the
 seed alone, while the refill after it, and the batch of an add, wait the rate limit out as usual.
+A first batch that comes back empty waits the rate limit out as well, so the play still starts.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from music_assistant_models.enums import PlaybackState, QueueOption
-from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError, RateLimited
+from music_assistant_models.errors import MusicAssistantError, RateLimited
 from music_assistant_models.player_queue import PlayerQueue
 
 from music_assistant.controllers.music.recency import RecencySnapshot
@@ -23,7 +24,7 @@ from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.helpers.throttle_retry import ThrottlerManager, throttle_with_retries
 
-from .test_play_next_on_dynamic_queue import NOW, _controller, _radio, _track
+from .test_play_next_on_dynamic_queue import NOW, _controller, _queue_item, _radio, _track
 
 if TYPE_CHECKING:
     from music_assistant_models.media_items import Radio, Track
@@ -53,8 +54,13 @@ class _MusicService:
         return SIMILAR
 
 
-def _idle_queue(ctrl: PlayerQueuesController) -> PlayerQueue:
-    """Set up an idle, empty queue."""
+def _set_up_queue(ctrl: PlayerQueuesController, playing: Track | None) -> None:
+    """
+    Set up the queue, idle and empty or playing a single track.
+
+    :param ctrl: The controller to set the queue up on.
+    :param playing: The track the queue plays, None for an idle and empty queue.
+    """
     queue = PlayerQueue(
         queue_id="q1",
         active=True,
@@ -63,23 +69,29 @@ def _idle_queue(ctrl: PlayerQueuesController) -> PlayerQueue:
         items=0,
         state=PlaybackState.IDLE,
     )
-    ctrl._queue_data = {"q1": PlayerQueueData(queue=queue)}
+    queue_data = PlayerQueueData(queue=queue)
+    if playing is not None:
+        queue_data.items = [_queue_item("q1", playing)]
+        queue.items = 1
+        queue.state = PlaybackState.PLAYING
+        queue.current_index = queue.index_in_buffer = 0
+    ctrl._queue_data = {"q1": queue_data}
     ctrl.get = Mock(return_value=queue)  # type: ignore[method-assign]
-    return queue
 
 
 def _endless_mix_controller(
-    *, seed_needs_lookup: bool = False
+    *, seed_needs_lookup: bool = False, playing: Track | None = None
 ) -> tuple[PlayerQueuesController, _MusicService]:
     """
-    Build a controller on an idle queue whose dynamic source is an Endless Mix of a track.
+    Build a controller whose dynamic source is an Endless Mix of a track.
 
     :param seed_needs_lookup: The mix gets nothing at all when the lookup fails, as when the seed
         itself has to be looked up, instead of the seed alone.
+    :param playing: The track the queue plays, None for an idle and empty queue.
     """
     ctrl = _controller(RecencySnapshot(now=NOW))
     ctrl._cleanup_queue_audio_data = AsyncMock()  # type: ignore[method-assign]
-    _idle_queue(ctrl)
+    _set_up_queue(ctrl, playing)
     service = _MusicService()
 
     async def _endless_mix(_item: Radio) -> list[Track]:
@@ -150,15 +162,34 @@ async def test_an_add_waits_out_the_rate_limit() -> None:
     ctrl.play_index.assert_not_awaited()  # type: ignore[attr-defined]
 
 
-async def test_a_play_whose_batch_is_rate_limited_away_fails_at_once() -> None:
-    """A first batch that the rate limit leaves empty fails the play without waiting."""
+async def test_a_play_whose_batch_the_rate_limit_empties_waits_it_out() -> None:
+    """A first batch that the rate limit leaves empty waits it out, so the play still starts."""
     ctrl, service = _endless_mix_controller(seed_needs_lookup=True)
     loop = asyncio.get_running_loop()
     started_at = loop.time()
 
-    with pytest.raises(MediaNotFoundError):
-        await ctrl._handle_play_media("q1", _radio("mix"), QueueOption.PLAY)
+    await ctrl._handle_play_media("q1", _radio("mix"), QueueOption.PLAY)
 
-    assert loop.time() == started_at
-    assert service.lookups == 1
-    ctrl.play_index.assert_not_awaited()  # type: ignore[attr-defined]
+    assert loop.time() - started_at == pytest.approx(RETRY_AFTER, abs=1)
+    assert service.lookups == 2
+    ids = _ids(ctrl)
+    assert "seed" in ids
+    assert len(ids) > 1
+    ctrl.play_index.assert_awaited_once_with("q1", 0)  # type: ignore[attr-defined]
+
+
+async def test_a_mix_of_the_playing_track_waits_out_the_rate_limit() -> None:
+    """A mix of the track that plays has nothing new without its similar tracks, so it waits."""
+    ctrl, service = _endless_mix_controller(playing=SEED)
+    loop = asyncio.get_running_loop()
+    started_at = loop.time()
+
+    await ctrl._handle_play_media("q1", _radio("mix"), QueueOption.PLAY)
+
+    assert loop.time() - started_at == pytest.approx(RETRY_AFTER, abs=1)
+    assert service.lookups == 2
+    ids = _ids(ctrl)
+    assert ids[0] == "seed"
+    assert set(ids[1:]) <= {track.item_id for track in SIMILAR}
+    assert len(ids) > 1
+    ctrl.play_index.assert_awaited_once_with("q1", 1)  # type: ignore[attr-defined]

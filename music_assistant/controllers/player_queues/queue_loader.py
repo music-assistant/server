@@ -1554,14 +1554,9 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         self._set_transitioning(queue_id, True)
         play_action = ExitStack()
         try:
-            # the listener waits for the start, which a service's rate limit could hold up for
-            # minutes: the first batch takes what it gets right away, the refills wait it out
-            with without_rate_limit_waits() if start_playing else nullcontext():
-                pool_tracks = await self._managed_pool.fill(
-                    queue_id,
-                    is_initial=False,
-                    preceding_items=queue_data.items[:insert_at] + picks,
-                )
+            pool_tracks = await self._fill_rebuilt_pool(
+                queue_id, queue_data.items[:insert_at] + picks, start_playing
+            )
             if option != QueueOption.REPLACE:
                 # the player may have moved on into the old tail during the fetch: what it holds,
                 # or has asked for and not received audio of yet, stays, so the pool goes in behind
@@ -1630,6 +1625,32 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         # the rebuild published its items while the queue was still transitioning, so the player
         # was not told about the upcoming track it replaced
         self.update_next_item_on_player(queue_id)
+
+    async def _fill_rebuilt_pool(
+        self, queue_id: str, preceding_items: list[QueueItem], start_playing: bool
+    ) -> list[Track]:
+        """
+        Return the tracks of a queue's rebuilt managed pool.
+
+        A batch that playback starts on does not wait out a music service's rate limit, unless
+        it would come back empty without it.
+
+        :param queue_id: The queue whose pool is rebuilt.
+        :param preceding_items: The queue items the tracks will be placed behind.
+        :param start_playing: Whether playback starts on the batch.
+        """
+        # the listener waits for the start, which a service's rate limit could hold up for
+        # minutes: the first batch takes what it gets right away, the refills wait it out
+        with without_rate_limit_waits() if start_playing else nullcontext():
+            tracks = await self._managed_pool.fill(
+                queue_id, is_initial=False, preceding_items=preceding_items
+            )
+        if tracks or not start_playing:
+            return tracks
+        # with nothing to start on, the batch waits the rate limit out after all
+        return await self._managed_pool.fill(
+            queue_id, is_initial=False, preceding_items=preceding_items
+        )
 
     async def _blend_into_tail(self, queue_id: str, sources: list[MediaItemType]) -> None:
         """
