@@ -2195,6 +2195,44 @@ async def test_late_join_floor_wins_over_a_clock_that_is_already_ready(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ready_in", "sync_offset_ms", "commanded_in"),
+    [
+        (-1.0, -300, AIRPLAY_LATE_JOIN_PROJECTED_HEADROOM_MS / 1000),
+        (3.0, -300, 3.0 + AIRPLAY_CLOCK_READY_LEAD_MS / 1000),
+        (-1.0, 200, AIRPLAY_LATE_JOIN_PROJECTED_HEADROOM_MS / 1000 + 0.2),
+    ],
+    ids=["floor-negative-offset", "readiness-negative-offset", "floor-positive-offset"],
+)
+async def test_late_join_keeps_its_lead_with_a_sync_offset(
+    ready_in: float, sync_offset_ms: int, commanded_in: float
+) -> None:
+    """A joiner is never commanded closer than its lead, whatever its sync offset."""
+    # Freeze time so both the test and the code under test agree on `now`.
+    now = 1_000_000.0
+    session = _make_session(now - 5.0, 5.0)
+    session._pcm_buffer = bytearray(b"\x01" * PCM_SAMPLE_SIZE * 5)
+    player = _make_late_joiner()
+    player.sync_offset_ms = sync_offset_ms
+    ready_at_unix_ms = int((now + ready_in) * 1000)
+
+    def setup_with_projection(*_args: Any, **_kwargs: Any) -> None:
+        _setup_stream(player)()
+        player.stream.wait_clock_ready = AsyncMock(
+            return_value=(ClockReadiness.PROJECTED, ready_at_unix_ms)
+        )
+
+    with (
+        patch.object(session, "_start_client", side_effect=setup_with_projection),
+        patch.object(session, "_write_chunk_to_player", new_callable=AsyncMock),
+        patch("music_assistant.providers.airplay.stream_session.cli_clock_time", return_value=now),
+    ):
+        await session.add_client(player)
+
+    assert _captured_start_at(player) - now == pytest.approx(commanded_in, abs=0.01)
+
+
+@pytest.mark.asyncio
 async def test_late_join_falls_back_to_the_floor_without_a_clock_projection() -> None:
     """No projection (NTP timing or a silent receiver) anchors on the floor."""
     # Freeze time so both the test and the code under test agree on `now`.
@@ -2449,17 +2487,19 @@ async def test_late_join_maps_content_from_the_acked_instant() -> None:
     ):
         await session.add_client(player)
 
-    # a positive sync adjust plays earlier
-    commanded_ms = int((now + AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS / 1000) * 1000) - sync_adjust
+    # a positive sync adjust plays earlier, so the anchor moves later by as much
+    # and the joiner is still commanded on the floor
+    commanded_ms = int((now + AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS / 1000) * 1000)
     assert player.stream.start.await_args.args[0] == commanded_ms
-    # The ack lands 1.5s later than commanded, so the due position is 9.0s of
-    # feed instead of 7.5s: the joiner skips 4.0s of the live feed.
+    # The ack lands 1.5s later than commanded, so the due position is 9.2s of
+    # feed instead of 7.7s: the joiner skips 4.2s of the live feed.
     assert written_chunks == []
     skip_seconds = session._client_skip_bytes[player.protocol_id] / PCM_SAMPLE_SIZE
-    assert skip_seconds == pytest.approx(4.0, abs=0.01)
+    assert skip_seconds == pytest.approx(4.2, abs=0.01)
     # Progress is reported against the sample that lands on the acked instant,
     # not the one that would have landed on the commanded instant.
-    player.stream.rebase_position.assert_called_once_with(9000)
+    player.stream.rebase_position.assert_called_once()
+    assert player.stream.rebase_position.call_args.args[0] == pytest.approx(9200, abs=1)
 
 
 @pytest.mark.asyncio

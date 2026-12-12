@@ -819,9 +819,11 @@ class AirPlayStreamSession:
                         anchor_at,
                         (ready_at_unix_ms + AIRPLAY_CLOCK_READY_LEAD_MS) / 1000,
                     )
+                adjust_ms = airplay_player.sync_offset_ms
+                # a negative sync offset commands the joiner that much earlier than its anchor
+                anchor_at -= min(0, adjust_ms) / 1000
                 requested_at, fed_pos_due = map_to(anchor_at, committed=False)[:2]
                 start_unix_ms = int(requested_at * 1000)
-                adjust_ms = airplay_player.sync_offset_ms
                 position_ms = int(((self.media.elapsed_time or 0) + fed_pos_due) * 1000)
             # Anchor the joiner BEFORE feeding the prime: pre-START the binary
             # only buffers stdin into its bounded ring and sends nothing, so a
