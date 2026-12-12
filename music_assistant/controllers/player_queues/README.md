@@ -536,6 +536,13 @@ go right behind what the player holds, as a block, as on any other queue. The qu
 play-next picks, so what an add mixes in goes behind the ones still upcoming, and a
 linear queue that an add or a play next makes dynamic keeps them in front of its new pool.
 
+A rebuild that starts playback (a *play* or *replace*) does not wait out a music service's rate
+limit (`without_rate_limit_waits`): a lookup the service rate limits fails at once, and playback
+starts with the tracks the batch got without it (for an Endless Mix of a track, at worst that track
+alone). A batch that comes back empty, such as a mix of the track that already plays, is fetched
+once more and waits the limit out, so the play still starts. The service stays held back for every
+other caller, and the refills that follow wait the limit out as usual.
+
 Repeat ONE/ALL temporarily masks the effective Autoplay flag off, and switching Autoplay on while
 repeat is on is refused. The queue keeps its saved Autoplay preference — either a pinned per-queue
 override or the current global default — so turning repeat back off restores that preference
