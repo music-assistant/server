@@ -106,6 +106,9 @@ CONF_NATIVE_MRP_CREDENTIALS: Final[str] = "native_mrp_credentials"
 # Bundle id of the Music Assistant tvOS dashboard app, launched over Companion on
 # eligible Apple TVs (see tvos/docs/launch-contract.md).
 TVOS_APP_BUNDLE_ID: Final[str] = "io.music-assistant.tvos"
+# Bundle id of the Music Assistant iOS app, which an iPhone opens when its Control
+# Center card for a receiver that plays our stream is tapped.
+IOS_APP_BUNDLE_ID: Final[str] = "io.music-assistant.mobile-client"
 
 AIRPLAY_DISCOVERY_TYPE: Final[str] = "_airplay._tcp.local."
 COMPANION_DISCOVERY_TYPE: Final[str] = "_companion-link._tcp.local."

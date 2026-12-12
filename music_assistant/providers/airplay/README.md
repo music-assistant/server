@@ -538,6 +538,8 @@ An Apple receiver (a HomePod, an Apple TV, a HomeView, the card for it in an iPh
 
 A receiver can echo a command Music Assistant just sent, so play and play/pause are not acted on while Music Assistant's own stream to it starts. A stop is always acted on. MediaRemote also re-sends a command it sees unfulfilled at about 10 Hz, a stop about every 200 ms for as long as playback goes on, and an Apple TV sends one press of repeat as four of the same command about 105 ms apart: a command repeated within a short window counts once (two seconds for next/previous and stop, half a second for the others), but a seek to another position, or a shuffle or repeat asking another state, is a new command, and every skip counts.
 
+The binary names the Music Assistant iOS app as the app that plays (`--client-app-id`): an iPhone opens it when its Control Center card for the receiver is tapped, and opens nothing where it is not installed.
+
 ### Volume Ownership
 
 An AirPlay volume command sets the receiver's own volume, and that level stays behind on the device after the session ends. Music Assistant therefore only sends one when nothing else owns the volume of this output: on a device that is also reachable through a native provider or another protocol (a Sonos speaker, an AV receiver), the stream simply plays at the level the device is already set to, and volume stays with that provider.
