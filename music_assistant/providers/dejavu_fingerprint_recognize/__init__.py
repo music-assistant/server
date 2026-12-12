@@ -32,10 +32,12 @@ if TYPE_CHECKING:
     from music_assistant.models import ProviderInstanceType
 
 CAPTURE_LENGTHS = (3, 5, 10, 15)
+SHORT_CAPTURE_LENGTHS = (1, 2, 3, 5, 10, 15)
 MATCH_INTERVAL = 30
 MIN_MATCH_INTERVAL = 20
 MAX_MATCH_INTERVAL = 60
 CONF_MATCH_INTERVAL = "match_interval"
+CONF_SHORT_CAPTURES = "experimental_short_captures"
 RETRY_INTERVAL = 5
 MAX_RESPONSE_BYTES = 65536
 MAX_CAPTURE_BYTES = 16 * 1024 * 1024
@@ -50,10 +52,12 @@ class LiveSession:
     encoding: str
     frame_bytes: int
     placeholder: StreamMetadata
+    short_capture: bool = False
     buffer: bytearray = field(default_factory=bytearray)
     elapsed_bytes: int = 0
     last_capture: int = 0
     capture_index: int = 0
+    capture_start: int | None = None
     interval: float = RETRY_INTERVAL
     match_interval: float | None = None
     task: asyncio.Task[None] | None = None
@@ -126,6 +130,29 @@ def _configured_match_interval(config: ProviderConfig) -> int:
     return value
 
 
+def _reset_capture(session: LiveSession) -> None:
+    if session.capture_start is not None:
+        session.buffer.clear()
+    session.capture_start = None
+    session.capture_index = 0
+
+
+def _advance_capture(session: LiveSession, *, empty: bool = False) -> None:
+    if empty and not session.short_capture:
+        session.capture_index = 0
+        session.interval = MATCH_INTERVAL
+    else:
+        lengths = SHORT_CAPTURE_LENGTHS if session.short_capture else CAPTURE_LENGTHS
+        was_longest = session.capture_index == len(lengths) - 1
+        session.capture_index = min(session.capture_index + 1, len(lengths) - 1)
+        session.interval = (
+            MATCH_INTERVAL if was_longest else 1 if session.short_capture else RETRY_INTERVAL
+        )
+        if was_longest and session.short_capture:
+            _reset_capture(session)
+    session.match_interval = None
+
+
 async def _read_response(response: aiohttp.ClientResponse) -> bytes:
     body = bytearray()
     async for chunk in response.content.iter_chunked(8192):
@@ -167,6 +194,31 @@ class FingerprintRecognizer(AudioAnalysisProvider):
         application_key = self.get_setup_value("application_key")
         if isinstance(application_key, str) and application_key:
             self._headers["X-Application-Key"] = application_key
+        self._short_captures = False
+        if self.config.get_value(CONF_SHORT_CAPTURES, False):
+            capabilities_url = str(url).rstrip("/") + "/api/v1/dejavu/recognize/capabilities"
+            async with self.mass.http_session.get(
+                capabilities_url,
+                headers=self._headers,
+                timeout=aiohttp.ClientTimeout(total=10),
+                allow_redirects=False,
+            ) as response:
+                if response.status == 404:
+                    self.logger.warning("Fingerprint server does not support short captures")
+                else:
+                    response.raise_for_status()
+                    result = json.loads(await _read_response(response))
+                    if (
+                        not isinstance(result, dict)
+                        or type(result.get("recognition_landmarks_version")) is not int
+                        or result["recognition_landmarks_version"] not in (1, 2)
+                    ):
+                        raise InvalidDataError("Invalid fingerprint recognition capabilities")
+                    self._short_captures = result["recognition_landmarks_version"] == 2
+                    if not self._short_captures:
+                        self.logger.warning(
+                            "Experimental short captures are disabled on the server"
+                        )
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return server credentials and explicitly selected live sources."""
@@ -205,6 +257,12 @@ class FingerprintRecognizer(AudioAnalysisProvider):
                     and MIN_MATCH_INTERVAL <= value <= MAX_MATCH_INTERVAL
                 ),
             ),
+            ConfigEntry(
+                key=CONF_SHORT_CAPTURES,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=False,
+                advanced=True,
+            ),
         )
 
     async def update_config(self, config: ProviderConfig, changed_keys: set[str]) -> None:
@@ -229,28 +287,50 @@ class FingerprintRecognizer(AudioAnalysisProvider):
             self.logger.warning("Live recognition received an oversized PCM chunk")
             return
         session.elapsed_bytes += len(pcm_chunk)
-        session.buffer.extend(pcm_chunk)
         max_bytes = CAPTURE_LENGTHS[-1] * session.sample_rate * session.frame_bytes
-        if len(session.buffer) > max_bytes:
-            del session.buffer[: len(session.buffer) - max_bytes]
-        capture_bytes = (
-            CAPTURE_LENGTHS[session.capture_index] * session.sample_rate * session.frame_bytes
-        )
+        if session.capture_start is None:
+            session.buffer.extend(pcm_chunk)
+            if len(session.buffer) > max_bytes:
+                del session.buffer[: len(session.buffer) - max_bytes]
+            buffer_start = session.elapsed_bytes - len(session.buffer)
+        else:
+            session.buffer.extend(pcm_chunk[: max_bytes - len(session.buffer)])
+            buffer_start = session.capture_start
+        if session.task and not session.task.done():
+            return
+        lengths = SHORT_CAPTURE_LENGTHS if session.short_capture else CAPTURE_LENGTHS
+        capture_bytes = lengths[session.capture_index] * session.sample_rate * session.frame_bytes
         interval = session.interval * session.sample_rate * session.frame_bytes
-        if len(session.buffer) < capture_bytes or (session.task and not session.task.done()):
+        if len(session.buffer) < capture_bytes:
             return
         if session.last_capture and session.elapsed_bytes - session.last_capture < interval:
             return
         if time.monotonic() < self._next_request:
             return
+        if session.short_capture and session.capture_start is None:
+            session.capture_start = session.elapsed_bytes - capture_bytes
+            del session.buffer[: session.capture_start - buffer_start]
+            buffer_start = session.capture_start
+        if session.capture_start is None:
+            capture_end = session.elapsed_bytes
+            pcm = bytes(session.buffer[-capture_bytes:])
+        else:
+            capture_end = session.capture_start + capture_bytes
+            start_index = session.capture_start - buffer_start
+            if capture_end > buffer_start + len(session.buffer):
+                return
+            pcm = bytes(session.buffer[start_index : start_index + capture_bytes])
         previous_capture = session.last_capture
-        session.last_capture = session.elapsed_bytes
+        session.last_capture = capture_end
+        captured_at = time.time() - (
+            (session.elapsed_bytes - capture_end) / (session.sample_rate * session.frame_bytes)
+        )
         session.task = self.mass.create_task(
             self._recognize(
                 session_id,
                 session,
-                bytes(session.buffer[-capture_bytes:]),
-                time.time(),
+                pcm,
+                captured_at,
                 previous_capture,
             )
         )
@@ -294,6 +374,7 @@ class FingerprintRecognizer(AudioAnalysisProvider):
             encoding=encoding,
             frame_bytes=widths[encoding] * audio_format.channels,
             placeholder=streamdetails.stream_metadata or StreamMetadata(title="Live input"),
+            short_capture=self._short_captures,
         )
         return True
 
@@ -402,10 +483,10 @@ class FingerprintRecognizer(AudioAnalysisProvider):
             )
             if not payload["fingerprints"]:
                 self._show_metadata(session_id, session, session.placeholder)
-                session.capture_index = 0
-                session.interval = MATCH_INTERVAL
-                session.match_interval = None
+                _advance_capture(session, empty=True)
                 return
+            if session.short_capture:
+                payload["version"] = 2
             async with self._request_lock:
                 if self._disabled:
                     return
@@ -427,8 +508,8 @@ class FingerprintRecognizer(AudioAnalysisProvider):
                                 time.monotonic()
                                 + max(60, parse_retry_after(response.headers.get("Retry-After"))),
                             )
-                            if response.status >= 500:
-                                session.capture_index = 0
+                            if response.status >= 500 or session.short_capture:
+                                _reset_capture(session)
                             self.logger.warning(
                                 "Fingerprint recognition deferred: HTTP %s", response.status
                             )
@@ -449,16 +530,15 @@ class FingerprintRecognizer(AudioAnalysisProvider):
             )
             if matched:
                 match_interval = _configured_match_interval(self.config)
-                session.capture_index = 0
+                _reset_capture(session)
                 session.match_interval = (
                     next_interval if next_interval is not None else MAX_MATCH_INTERVAL
                 )
                 session.interval = min(session.match_interval, match_interval)
             else:
-                session.match_interval = None
-                was_longest = session.capture_index == len(CAPTURE_LENGTHS) - 1
-                session.capture_index = min(session.capture_index + 1, len(CAPTURE_LENGTHS) - 1)
-                session.interval = MATCH_INTERVAL if was_longest else RETRY_INTERVAL
+                _advance_capture(session)
             self._show_metadata(session_id, session, metadata)
         except (aiohttp.ClientError, TimeoutError, ValueError, TypeError) as err:
+            if session.short_capture:
+                _reset_capture(session)
             self.logger.warning("Fingerprint recognition failed: %s", err)

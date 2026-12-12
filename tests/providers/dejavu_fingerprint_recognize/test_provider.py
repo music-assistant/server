@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -26,7 +27,21 @@ from music_assistant.providers.dejavu_fingerprint_recognize import (
 from music_assistant.providers.dejavu_fingerprint_recognize.extract import extract
 
 
-def _provider(url: str, match_interval: int = 60) -> FingerprintRecognizer:
+def _capture_extractor(captures: list[bytes]) -> Callable[..., Awaitable[dict[str, Any]]]:
+    async def extract_capture(_function: Any, pcm: bytes, *_args: Any) -> dict[str, Any]:
+        captures.append(pcm)
+        return {
+            "version": 1,
+            "sample_count": len(pcm) // 16000 * 44100,
+            "fingerprints": [("a" * 20, 0)],
+        }
+
+    return extract_capture
+
+
+def _provider(
+    url: str, match_interval: int = 60, short_captures: bool = False
+) -> FingerprintRecognizer:
     mass = MagicMock()
     mass.create_task = asyncio.create_task
     mass.config.get_raw_core_config_value.return_value = False
@@ -39,6 +54,7 @@ def _provider(url: str, match_interval: int = 60) -> FingerprintRecognizer:
         "application_key": "test-app-key",
         "sources": ["input|source"],
         "match_interval": match_interval,
+        "experimental_short_captures": short_captures,
         "log_level": "GLOBAL",
     }
     config.get_value.side_effect = lambda key, default=None: values.get(key, default)
@@ -49,6 +65,286 @@ def _provider(url: str, match_interval: int = 60) -> FingerprintRecognizer:
     }
     mass.config.decrypt_string.side_effect = lambda value: value
     return FingerprintRecognizer(mass, manifest, config)
+
+
+async def _short_server(handler: Callable[[web.Request], Awaitable[web.Response]]) -> TestServer:
+    async def capabilities(_request: web.Request) -> web.Response:
+        return web.json_response({"recognition_landmarks_version": 2})
+
+    app = web.Application()
+    app.router.add_get("/api/v1/dejavu/recognize/capabilities", capabilities)
+    app.router.add_post("/api/v1/dejavu/recognize/landmarks", handler)
+    server = TestServer(app)
+    await server.start_server()
+    return server
+
+
+async def test_short_captures_are_cumulative_even_when_request_is_delayed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the original capture and timestamp while PCM arrives during a request."""
+    received = asyncio.Event()
+    release = asyncio.Event()
+    captures: list[bytes] = []
+    requests: list[tuple[int, int]] = []
+    clock = [100.0]
+
+    async def recognize(request: web.Request) -> web.Response:
+        payload = await request.json()
+        requests.append((payload["version"], payload["sample_count"]))
+        if len(requests) == 1:
+            received.set()
+            await release.wait()
+            return web.json_response({"status": "no_match", "match": None})
+        return web.json_response(
+            {
+                "status": "matched",
+                "match": {
+                    "offset_seconds": 30,
+                    "metadata": {"title": "Song", "artists": ["Artist"], "duration": 240},
+                },
+            }
+        )
+
+    server = await _short_server(recognize)
+    provider = _provider(f"http://127.0.0.1:{server.port}", short_captures=True)
+    fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=8000, channels=1)
+    chunks = [bytes([index, 0]) * 8000 for index in range(1, 6)]
+    reports = MagicMock(return_value=True)
+
+    try:
+        async with aiohttp.ClientSession() as client:
+            cast("MagicMock", provider.mass).http_session = client
+            monkeypatch.setattr(provider, "_run_offloaded", _capture_extractor(captures))
+            monkeypatch.setattr(provider, "report_stream_metadata", reports)
+            monkeypatch.setattr(
+                "music_assistant.providers.dejavu_fingerprint_recognize.time.time",
+                lambda: clock[0],
+            )
+            await provider.handle_async_init()
+            assert await provider._start_analysis("session", _stream(), fmt)
+            session = provider._live["session"]
+            clock[0] = 101.0
+            await provider.process_pcm_chunk("session", chunks[0])
+            await received.wait()
+            for index in range(1, 4):
+                clock[0] += 1
+                await provider.process_pcm_chunk("session", chunks[index])
+            release.set()
+            assert session.task is not None
+            await session.task
+            provider._next_request = 0
+            clock[0] += 1
+            await provider.process_pcm_chunk("session", chunks[4])
+            assert session.task is not None
+            await session.task
+            assert requests == [(2, 44100), (2, 88200)]
+            assert captures == [chunks[0], b"".join(chunks[:2])]
+            metadata = reports.call_args.args[1]
+            assert metadata.elapsed_time == 32
+            assert metadata.elapsed_time_last_updated == 102.0
+            await provider.cancel("session")
+    finally:
+        release.set()
+        await server.close()
+
+
+async def test_short_capture_sequence_extends_the_same_audio(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Try 1, 2, 3, 5, 10 and 15 seconds from one common start."""
+    captures: list[bytes] = []
+    requests: list[tuple[int, int]] = []
+
+    async def recognize(request: web.Request) -> web.Response:
+        payload = await request.json()
+        requests.append((payload["version"], payload["sample_count"]))
+        return web.json_response({"status": "no_match", "match": None})
+
+    server = await _short_server(recognize)
+    provider = _provider(f"http://127.0.0.1:{server.port}", short_captures=True)
+    fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=8000, channels=1)
+    chunks = [bytes([index, 0]) * 8000 for index in range(1, 16)]
+
+    try:
+        async with aiohttp.ClientSession() as client:
+            cast("MagicMock", provider.mass).http_session = client
+            monkeypatch.setattr(provider, "_run_offloaded", _capture_extractor(captures))
+            monkeypatch.setattr(provider, "report_stream_metadata", MagicMock(return_value=True))
+            await provider.handle_async_init()
+            assert await provider._start_analysis("session", _stream(), fmt)
+            session = provider._live["session"]
+            previous = None
+            for chunk in chunks:
+                provider._next_request = 0
+                await provider.process_pcm_chunk("session", chunk)
+                if session.task is not None and session.task is not previous:
+                    previous = session.task
+                    await session.task
+            assert requests == [(2, seconds * 44100) for seconds in (1, 2, 3, 5, 10, 15)]
+            assert captures == [b"".join(chunks[:seconds]) for seconds in (1, 2, 3, 5, 10, 15)]
+            await provider.cancel("session")
+    finally:
+        await server.close()
+
+
+async def test_short_capture_sequence_survives_audio_arriving_during_a_slow_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the original capture when more than 15 seconds arrive during a request."""
+    received = asyncio.Event()
+    release = asyncio.Event()
+    captures: list[bytes] = []
+
+    async def recognize(_request: web.Request) -> web.Response:
+        if not received.is_set():
+            received.set()
+            await release.wait()
+        return web.json_response({"status": "no_match", "match": None})
+
+    server = await _short_server(recognize)
+    provider = _provider(f"http://127.0.0.1:{server.port}", short_captures=True)
+    fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=8000, channels=1)
+    chunks = [bytes([index, 0]) * 8000 for index in range(1, 31)]
+
+    try:
+        async with aiohttp.ClientSession() as client:
+            cast("MagicMock", provider.mass).http_session = client
+            monkeypatch.setattr(provider, "_run_offloaded", _capture_extractor(captures))
+            monkeypatch.setattr(provider, "report_stream_metadata", MagicMock(return_value=True))
+            await provider.handle_async_init()
+            assert await provider._start_analysis("session", _stream(), fmt)
+            session = provider._live["session"]
+            await provider.process_pcm_chunk("session", chunks[0])
+            await received.wait()
+            for chunk in chunks[1:25]:
+                await provider.process_pcm_chunk("session", chunk)
+                assert len(session.buffer) <= 15 * 16000
+            release.set()
+            assert session.task is not None
+            await session.task
+            for chunk in chunks[25:]:
+                provider._next_request = 0
+                previous = session.task
+                await provider.process_pcm_chunk("session", chunk)
+                assert session.task is not None
+                assert session.task is not previous
+                await session.task
+            assert captures == [b"".join(chunks[:seconds]) for seconds in (1, 2, 3, 5, 10, 15)]
+            await provider.cancel("session")
+    finally:
+        release.set()
+        await server.close()
+
+
+@pytest.mark.parametrize("status", [429, 503])
+async def test_short_capture_restarts_after_server_backoff(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    """Respect server backoff and discard a capture that would otherwise become stale."""
+    captures: list[bytes] = []
+    calls = 0
+
+    async def recognize(_request: web.Request) -> web.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return web.Response(status=status, headers={"Retry-After": "120"})
+        return web.json_response({"status": "no_match", "match": None})
+
+    server = await _short_server(recognize)
+    provider = _provider(f"http://127.0.0.1:{server.port}", short_captures=True)
+    fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=8000, channels=1)
+    chunks = [bytes([index, 0]) * 8000 for index in range(1, 7)]
+    try:
+        async with aiohttp.ClientSession() as client:
+            cast("MagicMock", provider.mass).http_session = client
+            monkeypatch.setattr(provider, "_run_offloaded", _capture_extractor(captures))
+            monkeypatch.setattr(provider, "report_stream_metadata", MagicMock(return_value=True))
+            await provider.handle_async_init()
+            assert await provider._start_analysis("session", _stream(), fmt)
+            session = provider._live["session"]
+            await provider.process_pcm_chunk("session", chunks[0])
+            assert session.task is not None
+            await session.task
+            assert session.capture_start is None
+            assert session.capture_index == 0
+            assert not session.buffer
+            previous = session.task
+            for chunk in chunks[1:5]:
+                await provider.process_pcm_chunk("session", chunk)
+                assert session.task is previous
+            assert calls == 1
+            provider._next_request = 0
+            await provider.process_pcm_chunk("session", chunks[5])
+            assert session.task is not None
+            assert session.task is not previous
+            await session.task
+            assert captures == [chunks[0], chunks[5]]
+            await provider.cancel("session")
+    finally:
+        await server.close()
+
+
+async def test_empty_short_capture_extends_without_sending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Extend an empty first capture instead of issuing an empty request."""
+    captures: list[bytes] = []
+    requests: list[dict[str, Any]] = []
+
+    async def recognize(request: web.Request) -> web.Response:
+        requests.append(await request.json())
+        return web.json_response({"status": "no_match", "match": None})
+
+    async def extract_capture(_function: Any, pcm: bytes, *_args: Any) -> dict[str, Any]:
+        captures.append(pcm)
+        return {
+            "version": 1,
+            "sample_count": len(pcm) // 16000 * 44100,
+            "fingerprints": [] if len(captures) == 1 else [("a" * 20, 0)],
+        }
+
+    server = await _short_server(recognize)
+    provider = _provider(f"http://127.0.0.1:{server.port}", short_captures=True)
+    fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=8000, channels=1)
+    chunks = [bytes([index, 0]) * 8000 for index in (1, 2)]
+    try:
+        async with aiohttp.ClientSession() as client:
+            cast("MagicMock", provider.mass).http_session = client
+            monkeypatch.setattr(provider, "_run_offloaded", extract_capture)
+            monkeypatch.setattr(provider, "report_stream_metadata", MagicMock(return_value=True))
+            await provider.handle_async_init()
+            assert await provider._start_analysis("session", _stream(), fmt)
+            session = provider._live["session"]
+            for chunk in chunks:
+                await provider.process_pcm_chunk("session", chunk)
+                assert session.task is not None
+                await session.task
+            assert captures == [chunks[0], b"".join(chunks)]
+            assert len(requests) == 1
+            assert requests[0]["version"] == 2
+            assert requests[0]["sample_count"] == 88200
+            await provider.cancel("session")
+    finally:
+        await server.close()
+
+
+async def test_old_server_keeps_three_second_captures() -> None:
+    """An old server without recognition capabilities retains the existing flow."""
+    server = TestServer(web.Application())
+    await server.start_server()
+    provider = _provider(f"http://127.0.0.1:{server.port}", short_captures=True)
+    try:
+        async with aiohttp.ClientSession() as client:
+            cast("MagicMock", provider.mass).http_session = client
+            await provider.handle_async_init()
+            fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=8000, channels=1)
+            assert await provider._start_analysis("session", _stream(), fmt)
+            assert not provider._live["session"].short_capture
+            await provider.cancel("session")
+    finally:
+        await server.close()
 
 
 def _stream(item_id: str = "source") -> StreamDetails:

@@ -19,6 +19,10 @@
     "match_interval": {
       "label": "Recognition interval (seconds)",
       "description": "After a track is recognized, check again at this interval and near its expected end when timing is available. Shorter intervals can detect unexpected track changes sooner, but send more requests to the fingerprint server."
+    },
+    "experimental_short_captures": {
+      "label": "Experimental short captures",
+      "description": "Try one- and two-second captures before longer attempts. Requires a compatible fingerprint server with experimental short recognition enabled and may produce incorrect matches."
     }
   },
   "manifest": {

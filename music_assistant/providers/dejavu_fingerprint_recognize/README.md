@@ -4,6 +4,8 @@ This experimental audio-analysis provider identifies music from explicitly selec
 
 The provider keeps up to 15 seconds of PCM in memory and sends locally extracted landmarks, not audio, to the configured fingerprint server. It starts with three seconds and, after an inconclusive result, tries five, ten and fifteen seconds at five-second intervals. After an unsuccessful fifteen-second query it waits 30 seconds. After a match, it checks again at a configurable interval of 20-60 seconds (default 60) and, when the track duration and position are known, near its expected end. Shorter intervals can detect unexpected track changes sooner but send more requests to the fingerprint server. Requests across sources are paced and server retry instructions are respected.
 
+The advanced experimental short-capture option tries the same capture at one, two, three, five, ten and fifteen seconds. It requires a server advertising experimental short recognition; older servers retain the original three-second start. Short captures have limited validation and can report an incorrect match. Request pacing and server response times may delay later attempts even as the capture continues.
+
 Configure a fingerprint server URL and a read key during setup. An application key is also needed for the APISIX gateway. Select the live inputs in the provider's options after setup. HTTPS is required except for loopback HTTP. Recognition requires an existing matching reference on the server. Results include title, artist and album, and a position and duration when available. Music Assistant can look up artwork using its library and metadata providers when metadata lookup is enabled; artwork is not guaranteed.
 
 ## Manual Sendspin test
