@@ -97,12 +97,20 @@ _PRODUCER_BUFFER_LIMIT_US = 30_000_000
 _REALTIME_START_LEAD_US = 5_000_000
 _REALTIME_LEAD_HOLD_US = 300_000_000
 _REALTIME_LEAD_RAMP_US = 600_000_000
+# The session always reads such a source this much further ahead than the push stream schedules
+# new audio. A stall of the source, such as the cold start of its next track, may last this long
+# before the push stream moves the play timeline on, which every player hears as a gap.
+_REALTIME_LEAD_HEADROOM_US = 2_000_000
 # PCM a buffered source queues before its first commit, which carries all of it. That schedules
 # this much audio ahead of real time at once, so neither a producer that lags right after the
 # start nor a slow first commit moves the play timeline.
 _START_QUEUE_US = 500_000
-# Commits from the start of a stream in which a moved play timeline is logged.
+# Commits from the start of a stream in which a moved play timeline is a debug line. A later
+# move is a gap on every player, so it is a warning.
 _START_LOG_COMMITS = 20
+# The least time between two warnings about a moved play timeline, so a producer that lags all
+# the time does not fill the log. A warning counts the moves since the one before it.
+_MOVE_WARNING_INTERVAL_US = 60_000_000
 # How long the session waits, after its audio played out, for a next item the queue still names.
 _LATE_HANDOVER_TIMEOUT_S = 10
 # How long before its audio plays out a session stops waiting for an item added after its last
@@ -1356,6 +1364,7 @@ class SendspinPlaybackSession:
                             max(
                                 _realtime_send_ahead_us(push_stream.now_us() - realtime_since_us),
                                 self._announcement_lead_us(),
+                                self._scheduled_lead_us() + _REALTIME_LEAD_HEADROOM_US,
                             )
                         )
                 completed = True
@@ -1630,6 +1639,10 @@ class SendspinPlaybackSession:
             # Clock times of the commit loop, for the debug line about a moved timeline.
             first_lead_us = 0
             previous_commit_called_us = 0
+            # Moves of the timeline after the start that no warning reported yet.
+            unwarned_moves = 0
+            unwarned_moved_us = 0
+            last_move_warning_us: int | None = None
             await start_queued.wait()
             source_ended = False
             while not source_ended:
@@ -1730,23 +1743,40 @@ class SendspinPlaybackSession:
                 if commit_count == 1:
                     first_lead_us = lead_us
                 elif (
-                    commit_count <= _START_LOG_COMMITS
-                    and previous_timeline_start_us is not None
+                    previous_timeline_start_us is not None
                     # anything smaller is rounding
-                    and abs(timeline_start_us - previous_timeline_start_us) >= 1_000
+                    and abs(moved_us := timeline_start_us - previous_timeline_start_us) >= 1_000
                 ):
-                    self.player.logger.debug(
-                        "Play timeline moved %+.1f ms at commit %d of the stream: the commit "
-                        "before it and what follows it took %.1f ms, then getting the audio "
-                        "of this one ready %.1f ms; scheduled %.1f ms ahead, the first commit "
-                        "%.1f ms",
-                        (timeline_start_us - previous_timeline_start_us) / 1000,
-                        commit_count,
-                        (waiting_since_us - previous_commit_called_us) / 1000,
-                        (commit_called_us - waiting_since_us) / 1000,
-                        lead_us / 1000,
-                        first_lead_us / 1000,
-                    )
+                    if commit_count <= _START_LOG_COMMITS:
+                        self.player.logger.debug(
+                            "Play timeline moved %+.1f ms at commit %d of the stream: the commit "
+                            "before it and what follows it took %.1f ms, then getting the audio "
+                            "of this one ready %.1f ms; scheduled %.1f ms ahead, the first "
+                            "commit %.1f ms",
+                            moved_us / 1000,
+                            commit_count,
+                            (waiting_since_us - previous_commit_called_us) / 1000,
+                            (commit_called_us - waiting_since_us) / 1000,
+                            lead_us / 1000,
+                            first_lead_us / 1000,
+                        )
+                    else:
+                        unwarned_moves += 1
+                        unwarned_moved_us += moved_us
+                        if (
+                            last_move_warning_us is None
+                            or commit_now_us - last_move_warning_us >= _MOVE_WARNING_INTERVAL_US
+                        ):
+                            self.player.logger.warning(
+                                "Play timeline moved %d time(s), %+.1f ms in all: the audio came "
+                                "later than the %.1f ms ahead the players need it, so they all "
+                                "played a gap",
+                                unwarned_moves,
+                                unwarned_moved_us / 1000,
+                                lead_us / 1000,
+                            )
+                            unwarned_moves = unwarned_moved_us = 0
+                            last_move_warning_us = commit_now_us
                 previous_timeline_start_us = timeline_start_us
                 previous_commit_called_us = commit_called_us
                 await _report_timeline(anchor_us, commit_now_us)
@@ -2769,6 +2799,20 @@ class SendspinPlaybackSession:
                     # closer than this, a bridged player plays on what it was handed
                     role.get_replace_lead_us() if isinstance(role, BridgePlayerRole) else 0,
                 )
+                + role.get_output_delay_us()
+                for client in self.player.api.group.clients
+                for role in client.active_roles
+                if role.get_audio_requirements() is not None
+            ),
+            default=0,
+        )
+
+    def _scheduled_lead_us(self) -> int:
+        """Return how far ahead of now the push stream schedules new audio of a buffered source."""
+        # PushStream moves the play timeline on when audio comes later than this
+        return max(
+            (
+                max(role.get_min_buffer_us(), role.get_required_lead_time_us())
                 + role.get_output_delay_us()
                 for client in self.player.api.group.clients
                 for role in client.active_roles

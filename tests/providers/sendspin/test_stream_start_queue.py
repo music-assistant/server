@@ -27,6 +27,7 @@ from music_assistant_models.media_items.audio_format import AudioFormat
 from music_assistant.helpers.dsp import filter_to_ffmpeg_params
 from music_assistant.models.player import PlayerMedia
 from music_assistant.providers.sendspin.playback import (
+    _MOVE_WARNING_INTERVAL_US,
     _PRODUCER_BACKLOG_SIZE,
     _START_LOG_COMMITS,
     _START_QUEUE_US,
@@ -57,6 +58,10 @@ MOVE_LOG = (
     "Play timeline moved %+.1f ms at commit %d of the stream: the commit before it and what "
     "follows it took %.1f ms, then getting the audio of this one ready %.1f ms; scheduled "
     "%.1f ms ahead, the first commit %.1f ms"
+)
+MOVE_WARNING = (
+    "Play timeline moved %d time(s), %+.1f ms in all: the audio came later than the %.1f ms "
+    "ahead the players need it, so they all played a gap"
 )
 # How far ahead PushStream schedules audio when no player asks for more.
 LEAD_MS = DEFAULT_INITIAL_DELAY_US / 1000
@@ -160,6 +165,11 @@ class _Start:
         """Return the arguments of every debug line about a moved play timeline."""
         debug = cast("MagicMock", self.harness.session.player.logger.debug)
         return [call.args[1:] for call in debug.call_args_list if call.args[0] == MOVE_LOG]
+
+    def warned_moves(self) -> list[tuple[object, ...]]:
+        """Return the arguments of every warning about a moved play timeline."""
+        warning = cast("MagicMock", self.harness.session.player.logger.warning)
+        return [call.args[1:] for call in warning.call_args_list if call.args[0] == MOVE_WARNING]
 
     async def _wait_for_slice(self, produced: int) -> None:
         """Wait until the producer took slice `produced` and every commit it allows is done."""
@@ -427,10 +437,10 @@ async def test_timeline_moved_by_a_slow_commit_is_logged_with_its_time(
         await start.harness.close()
 
 
-async def test_timeline_that_moves_after_the_first_commits_is_not_logged(
+async def test_timeline_that_moves_after_the_first_commits_is_a_warning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Later moves stay out of the log, so a slow producer does not fill it."""
+    """A later move is a gap on every player, warned about at most once a minute."""
     start = _Start(monkeypatch)
     try:
         await start.play()
@@ -439,8 +449,20 @@ async def test_timeline_that_moves_after_the_first_commits_is_not_logged(
         await start.produce(3_000_000)
 
         assert len(start.commit_starts_us) == _START_LOG_COMMITS + 1
-        assert start.moves_us()[-1] > 0
+        first_move_us = start.moves_us()[-1]
+        assert first_move_us > 0
         assert start.logged_moves() == []
+        assert start.warned_moves() == [(1, first_move_us / 1000, LEAD_MS)]
+
+        # a move within a minute of that warning waits for the next one, which counts it
+        await start.produce(3_000_000)
+        second_move_us = start.moves_us()[-1]
+        assert second_move_us > 0
+        assert len(start.warned_moves()) == 1
+
+        await start.produce(_MOVE_WARNING_INTERVAL_US)
+        third_move_us = start.moves_us()[-1]
+        assert start.warned_moves()[1:] == [(2, (second_move_us + third_move_us) / 1000, LEAD_MS)]
     finally:
         await start.harness.close()
 
