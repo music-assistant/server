@@ -88,6 +88,7 @@ from music_assistant.controllers.music.constants import (
 from music_assistant.controllers.music.helpers import (
     ResumePoint,
     mappings_within_sources,
+    merge_audiobook_collections,
     preferred_thumb,
     provider_mappings_from_urls,
     search_name_match_clause,
@@ -283,7 +284,9 @@ class AudiobookSyncDetails(LibraryItemSyncDetails):
         :param audiobook: The audiobook as the provider currently reports it.
         """
         incoming = audiobook.metadata.collections
-        return incoming is not None and frozenset(incoming) != self.collections
+        return incoming is not None and (
+            frozenset(merge_audiobook_collections(self.collections, incoming)) != self.collections
+        )
 
     def resume_point_changed(self, incoming_audiobook: Audiobook) -> bool:
         """
