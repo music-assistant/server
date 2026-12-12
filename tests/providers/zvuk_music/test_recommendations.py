@@ -53,6 +53,8 @@ async def test_get_recommendations_returns_static_rows_without_backend_calls() -
     assert editorial.translation_key == "editorial"
     assert editorial.icon == "mdi-music-box-multiple"
     assert editorial.subtitle == "Editorial playlists from Zvuk by genre"
+    assert for_you.enabled_by_default is True
+    assert editorial.enabled_by_default is False
 
 
 @pytest.mark.asyncio

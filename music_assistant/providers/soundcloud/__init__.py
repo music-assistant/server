@@ -373,6 +373,7 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
                 item_id=f"{self.instance_id}_sc_subscribed_feed",
                 provider=self.instance_id,
                 icon="mdi-rss",
+                enabled_by_default=True,
             )
         )
         return rows
@@ -657,6 +658,8 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
                 item_id=f"{self.instance_id}_{collection['id']}",
                 provider=self.instance_id,
                 icon="mdi-playlist-music",
+                # only the leading collection is shown by default
+                enabled_by_default=not folders,
             )
             for playlist in (collection.get("items") or {}).get("collection", []):
                 # Each items can be a track, playlist, album or artist but seems playlists only

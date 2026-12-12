@@ -66,7 +66,7 @@ CONF_AUTOPLAY_ENABLED = "autoplay_enabled"
 CONF_CROSSFADE_ENABLED = "crossfade_enabled"
 
 # global defaults the per-queue autoplay/crossfade toggles follow when not overridden
-DEFAULT_AUTOPLAY_ENABLED = False
+DEFAULT_AUTOPLAY_ENABLED = True
 DEFAULT_CROSSFADE_ENABLED = False
 
 # seconds a queue may stay paused before it is stopped. Capped a minute below the time after

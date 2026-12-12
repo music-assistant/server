@@ -25,6 +25,9 @@ class StoredItem(TypedDict):
     last_updated: NotRequired[int]
 
 
+# a plain URL shorter than this is a one-off clip (a doorbell, a notification), never a song
+MIN_SONG_DURATION_SECONDS = 30
+
 CONF_KEY_RADIOS = "stored_radios"
 CONF_KEY_TRACKS = "stored_tracks"
 

@@ -333,6 +333,7 @@ class SmartPlaylistProvider(PluginProvider):
                 provider=self.instance_id,
                 name="Smart Playlists",
                 translation_key="smart_playlists",
+                enabled_by_default=True,
             )
         ]
 

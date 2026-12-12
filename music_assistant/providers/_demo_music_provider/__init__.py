@@ -850,7 +850,10 @@ class MyDemoMusicprovider(MusicProvider):
         #         name="New Releases",
         #         translation_key="new_releases",
         #         icon="mdi-album",
+        #         enabled_by_default=False,
         #     )
+        # A row is off by default: turning a row on for every user needs the
+        # core team's agreement, so a new row stays off (enabled_by_default=False).
         # Keep each row's item_id STABLE across calls and releases: the frontend
         # stores user preferences (such as which rows are enabled) keyed on it.
         # This method must be fast: do NOT perform any backend/network calls here.
