@@ -273,6 +273,8 @@ class AudiobookSyncDetails(LibraryItemSyncDetails):
     fully_played: bool | None
     resume_position_ms: int | None
     resume_position_timestamp: datetime | None
+    has_description: bool = False
+    has_duration: bool = False
 
     def resume_point_changed(self, incoming_audiobook: Audiobook) -> bool:
         """

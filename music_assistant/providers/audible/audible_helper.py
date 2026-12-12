@@ -786,6 +786,7 @@ class AudibleHelper:
 
             items_processed_this_page = 0
             for item in items:
+                await asyncio.sleep(0)
                 # Filter by content type if specified
                 if content_types and item.get("content_delivery_type") not in content_types:
                     continue
@@ -811,24 +812,34 @@ class AudibleHelper:
 
     async def _process_audiobook_item(self, audiobook_data: dict[str, Any]) -> Audiobook | None:
         """Process a single audiobook item from the library."""
-        # Ensure asin is a valid string
-        asin = str(audiobook_data.get("asin", ""))
-        cached_book = None
+        asin = str(audiobook_data.get("asin") or "")
+        cached = None
         if asin:
-            cached_book = await self.mass.cache.get(
-                key=asin,
-                provider=self.provider_instance,
-                category=CACHE_CATEGORY_AUDIOBOOK,
-                default=None,
+            cached = await self.mass.cache.get(
+                key=asin, provider=self.provider_instance, category=CACHE_CATEGORY_AUDIOBOOK
             )
+        if cached:
+            # A library page can omit fields from an earlier individual lookup.
+            audiobook_data = {
+                **cached,
+                **{key: value for key, value in audiobook_data.items() if value},
+            }
 
         try:
-            if cached_book is not None:
-                return self._parse_audiobook(cached_book)
-            return self._parse_audiobook(audiobook_data)
+            book = self._parse_audiobook(audiobook_data)
         except (MediaNotFoundError, AttributeError, KeyError, TypeError, ValueError) as exc:
             self.provider.report_skipped_sync_item(MediaType.AUDIOBOOK, asin or None, exc)
             return None
+
+        # Leave incomplete listings eligible for a full lookup when the user opens the book.
+        if asin and book.duration and book.metadata.description and audiobook_data != cached:
+            await self.mass.cache.set(
+                key=asin,
+                provider=self.provider_instance,
+                category=CACHE_CATEGORY_AUDIOBOOK,
+                data=audiobook_data,
+            )
+        return book
 
     async def _enrich_audiobook(self, book: Audiobook, asin: str) -> None:
         """
@@ -837,8 +848,9 @@ class AudibleHelper:
         This makes additional API calls and should only be used for full audiobook details,
         not during library sync.
         """
-        # Fetch chapters
-        chapters_data = await self._fetch_chapters(asin=asin)
+        chapters_data, position = await asyncio.gather(
+            self._fetch_chapters(asin=asin), self.get_last_position(asin=asin)
+        )
         if chapters_data:
             chapters: list[MediaItemChapter] = [
                 self._parse_chapter_data(chapter, idx) for idx, chapter in enumerate(chapters_data)
@@ -854,8 +866,7 @@ class AudibleHelper:
                     "Error calculating duration from chapters for %s: %s", asin, exc
                 )
 
-        # Fetch resume position
-        book.resume_position_ms = await self.get_last_position(asin=asin)
+        book.resume_position_ms = position
 
     async def _fetch_chapters(self, asin: str) -> list[dict[str, Any]]:
         """Fetch chapter data for an audiobook."""
@@ -1080,9 +1091,11 @@ class AudibleHelper:
 
         # Set metadata
         book.metadata.copyright = audiobook_data.get("copyright")
-        book.metadata.description = _html_to_txt(
-            str(audiobook_data.get("extended_product_description", ""))
-        )
+        for field in ("extended_product_description", "publisher_summary", "merchandising_summary"):
+            raw = audiobook_data.get(field)
+            if isinstance(raw, str) and (description := _html_to_txt(raw).strip()):
+                book.metadata.description = description
+                break
         book.metadata.languages = UniqueList([audiobook_data.get("language") or ""])
         if release_date := audiobook_data.get("release_date"):
             with suppress(ValueError):
@@ -1102,9 +1115,6 @@ class AudibleHelper:
         # Add images
         image_path = (audiobook_data.get("product_images") or {}).get("500")
         book.metadata.images = UniqueList(self._create_images(image_path))
-
-        # Chapters are not fetched during parsing - they are fetched lazily when streaming
-        # This avoids N+1 API calls during library sync
 
         return book
 

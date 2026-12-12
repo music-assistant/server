@@ -13,9 +13,10 @@ from urllib.parse import quote, unquote
 import audible
 from music_assistant_models.enums import MediaType, ProviderFeature
 from music_assistant_models.errors import LoginFailed, MediaNotFoundError
-from music_assistant_models.media_items import BrowseFolder, ItemMapping
+from music_assistant_models.media_items import Audiobook, BrowseFolder, ItemMapping
 
 from music_assistant.constants import CONF_ENTRY_UNOFFICIAL_PROVIDER
+from music_assistant.controllers.music.media.base import AudiobookSyncDetails
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.audible.audible_helper import (
     AudibleHelper,
@@ -31,7 +32,6 @@ if TYPE_CHECKING:
         ProviderConfig,
     )
     from music_assistant_models.media_items import (
-        Audiobook,
         MediaItemType,
         Podcast,
         PodcastEpisode,
@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from music_assistant_models.provider import ProviderManifest
     from music_assistant_models.streamdetails import StreamDetails
 
+    from music_assistant.controllers.music.media.base import LibraryItemSyncDetails
     from music_assistant.mass import MusicAssistant
     from music_assistant.models import ProviderInstanceType
 
@@ -97,7 +98,7 @@ class Audibleprovider(MusicProvider):
 
     async def get_audiobook(self, prov_audiobook_id: str) -> Audiobook:
         """Get full audiobook details by id."""
-        return await self.helper.get_audiobook(asin=prov_audiobook_id, use_cache=False)
+        return await self.helper.get_audiobook(asin=prov_audiobook_id)
 
     async def browse(self, path: str) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
         """
@@ -293,6 +294,21 @@ class Audibleprovider(MusicProvider):
         except Exception as e:
             self.logger.error("Failed to authenticate with Audible: %s", e)
             raise LoginFailed(f"Failed to authenticate with Audible: {e}") from e
+
+    def _library_item_needs_update(
+        self, library_item: MediaItemType | LibraryItemSyncDetails, prov_item: MediaItemType
+    ) -> bool:
+        """Fill missing book details on the next sync of an existing library."""
+        if (
+            isinstance(library_item, AudiobookSyncDetails)
+            and isinstance(prov_item, Audiobook)
+            and (
+                (prov_item.duration and not library_item.has_duration)
+                or (prov_item.metadata.description and not library_item.has_description)
+            )
+        ):
+            return True
+        return super()._library_item_needs_update(library_item, prov_item)
 
     def _browse_root(self, base_path: str) -> list[BrowseFolder]:
         """Return root browse folders."""
