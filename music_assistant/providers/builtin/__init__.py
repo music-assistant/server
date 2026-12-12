@@ -81,6 +81,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import get_cu
 from music_assistant.helpers.aiohttp_client import encoded_request_url
 from music_assistant.helpers.compare import (
     TrackMatchConfidence,
+    compare_strings,
     compare_track_evidence,
     match_policy_minimum_confidence,
 )
@@ -2064,7 +2065,8 @@ class BuiltinProvider(MusicProvider):
         install from rewriting every playlist.
         """
         # fix user playlists that have unresolved URIs, or entries whose
-        # manually set name or artwork was lost, by re-saving them with enriched metadata
+        # manually set name or artwork was lost, by re-saving them with enriched metadata;
+        # track entries without an album year get it from the library
         errors = 0
         # built once: a lookup per entry would rescan the entire config list each time
         stored_by_media_type = {
@@ -2109,6 +2111,8 @@ class BuiltinProvider(MusicProvider):
                     if not unresolved and not self._stored_details_differ(
                         item, stored_by_media_type
                     ):
+                        if await self._fill_album_year(item):
+                            has_changes = True
                         continue
                     self.logger.debug(
                         "Found %s entry in playlist '%s': %s",
@@ -2174,6 +2178,40 @@ class BuiltinProvider(MusicProvider):
         if errors == 0 and (current_task_id := get_current_task_id()):
             # defer unregistering the scheduled task to avoid cancelling the current task
             self.mass.call_later(0, self.mass.tasks.unregister_scheduled_task, current_task_id)
+
+    async def _fill_album_year(self, item: PlaylistItem) -> bool:
+        """
+        Add the album year from the library to a track entry that has none.
+
+        Returns True when the entry was updated.
+
+        :param item: The playlist entry, updated in place.
+        """
+        metadata = item.metadata
+        if (
+            not metadata
+            or not item.album
+            or metadata.get("album_year")
+            or metadata.get("media_type", MediaType.TRACK.value) != MediaType.TRACK.value
+        ):
+            return False
+        # the entry's own instances first: another instance of the domain can hold
+        # a different track under the same item id
+        lookups = [(p.item_id, p.instance_id) for p in item.providers if p.instance_id]
+        lookups += [(p.item_id, p.domain) for p in item.providers]
+        for item_id, prov_ref in lookups:
+            if not item_id:
+                continue
+            track = await self.mass.music.tracks.get_library_item_by_prov_id(item_id, prov_ref)
+            if track is None:
+                continue
+            album = track.album
+            # a track can be on several albums: only take the year of the stored one
+            if album and album.year and compare_strings(album.name, item.album.name, strict=False):
+                metadata["album_year"] = str(album.year)
+                return True
+            return False
+        return False
 
 
 def _is_orphaned_entry_path(path: str) -> bool:
