@@ -55,6 +55,9 @@ def test_select_resume_point(
     ("case", "expected"),
     [
         ("same_edition", 50_000),
+        ("other_provider", 50_000),
+        ("unavailable_first", 50_000),
+        ("unsupported", 10_000),
         ("pinned", 10_000),
         ("other_edition", 10_000),
         ("no_library_copy", 10_000),
@@ -63,17 +66,22 @@ def test_select_resume_point(
         ("hidden_account", 10_000),
     ],
 )
-async def test_audible_resume_uses_the_visible_library_copy(
+async def test_resume_uses_the_visible_library_copy(
     music_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, case: str, expected: int
 ) -> None:
     """Only a playable library copy of the same edition supersedes an unpinned mapping."""
+    domain = "books" if case == "other_provider" else "audible"
     first = ProviderMapping(
-        item_id="B000000001", provider_domain="audible", provider_instance="audible--first"
+        item_id="B000000001",
+        provider_domain=domain,
+        provider_instance=f"{domain}--first",
+        in_library=case == "unavailable_first",
+        available=case != "unavailable_first",
     )
     second = ProviderMapping(
         item_id="B000000002" if case == "other_edition" else first.item_id,
-        provider_domain="audible",
-        provider_instance="audible--second",
+        provider_domain=domain,
+        provider_instance=f"{domain}--second",
         in_library=case != "no_library_copy",
         available=case != "unavailable_copy",
     )
@@ -85,6 +93,8 @@ async def test_audible_resume_uses_the_visible_library_copy(
         account = MagicMock(spec=MusicProvider, instance_id=mapping.provider_instance)
         account.available = mapping is first or case != "offline_account"
         account.get_resume_position = AsyncMock(return_value=(False, position, NEW))
+        if case == "unsupported" and mapping is second:
+            account.get_resume_position.side_effect = NotImplementedError
         accounts[mapping.provider_instance] = account
     monkeypatch.setattr(
         music_mass, "get_provider", lambda instance, **_kwargs: accounts.get(instance)
@@ -101,11 +111,14 @@ async def test_audible_resume_uses_the_visible_library_copy(
     resume = await music_mass.music.get_resume_position(book, userid=user.user_id, pinned=pinned)
 
     assert resume == (False, expected)
-    selected, skipped = (second, first) if case == "same_edition" else (first, second)
+    selected, skipped = (second, first) if expected == 50_000 else (first, second)
     accounts[selected.provider_instance].get_resume_position.assert_awaited_once_with(
         selected.item_id, MediaType.AUDIOBOOK
     )
-    accounts[skipped.provider_instance].get_resume_position.assert_not_awaited()
+    if case == "unsupported":
+        accounts[second.provider_instance].get_resume_position.assert_awaited_once()
+    else:
+        accounts[skipped.provider_instance].get_resume_position.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
