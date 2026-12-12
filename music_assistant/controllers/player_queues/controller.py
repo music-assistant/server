@@ -2664,7 +2664,9 @@ class PlayerQueuesController(
             player shows as paused until the pause timeout, and the sleep timer still waits
             for its target once the queue resumes.
         """
-        self.mass.cancel_task(f"verify_seek_{queue_id}")
+        task_id = f"verify_seek_{queue_id}"
+        if self.mass.get_task(task_id) is not asyncio.current_task():
+            self.mass.cancel_task(task_id)
         # a stop ends what a sleep timer waited for, except the one of an announcement, which
         # resumes the queue afterwards
         queue_player = self.mass.players.get_player(queue_id)

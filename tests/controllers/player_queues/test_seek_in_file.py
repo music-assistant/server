@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
@@ -19,6 +20,9 @@ from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.helpers import CompareState
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.kept_streams import SeekProbe
+
+if TYPE_CHECKING:
+    from music_assistant.mass import MusicAssistant
 
 QUEUE_ID = "q1"
 ITEM_ID = "item1"
@@ -189,6 +193,30 @@ async def test_seek_in_a_playing_audiobook(outcome: str) -> None:
         await ctrl.seek(QUEUE_ID, 170)
         protocol.seek.assert_awaited_once()
         ctrl._play_index.assert_awaited_with(QUEUE_ID, 0, 170, fade_in=False)  # type: ignore[attr-defined]
+
+
+async def test_new_seek_cancels_pending_verification(
+    mass_minimal: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second seek releases the previous probe without restarting playback."""
+    ctrl, _, protocol = _controller(media_type=MediaType.AUDIOBOOK)
+    monkeypatch.setattr(ctrl.mass, "create_task", mass_minimal.create_task)
+    monkeypatch.setattr(ctrl.mass, "cancel_task", mass_minimal.cancel_task)
+    protocol.audiobook_seek_timeouts = (60, 60)
+    watch = ctrl.mass.streams.watch_seek
+    watch.return_value.__enter__.return_value = SeekProbe(9)  # type: ignore[attr-defined]
+    await ctrl.seek(QUEUE_ID, 150)
+    pending = mass_minimal.get_task(f"verify_seek_{QUEUE_ID}")
+    assert pending is not None
+    assert not pending.done()
+
+    protocol.audiobook_seek_timeouts = None
+    await ctrl.seek(QUEUE_ID, 170)
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+
+    watch.return_value.__exit__.assert_called_once()  # type: ignore[attr-defined]
+    ctrl._play_index.assert_not_awaited()  # type: ignore[attr-defined]
 
 
 @pytest.mark.parametrize("change", ["session", "pause", "paused_player", "output"])
