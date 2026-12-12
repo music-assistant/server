@@ -10,6 +10,7 @@ import sys
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
+from io import BytesIO
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -22,7 +23,7 @@ from mutagen._vorbis import VCommentDict
 from mutagen.apev2 import APEv2
 from mutagen.flac import FLAC
 from mutagen.id3 import ID3, TCOM, TDOR, TDRC, TPE2, TSST, TXXX, UFID
-from mutagen.mp4 import MP4, MP4FreeForm
+from mutagen.mp4 import MP4, AtomDataType, MP4Cover, MP4FreeForm
 from PIL import Image
 
 from music_assistant.constants import MASS_USER_AGENT, UNKNOWN_ARTIST
@@ -1921,6 +1922,23 @@ async def test_get_embedded_image_extracts_cover_with_protocol_whitelist(
         assert args.index("-user_agent") < args.index("-i")
     else:
         assert "-user_agent" not in args
+
+
+@pytest.mark.parametrize("opener", [None, os.open], ids=["path", "descriptor"])
+async def test_mp4_cover_art_without_an_image_type_is_found(
+    tmp_path: pathlib.Path, opener: Callable[[str, int], int] | None
+) -> None:
+    """Chapter and Verse audiobooks store their cover without an image type, which FFmpeg skips."""
+    dest = tmp_path / "book.m4b"
+    shutil.copy(FILE_M4A, dest)
+    cover = BytesIO()
+    Image.new("RGB", (32, 32), (255, 0, 0)).save(cover, "JPEG")
+    mp4 = MP4(str(dest))  # type: ignore[no-untyped-call]
+    mp4["covr"] = [MP4Cover(cover.getvalue(), AtomDataType.IMPLICIT)]  # type: ignore[no-untyped-call]
+    mp4.save()  # type: ignore[no-untyped-call]
+
+    assert (await tags.async_parse_tags(str(dest))).has_cover_image
+    assert await get_embedded_image(str(dest), opener=opener) == cover.getvalue()
 
 
 def _create_mp3_with_cover(tmp_path: pathlib.Path, track_path: str) -> None:

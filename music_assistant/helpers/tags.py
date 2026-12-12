@@ -107,6 +107,8 @@ _MP4_FREEFORM_LIST_TAGS = (
     ("BARCODE", "barcode"),
     ("ISRC", "tsrc"),
 )
+# _parse_mp4_tags reports cover art under this key, which _parse_tags_output takes out again
+_MP4_COVER_KEY = "covr"
 
 
 def clean_tuple(values: Iterable[str]) -> tuple[str, ...]:
@@ -971,6 +973,9 @@ def _parse_tags_output(
         # but we also try to extract some extra tags for local files using mutagen
         if not input_file.startswith("http") and Path(source).is_file():
             extra_tags = parse_tags_mutagen(input_file, fd)
+            # FFmpeg skips MP4 cover art that has no image type, as Chapter and Verse writes it
+            if extra_tags.pop(_MP4_COVER_KEY, False):
+                tags.has_cover_image = True
             if extra_tags:
                 tags.tags.update(extra_tags)
             # APEv2 cover art is not exposed as video streams by FFmpeg
@@ -1212,6 +1217,9 @@ def _parse_mp4_tags(tags: MP4Tags) -> dict[str, Any]:
         list(tags["©wrt"]) if "©wrt" in tags else None,
     )
     _store_series_tags(result, freeform)
+
+    if tags.get("covr"):  # type: ignore[no-untyped-call]
+        result[_MP4_COVER_KEY] = True
 
     return result
 
@@ -1866,6 +1874,11 @@ async def _get_embedded_image(
         if _format_uses_apev2(ext):
             if img_data := await asyncio.to_thread(get_apev2_image, source):
                 return img_data
+        # FFmpeg skips MP4 cover art that has no image type, as Chapter and Verse writes it
+        if ext in ("m4a", "m4b", "mp4") and (
+            img_data := await asyncio.to_thread(_get_mp4_image, source)
+        ):
+            return img_data
 
     # Use FFmpeg for all other cases (URLs, ID3 tags, Vorbis comments, etc.)
     args = [
@@ -2212,3 +2225,16 @@ def _parse_release_date(value: str) -> datetime | None:
         with suppress(ValueError):
             return datetime(year, 1, 1, tzinfo=UTC)
     return None
+
+
+def _get_mp4_image(path: str) -> bytes | None:
+    """Return the first cover image of an MP4 file, or None when it has none or cannot be read."""
+    from mutagen.mp4 import MP4  # noqa: PLC0415
+
+    try:
+        audio = MP4(path)  # type: ignore[no-untyped-call]
+    except Exception as err:  # noqa: BLE001 - mutagen raises undocumented errors
+        LOGGER.debug("Error reading cover art from %s: %s", path, err)
+        return None
+    covers = audio.tags.get("covr") if audio.tags else None
+    return bytes(covers[0]) if covers else None
