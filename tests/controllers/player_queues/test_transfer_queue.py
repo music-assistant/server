@@ -13,6 +13,7 @@ from music_assistant_models.enums import AlbumType, PlaybackState, PlayerType
 from music_assistant_models.errors import (
     PlayerCommandFailed,
     PlayerUnavailableError,
+    QueueEmpty,
     ResourceBusyError,
 )
 from music_assistant_models.media_items import Album, ItemMapping, Radio, Track
@@ -185,6 +186,12 @@ def _shuffle_controller(
     fake._queue_data = {
         "src": PlayerQueueData(
             queue=source_queue,
+            items=[
+                QueueItem.from_media_item(
+                    "src",
+                    Track(item_id="t0", provider="library", name="T0", provider_mappings=set()),
+                )
+            ],
             crossfade_override=source_crossfade_override,
             autoplay_override=source_autoplay_override,
         ),
@@ -1084,3 +1091,28 @@ async def test_transfer_queue_moves_a_queue_that_played_to_its_end() -> None:
     assert target_queue.current_item is source_items[2]
     assert target_queue.resume_pos == 0
     assert target_queue.elapsed_time == 0
+
+
+async def test_transfer_queue_from_an_empty_queue_leaves_the_target_as_it_is() -> None:
+    """
+    A source without items fails the transfer before the target or its group changes.
+
+    A group that plays the queue of one of its members has an empty queue of its own: a
+    transfer from it must not empty the target, nor take the target out of the group.
+    """
+    ctrl, _ = _content_transfer()
+    ctrl._queue_data[QUEUE_ID].items = []
+    target_data = ctrl._queue_data["tgt"]
+    target_items = list(target_data.items)
+    players = cast("MagicMock", ctrl.mass.players)
+    players.get_player.return_value.active_group = "group"
+    players.cmd_ungroup = AsyncMock()
+    players.wait_for_player_update = MagicMock(return_value=_DummyACM())
+
+    with pytest.raises(QueueEmpty):
+        await ctrl.transfer_queue(QUEUE_ID, "tgt", auto_play=False)
+
+    assert target_data.items == target_items
+    assert target_data.queue.current_item is target_items[0]
+    assert target_data.queue.resume_pos == 7
+    players.cmd_ungroup.assert_not_awaited()
