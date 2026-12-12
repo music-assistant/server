@@ -206,6 +206,9 @@ class MusicDatabaseSetupMixin:
             await self.database.delete_where_query(
                 table, f"{column} not in (SELECT item_id from {parent_table})"
             )
+        # a sync can grow the library far beyond what the query planner statistics describe
+        update_current_task_progress_text("Updating database statistics")
+        await self.database.optimize()
         update_current_task_progress_text("Database cleanup finished")
         self.logger.debug("Database cleanup done")
 
@@ -289,6 +292,11 @@ class MusicDatabaseSetupMixin:
                 self.logger.debug("Compacting database done")
         except sqlite3.Error as err:
             self.logger.warning("Database vacuum failed: %s", str(err))
+        # a crash or a killed shutdown leaves the query planner statistics missing or stale
+        try:
+            await self._database.optimize()
+        except sqlite3.Error as err:
+            self.logger.warning("Updating the database statistics failed: %s", str(err))
 
     async def _reset_database(self) -> None:
         """Reset the database."""
