@@ -583,9 +583,6 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
         """Update existing record in the database."""
         db_id = int(item_id)  # ensure integer
         cur_item = await self.get_library_item(db_id)
-        # Older Audible imports stored empty strings and stringified nulls as descriptions.
-        if cur_item.metadata.description in ("", "None") and update.metadata.description:
-            cur_item.metadata.description = None
         metadata = update.metadata if overwrite else cur_item.metadata.update(update.metadata)
         if not overwrite and update.metadata.images is not None:
             # audiobooks have no image picker, so keep the cover in sync with the
@@ -759,7 +756,7 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
             ) AS artist_links
             , audiobooks.authors AS stored_authors
             , audiobooks.narrators AS stored_narrators
-            , json_extract(audiobooks.metadata, '$.description') NOT IN ('', 'None') AS has_description
+            , json_extract(audiobooks.metadata, '$.description') IS NOT NULL AS has_description
             , audiobooks.duration > 0 AS has_duration
             , playlog.fully_played AS fully_played
             , playlog.seconds_played * 1000 AS resume_position_ms

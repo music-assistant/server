@@ -1476,6 +1476,9 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
         # Spotify lists its tracks and albums as lossless when it plays them losslessly
         await _store_lossless_spotify_audio_format(mass, database, logger)
 
+    if prev_version <= 76:
+        await _clear_empty_audible_descriptions(database)
+
     # (re)build the FTS search tables so they are in sync with the content tables;
     # this both populates them on first migration to the FTS-enabled schema and
     # repairs them after any migration that rewrote rows without the sync triggers active
@@ -2236,6 +2239,25 @@ def _station_radio_metadata(metadata: Any) -> Any:
             image["path"] = f"radio/{path.removeprefix('playlist/')}"
             changed = True
     return serialize_to_json(value) if changed else metadata
+
+
+async def _clear_empty_audible_descriptions(database: DatabaseConnection) -> None:
+    """Let the next sync fill descriptions that earlier Audible imports stored as placeholders."""
+    if not (
+        {"item_id", "metadata"} <= await _table_columns(database, DB_TABLE_AUDIOBOOKS)
+        and {"item_id", "media_type", "provider_domain"}
+        <= await _table_columns(database, DB_TABLE_PROVIDER_MAPPINGS)
+    ):
+        return
+    await database.execute(
+        f"""UPDATE {DB_TABLE_AUDIOBOOKS}
+            SET metadata = json_remove(metadata, '$.description')
+            WHERE item_id IN (
+                SELECT item_id FROM {DB_TABLE_PROVIDER_MAPPINGS}
+                WHERE media_type = 'audiobook' AND provider_domain = 'audible'
+            ) AND CASE WHEN json_valid(metadata)
+                THEN json_extract(metadata, '$.description') END IN ('', 'None')"""
+    )
 
 
 async def _table_columns(database: DatabaseConnection, table: str) -> set[str]:

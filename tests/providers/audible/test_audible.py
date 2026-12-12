@@ -223,7 +223,7 @@ async def test_library_page_fills_missing_details_once(
         "authors": [{"name": "A. Writer"}],
     }
     initial = helper._parse_audiobook(record)
-    initial.metadata.description = ""
+    assert initial.metadata.description is None
     for mapping in initial.provider_mappings:
         mapping.in_library = True
     controller = cached_mass.music.audiobooks
