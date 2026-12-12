@@ -5,12 +5,10 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import suppress
-from dataclasses import replace
 from datetime import datetime, timedelta
 from logging import getLevelName
 from typing import TYPE_CHECKING, cast
 from urllib.parse import quote, unquote
-from weakref import WeakKeyDictionary
 
 import audible
 from music_assistant_models.auth import UserRole
@@ -19,7 +17,7 @@ from music_assistant_models.enums import MediaType, PlaybackState, ProviderFeatu
 from music_assistant_models.errors import LoginFailed, MediaNotFoundError
 from music_assistant_models.media_items import Audiobook, BrowseFolder, ItemMapping
 
-from music_assistant.constants import CONF_ENTRY_UNOFFICIAL_PROVIDER, DB_TABLE_MEDIA_PROGRESS
+from music_assistant.constants import CONF_ENTRY_UNOFFICIAL_PROVIDER
 from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.provider_access import source_owner, visible_music_sources
 from music_assistant.models.music_provider import MusicProvider
@@ -55,7 +53,6 @@ CONF_LOCALE = "locale"
 PROGRESS_MAX_AGE = timedelta(days=180)
 PROGRESS_PAGE_SIZE = 500
 COMPLETION_MARGIN_SECONDS = 60
-_PROGRESS_LOCKS: WeakKeyDictionary[MusicAssistant, asyncio.Lock] = WeakKeyDictionary()
 
 SUPPORTED_FEATURES = {
     ProviderFeature.BROWSE,
@@ -295,55 +292,26 @@ class Audibleprovider(MusicProvider):
         if not books:
             return
         positions = await self.helper.get_library_last_positions(list(books))
-        if not positions:
-            return
-
-        # Two Audible accounts belonging to one listener can report the same library item.
-        async with _PROGRESS_LOCKS.setdefault(self.mass, asyncio.Lock()):
-            if await self._progress_owner() == owner_id:
-                await self._import_listening_progress(owner_id, books, positions)
-
-    async def _import_listening_progress(
-        self,
-        owner_id: str,
-        books: dict[str, Audiobook],
-        positions: dict[str, tuple[int, datetime]],
-    ) -> None:
-        cache_key = f"audible_progress:{owner_id}"
-        checkpoints: dict[str, list[int]] = await self.mass.cache.get(
-            cache_key, provider=self.instance_id, checksum=self.auth_file, default={}
-        )
         now = utc()
         oldest = now - PROGRESS_MAX_AGE
-        updated = {
-            key: value for key, value in checkpoints.items() if value[0] >= oldest.timestamp()
-        }
-        for asin, (position_ms, recorded_at) in sorted(
-            positions.items(), key=lambda item: item[1][1]
-        ):
+        for asin, (position_ms, recorded_at) in positions.items():
             await asyncio.sleep(0)
             seconds = position_ms // 1000
-            if not (oldest <= recorded_at <= now) or seconds == 0:
+            if seconds <= 0 or not oldest <= recorded_at <= now:
                 continue
             book = books[asin]
-            key = f"{book.item_id}:{asin}"
-            timestamp = int(recorded_at.timestamp())
-            previous = updated.get(key)
-            if previous and timestamp <= previous[0]:
+            if self._audiobook_is_playing(book):
                 continue
-            if (
-                not previous or seconds != previous[1]
-            ) and not await self._report_imported_position(book, owner_id, seconds, timestamp):
-                continue
-            updated[key] = [timestamp, seconds]
-        if updated != checkpoints:
-            await self.mass.cache.set(
-                cache_key,
-                updated,
-                provider=self.instance_id,
-                checksum=self.auth_file,
-                persistent=True,
-                expiration=int(PROGRESS_MAX_AGE.total_seconds()) + 86400,
+            duration = book.duration or 0
+            completion_point = duration - min(COMPLETION_MARGIN_SECONDS, duration // 10)
+            await self.mass.music.mark_item_played(
+                book,
+                fully_played=bool(duration and seconds >= completion_point),
+                seconds_played=seconds,
+                userid=owner_id,
+                provider_instance_id=self.instance_id,
+                progress_timestamp=int(recorded_at.timestamp()),
+                user_initiated=False,
             )
 
     def _audiobook_is_playing(self, book: Audiobook) -> bool:
@@ -362,52 +330,6 @@ class Audibleprovider(MusicProvider):
             )
             for queue in self.mass.player_queues.all()
         )
-
-    async def _report_imported_position(
-        self, book: Audiobook, owner_id: str, seconds: int, timestamp: int
-    ) -> bool:
-        """Apply a position or defer it if playback is active."""
-        if self._audiobook_is_playing(book):
-            return False
-        # Keep a provider-keyed row if playback started from a provider listing. Reusing the
-        # existing reference keeps the saved speed and avoids adding a duplicate library entry.
-        target = book
-        newest = 0.0
-        aliases = dict.fromkeys(
-            (mapping.provider_instance, mapping.item_id) for mapping in book.provider_mappings
-        )
-        for provider, item_id in [(book.provider, book.item_id), *aliases]:
-            row = await self.mass.music.database.get_row(
-                DB_TABLE_MEDIA_PROGRESS,
-                {
-                    "provider": provider,
-                    "item_id": item_id,
-                    "media_type": MediaType.AUDIOBOOK.value,
-                    "userid": owner_id,
-                },
-            )
-            if row and row["timestamp"] >= timestamp:
-                return True
-            if row and row["timestamp"] > newest:
-                newest = row["timestamp"]
-                target = replace(book, provider=provider, item_id=item_id, uri=None)
-        if self._audiobook_is_playing(book):
-            return False
-        listener = await self.mass.webserver.auth.get_user(owner_id)
-        if not listener or not listener.enabled or listener.role == UserRole.SERVICE:
-            return False
-        duration = book.duration or 0
-        completion_point = duration - min(COMPLETION_MARGIN_SECONDS, duration // 10)
-        await self.mass.music.mark_item_played(
-            target,
-            fully_played=bool(duration and seconds >= completion_point),
-            seconds_played=seconds,
-            userid=owner_id,
-            provider_instance_id=self.instance_id,
-            progress_timestamp=timestamp,
-            user_initiated=False,
-        )
-        return True
 
     async def _login(self) -> None:
         """Authenticate with Audible using the saved authentication file."""

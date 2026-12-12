@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
-from contextlib import aclosing, suppress
+from contextlib import aclosing, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import replace
 from itertools import zip_longest
@@ -47,6 +47,7 @@ from music_assistant_models.helpers import get_global_cache_value
 from music_assistant_models.media_items import (
     Album,
     Artist,
+    Audiobook,
     AudioFormat,
     BrowseFolder,
     Genre,
@@ -203,7 +204,7 @@ if TYPE_CHECKING:
     from music_assistant_models.api import SortOptionInfo
     from music_assistant_models.auth import User
     from music_assistant_models.config_entries import CoreConfig
-    from music_assistant_models.media_items import Audiobook, AudioSource
+    from music_assistant_models.media_items import AudioSource
 
     from music_assistant import MusicAssistant
     from music_assistant.controllers.music.media.base import MediaControllerBase
@@ -444,6 +445,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         self.bookmarks = BookmarksController(self.mass)
         self._database: DatabaseConnection | None = None
         self._sync_lock = asyncio.Lock()
+        self._audiobook_progress_lock = asyncio.Lock()
         # a sync ran that MUSIC_SYNC_COMPLETED has not announced yet
         self._sync_completion_pending = False
         self.manifest.name = "Music controller"
@@ -2214,6 +2216,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         if userid:
             # userid overridden by parameter
             user = await self.mass.webserver.auth.get_user(userid)
+            if provider_instance_id and (user is None or not user.enabled):
+                # Never turn a report for a removed listener into a report for all users.
+                return
         elif provider_instance_id:
             # an item merged from several accounts must not be guessed from its first mapping
             user = await self._get_user_for_provider(provider_instance_id)
@@ -2233,14 +2238,31 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             # the column default of 1.0 for a brand new row.
             if playback_speed is not None:
                 params["playback_speed"] = playback_speed
-            play_history_written = await self._store_progress(
-                reference,
-                params,
-                user_ids,
-                user,
-                provider_report=bool(provider_instance_id),
-                timestamp_reported=progress_timestamp is not None,
+            # Two accounts can report the same library book concurrently. Keep the
+            # choice of playlog row and its timestamp check together for these imports.
+            imported_book = (
+                reference
+                if provider_instance_id
+                and progress_timestamp is not None
+                and isinstance(reference, Audiobook)
+                and reference.provider == "library"
+                and user is not None
+                else None
             )
+            async with self._audiobook_progress_lock if imported_book else nullcontext():
+                if imported_book and user:
+                    reference = await self._audiobook_progress_reference(
+                        imported_book, user.user_id
+                    )
+                    params.update(provider=reference.provider, item_id=reference.item_id)
+                play_history_written = await self._store_progress(
+                    reference,
+                    params,
+                    user_ids,
+                    user,
+                    provider_report=bool(provider_instance_id),
+                    timestamp_reported=progress_timestamp is not None,
+                )
 
         # Set seconds_played in accordance with fully_played, if the media_item has
         # a duration, before it is forwarded to music_providers
@@ -4384,6 +4406,25 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             f"ON CONFLICT({', '.join(PLAYLOG_CONFLICT_KEYS)}) DO UPDATE SET {', '.join(updates)}",
             entry,
         )
+
+    async def _audiobook_progress_reference(self, book: Audiobook, userid: str) -> Audiobook:
+        """Reuse the listener's latest playlog identity, including plays from a provider folder."""
+        params = {"userid": userid, "library_id": book.item_id}
+        matches = ["(provider = 'library' AND item_id = :library_id)"]
+        for index, mapping in enumerate(book.provider_mappings):
+            params[f"provider{index}"] = mapping.provider_instance
+            params[f"item{index}"] = mapping.item_id
+            matches.append(f"(provider = :provider{index} AND item_id = :item{index})")
+        rows = await self.database.get_rows_from_query(
+            f"SELECT provider, item_id FROM {DB_TABLE_MEDIA_PROGRESS} "
+            "WHERE userid = :userid AND media_type = 'audiobook' "
+            f"AND ({' OR '.join(matches)}) ORDER BY timestamp DESC, id DESC",
+            params=params,
+            limit=1,
+        )
+        if not rows or rows[0]["provider"] == "library":
+            return book
+        return replace(book, provider=rows[0]["provider"], item_id=rows[0]["item_id"], uri=None)
 
     async def _store_progress(
         self,

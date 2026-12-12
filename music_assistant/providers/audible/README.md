@@ -11,7 +11,6 @@ defers books playing in a queue and keeps newer local progress. Existing history
 playback speed and identity. Playback compares Audible timestamps at the same one-second
 precision as the import. In-progress items appear in the existing In Progress row.
 
-The last processed timestamp and position are stored by provider instance, registration, listener
-and book in persistent cache storage. Checkpoints survive normal cache clears and restarts. The
-cache retention exceeds the maximum age of an import. Provider-originated history updates stay
-in Music Assistant.
+The import ignores missing or future timestamps and reports older than 180 days. Music Assistant
+matches progress to the listener's most recent playlog entry for the book. Provider-originated
+history updates stay in Music Assistant.
