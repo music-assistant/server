@@ -23,6 +23,7 @@ from music_assistant_models.errors import PlayerCommandFailed
 
 from music_assistant.constants import APPLICATION_NAME, VERBOSE_LOG_LEVEL
 from music_assistant.controllers.players.constants import PlayerLockPurpose
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.helpers.images import _extract_imageproxy_id, get_image_thumb_path
 from music_assistant.helpers.named_pipe import AsyncNamedPipeWriter
 from music_assistant.helpers.process import AsyncProcess
@@ -416,8 +417,11 @@ class AirPlayStream:
         try:
             await self.commands_pipe.create()
             await self._cli_proc.start()
-            self._cli_proc.attach_stderr_reader(self.mass.create_task(self._stderr_reader()))
-            self._stdout_reader_task = self.mass.create_task(self._stdout_reader())
+            # a task keeps the context it is created in: what the binary reports is handled
+            # as the server, not as the user whose command started the stream
+            with system_auth_context():
+                self._cli_proc.attach_stderr_reader(self.mass.create_task(self._stderr_reader()))
+                self._stdout_reader_task = self.mass.create_task(self._stdout_reader())
         except BaseException:
             try:
                 await self._cleanup_failed_start()
