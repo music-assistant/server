@@ -783,6 +783,8 @@ class _DirectMdnsAnswerProtocol(asyncio.DatagramProtocol):
         if self.answered.is_set() or not msg.valid or msg.is_query():
             return
         if any(record.key == self._name for record in msg.answers()):
+            # an answer to a port of our own carries a TTL of 10 s, but zeroconf keeps a
+            # pointer record for at least 1125 s, and the browser follows the service by it
             self._zeroconf.record_manager.async_updates_from_response(msg)
             self.answered.set()
 

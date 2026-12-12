@@ -175,7 +175,8 @@ disappear from mDNS is unregistered: its player stays, unavailable, until the de
 Before that, the device is asked for its `_raop._tcp` record at its own address
 (`mass.discovery.async_confirm_mdns_service()`): a record can run out without a goodbye when
 multicast between the server and the device gets lost, as happens over Wi-Fi. A device that
-answers keeps its player, and its answer brings the record back to the mDNS browser.
+answers keeps its player, and its answer brings the record back to the mDNS browser. While
+multicast stays lost, this repeats each time the record runs out again, about every 19 minutes.
 
 ### Device Address
 
