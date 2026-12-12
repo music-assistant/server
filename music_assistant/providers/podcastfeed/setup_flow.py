@@ -3,32 +3,88 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import ConfigEntryType
 
+from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME
 from music_assistant.models.setup_flow import SetupFlowError
 from music_assistant.providers.podcastfeed import CONF_FEED_URL
 
 if TYPE_CHECKING:
     from music_assistant.models.setup_flow import SetupSession
 
-_ENTRIES = (ConfigEntry(key=CONF_FEED_URL, type=ConfigEntryType.STRING, required=True),)
+# the password is never sent back to the form, so it is left out of the prefill
+_PREFILLED_ENTRIES = (
+    ConfigEntry(key=CONF_FEED_URL, type=ConfigEntryType.STRING, required=True),
+    ConfigEntry(key=CONF_USERNAME, type=ConfigEntryType.STRING, required=False),
+)
+_PASSWORD_ENTRY = ConfigEntry(key=CONF_PASSWORD, type=ConfigEntryType.SECURE_STRING, required=False)
 
 
 async def run_setup(session: SetupSession) -> None:
-    """Run the setup flow: collect the podcast feed URL and create the provider."""
+    """Run the setup flow: collect the feed URL and its optional login, then create the provider."""
     errors: dict[str, str | SetupFlowError] | None = None
     setup_data = dict(session.context.setup_data)
     while True:
         entries = [
-            replace(entry, value=setup_data.get(entry.key, entry.value)) for entry in _ENTRIES
+            *(
+                replace(entry, value=setup_data.get(entry.key, entry.value))
+                for entry in _PREFILLED_ENTRIES
+            ),
+            _PASSWORD_ENTRY,
         ]
         submitted = await session.form(entries, step_id="user", errors=errors, last_step=True)
-        setup_data.update(submitted)
+        _apply_submitted_values(setup_data, submitted)
+        if error := _validate_setup_data(setup_data, is_new_setup=session.context.kind == "setup"):
+            errors = {"base": error}
+            continue
         try:
             await session.finish(setup_data)
             return
         except SetupFlowError as err:
             errors = {"base": err}
+
+
+def _apply_submitted_values(setup_data: dict[str, Any], submitted: dict[str, Any]) -> None:
+    """
+    Merge the submitted form values into the setup data.
+
+    A blank password keeps the stored one, so reconfiguring the feed does not need the
+    password again. Clearing the username removes the login.
+
+    :param setup_data: The setup data collected so far, updated in place.
+    :param submitted: The values the user submitted.
+    """
+    password = submitted.get(CONF_PASSWORD)
+    setup_data.update({key: value for key, value in submitted.items() if key != CONF_PASSWORD})
+    if password:
+        setup_data[CONF_PASSWORD] = password
+    # a reconfigure keeps every stored key it is not given, so the login is cleared, not dropped
+    if not setup_data.get(CONF_USERNAME):
+        setup_data[CONF_USERNAME] = None
+        setup_data[CONF_PASSWORD] = None
+
+
+def _validate_setup_data(setup_data: dict[str, Any], *, is_new_setup: bool) -> str | None:
+    """
+    Return why the setup data cannot be used, or None when it can.
+
+    The reason is an error slug from the provider's strings.
+
+    :param setup_data: The setup data to check.
+    :param is_new_setup: Whether the flow adds a new feed rather than reconfiguring one.
+    """
+    # a login in the url would end up in the podcast's id and the cache, so a new feed
+    # has to use the login fields. An existing feed keeps working, as moving the login
+    # out of its url would change the podcast's id.
+    feed_url_parts = urlsplit(str(setup_data.get(CONF_FEED_URL, "")))
+    if is_new_setup and feed_url_parts.password:
+        return "login_in_feed_url"
+    if feed_url_parts.username and setup_data.get(CONF_USERNAME):
+        return "login_in_feed_url_and_fields"
+    if ":" in str(setup_data.get(CONF_USERNAME) or ""):
+        return "username_has_colon"
+    return None
