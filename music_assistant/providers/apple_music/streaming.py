@@ -287,7 +287,8 @@ class AppleMusicStreamingManager:
         """
         Get (or retrieve from cache) the decryption key for a song.
 
-        :param item_id: The provider item ID, used for caching and error messages.
+        :param item_id: The provider item ID, which tells the license server whether this is a
+            library song, and is used for caching and error messages.
         :param adam_id: The adam ID the license is requested under, which differs from
             ``item_id`` for a purchased library track.
         """
@@ -302,7 +303,13 @@ class AppleMusicStreamingManager:
         decryption_key, _ = await self.get_content_key(
             license_url,
             self._build_pssh(key_id),
-            {"uri": uri, "adamId": adam_id, "isLibrary": False, "user-initiated": True},
+            {
+                "uri": uri,
+                "adamId": adam_id,
+                # without it Apple refuses a library song whose catalog version was replaced
+                "isLibrary": is_library_id(item_id),
+                "user-initiated": True,
+            },
             f"song {item_id}",
             ssl=False,
         )
