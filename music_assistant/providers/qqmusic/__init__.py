@@ -24,6 +24,7 @@ from music_assistant_models.errors import (
     LoginFailed,
     MediaNotFoundError,
     MusicAssistantError,
+    RateLimited,
     ResourceTemporarilyUnavailable,
     UnplayableMediaError,
 )
@@ -51,6 +52,7 @@ from qqmusic_api import (
     CredentialRefreshError,
     LoginError,
     NetworkError,
+    RatelimitedError,
 )
 from qqmusic_api import Client as QQClient
 from qqmusic_api.modules.singer import TabType
@@ -58,6 +60,7 @@ from qqmusic_api.modules.song import SongFileInfo, SongFileType, SpecialSongFile
 
 from music_assistant.constants import CONF_ENTRY_UNOFFICIAL_PROVIDER
 from music_assistant.controllers.cache import use_cache
+from music_assistant.helpers.throttle_retry import ThrottlerManager
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.setup_flow import SetupFlowError
 
@@ -114,6 +117,9 @@ _RECOMMEND_GUESS_TTL = 60 * 60
 _RECOMMEND_NEWSONG_TTL = 60 * 60 * 6
 _RECOMMEND_PLAYLIST_TTL = 60 * 60 * 6
 _CDN_DISPATCH_CACHE_KEY = "cdn_dispatch_sips_v1"
+_QQ_API_RATE_LIMIT = 2
+_QQ_API_RATE_PERIOD = 1.0
+_QQ_RATE_LIMIT_BACKOFF = 30
 
 
 async def setup(
@@ -143,6 +149,7 @@ class QQMusicProvider(MusicProvider):
     _qq_lyric: Any = None
     _qq_recommend: Any = None
     _api_semaphore: Semaphore
+    _throttler: ThrottlerManager
     _credential_refresh_lock: asyncio.Lock
     _last_credential_check_monotonic: float
     _musicid: int = 0
@@ -205,6 +212,10 @@ class QQMusicProvider(MusicProvider):
         logging.getLogger("qqmusicapi").setLevel(self.logger.level + 10)
         self._credential = credential
         self._api_semaphore = Semaphore(4)
+        self._throttler = ThrottlerManager(
+            rate_limit=_QQ_API_RATE_LIMIT,
+            period=_QQ_API_RATE_PERIOD,
+        )
         self._credential_refresh_lock = asyncio.Lock()
         self._last_credential_check_monotonic = 0.0
         self._musicid = int(self._credential.musicid)
@@ -312,10 +323,19 @@ class QQMusicProvider(MusicProvider):
             self._last_credential_check_monotonic = now
             if not self._qq_client:
                 raise LoginFailed("QQ Music client is not initialized")
-            if not await self._qq_client.login.check_expired(self._credential):
+            if remaining := self._throttler.cooldown_remaining:
+                await asyncio.sleep(remaining)
+            async with self._throttler.acquire():
+                credential_expired = await self._qq_client.login.check_expired(self._credential)
+            if not credential_expired:
                 return
             try:
-                self._credential = await self._qq_client.login.refresh_credential(self._credential)
+                if remaining := self._throttler.cooldown_remaining:
+                    await asyncio.sleep(remaining)
+                async with self._throttler.acquire():
+                    self._credential = await self._qq_client.login.refresh_credential(
+                        self._credential
+                    )
             except CredentialRefreshError as err:
                 raise LoginFailed(
                     "QQ Music credential refresh failed, please re-authenticate"
@@ -328,7 +348,9 @@ class QQMusicProvider(MusicProvider):
         """Run qqmusic_api call with the provider-bound Client."""
         try:
             await self._ensure_valid_credential()
-            async with self._api_semaphore:
+            if remaining := self._throttler.cooldown_remaining:
+                await asyncio.sleep(remaining)
+            async with self._throttler.acquire(), self._api_semaphore:
                 return await coro
         except ValidationError as err:
             raise ResourceTemporarilyUnavailable(
@@ -336,7 +358,10 @@ class QQMusicProvider(MusicProvider):
                 backoff_time=30,
             ) from err
         except BaseApiException as err:
-            raise self._translate_qq_exception(err) from err
+            translated = self._translate_qq_exception(err)
+            if isinstance(translated, RateLimited):
+                self._throttler.set_cooldown(translated.backoff_time)
+            raise translated from err
 
     def _translate_qq_exception(self, err: BaseApiException) -> MusicAssistantError:
         """Translate qqmusic_api/http exceptions to MA domain exceptions."""
@@ -344,6 +369,8 @@ class QQMusicProvider(MusicProvider):
             return LoginFailed("QQ Music credential expired, please re-authenticate")
         if isinstance(err, LoginError):
             return LoginFailed(f"QQ Music login failed: {err}")
+        if isinstance(err, RatelimitedError) or getattr(err, "code", None) == 2001:
+            return RateLimited("QQ Music API rate limited", backoff_time=_QQ_RATE_LIMIT_BACKOFF)
         if isinstance(err, CgiApiException):
             code = getattr(err, "code", None)
             if code in (1000, 2000):

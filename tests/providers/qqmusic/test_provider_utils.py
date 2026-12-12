@@ -14,6 +14,7 @@ from music_assistant_models.enums import MediaType, ProviderFeature
 from music_assistant_models.errors import (
     LoginFailed,
     MediaNotFoundError,
+    RateLimited,
     ResourceTemporarilyUnavailable,
     UnplayableMediaError,
 )
@@ -45,6 +46,8 @@ from music_assistant.providers.qqmusic.constants import (
     CONF_QUALITY,
     QUALITY_HI_RES,
 )
+from qqmusic_api import RatelimitedError
+from music_assistant.helpers.throttle_retry import ThrottlerManager
 
 
 def test_parse_playlist_id_composite() -> None:
@@ -117,6 +120,7 @@ async def test_run_with_session_translates_sdk_validation_error() -> None:
     """Malformed typed SDK responses become a temporary provider error."""
     provider = QQMusicProvider.__new__(QQMusicProvider)
     provider._api_semaphore = asyncio.Semaphore(1)
+    provider._throttler = ThrottlerManager(rate_limit=2, period=1.0)
     provider._ensure_valid_credential = AsyncMock()
 
     async def _malformed_response() -> None:
@@ -131,6 +135,24 @@ async def test_run_with_session_translates_sdk_validation_error() -> None:
 
 
 @pytest.mark.asyncio
+async def test_run_with_session_translates_qq_rate_limit() -> None:
+    """QQ code 2001 becomes a rate-limited error and starts a shared cooldown."""
+    provider = QQMusicProvider.__new__(QQMusicProvider)
+    provider._api_semaphore = asyncio.Semaphore(1)
+    provider._throttler = ThrottlerManager(rate_limit=2, period=1.0)
+    provider._ensure_valid_credential = AsyncMock()
+
+    async def _rate_limited_response() -> None:
+        raise RatelimitedError(code=2001)
+
+    with pytest.raises(RateLimited, match="QQ Music API rate limited") as exc:
+        await provider._run_with_session(_rate_limited_response())
+
+    assert exc.value.backoff_time == 30
+    assert provider._throttler.cooldown_remaining > 0
+
+
+@pytest.mark.asyncio
 async def test_search_uses_general_search_results() -> None:
     """Search uses the complete response shape returned by QQ Music's current API."""
     provider = QQMusicProvider.__new__(QQMusicProvider)
@@ -140,6 +162,7 @@ async def test_search_uses_general_search_results() -> None:
         get_value=lambda key: QUALITY_HI_RES if key == CONF_QUALITY else None,
     )
     provider._api_semaphore = asyncio.Semaphore(1)
+    provider._throttler = ThrottlerManager(rate_limit=2, period=1.0)
     provider._ensure_valid_credential = AsyncMock()
     provider._qq_search = SimpleNamespace(
         general_search=AsyncMock(
