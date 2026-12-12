@@ -37,8 +37,10 @@ from music_assistant.providers.sendspin.bridge_role import (
 )
 
 if TYPE_CHECKING:
+    import logging
     from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Sequence
 
+    from aiosendspin.server.client import SendspinClient
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.controllers.streams.audio_processing import AudioOutputPlan
@@ -375,6 +377,53 @@ class _MemberPipeline:
     processor: _BufferedFfmpegProcessor | None = None
     ready: bool = False
     push_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+class _TimelineMoveWarnings:
+    """Warn about the moves of a stream's play timeline, at most once a minute."""
+
+    def __init__(self, logger: logging.Logger) -> None:
+        """
+        Initialize the warnings for one stream.
+
+        :param logger: The logger of the player that plays the stream.
+        """
+        self._logger = logger
+        self._moves = 0
+        self._moved_us = 0
+        self._lead_us = 0
+        self._last_warning_us: int | None = None
+
+    def add(self, moved_us: int, lead_us: int, now_us: int) -> None:
+        """
+        Count a move, and warn about the moves since the last warning once that is long enough ago.
+
+        :param moved_us: How far the play timeline moved.
+        :param lead_us: How far ahead of now the audio after the move is scheduled.
+        :param now_us: The time of the move on the clock of the push stream.
+        """
+        self._moves += 1
+        self._moved_us += moved_us
+        self._lead_us = lead_us
+        if (
+            self._last_warning_us is None
+            or now_us - self._last_warning_us >= _MOVE_WARNING_INTERVAL_US
+        ):
+            self.flush()
+            self._last_warning_us = now_us
+
+    def flush(self) -> None:
+        """Warn about the moves that no warning reported yet."""
+        if not self._moves:
+            return
+        self._logger.warning(
+            "Play timeline moved %d time(s), %+.1f ms in all: the audio came later than the "
+            "%.1f ms ahead the players need it, so they all played a gap",
+            self._moves,
+            self._moved_us / 1000,
+            self._lead_us / 1000,
+        )
+        self._moves = self._moved_us = 0
 
 
 class SendspinPlaybackSession:
@@ -1639,10 +1688,6 @@ class SendspinPlaybackSession:
             # Clock times of the commit loop, for the debug line about a moved timeline.
             first_lead_us = 0
             previous_commit_called_us = 0
-            # Moves of the timeline after the start that no warning reported yet.
-            unwarned_moves = 0
-            unwarned_moved_us = 0
-            last_move_warning_us: int | None = None
             await start_queued.wait()
             source_ended = False
             while not source_ended:
@@ -1761,30 +1806,18 @@ class SendspinPlaybackSession:
                             first_lead_us / 1000,
                         )
                     else:
-                        unwarned_moves += 1
-                        unwarned_moved_us += moved_us
-                        if (
-                            last_move_warning_us is None
-                            or commit_now_us - last_move_warning_us >= _MOVE_WARNING_INTERVAL_US
-                        ):
-                            self.player.logger.warning(
-                                "Play timeline moved %d time(s), %+.1f ms in all: the audio came "
-                                "later than the %.1f ms ahead the players need it, so they all "
-                                "played a gap",
-                                unwarned_moves,
-                                unwarned_moved_us / 1000,
-                                lead_us / 1000,
-                            )
-                            unwarned_moves = unwarned_moved_us = 0
-                            last_move_warning_us = commit_now_us
+                        timeline_moves.add(moved_us, lead_us, commit_now_us)
                 previous_timeline_start_us = timeline_start_us
                 previous_commit_called_us = commit_called_us
                 await _report_timeline(anchor_us, commit_now_us)
                 await self._fanout_history_chunk_to_join_processors(committed_history_chunk)
                 pending_chunks.task_done()
 
+        timeline_moves = _TimelineMoveWarnings(self.player.logger)
         commit_task = asyncio.create_task(_commit_pending_chunks())
         self._attach_task_exception_logger(commit_task, "commit_pending_chunks")
+        # however the stream ends, the moves since the last warning are reported too
+        commit_task.add_done_callback(lambda _task: timeline_moves.flush())
         producer_stopped_cleanly = False
         try:
             item_media: PlayerMedia | None = media
@@ -2791,35 +2824,12 @@ class SendspinPlaybackSession:
 
     def _announcement_lead_us(self) -> int:
         """Return how far ahead of now the players need audio that replaces what they were sent."""
-        return max(
-            (
-                max(
-                    role.get_min_buffer_us(),
-                    role.get_required_lead_time_us(),
-                    # closer than this, a bridged player plays on what it was handed
-                    role.get_replace_lead_us() if isinstance(role, BridgePlayerRole) else 0,
-                )
-                + role.get_output_delay_us()
-                for client in self.player.api.group.clients
-                for role in client.active_roles
-                if role.get_audio_requirements() is not None
-            ),
-            default=0,
-        )
+        return _players_lead_us(self.player.api.group.clients, with_replace_lead=True)
 
     def _scheduled_lead_us(self) -> int:
         """Return how far ahead of now the push stream schedules new audio of a buffered source."""
         # PushStream moves the play timeline on when audio comes later than this
-        return max(
-            (
-                max(role.get_min_buffer_us(), role.get_required_lead_time_us())
-                + role.get_output_delay_us()
-                for client in self.player.api.group.clients
-                for role in client.active_roles
-                if role.get_audio_requirements() is not None
-            ),
-            default=0,
-        )
+        return _players_lead_us(self.player.api.group.clients, with_replace_lead=False)
 
     # -- Push stream -----------------------------------------------------------
 
@@ -3096,6 +3106,27 @@ def _realtime_send_ahead_us(streamed_us: int) -> int:
     ramp = min(max(streamed_us - _REALTIME_LEAD_HOLD_US, 0) / _REALTIME_LEAD_RAMP_US, 1.0)
     return _REALTIME_START_LEAD_US + int(
         ramp * (_PRODUCER_BUFFER_LIMIT_US - _REALTIME_START_LEAD_US)
+    )
+
+
+def _players_lead_us(clients: Iterable[SendspinClient], *, with_replace_lead: bool) -> int:
+    """Return the longest lead ahead of now that the players of a group need their audio."""
+    return max(
+        (
+            max(
+                role.get_min_buffer_us(),
+                role.get_required_lead_time_us(),
+                # closer than this, a bridged player plays on what it was handed
+                role.get_replace_lead_us()
+                if with_replace_lead and isinstance(role, BridgePlayerRole)
+                else 0,
+            )
+            + role.get_output_delay_us()
+            for client in clients
+            for role in client.active_roles
+            if role.get_audio_requirements() is not None
+        ),
+        default=0,
     )
 
 

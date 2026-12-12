@@ -463,6 +463,14 @@ async def test_timeline_that_moves_after_the_first_commits_is_a_warning(
         await start.produce(_MOVE_WARNING_INTERVAL_US)
         third_move_us = start.moves_us()[-1]
         assert start.warned_moves()[1:] == [(2, (second_move_us + third_move_us) / 1000, LEAD_MS)]
+
+        # a move the stream ends on before the next warning is due is reported at its end
+        await start.produce(3_000_000)
+        fourth_move_us = start.moves_us()[-1]
+        assert len(start.warned_moves()) == 2
+        await start.harness.close()
+        await asyncio.sleep(0)
+        assert start.warned_moves()[2:] == [(1, fourth_move_us / 1000, LEAD_MS)]
     finally:
         await start.harness.close()
 
