@@ -652,8 +652,9 @@ with system_auth_context():
     self._listen_task = self.mass.create_task(self._listen())
 ```
 
-Event subscribers, provider (re)loads, discovery callbacks and the `on_attach` and
-`on_config_updated` hooks of a player protocol already run as the server.
+Event subscribers, provider (re)loads, discovery callbacks, and the `on_attach` and
+`on_config_updated` hooks the players controller calls when it attaches a protocol or applies its
+saved settings already run as the server.
 
 ### Database Migrations
 
