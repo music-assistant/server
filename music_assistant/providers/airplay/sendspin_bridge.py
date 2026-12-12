@@ -46,6 +46,7 @@ from music_assistant.providers.sendspin.helpers import (
     holds_bridge_client,
 )
 
+from .stream_session import _probe_lead_ms
 from .constants import (
     AIRPLAY_CLOCK_READY_LEAD_MS,
     AIRPLAY_CLOCK_READY_TIMEOUT_MS,
@@ -2420,7 +2421,7 @@ class _BridgeTransport:
         :param stream: The kept stream, None when there is none.
         """
         # A kept CLI re-anchors on a locked clock, like a warm native group start.
-        lead_ms = AIRPLAY_GROUP_START_LEAD_MS
+        lead_ms = _probe_lead_ms("/tmp/ma_bridge_warm_lead_ms", AIRPLAY_GROUP_START_LEAD_MS)
         if stream is not None and stream.warm_lead_ms > 0:
             # A splice-timeline receiver honours the commanded instant only when
             # it lands beyond the audio still queued behind the flushed head.

@@ -1538,7 +1538,8 @@ class AirPlayStreamSession:
         if len(audible) == 1:
             lead_ms = AIRPLAY_START_LEAD_MS
         elif warm:
-            lead_ms = AIRPLAY_GROUP_START_LEAD_MS
+            lead_ms = _probe_lead_ms("/tmp/ma_warm_group_lead_ms", AIRPLAY_GROUP_START_LEAD_MS)
+            self.prov.logger.info("PROBE warm group lead %s ms", lead_ms)
         else:
             # Cold group start: cover the members' receiver-side clock
             # acquisition (see AIRPLAY_COLD_GROUP_START_LEAD_MS).
@@ -2181,3 +2182,12 @@ def _first_music_assistant_error(err: BaseException) -> MusicAssistantError | No
             if (found := _first_music_assistant_error(nested)) is not None:
                 return found
     return None
+
+
+def _probe_lead_ms(path: str, default: int) -> int:
+    """Scratch knob for a lab measurement: a lead in ms read from a file, else the default."""
+    try:
+        with open(path) as f:  # noqa: PTH123
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return default
