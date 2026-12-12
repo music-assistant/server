@@ -11,6 +11,7 @@ import uuid
 from collections.abc import AsyncGenerator, Sequence
 from io import BytesIO
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote
 
 import aiohttp
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
@@ -119,9 +120,7 @@ from .constants import (
     WAVES_LANDING_FOLDER_ID,
 )
 from .parsers import (
-    _get_image_url as get_image_url,
-)
-from .parsers import (
+    UGC_ARTIST_PREFIX,
     classify_album,
     get_canonical_provider_name,
     parse_album,
@@ -131,6 +130,10 @@ from .parsers import (
     parse_podcast,
     parse_podcast_episode,
     parse_track,
+    parse_ugc_artist,
+)
+from .parsers import (
+    _get_image_url as get_image_url,
 )
 from .presets import parse_stored_presets
 from .streaming import YandexMusicStreamingManager
@@ -824,6 +827,10 @@ class YandexMusicProvider(MusicProvider):
         :return: Artist object.
         :raises MediaNotFoundError: If artist not found.
         """
+        if prov_artist_id.startswith(UGC_ARTIST_PREFIX):
+            name = unquote(prov_artist_id[len(UGC_ARTIST_PREFIX) :])
+            return parse_ugc_artist(self, name)
+
         artist, about = await asyncio.gather(
             self.client.get_artist(prov_artist_id),
             self.client.get_artist_about(prov_artist_id),
@@ -1059,6 +1066,8 @@ class YandexMusicProvider(MusicProvider):
         :param limit: Maximum number of artists to return.
         :return: List of similar Artist objects.
         """
+        if prov_artist_id.startswith(UGC_ARTIST_PREFIX):
+            return []
         yandex_artists = await self.client.get_similar_artists(prov_artist_id, limit=limit)
         artists: list[Artist] = []
         for ya in yandex_artists:
@@ -1081,6 +1090,7 @@ class YandexMusicProvider(MusicProvider):
                 name="My Wave",
                 translation_key=MY_WAVE_PLAYLIST_ID,
                 icon="mdi-waveform",
+                enabled_by_default=True,
             ),
             RecommendationFolder(
                 item_id="feed",
@@ -1088,6 +1098,7 @@ class YandexMusicProvider(MusicProvider):
                 name="Made for You",
                 translation_key="feed",
                 icon="mdi-account-music",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 item_id="chart",
@@ -1095,6 +1106,7 @@ class YandexMusicProvider(MusicProvider):
                 name="Chart",
                 translation_key="chart",
                 icon="mdi-chart-line",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 item_id="new_releases",
@@ -1102,6 +1114,7 @@ class YandexMusicProvider(MusicProvider):
                 name="New Releases",
                 translation_key="new_releases",
                 icon="mdi-new-box",
+                enabled_by_default=True,
             ),
             RecommendationFolder(
                 item_id="new_playlists",
@@ -1109,6 +1122,7 @@ class YandexMusicProvider(MusicProvider):
                 name="New Playlists",
                 translation_key="new_playlists",
                 icon="mdi-playlist-star",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 item_id="top_picks",
@@ -1116,6 +1130,7 @@ class YandexMusicProvider(MusicProvider):
                 name="Top Picks",
                 translation_key="top_picks",
                 icon="mdi-star",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 item_id="mood_mix",
@@ -1124,6 +1139,7 @@ class YandexMusicProvider(MusicProvider):
                 translation_key="mood_mix",
                 subtitle=await self._rotating_row_tag_subtitle("mood"),
                 icon="mdi-emoticon-outline",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 item_id="activity_mix",
@@ -1132,6 +1148,7 @@ class YandexMusicProvider(MusicProvider):
                 translation_key="activity_mix",
                 subtitle=await self._rotating_row_tag_subtitle("activity"),
                 icon="mdi-run",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 item_id="seasonal_mix",
@@ -1140,6 +1157,7 @@ class YandexMusicProvider(MusicProvider):
                 translation_key="seasonal_mix",
                 translation_params=[seasonal_name],
                 icon="mdi-weather-sunny",
+                enabled_by_default=False,
             ),
         ]
 
@@ -1207,6 +1225,8 @@ class YandexMusicProvider(MusicProvider):
         :param prov_artist_id: The provider artist ID.
         :return: List of Album objects.
         """
+        if prov_artist_id.startswith(UGC_ARTIST_PREFIX):
+            return []
         albums = await self.client.get_artist_albums(prov_artist_id)
         result = []
         for album in albums:
@@ -1224,6 +1244,8 @@ class YandexMusicProvider(MusicProvider):
         :param prov_artist_id: The provider artist ID.
         :return: List of Track objects.
         """
+        if prov_artist_id.startswith(UGC_ARTIST_PREFIX):
+            return []
         tracks = await self.client.get_artist_tracks(prov_artist_id)
         result = []
         for track in tracks:
@@ -1370,6 +1392,8 @@ class YandexMusicProvider(MusicProvider):
         if item.media_type in (MediaType.ALBUM, MediaType.PODCAST, MediaType.AUDIOBOOK):
             return await self.client.like_album(prov_item_id)
         if item.media_type == MediaType.ARTIST:
+            if prov_item_id.startswith(UGC_ARTIST_PREFIX):
+                return False
             return await self.client.like_artist(prov_item_id)
         return False
 
@@ -1387,6 +1411,8 @@ class YandexMusicProvider(MusicProvider):
         if media_type in (MediaType.ALBUM, MediaType.PODCAST, MediaType.AUDIOBOOK):
             return await self.client.unlike_album(prov_item_id)
         if media_type == MediaType.ARTIST:
+            if prov_item_id.startswith(UGC_ARTIST_PREFIX):
+                return False
             return await self.client.unlike_artist(prov_item_id)
         return False
 
@@ -3845,6 +3871,23 @@ class YandexMusicProvider(MusicProvider):
         self._audiobook_chapter_cache[audiobook_id] = (chapter_ids, chapter_durations_ms)
         return chapter_ids, chapter_durations_ms
 
+    async def _get_audiobook_chapter_details(
+        self, chapter_id: str, idx: int
+    ) -> tuple[StreamDetails | None, Exception | None]:
+        """Fetch stream details for one audiobook chapter, logging non-fatal errors."""
+        try:
+            return await self.streaming.get_stream_details(chapter_id), None
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001 - a failed chapter is skipped, errors vary
+            self.logger.warning(
+                "Audiobook chapter %d (%s) stream-details failed: %s",
+                idx + 1,
+                chapter_id,
+                err,
+            )
+            return None, err
+
     async def _stream_audiobook_chapters(
         self, data: dict[str, Any], seek_position: int
     ) -> AsyncGenerator[bytes]:
@@ -3875,48 +3918,54 @@ class YandexMusicProvider(MusicProvider):
         for idx in range(start_idx, len(chapter_ids)):
             chapter_id = chapter_ids[idx]
             requested_offset = chapter_seek if idx == start_idx else 0
-            chapter_details: StreamDetails | None = None
-            try:
-                chapter_details = await self.streaming.get_stream_details(chapter_id)
-            except asyncio.CancelledError:
-                raise
-            except Exception as err:  # noqa: BLE001 - a failed chapter is skipped, errors vary
-                last_error = err
-                self.logger.warning(
-                    "Audiobook chapter %d (%s) stream-details failed: %s",
-                    idx + 1,
-                    chapter_id,
-                    err,
-                )
+            chapter_details, fetch_err = await self._get_audiobook_chapter_details(chapter_id, idx)
+            if fetch_err is not None:
+                last_error = fetch_err
 
-            if chapter_details is None:
-                consecutive_failures += 1
-                if consecutive_failures >= max_consecutive_failures:
-                    raise MediaNotFoundError(
-                        "Unable to stream audiobook: too many consecutive chapter failures"
-                    ) from last_error
-                continue
-
-            # Apply the in-chapter offset only when the chapter codec supports
-            # byte-offset seeking; otherwise restart the chapter from 0 to avoid
-            # decoding garbled bytes from mid-file of a container format.
-            offset = requested_offset if chapter_details.can_seek else 0
             chapter_had_audio = False
-            try:
-                async for chunk in self.streaming.get_audio_stream(chapter_details, offset):
-                    chapter_had_audio = True
-                    has_yielded_audio = True
-                    yield chunk
-            except asyncio.CancelledError:
-                raise
-            except Exception as err:  # noqa: BLE001 - a failed chapter is skipped, errors vary
-                last_error = err
-                self.logger.warning(
-                    "Audiobook chapter %d (%s) stream failed mid-play: %s",
-                    idx + 1,
-                    chapter_id,
-                    err,
-                )
+            if chapter_details is not None:
+                # Ensure proportional seek has chapter duration even when get_track omitted it
+                if (
+                    not chapter_details.duration
+                    and idx < len(chapter_durations_ms)
+                    and chapter_durations_ms[idx] > 0
+                ):
+                    chapter_details.duration = chapter_durations_ms[idx] // 1000
+
+                # Apply the in-chapter offset only when the chapter codec supports
+                # byte-offset seeking; otherwise restart the chapter from 0 to avoid
+                # decoding garbled bytes from mid-file of a container format.
+                offset = requested_offset if chapter_details.can_seek else 0
+                for attempt_idx, try_offset in enumerate((offset, 0) if offset > 0 else (0,)):
+                    try:
+                        async for chunk in self.streaming.get_audio_stream(
+                            chapter_details, try_offset
+                        ):
+                            chapter_had_audio = True
+                            has_yielded_audio = True
+                            yield chunk
+                        break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as err:  # noqa: BLE001 - a failed chapter is skipped, errors vary
+                        last_error = err
+                        if not chapter_had_audio and attempt_idx == 0 and offset > 0:
+                            self.logger.warning(
+                                "Audiobook chapter %d (%s) seek to %ds failed (%s)"
+                                " — retrying chapter from start",
+                                idx + 1,
+                                chapter_id,
+                                try_offset,
+                                err,
+                            )
+                            continue
+                        self.logger.warning(
+                            "Audiobook chapter %d (%s) stream failed mid-play: %s",
+                            idx + 1,
+                            chapter_id,
+                            err,
+                        )
+                        break
 
             if chapter_had_audio:
                 consecutive_failures = 0

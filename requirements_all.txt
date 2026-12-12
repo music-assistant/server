@@ -39,7 +39,7 @@ duration-parser==1.0.1
 getmac==0.9.6
 gql[all]==4.4.0
 hass-client==1.4.1
-hue-entertainment==0.6.1
+hue-entertainment==0.6.2
 huggingface-hub==2.4.0
 ibroadcastaio==0.8.0
 ifaddr==0.2.0
@@ -53,7 +53,7 @@ mashumaro==3.22
 meteorjson==3.13.0
 meteorjson-orjson==0.1.0
 modern_colorthief==0.3.0
-music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.397/music_assistant_frontend-2.17.397-py3-none-any.whl#sha256=cf3f969c3ecc329f08853a24912f7110bd90ab56d307e998aa2e40f510b2914a
+music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.398/music_assistant_frontend-2.17.398-py3-none-any.whl#sha256=27cc97073d29f41eb2213bfba3d6abe41383531da09cb5a3b860d82aa3ea5699
 music-assistant-models==1.1.262
 mutagen==1.48.1
 niconico.py-ma==3.0.0

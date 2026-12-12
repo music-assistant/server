@@ -279,18 +279,21 @@ class NugsProvider(MusicProvider):
                 translation_key="nugs_popular_shows",
                 item_id="nugs_popular_shows",
                 provider=self.instance_id,
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 name="Recommended Shows",
                 translation_key="nugs_recommended_shows",
                 item_id="nugs_recommended_shows",
                 provider=self.instance_id,
+                enabled_by_default=True,
             ),
             RecommendationFolder(
                 name="Recent Shows",
                 translation_key="nugs_recent_shows",
                 item_id="nugs_recent_shows",
                 provider=self.instance_id,
+                enabled_by_default=True,
             ),
         ]
 

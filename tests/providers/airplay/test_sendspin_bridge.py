@@ -10,8 +10,9 @@ tests are deterministic and independent of the host wall-clock:
   audible instant it schedules the first chunk;
 * the start anchor: byte 0 is anchored to the first chunk Sendspin delivers, so a
   fresh track keeps position 0 and a late joiner lands at the group's live position;
-* anchoring against the binary: the commanded instant honours the join headroom,
-  the receiver's clock-ready projection and the content Sendspin already
+* anchoring against the binary: the commanded instant honours the floor of the
+  start (the join headroom cold, the warm group lead on a kept CLI), the
+  receiver's clock-ready projection and the content Sendspin already
   scheduled, and the content is then mapped onto the instant the binary acked;
 * the timeline alignment that keeps every chunk at the byte offset its timestamp
   claims, so a discontinuity in the Sendspin timeline does not shift the device
@@ -49,6 +50,7 @@ from music_assistant_models.enums import IdentifierType, PlaybackState
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.providers.airplay.constants import (
     AIRPLAY_CLOCK_READY_LEAD_MS,
+    AIRPLAY_GROUP_START_LEAD_MS,
     AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS,
     AIRPLAY_SILENT_MEMBER_REJOIN_DELAY,
     AIRPLAY_SILENT_MEMBER_RESET_WINDOW,
@@ -62,7 +64,6 @@ from music_assistant.providers.airplay.sendspin_bridge import (
     BRIDGE_MIN_BUFFER_MS,
     BRIDGE_REPLACE_MARGIN_MS,
     BRIDGE_TRANSPORT_RECOVERY_GUARD_SECONDS,
-    BRIDGE_WARM_START_LEAD_MS,
     MAX_DEVICE_BUFFER_SECONDS,
     MAX_HELD_AUDIO_US,
     MAX_HELD_CHUNKS,
@@ -97,7 +98,7 @@ SENDSPIN_EPOCH_US = 5_000_000_000_000  # ~57.8 days of monotonic uptime
 UNIX_NOW_S = 1_784_000_000.0  # fixed unix wall-clock reading for the tests
 UNIX_NOW_MS = int(UNIX_NOW_S * 1000)
 COLD_LEAD_MS = BRIDGE_COLD_START_LEAD_MS
-WARM_LEAD_MS = BRIDGE_WARM_START_LEAD_MS
+WARM_LEAD_MS = AIRPLAY_GROUP_START_LEAD_MS + BRIDGE_REPLACE_MARGIN_MS
 # How far ahead of what the group plays Sendspin delivers audio: the buffer of its producer
 # (_PRODUCER_BUFFER_LIMIT_US of the Sendspin provider).
 SENDSPIN_BUFFER_US = 30_000_000
@@ -1824,20 +1825,35 @@ def _commanded_instant(stream: MagicMock) -> int:
     return int(stream.start.await_args.args[0])
 
 
-async def test_anchor_floors_at_the_join_headroom() -> None:
+@pytest.mark.parametrize(
+    ("warm", "sync_adjust", "expected_offset_ms"),
+    [
+        (False, 0, AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS),
+        (True, 0, AIRPLAY_GROUP_START_LEAD_MS),
+        # a positive sync adjust commands the device earlier, which the floor adds back
+        (True, 200, AIRPLAY_GROUP_START_LEAD_MS),
+        (True, -200, AIRPLAY_GROUP_START_LEAD_MS + 200),
+    ],
+    ids=["cold", "warm", "warm-plays-earlier", "warm-plays-later"],
+)
+async def test_anchor_floors_at_the_lead_of_how_the_cli_starts(
+    warm: bool, sync_adjust: int, expected_offset_ms: int
+) -> None:
     """
-    A Sendspin lead shorter than the join floor is raised to it.
+    A Sendspin lead shorter than the floor of the start is raised to it.
 
-    AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS is the least the anchor may sit ahead of
-    now, so a shorter lead is floored rather than honoured.
+    A cold start anchors as a late joiner, no closer than
+    AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS. A restart on the kept CLI re-anchors on a
+    locked clock like a warm native group start, so it commands the device no
+    closer than AIRPLAY_GROUP_START_LEAD_MS, whatever its sync offset.
     """
-    bridge = _make_bridge(clock_now_us=SENDSPIN_EPOCH_US)
+    bridge = _make_bridge(clock_now_us=SENDSPIN_EPOCH_US, sync_adjust=sync_adjust)
     stream = _make_anchor_stream()
     _prepare_anchor(bridge, stream, first_chunk_lead_ms=250)
 
-    assert await _anchor(bridge, stream) is True
+    assert await _anchor(bridge, stream, warm=warm) is True
 
-    assert _commanded_instant(stream) == UNIX_NOW_MS + AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS
+    assert _commanded_instant(stream) == UNIX_NOW_MS + expected_offset_ms
 
 
 async def test_anchor_reports_leftover_audio_pending_on_stdin() -> None:
@@ -2470,6 +2486,8 @@ def _make_kept_stream(
     # A real float: the shift fold subtracts it from the applied baseline, which
     # a bare MagicMock cannot answer.
     stream.cumulative_shift_seconds = 0.0
+    # A real int, as a buffered stream reports it: the warm lead compares it with 0.
+    stream.warm_lead_ms = 0
     return stream
 
 
@@ -2737,9 +2755,9 @@ async def test_superseded_start_failure_leaves_the_newer_stream_alone() -> None:
 # --- Startup lead: how far ahead Sendspin schedules the first chunk ---
 
 
-def _make_timed_bridge() -> tuple[SendspinAirPlayBridge, MagicMock]:
+def _make_timed_bridge(sync_adjust: int = 0) -> tuple[SendspinAirPlayBridge, MagicMock]:
     """Return a bridge with a mocked bridge role attached, plus that role."""
-    bridge = _make_bridge(clock_now_us=SENDSPIN_EPOCH_US)
+    bridge = _make_bridge(clock_now_us=SENDSPIN_EPOCH_US, sync_adjust=sync_adjust)
     role = MagicMock()
     bridge._bridge_role = role
     return bridge, role
@@ -2765,13 +2783,70 @@ def test_bridge_timing_reports_the_warm_lead_for_a_reusable_stream() -> None:
     bridge._refresh_bridge_timing()
 
     role.set_timing.assert_called_once_with(
-        required_lead_time_ms=BRIDGE_WARM_START_LEAD_MS, min_buffer_ms=BRIDGE_MIN_BUFFER_MS
+        required_lead_time_ms=WARM_LEAD_MS, min_buffer_ms=BRIDGE_MIN_BUFFER_MS
     )
 
 
 def _reported_lead_ms(role: MagicMock) -> int:
     """Return the startup lead the bridge reported last."""
     return int(role.set_timing.call_args.kwargs["required_lead_time_ms"])
+
+
+@pytest.mark.parametrize(
+    ("warm_lead_ms", "sync_adjust"),
+    [(0, 0), (0, 200), (0, -200), (1500, 0), (1500, 200)],
+    ids=[
+        "buffered",
+        "buffered-plays-earlier",
+        "buffered-plays-later",
+        "realtime",
+        "realtime-plays-earlier",
+    ],
+)
+async def test_a_warm_restart_plays_the_first_chunk_scheduled_at_the_warm_lead(
+    warm_lead_ms: int, sync_adjust: int
+) -> None:
+    """
+    The warm lead reported to Sendspin covers what the anchor of the kept CLI needs.
+
+    Sendspin schedules the first chunk of the next stream that far ahead. Even after
+    a flush that takes the whole command margin, the anchor lands on that chunk, so
+    none of its audio is cut: not by the audio a realtime stream still has queued,
+    nor by a sync offset.
+    """
+    bridge, role = _make_timed_bridge(sync_adjust=sync_adjust)
+    stream = _make_anchor_stream(warm_lead_ms=warm_lead_ms)
+    stream.running = True
+    stream.connected = True
+    _transport(bridge)._airplay_stream = stream
+    _transport(bridge)._started = True
+    bridge._refresh_bridge_timing()
+    first_chunk_lead_ms = _reported_lead_ms(role) - BRIDGE_REPLACE_MARGIN_MS
+    _prepare_anchor(bridge, stream, first_chunk_lead_ms=first_chunk_lead_ms)
+
+    assert await _anchor(bridge, stream, warm=True) is True
+
+    # the command carries the sync offset of the device, the first chunk does not
+    assert _commanded_instant(stream) == UNIX_NOW_MS + first_chunk_lead_ms - sync_adjust
+
+
+def test_a_set_reports_the_warm_lead_of_the_speaker_that_needs_the_most() -> None:
+    """A set needs the warm lead of its most demanding speaker; its Apple TV joins after them."""
+    bridge, homepods, apple_tv = _make_room_bridge(speakers=2)
+    role = MagicMock()
+    bridge._bridge_role = role
+    for device, warm_lead_ms in ((homepods[0], 0), (homepods[1], 1500), (apple_tv, 5000)):
+        stream = _make_kept_stream()
+        stream.warm_lead_ms = warm_lead_ms
+        transport = bridge._transports[device.protocol_id]
+        transport._airplay_stream = stream
+        transport._started = True
+
+    bridge._refresh_bridge_timing()
+
+    assert _reported_lead_ms(role) == (
+        1500 + AIRPLAY_SPLICE_LEAD_MARGIN_MS + BRIDGE_REPLACE_MARGIN_MS
+    )
 
 
 async def test_a_stream_that_is_anchored_needs_the_warm_lead_only() -> None:
@@ -2793,7 +2868,7 @@ async def test_a_stream_that_is_anchored_needs_the_warm_lead_only() -> None:
 
     assert await _anchor(bridge, stream)
 
-    assert _reported_lead_ms(role) == BRIDGE_WARM_START_LEAD_MS
+    assert _reported_lead_ms(role) == WARM_LEAD_MS
 
 
 @pytest.mark.parametrize("starts_over", ["restart", "release"])
@@ -2805,7 +2880,7 @@ def test_a_transport_that_starts_over_cold_needs_the_cold_lead_again(starts_over
     transport._airplay_stream = stream
     transport._started = True
     bridge._refresh_bridge_timing()
-    assert _reported_lead_ms(role) == BRIDGE_WARM_START_LEAD_MS
+    assert _reported_lead_ms(role) == WARM_LEAD_MS
 
     if starts_over == "restart":
         # the process died: nothing is left to reuse
@@ -2828,7 +2903,7 @@ def test_a_transport_that_starts_over_on_its_kept_cli_keeps_the_warm_lead() -> N
 
     role.set_timing.assert_not_called()
     bridge._refresh_bridge_timing()
-    assert _reported_lead_ms(role) == BRIDGE_WARM_START_LEAD_MS
+    assert _reported_lead_ms(role) == WARM_LEAD_MS
 
 
 def test_bridge_timing_is_a_noop_without_a_bridge_role() -> None:
@@ -2864,7 +2939,7 @@ def test_stream_start_reads_the_lead_before_rewinding_the_stream_state() -> None
 
     assert observed == [(True, kept_stream)]
     role.set_timing.assert_called_once_with(
-        required_lead_time_ms=BRIDGE_WARM_START_LEAD_MS, min_buffer_ms=BRIDGE_MIN_BUFFER_MS
+        required_lead_time_ms=WARM_LEAD_MS, min_buffer_ms=BRIDGE_MIN_BUFFER_MS
     )
 
 
@@ -4421,7 +4496,7 @@ def test_a_raop_member_keeps_its_warm_process_beside_an_ap2_member() -> None:
     raop._refresh_bridge_timing()
 
     raop._bridge_role.set_timing.assert_called_once_with(
-        required_lead_time_ms=BRIDGE_WARM_START_LEAD_MS, min_buffer_ms=BRIDGE_MIN_BUFFER_MS
+        required_lead_time_ms=WARM_LEAD_MS, min_buffer_ms=BRIDGE_MIN_BUFFER_MS
     )
 
 

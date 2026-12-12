@@ -221,6 +221,7 @@ class MusicMeProvider(MusicProvider):
                 item_id=f"{self.instance_id}_home",
                 provider=self.instance_id,
                 icon="mdi-star",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 name="New releases",
@@ -228,6 +229,7 @@ class MusicMeProvider(MusicProvider):
                 item_id=f"{self.instance_id}_news",
                 provider=self.instance_id,
                 icon="mdi-new-box",
+                enabled_by_default=True,
             ),
             RecommendationFolder(
                 name="Top artists",
@@ -235,6 +237,7 @@ class MusicMeProvider(MusicProvider):
                 item_id=f"{self.instance_id}_tops",
                 provider=self.instance_id,
                 icon="mdi-trending-up",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 name="Radios",
@@ -242,6 +245,7 @@ class MusicMeProvider(MusicProvider):
                 item_id=f"{self.instance_id}_radios",
                 provider=self.instance_id,
                 icon="mdi-radio",
+                enabled_by_default=False,
             ),
         ]
 

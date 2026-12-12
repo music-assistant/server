@@ -636,6 +636,7 @@ async def test_recommendation_rows_hold_the_account_recommendations(
     api.responses[PATH_RECS_LIVE] = {"tiles": [{"item": STATION}]}
     rows = await provider.get_recommendations()
     assert [row.item_id for row in rows] == [REC_ARTIST_RADIO, REC_LIVE_RADIO]
+    assert all(row.enabled_by_default for row in rows)
     artists = await provider.get_recommendation_items(REC_ARTIST_RADIO)
     assert [(item.item_id, item.name) for item in artists] == [("artist:83301", "AC/DC Radio")]
     stations = await provider.get_recommendation_items(REC_LIVE_RADIO)

@@ -69,6 +69,8 @@ SUPPORTED_FEATURES = {
     ProviderFeature.SEARCH,
     ProviderFeature.LIBRARY_PODCASTS,
 }
+# the leading rows of the recommended menu are the ones shown by default
+DEFAULT_ENABLED_RECOMMENDATION_ROWS = 2
 
 
 class BBCSoundsProvider(RecommendationPayloadMixin, MusicProvider):
@@ -451,6 +453,7 @@ class BBCSoundsProvider(RecommendationPayloadMixin, MusicProvider):
         for item in await self.client.get_recommendation_folders():
             folder = await self.adaptor.new_object(item, force_type=RecommendationFolder)
             if isinstance(folder, RecommendationFolder):
+                folder.enabled_by_default = len(folders) < DEFAULT_ENABLED_RECOMMENDATION_ROWS
                 folders.append(folder)
         return folders
 

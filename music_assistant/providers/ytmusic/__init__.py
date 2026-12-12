@@ -1070,6 +1070,7 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
                 item_id=f"{self.instance_id}_mixed_for_you",
                 provider=self.instance_id,
                 icon="mdi:shuffle-variant",
+                enabled_by_default=True,
             )
         )
         return rows
@@ -1099,6 +1100,7 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
                     item_id=f"{self.instance_id}_{section['title']}",
                     provider=self.instance_id,
                     icon=determine_recommendation_icon(section["title"]),
+                    enabled_by_default=False,
                 )
                 for recommended_item in section.get("contents", []):
                     if not recommended_item:

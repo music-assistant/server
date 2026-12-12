@@ -7,7 +7,7 @@
   "codeowners": ["@music-assistant"],
   "provides": ["visualizer"],
   "depends_on": "sendspin",
-  "requirements": ["hue-entertainment==0.6.1"],
+  "requirements": ["hue-entertainment==0.6.2"],
   "documentation": "https://music-assistant.io/plugins/hue-entertainment/",
   "multi_instance": true,
   "builtin": false,
