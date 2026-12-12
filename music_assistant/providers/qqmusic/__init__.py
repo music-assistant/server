@@ -622,7 +622,12 @@ class QQMusicProvider(MusicProvider):
                 track = self._parse_track(song.model_dump())
                 track.position = index
                 results.append(track)
-            except InvalidDataError, TypeError, ValueError:
+            except InvalidDataError as err:
+                self.logger.warning(
+                    "Skipping malformed QQ Music playlist track at position %s: %s",
+                    index,
+                    err,
+                )
                 continue
         return results
 
@@ -643,7 +648,7 @@ class QQMusicProvider(MusicProvider):
         for track_id in prov_track_ids:
             try:
                 song_info.append(await self._resolve_song_info(track_id))
-            except (MediaNotFoundError, InvalidDataError, ResourceTemporarilyUnavailable) as err:
+            except (MediaNotFoundError, InvalidDataError) as err:
                 self.logger.warning("Skipping track %s while adding to playlist: %s", track_id, err)
         if not song_info:
             raise InvalidDataError("No valid QQ Music tracks to add")
@@ -787,15 +792,11 @@ class QQMusicProvider(MusicProvider):
             self._last_credential_check_monotonic = now
             if not self._qq_client:
                 raise LoginFailed("QQ Music client is not initialized")
-            if remaining := self._throttler.cooldown_remaining:
-                await asyncio.sleep(remaining)
             async with self._throttler.acquire():
                 credential_expired = await self._qq_client.login.check_expired(self._credential)
             if not credential_expired:
                 return
             try:
-                if remaining := self._throttler.cooldown_remaining:
-                    await asyncio.sleep(remaining)
                 async with self._throttler.acquire():
                     self._credential = await self._qq_client.login.refresh_credential(
                         self._credential
@@ -812,8 +813,6 @@ class QQMusicProvider(MusicProvider):
         """Run qqmusic_api call with the provider-bound Client."""
         try:
             await self._ensure_valid_credential()
-            if remaining := self._throttler.cooldown_remaining:
-                await asyncio.sleep(remaining)
             async with self._throttler.acquire(), self._api_semaphore:
                 return await coro
         except ValidationError as err:

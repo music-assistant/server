@@ -200,18 +200,11 @@ def parse_track(
         album_id = ""
         album_name = ""
     if album_id and album_name:
-        track.album = Album(
+        track.album = ItemMapping(
+            media_type=MediaType.ALBUM,
             item_id=album_id,
             provider=provider_instance_id,
             name=album_name,
-            provider_mappings={
-                ProviderMapping(
-                    item_id=album_id,
-                    provider_domain=provider_domain,
-                    provider_instance=provider_instance_id,
-                    url=f"https://y.qq.com/n/ryqq/albumDetail/{album_id}",
-                )
-            },
         )
 
     raw_singer = track_obj.get("singer")
@@ -222,17 +215,6 @@ def parse_track(
         ):
             track.artists.append(artist_mapping)
     if album_id:
-        if isinstance(track.album, Album):
-            track.album.metadata.images = UniqueList(
-                [
-                    MediaItemImage(
-                        type=ImageType.THUMB,
-                        path=f"https://y.qq.com/music/photo_new/T002R500x500M000{album_id}.jpg",
-                        provider=provider_instance_id,
-                        remotely_accessible=True,
-                    )
-                ]
-            )
         track.metadata.images = UniqueList(
             [
                 MediaItemImage(
@@ -288,7 +270,7 @@ def parse_playlist(
         },
     )
     owner_name = str(
-        playlist_obj.get("creator", {}).get("nick")
+        (playlist_obj.get("creator") or {}).get("nick")
         or playlist_obj.get("creator_nick")
         or playlist_obj.get("nickname")
         or playlist_obj.get("nick")

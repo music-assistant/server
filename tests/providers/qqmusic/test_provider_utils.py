@@ -12,13 +12,14 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from music_assistant_models.enums import MediaType, ProviderFeature
 from music_assistant_models.errors import (
+    InvalidDataError,
     LoginFailed,
     MediaNotFoundError,
     RateLimited,
     ResourceTemporarilyUnavailable,
     UnplayableMediaError,
 )
-from music_assistant_models.media_items import Album
+from music_assistant_models.media_items import ItemMapping
 from qqmusic_api import RatelimitedError
 from qqmusic_api.models.lyric import GetLyricResponse
 from qqmusic_api.models.request import Credential
@@ -236,6 +237,48 @@ async def test_remove_playlist_tracks_reads_target_page_and_reuses_song_info() -
     )
 
 
+@pytest.mark.asyncio
+async def test_add_playlist_tracks_propagates_transient_errors() -> None:
+    """Adding tracks must not report success when QQ temporarily rejects resolution."""
+    provider = QQMusicProvider.__new__(QQMusicProvider)
+    provider._resolve_song_info = AsyncMock(
+        side_effect=ResourceTemporarilyUnavailable("temporary", backoff_time=30)
+    )
+    provider._qq_songlist = SimpleNamespace(add_songs=AsyncMock())
+
+    with pytest.raises(ResourceTemporarilyUnavailable, match="temporary"):
+        await provider.add_playlist_tracks("123", ["track-mid"])
+
+    provider._qq_songlist.add_songs.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_get_playlist_tracks_logs_invalid_track() -> None:
+    """Malformed playlist tracks are logged instead of disappearing silently."""
+    provider = QQMusicProvider.__new__(QQMusicProvider)
+    provider.logger = Mock()
+    provider._qq_songlist = SimpleNamespace(
+        get_detail=AsyncMock(
+            return_value=SimpleNamespace(
+                songs=[SimpleNamespace(model_dump=Mock(return_value={"mid": "bad"}))]
+            )
+        )
+    )
+
+    async def _run_with_session(coro):
+        return await coro
+
+    provider._run_with_session = _run_with_session
+    provider._parse_track = Mock(side_effect=InvalidDataError("bad track"))
+
+    tracks = await QQMusicProvider.get_playlist_tracks.__wrapped__(  # type: ignore[attr-defined]
+        provider, "123", page=0
+    )
+
+    assert tracks == []
+    provider.logger.warning.assert_called_once()
+
+
 def test_get_candidate_file_types_hires_with_fallback_chain() -> None:
     """Hi-Res preference should fall back to FLAC -> MP3 320 -> MP3 128."""
     provider = QQMusicProvider.__new__(QQMusicProvider)
@@ -328,6 +371,17 @@ def test_parse_playlist_detail_fields() -> None:
     assert playlist.metadata.images[0].path.startswith("https://")
 
 
+def test_parse_playlist_allows_missing_creator() -> None:
+    """Playlist parsing tolerates a missing creator object."""
+    provider = QQMusicProvider.__new__(QQMusicProvider)
+    provider.manifest = SimpleNamespace(domain="qqmusic")  # type: ignore[attr-defined]
+    provider.config = SimpleNamespace(instance_id="qqmusic_instance")  # type: ignore[attr-defined]
+    playlist = provider._parse_playlist({"id": 123, "title": "No owner", "creator": None})
+
+    assert playlist.name == "No owner"
+    assert not playlist.owner
+
+
 def test_parse_track_album_mapping_uses_sdk_album_fields() -> None:
     """Track parser maps a canonical SDK album model dump."""
     provider = QQMusicProvider.__new__(QQMusicProvider)
@@ -343,7 +397,7 @@ def test_parse_track_album_mapping_uses_sdk_album_fields() -> None:
         }
     )
     assert track.album is not None
-    assert isinstance(track.album, Album)
+    assert isinstance(track.album, ItemMapping)
     assert track.album.item_id == "001qu4I30eVFYb"
     assert track.album.name == "魔杰座"
 
