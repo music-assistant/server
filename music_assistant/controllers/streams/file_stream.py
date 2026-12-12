@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from music_assistant_models.media_items import AudioFormat
     from music_assistant_models.queue_item import QueueItem
 
+    from music_assistant.controllers.streams.kept_streams import SeekProbe
     from music_assistant.controllers.streams.mixed_track import MixedTrack
 
 # Bytes of the start of a file that are kept in memory. Players ask for the start again
@@ -296,6 +297,7 @@ class FileStream:
         self.readers: dict[str | None, web.Request] = {}
         # the offsets the file has handed to players, in order and apart from each other
         self._sent: list[range] = []
+        self.seek_probe: SeekProbe | None = None
         # where the request that last took the file over starts: the encodes that run read
         # in what was sent there
         self._front: int | None = None
@@ -311,6 +313,41 @@ class FileStream:
     def in_use(self) -> bool:
         """Return whether an encode of the file runs for a player."""
         return bool(self.readers)
+
+    def seek_target(self, position: int) -> int | None:
+        """
+        Return the byte a seek needs a new request for, if it can be distinguished from playback.
+
+        :param position: Seconds from the start of the file.
+        """
+        offset = self.header_size + position * self.byte_rate
+        end = self.audio_end if self.audio_end is not None else self.size
+        # A player may seek within what it has, or keep reading at the current offset.
+        if (
+            not self._sent
+            or offset < len(self._head)
+            or offset >= end
+            or any(sent.start <= offset <= sent.stop + self.byte_rate for sent in self._sent)
+        ):
+            return None
+        return offset
+
+    def seek_probe_for(self, part: range) -> SeekProbe | None:
+        """
+        Match a range to a seek, allowing the player to round the offset to a frame.
+
+        :param part: The part of the file the player requests.
+        """
+        probe = self.seek_probe
+        if (
+            probe is None
+            or not part.start
+            or part.stop <= probe.target
+            or abs(part.start - probe.target) > self.byte_rate
+            or (self._is_mp3 and part.start >= self.size - ID3V1_TAG_SIZE)
+        ):
+            return None
+        return probe
 
     def head(self, part: range) -> bytes:
         """

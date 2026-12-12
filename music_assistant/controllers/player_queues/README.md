@@ -324,6 +324,12 @@ and the queue follows the position the player reports, as after a seek made on t
 whether a paused player stays paused at the new position or plays on depends on the device. Every
 other seek starts a new playback at the position, which also starts a paused queue.
 
+For a playing audiobook, a seek to audio the player needs to fetch also has to produce a
+request for the target segment or byte range. The queue checks that the server sends the
+audio, unless HLS pacing deliberately holds the response. If the request or delivery times out,
+the queue starts the item again at the requested position and uses that path for five minutes
+on the same output protocol. A seek to audio the player may already hold needs no such check.
+
 Data flow: player state → diff against the previous snapshot → updated `PlayerQueue` fields →
 signalled events + cache write.
 

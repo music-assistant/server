@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Coroutine, Iterator
     from typing import Any
 
+    from music_assistant.controllers.streams.kept_streams import SeekProbe
     from music_assistant.controllers.streams.mixed_track import MixedTrack
 
 # The codecs an HLS stream can have.
@@ -320,6 +321,7 @@ class HlsStream:
         self._first_request: float | None = None
         self._sent: dict[int, float] = {}
         self._last_asked = -1
+        self.seek_probe: SeekProbe | None = None
         self._play_start_segment = 0
         self._play_started = 0.0
         self._requests = 0
@@ -353,6 +355,24 @@ class HlsStream:
     async def init_segment(self) -> bytes:
         """Return the init segment of the stream."""
         return (await self._encoded_silence())[0]
+
+    def seek_target(self, position: int) -> int | None:
+        """
+        Return the segment a seek needs a new, non-sequential request for, if any.
+
+        :param position: Seconds from the start of the stream.
+        """
+        index = position // self.segment_seconds
+        if (
+            self._closed
+            or self._first_request is None
+            or index == self._last_asked + 1
+            or index in self._sent
+            or index >= self.segment_count
+            or (self.audio_end is not None and index >= self.audio_end)
+        ):
+            return None
+        return index
 
     def encode_start(self, index: int) -> tuple[int, list[str]]:
         """
@@ -408,7 +428,12 @@ class HlsStream:
             audio_sent = (len(self._sent) + 1) * segment_seconds
             allowed_at = (audio_sent - self._head_start) / ALLOWANCE_RATE
             released_at = self._sent[index] = self._first_request + allowed_at
-        return max(hold, released_at - now)
+        delay = max(hold, released_at - now)
+        if (probe := self.seek_probe) is not None and index == probe.target:
+            # A deliberate hold can outlast the deadline for sending audio.
+            probe.delivery_deferred = delay > 0
+            probe.requested.set()
+        return delay
 
     async def segment(
         self,

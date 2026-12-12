@@ -23,6 +23,7 @@ from music_assistant.controllers.streams.hls_stream import (
     fragment_samples,
     patch_fragment,
 )
+from music_assistant.controllers.streams.kept_streams import SeekProbe
 from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
 from tests.common import virtual_loop_clock
 from tests.controllers.streams.route_rig import (
@@ -723,6 +724,21 @@ def test_the_first_segment_is_answered_at_once() -> None:
     assert _hls(60).hold_seconds(0) == 0
     assert _hls(60, head_start=12).hold_seconds(0) == 0
     assert _hls(600).hold_seconds(42) == 0
+
+
+@pytest.mark.usefixtures("clock")
+def test_a_seek_to_a_held_segment_observes_the_request_without_spending_allowance() -> None:
+    """Watching a seek leaves the hold intact and distinguishes it from a missing request."""
+    hls = _hls(600, head_start=10)
+    assert hls.hold_seconds(0) == 0
+    assert hls.seek_target(40) == 4
+    probe = hls.seek_probe = SeekProbe(4)
+
+    assert hls.hold_seconds(4) == pytest.approx(10 / 1.1)
+    assert probe.requested.is_set()
+    assert probe.delivery_deferred
+    assert not probe.delivered.is_set()
+    assert hls.seek_target(20) == 2
 
 
 def test_new_audio_stays_within_the_allowance_however_a_player_seeks(

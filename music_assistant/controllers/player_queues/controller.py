@@ -155,6 +155,11 @@ _WIRE_SOURCE_MEDIA_TYPES: Final = frozenset(
     }
 )
 
+# Allow the player time to ask for the target, then the server time to encode it.
+_SEEK_REQUEST_TIMEOUT: Final = 1.2
+_SEEK_DELIVERY_TIMEOUT: Final = 5.0
+_SEEK_RETRY_DELAY: Final = 300.0
+
 # how many times play_index will try to load an item before giving up
 _MAX_LOAD_ATTEMPTS: Final = 5
 
@@ -1388,8 +1393,15 @@ class PlayerQueuesController(
         queue.elapsed_time_last_updated = time.time()
         self.signal_update(queue_id)
         if (protocol := self._get_file_seek_protocol(queue_player, queue, position)) is not None:
-            await self._seek_in_file(queue, protocol, position)
-            return
+            if (
+                queue.current_item.media_type != MediaType.AUDIOBOOK
+                or queue.state != PlaybackState.PLAYING
+                or protocol.playback_state != PlaybackState.PLAYING
+            ):
+                await self._seek_in_file(queue, protocol, position)
+                return
+            if await self._seek_in_audiobook(queue_player, queue, protocol, position):
+                return
         await self._play_index(queue_id, queue.current_index, position, fade_in=False)
 
     @api_command(
@@ -2981,6 +2993,64 @@ class PlayerQueuesController(
         ):
             return None
         return protocol
+
+    async def _seek_in_audiobook(
+        self, player: Player, queue: PlayerQueue, protocol: PlayerProtocol, position: int
+    ) -> bool:
+        """
+        Return whether a seek in a playing audiobook can go without a new playback.
+
+        Some players report the new position but never fetch the audio there. A seek
+        within what the player may have buffered needs no new request.
+
+        :param player: The player of the queue.
+        :param queue: The queue that plays the audiobook.
+        :param protocol: The protocol that renders the audiobook.
+        :param position: The position in the audiobook, in seconds.
+        """
+        data = self._queue_data[queue.queue_id]
+        item = queue.current_item
+        session_id = data.session_id
+        assert item is not None
+        if session_id is None:
+            return False
+        if (
+            (retry := data.seek_retry)
+            and retry[0] == protocol.protocol_id
+            and time.monotonic() < retry[1]
+        ):
+            return False
+
+        try:
+            with self.mass.streams.watch_seek(
+                protocol.protocol_id, session_id, item, position
+            ) as probe:
+                await self._seek_in_file(queue, protocol, position)
+                if probe is not None:
+                    async with asyncio.timeout(_SEEK_REQUEST_TIMEOUT):
+                        await probe.requested.wait()
+                    if not probe.delivery_deferred:
+                        async with asyncio.timeout(_SEEK_DELIVERY_TIMEOUT):
+                            await probe.delivered.wait()
+                return True
+        except TimeoutError, PlayerCommandFailed, PlayerUnavailableError:
+            pass
+
+        # A stop, pause or change of source while waiting must not restart the old item.
+        if (
+            self._queue_data.get(queue.queue_id) is not data
+            or data.session_id != session_id
+            or queue.current_item is not item
+            or queue.state != PlaybackState.PLAYING
+            or protocol.playback_state != PlaybackState.PLAYING
+            or self._get_file_seek_protocol(player, queue, position) is not protocol
+        ):
+            return True
+        data.seek_retry = (protocol.protocol_id, time.monotonic() + _SEEK_RETRY_DELAY)
+        self.logger.debug(
+            "No audio after seeking on %s, reloading at %ss", queue.display_name, position
+        )
+        return False
 
     async def _seek_in_file(
         self, queue: PlayerQueue, protocol: PlayerProtocol, position: int

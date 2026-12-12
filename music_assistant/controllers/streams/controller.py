@@ -12,7 +12,7 @@ import logging
 import os
 import re
 from collections.abc import AsyncGenerator
-from contextlib import aclosing, suppress
+from contextlib import aclosing, contextmanager, suppress
 from dataclasses import dataclass
 from functools import partial, wraps
 from ipaddress import ip_address
@@ -130,6 +130,7 @@ from music_assistant.controllers.streams.hls_stream import (
 from music_assistant.controllers.streams.kept_streams import (
     KeptStreamKey,
     KeptStreams,
+    SeekProbe,
 )
 from music_assistant.controllers.streams.live_announcements import (
     LIVE_ANNOUNCEMENT_STREAM_PATH,
@@ -997,6 +998,36 @@ class StreamsController(CoreController):
         :param queue_item_id: The queue item.
         """
         return self._item_delivery.sent_in_parts(queue_id, queue_item_id)
+
+    @contextmanager
+    def watch_seek(
+        self, player_id: str, session_id: str, item: QueueItem, position: int
+    ) -> Iterator[SeekProbe | None]:
+        """
+        Watch requests for a seek target only when the player needs to fetch new audio.
+
+        :param player_id: The protocol fetching the stream.
+        :param session_id: The current playback session.
+        :param item: The item the player is fetching.
+        :param position: The position in the item, in seconds.
+        """
+        assert item.streamdetails is not None
+        start = int(item.streamdetails.seek_position)
+        key = KeptStreamKey(session_id, item.queue_id, item.queue_item_id, start)
+        delivery = self._item_delivery.delivery_choice(item.queue_id, item.queue_item_id)
+        stream = (
+            self._hls_streams.get(player_id, key)
+            if delivery == Delivery.HLS
+            else self._file_streams.get(player_id, key)
+        )
+        if stream is None or (target := stream.seek_target(position - start)) is None:
+            yield None
+            return
+        stream.seek_probe = SeekProbe(target)
+        try:
+            yield stream.seek_probe
+        finally:
+            stream.seek_probe = None
 
     def release_queue_streams(self, queue_id: str, current_session_id: str | None) -> None:
         """
@@ -2168,9 +2199,12 @@ class StreamsController(CoreController):
         else:
             raise web.HTTPRequestRangeNotSatisfiable(headers={"Content-Range": f"bytes */{size}"})
         resp.content_length = len(part)
+        probe = file.seek_probe_for(part)
         await resp.prepare(request)
         if request.method != "GET":
             return resp
+        if probe is not None:
+            probe.requested.set()
         if (
             requested_again
             and queue.current_item is not None
@@ -2186,7 +2220,10 @@ class StreamsController(CoreController):
             overlay_enabled=False,
             session_id=session_id,
         )
-        if await self._send_file_part(request, resp, file, part, queue_item, player) < part.stop:
+        if (
+            await self._send_file_part(request, resp, file, part, queue_item, player, probe)
+            < part.stop
+        ):
             # the body stops short of the announced content length, and aiohttp relays
             # the 'Connection: close' we advertise without applying it - so the player
             # waits out a stream that already ended
@@ -2201,6 +2238,7 @@ class StreamsController(CoreController):
         part: range,
         queue_item: QueueItem,
         player: PlayerProtocol,
+        probe: SeekProbe | None,
     ) -> int:
         """
         Send a part of a file to a player: its start from memory, the rest from an encode.
@@ -2211,12 +2249,12 @@ class StreamsController(CoreController):
         :param part: The bytes of the file the player asks for.
         :param queue_item: The queue item the file carries.
         :param player: The player that fetches the file.
+        :param probe: The seek that asked for this part, if any.
         :return: The offset in the file up to where the part was sent.
         """
         assert queue_item.streamdetails is not None
         session_id = request.match_info["session_id"]
         queue_data = self.mass.player_queues.queue_data(queue_item.queue_id)
-        address = request.remote
         offset = part.start
         if memory := file.head(part):
             try:
@@ -2230,8 +2268,8 @@ class StreamsController(CoreController):
                 # a player asks for the start of a file again before it resumes or seeks,
                 # and leaves that request for the part it really wants. An encode is only
                 # worth starting for a player that stays and reads on
-                running = file.readers.get(address)
-                if await player_hangs_up(request) or file.readers.get(address) not in (
+                running = file.readers.get(request.remote)
+                if await player_hangs_up(request) or file.readers.get(request.remote) not in (
                     running,
                     None,
                 ):
@@ -2270,7 +2308,7 @@ class StreamsController(CoreController):
                         break
                     # more audio than the file declared is cut off
                     data = chunk[: part.stop - offset]
-                    if file.readers.get(address) is request and is_connected(request):
+                    if file.readers.get(request.remote) is request and is_connected(request):
                         # audio handed to a connection that is still open may reach the
                         # player, also when the write fails
                         file.mark_sent(range(offset, offset + len(data)))
@@ -2281,6 +2319,13 @@ class StreamsController(CoreController):
                         break
                     file.keep(offset, data)
                     offset += len(data)
+                    if (
+                        probe is not None
+                        and offset > probe.target
+                        and (file.audio_end is None or probe.target < file.audio_end)
+                    ):
+                        probe.delivered.set()
+                        probe = None
                     if not loaded:
                         loaded = True
                         # inform the queue that the track is now loaded in the buffer
@@ -2553,10 +2598,19 @@ class StreamsController(CoreController):
             await resp.prepare(request)
             return resp
         else:
-            segment = await self._hls_segment(
-                request, hls, queue, queue_item, player, int(part.removesuffix(SEGMENT_SUFFIX))
+            index = int(part.removesuffix(SEGMENT_SUFFIX))
+            probe = hls.seek_probe
+            body = await self._hls_segment(request, hls, queue, queue_item, player, index)
+            if probe is not None and (
+                index != probe.target or (hls.audio_end is not None and index >= hls.audio_end)
+            ):
+                probe = None
+            return await self._send_segment(
+                request,
+                headers,
+                body,
+                seek_probe=probe,
             )
-            return await self._send_segment(request, headers, segment)
         return web.Response(body=body, headers=headers)
 
     async def _hls_segment(
@@ -2610,7 +2664,12 @@ class StreamsController(CoreController):
         return segment
 
     async def _send_segment(
-        self, request: web.Request, headers: dict[str, str], segment: bytes
+        self,
+        request: web.Request,
+        headers: dict[str, str],
+        segment: bytes,
+        *,
+        seek_probe: SeekProbe | None = None,
     ) -> web.Response:
         """
         Send a segment of an HLS stream to the player that asked for it.
@@ -2618,6 +2677,7 @@ class StreamsController(CoreController):
         :param request: The request of the player.
         :param headers: The headers of the answer.
         :param segment: The segment.
+        :param seek_probe: Confirm a seek after its segment has been sent.
         """
         resp = web.Response(body=segment, headers=headers)
         loop = asyncio.get_running_loop()
@@ -2633,6 +2693,9 @@ class StreamsController(CoreController):
                 loop.time() - started,
                 err or type(err).__name__,
             )
+        else:
+            if seek_probe is not None:
+                seek_probe.delivered.set()
         return resp
 
     async def _encode_hls(
