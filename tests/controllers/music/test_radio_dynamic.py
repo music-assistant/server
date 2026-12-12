@@ -390,6 +390,29 @@ class TestVersionsDynamicGuard:
         assert await radio_ctrl.versions(DYNAMIC_STATION_ID, FAKE_INSTANCE) == []
 
 
+class TestVersionsOfLiveStation:
+    """Tests for RadioController.versions of a live station."""
+
+    async def test_failing_provider_is_left_out(
+        self,
+        radio_ctrl: RadioController,
+        directory_provider: FakeRadioDirectoryProvider,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A provider whose search fails is left out, while the other providers still list theirs."""
+        monkeypatch.setattr(
+            directory_provider,
+            "search",
+            AsyncMock(side_effect=ValueError("unexpected search response")),
+        )
+
+        versions = await radio_ctrl.versions(STATIC_STATION_ID, FAKE_INSTANCE)
+
+        assert [(version.provider, version.item_id) for version in versions] == [
+            (FAKE_INSTANCE, "same-name-elsewhere")
+        ]
+
+
 class TestMatchProvidersDynamicGuard:
     """Tests for the dynamic-station guard on RadioController.match_providers."""
 
