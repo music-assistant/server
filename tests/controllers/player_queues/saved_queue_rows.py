@@ -12,8 +12,8 @@ from __future__ import annotations
 from typing import Any
 
 # 2.11 betas and release candidates: the state envelope of `PlayerQueueData.to_cache` and the
-# items of `items_to_cache`. The code writes these items now; the state is from before it saved the
-# play-next picks and the Smart Fades batch end.
+# items of `items_to_cache`, from before the code saved the play-next picks, the Smart Fades batch
+# end and the Autoplay mark of an item.
 STATE_2_11: dict[str, Any] = {
     "cache_format_version": 1,
     "queue": {
@@ -438,13 +438,17 @@ ITEMS_2_11: list[dict[str, Any]] = [
     },
 ]
 
-# The state envelope as the code writes it now, with the items of `ITEMS_2_11`. A change of what is
-# saved changes this row or the items row.
+# The state envelope and the items as the code writes them now. A change of what is saved changes
+# one of these rows.
 STATE_CURRENT: dict[str, Any] = {
     **STATE_2_11,
     "fade_ordered_until": "item_2",
     "play_next_item_ids": ["item_1", "item_2"],
 }
+ITEMS_CURRENT: list[dict[str, Any]] = [
+    {**ITEMS_2_11[0], "added_by_autoplay": False},
+    {**ITEMS_2_11[1], "added_by_autoplay": True},
+]
 
 # 2.10.2 to 2.10.15 (models 1.1.205): the same envelope, with items that carry no user or origin.
 STATE_2_10: dict[str, Any] = {

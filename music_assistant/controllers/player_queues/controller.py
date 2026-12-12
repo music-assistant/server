@@ -89,6 +89,7 @@ from music_assistant.controllers.player_queues.constants import (
 )
 from music_assistant.controllers.player_queues.helpers import (
     committed_index,
+    first_autoplay_index,
     get_current_playback_speed,
     get_playback_speed,
     handle_play_action,
@@ -597,7 +598,8 @@ class PlayerQueuesController(
         """
         Configure Autoplay setting on the queue.
 
-        Autoplay can not be enabled while repeat is on.
+        Autoplay can not be enabled while repeat is on. Disabling it removes the tracks it added
+        that are still to play.
 
         :param queue_id: queue_id of the queue to configure.
         :param autoplay_enabled: Enable or disable autoplay.
@@ -614,6 +616,8 @@ class PlayerQueuesController(
             )
         queue_data.autoplay_override = autoplay_enabled
         self._resolve_default_toggles(queue_data)
+        if not autoplay_enabled:
+            self._remove_upcoming_autoplay_items(queue_id)
         self._schedule_autoplay_fill(queue_id)
         self.signal_update(queue_id=queue_id)
 
@@ -667,6 +671,9 @@ class PlayerQueuesController(
             self.mass.cancel_timer(f"fill_autoplay_tracks_{queue_id}")
         elif not autoplay_was_enabled:
             self._schedule_autoplay_fill(queue_id)
+        if repeat_mode != RepeatMode.OFF:
+            # repeat plays what the user picked, so what Autoplay added must not loop along
+            self._remove_upcoming_autoplay_items(queue_id)
         self.signal_update(queue_id)
         self.update_next_item_on_player(queue_id)
         self.release_unneeded_audio(queue_id)
@@ -989,8 +996,10 @@ class PlayerQueuesController(
         new_index = lowest_index if pos_shift == 0 else item_index + pos_shift
         if new_index < lowest_index or new_index > len(queue_items):
             return
-        # move the item in the list
-        queue_items.insert(new_index, queue_items.pop(item_index))
+        # move the item in the list; the user picked its place, so it is no longer Autoplay's
+        moved_item = queue_items.pop(item_index)
+        moved_item.added_by_autoplay = False
+        queue_items.insert(new_index, moved_item)
         self.update_items(queue_id, queue_items)
 
     @api_command(
@@ -1000,7 +1009,7 @@ class PlayerQueuesController(
     )
     def move_item_end(self, queue_id: str, queue_item_id: str) -> None:
         """
-        Move queue item to the end of the queue.
+        Move queue item to the end of the queue, in front of the tracks Autoplay added.
 
         An item that was already played, is playing or is lined up next can not be moved.
 
@@ -1016,15 +1025,15 @@ class PlayerQueuesController(
         if boundary_index is not None and item_index <= boundary_index:
             raise self._locked_item_error(queue_id)
 
-        queue_items = self._queue_data[queue_id].items
-        if item_index == (len(queue_items) - 1):
+        queue_items = self._queue_data[queue_id].items.copy()
+        moved_item = queue_items.pop(item_index)
+        lowest_index = boundary_index + 1 if boundary_index is not None else 0
+        new_index = first_autoplay_index(queue_items, lowest_index)
+        if new_index == item_index and not moved_item.added_by_autoplay:
             return
-        queue_items = queue_items.copy()
-
-        new_index = len(self._queue_data[queue_id].items) - 1
-
-        # move the item in the list
-        queue_items.insert(new_index, queue_items.pop(item_index))
+        # move the item in the list; the user picked its place, so it is no longer Autoplay's
+        moved_item.added_by_autoplay = False
+        queue_items.insert(new_index, moved_item)
         self.update_items(queue_id, queue_items)
 
     @api_command(
@@ -2042,16 +2051,23 @@ class PlayerQueuesController(
         :param queue_id: The queue to load the items into.
         :param queue_items: The items to load.
         :param insert_at_index: The index to insert the items at.
-        :param keep_remaining: Keep the queue's items from the insert index onwards, in their
-            order, behind the new items.
+        :param keep_remaining: Keep the queue's items from the insert index onwards that are not
+            among the given items, in their order, behind the new items.
         :param keep_played: Keep the queue's items before the insert index.
         :param shuffle: Shuffle the new items; the kept items are not reordered.
         :param pin_first: Keep the first new item at the insert index instead of letting the
             shuffle move it; only meaningful together with shuffle.
         """
         prev_items = self._queue_data[queue_id].items[:insert_at_index] if keep_played else []
+        loaded_ids = {item.queue_item_id for item in queue_items}
         remaining_items = (
-            self._queue_data[queue_id].items[insert_at_index:] if keep_remaining else []
+            [
+                item
+                for item in self._queue_data[queue_id].items[insert_at_index:]
+                if item.queue_item_id not in loaded_ids
+            ]
+            if keep_remaining
+            else []
         )
 
         if self._queue_data[queue_id].queue.shuffle_enabled:
@@ -3120,11 +3136,14 @@ class PlayerQueuesController(
                 item.sort_index = index
             # the reshuffle scatters what was picked to play next, so it no longer plays next
             self._queue_data[queue_id].play_next_item_ids.clear()
+            # only the user's own items are shuffled: Autoplay's stay behind them, in the order
+            # Autoplay picked them in
+            next_items = [item for item in next_items if not item.added_by_autoplay]
         await self.load(
             queue_id=queue_id,
             queue_items=next_items,
             insert_at_index=next_index,
-            keep_remaining=False,
+            keep_remaining=shuffle_enabled,
             shuffle=shuffle_enabled,
         )
 
@@ -3137,6 +3156,23 @@ class PlayerQueuesController(
             self.mass.call_later(
                 REFILL_DELAY, self._fill_autoplay_tracks, queue_id, task_id=task_id
             )
+
+    def _remove_upcoming_autoplay_items(self, queue_id: str) -> None:
+        """Remove the items Autoplay added that are still to play and that a user may delete."""
+        queue_data = self._queue_data[queue_id]
+        # what the player holds stays, as for a user delete; a queue that played to its end
+        # holds nothing, but what it played stays too
+        last_kept_index = self._locked_index(queue_id)
+        if last_kept_index is None:
+            last_kept_index = queue_data.queue.current_index
+        first_upcoming = 0 if last_kept_index is None else last_kept_index + 1
+        kept_items = [
+            item
+            for index, item in enumerate(queue_data.items)
+            if index < first_upcoming or not item.added_by_autoplay
+        ]
+        if len(kept_items) != len(queue_data.items):
+            self.update_items(queue_id, kept_items)
 
     def _resolve_default_toggles(self, queue_data: PlayerQueueData) -> None:
         """Set the queue's effective autoplay/crossfade from their override or the global default."""
