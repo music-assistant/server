@@ -2445,8 +2445,11 @@ class ArtistsController(MediaControllerBase[Artist]):
                 f"{DB_TABLE_PROVIDER_MAPPINGS}.provider_instance IN :album_artist_providers"
             )
             query_params["album_artist_providers"] = provider_instances
+        # without (up to date) table statistics sqlite checks every album against each
+        # artist, so the index on the artist id is forced
         return (
             f"EXISTS(SELECT 1 FROM {DB_TABLE_ALBUM_ARTISTS} "
+            f"INDEXED BY {DB_TABLE_ALBUM_ARTISTS}_artist_id_idx "
             f"JOIN {DB_TABLE_PROVIDER_MAPPINGS} ON {' AND '.join(mapping_conditions)} "
             f"WHERE {DB_TABLE_ALBUM_ARTISTS}.artist_id = {DB_TABLE_ARTISTS}.item_id)"
         )
