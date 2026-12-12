@@ -3,13 +3,14 @@ Hue Lights Sync provider for Music Assistant.
 
 Discovers entertainment areas on a paired Hue bridge and creates
 virtual Sendspin players for each, or creates one player for a set of
-Hue lamps on ZHA. When music plays to a virtual player, its lights
-react to the music.
+Hue lamps on ZHA or Zigbee2MQTT. When music plays to a virtual player,
+its lights react to the music.
 """
 
 from __future__ import annotations
 
 import logging
+from functools import partial
 from typing import TYPE_CHECKING
 
 from hue_entertainment import HueEntertainmentAPI
@@ -21,7 +22,7 @@ from music_assistant.models.plugin import PluginProvider
 
 from .bridge import HueEntertainmentBridgeManager
 from .constants import (
-    BACKEND_ZHA,
+    BACKEND_ZIGBEE2MQTT,
     COLOR_MODES,
     CONF_BACKEND,
     CONF_BRIDGE_HOST,
@@ -30,14 +31,17 @@ from .constants import (
     CONF_COLOR_MODE,
     CONF_HUE_LATENCY_MS,
     CONF_USERNAME,
+    CONF_Z2M_URL,
     CONF_ZIGBEE_LIGHTS,
     CONF_ZIGBEE_NAME,
     DEFAULT_BRIGHTNESS,
     DEFAULT_COLOR_MODE,
     DEFAULT_HUE_LATENCY_MS,
+    ZIGBEE_BACKENDS,
 )
 from .settings import get_brightness, get_color_mode, get_hue_latency_ms
 from .targets import HueAreaTarget, ZigbeeTarget
+from .zigbee2mqtt import stream_info as z2m_stream_info
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ProviderConfig
@@ -103,15 +107,16 @@ class HueEntertainmentProvider(PluginProvider):
         return self._hue_api
 
     async def loaded_in_mass(self) -> None:
-        """Set up the light players: per entertainment area of the bridge, or the ZHA lamps."""
+        """Set up the light players: per entertainment area of the bridge, or the Zigbee lamps."""
         # Migrate orphaned color_mode values from older versions to the default
         # so the settings dropdown shows a valid option.
         stored_mode = self.config.get_value(CONF_COLOR_MODE)
         if stored_mode is not None and str(stored_mode) not in COLOR_MODES:
             self._update_config_value(CONF_COLOR_MODE, DEFAULT_COLOR_MODE)
 
-        if self.get_setup_value(CONF_BACKEND) == BACKEND_ZHA:
-            await self._setup_zigbee()
+        backend = self.get_setup_value(CONF_BACKEND)
+        if backend in ZIGBEE_BACKENDS:
+            await self._setup_zigbee(str(backend))
             return
 
         host = self.get_setup_value(CONF_BRIDGE_HOST)
@@ -244,18 +249,29 @@ class HueEntertainmentProvider(PluginProvider):
 
         await super().update_config(config, changed_keys)
 
-    async def _setup_zigbee(self) -> None:
-        """Set up the player for the ZHA lamps; Home Assistant is only needed once it streams."""
+    async def _setup_zigbee(self, backend: str) -> None:
+        """
+        Set up the player for the Zigbee lamps; their network is only needed once it streams.
+
+        :param backend: The Zigbee backend the lamps were chosen on (ZHA or Zigbee2MQTT).
+        """
         stored = self.get_setup_value(CONF_ZIGBEE_LIGHTS) or []
         lights: list[tuple[str, int]] = []
         for value in stored if isinstance(stored, list) else []:
             ieee, _, zones = str(value).rpartition("/")
             lights.append((ieee, int(zones)))
-        if not lights:
-            self.logger.warning("No ZHA lamps configured, provider inactive")
+        if backend == BACKEND_ZIGBEE2MQTT:
+            url = str(self.get_setup_value(CONF_Z2M_URL) or "")
+            network = "Zigbee2MQTT"
+            lookup = partial(z2m_stream_info, url=url) if url else None
+        else:
+            network, lookup = "ZHA", None
+        if not lights or (backend == BACKEND_ZIGBEE2MQTT and lookup is None):
+            self.logger.warning("No %s lamps configured, provider inactive", network)
             self.available = False
             return
         name = str(self.get_setup_value(CONF_ZIGBEE_NAME) or self.name)
         self._bridge_manager = HueEntertainmentBridgeManager(self)
-        await self._bridge_manager.setup_bridges([ZigbeeTarget(self, lights, name)])
+        target = ZigbeeTarget(self, lights, name, network=network, lookup=lookup)
+        await self._bridge_manager.setup_bridges([target])
         self.available = True
