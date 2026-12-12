@@ -351,6 +351,7 @@ A stream can carry the title of what it plays as ICY metadata, framed into its a
 
 - The flow stream carries them as the ICY metadata setting of the protocol says: disabled (the default), basic, or full, with the image of the item.
 - The stream of a radio station carries them for a player that shows them (`PlayerProtocol.shows_stream_titles`), whatever that setting says.
+- So does the stream of a live source, with the title its plugin reports for what it plays now (`AudioSourceSession.stream_metadata`), or the name of the source until it reports one.
 - Any other stream carries none, and neither does a live HLS stream (see [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls)).
 
 ### The Length of a Stream
@@ -381,7 +382,7 @@ The traits are properties of a player's protocol (`PlayerProtocol`, `Delivery` a
 | `requires_complete_files` | A file that keeps its declared size when its audio ends short | Cast devices, and Bluesound players and Samsung WAM speakers, which drop the audio they hold when a body ends short |
 | `can_seek_in_file` | A seek by Music Assistant in a file or an HLS stream goes to the player's own seek | WiiM devices; Sonos S2 speakers, DLNA renderers, Bluesound players and Google Cast devices that are not a group, while the device reports it can seek |
 | `on_file_requested_again` | Its state read back from the device after it resumed or seeked by itself in a file | DLNA renderers, WiiM devices, Sonos S1 speakers, Raumfeld rooms and Bluesound players |
-| `shows_stream_titles` | The titles of a radio station inside its stream (see [Titles in the Stream](#titles-in-the-stream)) | Sonos S2 speakers |
+| `shows_stream_titles` | The titles of a radio station or a live source inside its stream (see [Titles in the Stream](#titles-in-the-stream)) | Sonos S1 and S2 speakers |
 
 #### The Length of a Source
 
