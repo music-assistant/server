@@ -3,11 +3,12 @@ Tests for where the items Autoplay adds sit in a queue.
 
 Autoplay marks what it appends, and what the user picks plays before it: an add goes in front of
 the first Autoplay item still to play, also on a shuffled queue, and a play next stays in front of
-them. Repeat removes the Autoplay items still to play, a move makes an Autoplay item the user's,
-and shuffle keeps the Autoplay items behind the user's own. The mark survives a saved queue, a
-snapshot and a transfer. The queue tests drive the real ``play_media``, ``load``, ``set_shuffle``,
-``set_repeat`` and the move commands against a bare controller: resolution and playback are
-stubbed and the shuffle is a fixed reordering.
+them. Repeat and switching Autoplay off remove the Autoplay items still to play, a move makes an
+Autoplay item the user's, a move to the end stops in front of Autoplay's items, and shuffle keeps
+the Autoplay items behind the user's own. The mark survives a saved queue, a snapshot and a
+transfer. The queue tests drive the real ``play_media``, ``load``, ``set_shuffle``,
+``set_repeat``, ``set_autoplay`` and the move commands against a bare controller: resolution and
+playback are stubbed and the shuffle is a fixed reordering.
 """
 
 from __future__ import annotations
@@ -300,15 +301,45 @@ async def test_a_moved_autoplay_item_becomes_the_users(ctrl: Any) -> None:
     assert _autoplay_ids(ctrl) == ["X"]
 
 
-async def test_moving_an_autoplay_item_to_the_end_makes_it_the_users(ctrl: Any) -> None:
-    """A move to the end makes an Autoplay item the user's as well."""
-    await _play_media(ctrl, ["A"], QueueOption.REPLACE)
+async def test_a_move_to_the_end_goes_in_front_of_the_autoplay_items(ctrl: Any) -> None:
+    """A move to the end puts the item behind the user's own items, in front of Autoplay's."""
+    await _play_media(ctrl, ["A", "B", "C"], QueueOption.REPLACE)
     await _autoplay(ctrl, ["X", "Y"])
 
-    ctrl.move_item_end("q1", _queue_item_id(ctrl, "X"))
+    ctrl.move_item_end("q1", _queue_item_id(ctrl, "B"))
 
-    assert _order(ctrl) == ["A", "Y", "X"]
-    assert _autoplay_ids(ctrl) == ["Y"]
+    assert _order(ctrl) == ["A", "C", "B", "X", "Y"]
+    assert _autoplay_ids(ctrl) == ["X", "Y"]
+
+
+async def test_moving_an_autoplay_item_to_the_end_makes_it_the_users(ctrl: Any) -> None:
+    """A move to the end makes an Autoplay item the user's, in front of the other Autoplay items."""
+    await _play_media(ctrl, ["A"], QueueOption.REPLACE)
+    await _autoplay(ctrl, ["X", "Y", "Z"])
+
+    ctrl.move_item_end("q1", _queue_item_id(ctrl, "Z"))
+
+    assert _order(ctrl) == ["A", "Z", "X", "Y"]
+    assert _autoplay_ids(ctrl) == ["X", "Y"]
+
+
+async def test_autoplay_off_removes_the_autoplay_items_still_to_play(ctrl: Any) -> None:
+    """Switching Autoplay off removes its items still to play; what the player holds stays."""
+    await _play_media(ctrl, ["A"], QueueOption.REPLACE)
+    await _autoplay(ctrl, ["X"])
+    queue = ctrl._queue_data["q1"].queue
+    # the user adds B while Autoplay's X plays
+    queue.current_index = 1
+    await _play_media(ctrl, ["B"], QueueOption.ADD)
+    await _autoplay(ctrl, ["Y", "Z"])
+    # the user's B plays with Autoplay's Y handed to the player
+    queue.state = PlaybackState.PLAYING
+    queue.current_index = 2
+    queue.index_in_buffer = 3
+
+    ctrl.set_autoplay("q1", False)
+
+    assert _order(ctrl) == ["A", "X", "B", "Y"]
 
 
 async def test_shuffle_keeps_the_autoplay_items_behind_in_their_order(ctrl: Any) -> None:

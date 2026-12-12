@@ -508,8 +508,10 @@ the user chose. What the user picks plays before Autoplay's picks: an *add* goes
 first Autoplay item still to play (on a shuffled queue it mixes only among the user's own
 upcoming items) and a *play next* lands right behind what the player holds, while a refill
 appends at the end. An Autoplay item the player already holds stays where it is. Moving an item
-makes it the user's: the move drops its mark. Switching shuffle on keeps the Autoplay items behind
-the user's own (see [Invariants](#invariants)).
+makes it the user's: the move drops its mark, and a move to the end puts it behind the user's own
+items, in front of Autoplay's. Switching Autoplay off removes its items still to play, the way
+turning repeat on does. Switching shuffle on keeps the Autoplay items behind the user's own (see
+[Invariants](#invariants)).
 
 A queue that still goes idle at its last item is refilled once from its most recently added
 dynamic source (or one it was enqueued from), outside the pool: one fetch of that source, without

@@ -25,6 +25,7 @@ from tests.controllers.player_queues.saved_queue_rows import (
     ITEMS_2_9,
     ITEMS_2_10,
     ITEMS_2_11,
+    ITEMS_CURRENT,
     STATE_2_9,
     STATE_2_10,
     STATE_2_10_1,
@@ -39,7 +40,7 @@ TRACK_URI = "library://track/t1"
 
 def test_the_saved_state_restores_every_field() -> None:
     """Each field of the saved state comes back as it was saved."""
-    restored = _restore(STATE_CURRENT, ITEMS_2_11)
+    restored = _restore(STATE_CURRENT, ITEMS_CURRENT)
 
     queue = restored.queue
     assert (queue.queue_id, queue.display_name) == ("p1", "Player A")
@@ -106,10 +107,11 @@ def test_the_saved_items_restore_every_field() -> None:
 
 def test_a_restored_queue_is_saved_in_the_same_layout() -> None:
     """Saving a restored queue writes the rows it was restored from."""
-    restored = _restore(STATE_CURRENT, ITEMS_2_11)
+    restored = _restore(STATE_CURRENT, ITEMS_CURRENT)
 
+    assert [item.added_by_autoplay for item in restored.items] == [False, True]
     _assert_same_layout(restored.to_cache(), STATE_CURRENT, "state")
-    _assert_same_layout(restored.items_to_cache(), ITEMS_2_11, "items")
+    _assert_same_layout(restored.items_to_cache(), ITEMS_CURRENT, "items")
 
 
 def test_the_play_next_picks_and_the_fade_order_come_back_after_a_save() -> None:
@@ -136,17 +138,23 @@ def test_a_queue_saved_by_the_2_11_betas_is_restored() -> None:
     """
     A queue saved by the 2.11 betas and release candidates restores as it was saved.
 
-    They saved no play next picks and no end of the Smart Fades ordering, so it has neither.
+    They saved no play next picks, no end of the Smart Fades ordering and no Autoplay mark, so it
+    has neither and its items count as the user's.
     """
     restored = _restore(STATE_2_11, ITEMS_2_11)
 
     assert (restored.play_next_item_ids, restored.fade_ordered_until) == (set(), None)
+    assert [item.added_by_autoplay for item in restored.items] == [False, False]
     _assert_same_layout(
         restored.to_cache(),
         {**STATE_2_11, "fade_ordered_until": None, "play_next_item_ids": []},
         "state",
     )
-    _assert_same_layout(restored.items_to_cache(), ITEMS_2_11, "items")
+    _assert_same_layout(
+        restored.items_to_cache(),
+        [{**item, "added_by_autoplay": False} for item in ITEMS_2_11],
+        "items",
+    )
 
 
 @pytest.mark.parametrize(

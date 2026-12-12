@@ -89,6 +89,7 @@ from music_assistant.controllers.player_queues.constants import (
 )
 from music_assistant.controllers.player_queues.helpers import (
     committed_index,
+    first_autoplay_index,
     get_current_playback_speed,
     get_playback_speed,
     handle_play_action,
@@ -597,7 +598,8 @@ class PlayerQueuesController(
         """
         Configure Autoplay setting on the queue.
 
-        Autoplay can not be enabled while repeat is on.
+        Autoplay can not be enabled while repeat is on. Disabling it removes the tracks it added
+        that are still to play.
 
         :param queue_id: queue_id of the queue to configure.
         :param autoplay_enabled: Enable or disable autoplay.
@@ -614,6 +616,8 @@ class PlayerQueuesController(
             )
         queue_data.autoplay_override = autoplay_enabled
         self._resolve_default_toggles(queue_data)
+        if not autoplay_enabled:
+            self._remove_upcoming_autoplay_items(queue_id)
         self._schedule_autoplay_fill(queue_id)
         self.signal_update(queue_id=queue_id)
 
@@ -1005,7 +1009,7 @@ class PlayerQueuesController(
     )
     def move_item_end(self, queue_id: str, queue_item_id: str) -> None:
         """
-        Move queue item to the end of the queue.
+        Move queue item to the end of the queue, in front of the tracks Autoplay added.
 
         An item that was already played, is playing or is lined up next can not be moved.
 
@@ -1021,15 +1025,13 @@ class PlayerQueuesController(
         if boundary_index is not None and item_index <= boundary_index:
             raise self._locked_item_error(queue_id)
 
-        queue_items = self._queue_data[queue_id].items
-        if item_index == (len(queue_items) - 1):
-            return
-        queue_items = queue_items.copy()
-
-        new_index = len(self._queue_data[queue_id].items) - 1
-
-        # move the item in the list; the user picked its place, so it is no longer Autoplay's
+        queue_items = self._queue_data[queue_id].items.copy()
         moved_item = queue_items.pop(item_index)
+        lowest_index = boundary_index + 1 if boundary_index is not None else 0
+        new_index = first_autoplay_index(queue_items, lowest_index)
+        if new_index == item_index and not moved_item.added_by_autoplay:
+            return
+        # move the item in the list; the user picked its place, so it is no longer Autoplay's
         moved_item.added_by_autoplay = False
         queue_items.insert(new_index, moved_item)
         self.update_items(queue_id, queue_items)

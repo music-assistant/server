@@ -66,6 +66,7 @@ from music_assistant.controllers.player_queues.helpers import (
     build_queue_item,
     can_be_enqueued,
     external_track_placeholder,
+    first_autoplay_index,
     handle_play_action,
     has_dynamic_source,
     interleave_groups,
@@ -308,7 +309,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         # handle add: add/append item(s) to the remaining queue items
         if option == QueueOption.ADD:
             # what the user adds plays before what Autoplay picked, so it goes in front of that
-            autoplay_index = self._first_autoplay_index(queue_id, insert_at_index)
+            autoplay_index = first_autoplay_index(self._queue_data[queue_id].items, insert_at_index)
             # When shuffling, mix the new items into the not-yet-played tail. While playing,
             # keep the item right after the buffered one in place: it has already been enqueued
             # to the player (and prepared for crossfade), so reshuffling it would swap the
@@ -1691,20 +1692,6 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         ]
         queue_data.play_next_item_ids = {item.queue_item_id for item in picks}
         return picks
-
-    def _first_autoplay_index(self, queue_id: str, start: int) -> int:
-        """
-        Return the index of the first item Autoplay added, from the given index on.
-
-        :param queue_id: The queue to read.
-        :param start: The first index that counts as upcoming.
-        :return: That index, or the length of the queue when no such item follows.
-        """
-        items = self._queue_data[queue_id].items
-        return next(
-            (index for index in range(start, len(items)) if items[index].added_by_autoplay),
-            len(items),
-        )
 
     async def _get_similar_tracks(
         self,
