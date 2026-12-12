@@ -5,17 +5,21 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import suppress
-from datetime import datetime
+from datetime import datetime, timedelta
 from logging import getLevelName
 from typing import TYPE_CHECKING, cast
 from urllib.parse import quote, unquote
 
 import audible
-from music_assistant_models.enums import MediaType, ProviderFeature
+from music_assistant_models.auth import UserRole
+from music_assistant_models.background_task import TaskSchedule
+from music_assistant_models.enums import MediaType, PlaybackState, ProviderFeature
 from music_assistant_models.errors import LoginFailed, MediaNotFoundError
-from music_assistant_models.media_items import BrowseFolder, ItemMapping
+from music_assistant_models.media_items import Audiobook, BrowseFolder, ItemMapping
 
 from music_assistant.constants import CONF_ENTRY_UNOFFICIAL_PROVIDER
+from music_assistant.helpers.datetime import utc
+from music_assistant.helpers.provider_access import source_owner, visible_music_sources
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.audible.audible_helper import (
     AudibleHelper,
@@ -31,7 +35,6 @@ if TYPE_CHECKING:
         ProviderConfig,
     )
     from music_assistant_models.media_items import (
-        Audiobook,
         MediaItemType,
         Podcast,
         PodcastEpisode,
@@ -46,6 +49,10 @@ if TYPE_CHECKING:
 # Config keys collected by the setup flow and read back at runtime
 CONF_AUTH_FILE = "auth_file"
 CONF_LOCALE = "locale"
+
+PROGRESS_MAX_AGE = timedelta(days=180)
+PROGRESS_PAGE_SIZE = 500
+COMPLETION_MARGIN_SECONDS = 60
 
 SUPPORTED_FEATURES = {
     ProviderFeature.BROWSE,
@@ -84,6 +91,16 @@ class Audibleprovider(MusicProvider):
         self._client: audible.AsyncClient | None = None
         audible.log_helper.set_level(getLevelName(self.logger.level))
         await self._login()
+
+    async def loaded_in_mass(self) -> None:
+        """Schedule Audible listening progress imports after the provider loads."""
+        self.mass.tasks.register_scheduled_task(
+            task_id=f"{self.instance_id}_audible_progress",
+            name="Import Audible listening progress",
+            handler=self._sync_listening_progress,
+            schedule=TaskSchedule.hourly(),
+            initial_delay=180,
+        )
 
     @property
     def is_streaming_provider(self) -> bool:
@@ -217,7 +234,10 @@ class Audibleprovider(MusicProvider):
         """
         if media_type != MediaType.AUDIOBOOK:
             raise NotImplementedError
-        return await self.helper.get_audible_resume_position(item_id)
+        finished, position_ms, timestamp = await self.helper.get_audible_resume_position(item_id)
+        # The import records epoch seconds. A millisecond remainder would make the very
+        # same Audible position win over the completed entry it just created.
+        return finished, position_ms, timestamp.replace(microsecond=0) if timestamp else None
 
     async def unload(self, is_removed: bool = False) -> None:
         """
@@ -226,6 +246,9 @@ class Audibleprovider(MusicProvider):
         Called when provider is deregistered (e.g. MA exiting or config reloading).
         is_removed will be set to True when the provider is removed from the configuration.
         """
+        await self.mass.tasks.unregister_scheduled_task_and_wait(
+            f"{self.instance_id}_audible_progress", clear_persisted_state=is_removed
+        )
         if is_removed:
             try:
                 await self.helper.deregister()
@@ -233,6 +256,80 @@ class Audibleprovider(MusicProvider):
                 evict_cached_authenticator(self.auth_file)
                 with suppress(OSError):
                     await remove_file(self.auth_file)
+
+    async def _progress_owner(self) -> str | None:
+        if owner_id := source_owner(self.mass, self.instance_id):
+            user = await self.mass.webserver.auth.get_user(owner_id)
+            return owner_id if user and user.enabled and user.role != UserRole.SERVICE else None
+        users = [
+            user
+            for user in await self.mass.webserver.auth.list_users()
+            if user.enabled and user.role != UserRole.SERVICE
+        ]
+        if len(users) != 1:
+            return None
+        visible = visible_music_sources(self.mass, users[0])
+        return users[0].user_id if visible is None or self.instance_id in visible else None
+
+    async def _sync_listening_progress(self) -> None:
+        """Import changed Audible positions for the listener who owns this source."""
+        if (owner_id := await self._progress_owner()) is None:
+            return
+        books: dict[str, Audiobook] = {}
+        offset = 0
+        while True:
+            page = await self.mass.music.audiobooks.library_items(
+                provider=self.instance_id, limit=PROGRESS_PAGE_SIZE, offset=offset, summary=False
+            )
+            for book in page:
+                await asyncio.sleep(0)
+                for mapping in book.provider_mappings:
+                    if mapping.provider_instance == self.instance_id and mapping.in_library:
+                        books[mapping.item_id] = book
+            if len(page) < PROGRESS_PAGE_SIZE:
+                break
+            offset += len(page)
+        if not books:
+            return
+        positions = await self.helper.get_library_last_positions(list(books))
+        now = utc()
+        oldest = now - PROGRESS_MAX_AGE
+        for asin, (position_ms, recorded_at) in positions.items():
+            await asyncio.sleep(0)
+            seconds = position_ms // 1000
+            if seconds <= 0 or not oldest <= recorded_at <= now:
+                continue
+            book = books[asin]
+            if self._audiobook_is_playing(book):
+                continue
+            duration = book.duration or 0
+            completion_point = duration - min(COMPLETION_MARGIN_SECONDS, duration // 10)
+            await self.mass.music.mark_item_played(
+                book,
+                fully_played=bool(duration and seconds >= completion_point),
+                seconds_played=seconds,
+                userid=owner_id,
+                provider_instance_id=self.instance_id,
+                progress_timestamp=int(recorded_at.timestamp()),
+                user_initiated=False,
+            )
+
+    def _audiobook_is_playing(self, book: Audiobook) -> bool:
+        mappings = {(item.provider_instance, item.item_id) for item in book.provider_mappings}
+        return any(
+            queue.state == PlaybackState.PLAYING
+            and queue.current_item is not None
+            and isinstance(playing := queue.current_item.media_item, Audiobook)
+            and (
+                (playing.provider, playing.item_id) == (book.provider, book.item_id)
+                or (playing.provider, playing.item_id) in mappings
+                or any(
+                    (item.provider_instance, item.item_id) in mappings
+                    for item in playing.provider_mappings
+                )
+            )
+            for queue in self.mass.player_queues.all()
+        )
 
     async def _login(self) -> None:
         """Authenticate with Audible using the saved authentication file."""

@@ -9,9 +9,10 @@ import json
 import logging
 import os
 import re
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
+from itertools import batched
 from os import PathLike
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
@@ -47,15 +48,19 @@ from music_assistant_models.media_items import (
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.constants import DEFAULT_AUDIOBOOK_PODCAST_GENRE
-from music_assistant.helpers.datetime import from_iso_string, utc
+from music_assistant.controllers.tasks.context import report_current_task_failure
+from music_assistant.helpers.datetime import from_iso_string, from_utc_timestamp, utc
 from music_assistant.helpers.podcast_parsers import rank_episodes_by_date
 from music_assistant.helpers.throttle_retry import (
+    RequestPriority,
     ThrottlerManager,
     parse_retry_after,
     throttle_with_retries,
+    with_request_priority,
 )
 from music_assistant.mass import MusicAssistant
 
+PROGRESS_BATCH_SIZE = 25
 CACHE_DOMAIN = "audible"
 CACHE_CATEGORY_API = 0
 CACHE_CATEGORY_AUDIOBOOK = 1
@@ -455,6 +460,45 @@ class AudibleHelper:
             raise NotImplementedError
         position_ms, timestamp = result
         return False, position_ms, timestamp
+
+    @with_request_priority(RequestPriority.LOW)
+    async def get_library_last_positions(
+        self, asins: Sequence[str]
+    ) -> dict[str, tuple[int, datetime]]:
+        """Fetch dated listening positions for the given library ASINs."""
+        positions: dict[str, tuple[int, datetime]] = {}
+        for batch_index, batch in enumerate(batched(asins, PROGRESS_BATCH_SIZE, strict=False)):
+            try:
+                response = await self._request(
+                    "get", "annotations/lastpositions", asins=",".join(batch)
+                )
+            except (
+                audible.exceptions.RequestError,
+                RateLimited,
+                RetriesExhausted,
+                TimeoutError,
+                ConnectionError,
+            ) as err:
+                if batch_index == 0:
+                    raise
+                report_current_task_failure(
+                    f"Audible listening progress import incomplete: {type(err).__name__}"
+                )
+                break
+            for annotation in self._last_position_annotations(response):
+                if (
+                    not isinstance(annotation, dict)
+                    or (asin := annotation.get("asin")) not in batch
+                ):
+                    continue
+                if (position := self._parse_last_position(annotation)) is None:
+                    continue
+                position_ms, timestamp = position
+                if timestamp is not None and (
+                    asin not in positions or timestamp > positions[asin][1]
+                ):
+                    positions[asin] = position_ms, timestamp
+        return positions
 
     async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
         """Fetch podcasts from the user's library with pagination."""
@@ -912,49 +956,59 @@ class AudibleHelper:
 
         :param raw_ts: The raw timestamp value from the Audible annotation payload.
         """
-        if not raw_ts:
+        if not raw_ts or isinstance(raw_ts, bool):
             return None
         try:
-            parsed = datetime.fromisoformat(str(raw_ts))
-        except ValueError, TypeError:
+            if isinstance(raw_ts, int | float) or (
+                isinstance(raw_ts, str) and len(raw_ts) >= 10 and raw_ts.isdecimal()
+            ):
+                epoch = float(raw_ts)
+                return from_utc_timestamp(epoch / 1000 if epoch >= 1e12 else epoch)
+            parsed = from_iso_string(str(raw_ts))
+        except ValueError, TypeError, OverflowError, OSError:
             return None
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=UTC)
-        return parsed
+        return parsed.astimezone(UTC)
 
-    async def _fetch_last_position(self, asin: str) -> tuple[int, datetime | None] | None:
-        """
-        Fetch the last-heard position for a single ASIN from Audible.
+    @staticmethod
+    def _last_position_annotations(response: Any) -> list[Any]:
+        annotations = (
+            response.get("asin_last_position_heard_annots") if isinstance(response, dict) else None
+        )
+        return annotations if isinstance(annotations, list) else []
 
-        :param asin: The audiobook ASIN to query.
-        """
-        response = await self._call_api("annotations/lastpositions", asins=asin)
-        if not response:
-            return None
-
-        annotations = response.get("asin_last_position_heard_annots")
-        if not annotations or not isinstance(annotations, list):
-            return None
-
-        annotation = annotations[0]
-        if not isinstance(annotation, dict):
-            return None
-
+    @classmethod
+    def _parse_last_position(cls, annotation: dict[str, Any]) -> tuple[int, datetime | None] | None:
         last_position = annotation.get("last_position_heard")
         if not isinstance(last_position, dict):
             return None
-
-        position_ms = int(last_position.get("position_ms", 0))
-
-        timestamp: datetime | None = None
+        raw_position = last_position.get("position_ms", 0)
+        if isinstance(raw_position, bool) or not isinstance(raw_position, str | int | float):
+            return None
+        try:
+            position_ms = int(raw_position)
+        except ValueError, OverflowError:
+            return None
+        if position_ms < 0:
+            return None
         for field in ("last_updated", "reported_time", "last_updated_time", "timestamp"):
-            timestamp = self._parse_audible_timestamp(
-                last_position.get(field) or annotation.get(field)
-            )
-            if timestamp is not None:
-                break
+            for source in (last_position, annotation):
+                if (timestamp := cls._parse_audible_timestamp(source.get(field))) is not None:
+                    return position_ms, timestamp
+        return position_ms, None
 
-        return position_ms, timestamp
+    async def _fetch_last_position(self, asin: str) -> tuple[int, datetime | None] | None:
+        """Fetch the last-heard position for a single ASIN from Audible."""
+        response = await self._call_api("annotations/lastpositions", asins=asin)
+        annotations = self._last_position_annotations(response)
+        for annotation in annotations:
+            if isinstance(annotation, dict) and (
+                annotation.get("asin") == asin
+                or (len(annotations) == 1 and not annotation.get("asin"))
+            ):
+                return self._parse_last_position(annotation)
+        return None
 
     async def _call_api(self, path: str, **kwargs: Any) -> Any:
         response = None
