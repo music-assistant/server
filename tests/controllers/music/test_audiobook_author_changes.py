@@ -1,4 +1,4 @@
-"""Tests that a library sync stores changed audiobook authors/narrators, and then settles."""
+"""Tests that a library sync stores changed audiobook metadata, and then settles."""
 
 from __future__ import annotations
 
@@ -7,7 +7,13 @@ from unittest.mock import MagicMock
 
 import pytest
 from music_assistant_models.enums import ArtistType, ProviderType
-from music_assistant_models.media_items import Artist, Audiobook, ProviderMapping
+from music_assistant_models.media_items import (
+    Artist,
+    Audiobook,
+    MediaItemCollection,
+    ProviderMapping,
+    UniqueList,
+)
 
 from music_assistant.constants import (
     CONF_LOG_LEVEL,
@@ -153,6 +159,51 @@ async def _stored_names(mass: MusicAssistant, db_id: int, column: str) -> list[s
     row = await mass.music.database.get_row(DB_TABLE_AUDIOBOOKS, {"item_id": db_id})
     assert row is not None
     return list(json_loads(row[column]))
+
+
+async def test_refresh_collapses_blank_and_missing_volume_numbers(mass: MusicAssistant) -> None:
+    """A metadata refresh can merge old empty strings with missing sequence numbers."""
+    provider = _provider(mass, INSTANCE_A, linked=False)
+    book = _book()
+    blank = MediaItemCollection(title="Universe", sequence="")
+    unnumbered = MediaItemCollection(title="Universe")
+    numbered = MediaItemCollection(title="Saga", sequence="5")
+    book.metadata.collections = UniqueList([blank, numbered])
+    db_id = await _sync(provider, book)
+    books = mass.music.audiobooks
+    refreshed = await books.get_library_item(db_id)
+    book.metadata.collections = UniqueList([unnumbered, MediaItemCollection(title="Saga")])
+    refreshed.metadata.update(book.metadata)
+    saved = await books.update_item_in_library(db_id, refreshed)
+    assert saved.metadata.collections == [unnumbered, numbered]
+    details = await books.get_library_item_sync_details(book.provider_mappings)
+    assert isinstance(details, AudiobookSyncDetails)
+    assert not details.collections_changed(book)
+
+
+async def test_collection_update_keeps_known_numbers(mass: MusicAssistant) -> None:
+    """A provider can add a series and later report it without a number."""
+    provider = _provider(mass, INSTANCE_A, linked=False)
+    db_id = await _sync(provider, _book())
+    book = _book()
+    numbered = MediaItemCollection(title="Saga", sequence="2")
+    book.metadata.collections = UniqueList([numbered])
+    await _sync(provider, book)
+    books = mass.music.audiobooks
+    details = await books.get_library_item_sync_details(book.provider_mappings)
+    assert isinstance(details, AudiobookSyncDetails)
+    assert details.collections == {numbered}
+
+    partial = MediaItemCollection(title="Saga")
+    book.metadata.collections = UniqueList([partial])
+    assert not details.collections_changed(book)
+    assert book.metadata.collections == [partial]
+    await books.update_item_in_library(db_id, book)
+    assert (await books.get_library_item(db_id)).metadata.collections == [numbered]
+
+    book.metadata.collections = UniqueList()
+    await _sync(provider, book)
+    assert not (await books.get_library_item(db_id)).metadata.collections
 
 
 @pytest.mark.parametrize("column", ["authors", "narrators"])

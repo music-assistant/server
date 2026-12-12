@@ -2109,6 +2109,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                     elif (
                         self._library_item_needs_update(sync_details, prov_item)
                         or sync_details.authors_narrators_changed(prov_item)
+                        or sync_details.collections_changed(prov_item)
                         or sync_details.resume_point_changed(prov_item)
                     ):
                         library_item = await self.mass.music.audiobooks.update_item_in_library(
