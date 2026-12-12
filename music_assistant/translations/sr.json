@@ -935,8 +935,6 @@
   "provider.opensubsonic.errors.connect_failed": "Повезивање са {0} није успело, проверите ваша подешавања.",
   "provider.opensubsonic.errors.create_playlist_failed": "Није успело креирање плејлисте са називом '{0}'.",
   "provider.qobuz.errors.create_playlist_failed": "Није успело креирање плејлисте: {0}",
-  "provider.qqmusic.errors.confirm_login_in_app": "„QR“ код је скениран. Потврдите пријаву у апликацији {0}.",
-  "provider.qqmusic.errors.login_rejected": "Пријава је одбијена у апликацији {0}.",
   "provider.sync_group.errors.remove_self": "{0} не може уклонити самог себе из чланства.",
   "core.music.config_entries.reset_db.description": "Ово ће извршити потпуно ресетовање базе података библиотеке и покренути потпуну синхронизацију. Користите ову опцију само као последње решење ако приметите проблеме са базом података библиотеке.",
   "core.music.config_entries.reset_db.label": "Ресетујте базу података библиотеке",

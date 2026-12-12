@@ -26,7 +26,6 @@
   "provider.party.config_entries.karaoke_mode.description": "When enabled, lyrics are displayed prominently in the center of the screen with the track list minimised to current and next song at the bottom.",
   "provider.plex.config_entries.plex_favorite_threshold.description": "Tracks and albums with a Plex rating at or above this threshold will be imported as favourites in Music Assistant (0.0 = unrated, 10.0 = 5 stars).",
   "provider.plex.config_entries.plex_favorite_threshold.label": "Minimum Plex rating to import as favourite",
-  "provider.qqmusic.manifest.description": "Stream QQ Music catalog, playlists, lyrics, and personalised recommendations.",
   "provider.smart_fades.manifest.description": "Smart fades analyses beat and downbeat detection, energy and musical key for smart crossfades.",
   "provider.smart_playlist.manifest.description": "Create dynamic or fixed playlists based on rules like genres, artists, albums, favourites and similar tracks.",
   "provider.snapcast.manifest.description": "Synchronise and play music across Snapcast clients (including web browsers and Android devices) on your network.",
