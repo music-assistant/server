@@ -215,7 +215,9 @@ async def get_or_create_ha_user(
             "Refused to create a user for Home Assistant user %s: the username is reserved",
             ha_user_id,
         )
-        raise HomeAssistantLinkRefused(HA_LINK_REFUSED_MESSAGE)
+        raise HomeAssistantLinkRefused(
+            HA_LINK_REFUSED_MESSAGE, translation_key="home_assistant_link_refused"
+        )
 
     # Determine role based on HA admin status
     role = await get_ha_user_role(mass, ha_user_id)
@@ -1052,4 +1054,6 @@ async def _ensure_ha_username_link_allowed(
         user.user_id,
         reason,
     )
-    raise HomeAssistantLinkRefused(HA_LINK_REFUSED_MESSAGE)
+    raise HomeAssistantLinkRefused(
+        HA_LINK_REFUSED_MESSAGE, translation_key="home_assistant_link_refused"
+    )

@@ -1227,8 +1227,10 @@ async def test_ha_username_link_refuses_the_system_account(
     if exists:
         await auth_manager.get_homeassistant_system_user()
 
-    with pytest.raises(auth_providers.HomeAssistantLinkRefused):
+    with pytest.raises(auth_providers.HomeAssistantLinkRefused) as err:
         await _link_by_username(auth_manager, "ha_sys", HOMEASSISTANT_SYSTEM_USER, ha_admin=True)
+
+    assert err.value.translation_key == "home_assistant_link_refused"
 
     assert await _get_ha_link(auth_manager, "ha_sys") is None
     assert len(await auth_manager.database.get_rows("users")) == int(exists)
