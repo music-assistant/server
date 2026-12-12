@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import logging
 import weakref
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import zip_longest
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast, overload
 from urllib.parse import urlencode
@@ -40,6 +40,7 @@ from music_assistant_models.media_items import (
     ItemMapping,
     MediaCollection,
     MediaItemImage,
+    Playlist,
     ProviderMapping,
     Track,
     UniqueList,
@@ -62,6 +63,7 @@ from music_assistant.controllers.music.constants import (
     MAX_LISTING_EXTENSIONS,
     SIMILAR_ITEMS_LIMIT,
 )
+from music_assistant.controllers.music.favorites import with_user_favorites
 from music_assistant.controllers.music.helpers import (
     metadata_for_update,
     provider_mappings_for_update,
@@ -129,6 +131,9 @@ class ArtistsController(MediaControllerBase[Artist]):
         self._match_lookups: dict[int, _ArtistLookups] = {}
         self._listenbrainz = ListenBrainzClient(mass)
         # register (extra) api handlers
+        self.mass.register_api_command(
+            "music/artists/artist_playlists", self.playlists, required_scope=Scope.LIBRARY_READ
+        )
         api_base = self.api_base
         self.mass.register_api_command(
             f"music/{api_base}/letter_index",
@@ -449,6 +454,41 @@ class ArtistsController(MediaControllerBase[Artist]):
             extra_query_params={"artist_id": int(item_id)},
             in_library_only=True,
         )
+
+    async def playlists(
+        self,
+        item_id: str,
+        provider_instance_id_or_domain: str,
+    ) -> list[Playlist]:
+        """
+        Return up to 100 public playlists created by an artist on a music source.
+
+        :param item_id: The artist's ID on the selected provider.
+        :param provider_instance_id_or_domain: The selected music source.
+        """
+        provider = self.mass.music.get_visible_provider(provider_instance_id_or_domain)
+        if (
+            not isinstance(provider, MusicProvider)
+            or not provider.available
+            or not provider.supports_feature(ProviderFeature.ARTIST_PLAYLISTS)
+        ):
+            return []
+        playlists = (await provider.get_artist_playlists(item_id))[:100]
+        library = self.mass.music.playlists
+        library_items = await library.get_library_items_by_prov_id(
+            provider_instance=provider.instance_id,
+            provider_item_ids=[playlist.item_id for playlist in playlists],
+        )
+        by_source_id = {
+            mapping.item_id: item
+            for item in library_items
+            if library.visible_to_caller(item)
+            for mapping in item.provider_mappings
+            if mapping.provider_instance == provider.instance_id and mapping.in_library
+        }
+        # The provider results can be cached and reused for other users.
+        items = [by_source_id.get(playlist.item_id) or replace(playlist) for playlist in playlists]
+        return await with_user_favorites(self.mass, get_current_user(), items)
 
     async def albums(  # noqa: PLR0913
         self,
