@@ -24,7 +24,6 @@ from music_assistant_models.media_items import (
     PodcastEpisode,
     PodcastSummary,
     ProviderMapping,
-    UniqueList,
 )
 
 from music_assistant.constants import DB_TABLE_MEDIA_PROGRESS, DB_TABLE_PODCASTS
@@ -482,25 +481,21 @@ class PodcastsController(MediaControllerBase[Podcast]):
 
     async def _assemble_versions(
         self, item_id: str, provider_instance_id_or_domain: str
-    ) -> UniqueList[Podcast]:
+    ) -> Listing[Podcast]:
         """Return all versions of a podcast we can find on all providers."""
         podcast = await self.get_provider_item(item_id, provider_instance_id_or_domain)
         search_query = podcast.name
-        result: UniqueList[Podcast] = UniqueList()
-        for provider_id in self.mass.music.get_unique_providers():
-            provider = self.mass.music.get_visible_provider(provider_id)
-            if not isinstance(provider, MusicProvider):
-                continue
-            if MediaType.PODCAST not in provider.supported_media_types:
-                continue
-            result.extend(
+
+        async def _find_versions(provider: MusicProvider) -> list[Podcast]:
+            return [
                 prov_item
                 for prov_item in await self.search(search_query, provider.instance_id)
                 if loose_compare_strings(podcast.name, prov_item.name)
                 # make sure that the 'base' version is NOT included
                 and not podcast.provider_mappings.intersection(prov_item.provider_mappings)
-            )
-        return result
+            ]
+
+        return await self._gather_provider_versions(_find_versions)
 
     async def _add_library_item(self, item: Podcast, overwrite_existing: bool = False) -> int:
         """Add a new record to the database."""

@@ -804,6 +804,7 @@ class StorytelHelper:
                 folder_item_id=f"{self.provider_id}_recommendations",
                 folder_name="Recommended for You",
                 translation_key="recommended_for_you",
+                enabled_by_default=True,
             ):
                 folders.append(folder)
 
@@ -823,6 +824,7 @@ class StorytelHelper:
                 folder_item_id=f"{self.provider_id}_podcast_recommendations",
                 folder_name="Recommended Podcasts",
                 translation_key="recommended_podcasts",
+                enabled_by_default=False,
             ):
                 folders.append(folder)
 
@@ -980,6 +982,7 @@ class StorytelHelper:
         *,
         block_id_prefixes: tuple[str, ...],
         folder_item_id: str,
+        enabled_by_default: bool,
         folder_name: str | None = None,
         translation_key: str | None = None,
     ) -> RecommendationFolder | None:
@@ -1034,6 +1037,7 @@ class StorytelHelper:
             icon="mdi-star-circle-outline",
             name=(folder_name or str(block.get("title") or "Recommendations")).strip(),
             translation_key=translation_key,
+            enabled_by_default=enabled_by_default,
         )
         folder.items.extend(parsed_items)
         return folder

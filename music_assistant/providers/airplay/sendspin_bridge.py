@@ -2217,7 +2217,7 @@ class _BridgeTransport:
         # folded playout shift is a correction the bridge asked for, so it stays
         # quiet as well until the cursor is back on the timeline.
         if self._queued_frames and abs(drift_us) > 1_000 and not self._absorbing_shift:
-            self.logger.warning(
+            self.logger.debug(
                 "Realigned %d µs of Sendspin timeline drift for %s",
                 drift_us,
                 self.endpoint.display_name,

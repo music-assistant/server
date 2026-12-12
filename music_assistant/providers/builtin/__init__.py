@@ -124,6 +124,7 @@ from .constants import (
     DYNAMIC_BUILTIN_PLAYLISTS,
     INFINITE_MIX,
     INFINITE_MIX_FAVORITES,
+    MIN_SONG_DURATION_SECONDS,
     RANDOM_ALBUM,
     RANDOM_ARTIST,
     RANDOM_TRACKS,
@@ -836,9 +837,9 @@ class BuiltinProvider(MusicProvider):
         """
         Parse a plain URL to a Track, Radio, or SoundEffect item.
 
-        Without an explicitly requested media type, a URL carrying no music tags resolves to
-        a sound effect: a notification or TTS clip is a one-off, not music to build a queue
-        around.
+        Without an explicitly requested media type, a URL resolves to a sound effect when it is
+        shorter than 30 seconds or lacks an artist, title or album tag: a notification or TTS
+        clip is a one-off, not music to build a queue around.
         """
         media_info = await self._get_media_info(url, force_refresh)
         is_radio = media_info.get("icyname") or not media_info.duration
@@ -857,9 +858,7 @@ class BuiltinProvider(MusicProvider):
         }
         media_item: Track | Radio | SoundEffect
         if requested_media_type == MediaType.SOUND_EFFECT or (
-            requested_media_type == MediaType.UNKNOWN
-            and not is_radio
-            and not _has_music_tags(media_info)
+            requested_media_type == MediaType.UNKNOWN and not is_radio and not _is_song(media_info)
         ):
             media_item = SoundEffect(
                 item_id=url,
@@ -2184,13 +2183,16 @@ def _is_orphaned_entry_path(path: str) -> bool:
     return not any(sep in path for sep in ("/", "\\", ":"))
 
 
-def _has_music_tags(media_info: AudioTags) -> bool:
-    """Return True if the stream carries the tags a music file is expected to have."""
-    # notification and TTS clips are untagged, which is what tells them apart from a music
-    # file someone plays by URL. The artists/album properties fall back to the filename, so
-    # the raw tags are what has to be checked here.
-    return any(
-        media_info.get(tag) for tag in ("artist", "artists", "albumartist", "albumartists", "album")
+def _is_song(media_info: AudioTags) -> bool:
+    """Return True if the stream is as long and as fully tagged as a song."""
+    # notification and TTS clips are short or untagged, which is what tells them apart from a
+    # music file someone plays by URL. The title/artists/album properties fall back to the
+    # filename, so the raw tags are what has to be checked here.
+    return (
+        (media_info.duration or 0) >= MIN_SONG_DURATION_SECONDS
+        and bool(media_info.get("title"))
+        and bool(media_info.get("album"))
+        and any(media_info.get(tag) for tag in ("artist", "artists", "albumartist", "albumartists"))
     )
 
 

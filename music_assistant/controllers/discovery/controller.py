@@ -16,6 +16,7 @@ from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import ConfigEntryType, EventType
 from zeroconf import (  # type: ignore[attr-defined]  # these DNS classes are missing in __all__
     AddressResolver,
+    DNSIncoming,
     DNSOutgoing,
     DNSPointer,
     DNSQuestion,
@@ -33,6 +34,7 @@ from zeroconf.const import (
     _DNS_PACKET_HEADER_LEN,
     _FLAGS_QR_QUERY,
     _MAX_MSG_TYPICAL,
+    _MDNS_PORT,
     _TYPE_PTR,
     _TYPE_SRV,
 )
@@ -286,6 +288,43 @@ class DiscoveryController(CoreController):
                     return None
         finally:
             self._mdns_waiters.remove(event)
+
+    async def async_confirm_mdns_service(self, service_type: str, name: str, address: str) -> bool:
+        """
+        Ask a device at its own address whether it still offers an mDNS service.
+
+        Its answer goes into the mDNS cache, so a service the browser had removed is reported as
+        added again.
+
+        :param service_type: The mDNS service type, e.g. "_raop._tcp.local.".
+        :param name: The service instance name.
+        :param address: The IP address of the device.
+        """
+        # Asked from a port of our own, the device answers to that port (RFC 6762, section 6.7).
+        # An answer to port 5353 could go to another mDNS stack on this host instead, such as
+        # Home Assistant next to the add-on.
+        query = DNSOutgoing(_FLAGS_QR_QUERY, multicast=False)
+        # the browser follows a service by its pointer record, so ask that back as well
+        query.add_question(DNSQuestion(service_type, _TYPE_PTR, _CLASS_IN))
+        query.add_question(DNSQuestion(name, _TYPE_SRV, _CLASS_IN))
+        try:
+            transport, protocol = await self.mass.loop.create_datagram_endpoint(
+                lambda: _DirectMdnsAnswerProtocol(self.aiozc.zeroconf, name),
+                remote_addr=(address, _MDNS_PORT),
+            )
+        except OSError as err:
+            self.logger.debug("Cannot ask %s at %s: %s", name, address, err)
+            return False
+        try:
+            for timeout in (MDNS_CONFIRM_RESEND, MDNS_CONFIRM_TIMEOUT - MDNS_CONFIRM_RESEND):
+                for packet in query.packets():
+                    transport.sendto(packet)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(protocol.answered.wait(), timeout)
+                    return True
+        finally:
+            transport.close()
+        return False
 
     def is_seen_on_mdns(self, manifest: ProviderManifest, *, identifying: bool = False) -> bool:
         """
@@ -722,6 +761,32 @@ class _MdnsAnswerListener(RecordUpdateListener):
                 self.answered.add(name)
         if self.answered == self._names:
             self.all_answered.set()
+
+
+class _DirectMdnsAnswerProtocol(asyncio.DatagramProtocol):
+    """Hand zeroconf the answer of a device that was asked for an mDNS service directly."""
+
+    def __init__(self, zeroconf: Zeroconf, name: str) -> None:
+        """
+        Initialize the protocol.
+
+        :param zeroconf: The zeroconf instance that takes the answer.
+        :param name: The mDNS service instance name that was asked for.
+        """
+        self._zeroconf = zeroconf
+        self._name = name.lower()
+        self.answered = asyncio.Event()
+
+    def datagram_received(self, data: bytes, addr: tuple[str | Any, int]) -> None:
+        """Take the first answer that names the service."""
+        msg = DNSIncoming(data)
+        if self.answered.is_set() or not msg.valid or msg.is_query():
+            return
+        if any(record.key == self._name for record in msg.answers()):
+            # an answer to a port of our own carries a TTL of 10 s, but zeroconf keeps a
+            # pointer record for at least 1125 s, and the browser follows the service by it
+            self._zeroconf.record_manager.async_updates_from_response(msg)
+            self.answered.set()
 
 
 def _mdns_srv_queries(names: set[str]) -> list[DNSOutgoing]:

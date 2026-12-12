@@ -250,6 +250,26 @@ async def test_the_next_batch_is_dropped_when_the_queue_changed_meanwhile(
     assert queue_data.fade_ordered_until == "t24"
 
 
+async def test_the_next_batch_stops_at_the_items_autoplay_added(
+    ordered_batches: list[tuple[list[str], str | None]],
+) -> None:
+    """The user's items and Autoplay's are ordered apart, so Autoplay's stay behind them."""
+    ctrl, queue_data = _controller(current_index=20)
+    items = list(queue_data.items)
+    for item in items[30:]:
+        item.added_by_autoplay = True
+    queue_data.fade_ordered_until = "t24"
+
+    await ctrl._smart_shuffle.order_next_batch(QUEUE_ID)
+    await ctrl._smart_shuffle.order_next_batch(QUEUE_ID)
+
+    end = 30 + SMART_FADE_ORDERING_BATCH
+    assert ordered_batches == [(_ids(items[25:30]), "t24"), (_ids(items[30:end]), "t25")]
+    assert _ids(queue_data.items) == _ids(
+        [*items[:25], *reversed(items[25:30]), *reversed(items[30:end]), *items[end:]]
+    )
+
+
 async def test_the_next_batch_keeps_items_that_are_not_tracks_in_place() -> None:
     """A DJ clip stays right in front of the track it announces when its batch is ordered."""
     ctrl, queue_data = _controller(current_index=20)
