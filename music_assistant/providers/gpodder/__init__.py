@@ -15,6 +15,7 @@ Note:
 from __future__ import annotations
 
 import asyncio
+import heapq
 import time
 from collections.abc import AsyncGenerator
 from datetime import datetime
@@ -37,10 +38,14 @@ from music_assistant_models.errors import (
 )
 from music_assistant_models.media_items import (
     AudioFormat,
+    BrowseFolder,
+    ItemMapping,
     MediaItemTranscriptCue,
     MediaItemType,
     Podcast,
     PodcastEpisode,
+    RecommendationFolder,
+    UniqueList,
 )
 from music_assistant_models.streamdetails import StreamDetails
 
@@ -106,9 +111,14 @@ ACTIONS_CACHE_SECONDS = 60
 # feeds refreshed at the same time during a library sync
 FEED_REFRESH_CONCURRENCY = 5
 
+# the Discover row with the newest episodes across all subscriptions
+RECOMMENDATION_ROW_NEWEST_EPISODES = "newest_episodes"
+NEWEST_EPISODES_LIMIT = 20
+
 SUPPORTED_FEATURES = {
     ProviderFeature.LIBRARY_PODCASTS,
     ProviderFeature.BROWSE,
+    ProviderFeature.RECOMMENDATIONS,
 }
 
 
@@ -340,6 +350,64 @@ class GPodder(MusicProvider):
             )
             return mass_episode
         raise MediaNotFoundError("Did not find episode.")
+
+    async def get_recommendations(self) -> list[RecommendationFolder]:
+        """Get this provider's available recommendation rows, without items."""
+        return [
+            RecommendationFolder(
+                item_id=RECOMMENDATION_ROW_NEWEST_EPISODES,
+                name="Newest Podcast Episodes",
+                icon="mdi-podcast",
+                translation_key="episodes_recently_added",
+                provider=self.instance_id,
+                enabled_by_default=True,
+            )
+        ]
+
+    async def get_recommendation_items(
+        self, item_id: str
+    ) -> UniqueList[MediaItemType | ItemMapping | BrowseFolder]:
+        """
+        Get the items for a single recommendation row.
+
+        :param item_id: The item_id of the row, as returned by get_recommendations.
+        """
+        if item_id != RECOMMENDATION_ROW_NEWEST_EPISODES:
+            return UniqueList()
+        # the feeds cached by the last sync; only the newest few episodes are parsed
+        candidates: list[tuple[int, str, int, dict[str, Any], str, str | None]] = []
+        podcasts: dict[str, dict[str, Any]] = {}
+        for feed_url in self.feeds:
+            try:
+                podcasts[feed_url] = await self._cache_get_podcast(feed_url)
+            except MediaNotFoundError, ProviderUnavailableError:
+                continue
+            for position, parsed_episode, stream_url, guid in iter_episodes(podcasts[feed_url]):
+                # without a date the episode cannot be placed among the others
+                if published := parsed_episode.get("published"):
+                    candidates.append(
+                        (published, feed_url, position, parsed_episode, stream_url, guid)
+                    )
+        result: UniqueList[MediaItemType | ItemMapping | BrowseFolder] = UniqueList()
+        newest = heapq.nlargest(NEWEST_EPISODES_LIMIT, candidates, key=lambda x: x[0])
+        for _, feed_url, position, parsed_episode, stream_url, guid in newest:
+            podcast = podcasts[feed_url]
+            mass_episode = parse_podcast_episode(
+                episode=parsed_episode,
+                prov_podcast_id=feed_url,
+                position=position,
+                podcast_cover=podcast.get("cover_url"),
+                podcast_name=podcast.get("title"),
+                domain=self.domain,
+                instance_id=self.instance_id,
+            )
+            if mass_episode is None:
+                continue
+            actions = await self._get_unsynced_actions(feed_url)
+            if action := find_action(actions, guid, stream_url):
+                apply_action(mass_episode, action)
+            result.append(mass_episode)
+        return result
 
     async def get_resume_position(
         self, item_id: str, media_type: MediaType
