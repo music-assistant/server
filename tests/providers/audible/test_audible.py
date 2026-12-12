@@ -199,14 +199,13 @@ async def test_import_uses_original_timestamp_and_filters_invalid_positions(
         ):
             positions.return_value = {"B000": position}
             await provider._sync_listening_progress()
-    mass_mock.music.mark_item_played.assert_awaited_once_with(
+    mass_mock.music.import_audiobook_progress.assert_awaited_once_with(
         imported_book,
         fully_played=False,
         seconds_played=120,
         userid="listener",
         provider_instance_id=provider.instance_id,
         progress_timestamp=int(recorded_at.timestamp()),
-        user_initiated=False,
     )
 
 
@@ -237,14 +236,13 @@ async def test_import_keeps_newest_progress_and_speed(
         )
 
         async def report(source: str, seconds: int, offset: int) -> None:
-            await music.mark_item_played(
+            await music.import_audiobook_progress(
                 imported_book,
                 fully_played=False,
                 seconds_played=seconds,
                 userid=listener.user_id,
                 provider_instance_id=source,
                 progress_timestamp=timestamp + offset,
-                user_initiated=False,
             )
 
         await asyncio.gather(
@@ -352,10 +350,10 @@ async def test_import_defers_book_while_cast_is_playing(
     positions.return_value = {"B000": (120000, datetime.now(UTC) - timedelta(minutes=2))}
     with patch("music_assistant.providers.audible.source_owner", return_value="listener"):
         await provider._sync_listening_progress()
-        mass_mock.music.mark_item_played.assert_not_awaited()
+        mass_mock.music.import_audiobook_progress.assert_not_awaited()
         queue.state = PlaybackState.IDLE
         await provider._sync_listening_progress()
-    mass_mock.music.mark_item_played.assert_awaited_once()
+    mass_mock.music.import_audiobook_progress.assert_awaited_once()
 
 
 @pytest.mark.parametrize("extra_listener", [False, True])

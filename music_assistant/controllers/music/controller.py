@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
-from contextlib import aclosing, nullcontext, suppress
+from contextlib import aclosing, suppress
 from copy import deepcopy
 from dataclasses import replace
 from itertools import zip_longest
@@ -47,7 +47,6 @@ from music_assistant_models.helpers import get_global_cache_value
 from music_assistant_models.media_items import (
     Album,
     Artist,
-    Audiobook,
     AudioFormat,
     BrowseFolder,
     Genre,
@@ -204,7 +203,7 @@ if TYPE_CHECKING:
     from music_assistant_models.api import SortOptionInfo
     from music_assistant_models.auth import User
     from music_assistant_models.config_entries import CoreConfig
-    from music_assistant_models.media_items import AudioSource
+    from music_assistant_models.media_items import Audiobook, AudioSource
 
     from music_assistant import MusicAssistant
     from music_assistant.controllers.music.media.base import MediaControllerBase
@@ -2136,6 +2135,38 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         await invalidate_listings(self.mass, library_item)
         return library_item
 
+    async def import_audiobook_progress(
+        self,
+        book: Audiobook,
+        *,
+        userid: str,
+        provider_instance_id: str,
+        fully_played: bool,
+        seconds_played: int,
+        progress_timestamp: int,
+    ) -> None:
+        """
+        Import progress into the listener's most recent library or folder entry.
+
+        :param book: Library audiobook with the provider mappings to consider.
+        :param userid: Listener who owns the progress.
+        :param provider_instance_id: Source reporting the position.
+        :param fully_played: Whether the listener finished the book.
+        :param seconds_played: Reported position in seconds.
+        :param progress_timestamp: Time of the report in epoch seconds.
+        """
+        async with self._audiobook_progress_lock:
+            reference = await self._audiobook_progress_reference(book, userid)
+            await self.mark_item_played(
+                reference,
+                fully_played=fully_played,
+                seconds_played=seconds_played,
+                userid=userid,
+                provider_instance_id=provider_instance_id,
+                progress_timestamp=progress_timestamp,
+                user_initiated=False,
+            )
+
     @api_command("music/mark_played", required_scope=Scope.LIBRARY_WRITE)
     async def mark_item_played(  # noqa: PLR0913
         self,
@@ -2238,31 +2269,14 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             # the column default of 1.0 for a brand new row.
             if playback_speed is not None:
                 params["playback_speed"] = playback_speed
-            # Two accounts can report the same library book concurrently. Keep the
-            # choice of playlog row and its timestamp check together for these imports.
-            imported_book = (
-                reference
-                if provider_instance_id
-                and progress_timestamp is not None
-                and isinstance(reference, Audiobook)
-                and reference.provider == "library"
-                and user is not None
-                else None
+            play_history_written = await self._store_progress(
+                reference,
+                params,
+                user_ids,
+                user,
+                provider_report=bool(provider_instance_id),
+                timestamp_reported=progress_timestamp is not None,
             )
-            async with self._audiobook_progress_lock if imported_book else nullcontext():
-                if imported_book and user:
-                    reference = await self._audiobook_progress_reference(
-                        imported_book, user.user_id
-                    )
-                    params.update(provider=reference.provider, item_id=reference.item_id)
-                play_history_written = await self._store_progress(
-                    reference,
-                    params,
-                    user_ids,
-                    user,
-                    provider_report=bool(provider_instance_id),
-                    timestamp_reported=progress_timestamp is not None,
-                )
 
         # Set seconds_played in accordance with fully_played, if the media_item has
         # a duration, before it is forwarded to music_providers

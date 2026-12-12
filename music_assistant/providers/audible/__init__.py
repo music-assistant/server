@@ -304,14 +304,13 @@ class Audibleprovider(MusicProvider):
                 continue
             duration = book.duration or 0
             completion_point = duration - min(COMPLETION_MARGIN_SECONDS, duration // 10)
-            await self.mass.music.mark_item_played(
+            await self.mass.music.import_audiobook_progress(
                 book,
                 fully_played=bool(duration and seconds >= completion_point),
                 seconds_played=seconds,
                 userid=owner_id,
                 provider_instance_id=self.instance_id,
                 progress_timestamp=int(recorded_at.timestamp()),
-                user_initiated=False,
             )
 
     def _audiobook_is_playing(self, book: Audiobook) -> bool:
