@@ -2183,9 +2183,8 @@ class BuiltinProvider(MusicProvider):
         """
         Add the album year from the library to a track entry that has none.
 
-        Returns True when the entry was updated.
-
         :param item: The playlist entry, updated in place.
+        :return: True when the entry was updated.
         """
         metadata = item.metadata
         if (
