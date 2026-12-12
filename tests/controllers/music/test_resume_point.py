@@ -52,6 +52,63 @@ def test_select_resume_point(
 
 
 @pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("same_edition", 50_000),
+        ("pinned", 10_000),
+        ("other_edition", 10_000),
+        ("no_library_copy", 10_000),
+        ("unavailable_copy", 10_000),
+        ("offline_account", 10_000),
+        ("hidden_account", 10_000),
+    ],
+)
+async def test_audible_resume_uses_the_visible_library_copy(
+    music_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, case: str, expected: int
+) -> None:
+    """Only a playable library copy of the same edition supersedes an unpinned mapping."""
+    first = ProviderMapping(
+        item_id="B000000001", provider_domain="audible", provider_instance="audible--first"
+    )
+    second = ProviderMapping(
+        item_id="B000000002" if case == "other_edition" else first.item_id,
+        provider_domain="audible",
+        provider_instance="audible--second",
+        in_library=case != "no_library_copy",
+        available=case != "unavailable_copy",
+    )
+    book = Audiobook(
+        item_id="1", provider="library", name="Book", provider_mappings={first, second}
+    )
+    accounts = {}
+    for mapping, position in ((first, 10_000), (second, 50_000)):
+        account = MagicMock(spec=MusicProvider, instance_id=mapping.provider_instance)
+        account.available = mapping is first or case != "offline_account"
+        account.get_resume_position = AsyncMock(return_value=(False, position, NEW))
+        accounts[mapping.provider_instance] = account
+    monkeypatch.setattr(
+        music_mass, "get_provider", lambda instance, **_kwargs: accounts.get(instance)
+    )
+    user = User(user_id="listener", username="listener", role=UserRole.USER)
+    monkeypatch.setattr(music_mass.webserver.auth, "get_user", AsyncMock(return_value=user))
+    if case == "hidden_account":
+        monkeypatch.setattr(
+            "music_assistant.controllers.music.controller.visible_music_sources",
+            lambda _mass, _user: {first.provider_instance},
+        )
+    pinned = (first.provider_instance, first.item_id) if case == "pinned" else None
+
+    resume = await music_mass.music.get_resume_position(book, userid=user.user_id, pinned=pinned)
+
+    assert resume == (False, expected)
+    selected, skipped = (second, first) if case == "same_edition" else (first, second)
+    accounts[selected.provider_instance].get_resume_position.assert_awaited_once_with(
+        selected.item_id, MediaType.AUDIOBOOK
+    )
+    accounts[skipped.provider_instance].get_resume_position.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
     ("provider_point", "stored_point", "expected"),
     [
         (None, ResumePoint(False, 1000, MID), False),

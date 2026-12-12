@@ -2538,9 +2538,25 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             ),
         )
 
-        # Try to get position from providers
+        # Discovery can map the same Audible edition to other accounts in its marketplace.
+        audible_library_ids = {
+            mapping.item_id
+            for mapping in preferred_providers
+            if media_item.media_type == MediaType.AUDIOBOOK
+            and mapping.provider_domain == "audible"
+            and mapping.in_library
+            and mapping.available
+            and exact_provider(self.mass, mapping.provider_instance) is not None
+        }
         provider_point: ResumePoint | None = None
         for prov_mapping in preferred_providers:
+            if (
+                prov_mapping.provider_domain == "audible"
+                and prov_mapping.item_id in audible_library_ids
+                and not prov_mapping.in_library
+                and (prov_mapping.provider_instance, prov_mapping.item_id) != pinned
+            ):
+                continue
             provider = exact_provider(self.mass, prov_mapping.provider_instance)
             if not isinstance(provider, MusicProvider):
                 continue
