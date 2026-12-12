@@ -2148,12 +2148,13 @@ def test_first_chunk_after_an_anchor_is_not_reported_as_drift() -> None:
 
     _transport(bridge)._align_chunk(_pcm_chunk(SENDSPIN_EPOCH_US + 900_000))
 
-    cast("MagicMock", bridge.logger).warning.assert_not_called()
+    logger = cast("MagicMock", bridge.logger)
+    assert not _realignments(logger)
 
     # A cursor that already advanced can drift, and that is still reported.
     _transport(bridge)._align_chunk(_pcm_chunk(SENDSPIN_EPOCH_US + 2_000_000))
 
-    cast("MagicMock", bridge.logger).warning.assert_called_once()
+    assert len(_realignments(logger)) == 1
 
 
 def test_a_long_timeline_gap_is_padded_from_one_shared_block() -> None:
@@ -2212,6 +2213,11 @@ def _shifted_bridge(shift_seconds: float) -> tuple[SendspinAirPlayBridge, MagicM
     return bridge, stream, first_ts
 
 
+def _realignments(logger: MagicMock) -> list[Any]:
+    """Return the debug lines of a bridge about audio realigned to the Sendspin timeline."""
+    return [call for call in logger.debug.call_args_list if call.args[0].startswith("Realigned")]
+
+
 def test_reported_reanchor_moves_the_anchor_and_the_pacing_start() -> None:
     """
     A starvation re-anchor makes every byte audible later, so the anchor follows it.
@@ -2259,16 +2265,16 @@ def test_absorbing_a_reanchor_is_not_reported_as_timeline_drift() -> None:
     assert _transport(bridge)._queued_frames == _expected_frames(bridge, first_ts + 650_000)
     # Only the re-anchor itself is reported; the trim it caused stays quiet.
     logger.warning.assert_called_once()
-    logger.warning.reset_mock()
+    assert not _realignments(logger)
 
     # Back on the timeline: the shift is worked off and nothing is realigned.
     bridge._on_audio_chunk(_pcm_chunk(first_ts + 650_000))
     assert not _transport(bridge)._absorbing_shift
-    logger.warning.assert_not_called()
+    assert not _realignments(logger)
 
     # A real discontinuity is reported again.
     bridge._on_audio_chunk(_pcm_chunk(first_ts + 1_500_000))
-    logger.warning.assert_called_once()
+    assert len(_realignments(logger)) == 1
 
 
 def test_a_cursor_off_the_frame_grid_still_absorbs_quietly() -> None:
@@ -2287,6 +2293,7 @@ def test_a_cursor_off_the_frame_grid_still_absorbs_quietly() -> None:
     for index in range(1, 11):
         bridge._on_audio_chunk(_pcm_chunk(first_ts + 100_000 * index))
     logger.warning.assert_not_called()
+    assert not _realignments(logger)
 
     # A frame past the timeline: the trim the fold asks for then runs one frame
     # deeper than the shift itself.
@@ -2296,6 +2303,7 @@ def test_a_cursor_off_the_frame_grid_still_absorbs_quietly() -> None:
 
     # Only the re-anchor itself is reported.
     logger.warning.assert_called_once()
+    assert not _realignments(logger)
 
 
 def test_an_absorption_spanning_chunks_reports_only_the_reanchor() -> None:
@@ -2310,6 +2318,7 @@ def test_an_absorption_spanning_chunks_reports_only_the_reanchor() -> None:
     for index in range(1, 11):
         bridge._on_audio_chunk(_pcm_chunk(first_ts + 100_000 * index))
     logger.warning.assert_not_called()
+    assert not _realignments(logger)
 
     stream.cumulative_shift_seconds = 0.5
     # Five chunks of content are trimmed away before the cursor catches up.
@@ -2317,6 +2326,7 @@ def test_an_absorption_spanning_chunks_reports_only_the_reanchor() -> None:
         bridge._on_audio_chunk(_pcm_chunk(first_ts + 100_000 * index))
 
     logger.warning.assert_called_once()
+    assert not _realignments(logger)
     assert not _transport(bridge)._absorbing_shift
 
 
@@ -2364,13 +2374,13 @@ def test_a_reset_reanchor_total_ends_the_absorption() -> None:
     logger = cast("MagicMock", bridge.logger)
     # Mid-absorption: the trim has not caught the cursor up to the timeline yet.
     bridge._on_audio_chunk(_pcm_chunk(first_ts + 550_000))
-    logger.warning.reset_mock()
+    assert not _realignments(logger)
 
     stream.cumulative_shift_seconds = 0.0
     bridge._on_audio_chunk(_pcm_chunk(first_ts + 600_000))
 
     assert not _transport(bridge)._absorbing_shift
-    logger.warning.assert_called_once()
+    assert len(_realignments(logger)) == 1
 
 
 async def test_anchoring_clears_the_folded_shift_baseline() -> None:
