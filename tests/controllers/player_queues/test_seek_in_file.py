@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Callable
 from unittest.mock import AsyncMock, MagicMock, Mock
@@ -171,7 +172,9 @@ async def test_seek_in_a_playing_audiobook(outcome: str) -> None:
             probe.delivered.set()
 
     protocol.seek.side_effect = seek
-    await ctrl.seek(QUEUE_ID, 150)
+    async with asyncio.TaskGroup() as tasks:
+        ctrl.mass.create_task.side_effect = lambda coro, **_: tasks.create_task(coro)  # type: ignore[attr-defined]
+        await ctrl.seek(QUEUE_ID, 150)
 
     watch.assert_called_once_with("output", "s1", queue.current_item, 150)  # type: ignore[attr-defined]
     protocol.seek.assert_awaited_once_with(90)

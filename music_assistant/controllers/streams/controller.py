@@ -1023,11 +1023,12 @@ class StreamsController(CoreController):
         if stream is None or (target := stream.seek_target(position - start)) is None:
             yield None
             return
-        stream.seek_probe = SeekProbe(target)
+        probe = stream.seek_probe = SeekProbe(target)
         try:
-            yield stream.seek_probe
+            yield probe
         finally:
-            stream.seek_probe = None
+            if stream.seek_probe is probe:
+                stream.seek_probe = None
 
     def release_queue_streams(self, queue_id: str, current_session_id: str | None) -> None:
         """
