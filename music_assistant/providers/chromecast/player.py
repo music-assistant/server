@@ -195,6 +195,12 @@ class ChromecastPlayer(PlayerProtocol):
         return bool(self.cc.media_controller.status.supports_seek)
 
     @property
+    def audiobook_seek_timeouts(self) -> tuple[float, float] | None:
+        """A receiver can report a new position but never request the audio there."""
+        # Allow the receiver to reconnect, then the source to reopen at the target.
+        return (5.0, 20.0) if self.can_seek_in_file else None
+
+    @property
     def requires_complete_files(self) -> bool:
         """Return True: a Nest Hub or Home Mini stops with an error on a file that ends early."""
         return True

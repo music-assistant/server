@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 from music_assistant_models.enums import MediaType, PlaybackState
-from music_assistant_models.errors import PlayerCommandFailed
+from music_assistant_models.errors import PlayerCommandFailed, PlayerUnavailableError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
@@ -69,6 +69,7 @@ def _controller(
     ctrl._queue_data = {QUEUE_ID: queue_data}
 
     protocol = MagicMock(protocol_id="output", playback_state=state, can_seek_in_file=True)
+    protocol.audiobook_seek_timeouts = (0.01, 0.01)
     protocol.seek = AsyncMock()
     # the queue's player renders through the protocol a group of it resolves to
     group_protocol = MagicMock()
@@ -140,21 +141,25 @@ async def test_a_paused_player_seeks_in_its_file_and_stays_paused(media_type: Me
     assert queue.resume_pos == 30
 
 
+async def test_audiobook_seek_without_protocol_verification() -> None:
+    """A normal player gets its original seek, without a timer or automatic restart."""
+    ctrl, _, protocol = _controller(media_type=MediaType.AUDIOBOOK)
+    protocol.audiobook_seek_timeouts = None
+    await ctrl.seek(QUEUE_ID, 150)
+    protocol.seek.assert_awaited_once_with(150)
+    ctrl.mass.streams.watch_seek.assert_not_called()  # type: ignore[attr-defined]
+    ctrl._play_index.assert_not_awaited()  # type: ignore[attr-defined]
+
+
 @pytest.mark.parametrize(
     "outcome", ["buffered", "delivered", "paced", "no_request", "no_audio", "refused"]
 )
-async def test_seek_in_a_playing_audiobook(outcome: str, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_seek_in_a_playing_audiobook(outcome: str) -> None:
     """A seek needs a successful transfer only when the player needs new audio."""
     ctrl, queue, protocol = _controller(media_type=MediaType.AUDIOBOOK, seek_position=60)
     probe = SeekProbe(9)
     watch = ctrl.mass.streams.watch_seek
     watch.return_value.__enter__.return_value = None if outcome == "buffered" else probe  # type: ignore[attr-defined]
-    monkeypatch.setattr(
-        "music_assistant.controllers.player_queues.controller._SEEK_REQUEST_TIMEOUT", 0.01
-    )
-    monkeypatch.setattr(
-        "music_assistant.controllers.player_queues.controller._SEEK_DELIVERY_TIMEOUT", 0.01
-    )
 
     async def seek(_position: int) -> None:
         if outcome == "refused":
@@ -175,13 +180,19 @@ async def test_seek_in_a_playing_audiobook(outcome: str, monkeypatch: pytest.Mon
         assert ctrl._queue_data[QUEUE_ID].seek_retry is None
     else:
         ctrl._play_index.assert_awaited_once_with(QUEUE_ID, 0, 150, fade_in=False)  # type: ignore[attr-defined]
+        if outcome != "no_request":
+            assert ctrl._queue_data[QUEUE_ID].seek_retry is None
+            return
         await ctrl.seek(QUEUE_ID, 170)
         protocol.seek.assert_awaited_once()
         ctrl._play_index.assert_awaited_with(QUEUE_ID, 0, 170, fade_in=False)  # type: ignore[attr-defined]
 
 
 @pytest.mark.parametrize("change", ["session", "pause", "paused_player", "output"])
-async def test_failed_seek_does_not_restart_displaced_playback(change: str) -> None:
+@pytest.mark.parametrize("error", [PlayerCommandFailed, PlayerUnavailableError])
+async def test_failed_seek_does_not_restart_displaced_playback(
+    change: str, error: type[PlayerCommandFailed | PlayerUnavailableError]
+) -> None:
     """A late failure must not restart an item on a different session or player."""
     ctrl, queue, protocol = _controller(media_type=MediaType.AUDIOBOOK)
 
@@ -194,10 +205,11 @@ async def test_failed_seek_does_not_restart_displaced_playback(change: str) -> N
             protocol.playback_state = PlaybackState.PAUSED
         else:
             _no_protocol(ctrl, protocol)
-        raise PlayerCommandFailed("Seek failed")
+        raise error("Seek failed")
 
     protocol.seek.side_effect = seek
-    await ctrl.seek(QUEUE_ID, 150)
+    with pytest.raises(error, match="Seek failed"):
+        await ctrl.seek(QUEUE_ID, 150)
 
     ctrl._play_index.assert_not_awaited()  # type: ignore[attr-defined]
     assert ctrl._queue_data[QUEUE_ID].seek_retry is None
