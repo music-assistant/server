@@ -212,7 +212,13 @@ Manages individual WebSocket connections:
    (`WebserverController.get_auth_callback_base`)
 4. **Token Exchange**: Code exchanged for HA access token. The server exchanges the code itself;
    as add-on it reaches Home Assistant on its internal URL first, then the external and cloud URL
-5. **User Lookup/Creation**: User found or created with HA provider link
+5. **User Lookup/Creation**: The user linked to the HA account is used. Otherwise the HA account
+   is linked to the MA user with the same username, or a new user is created (when
+   self-registration allows it). Linking by username is refused for a service account or the
+   reserved system account, for an account already linked to another external account, and for an
+   administrator when the HA user is not one or its role can not be read. A refused link fails the
+   sign-in and creates no second account. An HA user with the reserved system username gets no
+   account
 6. **Token Generation**: A short-lived MA token is created and the callback answers with
    [oauth_callback.html](../../helpers/resources/oauth_callback.html), which carries the token and
    the `return_url` with the token appended as `code` parameter
@@ -256,7 +262,8 @@ over Remote Access.
 When running as a Home Assistant add-on:
 - A dedicated webserver TCP site is hosted (on port 8094) bound to the internal HA docker network only
 - Ingress requests include HA user headers (`X-Remote-User-ID`, `X-Remote-User-Name`)
-- Users are auto-created on first access
+- Users are linked by username or created on first access, with the same refusals as the OAuth
+  flow (step 5 above); a refused request is not signed in
 - A user whose Music Assistant account is disabled is refused
 - No password required (authentication handled by HA)
 - System user created for HA integration communication
