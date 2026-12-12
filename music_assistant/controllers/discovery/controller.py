@@ -45,6 +45,7 @@ from music_assistant.constants import (
     INGRESS_SERVER_PORT,
     VERBOSE_LOG_LEVEL,
 )
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.helpers.build_info import release_channel
 from music_assistant.helpers.hassio import SupervisorError, supervisor_request
 from music_assistant.helpers.util import get_ip_pton, get_zeroconf_args
@@ -475,7 +476,10 @@ class DiscoveryController(CoreController):
                 info = AsyncServiceInfo(service_type, name)
                 await info.async_request(zeroconf, 3000)
             async with lock:
-                await provider.on_mdns_service_state_change(name, state_change, info)
+                # providers handle discovery as the server: the browser keeps the context it
+                # was created in, which can be that of a user's call
+                with system_auth_context():
+                    await provider.on_mdns_service_state_change(name, state_change, info)
 
         self.logger.log(
             VERBOSE_LOG_LEVEL,
@@ -529,9 +533,11 @@ class DiscoveryController(CoreController):
                     continue
                 info = AsyncServiceInfo(mdns_type, mdns_name)
                 if await info.async_request(zeroconf, 3000):
-                    await provider.on_mdns_service_state_change(
-                        mdns_name, ServiceStateChange.Added, info
-                    )
+                    # as the server, also when a user's action asked for this discovery
+                    with system_auth_context():
+                        await provider.on_mdns_service_state_change(
+                            mdns_name, ServiceStateChange.Added, info
+                        )
 
     async def _async_confirm_mdns_services(self, names: set[str]) -> set[str]:
         """
@@ -665,7 +671,10 @@ class DiscoveryController(CoreController):
         lock = self._upnp_locks.setdefault(provider.instance_id, asyncio.Lock())
         async with lock:
             try:
-                await provider.on_upnp_service_discovered(search_target, discovery_info)
+                # as the server: the periodic search keeps the context it was first armed in,
+                # which can be that of a user's call
+                with system_auth_context():
+                    await provider.on_upnp_service_discovered(search_target, discovery_info)
             except Exception as err:
                 self.logger.warning(
                     "Error handling UPnP discovery for %s: %s",

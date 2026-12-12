@@ -23,6 +23,7 @@ from music_assistant.constants import (
     CONF_POWER_CONTROL,
     CONF_POWER_CONTROL_CUTS_POWER,
 )
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.models.player import Player
 from music_assistant.models.player_provider import PlayerProvider
 
@@ -77,7 +78,9 @@ class ConfigChangesMixin(_PlayerControllerBase):
         if (own := player.own_protocol) is not None:
             # the settings of its own protocol are part of the config of the player
             own.set_config(await self._get_protocol_config(own))
-            await own.on_config_updated()
+            # as the server, as at attach: what the provider starts there outlives this save
+            with system_auth_context():
+                await own.on_config_updated()
         player.update_state()
         await self._restart_playback_after_config_change(
             player,
@@ -124,7 +127,8 @@ class ConfigChangesMixin(_PlayerControllerBase):
             return
         config = await self._get_protocol_config(protocol)
         protocol.set_config(config)
-        await protocol.on_config_updated()
+        with system_auth_context():
+            await protocol.on_config_updated()
         player.update_state()
         await self._restart_playback_after_config_change(
             player,
