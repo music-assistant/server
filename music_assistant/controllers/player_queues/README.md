@@ -83,7 +83,7 @@ and the targets for playback, and coordinates with several sibling controllers:
 | `PlayerQueuesController` | The controller: owns all live `PlayerQueueData` records, exposes the API commands, and bridges player events to queue state. Subclass of `CoreController`. |
 | `PlayerQueue` (models) | The **wire snapshot** of a queue — a simplified, client-facing view that is shared with API clients over the websocket. Carries the client-relevant playback state and behaviour flags: playback state, shuffle/repeat/crossfade/autoplay, flow mode, the `sources` (as `ItemMapping`s), the current item and index, and elapsed time. Everything on it goes to clients, and it has no cache logic of its own: `PlayerQueueData` stores it, without its derived fields. |
 | `PlayerQueueData` (server) | The **complete, server-held state** of a queue (`state.py`). Wraps the wire `PlayerQueue` and adds the state that never leaves the server: the ordered `QueueItem` list, the full media items behind the dynamic `sources`, the enqueued parent items, the owning user, the transient stream-session fields, and runtime-only bookkeeping. Owns the cache (de)serialization for the pair. One per `queue_id`. |
-| `QueueItem` | A single playable entry: the media-item reference, where it was played from (`origin`), the user whose play and progress it counts for (`userid`), its resolved stream details, an ordering index, and per-item `extra_attributes` (e.g. playback speed). Serializable to and from the cache. |
+| `QueueItem` | A single playable entry: the media-item reference, where it was played from (`origin`), the user whose play and progress it counts for (`userid`), whether Autoplay added it (`added_by_autoplay`), its resolved stream details, an ordering index, and per-item `extra_attributes` (e.g. playback speed). Serializable to and from the cache. |
 | `Player` / `PlayerMedia` | `Player` is the device whose real-time state the queue is reconciled against (state, active source, corrected elapsed time, type). `PlayerMedia` is the resolved playback payload (uri, images, ...) handed to the player for a queue item. |
 | `MediaItemType` family | The source media abstractions (track, album, artist, playlist, podcast, podcast episode, audiobook, genre, browse folder, item mapping) that the controller expands/resolves into concrete tracks and `QueueItem`s before enqueueing. |
 
@@ -137,18 +137,21 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
 - **Shuffle only reorders the items it is meant to.** With the queue's shuffle on, *replace* and
   *replace next* shuffle their items, *play* shuffles only its own items (the upcoming items stay
   behind them in their order) and *add* mixes its items into the upcoming ones behind the
-  play-next picks. *Next* puts its items right behind what the player holds, as a block in their
-  own order, on every queue and whatever the queue's shuffle; only `shuffle=True` on the command
-  shuffles that block. A chosen start item stays first when any option but *add* shuffles its
-  batch. Switching shuffle on reshuffles the play-next picks with the rest of the upcoming items,
-  so the queue stops keeping them in front.
+  play-next picks and in front of the Autoplay items. *Next* puts its items right behind what the
+  player holds, as a block in their own order, on every queue and whatever the queue's shuffle;
+  only `shuffle=True` on the command shuffles that block. A chosen start item stays first when
+  any option but *add* shuffles its batch. Switching shuffle on reshuffles the play-next picks
+  with the rest of the user's upcoming items, so the queue stops keeping them in front. The
+  Autoplay items stay behind them, in the order Autoplay picked them: that batch is a mix of its
+  own already.
 - **Shuffle off restores the order the queue would have without shuffle.** Switching shuffle on
   records the order the queue is in, as each item's `sort_index`, and switching it off sorts the
   upcoming items on it; what played stays where it is. A move made while shuffle is on is undone
   with it. Items that enter a shuffled queue get the place `load` would give them without
-  shuffle: the items of a *next* or a *play* stay in front of what was still to play, and those
-  of an *add*, a refill or Autoplay go behind everything, in the order they were handed in. A
-  transfer and a snapshot take the numbers along with the items.
+  shuffle: the items of a *next* or a *play* stay in front of what was still to play, those of an
+  *add* in front of the Autoplay items still to play, and those of a refill or Autoplay behind
+  everything, in the order they were handed in. A transfer and a snapshot take the numbers along
+  with the items.
 
 ## State and Persistence
 
@@ -499,6 +502,15 @@ Two refill paths share the same "running low" trigger:
   there is none. Radio stations and live sources have no natural end and a sound effect is a
   one-off, so Autoplay does not apply to them at all.
 
+Every item Autoplay appends is marked `added_by_autoplay`, so clients can show Autoplay's picks
+apart from the user's own; the items of a dynamic source are not marked, as there the mix is what
+the user chose. What the user picks plays before Autoplay's picks: an *add* goes in front of the
+first Autoplay item still to play (on a shuffled queue it mixes only among the user's own
+upcoming items) and a *play next* lands right behind what the player holds, while a refill
+appends at the end. An Autoplay item the player already holds stays where it is. Moving an item
+makes it the user's: the move drops its mark. Switching shuffle on keeps the Autoplay items behind
+the user's own (see [Invariants](#invariants)).
+
 A queue that still goes idle at its last item is refilled once from its most recently added
 dynamic source (or one it was enqueued from), outside the pool: one fetch of that source, without
 the recency gate or the weights, with that source as the origin of its tracks, after which it plays
@@ -525,8 +537,9 @@ linear queue that an add or a play next makes dynamic keeps them in front of its
 Repeat ONE/ALL temporarily masks the effective Autoplay flag off, and switching Autoplay on while
 repeat is on is refused. The queue keeps its saved Autoplay preference — either a pinned per-queue
 override or the current global default — so turning repeat back off restores that preference
-instead of changing it. Already-queued items stay in place; only future Autoplay additions are
-blocked. A dynamic queue plays with shuffle on and repeat off, and both are locked while it is
+instead of changing it. Turning repeat on removes the Autoplay items still to play, as a user
+delete would, so they do not loop along: the current item, what the player holds and what played
+stay. A dynamic queue plays with shuffle on and repeat off, and both are locked while it is
 dynamic; it keeps its own refill behaviour.
 
 Data flow: dynamic `sources` → managed pool (per-source fetch + weighted, recency-gated allocation)
@@ -544,12 +557,13 @@ reorders only the future part it already considers safe to move, one batch of
 `SMART_FADE_ORDERING_BATCH` tracks at a time (the size of a dynamic refill batch). A shuffle orders
 the first batch inside its recency tiers. When playback gets close to the last ordered track, the
 next batch is ordered in the background: only its transitions change, items that are not tracks
-(such as DJ clips) keep their place, and the result is written back only if the queue did not
-change meanwhile. Tracks only move inside their batch, so Smart Shuffle keeps deciding which tracks
-play next: ordering a whole queue at once favours tracks that already have analysis, which for
-streaming providers are the tracks played before. The batch end is saved with the queue; once
-playback has passed it, the rest of the queue keeps the regular Smart Shuffle order until the next
-shuffle. The last fixed track is used as the starting point.
+(such as DJ clips) keep their place, a batch holds either the user's own items or Autoplay's, and
+the result is written back only if the queue did not change meanwhile. Tracks only move inside
+their batch, so Smart Shuffle keeps deciding which tracks play next: ordering a whole queue at once
+favours tracks that already have analysis, which for streaming providers are the tracks played
+before. The batch end is saved with the queue; once playback has passed it, the rest of the queue
+keeps the regular Smart Shuffle order until the next shuffle. The last fixed track is used as the
+starting point.
 
 On a dynamic queue the managed pool picks the refill tracks. Smart Fades ordering then sorts that
 accepted batch from the existing queue tail. Both order one batch at a time and consider every
