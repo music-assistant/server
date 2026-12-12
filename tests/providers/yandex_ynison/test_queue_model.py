@@ -13,6 +13,7 @@ from music_assistant.providers.yandex_ynison.queue_model import (
     YnisonQueueView,
     plan_navigation,
     radio_items,
+    recommended_playable_items,
     repeat_from_ynison,
     replace_items,
     set_index,
@@ -285,3 +286,56 @@ def test_radio_items_attach_batch_id_when_present() -> None:
     tracks = [SimpleNamespace(id=1, title="One", albums=[], cover_uri=None)]
     items = radio_items(tracks, "radio-origin", batch_id="batch-42")
     assert items[0]["track_info"] == {"batch_id_optional": "batch-42"}
+
+
+def _wave_queue(recommended: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "playable_list": [
+            {"playable_id": "A", "from": "wave-origin"},
+            {"playable_id": "B", "from": "wave-origin"},
+        ],
+        "queue": {
+            "wave_queue": {
+                "recommended_playable_list": recommended,
+            }
+        },
+    }
+
+
+def test_recommended_playable_items_skip_existing_and_duplicates() -> None:
+    """Only unseen ids are returned, in the server's recommended order."""
+    queue = _wave_queue(
+        [
+            {"playable_id": "B"},
+            {"playable_id": "C"},
+            {"playable_id": "C"},
+            {"playable_id": "D"},
+        ]
+    )
+
+    items = recommended_playable_items(queue, {"A", "B"}, limit=2)
+
+    assert [item["playable_id"] for item in items] == ["C", "D"]
+
+
+def test_recommended_playable_items_fill_required_fields() -> None:
+    """A minimal recommended entry still gets the fields a playable needs."""
+    queue = _wave_queue([{"playable_id": "C"}])
+
+    items = recommended_playable_items(queue, {"A", "B"})
+
+    assert items == [
+        {
+            "playable_id": "C",
+            "playable_type": "TRACK",
+            "from": "wave-origin",
+            "album_id_optional": "",
+            "title": "",
+            "cover_url_optional": "",
+        }
+    ]
+
+
+def test_recommended_playable_items_empty_without_wave_list() -> None:
+    """Old or non-wave queues simply yield no recommended items."""
+    assert recommended_playable_items({"playable_list": []}, set()) == []
