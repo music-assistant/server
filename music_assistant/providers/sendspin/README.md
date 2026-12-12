@@ -220,11 +220,18 @@ player through a stall of its network. A source that hands its audio over just-i
 little faster than it plays, and on a queue that crossfades the streams controller holds the
 end of such a track back for the fade out of what that source delivered beyond what the
 session read of it. So on such a queue, for a track from such a source the session starts with
-a send-ahead of 5 seconds (or more when its players need more) for the first 5 minutes it
-streams that track, which then grows evenly to the 30 seconds over the next 10 minutes. The
-source gets ahead of the session, and the first track changes fade the way they do on a player
-that reads at play time. On a queue that does not crossfade, the session sends 30 seconds
-ahead of every source.
+a send-ahead of 5 seconds for the first 5 minutes it streams that track, which then grows
+evenly to the 30 seconds over the next 10 minutes. The source gets ahead of the session, and
+the first track changes fade the way they do on a player that reads at play time. On a queue
+that does not crossfade, the session sends 30 seconds ahead of every source.
+
+The push stream schedules new audio at least the lead its players need ahead of now (the
+longest required lead time or minimum buffer of a member, such as a bridge that starts its
+device), and moves the play timeline of every player on when audio comes later than that. All
+players then play a gap, in sync. So the send-ahead of a just-in-time source is always at
+least 2 seconds more than that lead: the source may stall that long, as it does at the cold
+start of its next track, without a gap. A move of the play timeline after the start of a
+stream is logged as a warning, at most once a minute.
 
 ## Announcements
 
