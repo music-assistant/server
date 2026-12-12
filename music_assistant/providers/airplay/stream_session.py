@@ -24,6 +24,7 @@ from .constants import (
     AIRPLAY_FEED_START_TIMEOUT,
     AIRPLAY_GROUP_START_LEAD_MS,
     AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS,
+    AIRPLAY_LATE_JOIN_PROJECTED_HEADROOM_MS,
     AIRPLAY_LATE_JOIN_RING_MARGIN_SECONDS,
     AIRPLAY_LATE_JOIN_RING_MAX_BYTES,
     AIRPLAY_LATE_JOIN_RING_MIN_SECONDS,
@@ -804,8 +805,13 @@ class AirPlayStreamSession:
                 # the instant it acks, so the anchor is commanded first and the
                 # content mapped onto the ack afterwards. It sits just past the
                 # instant the receiver's clock becomes usable; the floor is only a
-                # lower bound, and carries the whole anchor when no projection came.
-                min_headroom = AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS / 1000
+                # lower bound, and a deeper one carries the whole anchor when no
+                # projection came.
+                min_headroom = (
+                    AIRPLAY_LATE_JOIN_PROJECTED_HEADROOM_MS
+                    if ready_at_unix_ms
+                    else AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS
+                ) / 1000
                 anchor_at = now + min_headroom
                 if ready_at_unix_ms:
                     anchor_at = max(
