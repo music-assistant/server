@@ -24,7 +24,12 @@ from yandex_music import Artist as YandexArtist
 from yandex_music import ClientAsync, MixLink, Search, SessionEvent, TrackShort
 from yandex_music import Playlist as YandexPlaylist
 from yandex_music import Track as YandexTrack
-from yandex_music.exceptions import BadRequestError, NetworkError, UnauthorizedError
+from yandex_music.exceptions import (
+    BadRequestError,
+    NetworkError,
+    NotFoundError,
+    UnauthorizedError,
+)
 
 from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.throttle_retry import (
@@ -958,6 +963,9 @@ class YandexMusicClient:
             if isinstance(result, list):
                 return result[0] if result else None
             return result
+        except NotFoundError as err:
+            LOGGER.debug("Playlist %s/%s not found: %s", user_id, playlist_id, err)
+            return None
         except BadRequestError as err:
             LOGGER.error("Error fetching playlist %s/%s: %s", user_id, playlist_id, err)
             return None
@@ -1547,6 +1555,8 @@ class YandexMusicClient:
         so it is explicitly excluded.
         """
         if isinstance(err, BadRequestError):
+            return False
+        if isinstance(err, NotFoundError):
             return False
         if isinstance(err, NetworkError) and not self._is_rate_limit_error(err):
             return True
