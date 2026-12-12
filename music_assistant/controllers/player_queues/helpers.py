@@ -432,6 +432,20 @@ def is_running_low(queue: PlayerQueue) -> bool:
     )
 
 
+def first_autoplay_index(items: list[QueueItem], start: int) -> int:
+    """
+    Return the index of the first item Autoplay added, from the given index on.
+
+    :param items: The queue's items.
+    :param start: The first index to look at.
+    :return: That index, or the number of items when no such item follows.
+    """
+    return next(
+        (index for index in range(start, len(items)) if items[index].added_by_autoplay),
+        len(items),
+    )
+
+
 def get_sleep_timer_stop_position(
     mode: SleepTimerMode, queue_item: QueueItem, elapsed_time: float
 ) -> float | None:

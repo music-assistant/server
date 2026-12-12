@@ -31,6 +31,11 @@ HOLD_US = 1_000_000
 RAMP_US = 2_000_000
 # The lead a bridged player that buffers a lot needs, more than the start lead.
 BRIDGE_REPLACE_LEAD_US = 8_000_000
+# A start lead and a longer lead a speaker needs, scaled down so the session gets there fast.
+SHORT_START_LEAD_US = 500_000
+SPEAKER_LEAD_US = 1_000_000
+# How long the source hands out nothing, as at the cold start of its next track.
+SOURCE_STALL_US = 600_000
 
 
 async def _start(
@@ -40,16 +45,26 @@ async def _start(
     crossfade_mode: CrossfadeMode,
     media_type: MediaType = MediaType.TRACK,
     clients: list[Any] | None = None,
+    scheduling_role: BridgePlayerRole | None = None,
 ) -> _Start:
     """
     Start a session on a source that holds SOURCE_SLICES slices, on a queue that fades so.
 
     :param clients: The clients of the group, None for a group whose speakers need no lead.
+    :param scheduling_role: A speaker whose lead the push stream schedules new audio at.
     """
     start = _Start(monkeypatch)
     session = start.harness.session
     if clients is not None:
         monkeypatch.setattr(session.player.api.group, "clients", clients)
+    if scheduling_role is not None:
+        push_stream = start.harness.push_stream
+        # the push stream of the harness has no clients: give it the floor it keeps for this one
+        monkeypatch.setattr(
+            push_stream,
+            "_min_send_ahead_us",
+            lambda: push_stream._role_send_ahead_us(scheduling_role),
+        )
     mass: Any = session.player.mass
     queue = mass.player_queues.get.return_value
     mass.streams.get_crossfade_mode.side_effect = lambda q: (
@@ -168,5 +183,52 @@ async def test_session_reads_ahead_from_the_start_when_no_fade_waits_on_the_sour
             lambda: f"the session read {start.harness.source_reads} of {SOURCE_SLICES} slices",
         )
         assert _lead_us(start) > _PRODUCER_BUFFER_LIMIT_US
+    finally:
+        await start.harness.close()
+
+
+async def test_a_stalled_source_leaves_no_gap_when_a_speaker_needs_more_than_the_start_lead(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A source that hands out nothing for a while moves no play timeline, whatever lead is needed.
+
+    The push stream schedules new audio the lead its speakers need ahead and moves the timeline
+    of every player on when audio comes later. The session reads further ahead than that, so a
+    stall of the source, such as the cold start of its next track, costs only what it read ahead.
+    """
+    monkeypatch.setattr(playback, "_REALTIME_START_LEAD_US", SHORT_START_LEAD_US)
+    role = BridgePlayerRole(client=MagicMock())
+    role.setup_audio_requirements()
+    role.set_timing(required_lead_time_ms=SPEAKER_LEAD_US // 1000, min_buffer_ms=0)
+    start = await _start(
+        monkeypatch,
+        is_realtime=True,
+        crossfade_mode=CrossfadeMode.SMART_CROSSFADE,
+        clients=[SimpleNamespace(client_id="bridge-1", active_roles=[role])],
+        scheduling_role=role,
+    )
+    # the session holds its lead for the whole test
+    monkeypatch.setattr(playback, "_REALTIME_LEAD_HOLD_US", 3_600_000_000)
+
+    async def _play(duration_us: int) -> None:
+        """Play on one slice at a time, letting the session top up what it reads ahead."""
+        for _ in range(duration_us // SLICE_US):
+            start.clock.advance_us(SLICE_US)
+            await _settled_lead_us(start, SPEAKER_LEAD_US - SLICE_US)
+
+    try:
+        await _settled_lead_us(start, SPEAKER_LEAD_US)
+        # play the first commit's lead out, so the session holds only what it reads ahead
+        start.clock.advance_us(SPEAKER_LEAD_US)
+        await _play(5 * SLICE_US)
+
+        start.harness.allow_source(start.harness.source_reads - 1)
+        start.clock.advance_us(SOURCE_STALL_US)
+        await asyncio.sleep(0.05)
+        start.harness.allow_source(None)
+        await _play(5 * SLICE_US)
+
+        assert sum(start.moves_us()) == 0
     finally:
         await start.harness.close()

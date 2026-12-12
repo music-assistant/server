@@ -1201,29 +1201,24 @@ class AlbumsController(MediaControllerBase[Album]):
 
     async def _assemble_versions(
         self, item_id: str, provider_instance_id_or_domain: str
-    ) -> UniqueList[Album]:
+    ) -> Listing[Album]:
         """Return all versions of an album we can find on all providers."""
         album = await self.get_provider_item(item_id, provider_instance_id_or_domain)
         streaming_search_query = (
             f"{album.artists[0].name} - {album.name}" if album.artists else album.name
         )
-        result: UniqueList[Album] = UniqueList()
-        for provider_id in self.mass.music.get_unique_providers():
-            provider = self.mass.music.get_visible_provider(provider_id)
-            if not isinstance(provider, MusicProvider):
-                continue
-            if MediaType.ALBUM not in provider.supported_media_types:
-                continue
+
+        async def _find_versions(provider: MusicProvider) -> list[Album]:
             # TODO: filter by artists in db for non-streaming providers
             search_query = streaming_search_query if provider.is_streaming_provider else album.name
-            result.extend(
+            versions = [
                 prov_item
                 for prov_item in await self.search(search_query, provider.instance_id)
                 if loose_compare_strings(album.name, prov_item.name)
                 and compare_artists(prov_item.artists, album.artists, any_match=True)
                 # make sure that the 'base' version is NOT included
                 and not album.provider_mappings.intersection(prov_item.provider_mappings)
-            )
+            ]
             if ProviderFeature.ALBUM_VERSIONS in provider.supported_features:
                 # Call the specialized function in addition to searching to
                 # handle cases where the provider hasn't merged the album
@@ -1236,8 +1231,10 @@ class AlbumsController(MediaControllerBase[Album]):
                     ),
                     None,
                 ):
-                    result.extend(await provider.get_album_versions(mapped_id))
-        return result
+                    versions.extend(await provider.get_album_versions(mapped_id))
+            return versions
+
+        return await self._gather_provider_versions(_find_versions)
 
     async def _backfill_album_on_tracks(
         self,

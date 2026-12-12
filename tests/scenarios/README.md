@@ -18,7 +18,9 @@ tests use too.
   `restart()` boots a new one on the same `settings.json` and cache, `seed_config()` does the
   same with values merged into (or, for a None value, deleted from) the stored config, and
   `seed_pre_split_config()` with player configs as a version from before the player split
-  stored them, which the boot then migrates.
+  stored them, which the boot then migrates. Autoplay is stored off at the start, so a queue
+  holds only what a scenario put in it; `seed_config()` with a None `autoplay_enabled` under
+  `core/player_queues/values` brings back the default.
 - **Providers**: every player provider domain except `universal_group` and `sync_group` loads
   as a `FakePlayerProvider`. It keeps its real domain, as protocol linking keys on it (priority,
   one protocol per domain), with as many instances as the real domain allows.

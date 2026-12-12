@@ -11,6 +11,7 @@ import pytest
 from zeroconf import (  # type: ignore[attr-defined]  # these DNS classes are missing in __all__
     DNSAddress,
     DNSCache,
+    DNSIncoming,
     DNSOutgoing,
     DNSPointer,
     DNSService,
@@ -25,6 +26,8 @@ from zeroconf.asyncio import AsyncZeroconf
 from zeroconf.const import (
     _CLASS_IN,
     _CLASS_IN_UNIQUE,
+    _FLAGS_AA,
+    _FLAGS_QR_RESPONSE,
     _FLAGS_TC,
     _TYPE_A,
     _TYPE_PTR,
@@ -709,3 +712,92 @@ async def test_confirm_asks_in_queries_of_one_packet(mass: MusicAssistant) -> No
     asked = [question.name for out in zeroconf.sent for question in out.questions]
     assert len(asked) == 2 * len(names)
     assert set(asked) == names
+
+
+class FakeMdnsDevice(asyncio.DatagramProtocol):
+    """A device on a local port that answers the mDNS questions sent to it directly, or not."""
+
+    def __init__(self, *, answers: bool) -> None:
+        """
+        Initialize the device.
+
+        :param answers: Whether the device answers the questions it gets.
+        """
+        self.questions: list[list[tuple[str, int]]] = []
+        self._answers = answers
+        self._transport: asyncio.DatagramTransport | None = None
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        """Keep the transport to answer on."""
+        assert isinstance(transport, asyncio.DatagramTransport)
+        self._transport = transport
+
+    def datagram_received(self, data: bytes, addr: tuple[str | Any, int]) -> None:
+        """Keep the questions and answer them to the port they came from."""
+        query = DNSIncoming(data)
+        self.questions.append([(question.name, question.type) for question in query.questions])
+        if not self._answers or self._transport is None:
+            return
+        out = DNSOutgoing(_FLAGS_QR_RESPONSE | _FLAGS_AA, multicast=False, id_=query.id)
+        for record in _airplay_records(age=0):
+            out.add_answer_at_time(record, 0)
+        for packet in out.packets():
+            self._transport.sendto(packet, addr)
+
+
+async def _start_fake_device(*, answers: bool) -> tuple[FakeMdnsDevice, asyncio.DatagramTransport]:
+    """
+    Start a fake mDNS device on a free local port.
+
+    :param answers: Whether the device answers the questions it gets.
+    """
+    transport, device = await asyncio.get_running_loop().create_datagram_endpoint(
+        lambda: FakeMdnsDevice(answers=answers), local_addr=("127.0.0.1", 0)
+    )
+    return device, transport
+
+
+@pytest.mark.usefixtures("fast_mdns_confirm")
+async def test_a_device_asked_directly_confirms_its_service(mass: MusicAssistant) -> None:
+    """A device that answers at its own address confirms the service and zeroconf gets the answer."""
+    device, transport = await _start_fake_device(answers=True)
+    aiozc = MagicMock()
+    mass.discovery._aiozc = aiozc
+    port = transport.get_extra_info("sockname")[1]
+    try:
+        with patch("music_assistant.controllers.discovery.controller._MDNS_PORT", port):
+            assert await mass.discovery.async_confirm_mdns_service(
+                AIRPLAY_TYPE, AIRPLAY_NAME, "127.0.0.1"
+            )
+    finally:
+        transport.close()
+
+    assert device.questions == [[(AIRPLAY_TYPE, _TYPE_PTR), (AIRPLAY_NAME, _TYPE_SRV)]]
+    # the pointer in the answer is what the browser follows the service by again
+    take_answer = aiozc.zeroconf.record_manager.async_updates_from_response
+    take_answer.assert_called_once()
+    answer = take_answer.call_args.args[0]
+    assert any(
+        record.type == _TYPE_PTR and record.alias == AIRPLAY_NAME for record in answer.answers()
+    )
+
+
+@pytest.mark.usefixtures("fast_mdns_confirm")
+async def test_a_device_that_does_not_answer_does_not_confirm_its_service(
+    mass: MusicAssistant,
+) -> None:
+    """A device that does not answer at its own address is asked once more, then given up on."""
+    device, transport = await _start_fake_device(answers=False)
+    aiozc = MagicMock()
+    mass.discovery._aiozc = aiozc
+    port = transport.get_extra_info("sockname")[1]
+    try:
+        with patch("music_assistant.controllers.discovery.controller._MDNS_PORT", port):
+            assert not await mass.discovery.async_confirm_mdns_service(
+                AIRPLAY_TYPE, AIRPLAY_NAME, "127.0.0.1"
+            )
+    finally:
+        transport.close()
+
+    assert len(device.questions) == 2
+    aiozc.zeroconf.record_manager.async_updates_from_response.assert_not_called()

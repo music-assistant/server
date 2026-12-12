@@ -136,7 +136,12 @@ from music_assistant.helpers.provider_access import (
 )
 from music_assistant.helpers.util import guard_single_request, parse_optional_bool
 from music_assistant.models.media_capabilities import MediaCatalogMixin
-from music_assistant.models.music_provider import PROVIDER_FETCH_ERRORS
+from music_assistant.models.music_provider import (
+    PROVIDER_FETCH_ERRORS,
+    MusicProvider,
+    describe_sync_error,
+    provider_fetch_log_level,
+)
 from music_assistant.providers.musicbrainz.provider import relation_urls
 
 if TYPE_CHECKING:
@@ -152,7 +157,6 @@ if TYPE_CHECKING:
     )
 
     from music_assistant import MusicAssistant
-    from music_assistant.models.music_provider import MusicProvider
     from music_assistant.providers.musicbrainz.models import (
         MusicBrainzArtist,
         MusicBrainzBarcodeRelease,
@@ -3705,7 +3709,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         self,
         item_id: str,
         provider_instance_id_or_domain: str,
-        assemble: Callable[[str], Awaitable[Sequence[ItemCls]]],
+        assemble: Callable[[str], Awaitable[Listing[ItemCls] | Sequence[ItemCls]]],
         *,
         search: str | None,
         sort_field: SortField | None,
@@ -3754,6 +3758,49 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             limit=limit,
             offset=offset,
             random_seed=random_seed,
+        )
+
+    async def _gather_provider_versions(
+        self, find_versions: Callable[[MusicProvider], Awaitable[Iterable[ItemCls]]]
+    ) -> Listing[ItemCls]:
+        """
+        Return the versions of an item that the music providers find, in provider order.
+
+        A provider that fails is left out (and logged), which leaves the listing incomplete.
+
+        :param find_versions: Finds the versions of the item on the given provider.
+        """
+        providers = [
+            provider
+            for provider_id in self.mass.music.get_unique_providers()
+            if isinstance(
+                provider := self.mass.music.get_visible_provider(provider_id), MusicProvider
+            )
+            and self.media_type in provider.supported_media_types
+        ]
+
+        async def _find_versions(provider: MusicProvider) -> Iterable[ItemCls] | None:
+            try:
+                return await find_versions(provider)
+            except Exception as err:
+                # provider code can fail in any way (such as on a changed api response),
+                # which must not take down the versions of the other providers
+                self.logger.log(
+                    provider_fetch_log_level(err),
+                    "Unable to find %s versions on %s: %s",
+                    self.media_type.value,
+                    provider.name,
+                    describe_sync_error(err),
+                    exc_info=err if self.logger.isEnabledFor(logging.DEBUG) else None,
+                )
+                return None
+
+        per_provider = await asyncio.gather(*(_find_versions(p) for p in providers))
+        return Listing(
+            UniqueList(
+                version for provider_versions in per_provider for version in provider_versions or ()
+            ),
+            complete=None not in per_provider,
         )
 
     @final
