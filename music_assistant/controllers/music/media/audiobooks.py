@@ -589,6 +589,9 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
         db_id = int(item_id)  # ensure integer
         cur_item = await self.get_library_item(db_id)
         stored_collections = cur_item.metadata.collections
+        sole_provider = {x.provider_instance for x in cur_item.provider_mappings} == {
+            update.provider
+        }
         metadata = update.metadata if overwrite else cur_item.metadata.update(update.metadata)
         if not overwrite and update.metadata.images is not None:
             # audiobooks have no image picker, so keep the cover in sync with the
@@ -596,7 +599,9 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
             metadata.images = update.metadata.images
         if not overwrite and update.metadata.collections is not None:
             metadata.collections = merge_audiobook_collections(
-                stored_collections or (), update.metadata.collections
+                stored_collections or (),
+                update.metadata.collections,
+                replace_existing=sole_provider,
             )
         cur_item.external_ids.update(update.external_ids)
         name = update.name if overwrite else cur_item.name
@@ -606,8 +611,6 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
         _update_narrators = [narrator for narrator in update.narrators if isinstance(narrator, str)]
         _cur_authors = [author for author in cur_item.authors if isinstance(author, str)]
         _cur_narrators = [narrator for narrator in cur_item.narrators if isinstance(narrator, str)]
-        # plain names are shared by all providers of the book, so only a sole one replaces them
-        owns_names = {x.provider_instance for x in cur_item.provider_mappings} == {update.provider}
         await self.mass.music.database.update(
             self.db_table,
             {"item_id": db_id},
@@ -619,12 +622,12 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
                 "publisher": cur_item.publisher or update.publisher,
                 "authors": serialize_to_json(
                     _update_authors
-                    if overwrite or (owns_names and _update_authors)
+                    if overwrite or (sole_provider and _update_authors)
                     else _cur_authors or _update_authors
                 ),
                 "narrators": serialize_to_json(
                     _update_narrators
-                    if overwrite or (owns_names and _update_narrators)
+                    if overwrite or (sole_provider and _update_narrators)
                     else _cur_narrators or _update_narrators
                 ),
                 "duration": update.duration if overwrite else cur_item.duration or update.duration,

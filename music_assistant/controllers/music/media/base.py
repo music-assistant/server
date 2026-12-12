@@ -284,9 +284,15 @@ class AudiobookSyncDetails(LibraryItemSyncDetails):
         :param audiobook: The audiobook as the provider currently reports it.
         """
         incoming = audiobook.metadata.collections
-        return incoming is not None and (
-            frozenset(merge_audiobook_collections(self.collections, incoming)) != self.collections
+        if incoming is None:
+            return False
+        merged = merge_audiobook_collections(
+            self.collections,
+            incoming,
+            replace_existing={x.provider_instance for x in self.provider_mappings}
+            == {audiobook.provider},
         )
+        return frozenset(merged) != self.collections
 
     def resume_point_changed(self, incoming_audiobook: Audiobook) -> bool:
         """

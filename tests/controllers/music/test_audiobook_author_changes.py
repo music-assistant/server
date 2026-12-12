@@ -141,6 +141,7 @@ async def _settled(mass: MusicAssistant, provider: _Provider, book: Audiobook) -
     return not (
         provider._library_item_needs_update(details, book)
         or details.authors_narrators_changed(book)
+        or details.collections_changed(book)
     )
 
 
@@ -325,6 +326,32 @@ async def test_each_provider_replaces_only_its_own_links(mass: MusicAssistant) -
     assert await _linked(mass, db_id, ArtistType.AUTHOR) == {"Jane Austen", "Cassandra Austen"}
     assert await _settled(mass, provider_a, book_a)
     assert await _settled(mass, provider_b, corrected_b)
+
+
+async def test_shared_series_settle_across_providers(mass: MusicAssistant) -> None:
+    """Alternating syncs can add series but cannot undo the other source's changes."""
+    provider_a = _provider(mass, INSTANCE_A, linked=False)
+    provider_b = _provider(mass, INSTANCE_B, linked=False)
+    a = _book(instance_id=INSTANCE_A)
+    b = _book(instance_id=INSTANCE_B)
+    saga = MediaItemCollection(title="Saga", sequence="2")
+    other = MediaItemCollection(title="Other", sequence="3")
+    a.metadata.collections = UniqueList([saga, MediaItemCollection(title="Other")])
+    db_id = await _sync(provider_a, a)
+    b.metadata.collections = UniqueList()
+    books = mass.music.audiobooks
+    await books.update_item_in_library(db_id, b)
+    assert await _settled(mass, provider_b, b)
+
+    extra = MediaItemCollection(title="Extra")
+    b.metadata.collections = UniqueList(
+        [MediaItemCollection(title="Saga", sequence="4"), other, extra]
+    )
+    await _sync(provider_b, b)
+    await _sync(provider_a, a)
+    assert (await books.get_library_item(db_id)).metadata.collections == [saga, other, extra]
+    assert await _settled(mass, provider_a, a)
+    assert await _settled(mass, provider_b, b)
 
 
 async def test_plain_names_of_two_providers_do_not_take_turns(mass: MusicAssistant) -> None:
