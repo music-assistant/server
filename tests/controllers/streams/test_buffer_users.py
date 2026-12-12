@@ -32,6 +32,8 @@ from music_assistant_models.player import PlayerMedia
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer, BufferUser
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.item_claims import ItemClaim
+from music_assistant.controllers.streams.live_sources import LiveSources
+from music_assistant.controllers.streams.queue_stream_requests import QueueStreamRequests
 from music_assistant.models.music_provider import ProviderStreamLimitError
 from tests.controllers.streams.route_rig import real_streams_controller
 from tests.controllers.streams.stream_slot_rig import (
@@ -60,7 +62,7 @@ ROUTE_STUBS = {
     "get_crossfade_mode": "the queue has no crossfade",
     "serves_as_file": "the speaker gets a stream, not a file",
     "_select_item_crossfade_mode": "not exercised by these tests yet",
-    "_mark_served_to_end": "not exercised by these tests yet",
+    "_queue_stream_requests.mark_served_to_end": "not exercised by these tests yet",
     "_update_audio_processing_context": "not exercised by these tests yet",
 }
 
@@ -818,8 +820,6 @@ def _start_request(
     ctrl = real_streams_controller(rig.mass, rig.audio, ROUTE_STUBS)
     ctrl.logger = Mock()
     ctrl._log_request = Mock()
-    ctrl._open_item_streams = {}
-    ctrl._ended_item_streams = {}
     ctrl._active_output_streams = 0
     ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
     ctrl.serves_as_file.return_value = False
@@ -858,9 +858,10 @@ def _direct_pcm_stream(rig: SlotRig, queue_item: QueueItem) -> AsyncGenerator[by
     ctrl.audio = rig.audio
     ctrl.logger = Mock()
     ctrl._active_output_streams = 0
-    ctrl._items_served_to_end = {}
+    ctrl._queue_stream_requests = QueueStreamRequests(ctrl)
     ctrl._boundary_mix_owners = {}
-    ctrl._get_live_audio_source_session = Mock(return_value=None)
+    ctrl._live_sources = LiveSources(ctrl)
+    ctrl._live_sources.get_live_audio_source_session = Mock(return_value=None)
     ctrl._update_audio_processing_context = Mock()
     media = PlayerMedia(
         uri=queue_item.uri,

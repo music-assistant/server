@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, Any, Concatenate, NotRequired, TypedDict, over
 
 from music_assistant_models.enums import PlaybackState, PlayerType
 from music_assistant_models.errors import (
-    InsufficientPermissions,
     MusicAssistantError,
     PlayerCommandFailed,
     PlayerUnavailableError,
@@ -27,10 +26,7 @@ from music_assistant.controllers.players.constants import (
     PlayerLockPurpose,
     SwitchedOffAction,
 )
-from music_assistant.controllers.webserver.helpers.auth_middleware import (
-    get_current_user,
-    has_player_access,
-)
+from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 
 if TYPE_CHECKING:
     import logging
@@ -154,10 +150,8 @@ def handle_player_command[PlayerControllerT: "_PlayerControllerBase", **P, R](  
                 args = (player.player_id, *args[1:])  # type: ignore[assignment]
 
             current_user = get_current_user()
-            if current_user and not has_player_access(current_user, player.player_id, player):
-                msg = f"{current_user.username} does not have access to player {player.name}"
-                raise InsufficientPermissions(msg)
-            if to_playback_owner and (owner := self._resolve_playback_owner(player)) is not player:
+            self.check_player_access(player.player_id)
+            if to_playback_owner and (owner := self.get_playback_owner(player)) is not player:
                 self.check_player_access(owner.player_id)
 
             self.logger.debug(
@@ -168,7 +162,7 @@ def handle_player_command[PlayerControllerT: "_PlayerControllerBase", **P, R](  
             )
 
             if ignored_while_announcing:
-                target = self._resolve_playback_owner(player) if to_playback_owner else player
+                target = self.get_playback_owner(player) if to_playback_owner else player
                 if any(
                     item.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS)
                     and not self.holds_player_lock(item.player_id)
@@ -191,7 +185,7 @@ def handle_player_command[PlayerControllerT: "_PlayerControllerBase", **P, R](  
                     translation_args=[player.name],
                 )
             if switched_off == SwitchedOffAction.CANCEL_POWER_ON:
-                self._cancel_member_power_ons(player, self._resolve_playback_owner(player))
+                self._cancel_member_power_ons(player, self.get_playback_owner(player))
             if is_switched_off and switched_off in (
                 SwitchedOffAction.IGNORE,
                 SwitchedOffAction.CANCEL_POWER_ON,
@@ -206,7 +200,7 @@ def handle_player_command[PlayerControllerT: "_PlayerControllerBase", **P, R](  
                 return
 
             try:
-                target = self._resolve_playback_owner(player) if to_playback_owner else player
+                target = self.get_playback_owner(player) if to_playback_owner else player
                 # the queue the target plays, which shows the start from the start of the
                 # power on while it does not play
                 queue_id = target.active_source or target.player_id

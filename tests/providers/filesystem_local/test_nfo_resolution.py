@@ -15,6 +15,7 @@ from music_assistant.controllers.cache import BYPASS_CACHE
 from music_assistant.helpers.util import parse_title_and_version
 from music_assistant.providers.filesystem_local import _ONDEMAND_NFO_ITEMS, LocalFileSystemProvider
 from music_assistant.providers.filesystem_local.helpers import FileSystemItem
+from music_assistant.providers.filesystem_local.missing_tags import AlbumTracks
 
 INSTANCE_ID = "filesystem_local--test"
 ALBUM_MBID = "11111111-1111-1111-1111-111111111111"
@@ -1948,7 +1949,7 @@ async def test_parse_album_relaxed_match_never_trusts_a_folder_the_nfo_tier_reje
 # --- missing ALBUMARTIST tag falls back to the album folder's album.nfo ------------------
 
 
-def _missing_album_artist_provider(nfo_data: bytes, fallback_action: str) -> Any:
+def _missing_album_artist_provider(nfo_data: bytes) -> Any:
     """Build a provider where "Artist/My Album/album.nfo" holds the given data."""
     provider = _provider()
     provider.manifest = MagicMock(domain="filesystem_local")
@@ -1957,7 +1958,7 @@ def _missing_album_artist_provider(nfo_data: bytes, fallback_action: str) -> Any
     provider.cache.get = AsyncMock(return_value=None)
     provider.cache.set = AsyncMock()
     provider._resolve_artists_with_mbids = AsyncMock(return_value=[])
-    provider.config.get_value = MagicMock(return_value=fallback_action)
+    provider._album_tracks = AlbumTracks(provider)
     provider._parse_artist = AsyncMock(
         side_effect=lambda name, **_kw: Artist(
             item_id=name, provider=INSTANCE_ID, name=name, provider_mappings=set()
@@ -1980,15 +1981,17 @@ def _missing_album_artist_tags() -> Any:
         year=None,
         album_type=AlbumType.ALBUM,
         filename="track.mp3",
+        disc=None,
+        track=None,
+        is_compilation=False,
     )
 
 
 async def test_parse_album_uses_nfo_album_artist_when_tag_is_missing() -> None:
-    """A single albumartist in the album folder's album.nfo beats the configured fallback."""
+    """A single albumartist in the album folder's album.nfo beats the tracks of the album."""
     provider = _missing_album_artist_provider(
         b"<album><title>My Album</title><albumartist>The Beatles</albumartist>"
-        b"<year>1969</year></album>",
-        fallback_action="track_artist",
+        b"<year>1969</year></album>"
     )
 
     album = await provider._parse_album(
@@ -2001,12 +2004,11 @@ async def test_parse_album_uses_nfo_album_artist_when_tag_is_missing() -> None:
     assert provider._read_file.await_count == 1
 
 
-async def test_parse_album_keeps_configured_fallback_for_compilation_nfo() -> None:
-    """Repeated albumartist entries are ambiguous, so the configured fallback still applies."""
+async def test_parse_album_lets_the_tracks_decide_for_compilation_nfo() -> None:
+    """Repeated albumartist entries are ambiguous, so the tracks of the album decide."""
     provider = _missing_album_artist_provider(
         b"<album><title>My Album</title>"
-        b"<albumartist>Artist A</albumartist><albumartist>Artist B</albumartist></album>",
-        fallback_action="track_artist",
+        b"<albumartist>Artist A</albumartist><albumartist>Artist B</albumartist></album>"
     )
 
     album = await provider._parse_album(
@@ -2018,9 +2020,7 @@ async def test_parse_album_keeps_configured_fallback_for_compilation_nfo() -> No
 
 async def test_parse_album_warns_once_per_folder_for_missing_album_artist() -> None:
     """Only the first track of a folder warns, so an untagged album cannot flood the log."""
-    provider = _missing_album_artist_provider(
-        b"<album><title>My Album</title></album>", fallback_action="various_artists"
-    )
+    provider = _missing_album_artist_provider(b"<album><title>My Album</title></album>")
 
     for filename in ("t1.mp3", "t2.mp3", "t3.mp3"):
         await provider._parse_album(
@@ -2033,9 +2033,7 @@ async def test_parse_album_warns_once_per_folder_for_missing_album_artist() -> N
 
 async def test_parse_album_warns_for_every_folder_missing_an_album_artist() -> None:
     """Deduplication is per folder, so a second untagged album still gets its own warning."""
-    provider = _missing_album_artist_provider(
-        b"<album><title>My Album</title></album>", fallback_action="various_artists"
-    )
+    provider = _missing_album_artist_provider(b"<album><title>My Album</title></album>")
 
     await provider._parse_album(
         track_path="Artist/My Album/t1.mp3", track_tags=_missing_album_artist_tags()
@@ -2045,16 +2043,3 @@ async def test_parse_album_warns_for_every_folder_missing_an_album_artist() -> N
     )
 
     assert provider.logger.warning.call_count == 2
-
-
-async def test_parse_album_folder_name_fallback_uses_track_artists_at_share_root() -> None:
-    """An album folder at the share root has no artist folder, so track artists are used."""
-    provider = _missing_album_artist_provider(
-        b"<album><title>My Album</title></album>", fallback_action="folder_name"
-    )
-
-    album = await provider._parse_album(
-        track_path="Track Artist - My Album/t1.mp3", track_tags=_missing_album_artist_tags()
-    )
-
-    assert [artist.name for artist in album.artists] == ["Track Artist"]

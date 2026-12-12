@@ -112,6 +112,8 @@ class MusicBrainzArtistCredit(DataClassDictMixin):
 
     name: str
     artist: MusicBrainzArtist
+    # what follows the name in the credit as written, such as " & " or " feat. "
+    joinphrase: str = ""
 
 
 @dataclass
@@ -180,6 +182,8 @@ class MusicBrainzTrack(DataClassDictMixin):
     length: int | None = None
     position: int | None = None
     recording: MusicBrainzRecording | None = None
+    # the credit of the track on its release, which may differ from that of the recording
+    artist_credit: list[MusicBrainzArtistCredit] = field(default_factory=list)
 
     @classmethod
     def from_raw(cls, data: Any) -> MusicBrainzTrack:

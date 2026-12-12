@@ -388,14 +388,13 @@ def is_own_client_player(player: Player | None) -> bool:
     Return whether the given player is the private client player the caller connected on.
 
     A private client player (browser session, desktop or mobile app) is bound to the
-    connection that announced it, so its owner may always use it regardless of their
-    player filter. Only private players qualify, so a shared speaker cannot be claimed
-    by announcing its id. Another user the caller acts as never connected on it, so it does
-    not count for them.
+    connections of the browser or app it runs in, so its owner may always use it regardless
+    of their player filter. Only private players qualify, so a shared speaker never counts.
+    Another user the caller acts as never connected on it, so it does not count for them.
 
     :param player: The player to check, or None.
     """
-    # a client announces the id of its own protocol, which is attached to its player
+    # a connection is bound to the id of its client's own protocol, attached to its player
     client_protocol = (
         player.attached_protocols.get(get_sendspin_player_id() or "") if player else None
     )

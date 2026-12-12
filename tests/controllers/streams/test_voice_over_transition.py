@@ -20,6 +20,7 @@ from tests.controllers.streams.transition_rig import (
     TEST_PCM_FORMAT,
     TRACK_SECONDS,
     drain_flow_stream,
+    install_item_streams,
     reported_crossfade_modes,
     track_without_overlap,
     voice_over_clip,
@@ -32,21 +33,6 @@ if TYPE_CHECKING:
     import pytest
 
     from music_assistant.controllers.streams.audio import StreamsAudio
-
-
-def _install_item_streams(monkeypatch: pytest.MonkeyPatch, audio: StreamsAudio) -> None:
-    """Serve each queue item for the length of its declared duration."""
-
-    async def _item_stream(
-        queue_item: SimpleNamespace, *_args: object, **_kwargs: object
-    ) -> AsyncGenerator[bytes]:
-        seconds = queue_item.streamdetails.duration - int(queue_item.streamdetails.seek_position)
-        marker = 0x10 if queue_item.queue_item_id == "item-1" else 0x40
-        for _ in range(seconds):
-            yield bytes([marker]) * SAMPLE_SIZE
-            await asyncio.sleep(0)
-
-    monkeypatch.setattr(audio, "get_queue_item_stream", _item_stream)
 
 
 def _flow(audio: StreamsAudio, queue: SimpleNamespace, start: SimpleNamespace) -> Any:
@@ -66,7 +52,7 @@ async def test_clip_plays_over_the_start_of_the_declared_track(
     audio, queue, mass = voice_over_flow_audio(
         monkeypatch, next_item=track, load_next=[track, QueueEmpty]
     )
-    _install_item_streams(monkeypatch, audio)
+    install_item_streams(monkeypatch, audio)
 
     output = await drain_flow_stream(_flow(audio, queue, clip))
 
@@ -97,7 +83,7 @@ async def test_clip_tail_plays_plainly_when_another_item_follows(
     audio, queue, _mass = voice_over_flow_audio(
         monkeypatch, next_item=other, load_next=[other, QueueEmpty]
     )
-    _install_item_streams(monkeypatch, audio)
+    install_item_streams(monkeypatch, audio)
 
     output = await drain_flow_stream(_flow(audio, queue, clip))
 
@@ -120,7 +106,7 @@ async def test_clip_tail_plays_plainly_when_the_loaded_item_is_not_the_declared_
     audio, queue, _mass = voice_over_flow_audio(
         monkeypatch, next_item=track, load_next=[other, QueueEmpty]
     )
-    _install_item_streams(monkeypatch, audio)
+    install_item_streams(monkeypatch, audio)
 
     output = await drain_flow_stream(_flow(audio, queue, clip))
 
@@ -144,7 +130,7 @@ async def test_an_overlap_below_the_floor_is_a_plain_cut(
     audio, queue, _mass = voice_over_flow_audio(
         monkeypatch, next_item=track, load_next=[track, QueueEmpty]
     )
-    _install_item_streams(monkeypatch, audio)
+    install_item_streams(monkeypatch, audio)
 
     output = await drain_flow_stream(_flow(audio, queue, clip))
 
@@ -220,7 +206,7 @@ async def test_clip_plays_over_the_track_with_crossfade_disabled(
         load_next=[track, QueueEmpty],
         crossfade_mode=CrossfadeMode.DISABLED,
     )
-    _install_item_streams(monkeypatch, audio)
+    install_item_streams(monkeypatch, audio)
 
     output = await drain_flow_stream(_flow(audio, queue, clip))
 
@@ -246,7 +232,7 @@ async def test_track_after_the_voice_over_crossfades_as_configured(
     mass.player_queues.get_next_item.side_effect = lambda _queue_id, item_id: (
         track if item_id == "item-1" else third
     )
-    _install_item_streams(monkeypatch, audio)
+    install_item_streams(monkeypatch, audio)
 
     await drain_flow_stream(_flow(audio, queue, clip))
 
@@ -274,7 +260,7 @@ async def test_a_track_that_declares_its_own_overlap_is_still_crossfaded_into(
     mass.player_queues.get_next_item.side_effect = lambda _queue_id, item_id: (
         declaring if item_id == "item-0" else track
     )
-    _install_item_streams(monkeypatch, audio)
+    install_item_streams(monkeypatch, audio)
 
     await drain_flow_stream(_flow(audio, queue, first))
 
@@ -296,7 +282,7 @@ async def test_clip_cuts_to_the_track_when_its_audio_is_late(
     audio, queue, _mass = voice_over_flow_audio(
         monkeypatch, next_item=track, load_next=[track, QueueEmpty]
     )
-    _install_item_streams(monkeypatch, audio)
+    install_item_streams(monkeypatch, audio)
     # the play-out paces itself at playback speed; this test is about what is left of it
     real_sleep = asyncio.sleep
 

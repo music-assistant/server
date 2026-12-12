@@ -56,6 +56,7 @@ def _make_provider(player: SendspinBasePlayer | None) -> SendspinProvider:
     provider._announced_clients = set()
     provider._hass_auto_pairer = Mock()
     provider._local_auto_pairer = Mock()
+    provider._bridge_receiver_pairer = Mock()
     return provider
 
 

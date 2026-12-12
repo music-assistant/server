@@ -14,7 +14,10 @@ import weakref
 from typing import TYPE_CHECKING, Any, Final
 
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
-from music_assistant.controllers.streams.constants import STREAMDETAILS_INBAND_TITLE_KEY
+from music_assistant.controllers.streams.constants import (
+    STREAMDETAILS_INBAND_TITLE_KEY,
+    STREAMDETAILS_STATION_TITLE_KEY,
+)
 
 if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails
@@ -26,13 +29,15 @@ STREAMDETAILS_PENDING_INBAND_TITLES_KEY: Final[str] = "pending_inband_stream_tit
 INBAND_TITLE_MAX_LEAD_SECONDS: Final[int] = 60
 # the most titles kept waiting, a station does not change the title that often
 MAX_PENDING_INBAND_TITLES: Final[int] = 10
-# StreamDetails.data key with the last position the player reported, and the seconds of
-# the stream it played before it last started its count anew, as (elapsed, offset)
-STREAMDETAILS_HEARD_POSITION_KEY: Final[str] = "inband_title_heard_position"
-# a position this far behind the last one is a count started anew, not a late report
-PLAYER_POSITION_RESET_SECONDS: Final[int] = 5
-# StreamDetails.data key with a weak reference to the buffer the positions above count in
+# StreamDetails.data key with a weak reference to the buffer the waiting titles count in
 STREAMDETAILS_INBAND_TITLE_BUFFER_KEY: Final[str] = "inband_title_buffer"
+# the StreamDetails.data keys of the title state, which a station keeps when it restarts
+_TITLE_STATE_KEYS: Final[tuple[str, ...]] = (
+    STREAMDETAILS_INBAND_TITLE_KEY,
+    STREAMDETAILS_PENDING_INBAND_TITLES_KEY,
+    STREAMDETAILS_INBAND_TITLE_BUFFER_KEY,
+    STREAMDETAILS_STATION_TITLE_KEY,
+)
 
 
 def record_inband_title(streamdetails: StreamDetails, title: str) -> str | None:
@@ -78,14 +83,13 @@ def apply_heard_inband_title(streamdetails: StreamDetails, elapsed_time: float) 
     if not data or STREAMDETAILS_PENDING_INBAND_TITLES_KEY not in data:
         return False
     _start_again_on_new_buffer(streamdetails, data)
-    stream_position = _heard_stream_position(data, elapsed_time)
     if not (pending := data[STREAMDETAILS_PENDING_INBAND_TITLES_KEY]):
         return False
     now = time.monotonic()
     heard = [
         entry
         for entry in pending
-        if entry[0] <= stream_position or now - entry[1] >= INBAND_TITLE_MAX_LEAD_SECONDS
+        if entry[0] <= elapsed_time or now - entry[1] >= INBAND_TITLE_MAX_LEAD_SECONDS
     ]
     if not heard:
         return False
@@ -97,20 +101,20 @@ def apply_heard_inband_title(streamdetails: StreamDetails, elapsed_time: float) 
     return True
 
 
-def _heard_stream_position(data: dict[str, Any], elapsed_time: float) -> float:
+def keep_title_state(
+    data: dict[str, Any] | None, fresh_data: dict[str, Any] | None
+) -> dict[str, Any] | None:
     """
-    Return the second of the stream the listener hears, from the position of the player.
+    Return the data of fresh stream details, with the title state of the old data.
 
-    :param data: The data of the stream details of the playing radio stream.
-    :param elapsed_time: The position the player reports.
+    A radio stream that restarts on fresh stream details plays on into the same buffer: a
+    title it repeats is not new, and a title still waiting keeps its place in the stream.
+
+    :param data: The data of the stream details the fresh ones replace.
+    :param fresh_data: The data of the fresh stream details.
     """
-    # some players (Sonos) start their count at 0 again when a new title reaches them,
-    # so the seconds played before that are added to what they report
-    last_elapsed, offset = data.get(STREAMDETAILS_HEARD_POSITION_KEY, (0.0, 0.0))
-    if elapsed_time < last_elapsed - PLAYER_POSITION_RESET_SECONDS:
-        offset += last_elapsed - elapsed_time
-    data[STREAMDETAILS_HEARD_POSITION_KEY] = (elapsed_time, offset)
-    return float(elapsed_time + offset)
+    state = {key: data[key] for key in _TITLE_STATE_KEYS if key in data} if data else {}
+    return {**(fresh_data or {}), **state} if state else fresh_data
 
 
 def _start_again_on_new_buffer(streamdetails: StreamDetails, data: dict[str, Any]) -> None:
@@ -121,7 +125,7 @@ def _start_again_on_new_buffer(streamdetails: StreamDetails, data: dict[str, Any
     :param data: The data of these stream details.
     """
     # a stream played again reuses its stream details with a new buffer that counts from
-    # 0, and the player starts at 0 too: that is no count started anew by the player
+    # 0, so a title still waiting for a position in the earlier buffer is never heard
     buffer = streamdetails.buffer
     if not isinstance(buffer, AudioBuffer):
         return
@@ -129,6 +133,5 @@ def _start_again_on_new_buffer(streamdetails: StreamDetails, data: dict[str, Any
     if known_buffer is not None and known_buffer() is buffer:
         return
     data[STREAMDETAILS_INBAND_TITLE_BUFFER_KEY] = weakref.ref(buffer)
-    data.pop(STREAMDETAILS_HEARD_POSITION_KEY, None)
     if pending := data.get(STREAMDETAILS_PENDING_INBAND_TITLES_KEY):
         pending.clear()

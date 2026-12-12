@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import stat
+import time
 from contextlib import suppress
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +18,7 @@ import pytest
 from music_assistant_models.enums import ContentType, RepeatMode, StreamType
 from music_assistant_models.errors import AudioError
 
+from music_assistant.controllers.streams.constants import LIVE_SOURCE_INPUT_BURST
 from music_assistant.providers.spotify_connect.base import (
     AUDIO_QUALITY_HIGH,
     AUDIO_QUALITY_LOSSLESS,
@@ -39,6 +42,7 @@ from music_assistant.providers.spotify_connect.soloist.runtime import (
     ConsentRequiredError,
     SoloistAuthState,
     SoloistCommandResult,
+    SoloistContextChanged,
     SoloistDeviceChanged,
     SoloistEntity,
     SoloistErrorMessage,
@@ -829,7 +833,12 @@ async def test_get_stream_source_named_pipe_with_readrate_pacing() -> None:
 
     assert source.stream_type is StreamType.NAMED_PIPE
     assert source.path == str(sink.fifo_path)
-    assert source.extra_input_args == ["-readrate", "1", "-readrate_initial_burst", "0.5"]
+    assert source.extra_input_args == [
+        "-readrate",
+        "1",
+        "-readrate_initial_burst",
+        str(LIVE_SOURCE_INPUT_BURST),
+    ]
 
 
 @pytest.mark.parametrize("sink_generation", [1, 0])
@@ -1369,6 +1378,246 @@ async def test_playback_state_snapshot_emits_metadata_for_unseen_track() -> None
     assert events[0].metadata.track_uri == "spotify:track:t1"
 
 
+def _session_state(
+    status: str, *, is_active: bool | None = None, context: str = "spotify:playlist:ctx"
+) -> SoloistPlaybackState:
+    """Build a playback state of track t1 in the given context."""
+    return SoloistPlaybackState(
+        status=status,
+        item=SoloistEntity(uri="spotify:track:t1", entity_type="track"),
+        context=SoloistEntity(uri=context, entity_type="playlist"),
+        is_active=is_active,
+    )
+
+
+async def test_another_devices_session_passes_only_its_context() -> None:
+    """While the device is not the active one, the session it mirrors is not its own state."""
+    backend, events = _make_backend()
+    position = SoloistPosition(position_ms=1000, timestamp_ms=1, speed=1.0)
+
+    await backend._handle_event(_event("device_changed", SoloistDeviceChanged(is_active=False)))
+    for event_type, data in (
+        ("playback_changed", _session_state("playing")),
+        ("track_changed", SoloistTrackChanged(item=_session_state("playing").item)),
+        ("position_sync", SoloistPositionSync(position=position)),
+        ("options_changed", SoloistOptionsChanged(options=SoloistPlaybackOptions())),
+        ("queue_changed", SoloistQueueChanged()),
+        (
+            "context_changed",
+            SoloistContextChanged(
+                context=SoloistEntity(uri="spotify:album:next", entity_type="album")
+            ),
+        ),
+    ):
+        await backend._handle_event(_event(event_type, data))
+
+    assert [event.type for event in events] == [
+        BackendEventType.SESSION_INACTIVE,
+        *[BackendEventType.OTHER] * 6,
+    ]
+    # the context still reaches the provider, which takes playback back with it
+    assert events[1].context_uri == "spotify:playlist:ctx"
+    assert events[-1].context_uri == "spotify:album:next"
+
+
+async def test_inactive_snapshot_marks_another_devices_session() -> None:
+    """A snapshot saying the device is not active is not its state, nor are the deltas after it."""
+    backend, events = _make_backend()
+
+    await backend._handle_event(
+        _event("playback_state", _session_state("playing", is_active=False))
+    )
+    await backend._handle_event(_event("playback_changed", _session_state("paused")))
+
+    assert [event.type for event in events] == [BackendEventType.OTHER, BackendEventType.OTHER]
+
+
+async def test_session_is_reported_again_once_the_device_is_active() -> None:
+    """Becoming the active device reports the session as its own, with its metadata."""
+    backend, events = _make_backend()
+    await backend._handle_event(
+        _event("playback_state", _session_state("playing", is_active=False))
+    )
+    events.clear()
+
+    await backend._handle_event(_event("device_changed", SoloistDeviceChanged(is_active=True)))
+    await backend._handle_event(_event("playback_state", _session_state("playing", is_active=True)))
+
+    assert [event.type for event in events] == [
+        BackendEventType.SESSION_ACTIVE,
+        BackendEventType.METADATA,
+        BackendEventType.PLAYING,
+    ]
+
+
+async def test_session_picked_in_the_app_is_reported_as_playing() -> None:
+    """A session handed over from the Spotify app, announced by device_changed only, plays."""
+    backend, events = _make_backend()
+    client = AsyncMock()
+    backend._client = client
+    replies: list[asyncio.Task[None]] = []
+
+    async def _reply() -> None:
+        state = _session_state("playing", is_active=True)
+        await backend._handle_event(_event("playback_state", state))
+
+    client.get_state.side_effect = lambda: replies.append(asyncio.create_task(_reply()))
+    await backend._handle_event(
+        _event("playback_state", _session_state("playing", is_active=False))
+    )
+    events.clear()
+
+    await backend._handle_event(_event("device_changed", SoloistDeviceChanged(is_active=True)))
+    await asyncio.gather(*replies)
+
+    client.get_state.assert_awaited_once()
+    assert [event.type for event in events] == [
+        BackendEventType.SESSION_ACTIVE,
+        BackendEventType.METADATA,
+        BackendEventType.PLAYING,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("status", "status_event", "speed", "expected_s"),
+    [
+        pytest.param("playing", BackendEventType.PLAYING, 1.0, 22.0, id="playing"),
+        pytest.param("paused", BackendEventType.PAUSED, 0.0, 20.0, id="paused"),
+    ],
+)
+async def test_session_position_is_reported_once_the_device_is_active(
+    status: str, status_event: BackendEventType, speed: float, expected_s: float
+) -> None:
+    """The first snapshot after the device became active reports the session's position now."""
+    backend, events = _make_backend()
+    # the position was 20 s two seconds ago
+    position = SoloistPosition(
+        position_ms=20000, timestamp_ms=int(time.time() * 1000) - 2000, speed=speed
+    )
+    state = replace(_session_state(status, is_active=True), position=position)
+    await backend._handle_event(
+        _event("playback_state", replace(state, is_active=False, status="playing"))
+    )
+    events.clear()
+
+    await backend._handle_event(_event("device_changed", SoloistDeviceChanged(is_active=True)))
+    await backend._handle_event(_event("playback_state", state))
+    await backend._handle_event(_event("playback_state", state))
+
+    assert [event.type for event in events] == [
+        BackendEventType.SESSION_ACTIVE,
+        BackendEventType.METADATA,
+        BackendEventType.POSITION,
+        status_event,
+        status_event,
+    ]
+    assert events[2].position == pytest.approx(expected_s, abs=0.5)
+
+
+@pytest.mark.parametrize(
+    ("status", "context", "resumed", "started"),
+    [
+        pytest.param("paused", "spotify:playlist:ctx", True, False, id="paused-same-context"),
+        pytest.param("playing", "spotify:playlist:ctx", False, False, id="playing-same-context"),
+        pytest.param("paused", "spotify:album:other", False, True, id="other-context"),
+        pytest.param("idle", "spotify:playlist:ctx", False, True, id="idle"),
+    ],
+)
+async def test_play_continues_the_session_it_took_over(
+    status: str, context: str, resumed: bool, started: bool
+) -> None:
+    """Play keeps the track and position of a session of the same context the activation moved."""
+    backend, _events = _make_backend()
+    client = AsyncMock()
+    backend._client = client
+
+    async def _report_state() -> None:
+        state = _session_state(status, is_active=True, context=context)
+        await backend._handle_event(_event("playback_state", state))
+
+    client.get_state.side_effect = _report_state
+
+    await backend.play("spotify:playlist:ctx")
+
+    client.activate.assert_awaited_once_with(await_result=True)
+    assert client.resume.await_count == int(resumed)
+    if started:
+        client.play.assert_awaited_once_with("spotify:playlist:ctx")
+    else:
+        client.play.assert_not_awaited()
+
+
+async def test_play_keeps_a_session_that_lands_after_the_activation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session moving over from another device keeps playing when it lands later."""
+    monkeypatch.setattr(soloist_backend, "ACTIVATION_STATE_TIMEOUT_S", 0.5)
+    backend, _events = _make_backend()
+    client = AsyncMock()
+    backend._client = client
+    landing: list[asyncio.Task[None]] = []
+
+    async def _land() -> None:
+        await asyncio.sleep(0.01)
+        await backend._handle_event(_event("device_changed", SoloistDeviceChanged(is_active=True)))
+
+    async def _report_state() -> None:
+        if client.get_state.await_count == 1:
+            # the session still plays on the other device, and only device_changed reports it moved
+            state = _session_state("playing", is_active=False)
+            landing.append(asyncio.create_task(_land()))
+        else:
+            state = _session_state("playing", is_active=True)
+        await backend._handle_event(_event("playback_state", state))
+
+    client.get_state.side_effect = _report_state
+
+    await backend.play("spotify:playlist:ctx")
+
+    assert client.get_state.await_count == 2
+    client.resume.assert_not_awaited()
+    client.play.assert_not_awaited()
+
+
+async def test_concurrent_plays_share_one_activation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A play() made while another is still activating continues the same session."""
+    monkeypatch.setattr(soloist_backend, "ACTIVATION_STATE_TIMEOUT_S", 0.2)
+    backend, _events = _make_backend()
+    client = AsyncMock()
+    backend._client = client
+
+    async def _activate(**_kwargs: Any) -> None:
+        await asyncio.sleep(0.01)
+
+    async def _report_state() -> None:
+        state = _session_state("playing", is_active=True)
+        await backend._handle_event(_event("playback_state", state))
+
+    client.activate.side_effect = _activate
+    client.get_state.side_effect = _report_state
+
+    await asyncio.gather(backend.play("spotify:playlist:ctx"), backend.play("spotify:playlist:ctx"))
+
+    client.activate.assert_awaited_once_with(await_result=True)
+    client.play.assert_not_awaited()
+
+
+async def test_play_starts_the_context_when_no_session_is_reported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a reported session after the activation, play starts the context."""
+    monkeypatch.setattr(soloist_backend, "ACTIVATION_STATE_TIMEOUT_S", 0.01)
+    backend, _events = _make_backend()
+    client = AsyncMock()
+    backend._client = client
+
+    await backend.play("spotify:playlist:ctx")
+
+    client.activate.assert_awaited_once_with(await_result=True)
+    client.resume.assert_not_awaited()
+    client.play.assert_awaited_once_with("spotify:playlist:ctx")
+
+
 def test_sink_prefix_is_sanitized() -> None:
     """Characters unsafe for PA sink names are stripped from the identity key."""
     backend, _events = _make_backend(identity_key="weird id!*")
@@ -1445,8 +1694,9 @@ async def test_spoken_content_is_never_advertised_as_lossless(
     assert backend.audio_format.content_type is content_type
 
 
-async def test_transport_commands_map_to_client() -> None:
+async def test_transport_commands_map_to_client(monkeypatch: pytest.MonkeyPatch) -> None:
     """Transport commands map 1:1 onto the SoloistClient methods."""
+    monkeypatch.setattr(soloist_backend, "ACTIVATION_STATE_TIMEOUT_S", 0.01)
     backend, _events = _make_backend()
     client = AsyncMock()
     backend._client = client

@@ -175,6 +175,25 @@ async def test_the_next_batch_is_ordered_behind_the_last_ordered_item(
     assert queue_data.fade_ordered_until == f"t{start}"
 
 
+async def test_the_next_batch_is_ordered_behind_the_saved_batch_end_after_a_restart(
+    ordered_batches: list[tuple[list[str], str | None]],
+) -> None:
+    """A queue saved with a batch end ahead of the player orders its next batch after a restart."""
+    ctrl, queue_data = _controller(current_index=20)
+    queue_data.fade_ordered_until = "t24"
+    items = list(queue_data.items)
+
+    restored = PlayerQueueData.from_cache(queue_data.to_cache(), queue_data.items_to_cache())
+    # the player plays the restored queue from where it was, with Smart Fades on
+    restored.queue.index_in_buffer = 20
+    restored.queue.smart_fades_active = True
+    ctrl._queue_data = {QUEUE_ID: restored}
+    await ctrl._smart_shuffle.order_next_batch(QUEUE_ID)
+
+    assert ordered_batches == [(_ids(items[25 : 25 + SMART_FADE_ORDERING_BATCH]), "t24")]
+    assert restored.fade_ordered_until == "t25"
+
+
 @pytest.mark.parametrize("ordered_until", [None, "t5", "t11"])
 async def test_playback_waits_for_the_next_shuffle_without_a_batch_end_ahead(
     ordered_batches: list[tuple[list[str], str | None]], ordered_until: str | None

@@ -75,12 +75,11 @@ class TestFinalPlaybackStateWithActiveProtocol:
         controller: PlayerController,
     ) -> None:
         """
-        An IDLE audio protocol makes the player report IDLE (regression guard).
+        An IDLE audio protocol makes the player report IDLE.
 
-        Previously the player would fall through to the parent/group state when
-        the protocol was IDLE, which could create a circular state inheritance
-        in sync groups and leave the group stuck in PLAYING forever. The
-        active protocol is now the source of truth regardless of its state.
+        The active protocol is the source of truth regardless of its state: falling
+        through to the parent/group state when the protocol is IDLE could create a
+        circular state inheritance in sync groups and leave the group stuck in PLAYING.
         """
         player, native = attach_mock(provider, "native_1", "Test Player")
         # Native protocol still reports PLAYING (e.g. a Sonos that's outputting

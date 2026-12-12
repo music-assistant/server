@@ -6,7 +6,7 @@ import asyncio
 from contextlib import aclosing
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import aiohttp
 import numpy as np
@@ -17,6 +17,7 @@ from music_assistant_models.enums import (
     ContentType,
     CrossfadeMode,
     MediaType,
+    ProviderType,
     RepeatMode,
 )
 from music_assistant_models.errors import AudioError
@@ -25,6 +26,7 @@ from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.constants import DLNA_CONTENT_FEATURES, DLNA_CONTENT_FEATURES_FILE
 from music_assistant.controllers.streams import file_stream
+from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.file_stream import (
     HEAD_SIZE,
@@ -108,7 +110,27 @@ async def test_a_plain_request_gets_the_whole_file(rig: SingleItemRig) -> None:
     assert body[HEADER_SIZE:] == rig.pcm
     rig.ctrl.mass.player_queues.track_loaded_in_buffer.assert_called_once_with(QUEUE_ID, ITEM_ID)
     assert rig.ctrl._active_output_streams == 0
-    assert rig.ctrl._open_item_streams == {}
+    assert rig.ctrl._queue_stream_requests._open_streams == {}
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_file_counts_as_an_output_stream_while_it_is_encoded(rig: SingleItemRig) -> None:
+    """Audio analysis gives way to playback while the file is encoded, and no longer."""
+    await rig.decode()
+    counted: list[int] = []
+    read_source = rig.ctrl.audio.get_queue_item_stream.side_effect
+
+    async def _counted_source(**kwargs: Any) -> AsyncGenerator[bytes]:
+        counted.append(rig.ctrl._active_output_streams)
+        async for chunk in read_source(**kwargs):
+            yield chunk
+
+    rig.ctrl.audio.get_queue_item_stream.side_effect = _counted_source
+
+    await rig.fetch()
+
+    assert counted == [1]
+    assert rig.ctrl._active_output_streams == 0
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
@@ -689,11 +711,13 @@ async def test_a_file_fetched_to_its_end_was_served_to_its_end(rig: SingleItemRi
 
     # a player that pauses halfway hangs up
     await rig.fetch(wanted=HEADER_SIZE + 6 * BYTES_PER_SECOND)
-    rig.ctrl._mark_served_to_end.assert_not_called()
+    rig.ctrl._queue_stream_requests.mark_served_to_end.assert_not_called()
 
     # the rest of it, as a player asks for it after a pause
     await rig.fetch(f"bytes={HEADER_SIZE + len(rig.pcm) - 5000}-")
-    rig.ctrl._mark_served_to_end.assert_called_once_with(QUEUE_ID, SESSION_ID, ITEM_ID)
+    rig.ctrl._queue_stream_requests.mark_served_to_end.assert_called_once_with(
+        QUEUE_ID, SESSION_ID, ITEM_ID
+    )
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
@@ -704,7 +728,9 @@ async def test_a_file_whose_audio_ends_short_was_served_to_its_real_end(rig: Sin
 
     await rig.fetch()
 
-    rig.ctrl._mark_served_to_end.assert_called_once_with(QUEUE_ID, SESSION_ID, ITEM_ID)
+    rig.ctrl._queue_stream_requests.mark_served_to_end.assert_called_once_with(
+        QUEUE_ID, SESSION_ID, ITEM_ID
+    )
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
@@ -720,7 +746,7 @@ async def test_a_file_whose_source_failed_was_not_served_to_its_end(rig: SingleI
 
     await rig.fetch()
 
-    rig.ctrl._mark_served_to_end.assert_not_called()
+    rig.ctrl._queue_stream_requests.mark_served_to_end.assert_not_called()
 
 
 @pytest.mark.usefixtures("unpaced_encoder")
@@ -731,7 +757,7 @@ async def test_a_look_for_a_tag_at_the_end_of_an_mp3_is_no_end_of_the_track() ->
 
     await rig.fetch(f"bytes={size - 128}-")
 
-    rig.ctrl._mark_served_to_end.assert_not_called()
+    rig.ctrl._queue_stream_requests.mark_served_to_end.assert_not_called()
 
 
 async def test_a_track_that_stops_before_its_end_keeps_its_declared_size(
@@ -1245,6 +1271,74 @@ async def test_a_request_that_waits_after_the_start_leaves_the_file_to_a_newer_o
 
 
 @pytest.fixture
+def music_provider(rig: SingleItemRig) -> MagicMock:
+    """
+    Stream the track of the rig as the server streams a queue item, and return its provider.
+
+    The provider receives the start and end reports of every playback of the track.
+    """
+    audio = StreamsAudio(rig.ctrl.mass)
+    audio.get_audio_buffer = AsyncMock(return_value=rig.buffer)  # type: ignore[method-assign]
+    rig.ctrl.audio.get_queue_item_stream.side_effect = audio.get_queue_item_stream
+    rig.ctrl.mass.streams.audio_analysis.get_audio_analysis = AsyncMock(return_value=None)
+    provider = MagicMock()
+    provider.type = ProviderType.MUSIC
+    provider.instance_id = "local--1"
+    provider.available = True
+    # the start hook is looked up on the provider's class, like a real implementation
+    type(provider).on_stream_started = AsyncMock()
+    provider.on_streamed = AsyncMock()
+    rig.ctrl.mass.get_provider.return_value = provider
+    return provider
+
+
+@pytest.mark.usefixtures("unpaced_encoder")
+async def test_a_file_played_again_from_its_start_reports_a_new_start(
+    rig: SingleItemRig, music_provider: MagicMock
+) -> None:
+    """A repeat that gets the start of its file from memory starts a new playback all the same."""
+    await rig.decode()
+    # a real encoder reads the track to its end, which ends the first playback
+    await rig.fetch()
+    # a repeat of the track asks for the same file again
+    await rig.fetch()
+
+    # the start came from memory, so the stream of the repeat starts further on
+    assert rig.ctrl.audio.get_queue_item_stream.call_args.kwargs["seek_position_ms"] > 0
+    assert music_provider.on_stream_started.call_count == 2
+    assert music_provider.on_streamed.call_count == 2
+
+
+@pytest.mark.usefixtures("unpaced_encoder")
+async def test_a_seek_in_a_file_that_played_to_its_end_reports_no_new_start(
+    rig: SingleItemRig, music_provider: MagicMock
+) -> None:
+    """A part further on in the file goes on with the playback, and so does a probe of its start."""
+    await rig.decode()
+    await rig.fetch()
+    # a Sonos asks from the start before it seeks, and hangs up at once
+    await rig.fetch(wanted=KIB_16)
+    await rig.fetch(f"bytes={100 * KIB_16}-")
+
+    assert rig.encodes == 2
+    assert music_provider.on_stream_started.call_count == 1
+
+
+@pytest.mark.usefixtures("unpaced_encoder")
+async def test_a_file_from_a_position_played_from_its_start_again_reports_no_new_start(
+    rig: SingleItemRig, music_provider: MagicMock
+) -> None:
+    """A play from the start of a file from a position does not play the item from its start."""
+    rig.queue_item.streamdetails.seek_position = 5  # type: ignore[union-attr]
+    await rig.decode()
+    await rig.fetch()
+    await rig.fetch()
+
+    assert rig.encodes == 2
+    assert music_provider.on_stream_started.call_count == 1
+
+
+@pytest.fixture
 def clock(monkeypatch: pytest.MonkeyPatch) -> ManualMonotonicTime:
     """Return the clock that the files of a test read."""
     clock = ManualMonotonicTime()
@@ -1725,7 +1819,7 @@ async def test_a_renderer_fetches_a_file_over_a_real_connection(
                 assert resp.content_length == len(whole_file)
             assert rig.encodes == 3
     assert rig.ctrl._active_output_streams == 0
-    assert rig.ctrl._open_item_streams == {}
+    assert rig.ctrl._queue_stream_requests._open_streams == {}
 
 
 JOIN_CASES = {

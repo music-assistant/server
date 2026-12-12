@@ -339,7 +339,11 @@ Apple TV and Mac devices require pairing before they can be used for streaming.
 The `AirPlayStreamSession` class in [stream_session.py](stream_session.py) manages streaming to one or more synchronized players:
 
 1. **Initialization** (`start()` method)
-   - Connects every member before anchoring playback
+   - Connects every member before anchoring playback. A member synced to the group leader
+     that fails to spawn its CLI or to connect is left out and handled as a lost stream (see
+     [Lost Stream Recovery](#lost-stream-recovery)): it leaves the group and re-joins it later.
+     The start still fails as a whole when the leader, a speaker of a set (a stereo pair, the
+     HomePods of an Apple TV) or every member fails
    - Wires each member's ffmpeg into its persistent CLI stdin and starts feeding audio
    - Waits until every member's binary confirms the feed flowing (`[STATUS] audio`),
      then sends one shared audible start instant with an anchor lead
@@ -366,7 +370,11 @@ The `AirPlayStreamSession` class in [stream_session.py](stream_session.py) manag
 4. **Connection Monitoring**
    - Waits for all devices to connect and confirm audio flowing before anchoring playback
    - Monitors CLI stderr for connection status and errors
-   - Removes players that fail to keep up (write timeouts)
+   - Takes out a member that plays but stops taking audio, before the others run dry: once
+     another member took its chunk, it gets `AIRPLAY_MEMBER_WRITE_GRACE` and then leaves its
+     group like a lost stream and re-joins it (see [Lost Stream Recovery](#lost-stream-recovery)).
+     The grace only counts while the event loop runs on time, so a stalled loop takes nobody
+     out. A member that has not played since its START, or plays alone, is waited for up to 35 s
 
 ### Flow Mode Streaming
 
@@ -447,10 +455,28 @@ shifted alike stay in sync and are left alone. A late joiner counts from the gro
 it was mapped onto. Restarts back off (`AIRPLAY_STALL_RESYNC_HOLDOFF`, doubling), so a
 source that keeps stalling cannot restart the group in a loop.
 
+### Live Source Re-sync
+
+A live source that counts audio as played when it is read (Spotify Connect) runs ahead of
+what is heard by the audio already queued for the receivers. After a seek, its plugin
+calls `resync_live_source()` on the player, and `AirPlayStreamSession.resync_live()`
+drops that queued audio: it flushes the members and restarts their ffmpeg as a warm
+`replace()` does (so the Apple TV of a set is waited for, started and added again the
+same way), but on the same source, which keeps feeding, and re-anchors them on a short
+lead at the source's position. The receivers are then sent their new position, and that
+position becomes the base a later joiner maps onto, as a `replace()` takes it from its
+new media. A start is not re-synced, since that would drop the first seconds of the
+track. A seek within the long lead of a cold start lands on that start, so it lags as
+much as the start did. A session without a live timeline (not started, parked, paused, or
+its source ended) is left alone, and so is media that started while the re-sync waited
+for the player: each of those plays a new stream from the source's position anyway.
+
 ### Lost Stream Recovery
 
 When the binary of a playing player exits unexpectedly, a group member leaves its group and
 gets a bounded re-join (`schedule_group_rejoin()`, on `AIRPLAY_REJOIN_ATTEMPT_DELAYS`). A
+stream that never connected leaves its group the same way but lines up no re-join of its own,
+so a re-join attempt whose stream fails counts as an attempt and the backoff moves on. A
 solo player that played its own queue asks the queue to restart where it played
 (`player_queues.restart_lost_flow_stream()`); the queue skips that once a command halted or
 moved it on, or when it restarted too often already, and a restart that fails leaves the player
@@ -498,13 +524,13 @@ Handled in `_handle_dacp_request()` in [provider.py](provider.py):
 | `device-prevent-playback=1` | Device switched to another source or powered off |
 | `device-prevent-playback=0` | Device ready for playback again |
 
-### Receiver Transport Controls
+### Receiver Controls
 
-An Apple receiver (a HomePod, an Apple TV, the card for it in an iPhone's Control Center) shows the transport buttons the sender says it supports. The binary tells it over MediaRemote and reports what it sends on stdout: `[EVENT] remote command=<play|pause|play_pause|stop|next|previous>`, `seek position_ms=<ms>` for scrubbing and `skip interval_ms=<signed ms>` for a Siri skip forward or back. `handle_remote_command()` in [provider.py](provider.py) acts on these like on the DACP commands above, on the player whose playback they control: the one the Sendspin bridge names while it streams, else the player of the protocol (a speaker of a set acts for its set).
+An Apple receiver (a HomePod, an Apple TV, a HomeView, the card for it in an iPhone's Control Center) shows the buttons the sender says it supports. The binary tells it over MediaRemote and reports what it sends on stdout: `[EVENT] remote command=<play|pause|play_pause|stop|next|previous>`, `seek position_ms=<ms>` for scrubbing, `skip interval_ms=<signed ms>` for a Siri skip forward or back, and `shuffle enabled=<0|1>` and `repeat mode=<off|one|all>` for the state a tap on shuffle or repeat asks for. `handle_remote_command()` in [provider.py](provider.py) acts on these like on the DACP commands above, on the player whose playback they control: the one the Sendspin bridge names while it streams, else the player of the protocol (a speaker of a set acts for its set).
 
-`CONTROLS=<names>` on the command pipe tells the binary which of `play`, `pause`, `stop`, `next`, `previous` and `seek` to offer (`get_remote_controls()`). A queue offers play, pause, next and previous, and seek within an item with a known length; a source what its flags allow (`can_play_pause`, `can_next_previous`, `can_seek`, and play also for a source Music Assistant can start again). Where what plays cannot be paused, such a source or radio, stop takes the place of pause: a receiver shows one of the two. The list goes out when the connection is set up, again whenever it changes after a player update, and rides along with a now-playing push whenever it changed since it was last sent: an Apple TV's own screen keeps the list of the first now-playing push for the whole session, whichever path gets there first, while an iPhone follows the later changes.
+`CONTROLS=<names>` on the command pipe tells the binary which of `play`, `pause`, `stop`, `next`, `previous`, `seek`, `shuffle` and `repeat` to offer (`get_remote_controls()`). A queue offers play and pause, next and previous when it holds more than one item (an Apple TV always gets them, as its own Now Playing panel keeps the first list of a session), seek within an item with a known length, and shuffle and repeat where Music Assistant's own player offers them: not for radio or an audio source, nor for a queue that orders itself (a dynamic queue). A source offers what its flags allow (`can_play_pause`, `can_next_previous`, `can_seek`, `can_shuffle`, `can_repeat`, and play also for a source Music Assistant can start again). Where what plays cannot be paused, such a source or radio, stop takes the place of pause: a receiver shows one of the two. While shuffle and repeat are offered, `SHUFFLE=<0|1>` and `REPEAT=<off|one|all>` tell the state of what plays (a repeat mode a source does not name shows as off). A tap does not change that state on the receiver: Music Assistant acts on it, and the button follows once the new state is sent. The list and the state go out when the connection is set up, again whenever they change after a player or queue update, and ride along with a now-playing push whenever they changed since they were last sent: an Apple TV's own Now Playing panel keeps the list of the first now-playing push for the whole session, whichever path gets there first, and never shows shuffle and repeat, while its Music app, an iPhone and a HomeView follow the later changes.
 
-A receiver can echo a command Music Assistant just sent, so play and play/pause are not acted on while Music Assistant's own stream to it starts. A stop is always acted on. MediaRemote also re-sends a command it sees unfulfilled at about 10 Hz, and a stop about every 200 ms for as long as playback goes on: a command repeated within a short window counts once (two seconds for next/previous and stop, half a second for the others), but a seek to another position is a new command and every skip counts.
+A receiver can echo a command Music Assistant just sent, so play and play/pause are not acted on while Music Assistant's own stream to it starts. A stop is always acted on. MediaRemote also re-sends a command it sees unfulfilled at about 10 Hz, a stop about every 200 ms for as long as playback goes on, and an Apple TV sends one press of repeat as four of the same command about 105 ms apart: a command repeated within a short window counts once (two seconds for next/previous and stop, half a second for the others), but a seek to another position, or a shuffle or repeat asking another state, is a new command, and every skip counts.
 
 ### Volume Ownership
 
@@ -576,8 +602,9 @@ and verify it against that release's `SHA256SUMS`. For local source development,
   `ACTION=FLUSH` flushes the live stream in place (acknowledged by
   `[STATUS] flushed`) so the same stdin can be refilled for a seek/next
 - Examples: `ACTION=PLAY`, `ACTION=PAUSE`, `VOLUME=50`, `TITLE=Song Name`
-- `CONTROLS=<names>` sets the transport commands the receiver offers (see
-  [Receiver Transport Controls](#receiver-transport-controls))
+- `CONTROLS=<names>` sets the controls the receiver offers, `SHUFFLE=` and
+  `REPEAT=` the state of its shuffle and repeat buttons (see
+  [Receiver Controls](#receiver-controls))
 - MA creates the pipe and sends text metadata immediately after process start;
   timeline-anchored metadata and artwork are refreshed once the receiver connects
 
@@ -589,8 +616,8 @@ and verify it against that release's `SHA256SUMS`. For local source development,
 **Output** (stdout):
 - `[STATUS] latency ...` line with the effective lead and the device's
   reported buffering window (parsed by `_stdout_reader()` for diagnostics)
-- `[EVENT] remote command=...` lines with the transport commands of the receiver
-  (see [Receiver Transport Controls](#receiver-transport-controls))
+- `[EVENT] remote command=...` lines with the commands of the receiver
+  (see [Receiver Controls](#receiver-controls))
 
 The provider monitors stderr in a separate task (`_stderr_reader()` in [stream.py](stream.py)) to:
 - Update player state
@@ -788,7 +815,10 @@ The troubleshooter of a player that plays through AirPlay offers `sync_adjust` f
    on Apple receivers), so keeping it is an accepted trade-off. It is most
    noticeable on pause, where playback is expected to stop at once. On a
    receiver that needs a deep queue to render at all, the delay cannot be tuned
-   away without silencing it
+   away without silencing it. For a live source a seek is re-synced instead (see
+   [Live Source Re-sync](#live-source-re-sync)): the audio MA queued ahead is
+   dropped, and only the receiver's own short queue plays out before the seek is
+   heard
 
 ## Development Notes
 

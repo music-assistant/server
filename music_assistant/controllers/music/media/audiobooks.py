@@ -294,7 +294,8 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
                 "WHERE audiobooks.authors LIKE :search or audiobooks.narrators LIKE :search",
             ]
             extra_query_params["search"] = f"%{search}%"
-            return result + await self.get_library_items_by_query(
+            existing_uris = {item.uri for item in result}
+            author_matches = await self.get_library_items_by_query(
                 favorite=favorite,
                 search=None,
                 genre_ids=genre,
@@ -312,6 +313,8 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
                 reachable_via=reachable_via,
                 random_seed=random_seed,
             )
+            # prevent duplicates (when the author is also in the title)
+            return result + [x for x in author_matches if x.uri not in existing_uris]
         return result
 
     async def versions(

@@ -68,14 +68,15 @@ def _create_ws_client(
     :param user: Authenticated user to attach, or None for an unauthenticated client.
     :param token_id: Id of the token the session authenticated with.
     :param current_token: Raw access token the session holds.
-    :param webrtc_session_id: WebRTC gateway session id carried in the request query.
+    :param webrtc_session_id: Id of the WebRTC session the gateway opened this connection for.
     :param with_handle_task: Attach a long-running handle task that teardown can cancel.
     :param request: The request the client connected with, replacing the mocked one
         (webrtc_session_id is ignored then).
     """
-    if request is None:
-        query = f"?webrtc_session_id={webrtc_session_id}" if webrtc_session_id else ""
-        request = make_mocked_request("GET", f"/ws{query}", app=web.Application())
+    if request is None and webrtc_session_id:
+        request = _gateway_request(webserver, webrtc_session_id)
+    elif request is None:
+        request = make_mocked_request("GET", "/ws", app=web.Application())
     client = WebsocketClientHandler(webserver, request)
     client._authenticated_user = user
     client._token_id = token_id
@@ -84,3 +85,24 @@ def _create_ws_client(
         client._handle_task = asyncio.get_running_loop().create_task(asyncio.sleep(60))
     webserver.register_websocket_client(client)
     return client
+
+
+def _gateway_request(webserver: WebserverController, session_id: str) -> web.Request:
+    """
+    Return the request of the API connection a stub gateway opened for a WebRTC session.
+
+    :param webserver: WebserverController the stub gateway runs on.
+    :param session_id: Id of the WebRTC session.
+    """
+    if webserver.remote_access.gateway is None:
+        webserver.remote_access.gateway = MagicMock(sessions={})
+    sessions = webserver.remote_access.gateway.sessions
+    dialed_from = ("127.0.0.1", 50000 + len(sessions))
+    local_ws = MagicMock()
+    local_ws.get_extra_info.side_effect = {"sockname": dialed_from}.get
+    sessions[session_id] = MagicMock(local_ws=local_ws)
+    transport = MagicMock()
+    transport.get_extra_info.side_effect = {"peername": dialed_from}.get
+    return make_mocked_request(
+        "GET", f"/ws?webrtc_session_id={session_id}", app=web.Application(), transport=transport
+    )

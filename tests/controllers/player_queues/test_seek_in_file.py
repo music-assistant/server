@@ -72,7 +72,7 @@ def _controller(
 
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player.return_value = queue_player
-    ctrl.mass.players._resolve_playback_owner = Mock(side_effect=lambda player: player)
+    ctrl.mass.players.get_playback_owner = Mock(side_effect=lambda player: player)
     ctrl.mass.streams.sent_in_parts = Mock(return_value=True)
     ctrl.signal_update = Mock()  # type: ignore[method-assign]
     ctrl._check_player_permission = Mock()  # type: ignore[method-assign]

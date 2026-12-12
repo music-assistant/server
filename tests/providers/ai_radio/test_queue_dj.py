@@ -2297,3 +2297,193 @@ async def test_player_removed_emits_a_queue_dj_hint(tmp_path: Path) -> None:
     fresh = DummyQueueDJ(tmp_path)
     await fresh._load_queue_dj()
     assert "queue-1" not in fresh._dj_queues
+
+
+def _show_host() -> dict[str, Any]:
+    """Return a host that opens a show, links every two songs and closes the show."""
+    host = _must_host()
+    host["section_order"] = [
+        {"when": when, "flow": [{"MUST": "Song_Transition"}]}
+        for when in ("start_of_playlist", "between_songs", "end_of_playlist")
+    ]
+    return host
+
+
+def _make_show_dj(
+    tmp_path: Path, items: list[FakeQueueItem], current_index: int | None = None
+) -> ReplanQueueDJ:
+    """Build a replan harness, with no DJ armed, whose queue plays show morning_show."""
+    sources = [SimpleNamespace(uri="ai_radio_test://radio/morning_show")]
+    queue = FakeQueue("queue-1", current_index, None, sources=sources)
+    dj = ReplanQueueDJ(tmp_path, queue, items, _show_host())
+    dj._stations["morning_show"] = {"id": "morning_show", "host_id": "rick"}
+    return dj
+
+
+def _layout(dj: ReplanQueueDJ) -> list[str]:
+    """Return the queue as song ids, with a clip shown as the song it announces or as outro."""
+    return [
+        f"dj>{item.extra_attributes.get(ATTR_GAP_NEXT_ID) or 'outro'}"
+        if item.extra_attributes.get(ATTR_QUEUE_DJ)
+        else item.queue_item_id
+        for item in dj.player_queues.items("queue-1")
+    ]
+
+
+def _show_layout(tracks: list[FakeQueueItem]) -> list[str]:
+    """Return the layout of a fully planned show over the given tracks."""
+    return [
+        *(
+            entry
+            for track in tracks
+            for entry in (f"dj>{track.queue_item_id}", track.queue_item_id)
+        ),
+        "dj>outro",
+    ]
+
+
+def _gate_dj_writes(dj: ReplanQueueDJ) -> asyncio.Event:
+    """Hold every queue DJ file write until the returned gate opens."""
+    gate = asyncio.Event()
+    write_json_file = dj._write_json_file
+
+    async def _gated_write(target: Path, payload: dict[str, Any]) -> None:
+        await gate.wait()
+        await write_json_file(target, payload)
+
+    dj._write_json_file = _gated_write  # type: ignore[method-assign]
+    return gate
+
+
+async def test_a_show_opens_with_an_intro_and_links_its_first_songs(tmp_path: Path) -> None:
+    """Before a show plays, its host's intro and the transitions from the first song are in."""
+    tracks = [_track(index) for index in range(3)]
+    # a replace leaves the queue's old position behind until playback starts
+    dj = _make_show_dj(tmp_path, list(tracks), current_index=2)
+
+    await dj.on_queue_start("queue-1", 0)
+
+    assert _layout(dj) == _show_layout(tracks)
+    state = dj._dj_queues["queue-1"]
+    assert (state.host_id, state.station_id, state.ready) == ("rick", "morning_show", True)
+    assert dj._armed_show_queues["queue-1"] == "morning_show"
+    assert dj.mass.boundary_mix_calls == [("queue-1", False)]
+    assert dj.mass.kept_players == ["queue-1"]
+    fresh = _make_show_dj(tmp_path, [])
+    await fresh._load_queue_dj()
+    assert fresh._dj_queues["queue-1"].station_id == "morning_show"
+
+
+async def test_a_single_track_show_gets_its_intro_and_outro(tmp_path: Path) -> None:
+    """A show of one song still opens with an intro, which an outro at the tail cannot block."""
+    tracks = [_track(0)]
+    dj = _make_show_dj(tmp_path, list(tracks))
+
+    await dj.on_queue_start("queue-1", 0)
+
+    assert _layout(dj) == _show_layout(tracks)
+
+
+async def test_a_host_picked_by_hand_is_left_alone_when_a_show_starts(tmp_path: Path) -> None:
+    """A DJ picked by hand keeps the queue, and the show start plans nothing for it."""
+    tracks = [_track(index) for index in range(2)]
+    dj = _make_show_dj(tmp_path, list(tracks))
+    state = dj._arm_dj_state("queue-1", "rick")
+    state.ready = True
+
+    await dj.on_queue_start("queue-1", 0)
+
+    assert dj._dj_queues["queue-1"] is state
+    assert _layout(dj) == [track.queue_item_id for track in tracks]
+
+
+async def test_a_show_restart_keeps_a_dj_that_was_switched_off(tmp_path: Path) -> None:
+    """A DJ switched off by hand during a show stays off when that show is started again."""
+    tracks = [_track(index) for index in range(2)]
+    dj = _make_show_dj(tmp_path, list(tracks))
+    dj._armed_show_queues["queue-1"] = "morning_show"
+
+    await dj.on_queue_start("queue-1", 0)
+
+    assert "queue-1" not in dj._dj_queues
+    assert _layout(dj) == [track.queue_item_id for track in tracks]
+
+
+async def test_a_show_restart_replaces_the_clips_of_its_previous_play(tmp_path: Path) -> None:
+    """A restarted show keeps the host it was switched to and none of its earlier clips."""
+    tracks = [_track(index) for index in range(3)]
+    stale = _dj_clip(tracks[2].queue_item_id, "previous-session")
+    dj = _make_show_dj(tmp_path, [*tracks[:2], stale, tracks[2]])
+    dj._hosts["daisy"] = {**_show_host(), "id": "daisy"}
+    dj._arm_dj_state("queue-1", "daisy", "morning_show").ready = True
+
+    await dj.on_queue_start("queue-1", 0)
+
+    state = dj._dj_queues["queue-1"]
+    assert state.host_id == "daisy"
+    assert _layout(dj) == _show_layout(tracks)
+    assert {
+        item.extra_attributes[ATTR_SESSION_ID]
+        for item in dj.player_queues.items("queue-1")
+        if item.extra_attributes.get(ATTR_QUEUE_DJ)
+    } == {state.dj_session_id}
+
+
+async def test_a_show_opens_while_its_event_driven_arm_is_still_writing(tmp_path: Path) -> None:
+    """The queue's own events arm the DJ first, but the opening is still planned and kept."""
+    tracks = [_track(index) for index in range(3)]
+    dj = _make_show_dj(tmp_path, list(tracks))
+    gate = _gate_dj_writes(dj)
+    arm = asyncio.create_task(dj._ensure_show_dj("queue-1"))
+    await asyncio.sleep(0)
+    assert not dj._dj_queues["queue-1"].ready
+
+    opening = asyncio.create_task(dj.on_queue_start("queue-1", 0))
+    await asyncio.sleep(0)
+    gate.set()
+    await asyncio.gather(arm, opening)
+    await asyncio.gather(*dj.mass.tasks)
+
+    assert _layout(dj) == _show_layout(tracks)
+    assert dj._dj_queues["queue-1"].ready
+
+
+async def test_a_show_replacing_another_keeps_its_opening(tmp_path: Path) -> None:
+    """An event-driven arm queued behind the old show's detach leaves the new opening alone."""
+    tracks = [_track(index) for index in range(3)]
+    dj = _make_show_dj(tmp_path, list(tracks))
+    dj._stations["evening_show"] = {"id": "evening_show", "host_id": "rick"}
+    old_show = dj._arm_dj_state("queue-1", "rick")
+    old_show.station_id = "evening_show"
+    old_show.ready = True
+    dj._armed_show_queues["queue-1"] = "evening_show"
+    gate = _gate_dj_writes(dj)
+    event = MassEvent(EventType.QUEUE_ITEMS_UPDATED, "queue-1")
+    detach = asyncio.create_task(dj._on_dj_queue_event(event))
+    await asyncio.sleep(0)
+    arm = asyncio.create_task(dj._on_dj_queue_event(event))
+    await asyncio.sleep(0)
+
+    opening = asyncio.create_task(dj.on_queue_start("queue-1", 0))
+    await asyncio.sleep(0)
+    gate.set()
+    await asyncio.gather(detach, arm, opening)
+    await asyncio.gather(*dj.mass.tasks)
+
+    assert _layout(dj) == _show_layout(tracks)
+    assert dj._dj_queues["queue-1"].station_id == "morning_show"
+
+
+async def test_a_regular_pass_after_the_opening_changes_nothing(tmp_path: Path) -> None:
+    """Once playback started on the intro, the next pass finds every gap of the show decided."""
+    tracks = [_track(index) for index in range(3)]
+    dj = _make_show_dj(tmp_path, list(tracks))
+    await dj.on_queue_start("queue-1", 0)
+    update_calls = dj.player_queues.update_calls
+    dj.player_queues._queue.current_index = 0
+    dj.player_queues._queue.index_in_buffer = 0
+
+    await dj._replan_queue("queue-1")
+
+    assert _layout(dj) == _show_layout(tracks)
+    assert dj.player_queues.update_calls == update_calls

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Iterator
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.translations import TRANSLATION_RESOLVER
@@ -16,11 +16,21 @@ from music_assistant.controllers.storage import StorageController
 from music_assistant.controllers.storage import controller as controller_module
 from music_assistant.controllers.translations import TranslationController
 from music_assistant.providers.filesystem_local import LocalFileSystemProvider
+from music_assistant.providers.musicbrainz.provider import MusicbrainzProvider
 
 if TYPE_CHECKING:
     from mashumaro import DataClassDictMixin
 
     from music_assistant.mass import MusicAssistant
+
+
+@pytest.fixture(autouse=True)
+def release_by_tracks() -> Iterator[AsyncMock]:
+    """Keep MusicBrainz from being asked for the release of a folder: it has none by default."""
+    with patch.object(
+        MusicbrainzProvider, "resolve_release_by_tracks", new=AsyncMock(return_value=None)
+    ) as resolve:
+        yield resolve
 
 
 @pytest.fixture

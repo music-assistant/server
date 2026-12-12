@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -12,9 +13,10 @@ from music_assistant_models.errors import AudioError, InvalidDataError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.streams.radio import RadioStreams
 from music_assistant.helpers.audio import HTTP_HEADERS
 
+_LOGGER = logging.getLogger(__name__)
 _URL = "http://shoutcast.example.test:8000/stream?sid=1"
 _HEADER = b"ICY 200 OK\r\nicy-name: Test Radio\r\nicy-metaint: 4\r\n\r\n"
 
@@ -95,11 +97,11 @@ def _streamdetails() -> StreamDetails:
 
 
 async def _read_all(
-    audio: StreamsAudio, streamdetails: StreamDetails, chunks: list[bytes] | None = None
+    radio: RadioStreams, streamdetails: StreamDetails, chunks: list[bytes] | None = None
 ) -> list[bytes]:
     """Read the stream to its end; return the chunks, also collected in the given list."""
     chunks = [] if chunks is None else chunks
-    async for chunk in audio._radio.get_shoutcast_stream(_URL, streamdetails):
+    async for chunk in radio.get_shoutcast_stream(_URL, streamdetails):
         chunks.append(chunk)
     return chunks
 
@@ -120,7 +122,7 @@ async def test_shoutcast_stream_yields_the_audio_without_the_metadata(
     )
     writer, connects = _serve(monkeypatch, data)
 
-    chunks = await _read_all(StreamsAudio(MagicMock()), _streamdetails())
+    chunks = await _read_all(RadioStreams(MagicMock(), _LOGGER), _streamdetails())
 
     assert chunks == [b"AAAA", b"BBBB", b"CCCC"]
     assert connects == [("shoutcast.example.test", 8000)]
@@ -152,7 +154,7 @@ async def test_shoutcast_stream_hands_on_a_title_change(
     streamdetails = _streamdetails()
     titles: list[str | None] = []
 
-    async for _chunk in StreamsAudio(mass)._radio.get_shoutcast_stream(_URL, streamdetails):
+    async for _chunk in RadioStreams(mass, _LOGGER).get_shoutcast_stream(_URL, streamdetails):
         titles.append(streamdetails.stream_title)
 
     # the title of a block is there once the audio after it is read
@@ -173,7 +175,7 @@ async def test_shoutcast_stream_ends_when_the_server_closes(
     """A server that closes the connection ends the stream without an error."""
     writer, connects = _serve(monkeypatch, _HEADER + b"AAAA" + b"\x00" + b"BBBB" + tail)
 
-    chunks = await _read_all(StreamsAudio(MagicMock()), _streamdetails())
+    chunks = await _read_all(RadioStreams(MagicMock(), _LOGGER), _streamdetails())
 
     assert chunks == [b"AAAA", b"BBBB"]
     assert len(connects) == 1
@@ -187,7 +189,7 @@ async def test_shoutcast_stream_raises_a_read_error(monkeypatch: pytest.MonkeyPa
     chunks: list[bytes] = []
 
     with pytest.raises(ConnectionResetError):
-        await _read_all(StreamsAudio(MagicMock()), _streamdetails(), chunks)
+        await _read_all(RadioStreams(MagicMock(), _LOGGER), _streamdetails(), chunks)
 
     assert chunks == [b"AAAA"]
     assert writer.closed
@@ -210,7 +212,7 @@ async def test_shoutcast_stream_refuses_a_response_it_can_not_read(
     writer, _ = _serve(monkeypatch, response)
 
     with pytest.raises(InvalidDataError):
-        await _read_all(StreamsAudio(MagicMock()), _streamdetails())
+        await _read_all(RadioStreams(MagicMock(), _LOGGER), _streamdetails())
 
     assert writer.closed
 
@@ -227,4 +229,4 @@ async def test_shoutcast_stream_fails_when_it_can_not_connect(
     monkeypatch.setattr(asyncio, "open_connection", _refuse)
 
     with pytest.raises(AudioError):
-        await _read_all(StreamsAudio(MagicMock()), _streamdetails())
+        await _read_all(RadioStreams(MagicMock(), _LOGGER), _streamdetails())

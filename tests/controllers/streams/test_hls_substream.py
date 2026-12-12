@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import logging
 from types import TracebackType
 from typing import Any, Self, cast
 from unittest.mock import MagicMock
 
 import aiohttp
 import pytest
+from music_assistant_models.enums import ContentType, MediaType, StreamType
+from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.streamdetails import StreamDetails
 from yarl import URL
 
+from music_assistant.controllers.metadata.radio import RadioArtworkMixin
 from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.streams.radio import RadioStreams
+
+_LOGGER = logging.getLogger(__name__)
 
 MASTER_PLAYLIST = (
     "#EXTM3U\n"
@@ -47,13 +55,18 @@ class _FakeResponse:
         return self._raw_data
 
 
-def _streams_audio(raw_data: bytes, charset: str | None, real_url: str) -> StreamsAudio:
-    """Build a streams audio controller whose HTTP session serves the given playlist."""
+def _serving_mass(raw_data: bytes, charset: str | None, real_url: str) -> MagicMock:
+    """Return a server whose HTTP session serves the given playlist."""
     mass = MagicMock()
     mass.http_session_no_ssl.get = MagicMock(
         return_value=_FakeResponse(raw_data, charset, real_url)
     )
-    return StreamsAudio(mass)
+    return mass
+
+
+def _streams_audio(raw_data: bytes, charset: str | None, real_url: str) -> StreamsAudio:
+    """Build a streams audio controller whose HTTP session serves the given playlist."""
+    return StreamsAudio(_serving_mass(raw_data, charset, real_url))
 
 
 class TestGetHlsSubstream:
@@ -147,8 +160,10 @@ class TestHlsRadioStart:
 
     @staticmethod
     async def _start(playlist: str) -> tuple[int, float | None]:
-        controller = _streams_audio(playlist.encode(), None, "https://radio.example.com/a.m3u8")
-        return await controller._radio.get_hls_radio_start("https://radio.example.com/a")
+        radio = RadioStreams(
+            _serving_mass(playlist.encode(), None, "https://radio.example.com/a.m3u8"), _LOGGER
+        )
+        return await radio.get_hls_radio_start("https://radio.example.com/a")
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -198,11 +213,11 @@ class TestHlsRadioStart:
     @pytest.mark.parametrize("error", [aiohttp.ClientError(), TimeoutError()])
     async def test_a_failed_request_does_not_stop_the_stream(self, error: Exception) -> None:
         """The playlist is only a hint, the stream starts without it."""
-        controller = _streams_audio(b"", None, "https://radio.example.com/a.m3u8")
-        http_session: Any = controller.mass.http_session_no_ssl
+        radio = RadioStreams(_serving_mass(b"", None, "https://radio.example.com/a.m3u8"), _LOGGER)
+        http_session: Any = radio.mass.http_session_no_ssl
         http_session.get = MagicMock(side_effect=error)
 
-        assert await controller._radio.get_hls_radio_start("https://radio.example.com/a") == (
+        assert await radio.get_hls_radio_start("https://radio.example.com/a") == (
             3,
             None,
         )
@@ -220,15 +235,15 @@ class TestHlsRadioTitle:
 
     @staticmethod
     async def _title(playlist: str, data: dict[str, Any]) -> str | None:
-        controller = StreamsAudio(MagicMock())
+        radio = RadioStreams(MagicMock(), _LOGGER)
         response = _FakeTextResponse(playlist.encode(), None, "https://a.example")
-        http_session: Any = controller.mass.http_session_no_ssl
+        http_session: Any = radio.mass.http_session_no_ssl
         http_session.get = MagicMock(return_value=response)
-        controller._radio._update_radio_stream_metadata = MagicMock()  # type: ignore[method-assign]
+        radio._update_radio_stream_metadata = MagicMock()  # type: ignore[method-assign]
         details = MagicMock(
             data={"hls_media_playlist_url": "https://a.example", **data}, stream_title=None
         )
-        await controller._radio._update_hls_radio_metadata(details, 0)
+        await radio._update_hls_radio_metadata(details, 0)
         return cast("str | None", details.stream_title)
 
     @pytest.mark.asyncio
@@ -268,17 +283,51 @@ class TestHlsRadioTitle:
     @pytest.mark.asyncio
     async def test_title_and_artist_are_decoded(self) -> None:
         """Entity-encoded EXTINF fields reach the player metadata decoded."""
-        controller = StreamsAudio(MagicMock())
+        radio = RadioStreams(MagicMock(), _LOGGER)
         playlist = '#EXTM3U\n#EXTINF:4,title="I&apos;m Losing You",artist="John Lennon"\nseg.aac\n'
         response = _FakeTextResponse(playlist.encode(), None, "https://a.example")
-        http_session: Any = controller.mass.http_session_no_ssl
+        http_session: Any = radio.mass.http_session_no_ssl
         http_session.get = MagicMock(return_value=response)
         update = MagicMock()
-        controller._radio._update_radio_stream_metadata = update  # type: ignore[method-assign]
+        radio._update_radio_stream_metadata = update  # type: ignore[method-assign]
         details = MagicMock(data={"hls_media_playlist_url": "https://a.example"}, stream_title=None)
 
-        await controller._radio._update_hls_radio_metadata(details, 0)
+        await radio._update_hls_radio_metadata(details, 0)
 
         assert details.stream_title == "John Lennon - I'm Losing You"
         assert update.call_args.kwargs["title"] == "I'm Losing You"
         assert update.call_args.kwargs["artist"] == "John Lennon"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("artist", "title"),
+        [("Squier, Billy", "Rock Me Tonite"), ("Queen", "Bohemian Rhapsody (Official Video)")],
+    )
+    async def test_a_repeated_title_is_applied_once(self, artist: str, title: str) -> None:
+        """Polls that find the title of the poll before apply it once, also when shown tidied."""
+        radio = RadioStreams(MagicMock(), _LOGGER)
+        mass: Any = radio.mass
+        mass.metadata.normalize_radio_artist_name.side_effect = (
+            RadioArtworkMixin.normalize_radio_artist_name
+        )
+        mass.metadata.get_radio_stream_station_image.return_value = None
+        details = StreamDetails(
+            item_id="radio1",
+            provider="test",
+            audio_format=AudioFormat(content_type=ContentType.AAC),
+            media_type=MediaType.RADIO,
+            stream_type=StreamType.HLS,
+            path="https://a.example/master.m3u8",
+            data={"hls_media_playlist_url": "https://a.example"},
+            queue_id="queue1",
+        )
+
+        for poll_artist, poll_title in [(artist, title)] * 3 + [("Daft Punk", "One More Time")]:
+            playlist = f'#EXTM3U\n#EXTINF:4,title="{poll_title}",artist="{poll_artist}"\nseg.aac\n'
+            mass.http_session_no_ssl.get = MagicMock(
+                return_value=_FakeTextResponse(playlist.encode(), None, "https://a.example")
+            )
+            await radio._update_hls_radio_metadata(details, 0)
+
+        assert mass.player_queues.signal_update.call_count == 2
+        assert mass.call_later.call_count == 2

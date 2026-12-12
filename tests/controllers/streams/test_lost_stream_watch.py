@@ -2,7 +2,7 @@
 Tests for a player that closes a stream it plays and never asks for it again.
 
 Some receivers reset the connection of a stream they play and keep reporting that they
-play. A stream that would not have ended by itself (a flow stream, a radio or live item)
+play. A stream that would not have ended by itself (a flow stream, a radio item)
 and that the player closed is watched: unless the player asks for a stream of the
 session again within the grace period, the queue restarts where it plays now.
 """
@@ -17,8 +17,10 @@ from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import PlayerUnavailableError
 
 from music_assistant.controllers.streams import controller as controller_mod
+from music_assistant.controllers.streams import queue_stream_requests as queue_stream_requests_mod
 from music_assistant.controllers.streams.constants import LOST_STREAM_GRACE
 from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.controllers.streams.queue_stream_requests import QueueStreamRequests
 from tests.controllers.streams.route_rig import (
     FakeStreamResponse,
     flow_handler_stopping_at_encode,
@@ -87,7 +89,7 @@ async def test_a_closed_flow_stream_starts_the_wait(
 
     controller.mass.call_later.assert_called_once_with(
         LOST_STREAM_GRACE,
-        controller._restart_lost_stream_unless_reopened,
+        controller._queue_stream_requests._restart_lost_stream_unless_reopened,
         QUEUE_ID,
         SESSION_ID,
         PLAYER_ID,
@@ -127,8 +129,8 @@ async def test_a_flow_stream_that_was_not_lost_starts_no_wait(
 
 @pytest.mark.parametrize(
     ("media_type", "watched"),
-    [(MediaType.RADIO, True), (MediaType.AUDIO_SOURCE, True), (MediaType.TRACK, False)],
-    ids=["radio", "audio_source", "track"],
+    [(MediaType.RADIO, True), (MediaType.TRACK, False)],
+    ids=["radio", "track"],
 )
 async def test_only_a_lost_item_that_never_ends_starts_the_wait(
     monkeypatch: pytest.MonkeyPatch, media_type: MediaType, watched: bool
@@ -205,7 +207,7 @@ def _waiting_controller(*, needs_poll: bool = False) -> Any:
     controller = cast("Any", object.__new__(StreamsController))
     controller.mass = MagicMock()
     controller.logger = MagicMock()
-    controller._open_item_streams = {}
+    controller._queue_stream_requests = QueueStreamRequests(controller)
     protocol = MagicMock(display_name="Player", needs_poll=needs_poll)
     protocol.poll = AsyncMock()
     controller.mass.players.get_output_protocol.return_value = protocol
@@ -226,7 +228,9 @@ def _open_request(
 
 
 async def _end_wait(controller: Any) -> None:
-    await controller._restart_lost_stream_unless_reopened(QUEUE_ID, SESSION_ID, PLAYER_ID)
+    await controller._queue_stream_requests._restart_lost_stream_unless_reopened(
+        QUEUE_ID, SESSION_ID, PLAYER_ID
+    )
 
 
 async def test_a_player_that_did_not_ask_again_restarts_its_queue() -> None:
@@ -244,7 +248,7 @@ async def test_a_player_that_did_not_ask_again_restarts_its_queue() -> None:
 async def test_a_player_that_asked_again_restarts_nothing() -> None:
     """An open GET of the same player in the same session streams again."""
     controller = _waiting_controller()
-    controller._open_item_streams[QUEUE_ID] = [_open_request()]
+    controller._queue_stream_requests._open_streams[QUEUE_ID] = [_open_request()]
 
     await _end_wait(controller)
 
@@ -266,7 +270,7 @@ async def test_a_request_that_streams_nothing_to_the_player_still_restarts(
 ) -> None:
     """Only an open GET of the same player in the same session counts as asking again."""
     controller = _waiting_controller()
-    controller._open_item_streams[QUEUE_ID] = [request_entry]
+    controller._queue_stream_requests._open_streams[QUEUE_ID] = [request_entry]
 
     await _end_wait(controller)
 
@@ -277,7 +281,9 @@ async def test_a_lost_item_restarts_only_as_that_item() -> None:
     """The queue restarts the lost single item only while that item is still its current one."""
     controller = _waiting_controller()
 
-    await controller._restart_lost_stream_unless_reopened(QUEUE_ID, SESSION_ID, PLAYER_ID, "item-1")
+    await controller._queue_stream_requests._restart_lost_stream_unless_reopened(
+        QUEUE_ID, SESSION_ID, PLAYER_ID, "item-1"
+    )
 
     controller.mass.player_queues.restart_lost_flow_stream.assert_called_once_with(
         QUEUE_ID, SESSION_ID, only_while_playing=True, queue_item_id="item-1"
@@ -288,7 +294,7 @@ async def test_a_polled_player_is_polled_before_the_queue_decides(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A stop at the device of a player without state events is seen before the restart."""
-    monkeypatch.setattr(controller_mod, "LOST_STREAM_POLL_SETTLE", 0)
+    monkeypatch.setattr(queue_stream_requests_mod, "LOST_STREAM_POLL_SETTLE", 0)
     controller = _waiting_controller(needs_poll=True)
     protocol = controller.mass.players.get_output_protocol.return_value
     order: list[str] = []
@@ -307,10 +313,12 @@ async def test_a_player_that_asks_again_while_it_is_polled_restarts_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A stream the player opens while it is polled counts as asking for it again."""
-    monkeypatch.setattr(controller_mod, "LOST_STREAM_POLL_SETTLE", 0)
+    monkeypatch.setattr(queue_stream_requests_mod, "LOST_STREAM_POLL_SETTLE", 0)
     controller = _waiting_controller(needs_poll=True)
     controller.mass.players.get_output_protocol.return_value.poll.side_effect = lambda: (
-        controller._open_item_streams.setdefault(QUEUE_ID, []).append(_open_request())
+        controller._queue_stream_requests._open_streams.setdefault(QUEUE_ID, []).append(
+            _open_request()
+        )
     )
 
     await _end_wait(controller)

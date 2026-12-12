@@ -195,6 +195,42 @@ async def test_a_member_of_a_fixed_group_returns_to_it_after_an_announcement_tha
     await _stop(scenario, group_id)
 
 
+async def test_a_universal_group_stops_for_an_announcement_to_its_only_member_that_plays(
+    scenario: Scenario,
+) -> None:
+    """
+    A universal group that can not play on without the announced member stops for the clip.
+
+    Downstairs, a universal group of Kitchen and Office with a fixed member list, plays, but
+    Kitchen was stopped on the speaker itself, so only Office plays it. The announcement to
+    Office stops Downstairs for the clip, and Downstairs plays again afterwards, on both.
+    """
+    _, speakers = await _speakers(scenario, "Kitchen", "Office")
+    kitchen, office = speakers
+    kitchen_id, office_id = (_player_id(scenario, speaker) for speaker in speakers)
+    group_id = await _group(scenario, "universal_group", kitchen_id, office_id, dynamic=False)
+    await scenario.play(group_id)
+    await scenario.idle()
+    await scenario.report(kitchen, playback_state=PlaybackState.IDLE)
+    await scenario.idle()
+    assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    for speaker in speakers:
+        speaker.commands.clear()
+
+    await _announce(scenario, office_id, group_id, speakers)
+    await scenario.idle()
+
+    assert _commands(office) == [
+        ("stop",),
+        ("play_media", MediaType.ANNOUNCEMENT),
+        ("stop",),
+        ("play_media", MediaType.FLOW_STREAM),
+    ]
+    assert _commands(kitchen) == [("play_media", MediaType.FLOW_STREAM)]
+    assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    await _stop(scenario, group_id)
+
+
 async def test_a_queue_paused_before_an_announcement_plays_on_from_its_pause(
     scenario: Scenario,
 ) -> None:

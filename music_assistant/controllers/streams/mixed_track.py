@@ -25,7 +25,8 @@ if TYPE_CHECKING:
     from music_assistant_models.media_items import AudioFormat
 
 # Seconds the stream of a track can get longer than the track: a smart fade slows the end
-# of a track down to the tempo of the next one, by 8 percent at most over its 45 seconds.
+# of a track down to the tempo of the next one, by at most the planner's
+# TIME_STRETCH_BPM_PERCENTAGE_THRESHOLD percent over its 45 seconds.
 SMART_FADE_STRETCH: Final[int] = 4
 
 # Seconds a reader waits for more of the stream before it looks whether its player is

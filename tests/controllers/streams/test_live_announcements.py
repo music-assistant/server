@@ -197,6 +197,30 @@ async def test_the_renderer_is_served_the_finished_clip(harness: Harness) -> Non
 
 
 @pytest.mark.asyncio
+async def test_a_renderer_that_hangs_up_ends_its_stream(harness: Harness) -> None:
+    """A renderer that drops the connection mid-clip ends its stream without an error."""
+    served: list[list[bytes]] = []
+
+    async def _pull(_player_id: str, url: str, **_kwargs: Any) -> None:
+        request, writer = _stream_request(_session_id(url))
+        # the header goes out, and the renderer is gone at the first audio
+        writer.write.side_effect = [None, ConnectionResetError("Cannot write to closing transport")]
+        await harness.manager.serve_stream(request)
+        served.append(_written(writer))
+
+    harness.mass.players.play_announcement = AsyncMock(side_effect=_pull)
+
+    ws = await _start_speaking(harness.client)
+    assert await _reply(ws) == "started"
+    await ws.send_bytes(b"\x01\x02")
+    await ws.send_bytes(b"\x03\x04")
+    await ws.send_str('{"type": "stop"}')
+    assert await _reply(ws) == "finished"
+
+    assert served == [[create_streaming_wave_header(LIVE_FORMAT), b"\x01\x02"]]
+
+
+@pytest.mark.asyncio
 async def test_the_session_lives_as_long_as_the_announcement(harness: Harness) -> None:
     """The audio stays available for as long as the player is playing it."""
     blocked = _block_announcement(harness)

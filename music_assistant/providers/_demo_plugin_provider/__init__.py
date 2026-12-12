@@ -133,9 +133,9 @@ class MyDemoPluginprovider(PluginProvider):
     implement the abc methods with your actual implementation.
     """
 
-    # tracks which queue currently owns the exclusive AudioSource. Set in
-    # on_source_selected (NOT in get_stream_details — that path also runs from
-    # queue preload, where claiming would block a later cross-queue handoff).
+    # tracks which player currently owns the exclusive AudioSource. Set in
+    # on_source_selected (NOT in get_stream_details, which MA calls once per
+    # session rather than for every stream request).
     _in_use_by_player: str | None = None
     # tracks the active stream_session_id for the current stream request.
     # Paired with _in_use_by_player: same-queue reconnects refresh this token
@@ -309,11 +309,10 @@ class MyDemoPluginprovider(PluginProvider):
         # which kind. This demo only has an AudioSource.
         #
         # MUST be side-effect-free — no exclusivity claim, no busy raise.
-        # MA calls this from both the streaming path AND from queue preload, so
-        # mutating provider state here would let a preload accidentally claim
-        # the source and block a subsequent cross-queue handoff. Ownership is
-        # claimed in on_source_selected (which fires only on the actual stream
-        # request, not on preload) — see the example below.
+        # MA calls this once per session, after the first on_source_selected,
+        # and reuses the result for every later stream request of the session.
+        # Ownership is claimed in on_source_selected (which fires on every
+        # stream request) — see the example below.
         #
         # Return a StreamDetails with stream_type=CUSTOM when audio comes from
         # an async generator (get_audio_stream below), or stream_type=NAMED_PIPE
@@ -388,7 +387,7 @@ class MyDemoPluginprovider(PluginProvider):
     ) -> None:
         """Handle a playback control command for the active AudioSource."""
         # OPTIONAL
-        # Called when the AudioSource is the active queue item and the user
+        # Called when the AudioSource plays on a player and the user
         # invokes a control whose capability flag (can_play_pause, can_seek,
         # can_next_previous) is True. value carries SEEK position in seconds
         # and is unused for other actions.
@@ -423,11 +422,11 @@ class MyDemoPluginprovider(PluginProvider):
         self, source_id: str, player_id: str, owner_player_id: str, stream_session_id: str
     ) -> None:
         """React to an AudioSource being selected for playback on a player."""
-        # OPTIONAL — fires only on the actual stream request (not on queue
-        # preload). This is the single point where exclusive AudioSources
-        # claim ownership: doing it here (instead of in get_stream_details)
-        # keeps the preload path side-effect-free so a player-switch handoff
-        # is not blocked at queue prep time.
+        # OPTIONAL — fires on every stream request, before get_stream_details.
+        # This is the single point where exclusive AudioSources claim
+        # ownership: doing it here (instead of in get_stream_details, which
+        # runs once per session) lets every new stream request, such as a
+        # player-switch handoff, take the source over.
         #
         # Plugins MUST store stream_session_id so the matching
         # on_source_unselected callback can reject stale teardowns from
@@ -455,8 +454,8 @@ class MyDemoPluginprovider(PluginProvider):
     async def on_source_unselected(
         self, source_id: str, owner_player_id: str, stream_session_id: str
     ) -> None:
-        """React to MA tearing down this AudioSource's stream from a queue."""
-        # OPTIONAL — fires in the queue-item stream handler's finally block, so
+        """React to MA tearing down a stream of this AudioSource."""
+        # OPTIONAL — fires when a stream on_source_selected was fired for ends, so
         # it runs regardless of how streaming ended (normal completion, client
         # disconnect, exception). Lets NAMED_PIPE plugins release ownership
         # without depending on an external session event.

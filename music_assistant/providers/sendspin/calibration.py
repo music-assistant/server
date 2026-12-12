@@ -68,7 +68,7 @@ class SendspinCalibration:
     """The calibration track and the calibration sessions of the Sendspin provider."""
 
     # The player the exclusive track is selected on, and the stream it plays on. Set in
-    # on_source_selected, not in get_stream_details, which also runs for a preload.
+    # on_source_selected, not in get_stream_details, which runs once per session.
     _in_use_by_queue: str | None = None
     _active_session_id: str | None = None
 

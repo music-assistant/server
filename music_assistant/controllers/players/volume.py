@@ -79,7 +79,7 @@ class VolumeMixin(_PlayerControllerBase):
         """
         Send VOLUME_UP command to given player.
 
-        - player_id: player_id of the player to handle the command.
+        :param player_id: player_id of the player to handle the command.
         """
         if not (player := self.get_player(player_id)):
             return
@@ -102,7 +102,7 @@ class VolumeMixin(_PlayerControllerBase):
         """
         Send VOLUME_DOWN command to given player.
 
-        - player_id: player_id of the player to handle the command.
+        :param player_id: player_id of the player to handle the command.
         """
         if not (player := self.get_player(player_id)):
             return
@@ -150,7 +150,7 @@ class VolumeMixin(_PlayerControllerBase):
         """
         Send VOLUME_UP command to given playergroup.
 
-        - player_id: player_id of the player to handle the command.
+        :param player_id: player_id of the player to handle the command.
         """
         player = self.get_player(player_id, True)
         assert player is not None  # for type checker
@@ -170,7 +170,7 @@ class VolumeMixin(_PlayerControllerBase):
         """
         Send VOLUME_DOWN command to given playergroup.
 
-        - player_id: player_id of the player to handle the command.
+        :param player_id: player_id of the player to handle the command.
         """
         player = self.get_player(player_id, True)
         assert player is not None  # for type checker
@@ -213,8 +213,8 @@ class VolumeMixin(_PlayerControllerBase):
         """
         Send VOLUME_MUTE command to given player.
 
-        - player_id: player_id of the player to handle the command.
-        - muted: bool if player should be muted.
+        :param player_id: player_id of the player to handle the command.
+        :param muted: bool if player should be muted.
         """
         player = self.get_player(player_id, True)
         assert player

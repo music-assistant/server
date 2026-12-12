@@ -20,6 +20,7 @@ from music_assistant.controllers.streams.audio import (
 )
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
+from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
 
 
 def _audio(pcm_format: AudioFormat, seconds: float) -> bytes:
@@ -290,12 +291,7 @@ async def test_crossfade_reads_its_window_past_the_resident_buffer(
     audio.crossfade_allowed = MagicMock(return_value=True)  # type: ignore[method-assign]
     crossfade_duration = 8
     smart_fade = SimpleNamespace(
-        timing_info=SimpleNamespace(
-            pre_crossfade_duration=0,
-            post_crossfade_duration=0,
-            crossfade_duration=crossfade_duration,
-            fadein_trimmed_duration=0,
-        )
+        timing_info=CrossfadeTimingInfo(crossfade_duration=crossfade_duration)
     )
     monkeypatch.setattr(
         audio.smart_fades_mixer,

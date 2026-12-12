@@ -11,7 +11,7 @@ from collections import Counter
 from collections.abc import AsyncGenerator, Sequence
 from itertools import batched
 from typing import TYPE_CHECKING, cast
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 from aiohttp import ClientError, ClientResponseError
 from aiojellyfin import DEFAULT_FIELDS, Connection, ItemType, NotFound, authenticate_by_name
@@ -74,7 +74,6 @@ from .const import (
     ITEM_KEY_RUNTIME_TICKS,
     ITEM_KEY_TYPE,
     MEDIA_TYPE_AUDIO,
-    SUPPORTED_CONTAINER_FORMATS,
     TRACK_FIELDS,
     USER_APP_NAME,
 )
@@ -571,10 +570,11 @@ class JellyfinProvider(MusicProvider):
             jellyfin_track = await self._get_raw_track(item_id)
         except NotFound:
             raise MediaNotFoundError(f"Item {item_id} not found")
-        audio_url = self._client.audio_url(
-            jellyfin_track[ITEM_KEY_ID], container=SUPPORTED_CONTAINER_FORMATS
+        # a static stream is always the original file, which Jellyfin never transcodes
+        url = set_api_key(
+            f"{self._client.base_url}/Audio/{jellyfin_track[ITEM_KEY_ID]}/stream?static=true",
+            self._client._access_token,
         )
-        url = _normalize_jellyfin_media_url(audio_url)
         runtime_ticks = jellyfin_track.get(ITEM_KEY_RUNTIME_TICKS)
         stream_details = StreamDetails(
             item_id=jellyfin_track[ITEM_KEY_ID],
@@ -780,17 +780,6 @@ class JellyfinProvider(MusicProvider):
             raise_for_status=True,
         ) as response:
             await response.read()
-
-
-def _normalize_jellyfin_media_url(url: str) -> str:
-    """Return a media URL using Jellyfin's supported auth parameter."""
-    parsed = urlsplit(url)
-    query = parse_qsl(parsed.query, keep_blank_values=True)
-    if not any(key.lower() == "api_key" for key, _ in query):
-        return url
-
-    query = [("apiKey" if key.lower() == "api_key" else key, value) for key, value in query]
-    return urlunsplit(parsed._replace(query=urlencode(query)))
 
 
 def _entry_id_at(entry_ids: list[str | None], position: int) -> str:

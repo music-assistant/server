@@ -35,7 +35,7 @@ from music_assistant_models.enums import (
     PlayerType,
     ProtocolRole,
 )
-from music_assistant_models.errors import ActionUnavailable, UnsupportedFeaturedException
+from music_assistant_models.errors import ActionUnavailable
 from music_assistant_models.player import (
     DeviceInfo,
     OutputProtocol,
@@ -140,7 +140,12 @@ class NativeAnnouncementUnavailable(Exception):
 
 
 class Delivery(StrEnum):
-    """How a player can be handed a stream."""
+    """
+    How a player can be handed a stream.
+
+    A file is WAV or MP3, an HLS stream FLAC; a way that a playable format names for another
+    codec is not used.
+    """
 
     # one response without a length
     STREAM = "stream"
@@ -383,20 +388,20 @@ class PlayerProtocol(ABC):
         Return if the player needs a Content-Length on a stream whose length is not known.
 
         Set this only for a player that stops or loops the audio without one. Every stream
-        that is not a file (see `fetches_files`) then declares a length it never reaches, and
-        is held open after its audio ends until the player played out what it received. A file
-        and an announcement are sent with their real length.
+        without a length then declares one it never reaches, and is held open after its audio
+        ends until the player played out what it received. A file (see `fetches_files`), the
+        parts of an HLS stream and an announcement are sent with their real length.
         """
         return False
 
     @property
     def shows_stream_titles(self) -> bool:
         """
-        Return if the player shows the titles sent inside the stream of a radio or live item.
+        Return if the player shows the titles sent inside the stream of a radio station.
 
-        Such a player gets them (as ICY metadata) in the stream of a radio station or live
-        source whenever it asks for them. The ICY metadata setting plays no part in that:
-        it only applies to a queue in flow mode.
+        Such a player gets them (as ICY metadata) in the stream of a radio station whenever it
+        asks for them. The ICY metadata setting plays no part in that: it only applies to a
+        queue in flow mode.
         """
         return False
 
@@ -752,8 +757,9 @@ class PlayerProtocol(ABC):
         """
         Return the static group members for a player group.
 
-        For PlayerType.GROUP return the player_ids of members that must/can not be removed by
-        the user. For all other player types return an empty list.
+        For PlayerType.GROUP return the ids of members that must/can not be removed by the
+        user: player ids for a ProtocolRole.VIRTUAL protocol, else protocol ids.
+        For all other player types return an empty list.
         """
         return self._attr_static_group_members
 
@@ -854,10 +860,9 @@ class PlayerProtocol(ABC):
         """
         Return the (id of) the active source of the player.
 
-        Only required if the player supports PlayerFeature.SELECT_SOURCE.
-
         Set to None if the player is not currently playing a source or
-        the id of this protocol if it is currently playing a MA queue.
+        the id of this protocol if it is currently playing a MA queue,
+        else the id of the source it plays, such as one of its source_list.
         """
         return self._attr_active_source
 
@@ -932,8 +937,10 @@ class PlayerProtocol(ABC):
         Return the group members of the player.
 
         If there are other players synced/grouped with this player,
-        this should return the protocol id's of this provider synced to this player,
-        and this should include the protocol's own id (as first item in the list).
+        this should return the protocol id's of this provider synced to this player
+        (player ids for a ProtocolRole.VIRTUAL protocol).
+        A sync leader includes its own id (as first item in the list), a
+        PlayerType.GROUP lists its members only.
 
         If there are currently no group members, this should return an empty list.
         """
@@ -973,6 +980,7 @@ class PlayerProtocol(ABC):
         Return the id's of players this player can group with.
 
         This should return set of protocol id's this player can group/sync with
+        (player ids for a ProtocolRole.VIRTUAL protocol)
         or just the provider's instance_id if all players can group with each other.
         """
         return self._attr_can_group_with
@@ -1081,8 +1089,9 @@ class PlayerProtocol(ABC):
         AirPlay/DLNA protocol that merely happens to be its preferred playback output. When
         this is set, grouping selection tries native grouping first; the usual compatibility
         checks still decide whether native grouping is actually possible, and every other
-        player keeps the default protocol-first ordering. Playback output selection is
-        unaffected.
+        player keeps the default protocol-first ordering. A group that is on an audio protocol
+        that can group members already, and that the player can play on, takes the player on
+        that protocol instead. Playback output selection is unaffected.
         """
         return False
 
@@ -1221,6 +1230,21 @@ class PlayerProtocol(ABC):
         :param position: The position to seek to, in seconds.
         """
         raise NotImplementedError("seek needs to be implemented when PlayerFeature.SEEK is set")
+
+    async def resync_live_source(  # noqa: B027
+        self, get_position: Callable[[], float | None]
+    ) -> None:
+        """
+        Drop the audio queued for a live source and play on from what the source delivers now.
+
+        A live source (such as Spotify Connect) counts audio as played when it is
+        read, so audio the player still has queued is audio the source's clock
+        already ran past. A player that queues a long lead can drop it here, after
+        a seek, so what is heard matches the source's position.
+
+        :param get_position: Returns the source's position now, in seconds, or None
+            when the source does not play; read at the moment the re-sync starts.
+        """
 
     async def set_shuffle(self, shuffle_enabled: bool) -> None:
         """
@@ -1422,7 +1446,7 @@ class PlayerProtocol(ABC):
 
         Will only be called if the PlayerFeature.SELECT_SOUND_MODE is supported.
 
-        :param source: The sound_mode(id) to select, as defined in the sound_mode_list.
+        :param sound_mode: The sound_mode(id) to select, as defined in the sound_mode_list.
         """
         raise NotImplementedError(
             "select_sound_mode needs to be implemented when PlayerFeature.SELECT_SOUND_MODE is set"
@@ -1438,7 +1462,7 @@ class PlayerProtocol(ABC):
         :param option_value: The new value of the PlayerOption
         """
         raise NotImplementedError(
-            "set_option needs to be implemented when PlayerFeature.Option is set"
+            "set_option needs to be implemented when PlayerFeature.OPTIONS is set"
         )
 
     async def set_members(
@@ -1452,8 +1476,10 @@ class PlayerProtocol(ABC):
         Group or ungroup the given child player(s) to/from this player.
         Will only be called if the PlayerFeature.SET_MEMBERS is supported.
 
-        :param player_ids_to_add: List of protocol id's to add to the group.
-        :param player_ids_to_remove: List of protocol id's to remove from the group.
+        :param player_ids_to_add: List of protocol id's to add to the group
+            (player ids for a ProtocolRole.VIRTUAL protocol).
+        :param player_ids_to_remove: List of protocol id's to remove from the group
+            (player ids for a ProtocolRole.VIRTUAL protocol).
         """
         raise NotImplementedError(
             "set_members needs to be implemented when PlayerFeature.SET_MEMBERS is set"
@@ -1604,11 +1630,9 @@ class PlayerProtocol(ABC):
         for callback in callbacks:
             try:
                 callback()
-            except Exception as err:  # noqa: BLE001 - one failing callback must not stop the others
-                self.logger.error(
-                    "Error calling on_detach callback for protocol %s: %s",
-                    self.protocol_id,
-                    err,
+            except Exception:  # one failing callback must not stop the others
+                self.logger.exception(
+                    "Error calling on_detach callback for protocol %s", self.protocol_id
                 )
 
     async def on_remove(self) -> None:
@@ -1664,23 +1688,6 @@ class PlayerProtocol(ABC):
         self._attr_active_source = None
         self._attr_current_media = None
 
-    async def group_with(self, target_protocol_id: str) -> None:
-        """
-        Handle GROUP_WITH command on the player.
-
-        Group this player to the given syncleader/target.
-        Will only be called if the PlayerFeature.SET_MEMBERS is supported.
-
-        :param target_protocol_id: protocol id of the target player / sync leader.
-        """
-        # convenience helper method
-        # no need to implement unless your player/provider has an optimized way to execute this
-        # default implementation will simply call set_members
-        # to add the target player to the group.
-        target = self.provider.get_protocol(target_protocol_id, raise_unavailable=True)
-        assert target  # for type checking
-        await target.set_members(player_ids_to_add=[self.protocol_id])
-
     async def ungroup(self) -> None:
         """
         Handle UNGROUP command on the player.
@@ -1706,6 +1713,15 @@ class PlayerProtocol(ABC):
         Return whether this protocol brings itself back to a group player it fell out of.
 
         :param group_id: Id of the group player.
+        """
+        return False
+
+    @property
+    def left_group_by_itself(self) -> bool:
+        """
+        Return whether this protocol left its group by itself.
+
+        A group player does not add it back on its own: the next playback of the group does.
         """
         return False
 
@@ -1995,8 +2011,9 @@ class PlayerProtocol(ABC):
         """
         Publish what the protocol reports through the state of its player.
 
-        This method should be called whenever a reported value changed. It does nothing
-        while the protocol is not attached to a player.
+        This method should be called whenever a reported value changed, also before the
+        protocol is attached to a player: it is then matched to its player again on what
+        it reports.
 
         :param force_update: If True, always recalculate the state, even when no
         (known) input changed. An update event still only fires when the
@@ -2104,14 +2121,6 @@ class PlayerProtocol(ABC):
     def supports_feature(self, feature: PlayerFeature) -> bool:
         """Return True if this player supports the given feature."""
         return feature in self.supported_features
-
-    @final
-    def check_feature(self, feature: PlayerFeature) -> None:
-        """Check if this player supports the given feature."""
-        if not self.supports_feature(feature):
-            raise UnsupportedFeaturedException(
-                f"Player {self.display_name} does not support feature {feature.name}"
-            )
 
     def __hash__(self) -> int:
         """Return a hash of the protocol object."""
@@ -2260,8 +2269,10 @@ __all__ = [
     "AnnouncementFeature",
     "Delivery",
     "DeviceInfo",
+    "NativeAnnouncementUnavailable",
     "PlayableFormat",
     "PlayerMedia",
     "PlayerProtocol",
     "PlayerSource",
+    "playable_formats_for",
 ]

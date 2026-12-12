@@ -160,14 +160,16 @@ class AudioAnalysisProvider(Provider):
                 self.max_analysis_duration,
             )
             return False
-        stored_version = await self.mass.streams.audio_analysis.get_audio_analysis_version(
-            streamdetails.item_id,
-            streamdetails.provider,
-            self.domain,
-            media_type=streamdetails.media_type,
-        )
-        if stored_version is not None and stored_version >= self.analysis_version:
-            return False
+        # a station's audio changes over time, so a stored analysis of it is never final
+        if streamdetails.media_type != MediaType.RADIO:
+            stored_version = await self.mass.streams.audio_analysis.get_audio_analysis_version(
+                streamdetails.item_id,
+                streamdetails.provider,
+                self.domain,
+                media_type=streamdetails.media_type,
+            )
+            if stored_version is not None and stored_version >= self.analysis_version:
+                return False
         if self.has_unloadable_models and not await self.ensure_models_loaded():
             return False
         self._sessions[session_id] = AnalysisSessionData(

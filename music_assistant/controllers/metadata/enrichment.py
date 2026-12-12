@@ -137,6 +137,11 @@ class MetadataEnrichmentMixin:
         @property
         def link_providers_via_musicbrainz(self) -> bool: ...  # noqa: D102
 
+    @property
+    def musicbrainz(self) -> MusicbrainzProvider | None:
+        """Return the MusicBrainz provider, None when it is not loaded."""
+        return cast("MusicbrainzProvider | None", self.mass.get_provider("musicbrainz"))
+
     async def follow_musicbrainz_relink(self, artist: Artist) -> Artist:
         """
         Move a library artist to another MusicBrainz artist when its own pages now lead there.
@@ -157,7 +162,7 @@ class MetadataEnrichmentMixin:
             mapping.provider_instance in local_provs for mapping in artist.provider_mappings
         ):
             return artist
-        if not (musicbrainz := self._musicbrainz_provider()):
+        if not (musicbrainz := self.musicbrainz):
             return artist
         try:
             # the refresh that links the artist right after asks for the same aggregate, so
@@ -939,7 +944,7 @@ class MetadataEnrichmentMixin:
         :return: Whether the lookup failed temporarily, which makes the item due for a refresh
             again soon.
         """
-        if not (musicbrainz := self._musicbrainz_provider()):
+        if not (musicbrainz := self.musicbrainz):
             return False
         # the Various Artists entity is nobody's discography, so it is not linked anywhere
         if artist.mbid and artist.mbid != VARIOUS_ARTISTS_MBID:
@@ -997,7 +1002,7 @@ class MetadataEnrichmentMixin:
         :return: Whether the lookup failed temporarily, which makes the item due for a refresh
             again soon.
         """
-        if not (musicbrainz := self._musicbrainz_provider()):
+        if not (musicbrainz := self.musicbrainz):
             return False
         try:
             db_tracks = await self.mass.music.albums.get_library_album_tracks(album.item_id)
@@ -1063,7 +1068,7 @@ class MetadataEnrichmentMixin:
         :return: Whether the lookup failed temporarily, which makes the item due for a refresh
             again soon.
         """
-        if not (musicbrainz := self._musicbrainz_provider()):
+        if not (musicbrainz := self.musicbrainz):
             return False
         try:
             # a forced refresh asks MusicBrainz again, rather than reading a cached result
@@ -1226,10 +1231,6 @@ class MetadataEnrichmentMixin:
             return False
         return True
 
-    def _musicbrainz_provider(self) -> MusicbrainzProvider | None:
-        """Return the MusicBrainz provider, if it is loaded."""
-        return cast("MusicbrainzProvider | None", self.mass.get_provider("musicbrainz"))
-
     async def _get_artist_mbid(
         self, artist: Artist, force_refresh: bool = False
     ) -> tuple[str, bool] | None:
@@ -1239,7 +1240,7 @@ class MetadataEnrichmentMixin:
         if compare_strings(artist.name, VARIOUS_ARTISTS_NAME):
             return VARIOUS_ARTISTS_MBID, True
 
-        if not (musicbrainz := self._musicbrainz_provider()):
+        if not (musicbrainz := self.musicbrainz):
             return None
         # the artist's own streaming service links cost neither a database read nor a
         # provider request, so they are tried on their own first

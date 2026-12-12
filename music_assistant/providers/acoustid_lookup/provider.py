@@ -145,6 +145,7 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
                 type=ConfigEntryType.FLOAT,
                 default_value=DEFAULT_MIN_SCORE,
                 range=(0, 1),
+                step=0.01,
                 required=False,
                 advanced=True,
             ),

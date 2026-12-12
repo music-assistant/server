@@ -18,6 +18,8 @@ from music_assistant_models.media_items import AudioFormat, ItemMapping
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.controllers.streams import StreamsController
+from music_assistant.controllers.streams.delivery import ItemDelivery
+from music_assistant.controllers.streams.live_sources import LiveSources
 
 PCM_FORMAT = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16)
 OVERLAY_SOURCE = ItemMapping(item_id="rain", provider="ambient", name="Rain")
@@ -37,8 +39,9 @@ def _controller(
     controller: Any = StreamsController.__new__(StreamsController)
     controller._base_url = "http://mass:8097"
     controller._boundary_mix_owners = {}
-    controller._lossy_sources = {}
     controller.mass = mass = MagicMock()
+    controller._item_delivery = ItemDelivery(controller)
+    controller._live_sources = LiveSources(controller)
     controller.logger = MagicMock()
     player = MagicMock()
     # no group that hands its members one shared stream

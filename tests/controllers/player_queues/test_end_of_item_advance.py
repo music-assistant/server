@@ -34,7 +34,8 @@ from music_assistant.controllers.player_queues.state import PlayerQueueData, Sle
 from tests.controllers.player_queues import player_kinds
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Coroutine
+    from collections.abc import AsyncIterator, Callable
+    from types import CoroutineType
 
     from music_assistant.controllers.player_queues.helpers import CompareState
 
@@ -90,7 +91,7 @@ class _Rig:
             started_session_id=SESSION_ID,
             played_session_id=SESSION_ID,
         )
-        self.tasks: list[Coroutine[Any, Any, None]] = []
+        self.tasks: list[CoroutineType[Any, Any, None]] = []
         ctrl = self.ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
         ctrl._queue_data = {QUEUE_ID: self.queue_data}
         self.logger = ctrl.logger = MagicMock()
@@ -235,7 +236,7 @@ async def test_an_mpd_server_set_to_track_by_track_gets_the_next_item_from_the_q
         "universal group",
     ],
 )
-async def test_every_kind_of_player_that_ships_moves_on_as_it_did(
+async def test_every_kind_of_player_that_ships_moves_on_by_kind(
     player_kind: Callable[[], Any], flow_mode: bool, wait: float | None
 ) -> None:
     """Only a DLNA renderer gets the next item from the queue, after its own net."""

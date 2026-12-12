@@ -191,9 +191,9 @@ def test_a_room_fetches_files() -> None:
     assert _flow_player().fetches_files is True
 
 
-def test_a_room_plays_wav_by_default() -> None:
-    """A room starts on the lossless uncompressed level, which is a file when it plays per track."""
-    assert _flow_player().output_codec is ContentType.WAV
+def test_a_room_plays_flac_by_default() -> None:
+    """A room starts on lossless compressed (FLAC), so a room joining the relay locks on cleanly."""
+    assert _flow_player().output_codec is ContentType.FLAC
 
 
 def test_near_track_end() -> None:
@@ -1278,13 +1278,14 @@ async def test_resuming_an_external_source_does_not_count_the_pause() -> None:
     player._attr_playback_state = PlaybackState.PAUSED
     player._attr_elapsed_time = 70.0
     player._attr_elapsed_time_last_updated = time.time() - 10
+    started = time.time()
     with (
         patch.object(player, "update_state"),
         patch.object(player, "_transport_action", AsyncMock()),
     ):
         await player.play()
     assert player._attr_elapsed_time == 70.0
-    assert time.time() - player._attr_elapsed_time_last_updated < 1
+    assert started <= player._attr_elapsed_time_last_updated <= time.time()
 
 
 async def test_a_poll_older_than_a_play_command_is_not_applied() -> None:

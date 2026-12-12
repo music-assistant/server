@@ -23,6 +23,7 @@ from music_assistant.constants import (
     CONF_ANNOUNCE_TTS_ENGINE,
     CONF_APPLE_MUSIC_SYNC_SCHEDULE_MIGRATED,
     CONF_CACHED_ARP_MAC,
+    CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED,
     CONF_CORE,
     CONF_CROSSFADE_DURATION,
     CONF_CROSSFADE_MODE,
@@ -35,6 +36,9 @@ from music_assistant.constants import (
     CONF_ENABLED,
     CONF_ICON,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
+    CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
+    CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
+    CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
     CONF_MUTE_CONTROL,
     CONF_OUTPUT_CHANNELS,
     CONF_PLAYBACK_METHOD,
@@ -75,6 +79,12 @@ from music_assistant.controllers.player_queues.constants import CONF_DEFAULT_ENQ
 from music_assistant.controllers.tasks.constants import TASK_STATE_CONFIG_KEY
 from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS
 from music_assistant.helpers.util import system_meets_requirements
+from music_assistant.providers.filesystem_local.constants import (
+    CONF_FILE_NAMES_REREAD_DUE,
+    CONF_FOLDER_NAMES_REREAD_DUE,
+    CONF_REREAD_ALL_FILES_DUE,
+    CONF_VARIOUS_ARTISTS_REREAD_DUE,
+)
 from music_assistant.providers.smart_fades import RECOMMENDED_CPU_CORES, RECOMMENDED_RAM_GB
 
 if TYPE_CHECKING:
@@ -151,6 +161,24 @@ LEGACY_CLICK_ACTION_KEYS = (
     "default_click_action_podcast_episode",
 )
 
+# removed setting of the Local files sources for a track without an album artist tag and the
+# values that built albums another way than the rule that took its place, only referenced by
+# its migration
+LEGACY_MISSING_ALBUM_ARTIST_KEY = "missing_album_artist_action"
+LEGACY_MISSING_ALBUM_ARTIST_REREAD_VALUES = ("track_artist", "folder_name")
+
+# domains of the sources built on the Local files provider, including the SMB and NFS sources
+# that are converted into Local files sources after the migrations
+FILESYSTEM_PROVIDER_DOMAINS = (
+    "filesystem_local",
+    "filesystem_smb",
+    "filesystem_nfs",
+    "filesystem_google_drive",
+    "filesystem_onedrive",
+    "filesystem_yandex_disk",
+    "webdav",
+)
+
 # domains of the removed builtin providers, whose stored configs nothing can load anymore
 RETIRED_BUILTIN_PROVIDER_DOMAINS = ("builtin_player", "universal_player", "sendspin_source")
 
@@ -158,12 +186,15 @@ RETIRED_BUILTIN_PROVIDER_DOMAINS = ("builtin_player", "universal_player", "sends
 # own, only referenced by the migration that folds those outputs into one
 LEGACY_SENDSPIN_BRIDGE_ORDER = ("airplay", "squeezelite", "chromecast")
 
-# values of a Sendspin output that the migration to one output per player reads and writes
+# values of a Sendspin output that the Sendspin migrations read and write
 _SENDSPIN_STATIC_DELAY = "sendspin_static_delay"
 _SENDSPIN_BRIDGE_STATIC_DELAYS = "sendspin_bridge_static_delays"
 _SENDSPIN_CAST_OPT_IN = "sendspin_cast_opt_in"
 # value of a Cast protocol whose bridge had yet to switch its new output off
 _LEGACY_SENDSPIN_OPT_OUT_PENDING = "sendspin_opt_out_pending"
+# how much later the Sendspin Cast receiver used to play than the one that replaced it, at the
+# same static delay
+_LEGACY_CAST_RECEIVER_LATENESS_MS = 200
 
 # values of a Sendspin output that describe that output only, which no other one inherits
 _SENDSPIN_OUTPUT_OWN_KEYS = frozenset(
@@ -801,6 +832,13 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     if _migrate_sendspin_one_output(data):
         changed = True
 
+    # Lower the stored static delay of every Sendspin output on a Cast protocol by how much
+    # later the old Sendspin Cast receiver played. It reads the split tree, so it runs after
+    # the split.
+    # TODO: remove after 2.13 release
+    if _migrate_cast_sendspin_static_delays(data):
+        changed = True
+
     # Drop the stored value of the removed fixed content length setting from every player
     # and protocol.
     # TODO: remove after 2.13 release
@@ -853,6 +891,26 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # an item does in their own preferences.
     # TODO: remove after 2.13 release
     if _migrate_drop_click_actions(data):
+        changed = True
+
+    # Drop the stored value of the removed album artist setting from every Local files source,
+    # and let each source read the files of its Various Artists albums again: the tracks of an
+    # album decide the album artist of a file without that tag. A source that built its albums
+    # another way reads all its files again.
+    # TODO: remove after 2.13 release
+    if _migrate_local_files_album_artist(data):
+        changed = True
+
+    # Let each Local files source read the files again whose title or artist came from the file
+    # name alone: the names of the files of a folder are now judged together.
+    # TODO: remove after 2.13 release
+    if _migrate_local_files_file_names(data):
+        changed = True
+
+    # Let each Local files source read the files again that may take their album or artist from
+    # the other files of their folder now.
+    # TODO: remove after 2.13 release
+    if _migrate_local_files_folder_names(data):
         changed = True
 
     return changed
@@ -2112,6 +2170,103 @@ def _migrate_drop_click_actions(data: dict[str, Any]) -> bool:
     return bool(dropped)
 
 
+def _migrate_local_files_album_artist(data: dict[str, Any]) -> bool:
+    """
+    Move every Local files source to the album artist rule of the tracks of an album, once.
+
+    Guarded by CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED, which a new installation starts with and
+    which is claimed even when no source exists, so a source added afterwards reads nothing
+    again. Returns True when the settings were modified, including the first run's marker.
+    """
+    if data.get(CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED):
+        return False
+    all_provider_configs = data.get(CONF_PROVIDERS)
+    sources = 0
+    for provider_cfg in (
+        all_provider_configs.values() if isinstance(all_provider_configs, dict) else ()
+    ):
+        if (
+            not isinstance(provider_cfg, dict)
+            or provider_cfg.get("domain") not in FILESYSTEM_PROVIDER_DOMAINS
+        ):
+            continue
+        values = provider_cfg.setdefault("values", {})
+        if not isinstance(values, dict):
+            continue
+        if values.pop(LEGACY_MISSING_ALBUM_ARTIST_KEY, None) in (
+            LEGACY_MISSING_ALBUM_ARTIST_REREAD_VALUES
+        ):
+            values[CONF_REREAD_ALL_FILES_DUE] = True
+        values[CONF_VARIOUS_ARTISTS_REREAD_DUE] = True
+        sources += 1
+    if sources:
+        LOGGER.info("Moved %d Local files source(s) to the album artist of their tracks", sources)
+    data[CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED] = True
+    return True
+
+
+def _migrate_local_files_file_names(data: dict[str, Any]) -> bool:
+    """
+    Let every Local files source read the files again that were named by the file name, once.
+
+    Guarded by CONF_LOCAL_FILES_FILE_NAMES_MIGRATED, which a new installation starts with and
+    which is claimed even when no source exists, so a source added afterwards reads nothing
+    again. Returns True when the settings were modified, including the first run's marker.
+    """
+    if data.get(CONF_LOCAL_FILES_FILE_NAMES_MIGRATED):
+        return False
+    all_provider_configs = data.get(CONF_PROVIDERS)
+    sources = 0
+    for provider_cfg in (
+        all_provider_configs.values() if isinstance(all_provider_configs, dict) else ()
+    ):
+        if (
+            not isinstance(provider_cfg, dict)
+            or provider_cfg.get("domain") not in FILESYSTEM_PROVIDER_DOMAINS
+        ):
+            continue
+        values = provider_cfg.setdefault("values", {})
+        if not isinstance(values, dict):
+            continue
+        values[CONF_FILE_NAMES_REREAD_DUE] = True
+        sources += 1
+    if sources:
+        LOGGER.info("Let %d Local files source(s) read their files without tags again", sources)
+    data[CONF_LOCAL_FILES_FILE_NAMES_MIGRATED] = True
+    return True
+
+
+def _migrate_local_files_folder_names(data: dict[str, Any]) -> bool:
+    """
+    Let every Local files source read the files again that may take an album or artist now, once.
+
+    Guarded by CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED, which a new installation starts with and
+    which is claimed even when no source exists, so a source added afterwards reads nothing
+    again. Returns True when the settings were modified, including the first run's marker.
+    """
+    if data.get(CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED):
+        return False
+    all_provider_configs = data.get(CONF_PROVIDERS)
+    sources = 0
+    for provider_cfg in (
+        all_provider_configs.values() if isinstance(all_provider_configs, dict) else ()
+    ):
+        if (
+            not isinstance(provider_cfg, dict)
+            or provider_cfg.get("domain") not in FILESYSTEM_PROVIDER_DOMAINS
+        ):
+            continue
+        values = provider_cfg.setdefault("values", {})
+        if not isinstance(values, dict):
+            continue
+        values[CONF_FOLDER_NAMES_REREAD_DUE] = True
+        sources += 1
+    if sources:
+        LOGGER.info("Let %d Local files source(s) read their files without album again", sources)
+    data[CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED] = True
+    return True
+
+
 def _migrate_dynamic_volume_normalization_to_automatic(data: dict[str, Any]) -> bool:
     """Move a stored Dynamic volume normalization method to Automatic."""
     core_cfg = data.get(CONF_CORE)
@@ -2175,6 +2330,51 @@ def _migrate_sendspin_one_output(data: dict[str, Any]) -> bool:
     except Exception:
         LOGGER.exception("Could not migrate the Sendspin outputs to one per player")
     data[CONF_SENDSPIN_ONE_OUTPUT_MIGRATED] = True
+    return True
+
+
+def _migrate_cast_sendspin_static_delays(data: dict[str, Any]) -> bool:
+    """
+    Lower every stored static delay of a Sendspin output for a Cast protocol, once.
+
+    The Sendspin Cast receiver that replaced the old one plays _LEGACY_CAST_RECEIVER_LATENESS_MS
+    earlier at the same static delay. A delay does not go below 0. Guarded by
+    CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED, which is claimed even when nothing moved, so a
+    value stored afterwards is kept. Returns True when the settings were modified, including
+    the first run's marker.
+    """
+    if data.get(CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED):
+        return False
+    migrated: list[str] = []
+    try:
+        for output_id, output in _sendspin_outputs(data).items():
+            values = output["values"]
+            # each delay with the carrier it belongs to: the one in use, then the set-aside ones
+            slots = [(values, _SENDSPIN_STATIC_DELAY, values[CONF_UNDERLYING_PLAYER_ID])]
+            set_aside = values.get(_SENDSPIN_BRIDGE_STATIC_DELAYS)
+            if isinstance(set_aside, dict):
+                slots += [(set_aside, carrier_id, carrier_id) for carrier_id in set_aside]
+            for owner, key, carrier_id in slots:
+                delay = owner.get(key)
+                if (
+                    not isinstance(delay, int)
+                    or delay <= 0
+                    or _provider_domain(data, data[CONF_PLAYER_PROTOCOLS].get(carrier_id))
+                    != "chromecast"
+                ):
+                    continue
+                owner[key] = max(0, delay - _LEGACY_CAST_RECEIVER_LATENESS_MS)
+                migrated.append(f"{output_id} ({delay} -> {owner[key]})")
+    except Exception:
+        LOGGER.exception("Could not lower the static delays of the Sendspin outputs on Cast")
+    if migrated:
+        LOGGER.info(
+            "Lowered the static delay of the Sendspin outputs on Cast by %s ms, which the new "
+            "Sendspin Cast receiver plays early otherwise: %s",
+            _LEGACY_CAST_RECEIVER_LATENESS_MS,
+            ", ".join(migrated),
+        )
+    data[CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED] = True
     return True
 
 

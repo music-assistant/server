@@ -8,7 +8,7 @@ connection of a player that needs a content length open until it played the item
 from __future__ import annotations
 
 from contextlib import aclosing
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
@@ -25,8 +25,9 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.player_queues.state import PlayerQueueData
-from music_assistant.controllers.streams.constants import FLOW_STREAM_MAX_LEAD_OUT_SECONDS
+from music_assistant.controllers.streams.constants import STREAM_MAX_LEAD_OUT_SECONDS
 from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.controllers.streams.queue_stream_requests import QueueStreamRequests
 from tests.controllers.streams.route_rig import real_streams_controller
 
 if TYPE_CHECKING:
@@ -42,21 +43,27 @@ CHUNKS = 4
 ROUTE_STUBS = {
     "get_crossfade_mode": "the queue has no crossfade",
     "serves_as_file": "the player gets a stream, not a file",
-    "_requested_item_ids": "no other request holds the item",
-    "_mark_served_to_end": "a spy on purpose: tests check which items were served to their end",
-    "_finish_item_stream": "a spy on purpose: tests check whether the stream was held",
+    "_queue_stream_requests._requested_item_ids": "no other request holds the item",
+    "_queue_stream_requests.mark_served_to_end": (
+        "a spy on purpose: tests check which items were served to their end"
+    ),
+    "_queue_stream_requests.finish_item_stream": (
+        "a spy on purpose: tests check whether the stream was held"
+    ),
     "_select_item_crossfade_mode": (
         "not exercised by these tests yet: the PCM format is asked for as if crossfading"
     ),
     "_item_audio_input": "not exercised by these tests yet",
-    "_ended_item_ids": "not exercised by these tests yet",
+    "_queue_stream_requests._ended_item_ids": "not exercised by these tests yet",
     "_serve_file": "not exercised by these tests yet",
     "_update_audio_processing_context": "not exercised by these tests yet",
     "_log_request": "not exercised by these tests yet",
 }
 # the methods the controller that hands an item's stream to a player provider leaves a mock
 DIRECT_STUBS = {
-    "_mark_served_to_end": "a spy on purpose: tests check which items were served to their end",
+    "_queue_stream_requests.mark_served_to_end": (
+        "a spy on purpose: tests check which items were served to their end"
+    ),
 }
 
 
@@ -77,11 +84,9 @@ def _controller(queue_item: QueueItem) -> Any:
 
     ctrl = real_streams_controller(MagicMock(), MagicMock(), ROUTE_STUBS)
     ctrl.logger = MagicMock()
-    ctrl._open_item_streams = {}
-    ctrl._ended_item_streams = {}
     ctrl._active_output_streams = 0
-    ctrl._requested_item_ids.return_value = set()
-    ctrl._release_abandoned_item_sources = AsyncMock()
+    ctrl._queue_stream_requests._requested_item_ids.return_value = set()
+    ctrl._queue_stream_requests.release_abandoned_item_sources = AsyncMock()
     ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
     ctrl.mass.player_queues.get.return_value = queue_data.queue
     ctrl.mass.player_queues.queue_data.return_value = queue_data
@@ -163,7 +168,9 @@ async def test_an_item_stream_the_player_read_to_its_end_was_served_to_its_end()
 
     await _serve(ctrl, writes_before_drop=None)
 
-    ctrl._mark_served_to_end.assert_called_once_with(QUEUE_ID, SESSION_ID, ITEM_ID)
+    ctrl._queue_stream_requests.mark_served_to_end.assert_called_once_with(
+        QUEUE_ID, SESSION_ID, ITEM_ID
+    )
 
 
 async def test_an_item_stream_the_player_left_early_was_not_served_to_its_end() -> None:
@@ -172,7 +179,7 @@ async def test_an_item_stream_the_player_left_early_was_not_served_to_its_end() 
 
     await _serve(ctrl, writes_before_drop=2)
 
-    ctrl._mark_served_to_end.assert_not_called()
+    ctrl._queue_stream_requests.mark_served_to_end.assert_not_called()
 
 
 async def test_an_item_stream_whose_source_failed_was_not_served_to_its_end() -> None:
@@ -184,22 +191,21 @@ async def test_an_item_stream_whose_source_failed_was_not_served_to_its_end() ->
 
     await _serve(ctrl, writes_before_drop=None)
 
-    ctrl._mark_served_to_end.assert_not_called()
+    ctrl._queue_stream_requests.mark_served_to_end.assert_not_called()
 
 
 def test_the_record_holds_the_items_of_the_latest_session() -> None:
     """What an earlier session served to its end says nothing about the session after it."""
-    ctrl = cast("Any", StreamsController.__new__(StreamsController))
-    ctrl._items_served_to_end = {}
+    ctrl = real_streams_controller(MagicMock(), MagicMock(), {})
 
-    ctrl._mark_served_to_end(QUEUE_ID, "s1", "a")
+    ctrl._queue_stream_requests.mark_served_to_end(QUEUE_ID, "s1", "a")
 
     assert ctrl.served_to_end(QUEUE_ID, "s1", "a")
     assert not ctrl.served_to_end(QUEUE_ID, "s1", "b")
     assert not ctrl.served_to_end(QUEUE_ID, "s2", "a")
     assert not ctrl.served_to_end("other", "s1", "a")
 
-    ctrl._mark_served_to_end(QUEUE_ID, "s2", "b")
+    ctrl._queue_stream_requests.mark_served_to_end(QUEUE_ID, "s2", "b")
 
     assert ctrl.served_to_end(QUEUE_ID, "s2", "b")
     assert not ctrl.served_to_end(QUEUE_ID, "s1", "a")
@@ -232,7 +238,9 @@ async def test_a_direct_stream_read_to_its_end_was_served_to_its_end() -> None:
         async for _chunk in stream:
             pass
 
-    ctrl._mark_served_to_end.assert_called_once_with(QUEUE_ID, SESSION_ID, ITEM_ID)
+    ctrl._queue_stream_requests.mark_served_to_end.assert_called_once_with(
+        QUEUE_ID, SESSION_ID, ITEM_ID
+    )
 
 
 async def test_a_direct_stream_left_early_was_not_served_to_its_end() -> None:
@@ -248,7 +256,7 @@ async def test_a_direct_stream_left_early_was_not_served_to_its_end() -> None:
         async for _chunk in stream:
             break
 
-    ctrl._mark_served_to_end.assert_not_called()
+    ctrl._queue_stream_requests.mark_served_to_end.assert_not_called()
 
 
 async def test_a_direct_stream_of_a_superseded_session_was_not_served_to_its_end() -> None:
@@ -266,7 +274,7 @@ async def test_a_direct_stream_of_a_superseded_session_was_not_served_to_its_end
             # a new load after the first chunk went out
             queue_data.session_id = "s2"
 
-    ctrl._mark_served_to_end.assert_not_called()
+    ctrl._queue_stream_requests.mark_served_to_end.assert_not_called()
 
 
 async def test_an_item_stream_to_a_player_that_needs_a_length_is_held_after_the_cleanup() -> None:
@@ -279,25 +287,25 @@ async def test_an_item_stream_to_a_player_that_needs_a_length_is_held_after_the_
     async def _hold(*_args: Any) -> None:
         cleaned_up_before_hold.append(
             ctrl.audio.claim_item.return_value.called
-            and ctrl._ended_item_ids.return_value.add.called
+            and ctrl._queue_stream_requests._ended_item_ids.return_value.add.called
         )
 
-    ctrl._finish_item_stream = AsyncMock(side_effect=_hold)
+    ctrl._queue_stream_requests.finish_item_stream = AsyncMock(side_effect=_hold)
 
     await _serve(ctrl, writes_before_drop=None)
 
-    ctrl._finish_item_stream.assert_awaited_once()
+    ctrl._queue_stream_requests.finish_item_stream.assert_awaited_once()
     assert cleaned_up_before_hold == [True]
 
 
 async def test_an_item_stream_to_another_player_is_not_held() -> None:
     """A player that needs no content length gets its stream ended without a hold."""
     ctrl = _controller(_queue_item())
-    ctrl._finish_item_stream = AsyncMock()
+    ctrl._queue_stream_requests.finish_item_stream = AsyncMock()
 
     await _serve(ctrl, writes_before_drop=None)
 
-    ctrl._finish_item_stream.assert_not_awaited()
+    ctrl._queue_stream_requests.finish_item_stream.assert_not_awaited()
 
 
 async def test_a_file_is_not_held() -> None:
@@ -306,12 +314,12 @@ async def test_a_file_is_not_held() -> None:
     ctrl.mass.players.get_output_protocol.return_value.requires_content_length = True
     ctrl.serves_as_file.return_value = True
     ctrl._serve_file = AsyncMock()
-    ctrl._finish_item_stream = AsyncMock()
+    ctrl._queue_stream_requests.finish_item_stream = AsyncMock()
 
     await _serve(ctrl, writes_before_drop=None)
 
     ctrl._serve_file.assert_awaited_once()
-    ctrl._finish_item_stream.assert_not_awaited()
+    ctrl._queue_stream_requests.finish_item_stream.assert_not_awaited()
 
 
 class _PlayOut:
@@ -347,9 +355,11 @@ class _PlayOut:
 
     async def run(self) -> None:
         """Hold the stream until it ends."""
-        with patch("music_assistant.controllers.streams.controller.asyncio.sleep", self._wait):
-            await StreamsController._finish_item_stream(
-                self.ctrl,
+        with patch(
+            "music_assistant.controllers.streams.queue_stream_requests.asyncio.sleep", self._wait
+        ):
+            await QueueStreamRequests.finish_item_stream(
+                self.ctrl._queue_stream_requests,
                 self.request,
                 self.resp,
                 self.queue_data,
@@ -393,8 +403,8 @@ async def test_the_hold_ends_once_playback_moved_on(change: str) -> None:
 
 async def test_the_hold_is_bounded() -> None:
     """A player that never plays the item out is let go after the bound of the flow hold."""
-    play_out = _PlayOut(seconds_streamed=FLOW_STREAM_MAX_LEAD_OUT_SECONDS * 10)
+    play_out = _PlayOut(seconds_streamed=STREAM_MAX_LEAD_OUT_SECONDS * 10)
 
     await play_out.run()
 
-    assert play_out.waits == FLOW_STREAM_MAX_LEAD_OUT_SECONDS
+    assert play_out.waits == STREAM_MAX_LEAD_OUT_SECONDS

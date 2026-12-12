@@ -10,6 +10,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType
+from music_assistant_models.errors import AudioError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 
@@ -197,12 +198,12 @@ async def test_a_track_goes_out_as_hls_where_the_player_takes_its_codec_as_hls()
     rig = await _hls_rig()
 
     assert rig.ctrl.item_delivery(rig.player, rig.queue_item, ContentType.FLAC) == Delivery.HLS
-    assert rig.ctrl._delivery_choice(QUEUE_ID, ITEM_ID) is None
+    assert rig.ctrl._item_delivery.delivery_choice(QUEUE_ID, ITEM_ID) is None
     assert (
         rig.ctrl.item_delivery(rig.player, rig.queue_item, ContentType.FLAC, FLAC_16)
         == Delivery.HLS
     )
-    assert rig.ctrl._delivery_choice(QUEUE_ID, ITEM_ID) == Delivery.HLS
+    assert rig.ctrl._item_delivery.delivery_choice(QUEUE_ID, ITEM_ID) == Delivery.HLS
     assert rig.ctrl.serves_in_parts(rig.player, rig.queue_item)
     assert not rig.ctrl.serves_as_file(rig.player, rig.queue_item, ContentType.FLAC)
     # what comes to light later does not change what the player was handed
@@ -230,7 +231,7 @@ async def test_an_item_without_a_length_to_declare_goes_out_as_a_live_hls_stream
         == Delivery.STREAM
     )
     # live from here on
-    assert rig.ctrl._delivery_choice(QUEUE_ID, ITEM_ID) == Delivery.STREAM
+    assert rig.ctrl._item_delivery.delivery_choice(QUEUE_ID, ITEM_ID) == Delivery.STREAM
     assert not rig.ctrl.serves_in_parts(rig.player, rig.queue_item)
     # the live stream waits for the player while it pauses
     assert rig.ctrl.pauses_in_place(rig.player, rig.queue_item)
@@ -266,7 +267,7 @@ async def test_an_item_that_is_no_hls_stream_with_its_length_settles_nothing(cha
         rig.player.playable_formats = [PlayableFormat(ContentType.FLAC, (44100,), (16,))]
 
     assert rig.ctrl.item_delivery(rig.player, rig.queue_item, ContentType.FLAC) == Delivery.STREAM
-    assert rig.ctrl._delivery_choice(QUEUE_ID, ITEM_ID) is None
+    assert rig.ctrl._item_delivery.delivery_choice(QUEUE_ID, ITEM_ID) is None
     assert not rig.ctrl.pauses_in_place(rig.player, rig.queue_item)
 
 
@@ -296,7 +297,7 @@ async def test_the_url_of_an_hls_item_is_its_playlist() -> None:
     rig.queue_item.duration = None
     assert await rig.ctrl.resolve_stream_url(PLAYER_ID, media) == PLAYLIST_URL
     # the url settles nothing: the first request for the audio does
-    assert rig.ctrl._delivery_choice(QUEUE_ID, ITEM_ID) is None
+    assert rig.ctrl._item_delivery.delivery_choice(QUEUE_ID, ITEM_ID) is None
     # FLAC that the player also takes as a stream goes out as one
     rig.player.playable_formats = [
         PlayableFormat(ContentType.FLAC, (44100,), (16,), (Delivery.HLS, Delivery.STREAM))
@@ -330,8 +331,10 @@ async def test_a_player_fetches_the_playlist_the_init_segment_and_the_segments()
     assert audio == rig.pcm
     assert rig.encodes == 1
     rig.ctrl.mass.player_queues.track_loaded_in_buffer.assert_called_once_with(QUEUE_ID, ITEM_ID)
-    rig.ctrl._mark_served_to_end.assert_called_once_with(QUEUE_ID, SESSION_ID, ITEM_ID)
-    assert rig.ctrl._delivery_choice(QUEUE_ID, ITEM_ID) == Delivery.HLS
+    rig.ctrl._queue_stream_requests.mark_served_to_end.assert_called_once_with(
+        QUEUE_ID, SESSION_ID, ITEM_ID
+    )
+    assert rig.ctrl._item_delivery.delivery_choice(QUEUE_ID, ITEM_ID) == Delivery.HLS
     # a seek by the queue goes to the player's own seek, as in a file
     assert rig.ctrl.sent_in_parts(QUEUE_ID, ITEM_ID)
     await _release(rig.ctrl)
@@ -406,6 +409,29 @@ async def test_a_player_that_left_while_its_segment_was_held_gets_nothing() -> N
         await _fetch(rig.ctrl, "1.m4s", connected=False)
 
     assert rig.encodes == 0
+
+
+async def test_a_segment_whose_audio_fails_is_refused_and_logged() -> None:
+    """The log names the item and the player, and the reason at the bottom of the chain."""
+    rig = await _hls_rig()
+    error = AudioError("Error while feeding audio to FFmpeg")
+    error.__cause__ = AudioError("Spotify would not play spotify:track:aaa")
+
+    with (
+        patch.object(HlsStream, "segment", AsyncMock(side_effect=error)),
+        pytest.raises(web.HTTPNotFound, match="No audio for segment 0"),
+    ):
+        await _fetch(rig.ctrl, "0.m4s")
+
+    logged = rig.ctrl.logger.error.call_args.args
+    assert logged == (
+        "Error streaming QueueItem %s (%s) to %s: %s",
+        rig.queue_item.name,
+        rig.queue_item.uri,
+        rig.player.display_name,
+        error.__cause__,
+    )
+    await _release(rig.ctrl)
 
 
 async def test_the_hls_streams_of_a_session_go_when_the_queue_moves_past_it() -> None:

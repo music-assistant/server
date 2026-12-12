@@ -153,28 +153,6 @@ def can_start_playback(mass: MusicAssistant, player_id: str) -> bool:
     )
 
 
-def get_playback_owner(mass: MusicAssistant, player: Player) -> Player:
-    """
-    Return the player that owns the playback of a player.
-
-    That is its sync leader, or the group player that holds that leader or the player.
-    A player that is not synced or grouped owns its own playback.
-
-    :param mass: The MusicAssistant instance.
-    :param player: The player to resolve the playback owner for.
-    """
-    owner = player
-    if player.synced_to and (sync_leader := mass.players.get_player(player.synced_to)):
-        owner = sync_leader
-    # a captured sync leader hands its playback on to its group, whose lock has
-    # to be taken first (see get_group_and_player_lock). Around a leader switch the
-    # new leader reports that group a moment later than its members do
-    group_id = owner.active_group or player.active_group
-    if group_id and (group := mass.players.get_player(group_id)):
-        owner = group
-    return owner
-
-
 def get_active_queue_or_source(
     mass: MusicAssistant, player: Player
 ) -> PlayerQueue | PlayerSource | None:
@@ -185,7 +163,7 @@ def get_active_queue_or_source(
     :param player: The player, also one that hears its sync leader or group.
     :return: None when neither is known.
     """
-    owner = get_playback_owner(mass, player)
+    owner = mass.players.get_playback_owner(player)
     if queue := mass.players.get_active_queue(owner):
         return queue
     if owner.active_source == owner.player_id:

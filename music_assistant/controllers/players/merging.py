@@ -115,7 +115,7 @@ class PlayerMergingMixin(_PlayerControllerBase):
         """
         player_id = player.player_id
         if (
-            self._resolve_playback_owner(player) is not player
+            self.get_playback_owner(player) is not player
             or player.active_source != player_id
             or player.playback_state == PlaybackState.IDLE
         ):

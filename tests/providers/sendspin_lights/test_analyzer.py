@@ -241,6 +241,14 @@ class TestSpectrumScheduling:
         analyzer.render(now_us=1_000_000)
         assert len(analyzer._spectrum) == 4
 
+    def test_spectrum_jump_is_smoothed(self) -> None:
+        """A bin jumping from silence to full scale moves the active spectrum only part way."""
+        analyzer = AudioAnalyzer(_make_channels(1))
+        analyzer.apply_spectrum([0] * 4, timestamp_us=1_000_000)
+        analyzer.apply_spectrum([65535] * 4, timestamp_us=1_050_000)
+        analyzer.render(now_us=1_050_000)
+        assert 0.0 < analyzer._spectrum[0] < 1.0
+
 
 class TestPeakWalkFallback:
     """Tests for the peak-driven palette walker used when no beat schedule exists."""

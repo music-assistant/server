@@ -3,20 +3,28 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
 import pytest
 from music_assistant_models.enums import MediaType
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import MediaNotFoundError, RetriesExhausted
 
 from music_assistant.controllers.provider_proxy import routes
+from music_assistant.helpers.throttle_retry import (
+    RequestPriority,
+    is_rate_limit_error,
+    request_priority,
+)
 from music_assistant.providers.phishin import SUPPORTED_FEATURES, helpers
 from music_assistant.providers.phishin.provider import PhishInProvider
 
 from .conftest import BUDGET_429, Answer
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     import aiohttp
 
     from .conftest import Rig
@@ -84,6 +92,30 @@ async def test_used_up_budget_sends_user_requests_directly(phishin: Rig) -> None
     [direct] = rig.provider.requests
     assert direct.raw_path == f"/api/v2/search/Tweezer?{SEARCH_QUERY}"
     assert rig.counters() == {"fallback_budget": 1}
+
+
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        pytest.param(lambda provider: provider.search("Tweezer", [MediaType.TRACK]), id="search"),
+        pytest.param(lambda provider: provider.browse("phishin://top_shows"), id="browse"),
+    ],
+)
+async def test_used_up_budget_holds_back_background_work(
+    phishin: Rig,
+    caplog: pytest.LogCaptureFixture,
+    lookup: Callable[[PhishInProvider], Awaitable[object]],
+) -> None:
+    """A used-up budget holds background work back as a rate limit, without an error log."""
+    rig = phishin
+    rig.proxy.answers.append(BUDGET_429)
+    provider = _make_provider(rig.mass.http_session)
+    with request_priority(RequestPriority.LOW), pytest.raises(RetriesExhausted) as raised:
+        await lookup(provider)
+    assert is_rate_limit_error(raised.value)
+    assert rig.provider.requests == []
+    assert rig.counters() == {"budget_limited": 1}
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
 
 
 async def test_relayed_not_found_raises_media_not_found(phishin: Rig) -> None:

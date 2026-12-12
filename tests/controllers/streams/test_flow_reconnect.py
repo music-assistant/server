@@ -14,8 +14,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp import web
+from music_assistant_models.errors import AudioError
 
 from music_assistant.controllers.streams import controller as controller_mod
+from music_assistant.controllers.streams.queue_stream_requests import QueueStreamRequests
 from tests.controllers.streams.route_rig import (
     FakeStreamResponse,
     OutputPlanRequested,
@@ -45,7 +47,7 @@ def _reconnect(
     :param method: HTTP method of the request.
     """
     controller, request, _ = native_handler_stopping_at_output_plan(monkeypatch)
-    controller._flow_bytes_sent = {"protocol-1": sent}
+    controller._queue_stream_requests._flow_bytes_sent = {"protocol-1": sent}
     request.method = method
     request.path = path
     if range_start is not None:
@@ -113,7 +115,7 @@ async def test_a_flow_stream_the_player_never_got_is_served(
 ) -> None:
     """A player without a flow stream before gets a new one, whatever it asks for."""
     controller, request = _reconnect(monkeypatch, range_start=1000)
-    controller._flow_bytes_sent = {}
+    controller._queue_stream_requests._flow_bytes_sent = {}
 
     with pytest.raises(OutputPlanRequested):
         await controller.serve_queue_flow_stream(request)
@@ -171,7 +173,7 @@ async def test_a_flow_stream_records_every_byte_it_sends_its_player(
 
     total = sum(len(chunk) for chunk in written)
     assert total > 300_000
-    assert controller._flow_bytes_sent == {"player-1": (request.path, total)}
+    assert controller._queue_stream_requests._flow_bytes_sent == {"player-1": (request.path, total)}
 
 
 @pytest.mark.parametrize(
@@ -191,6 +193,7 @@ def test_a_lost_stream_url_restarts_the_queue_of_its_flow_session(
     """A player's report of a lost flow stream URL restarts the session in that URL."""
     controller = MagicMock()
     controller.base_url = "http://192.168.1.10:8097"
+    controller._queue_stream_requests = QueueStreamRequests(controller)
     restart = controller.mass.player_queues.restart_lost_flow_stream
     restart.return_value = True
 
@@ -219,6 +222,42 @@ async def test_a_lost_flow_stream_is_found_again_after_its_response_ended(
         yield b"a" * 50_000
 
     monkeypatch.setattr(controller_mod, "get_ffmpeg_stream", _encoded_audio)
+    monkeypatch.setattr(
+        controller_mod,
+        "web",
+        SimpleNamespace(
+            StreamResponse=FakeStreamResponse,
+            HTTPNotFound=web.HTTPNotFound,
+            HTTPRequestRangeNotSatisfiable=web.HTTPRequestRangeNotSatisfiable,
+        ),
+    )
+    await controller.serve_queue_flow_stream(request)
+    controller.mass.player_queues.restart_lost_flow_stream.return_value = True
+    request.headers = {"Range": "bytes=50000-"}
+    request.http_range = slice(50_000, None)
+    controller.audio.select_flow_pcm_format = AsyncMock()
+
+    with pytest.raises(web.HTTPRequestRangeNotSatisfiable):
+        await controller.serve_queue_flow_stream(request)
+
+    controller.mass.player_queues.restart_lost_flow_stream.assert_called_once_with(
+        "queue-1", "session-1"
+    )
+    controller.audio.select_flow_pcm_format.assert_not_awaited()
+
+
+async def test_a_continuation_of_a_flow_stream_whose_encode_failed_restarts_the_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player that asks to continue the stream that failed under it gets the restart."""
+    controller, request, _ = flow_handler_stopping_at_encode(monkeypatch, is_realtime=False)
+    request.path = "/flow/session-1/queue-1/item-1/player-1.flac"
+
+    async def _failing_encode(**_kwargs: Any) -> Any:
+        yield b"a" * 50_000
+        raise AudioError("Error while feeding audio to FFmpeg")
+
+    monkeypatch.setattr(controller_mod, "get_ffmpeg_stream", _failing_encode)
     monkeypatch.setattr(
         controller_mod,
         "web",

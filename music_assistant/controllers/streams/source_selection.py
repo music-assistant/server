@@ -102,13 +102,7 @@ class SourceSelection:
                 )
             )
             and primary_provider.available
-            # a plugin provider (ai_radio, smart_playlist) carries no access record of its
-            # own, so only music sources are narrowed down to what this user may use
-            and (
-                allowed is None
-                or primary_provider.type != ProviderType.MUSIC
-                or primary_provider.instance_id in allowed
-            )
+            and self.may_serve_playback(primary_provider.instance_id, allowed)
         ):
             providers.append(primary_provider)
         # another account of the same streaming catalog serves the same item ID,

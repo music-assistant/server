@@ -328,7 +328,7 @@ def build_concat_filelist(paths: list[str], verify_ssl: bool = True) -> str:
 async def realtime_pcm_pacer(
     inner: AsyncGenerator[bytes],
     pcm_format: AudioFormat,
-    initial_burst_s: float = 0.5,
+    initial_burst_s: float,
 ) -> AsyncGenerator[bytes]:
     """
     Pace a PCM byte stream at the format's native rate.
@@ -492,14 +492,17 @@ async def audio_source_head_start(
         handed_over += len(silence)
         while True:
             if queue.empty():
-                lead = handed_over / bytes_per_second - (loop.time() - started)
-                if lead < top_up_below:
+                # a deadline, not a timeout: the wait then ends exactly where this check holds
+                top_up_at = started + handed_over / bytes_per_second - top_up_below
+                if loop.time() >= top_up_at:
+                    lead = handed_over / bytes_per_second - (loop.time() - started)
                     silence = _silence(head_start_s - lead)
                     yield silence
                     handed_over += len(silence)
                     continue
                 try:
-                    item = await asyncio.wait_for(queue.get(), timeout=lead - top_up_below)
+                    async with asyncio.timeout_at(top_up_at):
+                        item = await queue.get()
                 except TimeoutError:
                     continue
             else:
@@ -816,16 +819,8 @@ def is_grouping_preventing_dsp(player: PlayerProtocol) -> bool:
     members = player.group_members
     child_count = 0 if members == [player.protocol_id] else len(members)
 
-    is_multiple_devices: bool
-    if player.provider.domain == "player_group":
-        # PlayerGroups have no leader, so having a child count of 1 means
-        # the group actually contains only a single player.
-        is_multiple_devices = child_count > 1
-    elif player.type == PlayerType.GROUP:
-        # This is an group player external to Music Assistant.
-        is_multiple_devices = True
-    else:
-        is_multiple_devices = child_count > 0
+    # a group player counts as multiple devices, whatever members it reports
+    is_multiple_devices = player.type == PlayerType.GROUP or child_count > 0
     return is_multiple_devices and not multi_device_dsp_supported
 
 

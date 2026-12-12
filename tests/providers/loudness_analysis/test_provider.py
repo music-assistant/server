@@ -9,8 +9,16 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from music_assistant_models.enums import ContentType, MediaType, VolumeNormalizationMode
 from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.constants import CONF_LOG_LEVEL
+from music_assistant.constants import (
+    CONF_LOG_LEVEL,
+    CONF_VALUE_DISABLED,
+    CONF_VALUE_ENABLED,
+    CONF_VOLUME_NORMALIZATION_RADIO,
+    CONF_VOLUME_NORMALIZATION_TRACKS,
+)
+from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_analysis import (
     PROVIDER_LOUDNESS_DOMAIN,
     AudioAnalysisController,
@@ -533,6 +541,184 @@ async def test_start_analysis_proceeds_when_no_provider_loudness(
 
 
 # ---------------------------------------------------------------------------
+# start_analysis volume normalization gate tests
+# ---------------------------------------------------------------------------
+
+QUEUE_ID = "queue-1"
+
+
+def _wire_normalization(
+    provider: LoudnessAnalysisProvider,
+    preference: VolumeNormalizationMode,
+    *,
+    queue_enabled: bool = True,
+    source_normalizes: bool = False,
+) -> StreamsAudio:
+    """Give the provider a StreamsAudio that resolves volume normalization with these settings."""
+    mass = cast("MagicMock", provider.mass)
+    mass.streams.get_config_value.side_effect = lambda key, **_kwargs: {
+        CONF_VOLUME_NORMALIZATION_TRACKS: preference.value,
+        CONF_VOLUME_NORMALIZATION_RADIO: preference.value,
+    }[key]
+    mass.config.get_effective_player_queue_config_value.return_value = (
+        CONF_VALUE_ENABLED if queue_enabled else CONF_VALUE_DISABLED
+    )
+    mass.streams.source_normalizes_audio.return_value = source_normalizes
+    audio = StreamsAudio(mass)
+    mass.streams.audio = audio
+    return audio
+
+
+def _queue_stream_details(
+    audio: StreamsAudio,
+    media_type: MediaType = MediaType.TRACK,
+    target_loudness: float | None = -14.0,
+) -> StreamDetails:
+    """Return stream details without a loudness value, resolved for a queue as playback does."""
+    streamdetails = StreamDetails(
+        provider="test_provider",
+        item_id="item-1",
+        audio_format=PCM_FORMAT,
+        media_type=media_type,
+    )
+    streamdetails.queue_id = QUEUE_ID
+    streamdetails.target_loudness = target_loudness
+    streamdetails.volume_normalization_mode = audio._resolve_normalization_mode(
+        streamdetails, QUEUE_ID
+    )
+    return streamdetails
+
+
+def _patch_ffmpeg(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    """Replace the provider's FFMpeg with a mock and return the mocked class."""
+    fake_ffmpeg = MagicMock()
+    fake_ffmpeg.start = AsyncMock()
+    ffmpeg_cls = MagicMock(return_value=fake_ffmpeg)
+    monkeypatch.setattr("music_assistant.providers.loudness_analysis.provider.FFMpeg", ffmpeg_cls)
+    return ffmpeg_cls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "media_type", [MediaType.TRACK, MediaType.RADIO, MediaType.PODCAST_EPISODE]
+)
+async def test_measured_loudness_measures_an_item_without_a_value(
+    monkeypatch: pytest.MonkeyPatch, media_type: MediaType
+) -> None:
+    """Measured loudness plays an item without a value unadjusted and measures it for next time."""
+    provider = _make_provider()
+    audio = _wire_normalization(provider, VolumeNormalizationMode.MEASUREMENT_ONLY)
+    streamdetails = _queue_stream_details(audio, media_type)
+    ffmpeg_cls = _patch_ffmpeg(monkeypatch)
+
+    assert await provider._start_analysis("session-1", streamdetails, PCM_FORMAT) is True
+
+    ffmpeg_cls.assert_called_once()
+    # this play stays unadjusted
+    assert streamdetails.volume_normalization_mode == VolumeNormalizationMode.DISABLED
+    assert streamdetails.loudness is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("preference", "queue_enabled", "source_normalizes"),
+    [
+        (VolumeNormalizationMode.MEASUREMENT_ONLY, False, False),
+        (VolumeNormalizationMode.FALLBACK_DYNAMIC, False, False),
+        (VolumeNormalizationMode.DISABLED, True, False),
+        (VolumeNormalizationMode.MEASUREMENT_ONLY, True, True),
+        (VolumeNormalizationMode.FALLBACK_DYNAMIC, True, True),
+    ],
+    ids=[
+        "queue_off_measured",
+        "queue_off_automatic",
+        "method_disabled",
+        "source_normalizes_measured",
+        "source_normalizes_automatic",
+    ],
+)
+async def test_a_stream_normalization_does_not_apply_to_is_not_measured(
+    monkeypatch: pytest.MonkeyPatch,
+    preference: VolumeNormalizationMode,
+    queue_enabled: bool,
+    source_normalizes: bool,
+) -> None:
+    """A stream is not measured when the queue, the method or its source rules normalization out."""
+    provider = _make_provider()
+    audio = _wire_normalization(
+        provider, preference, queue_enabled=queue_enabled, source_normalizes=source_normalizes
+    )
+    streamdetails = _queue_stream_details(audio)
+    ffmpeg_cls = _patch_ffmpeg(monkeypatch)
+
+    assert await provider._start_analysis("session-1", streamdetails, PCM_FORMAT) is False
+
+    ffmpeg_cls.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("media_type", "target_loudness"),
+    [
+        (MediaType.SOUND_EFFECT, -14.0),
+        (MediaType.AUDIO_SOURCE, -14.0),
+        (MediaType.TRACK, None),
+    ],
+)
+async def test_what_is_never_normalized_is_not_measured_under_measured_loudness(
+    monkeypatch: pytest.MonkeyPatch, media_type: MediaType, target_loudness: float | None
+) -> None:
+    """Sound effects, live sources and a stream without a target loudness are never measured."""
+    provider = _make_provider()
+    audio = _wire_normalization(provider, VolumeNormalizationMode.MEASUREMENT_ONLY)
+    streamdetails = _queue_stream_details(audio, media_type, target_loudness)
+    ffmpeg_cls = _patch_ffmpeg(monkeypatch)
+
+    assert await provider._start_analysis("session-1", streamdetails, PCM_FORMAT) is False
+
+    ffmpeg_cls.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "preference",
+    [
+        VolumeNormalizationMode.FALLBACK_DYNAMIC,
+        VolumeNormalizationMode.FIXED_GAIN,
+        VolumeNormalizationMode.FALLBACK_FIXED_GAIN,
+    ],
+)
+async def test_the_other_methods_measure_an_item_without_a_value(
+    monkeypatch: pytest.MonkeyPatch, preference: VolumeNormalizationMode
+) -> None:
+    """Automatic, Fixed gain and Fallback fixed gain measure an item without a value."""
+    provider = _make_provider()
+    audio = _wire_normalization(provider, preference)
+    streamdetails = _queue_stream_details(audio)
+    _patch_ffmpeg(monkeypatch)
+
+    assert await provider._start_analysis("session-1", streamdetails, PCM_FORMAT) is True
+
+
+@pytest.mark.asyncio
+async def test_a_background_scan_is_measured_whatever_the_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stream details a background scan reads were never resolved for a queue."""
+    provider = _make_provider()
+    _wire_normalization(provider, VolumeNormalizationMode.DISABLED, queue_enabled=False)
+    streamdetails = StreamDetails(
+        provider="test_provider",
+        item_id="item-1",
+        audio_format=PCM_FORMAT,
+        media_type=MediaType.TRACK,
+    )
+    _patch_ffmpeg(monkeypatch)
+
+    assert await provider._start_analysis("session-1", streamdetails, PCM_FORMAT) is True
+
+
+# ---------------------------------------------------------------------------
 # storing at the cap
 # ---------------------------------------------------------------------------
 
@@ -664,6 +850,41 @@ async def test_stored_measurement_is_not_measured_again_from_the_middle(
     assert not controller._active_sessions
     assert not provider._data
     set_analysis.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_station_with_a_stored_measurement_is_measured_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A station is measured on every play; the new value is stored and reaches the play."""
+    controller, provider, set_analysis = _wire_playback_analysis(monkeypatch)
+    cast(
+        "AsyncMock", provider.mass.streams.audio_analysis.get_audio_analysis_version
+    ).return_value = provider.analysis_version
+    streamdetails = MagicMock()
+    streamdetails.media_type = MediaType.RADIO
+    streamdetails.uri = "test://radio/1"
+    streamdetails.item_id = "1"
+    streamdetails.provider = "test_provider"
+    streamdetails.duration = None
+    streamdetails.queue_id = "queue-1"
+    streamdetails.loudness = None
+    streamdetails.volume_normalization_mode = VolumeNormalizationMode.DYNAMIC
+    audio_buffer = AudioBuffer(PCM_FORMAT)
+    audio_buffer.max_size_seconds = MAX_DURATION_SECONDS + 10
+
+    await controller.start_analysis(audio_buffer, streamdetails)
+    for _ in range(MAX_DURATION_SECONDS):
+        await audio_buffer._put(b"\x00" * PCM_FORMAT.pcm_sample_size)
+    for _ in range(100):
+        if set_analysis.await_count:
+            break
+        await asyncio.sleep(0.01)
+    await audio_buffer.clear()
+
+    set_analysis.assert_awaited_once()
+    assert set_analysis.call_args.kwargs["media_type"] == MediaType.RADIO
+    assert streamdetails.loudness == -19.0
 
 
 @pytest.mark.asyncio

@@ -734,6 +734,23 @@ def compare_track_title(base_title: str, compare_title: str) -> bool:
     return compare_strings(base_search_title, compare_search_title, strict=True)
 
 
+def tracks_share_title_or_artist(base_item: Track, compare_item: Track) -> bool:
+    """
+    Return True if two tracks share their title or the name of one of their artists.
+
+    Case, punctuation, a version in the title and a small typo are ignored.
+    """
+    base_title, _ = parse_title_and_version(base_item.name, strip_for_search=True)
+    compare_title, _ = parse_title_and_version(compare_item.name, strip_for_search=True)
+    if _names_alike(base_title, compare_title):
+        return True
+    return any(
+        _names_alike(base_artist.name, other_artist.name)
+        for base_artist in base_item.artists
+        for other_artist in compare_item.artists
+    )
+
+
 def match_ranked_tracks(
     ranking: Iterable[tuple[str, str]], tracks: Sequence[Track]
 ) -> Iterator[Track | None]:
@@ -1184,6 +1201,13 @@ def _compare_album_version(base_version: str, compare_version: str) -> AlbumMatc
         # vs. "Deluxe 2022 Remaster"): an ambiguous packaging difference a tracklist can resolve
         return AlbumMatchEvidence.INSUFFICIENT
     return AlbumMatchEvidence.NO_MATCH
+
+
+def _names_alike(base: str, compare: str) -> bool:
+    """Return True if two names are equal but for case, punctuation or a small typo."""
+    return compare_strings(base, compare, strict=True) or compare_strings(
+        base, compare, strict=False
+    )
 
 
 def _compare_safe_strings(base: str, compare: str) -> bool:

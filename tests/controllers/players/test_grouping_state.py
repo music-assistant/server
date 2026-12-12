@@ -17,8 +17,9 @@ from music_assistant_models.media_items import AudioSource
 from music_assistant_models.media_items.provider_mapping import ProviderMapping
 
 from music_assistant.controllers.players import PlayerController
+from music_assistant.controllers.players.grouping_plan import ChangeKind, GroupChange
 from music_assistant.models.player import Player
-from tests.common import MockProtocol, MockProvider, attach_mock, mock_player_mass
+from tests.common import MockProtocol, MockProvider, attach_mock, mock_player_mass, scheduled_call
 
 MAC_1 = {IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"}
 MAC_2 = {IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:02"}
@@ -103,9 +104,9 @@ class TestCanGroupWith:
     """Tests for can_group_with property with three scenarios."""
 
     @staticmethod
-    def _living_room(server: _Server) -> tuple[Player, Player, MockProtocol]:
+    def _living_room(server: _Server) -> tuple[Player, Player]:
         """
-        Return a Sonos player with an AirPlay protocol, another Sonos player, and that protocol.
+        Return a Sonos player with an AirPlay protocol, and another Sonos player.
 
         :param server: The server.
         """
@@ -119,7 +120,7 @@ class TestCanGroupWith:
         }
         sonos_native._attr_can_group_with = {"sonos_456"}
         sonos_player_b, _ = attach_mock(sonos, "sonos_456", "Kitchen", identifiers=MAC_2)
-        sonos_airplay = _attach_audio(
+        _attach_audio(
             server,
             "airplay",
             "airplay_sonos",
@@ -127,28 +128,28 @@ class TestCanGroupWith:
             identifiers=MAC_1,
             can_group_with={"airplay_other"},
         )
-        return sonos_player, sonos_player_b, sonos_airplay
+        return sonos_player, sonos_player_b
 
-    def test_scenario_1_native_active_only_native_players(self) -> None:
-        """Test Scenario 1: Native playback active -> all protocols shown (new behavior)."""
+    def test_scenario_1_native_active_shows_native_players(self) -> None:
+        """Test Scenario 1: Native playback active -> all protocols shown."""
         server = _Server()
-        sonos_player, sonos_player_b, _ = self._living_room(server)
+        sonos_player, sonos_player_b = self._living_room(server)
         sonos_player.set_active_output_protocol("native")
         server.refresh()
 
         # Get can_group_with while native is active
         groupable = sonos_player.can_group_with
 
-        # NEW BEHAVIOR: Should show both native AND protocol players
+        # Should show both native AND protocol players
         # even when native protocol is active
         assert sonos_player_b.player_id in groupable  # Native Sonos player
         # Note: airplay_other is not attached, so it won't appear
         # But the logic should still allow showing AirPlay options if they were attached
 
     def test_scenario_2_protocol_active_hybrid_groups(self) -> None:
-        """Test Scenario 2: Protocol active -> show all protocols (new behavior)."""
+        """Test Scenario 2: Protocol active -> show all protocols."""
         server = _Server()
-        sonos_player, sonos_player_b, _ = self._living_room(server)
+        sonos_player, sonos_player_b = self._living_room(server)
         # Create another device with AirPlay
         wiim_player, _ = attach_mock(
             server.provider("sonos", "sonos_instance"), "wiim_789", "Bedroom", identifiers=MAC_3
@@ -167,7 +168,7 @@ class TestCanGroupWith:
         # Get can_group_with while AirPlay is active
         groupable = sonos_player.can_group_with
 
-        # NEW BEHAVIOR: Should show ALL protocols + native players
+        # Should show ALL protocols + native players
         # regardless of which protocol is active
         assert sonos_player_b.player_id in groupable  # Native Sonos player
         assert wiim_player.player_id in groupable  # Via airplay_other protocol
@@ -175,7 +176,7 @@ class TestCanGroupWith:
     def test_scenario_3_no_active_output_all_protocols_shown(self) -> None:
         """Test Scenario 3: No active output -> show all compatible protocols + native."""
         server = _Server()
-        sonos_player, sonos_player_b, _ = self._living_room(server)
+        sonos_player, sonos_player_b = self._living_room(server)
         # DLNA does NOT support SET_MEMBERS
         _attach_audio(
             server,
@@ -581,3 +582,27 @@ class TestExternalSourceTakeover:
         rig = TestCanGroupWithExternalSource._build_rig(server)
 
         assert not server.controller._is_ma_managed_source(rig["player"], "tv")
+
+    def test_member_of_native_leader_on_device_source_leaves_protocol(self) -> None:
+        """A member that follows its native leader onto a device source drops its protocol."""
+        server = _Server()
+        rig = self._playing_over_airplay(server)
+        player, leader = rig["player"], rig["native_peer"]
+        # the native leader plays its TV input and reports the player as its member
+        leader_native = leader.own_protocol
+        leader_native._attr_active_source = "tv"
+        leader_native._attr_playback_state = PlaybackState.PLAYING
+        leader_native._attr_group_members = ["sonos_456", "sonos_123"]
+        server.refresh(leader, player)
+        assert player.synced_to == leader.player_id
+        assert player.active_source == "tv"
+
+        server.controller._check_external_source_takeover(player)
+
+        assert player.active_output_protocol == "native"
+        server.mass.create_task.assert_called_once()
+        name, arguments = scheduled_call(server.mass.create_task.call_args.args[0])
+        assert name == "apply_group_change"
+        assert arguments["change"] == GroupChange(
+            kind=ChangeKind.LEAVE_PROTOCOL, target_id="airplay_sonos"
+        )

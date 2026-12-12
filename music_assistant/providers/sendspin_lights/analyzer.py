@@ -236,17 +236,19 @@ _PULSE_HALF_FRACTION = 0.08
 # cymbal/air and excluded to keep top lights musical, not hissy.
 _CHANNEL_BIN_MAX = 10
 _SPECTRUM_GAMMA = 0.5
+# Weight of the newest frame in the per-bin spectrum EMA, as visualizer frames arrive unsmoothed.
+_SPECTRUM_SMOOTHING = 0.4
 _CHANNEL_RISE = 0.75
-# Server already EMA-smooths spectrum bins. A heavy bridge decay on top stacks
+# The spectrum EMA already smooths the bins. A heavy bridge decay on top stacks
 # the smoothing chain and reads as sluggish tails on snare/hi-hat.
 _CHANNEL_DECAY = 0.10
 _CHANNEL_BASELINE_RISE = 0.013
 _CHANNEL_BASELINE_DECAY = 0.013
 # Transient scaling, beat animation fraction, pulse peak and color gradient
 # spread are all selected by the active mode (see _MODES). _SPECTRUM_BIN_NOISE_GATE
-# stays as a flat threshold across modes. Raised above the server's soft-floor
-# emission band (db -60..-54 maps to ~0.025) so quiet passages stay quiet.
-_SPECTRUM_BIN_NOISE_GATE = 0.02
+# stays as a flat threshold across modes. Bins below -57 dB count as silence, so
+# faint bass in quiet passages does not flicker the saturation.
+_SPECTRUM_BIN_NOISE_GATE = 0.05
 
 # Lights need at least this much spread (in the bridge's normalised position
 # units, typically [-1, 1]) along an axis for spatial effects to be enabled.
@@ -268,7 +270,7 @@ _BASS_SAT_MAX = 0.85
 _BASS_BASELINE_SMOOTHING = 0.005  # ~10 s baseline at 20 Hz — lags more
 _BASS_TRANSIENT_SCALE = 10.0
 _BASS_SAT_RISE = 0.8
-# Server EMA already softens the saturation drop; lower bridge decay to avoid
+# The spectrum EMA already softens the saturation drop; lower bridge decay to avoid
 # saturation crawling back to floor too slowly.
 _BASS_SAT_DECAY = 0.08
 
@@ -279,7 +281,7 @@ _PEAK_BOOST_DECAY_US = 250_000
 _PEAK_BOOST_SCALE = 0.3
 # Ignore onsets below this normalized strength so low-confidence peaks don't
 # scroll the palette or lift brightness. Tunable.
-_PEAK_MIN_STRENGTH = 0.2
+_PEAK_MIN_STRENGTH = 0.25
 
 
 @dataclass(frozen=True, slots=True)
@@ -351,6 +353,8 @@ class AudioAnalyzer:
         # Latest active spectrum (normalized 0-1, perceptually lifted) after
         # draining the pending queue up to the current render time.
         self._spectrum: list[float] = []
+        # Per-bin EMA of the normalized spectrum, before the noise gate.
+        self._smoothed_bins: list[float] = []
         # Spectrum frames keyed by server-clock ts. Drained inside render() so
         # spectrum-driven color reacts on audio time, not network arrival time.
         self._pending_spectrum: deque[tuple[int, list[int]]] = deque()
@@ -475,6 +479,7 @@ class AudioAnalyzer:
         self._party_peak_position = 0.0
         self._pending_spectrum.clear()
         self._spectrum = []
+        self._smoothed_bins = []
 
     # -- Rendering --
 
@@ -524,9 +529,15 @@ class AudioAnalyzer:
         if not bins:
             self._spectrum = []
             return
+        normalized = [max(0, min(65535, b)) / 65535.0 for b in bins]
+        if len(self._smoothed_bins) == len(normalized):
+            normalized = [
+                previous + (norm - previous) * _SPECTRUM_SMOOTHING
+                for previous, norm in zip(self._smoothed_bins, normalized, strict=True)
+            ]
+        self._smoothed_bins = normalized
         spectrum: list[float] = []
-        for b in bins:
-            norm = max(0, min(65535, b)) / 65535.0
+        for norm in normalized:
             if norm < _SPECTRUM_BIN_NOISE_GATE:
                 spectrum.append(0.0)
                 continue

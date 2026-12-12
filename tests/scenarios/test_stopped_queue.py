@@ -754,14 +754,15 @@ async def test_a_play_that_fails_leaves_a_paused_queue_paused(
 async def test_a_queue_stopped_by_its_sleep_timer_at_the_end_is_taken_for_ended(
     scenario: Scenario,
 ) -> None:
-    """A sleep timer that stops the queue at the end of its last track ends the queue."""
+    """A sleep timer that stops the queue at the end of its last track ends the queue at once."""
     speaker, player_id = await _speaker(scenario, can_pause=False)
     await _play_in_flow_mode(scenario, speaker, player_id)
     await scenario.advance(PLAYED_SECONDS)
     scenario.mass.players.set_sleep_timer(player_id, mode=SleepTimerMode.END_OF_ITEM)
 
-    # the speaker has more audio than the track lasts, so the server stops it
-    await scenario.advance(TRACK_SECONDS)
+    # the speaker has more audio than the track lasts, so the server stops it at the track end;
+    # the queue is read a second later
+    await scenario.advance(TRACK_SECONDS - PLAYED_SECONDS + 1)
 
     assert speaker.commands[-1] == ("stop",)
     position = _position(scenario, player_id)

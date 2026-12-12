@@ -255,6 +255,10 @@
     "enter_pin": {
       "title": "Enter the pairing code"
     },
+    "enter_dynamic_pin": {
+      "title": "Enter the pairing code",
+      "description": "Put the device in pairing mode first, then enter the code it gives you. Only trust a code that appears after you did that."
+    },
     "enter_token": {
       "title": "Enter the pairing token",
       "description": "Paste the device's pairing token to set up a secure connection."

@@ -571,16 +571,17 @@ async def test_a_new_leader_that_stopped_reading_is_passed_over(
     assert session is not None
     remaining = _cli(c)
     session._player_ffmpeg[b.protocol_id] = cast("Any", _StuckFFmpeg(_cli(b)))
-    await scenario.advance(2)
+    await scenario.advance(1)
     assert session._lock.locked()
 
     _cli(a).end()
-    await scenario.advance(2)
+    # still within the grace the other members wait for it
+    await scenario.advance(1)
     if process_ends:
         _cli(b).end()
         scenario.expect_log("due to write error")
     else:
-        scenario.expect_log("stopped reading data")
+        scenario.expect_log("kept the other members waiting")
     scenario.expect_log("did not produce a running stream")
     await scenario.advance(35 + AFTER_IDLE_GRACE)
 

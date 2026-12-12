@@ -1260,17 +1260,17 @@ class ChromecastPlayer(PlayerProtocol):
             "title": media.title or "",
             "images": [{"url": media.image_url}] if media.image_url else None,
         }
-        # a receiver shows the progress of a single item from its length, and only the
-        # Music Assistant app moves the section on to the next track of a flow stream
+        # a section lets a receiver show the time in the track when the stream starts partway
+        # into it (after a seek or a resume) or carries on past it (flow); only the Music
+        # Assistant app follows the tracks of a flow stream, and only it was seen showing one
         if (
-            is_flow
-            and media.duration
+            media.duration
             and self.config.get_value(CONF_USE_MASS_APP, True)
             and self._plays_at_normal_speed(media)
         ):
-            # after a seek the stream starts partway into the track
             skipped = media.duration - (media.stream_duration or media.duration)
-            metadata |= _track_section(-skipped, media.duration)
+            if is_flow or skipped > 0:
+                metadata |= _track_section(-skipped, media.duration)
         if _is_hls(stream_url):
             # the segments of an HLS stream hold FLAC in fragmented MP4
             content_format = {

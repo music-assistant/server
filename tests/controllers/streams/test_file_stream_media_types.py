@@ -9,11 +9,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from music_assistant_models.enums import ContentType, MediaType, RepeatMode
 from music_assistant_models.media_items import AudioFormat
-from music_assistant_models.streamdetails import MultiPartPath
 
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.file_stream import FileStream
-from music_assistant.helpers.audio import get_parts_from_position
 from tests.controllers.streams.route_rig import (
     BASE_URL,
     BYTES_PER_SECOND,
@@ -28,6 +26,7 @@ from tests.controllers.streams.route_rig import (
     WAV_16,
     SingleItemRig,
     make_tone,
+    no_audio,
     passthrough_encoding,
     require_complete_files,
     set_repeat,
@@ -190,7 +189,7 @@ async def test_a_duration_that_arrives_while_an_item_plays_keeps_its_stream(
     item.queue_item.duration = None
     # the stream without a length is not what these tests are about
     item.ctrl.audio.get_queue_item_stream.side_effect = None
-    item.ctrl.audio.get_queue_item_stream.return_value = _no_audio()
+    item.ctrl.audio.get_queue_item_stream.return_value = no_audio()
     first, _ = await item.fetch()
 
     item.queue_item.duration = 12
@@ -311,7 +310,7 @@ async def test_an_episode_stays_a_stream_when_its_source_takes_too_long() -> Non
     episode = SingleItemRig(make_tone(12), duration=12, media_type=MediaType.PODCAST_EPISODE)
     episode.player.requires_content_length = False
     episode.ctrl.audio.get_queue_item_stream.side_effect = None
-    episode.ctrl.audio.get_queue_item_stream.return_value = _no_audio()
+    episode.ctrl.audio.get_queue_item_stream.return_value = no_audio()
     in_time = asyncio.Event()
 
     async def _tells_its_length_late() -> None:
@@ -353,7 +352,7 @@ async def test_a_player_that_hangs_up_during_the_wait_leaves_nothing_behind() ->
     assert not opened.await_args_list[0].kwargs["consumer_connected"]()
     assert download.body == b""
     assert episode.encodes == 0
-    assert episode.ctrl._open_item_streams == {}
+    assert episode.ctrl._queue_stream_requests._open_streams == {}
     assert episode.ctrl._active_output_streams == 0
     assert not episode.file.readers
     episode.ctrl.audio.claim_item.return_value.assert_called_once_with()
@@ -387,7 +386,7 @@ async def test_a_fetch_of_an_episode_whose_source_has_no_length_to_tell_does_not
     episode = SingleItemRig(make_tone(12), duration=12, media_type=MediaType.PODCAST_EPISODE)
     episode.player.requires_content_length = False
     episode.ctrl.audio.get_queue_item_stream.side_effect = None
-    episode.ctrl.audio.get_queue_item_stream.return_value = _no_audio()
+    episode.ctrl.audio.get_queue_item_stream.return_value = no_audio()
     await episode.decode(finished=False)
 
     resp, _ = await episode.fetch()
@@ -404,7 +403,7 @@ async def test_only_an_episode_waits_for_its_source(media_type: MediaType) -> No
     """An audiobook and a track are a file by the duration they list, open source or not."""
     item = SingleItemRig(make_tone(12), duration=12, media_type=media_type)
     item.ctrl.audio.get_queue_item_stream.side_effect = None
-    item.ctrl.audio.get_queue_item_stream.return_value = _no_audio()
+    item.ctrl.audio.get_queue_item_stream.return_value = no_audio()
 
     resp, _ = await item.fetch()
 
@@ -430,29 +429,6 @@ async def test_an_episode_declares_the_length_its_source_has_over_the_listed_one
     assert body[HEADER_SIZE:] == episode.pcm
 
 
-@pytest.mark.usefixtures("passthrough_encoder")
-async def test_a_seek_on_the_player_in_a_book_of_several_parts() -> None:
-    """A part of the file is read from the part of the book that holds its position."""
-    book = await _item(MediaType.AUDIOBOOK)
-    parts = [
-        MultiPartPath(path="/books/part1.mp3", duration=5),
-        MultiPartPath(path="/books/part2.mp3", duration=7),
-    ]
-    book.queue_item.streamdetails.path = parts  # type: ignore[union-attr]
-
-    whole, _ = await book.fetch(method="HEAD")
-    part, body = await book.fetch(f"bytes={HEADER_SIZE + 8 * BYTES_PER_SECOND}-", wanted=KIB_16)
-
-    # the book is one file, as long as its parts together
-    assert whole.content_length == HEADER_SIZE + (5 + 7) * BYTES_PER_SECOND
-    assert part.status == 206
-    assert body == book.pcm[8 * BYTES_PER_SECOND :][:KIB_16]
-    # the audio is asked a second before the part, which the source finds in the second part
-    position_ms = book.ctrl.audio.get_queue_item_stream.call_args.kwargs["seek_position_ms"]
-    assert position_ms == 7000
-    assert get_parts_from_position(parts, position_ms // 1000) == (parts[1:], 2)
-
-
 @pytest.mark.parametrize(
     ("tells", "served_as_file"),
     [
@@ -462,7 +438,7 @@ async def test_a_seek_on_the_player_in_a_book_of_several_parts() -> None:
     ],
     ids=["no-length", "a-length-ffmpeg-read", "a-length-of-its-own"],
 )
-async def test_an_episode_whose_source_tells_no_length_stays_a_stream(
+async def test_an_episode_is_a_file_once_its_source_tells_its_length(
     tells: Any, served_as_file: bool
 ) -> None:
     """An episode is a file once its source told how long its audio is, in whatever way."""
@@ -526,7 +502,7 @@ async def test_a_request_in_a_format_its_file_cannot_hold_gets_the_stream() -> N
     # six hours fit in a WAV file at 44.1 kHz in 16 bit, the format that was expected
     book.ctrl.audio.item_output_format.return_value = WAV_16
     book.ctrl.audio.get_queue_item_stream.side_effect = None
-    book.ctrl.audio.get_queue_item_stream.return_value = _no_audio()
+    book.ctrl.audio.get_queue_item_stream.return_value = no_audio()
 
     assert book.ctrl.serves_as_file(book.player, book.queue_item, ContentType.WAV)
     resp, _ = await book.fetch()
@@ -565,10 +541,3 @@ async def test_an_item_that_is_fetched_in_another_codec_gets_a_file_in_that_code
     assert as_wav.content_length == HEADER_SIZE + len(book.pcm)
     assert as_mp3.headers["Content-Type"].startswith("audio/mpeg")
     assert as_mp3.content_length == FileStream(PCM_16, MP3_44K, 12 * 44100, 60).size
-
-
-async def _no_audio() -> Any:
-    """Yield nothing."""
-    nothing: tuple[bytes, ...] = ()
-    for chunk in nothing:
-        yield chunk

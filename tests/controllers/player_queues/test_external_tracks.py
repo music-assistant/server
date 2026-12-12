@@ -1145,10 +1145,10 @@ async def test_details_of_a_track_are_fetched_as_the_queue_user(music: MusicCont
     assert cast("Track", item.media_item).uri == f"{MINE}://track/t9"
 
 
-async def test_details_of_a_track_are_fetched_as_before_for_the_queue_user(
+async def test_only_a_track_without_a_cover_is_fetched_for_the_queue_user(
     music: MusicController,
 ) -> None:
-    """For the user the queue plays for, a track is fetched, or left as it is, as ever."""
+    """For the user the queue plays for, a track without a cover is fetched, another kept."""
     without_cover = _provider_track(MINE, "t8", image=False)
     with_cover = _provider_track(MINE, "t9")
     # the cover a queued track keeps is the one of its album

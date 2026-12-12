@@ -65,7 +65,7 @@
       },
       "option_descriptions": {
         "disabled": "Leave the volume level of every station as it is.",
-        "fallback_dynamic": "Use the measured loudness of a station. One you have not listened to yet starts at the level of other stations and can be corrected once, slowly, while it plays.",
+        "fallback_dynamic": "Measure every station each time it plays. It starts at the level it had last time, or at that of other stations when it is new, and can be corrected once, slowly, while it plays.",
         "measurement_only": "Only adjust stations whose loudness is known. Any other station plays at its own level.",
         "fallback_fixed_gain": "Use the measured loudness of a station, and the fixed gain below for one that is not measured yet.",
         "fixed_gain": "Apply the fixed gain below to every station, whatever its loudness."

@@ -228,6 +228,27 @@ async def test_own_private_client_removal_event_is_delivered(
     assert "browser" in get_written_message(client)
 
 
+async def test_own_private_client_removal_event_is_delivered_after_it_is_bound_again(
+    mass_minimal: MusicAssistant,
+    webserver: WebserverController,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A connection bound to its player once more still gets that player's removal event."""
+    _stub_protocols(monkeypatch, mass_minimal, browser=True)
+    client = _restricted_client(webserver, player_filter=["kitchen"])
+    client.bind_sendspin_player("browser")
+    mass_minimal.signal_event(EventType.PLAYER_ADDED, "browser", {"name": "Browser"})
+    await drain_event_callbacks()
+    assert "browser" in get_written_message(client)
+
+    _stub_protocols(monkeypatch, mass_minimal)  # player has left the registry
+    # the connection signs in again before the removal is announced
+    client.bind_sendspin_player("browser")
+    mass_minimal.signal_event(EventType.PLAYER_REMOVED, "browser", {})
+    await drain_event_callbacks()
+    assert "browser" in get_written_message(client)
+
+
 async def test_own_client_removal_delivered_after_becoming_restricted(
     mass_minimal: MusicAssistant,
     webserver: WebserverController,

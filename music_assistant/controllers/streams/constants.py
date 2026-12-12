@@ -98,6 +98,10 @@ DSD_BUFFER_MAX_BYTES: Final[dict[str, int]] = {
 # Buffer size for radio streams (short rolling buffer)
 RADIO_BUFFER_SIZE: Final[int] = 15
 
+# Seconds of audio a live source may be read ahead of playback speed, so jitter on the way to
+# the player does not underrun it at once.
+LIVE_SOURCE_INPUT_BURST: Final[float] = 0.5
+
 # Seconds an HLS radio input may read ahead of playback, so a slow playlist reload and
 # segment fetch at each boundary does not starve the player. A CDN can stall a segment for
 # about 9 seconds before it answers with an error. Must stay below RADIO_BUFFER_SIZE.
@@ -142,8 +146,9 @@ class PacingProfile(StrEnum):
 
 
 # Seconds of audio a stream hands to a player at once before it settles on playback speed,
-# by the kind of its source: as a stream without a length, and as a file (a track with its
-# length, see file_stream.py), which a radio station or a live source never is.
+# by the kind of its source: as a stream without a length, and as a file or an HLS stream
+# with its length (see file_stream.py and hls_stream.py), which a radio station or a live
+# source never is.
 # The head start is the cushion a player holds: at a session start, at a track boundary for
 # a player that fetches each track only once the previous download completes (Sonos), and
 # through a stall of the server or of its network, which the catch-up refills. It also has to
@@ -156,10 +161,10 @@ class PacingProfile(StrEnum):
 #   reading (the flow stream) must not run ever further ahead, which some receivers do not
 #   survive, and a source that hands its audio over just-in-time keeps the rest of what it
 #   banks ahead on the server, for its end-of-track crossfade.
-# - A file holds more, as only audio it never sent before counts against it: a player gets
-#   what it had again at once when it seeks back, resumes or takes over a group (see
-#   file_stream.py). A just-in-time source pays the head start of a file out of what it
-#   banks for its crossfade, so it gets little more than a stream.
+# - A file or an HLS stream with its length holds more, as only audio it never sent before
+#   counts against it: a player gets what it had again at once when it seeks back, resumes
+#   or takes over a group (see file_stream.py). A just-in-time source pays the head start of
+#   a file out of what it banks for its crossfade, so it gets little more than a stream.
 STREAM_HEAD_START: Final[dict[PacingProfile, int]] = {
     PacingProfile.LOW_LATENCY: 1,
     PacingProfile.RADIO: 5,
@@ -178,7 +183,8 @@ FILE_HEAD_START: Final[dict[PacingProfile, int]] = {
 # second of credit builds per second of listening, for the next request that needs audio
 # the file never sent: a seek forward after a minute finds six seconds. However a player
 # asks for its parts, a file can never be pulled faster than (its length - its head start)
-# / 1.1. See the usage policy.
+# / 1.1. An HLS stream with its length has the same allowance, from its first request for a
+# segment (see hls_stream.py). See the usage policy.
 ALLOWANCE_RATE: Final[float] = 1.1
 
 # Seconds an encode starts before the part it is asked for. Filters in the chain (DSP, a
@@ -186,8 +192,9 @@ ALLOWANCE_RATE: Final[float] = 1.1
 # MP3 encoder needs its first three frames for the same.
 RUN_IN_SECONDS: Final[int] = 1
 
-# Seconds a segment may start ahead of where the player is estimated to play: the start of
-# its playback run plus the time since. A player that reads every listed segment at once
+# Seconds a segment may start ahead of where the player is estimated to play: the end of
+# the segment its run of requests started at (a player that starts, resumes or seeks plays
+# somewhere in it), plus the time since. A player that reads every listed segment at once
 # keeps the allowance of the stream for a seek. See the usage policy.
 LEAD_CAP_SECONDS: Final[int] = 30
 
@@ -249,13 +256,17 @@ def output_pacing_args(
     ]
 
 
+# Seconds of audio a stream of unknown size declares as its length to a player that requires
+# one: a length it never reaches, so the player keeps playing until the stream ends.
+DECLARED_STREAM_LENGTH_SECONDS: Final[int] = 12 * 3600
+
 # Longest time to keep a stream response open after its last audio byte: the flow stream
 # at the end of a queue, and a single item stream to a player that requires a length.
 # Players buffer ahead of what they actually render; some of them drop that buffer the
 # moment the connection is closed, cutting off the end of the audio. Holding the (idle)
 # connection open until they played it out avoids that. What a player holds is about its
 # head start, as the stream goes out at playback speed after it.
-FLOW_STREAM_MAX_LEAD_OUT_SECONDS: Final[int] = 300
+STREAM_MAX_LEAD_OUT_SECONDS: Final[int] = 300
 
 # Write size for ICY-framed flow streams. Writes are sized independently of the
 # metadata interval, so the player buffer grows with the encoder's output instead
@@ -340,8 +351,8 @@ BUFFER_INACTIVITY_TIMEOUT: Final[int] = 300
 # Total capacity budget when an actual playback start retries/reselects provider mappings.
 STREAM_SLOT_PLAYBACK_WAIT_TIMEOUT: Final[float] = 15.0
 
-# Maximum time spent searching other streaming providers for an alternative mapping
-# when every known candidate is capacity-saturated.
+# Maximum time spent searching other streaming providers for a copy of a track: when every
+# known candidate is at its stream limit, and for a better copy (search_better_copy).
 STREAM_SLOT_MATCH_TIMEOUT: Final[float] = 5.0
 
 # Maximum time spent searching other streaming providers for a track its own sources list
@@ -391,10 +402,14 @@ LOSSY_SOURCE_CODECS: Final[frozenset[ContentType]] = frozenset(
 
 # StreamDetails.data key providers set to opt into the in-band title handoff.
 STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY: Final[str] = "inband_title_handoff"
-# StreamDetails.data key where the streams controller records the in-band (ICY)
-# stream title after an opted-in provider takes ownership of stream_metadata
-# (StreamDetails.stream_title is a derived view whose setter would overwrite it).
+# StreamDetails.data key with the in-band title (ICY or chained Ogg) the listener hears now,
+# for a provider that opted in to show what plays itself (StreamDetails.stream_title is a
+# derived view whose setter would overwrite it).
 STREAMDETAILS_INBAND_TITLE_KEY: Final[str] = "inband_stream_title"
+# StreamDetails.data key where the streams controller records the cleaned title a radio
+# station sent last; the stream metadata shows a tidied form of it, which cannot tell a
+# repeated title from a new one.
+STREAMDETAILS_STATION_TITLE_KEY: Final[str] = "station_stream_title"
 # StreamDetails.data key where the streams controller records how many seconds behind the
 # live edge an HLS radio stream started (None when its playlist gave no segment durations),
 # so the title shown follows what the listener hears.

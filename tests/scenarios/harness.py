@@ -21,7 +21,6 @@ from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar, cast
 from unittest.mock import patch
 
-from aiosqlite.core import Connection as SqliteConnection
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import (
     ConfigEntryType,
@@ -54,6 +53,7 @@ from music_assistant.models.player import Player
 from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.models.player_provider import PlayerProvider
 from music_assistant.testing import full_mass_context
+from tests.common import track_thread_work
 
 if TYPE_CHECKING:
     import pathlib
@@ -484,7 +484,7 @@ class Scenario:
         self.timeline: list[tuple[str, tuple[Any, ...]]] = []
         self._power_controls: dict[str, FakePowerControl] = {}
         self._commands: set[asyncio.Task[Any]] = set()
-        self._threads_busy = 0
+        self._threads_busy: Callable[[], int] = lambda: 0
         self._errors = _ErrorLog()
         self._expected_logs: list[str] = []
         self._patches = contextlib.ExitStack()
@@ -811,12 +811,12 @@ class Scenario:
         deadline = _real_monotonic() + SETTLE_TIMEOUT
         while True:
             await asyncio.sleep(0)
-            if not (runnable := _runnable()) and not self._threads_busy:
+            if not (runnable := _runnable()) and not self._threads_busy():
                 return
             if _real_monotonic() > deadline:
                 msg = (
                     f"The loop did not get quiet in {SETTLE_TIMEOUT} s: {runnable} runnable, "
-                    f"{self._threads_busy} thread jobs"
+                    f"{self._threads_busy()} thread jobs"
                 )
                 raise ScenarioError(msg)
             if not runnable:
@@ -1090,11 +1090,11 @@ class Scenario:
         """Let thread work of the stopped server finish, so it cannot touch the next boot."""
         deadline = _real_monotonic() + SETTLE_TIMEOUT
         with self._clock.running():
-            while self._threads_busy and _real_monotonic() < deadline:
+            while self._threads_busy() and _real_monotonic() < deadline:
                 await asyncio.sleep(0.005)
-        if self._threads_busy:
+        if self._threads_busy():
             self._errors.messages.append(
-                f"{self._threads_busy} thread jobs still running {SETTLE_TIMEOUT} s after stop"
+                f"{self._threads_busy()} thread jobs still running {SETTLE_TIMEOUT} s after stop"
             )
 
     async def _cancel_commands(self) -> None:
@@ -1187,9 +1187,7 @@ class Scenario:
         fake_domains: set[str] = set()
         load_manifests = MusicAssistant._MusicAssistant__load_provider_manifests  # type: ignore[attr-defined]
         unload_provider = MusicAssistant.unload_provider
-        sqlite_execute: Any = SqliteConnection._execute
         loop = asyncio.get_running_loop()
-        run_in_executor = loop.run_in_executor
 
         async def _load_manifests(mass: MusicAssistant) -> None:
             self._unsubscribe = mass.subscribe(self._on_event)
@@ -1227,21 +1225,6 @@ class Scenario:
                 self._errors.messages.append(f"Unloading provider {args}: {err!r}")
                 raise
 
-        def _thread_done(_future: asyncio.Future[Any]) -> None:
-            self._threads_busy -= 1
-
-        def _track(operation: asyncio.Future[_T]) -> asyncio.Future[_T]:
-            # a cancelled caller leaves the thread running, so it counts until it is done
-            self._threads_busy += 1
-            operation.add_done_callback(_thread_done)
-            return asyncio.shield(operation)
-
-        def _run_in_executor(executor: Any, func: Callable[..., Any], *args: Any) -> Any:
-            return _track(run_in_executor(executor, func, *args))
-
-        async def _sqlite_execute(connection: SqliteConnection, *args: Any, **kwargs: Any) -> Any:
-            return await _track(asyncio.ensure_future(sqlite_execute(connection, *args, **kwargs)))
-
         with contextlib.ExitStack() as stack:
             stack.enter_context(
                 patch.object(
@@ -1252,8 +1235,7 @@ class Scenario:
             stack.enter_context(patch.object(MusicAssistant, "unload_provider", _unload_provider))
             stack.enter_context(patch("music_assistant.helpers.util.get_mac_address", _arp_lookup))
             stack.enter_context(patch.object(StreamsAudio, "get_audio_buffer", _no_audio_buffer))
-            stack.enter_context(patch.object(SqliteConnection, "_execute", _sqlite_execute))
-            stack.enter_context(patch.object(loop, "run_in_executor", _run_in_executor))
+            self._threads_busy = stack.enter_context(track_thread_work())
             stack.enter_context(patch.object(loop, "time", self._clock.time))
             stack.enter_context(patch("asyncio.events.TimerHandle", _ArmedTimerHandle))
             # the watchdog of the event loop would time its callbacks by the clock, which jumps

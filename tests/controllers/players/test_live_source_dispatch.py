@@ -3,8 +3,7 @@ Tests for routing player commands to whatever is producing the audio.
 
 A player command applies to what the player is actually playing: a live external
 source handles it in its own session, and Music Assistant's queue handles it for
-its own items. This replaces the queue-delegation tests, which covered the same
-forwarding while a live source was a queue item.
+its own items.
 """
 
 import time
@@ -524,8 +523,11 @@ async def test_a_device_that_can_not_seek_says_so() -> None:
     assert error.value.translation_args == ["Player 1"]
 
 
-async def test_a_skip_in_a_device_native_source_seeks_the_device_from_where_it_plays() -> None:
+async def test_a_skip_in_a_device_native_source_seeks_the_device_from_where_it_plays(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A source the device runs itself has no session, so the device seeks."""
+    monkeypatch.setattr(time, "time", lambda: 1_000.0)
     controller, protocol = _native_source_controller()
     protocol._attr_source_list = [PlayerSource(id=NATIVE_SOURCE_ID, name="Spotify", can_seek=True)]
     protocol._attr_supported_features.add(PlayerFeature.SEEK)

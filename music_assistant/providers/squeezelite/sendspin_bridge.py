@@ -1394,9 +1394,17 @@ class SendspinSqueezeliteBridge:
             # measured, so a start that is far off still restarts the stream
             loop.lift_start_bound()
         start_reports = loop.start_reports
+        measured_ms = loop.start_error_ms
         report_ms = loop.on_report(
             server_us, status.elapsed_milliseconds, self._player_clock.generation
         )
+        if measured_ms is not None and loop.start_error_ms != measured_ms:
+            self.logger.debug(
+                "%s moved its start from %+.1f ms to %+.1f ms off its timeline: corrected in place",
+                self.protocol.display_name,
+                measured_ms,
+                loop.start_error_ms,
+            )
         if session.aligning and server_us >= session.command_us:
             since_start_ms = (server_us - session.start_us) / 1000
             self.logger.log(
@@ -1433,10 +1441,13 @@ class SendspinSqueezeliteBridge:
                 return
         if session.start_error_taken or (start_error_ms := loop.start_error_ms) is None:
             return
-        session.start_error_taken = True
         if abs(start_error_ms) > MAX_START_JUMP_MS:
             self._recover(session, f"it started {start_error_ms:.0f} ms off its timeline")
             return
+        # a start that may still step is not learned from yet
+        if not loop.start_final:
+            return
+        session.start_error_taken = True
         offset_us = self.provider.bridge_manager.learn_start_offset(
             self.protocol.protocol_id, start_error_ms
         )

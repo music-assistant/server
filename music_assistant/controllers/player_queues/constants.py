@@ -8,7 +8,7 @@ from music_assistant_models.enums import AlbumType, MediaType
 
 from music_assistant.controllers.streams.constants import (
     BUFFER_INACTIVITY_TIMEOUT,
-    FLOW_STREAM_MAX_LEAD_OUT_SECONDS,
+    STREAM_MAX_LEAD_OUT_SECONDS,
 )
 
 CONF_DEFAULT_ENQUEUE_SELECT_ARTIST = "default_enqueue_select_artist"
@@ -50,7 +50,6 @@ CONF_DEFAULT_ENQUEUE_OPTION_SOUND_EFFECT = "default_enqueue_option_sound_effect"
 CONF_DEFAULT_ENQUEUE_OPTION_PODCAST_EPISODE = "default_enqueue_option_podcast_episode"
 CONF_DEFAULT_ENQUEUE_OPTION_FOLDER = "default_enqueue_option_folder"
 CONF_DEFAULT_ENQUEUE_OPTION_COLLECTION = "default_enqueue_option_collection"
-CONF_DEFAULT_ENQUEUE_OPTION_UNKNOWN = "default_enqueue_option_unknown"
 
 CONF_DEFAULT_PLAY_ACTION_ALBUM_TRACK = "default_play_action_album_track"
 CONF_DEFAULT_PLAY_ACTION_PLAYLIST_TRACK = "default_play_action_playlist_track"
@@ -116,6 +115,11 @@ MANAGED_POOL_MAX = 50
 # deque drains, so a huge playlist or a bulk manual enqueue can't balloon internal state.
 MANAGED_POOL_SOURCE_CAP = 250
 
+# A queue runs low once fewer than this many items are left, counting its current item, and is
+# topped up this many seconds later.
+RUNNING_LOW_ITEMS = 5
+REFILL_DELAY = 5
+
 # Media types that are not a pool of tracks to shuffle: an album is sequenced by its artist, a
 # podcast or audiobook only makes sense front to back, and a radio station is a single endless
 # stream. Starting one of these plays it as it comes, switching the queue's shuffle off with it,
@@ -133,6 +137,8 @@ ORDERED_MEDIA_TYPES = (
 
 CACHE_CATEGORY_PLAYER_QUEUE_STATE = 0
 CACHE_CATEGORY_PLAYER_QUEUE_ITEMS = 1
+# the saved state and items of a queue are user data, not a disposable cache: keep them for years
+QUEUE_CACHE_EXPIRATION = 86400 * 3650
 
 # A play command is only complete once the player actually reports playback: several player
 # implementations return from play_media as soon as the start command is out while the device
@@ -189,9 +195,10 @@ TRACK_BY_TRACK_ADVANCE_DELAY = 1
 # stays in place once it starts within this many seconds, where the edit would come too late.
 NEXT_ITEM_REPLACE_MARGIN = 5
 
-# A player counts as having played a fully streamed flow stream session once its position is
-# this close to the end of it: position reports are not exact down to the last audio frame.
-FLOW_PLAYED_OUT_MARGIN = 0.5
+# A player counts as having played what a stream sent (a flow stream session or a single item)
+# once its position is this close to its end: position reports are not exact down to the last
+# audio frame.
+PLAYED_OUT_MARGIN = 0.5
 
 # Seconds: a fully streamed flow session reported this close to its start, on an earlier item than
 # the queue's, is the player playing it again (Sonos reports 0 s, then fails about 3 s later).
@@ -200,7 +207,7 @@ FLOW_STARTED_OVER_POSITION = 5
 # Longest wait, in seconds, for a player to go idle once its flow stream ran out of items. It
 # keeps playing the audio it buffered, which a held-open stream lets it do for up to the maximum
 # lead-out; the extra minute covers its idle report after the connection closes.
-FLOW_PLAYOUT_IDLE_TIMEOUT = FLOW_STREAM_MAX_LEAD_OUT_SECONDS + 60
+FLOW_PLAYOUT_IDLE_TIMEOUT = STREAM_MAX_LEAD_OUT_SECONDS + 60
 
 # A queue restarts a flow stream its player lost at most this many times within the window (in
 # seconds), so a player that keeps losing its stream does not restart playback over and over.

@@ -17,6 +17,7 @@ from aiosendspin.server.push_stream import DEFAULT_INITIAL_DELAY_US
 from music_assistant_models.enums import CrossfadeMode, MediaType
 
 from music_assistant.providers.sendspin import playback
+from music_assistant.providers.sendspin.bridge_role import BridgePlayerRole
 from music_assistant.providers.sendspin.playback import (
     _PRODUCER_BUFFER_LIMIT_US,
     _REALTIME_START_LEAD_US,
@@ -28,6 +29,8 @@ SOURCE_SLICES = 500
 # A hold and ramp short enough to move the clock through without playing out what was sent.
 HOLD_US = 1_000_000
 RAMP_US = 2_000_000
+# The lead a bridged player that buffers a lot needs, more than the start lead.
+BRIDGE_REPLACE_LEAD_US = 8_000_000
 
 
 async def _start(
@@ -36,10 +39,17 @@ async def _start(
     is_realtime: bool,
     crossfade_mode: CrossfadeMode,
     media_type: MediaType = MediaType.TRACK,
+    clients: list[Any] | None = None,
 ) -> _Start:
-    """Start a session on a source that holds SOURCE_SLICES slices, on a queue that fades so."""
+    """
+    Start a session on a source that holds SOURCE_SLICES slices, on a queue that fades so.
+
+    :param clients: The clients of the group, None for a group whose speakers need no lead.
+    """
     start = _Start(monkeypatch)
     session = start.harness.session
+    if clients is not None:
+        monkeypatch.setattr(session.player.api.group, "clients", clients)
     mass: Any = session.player.mass
     queue = mass.player_queues.get.return_value
     mass.streams.get_crossfade_mode.side_effect = lambda q: (
@@ -102,6 +112,32 @@ async def test_send_ahead_of_a_just_in_time_source_grows_over_the_ramp(
         start.clock.advance_us(RAMP_US // 2)
         lead_us = await _settled_lead_us(start, _PRODUCER_BUFFER_LIMIT_US - SLICE_US)
         assert lead_us <= _PRODUCER_BUFFER_LIMIT_US + SLICE_US
+    finally:
+        await start.harness.close()
+
+
+async def test_send_ahead_of_a_just_in_time_source_covers_the_lead_its_speakers_need(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """During the hold the session reads as far ahead as a speaker needs, when that is over 5 s."""
+    role = BridgePlayerRole(client=MagicMock())
+    role.setup_audio_requirements()
+    role.set_timing(required_lead_time_ms=2500, min_buffer_ms=1000)
+    # the bridged player plays on what it was handed, closer than this
+    role.take_timed_clears(MagicMock(), lambda: BRIDGE_REPLACE_LEAD_US // 1000)
+    start = await _start(
+        monkeypatch,
+        is_realtime=True,
+        crossfade_mode=CrossfadeMode.STANDARD_CROSSFADE,
+        clients=[SimpleNamespace(client_id="bridge-1", active_roles=[role])],
+    )
+    try:
+        lead_us = await _settled_lead_us(start, BRIDGE_REPLACE_LEAD_US - SLICE_US)
+        assert lead_us <= BRIDGE_REPLACE_LEAD_US + SLICE_US + DEFAULT_INITIAL_DELAY_US
+
+        start.clock.advance_us(HOLD_US)
+        lead_us = await _settled_lead_us(start, BRIDGE_REPLACE_LEAD_US - SLICE_US)
+        assert lead_us <= BRIDGE_REPLACE_LEAD_US + SLICE_US
     finally:
         await start.harness.close()
 

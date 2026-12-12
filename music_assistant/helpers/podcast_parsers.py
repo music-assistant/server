@@ -1,5 +1,6 @@
 """Podcastfeed -> Mass."""
 
+import asyncio
 import logging
 from datetime import UTC, datetime
 from io import BytesIO
@@ -124,16 +125,11 @@ async def get_podcastparser_dict(
         raise ProviderUnavailableError(
             f"Did not get acceptable response while trying to access {feed_url}."
         ) from last_error
-    feed_stream = BytesIO(feed_data)
     try:
-        parsed: dict[str, Any] = podcastparser.parse(
-            feed_url, feed_stream, max_episodes=max_episodes
-        )
+        # a feed with thousands of episodes takes seconds to parse
+        return await asyncio.to_thread(_parse_feed, feed_url, feed_data, max_episodes)
     except podcastparser.FeedParseError:
         raise MediaNotFoundError(f"The url at {feed_url} returns invalid RSS data.")
-    # enrich with transcript and chapter data that podcastparser does not capture
-    _inject_podcast_namespace_tags(feed_url, feed_data, parsed)
-    return parsed
 
 
 async def get_cached_podcast(
@@ -720,6 +716,22 @@ async def _fetch_transcript(*, session: aiohttp.ClientSession, url: str) -> str 
     except (ClientError, TimeoutError) as err:
         LOGGER.warning("Failed to fetch podcast transcript from %s: %s", url, err)
         return None
+
+
+def _parse_feed(feed_url: str, feed_data: bytes, max_episodes: int) -> dict[str, Any]:
+    """
+    Parse a raw feed with podcastparser, with the transcripts and chapters it does not capture.
+
+    :param feed_url: The url the feed was retrieved from.
+    :param feed_data: The raw feed.
+    :param max_episodes: Maximum number of episodes to parse, 0 for unlimited.
+    :raises podcastparser.FeedParseError: The feed is not valid RSS.
+    """
+    parsed: dict[str, Any] = podcastparser.parse(
+        feed_url, BytesIO(feed_data), max_episodes=max_episodes
+    )
+    _inject_podcast_namespace_tags(feed_url, feed_data, parsed)
+    return parsed
 
 
 def _inject_podcast_namespace_tags(feed_url: str, feed_data: bytes, parsed: dict[str, Any]) -> None:

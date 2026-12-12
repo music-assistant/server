@@ -33,9 +33,6 @@ class PlayerProvider(Provider):
         # every player can be removed, which the players controller handles itself
         return {*self._supported_features, ProviderFeature.REMOVE_PLAYER}
 
-    async def loaded_in_mass(self) -> None:
-        """Call after the provider has been loaded."""
-
     def get_protocol(
         self, protocol_id: str, raise_unavailable: bool = False
     ) -> PlayerProtocol | None:

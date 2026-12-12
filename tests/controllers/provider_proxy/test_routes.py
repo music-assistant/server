@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import quote
@@ -70,6 +71,27 @@ APPLE_CATALOG_URL = "https://api.music.apple.com/v1/catalog/us"
 # an Internet Archive item and one of its audio files
 IA_IDENTIFIER = "art_of_war_librivox"
 IA_FILE = "art_of_war_01-02_sun_tzu.mp3"
+# a search and the metadata of an item, as the Internet Archive provider asks for them
+IA_LOOKUPS: list[tuple[str, dict[str, Any]]] = [
+    (
+        IA_SEARCH_URL,
+        {
+            "output": "json",
+            "rows": 16,
+            "page": 1,
+            "q": "creator:(sun tzu) AND (mediatype:audio OR mediatype:etree)",
+            "sort": "downloads desc",
+        },
+    ),
+    (f"{IA_METADATA_URL}/{IA_IDENTIFIER}", {}),
+]
+# the cookies of archive.org's error page for an item that is missing or unavailable at
+# /download/, with shortened values
+IA_ERROR_PAGE_COOKIES = [
+    "ia-csrf=a1; Max-Age=2592000; path=/; domain=.archive.org; secure; HttpOnly; SameSite=Lax",
+    "donation-identifier=b2; Max-Age=31536000; path=/; domain=.archive.org",
+    "abtest-identifier=c3; Max-Age=31536000; path=/; domain=.archive.org",
+]
 # a Spotify request as the provider sends it, with the user's login
 SPOTIFY_LOGIN = {"Authorization": "Bearer user-token"}
 SPOTIFY_PARAMS = {"market": "NL", "country": "NL"}
@@ -293,22 +315,7 @@ async def test_apple_music_playback_and_token_check_stay_direct(method: str, url
     assert await _route_of(url, method=method, headers=headers) is None
 
 
-@pytest.mark.parametrize(
-    ("url", "params"),
-    [
-        (
-            IA_SEARCH_URL,
-            {
-                "output": "json",
-                "rows": 16,
-                "page": 1,
-                "q": "creator:(sun tzu) AND (mediatype:audio OR mediatype:etree)",
-                "sort": "downloads desc",
-            },
-        ),
-        (f"{IA_METADATA_URL}/{IA_IDENTIFIER}", {}),
-    ],
-)
+@pytest.mark.parametrize(("url", "params"), IA_LOOKUPS)
 async def test_internet_archive_search_and_metadata_are_routed(
     url: str, params: dict[str, Any]
 ) -> None:
@@ -329,6 +336,29 @@ async def test_internet_archive_search_and_metadata_are_routed(
 async def test_internet_archive_file_stays_direct(url: str) -> None:
     """A file stays direct, also fetched without a Range header, as the provider streams audio."""
     assert await _route_of(url) is None
+
+
+@pytest.mark.parametrize(("url", "params"), IA_LOOKUPS)
+async def test_internet_archive_lookup_after_a_download_error_is_routed(
+    url: str, params: dict[str, Any]
+) -> None:
+    """A lookup is routed with the cookies the error page of a download left in the jar."""
+    cookies: list[str] = []
+
+    async def raise_matched(req: ClientRequest, _handler: ClientHandlerType) -> ClientResponse:
+        cookies.extend(req.headers.getall(hdrs.COOKIE, ()))
+        raise _Matched(match_route(ROUTES, req))
+
+    async with aiohttp.ClientSession(middlewares=(raise_matched,)) as session:
+        session.cookie_jar.update_cookies_from_headers(
+            IA_ERROR_PAGE_COOKIES, URL(f"{IA_DOWNLOAD_URL}/{IA_IDENTIFIER}/{IA_FILE}")
+        )
+        with pytest.raises(_Matched) as matched:
+            await session.get(url, params=params)
+    sent = {pair.partition("=")[0] for value in cookies for pair in value.split("; ")}
+    assert sent == {"abtest-identifier", "donation-identifier", "ia-csrf"}
+    assert matched.value.route is not None
+    assert matched.value.route.key == "archive"
 
 
 @pytest.mark.parametrize(
@@ -548,6 +578,23 @@ async def test_only_cloudflare_bot_cookies_are_no_login(cookie: str, routed: boo
         with pytest.raises(_Matched) as matched:
             await session.get("https://api.example.org/v2/x", headers={hdrs.COOKIE: cookie})
     assert (matched.value.route is ROUTE) is routed
+
+
+@pytest.mark.parametrize(
+    ("cookie", "routed"),
+    [
+        ("visitor=a1", True),
+        ("visitor=a1; __cf_bm=b2", True),
+        ("visitor=a1; session=user", False),
+    ],
+)
+async def test_route_names_its_own_cookies_without_login(cookie: str, routed: bool) -> None:
+    """A request with only the route's own cookies without login, or Cloudflare's, is routed."""
+    route = replace(ROUTE, non_login_cookies=frozenset({"visitor"}))
+    async with aiohttp.ClientSession(middlewares=(_raise_matched_by((route,)),)) as session:
+        with pytest.raises(_Matched) as matched:
+            await session.get("https://api.example.org/v2/x", headers={hdrs.COOKIE: cookie})
+    assert (matched.value.route is route) is routed
 
 
 async def test_tunein_search_with_the_bot_cookie_of_an_earlier_answer_is_routed() -> None:

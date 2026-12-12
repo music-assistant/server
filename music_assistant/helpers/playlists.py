@@ -820,11 +820,13 @@ def _construct_track(
         ):
             album_provider = item.album.provider_domain
         album_item_id = item.album.item_id or item.album.name
+        album_year = metadata.get("album_year", "")
         album_mapping = ItemMapping(
             item_id=album_item_id,
             provider=album_provider,
             name=item.album.name,
             version=item.album.version,
+            year=int(album_year) if album_year.isdecimal() else None,
             media_type=MediaType.ALBUM,
         )
     track = Track(
@@ -1013,6 +1015,8 @@ def media_item_to_playlist_item(full_item: MediaItem) -> PlaylistItem:
         )
     if full_item.version:
         metadata["version"] = full_item.version
+    if isinstance(full_item, Track) and full_item.album and full_item.album.year:
+        metadata["album_year"] = str(full_item.album.year)
     if isrc := _unambiguous_external_id(full_item, ExternalID.ISRC):
         metadata["isrc"] = isrc
     if mbid := _unambiguous_external_id(full_item, ExternalID.MB_RECORDING):

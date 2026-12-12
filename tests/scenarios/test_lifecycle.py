@@ -525,7 +525,7 @@ async def test_disabling_a_player_takes_it_out_and_enabling_brings_it_back(
         (player_id, False)
     ]
     assert scenario.removals() == []
-    # as on dev: the last update of the player, then the config event of the save
+    # the last update of the player, then the config event of the save
     assert scenario.events(
         EventType.PLAYER_UPDATED,
         EventType.PLAYER_CONFIG_UPDATED,
@@ -688,7 +688,7 @@ async def test_a_browser_player_whose_queue_was_cleared_is_removed_when_its_clie
 
 
 async def test_a_player_the_user_removes_is_announced_as_removed(scenario: Scenario) -> None:
-    """A player the user removes is announced as removed, without data, as before the split."""
+    """A player the user removes is announced as removed, without data."""
     wiim = await scenario.add_provider("wiim")
     living = wiim.protocol("wiim_living", "Living", identifiers=LIVING)
     await scenario.register(living)

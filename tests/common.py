@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiofiles.os
+from aiosqlite.core import Connection as SqliteConnection
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import PlayerConfig
 from music_assistant_models.constants import PLAYER_CONTROL_NONE
@@ -477,14 +478,51 @@ def record_lock_waits(players: PlayerController) -> list[str]:
 
 
 @contextlib.contextmanager
+def track_thread_work() -> Iterator[Callable[[], int]]:
+    """
+    Count the work the running loop runs in a thread: its executor jobs and database queries.
+
+    Yields a function that returns how many jobs run now. A job counts until its thread is done.
+    """
+    loop = asyncio.get_running_loop()
+    run_in_executor = loop.run_in_executor
+    sqlite_execute: Any = SqliteConnection._execute
+    busy = 0
+
+    def _done(_future: asyncio.Future[Any]) -> None:
+        nonlocal busy
+        busy -= 1
+
+    def _track[T](operation: asyncio.Future[T]) -> asyncio.Future[T]:
+        nonlocal busy
+        # a cancelled caller leaves the thread running, so it counts until it is done
+        busy += 1
+        operation.add_done_callback(_done)
+        return asyncio.shield(operation)
+
+    def _run_in_executor(executor: Any, func: Callable[..., Any], *args: Any) -> Any:
+        return _track(run_in_executor(executor, func, *args))
+
+    async def _sqlite_execute(connection: SqliteConnection, *args: Any, **kwargs: Any) -> Any:
+        return await _track(asyncio.ensure_future(sqlite_execute(connection, *args, **kwargs)))
+
+    with (
+        patch.object(loop, "run_in_executor", _run_in_executor),
+        # the database runs its queries on a thread of its own, not on the loop's executor
+        patch.object(SqliteConnection, "_execute", _sqlite_execute),
+    ):
+        yield lambda: busy
+
+
+@contextlib.contextmanager
 def virtual_loop_clock() -> Iterator[Callable[[float], None]]:
     """
     Run the running loop on a clock that moves only while the loop has nothing else to do.
 
-    The clock (loop.time()) stands still while anything is runnable; once the loop would wait,
-    it jumps to the next timer. Sleeps, timers and timeouts then fire in the order they fall due,
-    however fast or busy the machine is. For tests without thread or socket work, as the loop
-    no longer waits for that.
+    The clock (loop.time()) stands still while anything is runnable or work runs in a thread
+    (see track_thread_work); once the loop would only wait for a timer, it jumps to that timer.
+    Sleeps, timers and timeouts then fire in the order they fall due, however fast or busy the
+    machine is. For tests without socket or subprocess work, as the loop no longer waits for that.
 
     Yields a function that moves the clock on by the given seconds. Called from a loop callback,
     it stalls the loop as a blocking call does: the timers that fell due meanwhile fire after it,
@@ -503,13 +541,14 @@ def virtual_loop_clock() -> Iterator[Callable[[float], None]]:
 
     def _select(timeout: float | None = None) -> Any:
         nonlocal now
-        if timeout:
+        if timeout and not threads_busy():
             # nothing is runnable before the next timer: let the clock jump to it
             now += timeout
             timeout = 0
         return real_select(timeout)
 
     with (
+        track_thread_work() as threads_busy,
         patch.object(loop, "time", _time),
         patch.object(loop._selector, "select", _select),  # type: ignore[attr-defined]
     ):
@@ -520,7 +559,7 @@ def hold_loop_clock(monkeypatch: pytest.MonkeyPatch, until: Callable[[], bool]) 
     """
     Hold the running loop's clock still until a condition is met, then let it run on from there.
 
-    For tests with socket or thread work, which `virtual_loop_clock` does not fit: a bound armed
+    For tests with socket or subprocess work, which `virtual_loop_clock` does not fit: a bound armed
     while the clock is held only starts to run once the condition is met, however long the loop
     stalls before that. No timer fires while the clock is held, the test's own included.
 

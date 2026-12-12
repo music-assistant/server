@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncGenerator, Coroutine
+from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import aclosing, suppress
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-from music_assistant_models.enums import ContentType, PlaybackState
+from music_assistant_models.enums import ContentType, MediaType, PlaybackState
 from music_assistant_models.errors import MusicAssistantError, PlayerCommandFailed
 
 from music_assistant.controllers.streams.audio_processing import get_media_session_id
@@ -26,6 +27,8 @@ from .constants import (
     AIRPLAY_LATE_JOIN_RING_MARGIN_SECONDS,
     AIRPLAY_LATE_JOIN_RING_MAX_BYTES,
     AIRPLAY_LATE_JOIN_RING_MIN_SECONDS,
+    AIRPLAY_MEMBER_WRITE_GRACE,
+    AIRPLAY_MEMBER_WRITE_GRACE_STEP,
     AIRPLAY_REPLACEMENT_EOF_TIMEOUT,
     AIRPLAY_REPLACEMENT_POLL_INTERVAL,
     AIRPLAY_SILENT_MEMBER_JOIN_POLL_INTERVAL,
@@ -171,9 +174,9 @@ class AirPlayStreamSession:
         self._silent_member_tasks: dict[str, asyncio.Task[None]] = {}
         # When a speaker of its set last joined, by player id of the member that is not heard.
         self._speaker_joined_at: dict[str, float] = {}
-        # The members that are not heard and were started since the last (re)start: before
-        # its START a member backs up the feed like any other, which is no stall.
-        self._started_silent_members: set[str] = set()
+        # The members that were started since the last (re)start: before its START a member
+        # backs up the feed like any other, which is no stall.
+        self._started_members: set[str] = set()
 
     @property
     def effective_start_time(self) -> float:
@@ -200,8 +203,9 @@ class AirPlayStreamSession:
 
         Spawns and connects each member's CLI, wires the per-seek ffmpeg into its
         persistent stdin and starts feeding audio, then commands one shared
-        audible start instant. On any failure the whole session is stopped so the
-        caller can fall back to a cold restart.
+        audible start instant. A member synced to the group leader that fails to
+        spawn or connect is left out and lined up to re-join; on any other failure
+        the whole session is stopped so the caller can fall back to a cold restart.
 
         :raises AudioSourceRefusedError: When the source refuses to play on the members.
         """
@@ -213,22 +217,18 @@ class AirPlayStreamSession:
             self._shared_ptp_resolved = True
         position_ms = int((self.media.elapsed_time or 0) * 1000)
         try:
-            async with asyncio.TaskGroup() as task_group:
-                for player in self.sync_clients:
-                    task_group.create_task(
-                        self._member_start_step(
-                            player, "spawn its cli", self._start_client(player, self.use_shared_ptp)
-                        )
-                    )
-            await asyncio.gather(
-                *[
-                    self._member_start_step(
-                        player, "connect to its device", player.stream.wait_for_connection()
-                    )
-                    for player in self.sync_clients
-                    if player.stream
-                ]
+            step = "spawn its cli"
+            failed = await self._run_start_step(
+                step, lambda player: self._start_client(player, self.use_shared_ptp)
             )
+            await self._drop_failed_members(failed, step)
+            step = "connect to its device"
+            failed = await self._run_start_step(
+                step,
+                self._wait_for_connection,
+                members=[player for player in self.sync_clients if player.stream],
+            )
+            await self._drop_failed_members(failed, step)
             # The binary buffers stdin into its ring from process start; feed
             # audio first and wait for every member to confirm it flowing, then
             # anchor with a short lead. Readiness is fully event-driven
@@ -270,7 +270,7 @@ class AirPlayStreamSession:
             # A member can fail for a specific, user-actionable reason (a device
             # that needs its password configured, for example). That error must
             # reach the caller intact instead of being flattened into the generic
-            # message; the TaskGroup above nests it inside an exception group.
+            # message; a later start step can still nest it inside an exception group.
             if (specific := _first_music_assistant_error(err)) is not None:
                 raise specific from err
             raise PlayerCommandFailed("Playback failed to start") from err
@@ -322,41 +322,11 @@ class AirPlayStreamSession:
                 self._audio_source_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await self._audio_source_task
-            members = list(self.sync_clients)
-            self._started_silent_members.clear()
-            for player in members:
-                if ffmpeg := self._player_ffmpeg.pop(player.protocol_id, None):
-                    await ffmpeg.kill()
-            flushed = await asyncio.gather(*[self._flush_member(player) for player in members])
-            if not all(
-                ok for player, ok in zip(members, flushed, strict=True) if player.renders_audio
-            ):
-                raise PlayerCommandFailed("warm flush was not acknowledged")  # noqa: TRY301 - triggers cold restart fallback
-            for player, ok in zip(members, flushed, strict=True):
-                if not ok:
-                    # the music goes on without a member that is not heard, which is added once
-                    # more: each seek or resume it misses gives it a retry of its own
-                    self._silent_member_joins.pop(player.protocol_id, None)
-                    await self.remove_silent_member(
-                        player, rejoin=True, reason="warm flush was not acknowledged"
-                    )
-            for player in self.sync_clients:
-                stream = player.stream
-                assert stream
-                await self._start_player_ffmpeg(player, media, stream)
+            unflushed = await self._restart_member_feeds(media)
+            await self._remove_unflushed_silent_members(unflushed)
             self.media = media
-            # The stream position counter and the late-join prime buffer both
-            # describe the OLD timeline; restart them before the new source pumps.
-            self.seconds_streamed = 0
-            self._pcm_total_fed = 0
             self._feed_settled.clear()
             self._source_refusal = None
-            self._pcm_buffer.clear()
-            # The shared START below re-establishes start_time, so the per-client
-            # late-join skip counters and every member's accumulated starvation
-            # shift describe a timeline that no longer exists: reset them.
-            self._client_skip_bytes.clear()
-            self._reset_member_shifts()
             self._audio_source_task = asyncio.create_task(self._audio_streamer(audio_source))
             # Anchor only after every member confirms the new audio flowing;
             # the live connection and clock survive the flush, so a short
@@ -376,6 +346,63 @@ class AirPlayStreamSession:
             )
             return False
         return True
+
+    async def resync_live(self, position_ms: int) -> None:
+        """
+        Drop the audio queued for the members and re-anchor them on a short lead.
+
+        For a live source that counts audio as played when it is read (Spotify
+        Connect): the queued audio is what the source's clock already ran past, so
+        dropping it brings what is heard back in line with the source. Unlike
+        :meth:`replace`, the same audio source keeps feeding.
+
+        Does nothing for a session that plays no live source or has no live timeline (not
+        started, parked, paused or its source ended).
+
+        :param position_ms: Source position mapped to the first sample after the re-anchor.
+        :raises PlayerCommandFailed: When the re-anchor failed twice; the members are
+            then silent.
+        """
+        if self.media.media_type != MediaType.AUDIO_SOURCE:
+            return
+        audible = self._audible_clients
+        if (
+            not audible
+            or self.parked
+            or not self.start_unix_ms
+            or self._audio_source_task is None
+            or self._audio_source_task.done()
+        ):
+            return
+        reference_stream = audible[0].stream
+        if (
+            reference_stream is None
+            or not reference_stream.accepts_audio
+            or audible[0].playback_state == PlaybackState.PAUSED
+        ):
+            return
+        self.mass.cancel_timer(self._shift_check_task_id)
+        # The source keeps feeding throughout, so a failed attempt is retried in
+        # place: ending the session would release the live source itself.
+        try:
+            await self._resync_live_once(position_ms)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001 - retried once below
+            self.prov.logger.warning("Re-syncing the live stream failed (%r); retrying", err)
+            try:
+                await self._resync_live_once(position_ms)
+            except asyncio.CancelledError:
+                raise
+            except Exception as retry_err:
+                raise PlayerCommandFailed(
+                    f"re-syncing the live stream failed: {retry_err!r}"
+                ) from retry_err
+        # the receivers' own progress still runs from where it was (a seek made elsewhere)
+        for player in self.sync_clients:
+            if player.stream is not None:
+                player.stream.announce_position_at(self.start_unix_ms)
+        self.prov.logger.debug("Re-synced the live stream at %.1f s", position_ms / 1000)
 
     async def standby(self) -> bool:
         """
@@ -507,7 +534,7 @@ class AirPlayStreamSession:
         )
         self._client_skip_bytes.pop(airplay_player.protocol_id, None)
         self._member_shift_base.pop(airplay_player.protocol_id, None)
-        self._started_silent_members.discard(airplay_player.protocol_id)
+        self._started_members.discard(airplay_player.protocol_id)
         ffmpeg = self._player_ffmpeg.pop(airplay_player.protocol_id, None)
         # note that we use kill instead of graceful close here,
         # because otherwise it can take a very long time for the process to exit.
@@ -812,7 +839,7 @@ class AirPlayStreamSession:
                         airplay_player, reason="late joiner stopped during start"
                     )
                     return
-                if not self._admit_silent_member(airplay_player):
+                if not self._admit_late_joiner(airplay_player):
                     await self.stop_client(airplay_player, reason="set left during late join")
                     return
                 # Map the content onto the instant the binary acked — its
@@ -1133,22 +1160,42 @@ class AirPlayStreamSession:
                 del self._pcm_buffer[:overflow]
 
             # Write chunk to all players
-            write_tasks = [self._write_chunk_to_player(x, chunk) for x in sync_clients if x.stream]
-            results = await asyncio.gather(*write_tasks, return_exceptions=True)
+            writes = {
+                asyncio.create_task(self._write_chunk_to_player(x, chunk)): x for x in sync_clients
+            }
+            # gathered from the start, so every write's outcome is collected, also in a round
+            # that is cancelled
+            gathered = asyncio.gather(*writes, return_exceptions=True)
+            try:
+                held_up = await self._wait_out_held_up_writes(writes)
+                for task in held_up:
+                    task.cancel()
+                results = await gathered
+            except asyncio.CancelledError:
+                for task in writes:
+                    task.cancel()
+                raise
 
             # Check for write errors or timeouts
             players_to_remove: list[tuple[AirPlayPlayer, str]] = []
-            for i, result in enumerate(results):
-                if i >= len(sync_clients):
-                    continue
-                player = sync_clients[i]
-
-                if isinstance(result, TimeoutError):
+            stopped_reading: list[AirPlayPlayer] = []
+            for (task, player), result in zip(writes.items(), results, strict=True):
+                if task in held_up:
+                    self.prov.logger.warning(
+                        "Removing player %s from session: it stopped taking audio and kept "
+                        "the other members waiting for %.0fs",
+                        player.protocol_id,
+                        AIRPLAY_MEMBER_WRITE_GRACE,
+                    )
+                    players_to_remove.append((player, "audio write held up the group"))
+                    stopped_reading.append(player)
+                elif isinstance(result, TimeoutError):
                     self.prov.logger.warning(
                         "Removing player %s from session: stopped reading data (write timeout)",
                         player.protocol_id,
                     )
                     players_to_remove.append((player, "audio write timeout"))
+                    stopped_reading.append(player)
                 elif isinstance(result, Exception):
                     self.prov.logger.warning(
                         "Removing player %s from session due to write error: %s",
@@ -1156,6 +1203,13 @@ class AirPlayStreamSession:
                         result,
                     )
                     players_to_remove.append((player, f"audio write error: {result}"))
+            # The binary of a member that stopped reading still runs, so no stderr reader
+            # reports its loss. Read before the cleanup below stops the stream.
+            unreported_losses = {
+                player: stream
+                for player in stopped_reading
+                if (stream := player.stream) and stream.session is self and stream.running
+            }
 
             # Remove failed players from sync_clients immediately under the lock
             # so they are excluded from future write cycles. Only defer process
@@ -1173,6 +1227,8 @@ class AirPlayStreamSession:
             if not player.renders_audio:
                 # the music goes on without a member that is not heard, which is added once more
                 self._rejoin_silent_member(player)
+            elif stream := unreported_losses.get(player):
+                stream.handle_stream_loss(rejoin=True)
             else:
                 self._lose_set_speaker(player, rejoin=True)
         return has_running_clients
@@ -1195,10 +1251,49 @@ class AirPlayStreamSession:
             # all members are fed under one lock, so one that is not heard must not hold it long
             timeout = (
                 AIRPLAY_SILENT_MEMBER_TIMEOUT
-                if protocol_id in self._started_silent_members
+                if not airplay_player.renders_audio and protocol_id in self._started_members
                 else 35.0
             )
             await asyncio.wait_for(ffmpeg.write(chunk), timeout=timeout)
+
+    async def _wait_out_held_up_writes(
+        self, writes: dict[asyncio.Task[None], AirPlayPlayer]
+    ) -> set[asyncio.Task[None]]:
+        """
+        Give the writes of a feed round their grace and return the ones that hold up the group.
+
+        A started member that is heard holds up the group when its write is still pending
+        ``AIRPLAY_MEMBER_WRITE_GRACE`` after the first member that is heard took its audio.
+        Returns once no such write is pending; every other write is left to its own bound.
+
+        :param writes: The writes of the round, each with the member it feeds.
+        :return: The writes that hold up the group, still pending.
+        """
+        judged = {
+            task
+            for task, player in writes.items()
+            if player.renders_audio
+            and player.protocol_id in self._started_members
+            and (stream := player.stream) is not None
+            and not stream.start_pending
+        }
+        if not judged:
+            return set()
+        audible = {task for task, player in writes.items() if player.renders_audio}
+        # a member is judged against the others, so one that plays alone never is
+        await asyncio.wait(audible, return_when=asyncio.FIRST_COMPLETED)
+        loop = asyncio.get_running_loop()
+        held_for = 0.0
+        while (pending := {task for task in judged if not task.done()}) and (
+            held_for < AIRPLAY_MEMBER_WRITE_GRACE
+        ):
+            step_started = loop.time()
+            await asyncio.wait(pending, timeout=AIRPLAY_MEMBER_WRITE_GRACE_STEP)
+            step = loop.time() - step_started
+            # a step that ran late saw the event loop stall, which held up every write alike
+            if step < 2 * AIRPLAY_MEMBER_WRITE_GRACE_STEP:
+                held_for += step
+        return pending
 
     def _replacement_expected(self) -> bool:
         """
@@ -1289,16 +1384,74 @@ class AirPlayStreamSession:
                 return_exceptions=True,
             )
 
+    async def _run_start_step(
+        self,
+        step: str,
+        make_step: Callable[[AirPlayPlayer], Coroutine[Any, Any, None]],
+        members: list[AirPlayPlayer] | None = None,
+    ) -> list[AirPlayPlayer]:
+        """Run one start step on every member at once and return the members that failed it."""
+        # A member refusing the stream must not take the rest of the group down with it, so its
+        # failure is only collected. The start still fails as a whole, at once, when the group
+        # leader or a speaker of a set fails, or when every member does: the steps still running
+        # are cancelled then.
+        members = list(self.sync_clients) if members is None else members
+        tasks = {
+            asyncio.create_task(self._member_start_step(player, step, make_step(player))): player
+            for player in members
+        }
+        failed: list[AirPlayPlayer] = []
+        try:
+            pending = set(tasks)
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_EXCEPTION)
+                for task in done:
+                    if (err := task.exception()) is None:
+                        continue
+                    player = tasks[task]
+                    failed.append(player)
+                    # the HomePod that carries a stereo pair is a speaker of its set too
+                    follows_a_leader = (
+                        player.owner is player
+                        and not player.speakers
+                        and player.synced_to is not None
+                    )
+                    everyone_failed = len(failed) == len(members)
+                    if not follows_a_leader or everyone_failed:
+                        raise err
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        return failed
+
+    async def _drop_failed_members(self, failed: list[AirPlayPlayer], step: str) -> None:
+        """Leave the members that failed a start step out of the session, lined up to re-join."""
+        for player in failed:
+            self.prov.logger.warning(
+                "AirPlay group start: going on without %s", player.display_name
+            )
+            stream = player.stream
+            await self.remove_client(player, reason=f"failed to {step} at group start")
+            # a newer session that took the player over keeps it in its group
+            if (
+                stream is not None
+                and stream.session is self
+                and not stream.superseded
+                and player.stream is stream
+            ):
+                stream.handle_stream_loss()
+
     async def _member_start_step(
         self, airplay_player: AirPlayPlayer, step: str, awaitable: Coroutine[Any, Any, None]
     ) -> None:
         """
         Run one per-member step of a group start, naming the member if it fails.
 
-        A group start fans its members out over a task group and a gather, both
-        of which collapse into a single exception at the caller - so with five
-        speakers connecting, nothing in the log says which one failed. That,
-        with whatever reason its binary reported, is the whole diagnostic.
+        A group start runs its members at once and its failure does not say whose
+        it was - so with five speakers connecting, nothing in the log says which
+        one failed. That, with whatever reason its binary reported, is the whole
+        diagnostic.
 
         :param airplay_player: The member the step belongs to.
         :param step: What the member was doing, for the failure message.
@@ -1316,6 +1469,11 @@ class AirPlayStreamSession:
                 err,
             )
             raise
+
+    async def _wait_for_connection(self, airplay_player: AirPlayPlayer) -> None:
+        """Wait for a member's stream to connect to its device."""
+        if airplay_player.stream:
+            await airplay_player.stream.wait_for_connection()
 
     async def _start_client(self, airplay_player: AirPlayPlayer, use_shared_ptp: bool) -> None:
         """
@@ -1614,7 +1772,83 @@ class AirPlayStreamSession:
         self.start_time = target_ms / 1000
         # the only place a session (re)gains a live timeline, so any park ends here
         self.parked = False
+        self._started_members.update(player.protocol_id for player in self._audible_clients)
         await self._start_silent_members(position_ms, target_ms)
+
+    async def _resync_live_once(self, position_ms: int) -> None:
+        """Flush the members, restart their ffmpeg on the same source and re-START them."""
+        try:
+            # the source keeps feeding: holding the feed lock keeps its audio out until
+            # every member runs its new ffmpeg on the restarted timeline
+            async with self._lock:
+                unflushed = await self._restart_member_feeds(self.media)
+        except asyncio.CancelledError:
+            # cancelled between the kill and the restart (a pause or a newer seek): a
+            # member left without ffmpeg would never see the end of the stream
+            await asyncio.shield(self._restart_missing_member_ffmpeg())
+            raise
+        await self._remove_unflushed_silent_members(unflushed)
+        await self._wait_members_audio_present()
+        await self._start_members(position_ms, self._anchor_start_unix_ms(warm=True))
+        # the new timeline's base, as replace() takes it from its new media: a member that
+        # joins later starts from here plus what was fed since
+        self.media = replace(
+            self.media, elapsed_time=position_ms / 1000, elapsed_time_last_updated=time.time()
+        )
+        self._join_silent_members()
+
+    async def _restart_member_feeds(self, media: PlayerMedia) -> list[AirPlayPlayer]:
+        """Flush the members and restart their ffmpeg; return the silent ones the flush missed."""
+        members = list(self.sync_clients)
+        self._started_members.clear()
+        for player in members:
+            if ffmpeg := self._player_ffmpeg.pop(player.protocol_id, None):
+                await ffmpeg.kill()
+        flushed = await asyncio.gather(*[self._flush_member(player) for player in members])
+        if not all(ok for player, ok in zip(members, flushed, strict=True) if player.renders_audio):
+            # replace() falls back to a cold restart on this, the live re-sync retries once
+            raise PlayerCommandFailed("warm flush was not acknowledged")
+        unflushed = [player for player, ok in zip(members, flushed, strict=True) if not ok]
+        for player in self.sync_clients:
+            if player in unflushed:
+                continue
+            stream = player.stream
+            assert stream
+            await self._start_player_ffmpeg(player, media, stream)
+        # The stream position counter and the late-join prime buffer both
+        # describe the OLD timeline; restart them before the new source pumps.
+        self.seconds_streamed = 0
+        self._pcm_total_fed = 0
+        self._pcm_buffer.clear()
+        # The shared START that follows re-establishes start_time, so the per-client
+        # late-join skip counters and every member's accumulated starvation
+        # shift describe a timeline that no longer exists: reset them.
+        self._client_skip_bytes.clear()
+        self._reset_member_shifts()
+        return unflushed
+
+    async def _remove_unflushed_silent_members(self, members: list[AirPlayPlayer]) -> None:
+        """Take out the members that are not heard and missed the flush, to be added again."""
+        for player in members:
+            # the music goes on without a member that is not heard, which is added once
+            # more: each seek or resume it misses gives it a retry of its own
+            self._silent_member_joins.pop(player.protocol_id, None)
+            await self.remove_silent_member(
+                player, rejoin=True, reason="warm flush was not acknowledged"
+            )
+
+    async def _restart_missing_member_ffmpeg(self) -> None:
+        """Start ffmpeg again for every member that is left without one."""
+        async with self._lock:
+            for player in self.sync_clients:
+                if player.protocol_id in self._player_ffmpeg or (stream := player.stream) is None:
+                    continue
+                try:
+                    await self._start_player_ffmpeg(player, self.media, stream)
+                except Exception as err:  # noqa: BLE001 - a member that cannot restart is lost
+                    self.prov.logger.warning(
+                        "Restarting ffmpeg for %s failed: %r", player.display_name, err
+                    )
 
     async def _flush_member(self, player: AirPlayPlayer) -> bool:
         """Flush one member's live stream in place and report the binary's ack."""
@@ -1751,19 +1985,19 @@ class AirPlayStreamSession:
         if (stream := airplay_player.stream) is not None and stream.session is self:
             stream.handle_stream_loss(rejoin=rejoin)
 
-    def _admit_silent_member(self, airplay_player: AirPlayPlayer) -> bool:
+    def _admit_late_joiner(self, airplay_player: AirPlayPlayer) -> bool:
         """
-        Return whether a late joiner that is not heard may stay, and count it as started.
+        Return whether a late joiner may stay, and count it as started.
 
-        It may not once its set left the session while it joined.
+        One that is not heard may not once its set left the session while it joined.
 
         :param airplay_player: The late joiner, whose START was acked.
         """
-        if airplay_player.renders_audio:
-            return True
-        if not any(endpoint in self.sync_clients for endpoint in airplay_player.endpoints):
+        if not airplay_player.renders_audio and not any(
+            endpoint in self.sync_clients for endpoint in airplay_player.endpoints
+        ):
             return False
-        self._started_silent_members.add(airplay_player.protocol_id)
+        self._started_members.add(airplay_player.protocol_id)
         return True
 
     def _rejoin_silent_member(self, airplay_player: AirPlayPlayer) -> None:
@@ -1855,7 +2089,7 @@ class AirPlayStreamSession:
                     player, rejoin=True, reason=f"start failed: {result!r}"
                 )
             else:
-                self._started_silent_members.add(player.protocol_id)
+                self._started_members.add(player.protocol_id)
 
     async def _command_silent_member(self, airplay_player: AirPlayPlayer, command: str) -> bool:
         """

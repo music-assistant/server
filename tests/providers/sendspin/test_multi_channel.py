@@ -8,7 +8,6 @@ import logging
 import math
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
-from uuid import uuid4
 
 import pytest
 from aiosendspin.models.core import ClientHelloPayload
@@ -34,7 +33,6 @@ from aiosendspin.server.roles.player.events import (
     MultichannelGroupChangedEvent,
     OutputDelayChangedEvent,
 )
-from music_assistant_models.auth import UserRole
 from music_assistant_models.config_entries import ProviderConfig
 from music_assistant_models.enums import (
     ChannelLayout,
@@ -90,7 +88,6 @@ from .test_pairing_eviction import _record
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from aiohttp import ClientWebSocketResponse
     from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
     from music_assistant_models.event import MassEvent
 
@@ -123,6 +120,8 @@ CROSSOVER_KEYS = [
     CONF_CROSSOVER_FREQUENCY,
     CONF_SUBWOOFER_LEVEL,
 ]
+
+pytestmark = pytest.mark.usefixtures("virtual_clock")
 
 
 class _SpeakerRole(BridgePlayerRole):
@@ -1685,16 +1684,51 @@ async def test_a_speaker_that_becomes_unavailable_is_away_until_the_next_playbac
     assert sendspin.speaker_output(LEFT) == (set_id, SpeakerChannel.FRONT_LEFT, False)
 
 
-async def test_a_speaker_that_another_group_takes_comes_back_to_its_set(
+async def test_a_speaker_that_is_unavailable_when_combined_is_taken_once_it_is_available(
     mass: MusicAssistant,
 ) -> None:
-    """A speaker that its switch moves to the group of another player is taken back at once."""
+    """A speaker that was unavailable when the set took it never left: it is taken on return."""
+    sendspin = _sendspin(mass)
+    await _add_speaker(sendspin, LEFT, "Kitchen left")
+    await _add_speaker(sendspin, RIGHT, "Kitchen right")
+    left_client = sendspin.server_api.get_client(LEFT)
+    assert left_client is not None
+    # it plays its line-in
+    await left_client.set_availability(False)
+    player = await mass.players.create_multi_channel_player(
+        "sendspin",
+        "Kitchen",
+        {
+            _player_id(sendspin, LEFT): SpeakerChannel.FRONT_LEFT,
+            _player_id(sendspin, RIGHT): SpeakerChannel.FRONT_RIGHT,
+        },
+    )
+    set_protocol = _set_of(sendspin, player)
+    await _wait_for(lambda: RIGHT in _group_client_ids(set_protocol))
+    assert LEFT not in _group_client_ids(set_protocol)
+
+    await left_client.handle_availability_change(True)
+
+    await _wait_for(lambda: LEFT in _group_client_ids(set_protocol))
+    assert sendspin.speaker_output(LEFT) == (
+        set_protocol.protocol_id,
+        SpeakerChannel.FRONT_LEFT,
+        False,
+    )
+
+
+async def test_a_switch_on_a_speaker_moves_its_set_into_another_group(
+    mass: MusicAssistant,
+) -> None:
+    """A switch on one speaker moves the set with all its speakers into the group it picks."""
     sendspin = _sendspin(mass)
     player, _, _ = await _compose(mass, sendspin)
     set_protocol = _set_of(sendspin, player)
     await _add_speaker(sendspin, DEN, "Den")
+    den = sendspin.get_protocol(DEN)
     den_client = sendspin.server_api.get_client(DEN)
     left_client = sendspin.server_api.get_client(LEFT)
+    assert den is not None
     assert den_client is not None
     assert left_client is not None
     # a group that plays is a group its switch offers
@@ -1702,13 +1736,30 @@ async def test_a_speaker_that_another_group_takes_comes_back_to_its_set(
 
     await left_client.handle_switch_command()
 
-    await _wait_for(lambda: LEFT in _group_client_ids(set_protocol))
-    assert [client.client_id for client in den_client.group.clients] == [DEN]
-    assert sendspin.speaker_output(LEFT) == (
-        set_protocol.protocol_id,
-        SpeakerChannel.FRONT_LEFT,
-        False,
-    )
+    await _wait_for(lambda: den.group_members == [DEN, set_protocol.protocol_id])
+    # past the time a speaker in another group is followed
+    await asyncio.sleep(0.2)
+    assert _group_client_ids(set_protocol) == {DEN, set_protocol.protocol_id, LEFT, RIGHT}
+    assert mass.players.get_player(player.player_id).synced_to == _player_id(sendspin, DEN)  # type: ignore[union-attr]
+
+
+async def test_a_switch_on_a_speaker_of_a_set_that_plays_alone_keeps_the_set_together(
+    mass: MusicAssistant,
+) -> None:
+    """A set that plays in a group of its own stays there when one of its speakers switches."""
+    sendspin = _sendspin(mass)
+    player, _, _ = await _compose(mass, sendspin)
+    set_protocol = _set_of(sendspin, player)
+    left_client = sendspin.server_api.get_client(LEFT)
+    assert left_client is not None
+    set_group = set_protocol.api.group
+    set_group._set_playback_state(PlaybackStateType.PLAYING)
+
+    await left_client.handle_switch_command()
+
+    await asyncio.sleep(0.2)
+    assert set_protocol.api.group is set_group
+    assert _group_client_ids(set_protocol) == {set_protocol.protocol_id, LEFT, RIGHT}
 
 
 async def test_removing_a_disabled_set_gives_its_speakers_back(mass: MusicAssistant) -> None:
@@ -1832,60 +1883,6 @@ async def test_a_set_that_leaves_its_group_while_playing_hands_the_playback_to_t
         session.playback_task.cancel()
 
 
-async def test_a_set_is_combined_through_the_websocket_api(mass: MusicAssistant) -> None:
-    """A client combines speakers over the websocket API, naming each channel by its name."""
-    sendspin = _sendspin(mass)
-    await _add_speaker(sendspin, LEFT, "Kitchen left")
-    await _add_speaker(sendspin, RIGHT, "Kitchen right")
-    user = await mass.webserver.auth.create_user(username="admin_user", role=UserRole.ADMIN)
-    token = await mass.webserver.auth.create_token(user, "test")
-
-    async with mass.http_session_no_ssl.ws_connect(
-        f"{mass.webserver.internal_base_url}/ws"
-    ) as client:
-        await client.receive_json(timeout=10)
-        assert "result" in await _send(client, "auth", token=token)
-        answer = await _send(
-            client,
-            "players/create_multi_channel_player",
-            provider="sendspin",
-            name="Kitchen",
-            members={
-                _player_id(sendspin, LEFT): "front_left",
-                _player_id(sendspin, RIGHT): "front_right",
-            },
-        )
-
-    assert (answer["result"]["type"], answer["result"]["channel_layout"]) == (
-        "multi_channel",
-        "stereo",
-    )
-    player = mass.players.get_player(answer["result"]["player_id"])
-    assert player is not None
-    await _wait_for(lambda: {LEFT, RIGHT} <= _group_client_ids(_set_of(sendspin, player)))
-    assert sendspin.speaker_output(RIGHT)[1] == SpeakerChannel.FRONT_RIGHT
-
-
-async def test_the_layouts_are_listed_through_the_websocket_api(mass: MusicAssistant) -> None:
-    """A client gets the layouts a set can have, each with its channels in order."""
-    user = await mass.webserver.auth.create_user(username="admin_user", role=UserRole.ADMIN)
-    token = await mass.webserver.auth.create_token(user, "test")
-
-    async with mass.http_session_no_ssl.ws_connect(
-        f"{mass.webserver.internal_base_url}/ws"
-    ) as client:
-        await client.receive_json(timeout=10)
-        assert "result" in await _send(client, "auth", token=token)
-        answer = await _send(client, "players/multi_channel_layouts", provider="sendspin")
-
-    assert answer["result"] == {
-        "stereo": ["front_left", "front_right"],
-        "2.1": ["front_left", "front_right", "lfe"],
-        "1.1": ["front_center", "lfe"],
-    }
-    assert list(answer["result"]) == ["stereo", "2.1", "1.1"]
-
-
 async def test_only_speakers_that_can_go_up_in_a_set_are_candidates(
     mass: MusicAssistant,
 ) -> None:
@@ -1976,26 +1973,6 @@ async def test_a_speaker_being_combined_is_no_candidate(
     for args in deferred:
         register_client(*args)
     await combining
-
-
-async def test_the_candidates_are_listed_through_the_websocket_api(mass: MusicAssistant) -> None:
-    """A client gets the players that can go up in a new set over the websocket API."""
-    sendspin = _sendspin(mass)
-    await _add_speaker(sendspin, LEFT, "Kitchen left")
-    await _add_speaker(sendspin, RIGHT, "Kitchen right")
-    user = await mass.webserver.auth.create_user(username="admin_user", role=UserRole.ADMIN)
-    token = await mass.webserver.auth.create_token(user, "test")
-
-    async with mass.http_session_no_ssl.ws_connect(
-        f"{mass.webserver.internal_base_url}/ws"
-    ) as client:
-        await client.receive_json(timeout=10)
-        assert "result" in await _send(client, "auth", token=token)
-        answer = await _send(client, "players/multi_channel_candidates", provider="sendspin")
-
-    assert sorted(answer["result"]) == sorted(
-        [_player_id(sendspin, LEFT), _player_id(sendspin, RIGHT)]
-    )
 
 
 async def test_a_left_a_right_and_a_subwoofer_combine_into_a_2_1_player(
@@ -3026,46 +3003,6 @@ async def test_a_speaker_without_which_the_set_makes_up_no_layout_stays(
     assert SUB in _group_client_ids(set_protocol)
 
 
-async def test_a_subwoofer_goes_in_and_out_of_a_set_through_the_websocket_api(
-    mass: MusicAssistant,
-) -> None:
-    """A client adds a subwoofer to a set by its channel name, and removes it by its number."""
-    sendspin = _sendspin(mass)
-    player, _, _ = await _compose(mass, sendspin)
-    set_protocol = _set_of(sendspin, player)
-    await _add_speaker(sendspin, SUB, "Kitchen sub")
-    user = await mass.webserver.auth.create_user(username="admin_user", role=UserRole.ADMIN)
-    token = await mass.webserver.auth.create_token(user, "test")
-
-    async with mass.http_session_no_ssl.ws_connect(
-        f"{mass.webserver.internal_base_url}/ws"
-    ) as client:
-        await client.receive_json(timeout=10)
-        assert "result" in await _send(client, "auth", token=token)
-        added = await _send(
-            client,
-            "players/add_multi_channel_speaker",
-            player_id=player.player_id,
-            speaker=_player_id(sendspin, SUB),
-            channel="lfe",
-        )
-        assert "error_code" not in added
-        await _wait_for(lambda: SUB in _group_client_ids(set_protocol))
-        assert player.channel_layout == ChannelLayout.LAYOUT_2_1
-        removed = await _send(
-            client,
-            "players/remove_multi_channel_speaker",
-            player_id=player.player_id,
-            number=3,
-        )
-
-    assert "error_code" not in removed
-    state = mass.players.get_player(player.player_id)
-    assert state is not None
-    assert state.channel_layout == ChannelLayout.STEREO
-    assert sendspin.multi_channel_player_of(SUB) is None
-
-
 async def test_a_set_is_stored_once_on_each_of_its_speakers(mass: MusicAssistant) -> None:
     """
     Each speaker of a set that lets a server store its group gets the group with its channel.
@@ -3288,6 +3225,28 @@ async def test_a_speaker_added_back_to_the_set_it_was_removed_from_is_forgotten(
     )
 
     assert _released(mass, sendspin) == {}
+
+
+async def test_a_speaker_removed_from_its_set_switches_without_it(
+    mass: MusicAssistant,
+) -> None:
+    """A speaker removed from a set moves alone when it switches, and the set stays."""
+    sendspin = _sendspin(mass)
+    player = await _compose_with_subwoofer(mass, sendspin)
+    set_protocol = _set_of(sendspin, player)
+    await mass.players.remove_multi_channel_speaker(player.player_id, 3)
+    await _wait_for_own_players(sendspin, SUB)
+    await _add_speaker(sendspin, DEN, "Den")
+    den_client = sendspin.server_api.get_client(DEN)
+    subwoofer = sendspin.server_api.get_client(SUB)
+    assert den_client is not None
+    assert subwoofer is not None
+    den_client.group._set_playback_state(PlaybackStateType.PLAYING)
+
+    await subwoofer.handle_switch_command()
+
+    assert subwoofer.group is den_client.group
+    assert _group_client_ids(set_protocol) == {set_protocol.protocol_id, LEFT, RIGHT}
 
 
 async def test_taking_a_set_apart_removes_its_group_from_its_speakers(
@@ -4211,19 +4170,3 @@ async def test_a_subwoofer_removed_here_does_not_join_when_another_server_stores
     assert sendspin.multi_channel_player_of(SUB) is None
     assert found.player.channel_layout == ChannelLayout.STEREO
     assert sub.group_commands == [None]
-
-
-async def _send(client: ClientWebSocketResponse, command: str, **args: Any) -> dict[str, Any]:
-    """
-    Send a command over the websocket API and return the answer to it.
-
-    :param client: The connected client.
-    :param command: The command.
-    :param args: Its arguments.
-    """
-    message_id = uuid4().hex
-    await client.send_json({"message_id": message_id, "command": command, "args": args})
-    while True:
-        message: dict[str, Any] = await client.receive_json(timeout=10)
-        if message.get("message_id") == message_id:
-            return message

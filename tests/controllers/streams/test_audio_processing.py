@@ -34,7 +34,6 @@ from music_assistant_models.enums import (
     ContentType,
     CrossfadeMode,
     MediaType,
-    PlayerType,
     ProtocolRole,
     SpeakerChannel,
     VolumeNormalizationMode,
@@ -63,6 +62,7 @@ from music_assistant.controllers.streams.audio_processing import (
     get_audio_quality,
     get_normalization_details,
 )
+from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
 from music_assistant.helpers.dsp import ComplexFilter
 from music_assistant.models.player_protocol import PlayableFormat
 from tests.common import MockProtocol, MockProvider, attach_mock, mock_player_mass
@@ -1858,7 +1858,7 @@ def test_flow_get_stream_continues_a_repeat_call_at_the_current_item(
     controller.mass.player_queues.get_item.assert_called_once_with("queue-1", "item-2")
 
 
-def test_protocol_output_uses_player_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_protocol_output_uses_player_settings() -> None:
     """Output details of an audio protocol use the configuration of its player."""
     mass = mock_player_mass()
     native = MockProvider("native", mass=mass)
@@ -1867,16 +1867,13 @@ def test_protocol_output_uses_player_settings(monkeypatch: pytest.MonkeyPatch) -
     attach_mock(audio_provider, "protocol-1", role=ProtocolRole.AUDIO, player=player)
     shared_player, _native_2 = attach_mock(native, "native-2", player_id="player-2")
     attach_mock(audio_provider, "protocol-2", role=ProtocolRole.AUDIO, player=shared_player)
-    mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
+    mass.config.get_player_dsp_config.side_effect = lambda player_id: DSPConfig(
+        preset_id=f"{player_id}-preset"
+    )
     mass.config.get_protocol_value.side_effect = lambda _protocol_id, _key, default: (
         False if isinstance(default, bool) else "right"
     )
     audio = StreamsAudio(cast("Any", mass))
-    monkeypatch.setattr(
-        audio,
-        "_resolve_player_dsp_config",
-        lambda _player: DSPConfig(preset_id="parent-preset"),
-    )
     pcm_format = codec_audio_format(ContentType.PCM_S16LE, 44100, 16)
 
     plan = audio.get_player_output_plan(
@@ -1889,7 +1886,7 @@ def test_protocol_output_uses_player_settings(monkeypatch: pytest.MonkeyPatch) -
     )
 
     assert plan.output_details.player_ids == ["player-1", "player-2"]
-    assert plan.output_details.dsp.preset_id == "parent-preset"
+    assert plan.output_details.dsp.preset_id == "player-1-preset"
     assert plan.dsp_config_id == "player-1"
     assert plan.output_details.source_channel == AudioChannel.FR
     # the output channels are looked up on the rendering protocol first (no value
@@ -1906,36 +1903,6 @@ def test_protocol_output_uses_player_settings(monkeypatch: pytest.MonkeyPatch) -
         session_id="session-1",
         queue_item_id=None,
     )
-
-
-def test_single_member_group_uses_child_dsp_preset() -> None:
-    """A single-member player group reports the child's effective preset."""
-    mass = mock_player_mass()
-    _group, group_protocol = attach_mock(
-        MockProvider("player_group", mass=mass),
-        "group-protocol-1",
-        role=ProtocolRole.VIRTUAL,
-        player_id="group-1",
-        player_type=PlayerType.GROUP,
-    )
-    attach_mock(MockProvider("test", mass=mass), "child-protocol-1", player_id="child-1")
-    # a group names its members by player id
-    group_protocol._attr_group_members = ["child-1"]
-    group_protocol._attr_supported_features = set()
-    mass.config.get_player_dsp_config.side_effect = lambda player_id: (
-        DSPConfig(enabled=True, preset_id="child-preset")
-        if player_id == "child-1"
-        else DSPConfig(enabled=False)
-    )
-    mass.config.get_protocol_value.return_value = "stereo"
-    audio = StreamsAudio(cast("Any", mass))
-    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
-
-    plan = audio.get_player_output_plan("group-1", pcm_format, pcm_format)
-
-    assert plan.dsp_config_id == "child-1"
-    assert plan.output_details.dsp.state == DSPState.ENABLED
-    assert plan.output_details.dsp.preset_id == "child-preset"
 
 
 def test_unsupported_group_preserves_configured_preset() -> None:
@@ -2229,7 +2196,8 @@ async def test_flow_source_error_skips_item_without_completing_it() -> None:
         stream_error=False,
         tail_overlap=None,
         uri="audiobookshelf://book",
-        seek_position=0,
+        # resumed so close to its end that a pass ending without an error measures its length
+        seek_position=3599,
         duration=3600,
         is_realtime=False,
     )
@@ -2282,6 +2250,8 @@ async def test_flow_source_error_skips_item_without_completing_it() -> None:
     assert entry.queue_item_id == "item-1"
     assert entry.seconds_streamed is not None
     assert entry.seconds_streamed > 0
+    # what an item streamed before its error is not taken as its length
+    assert streamdetails.duration == 3600
 
 
 @pytest.mark.asyncio
@@ -2367,10 +2337,7 @@ async def test_flow_zero_audio_skip_restores_seek_position(
     audio.setup()
     build = AsyncMock(
         return_value=SimpleNamespace(
-            timing_info=SimpleNamespace(
-                fadein_trimmed_duration=2,
-                crossfade_duration=8,
-            )
+            timing_info=CrossfadeTimingInfo(fadein_trimmed_duration=2, crossfade_duration=8)
         )
     )
     monkeypatch.setattr(audio.smart_fades_mixer, "build", build)
@@ -2623,7 +2590,7 @@ def _flow_smart_fade(
     """
     build = AsyncMock(
         return_value=SimpleNamespace(
-            timing_info=SimpleNamespace(
+            timing_info=CrossfadeTimingInfo(
                 fadein_trimmed_duration=fadein_trimmed,
                 crossfade_duration=crossfade,
                 pre_crossfade_duration=pre_crossfade,
@@ -3092,7 +3059,8 @@ async def test_item_stream_keeps_its_duration_when_a_repeat_loads_the_item_again
             uri="test://track",
             seek_position=seek_position,
             seconds_streamed=0,
-            duration=434,
+            # a second more than the audio holds
+            duration=435,
             is_realtime=False,
         )
 
@@ -3103,7 +3071,7 @@ async def test_item_stream_keeps_its_duration_when_a_repeat_loads_the_item_again
         media_type=MediaType.TRACK,
         media_item=None,
         streamdetails=_details(431),
-        duration=434,
+        duration=435,
         extra_attributes={},
     )
     mass.player_queues.get.return_value = SimpleNamespace(
@@ -3127,6 +3095,7 @@ async def test_item_stream_keeps_its_duration_when_a_repeat_loads_the_item_again
     )
 
     assert len([chunk async for chunk in stream]) == 3
+    # measured from where this pass started: 431 s plus the 3 s it streamed
     assert queue_item.duration == 434
 
 

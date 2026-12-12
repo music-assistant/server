@@ -33,6 +33,11 @@ REFORM_DEBOUNCE_SECONDS: Final[float] = 2.0
 # its AirPlay output stopped answers none for some 40 seconds, and lets its members go then.
 STUCK_MEMBER_TIMEOUT: Final[float] = 30.0
 
+# How long a member that the old leader let go of in a handover may take to be back on the
+# protocol of the session. A LinkPlay speaker that followed natively offers its AirPlay
+# receiver again about a second after it was let go of.
+RELEASED_MEMBER_RETURN_TIMEOUT: Final[float] = 5.0
+
 CONF_ENTRY_SGP_NOTE = ConfigEntry(
     key="sgp_note",
     type=ConfigEntryType.LABEL,

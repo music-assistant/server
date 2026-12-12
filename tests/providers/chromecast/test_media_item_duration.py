@@ -80,11 +80,42 @@ def test_a_track_tells_where_it_starts_in_the_flow_stream(
 
 
 @pytest.mark.parametrize("media_type", [MediaType.TRACK, MediaType.PODCAST_EPISODE])
-def test_a_single_item_gets_no_progress(media_type: MediaType) -> None:
-    """A single item has a length of its own, from which a receiver shows the progress itself."""
+def test_a_single_item_from_its_start_gets_no_progress(media_type: MediaType) -> None:
+    """A single item from its start has a length, from which a receiver shows the progress."""
     media = PlayerMedia(uri="library://item/1", media_type=media_type, duration=198)
 
     metadata = _media_item(media, "single")["metadata"]
+    assert "sectionStartTimeInMedia" not in metadata
+    assert "sectionDuration" not in metadata
+
+
+@pytest.mark.parametrize("media_type", [MediaType.TRACK, MediaType.PODCAST_EPISODE])
+def test_a_single_item_tells_where_its_stream_starts(media_type: MediaType) -> None:
+    """A single item that a seek or a resume starts partway shows the time in the whole item."""
+    media = PlayerMedia(
+        uri="library://item/1", media_type=media_type, duration=198, stream_duration=78
+    )
+
+    metadata = _media_item(media, "single")["metadata"]
+    assert metadata["sectionStartTimeInMedia"] == -120
+    assert metadata["sectionDuration"] == 198
+
+
+@pytest.mark.parametrize(
+    ("speed", "use_mass_app"), [(1.5, True), (1, False)], ids=["playback_speed", "default_receiver"]
+)
+def test_a_single_item_started_partway_without_progress(speed: float, use_mass_app: bool) -> None:
+    """No progress is told at another playback speed, nor to the default receiver."""
+    media = PlayerMedia(
+        uri="library://item/1",
+        media_type=MediaType.PODCAST_EPISODE,
+        duration=198,
+        stream_duration=78,
+        source_id="q1",
+        queue_item_id="q2",
+    )
+
+    metadata = _media_item(media, "single", speed, use_mass_app)["metadata"]
     assert "sectionStartTimeInMedia" not in metadata
     assert "sectionDuration" not in metadata
 

@@ -26,8 +26,8 @@ from tests.controllers.streams.transition_rig import (
     STANDARD_CROSSFADE_DURATION,
     TEST_PCM_FORMAT,
     flow_queue_item,
-    install_counting_mix,
     install_flow_item_streams,
+    install_lossless_mixer,
     reported_crossfade_modes,
     two_track_flow_audio,
 )
@@ -181,7 +181,7 @@ async def test_flow_short_blend_clamps_seek_snapshot(
         monkeypatch, next_item=None, load_next=[second_item, QueueEmpty]
     )
     install_flow_item_streams(monkeypatch, audio, {"item-1": 40, "item-2": 2})
-    mix_calls = install_counting_mix(monkeypatch, audio)
+    mix_calls = install_lossless_mixer(monkeypatch, audio).mixes
     await _drain(
         audio.get_queue_flow_stream(
             cast("Any", queue), cast("Any", first_item), TEST_PCM_FORMAT, session_id="session-1"
@@ -588,7 +588,7 @@ async def test_enable_crossfade_mid_session_applies_after_current_track(
         CrossfadeMode.STANDARD_CROSSFADE,
     ]
     install_flow_item_streams(monkeypatch, audio, {"item-1": 40, "item-2": 40, "item-3": 40})
-    mix_calls = install_counting_mix(monkeypatch, audio)
+    mix_calls = install_lossless_mixer(monkeypatch, audio).mixes
 
     stream = audio.get_queue_flow_stream(
         cast("Any", queue), cast("Any", first_item), TEST_PCM_FORMAT, session_id="session-1"
@@ -624,7 +624,7 @@ async def test_disable_crossfade_mid_session_applies_at_next_transition(
         CrossfadeMode.DISABLED,
     ]
     install_flow_item_streams(monkeypatch, audio, {"item-1": 40, "item-2": 20})
-    mix_calls = install_counting_mix(monkeypatch, audio)
+    mix_calls = install_lossless_mixer(monkeypatch, audio).mixes
 
     stream = audio.get_queue_flow_stream(
         cast("Any", queue), cast("Any", first_item), TEST_PCM_FORMAT, session_id="session-1"

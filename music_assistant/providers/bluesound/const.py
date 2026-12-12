@@ -43,6 +43,7 @@ SOURCE_TUNEIN = "TuneIn"
 SOURCE_HTTP = "http"
 SOURCE_BLUETOOTH = "Bluetooth"
 SOURCE_TV = "HDMI ARC"
+SOURCE_LOCALMUSIC = "LocalMusic"
 
 # play urls of the inputs of a player: a capture from its own audio hardware, where
 # Bluetooth and services such as Spotify are captured as "Capture:bluez:" or "Capture:spotify:"
@@ -113,6 +114,14 @@ PLAYER_SOURCE_MAP = {
         can_play_pause=True,
         can_next_previous=False,
         can_seek=False,
+    ),
+    SOURCE_LOCALMUSIC: PlayerSource(
+        id=SOURCE_LOCALMUSIC,
+        name="Library",
+        passive=True,
+        can_play_pause=True,
+        can_next_previous=True,
+        can_seek=True,
     ),
 }
 

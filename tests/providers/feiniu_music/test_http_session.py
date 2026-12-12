@@ -637,24 +637,27 @@ async def test_rate_limit_gates_all_request_paths(http_environment: Any, limited
 
 @pytest.mark.parametrize("header", [None, "invalid", "date", "999999"])
 async def test_retry_after_and_instance_isolation(
-    http_environment: Any, header: str | None
+    http_environment: Any, monkeypatch: pytest.MonkeyPatch, header: str | None
 ) -> None:
     """Date/fallback/cap feed the same gate and backoff; another account stays usable."""
     env = http_environment
     first, second = env.make_provider("limited"), env.make_provider("sibling")
     await asyncio.gather(first.handle_async_init(), second.handle_async_init())
     if header == "date":
-        header = format_datetime(datetime.now(UTC) + timedelta(seconds=120), usegmt=True)
+        now = datetime(2026, 1, 1, tzinfo=UTC)
+        monkeypatch.setattr(throttle_retry, "utc", lambda: now)
+        header = format_datetime(now + timedelta(seconds=120), usegmt=True)
     env.rate_limits["/music/api/v1/user/me"] = {"Retry-After": header} if header else {}
+    requested_at = time.monotonic()
     with pytest.raises(RateLimitError) as raised:
         await first._client.current_user()
     delay = raised.value.backoff_time
     if header and header.endswith("GMT"):
-        assert 118 <= delay <= 120
+        assert delay == 120
     else:
         assert delay == (MAX_RETRY_AFTER if header == "999999" else 60)
-    remaining = first._client._throttler._cooldown_until - time.monotonic()
-    assert delay - 1 <= remaining <= delay
+    cooldown_until = first._client._throttler._cooldown_until
+    assert requested_at + delay <= cooldown_until <= time.monotonic() + delay
     async with asyncio.timeout(2):
         await second._client.current_user()
         async with env.shared.get(env.url + "/global") as response:

@@ -26,7 +26,7 @@ from music_assistant.helpers.audio import (
     store_measured_duration,
 )
 from music_assistant.helpers.ffmpeg import DEFAULT_MP3_BIT_RATE
-from tests.common import MockProvider, attach_mock, mock_player_mass
+from tests.common import MockProvider, attach_mock, mock_player_mass, virtual_loop_clock
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -161,15 +161,15 @@ async def test_realtime_pcm_pacer_grants_bounded_initial_burst() -> None:
             yield b"\x00" * 1600  # 0.1s of audio per chunk, produced instantly
 
     loop = asyncio.get_running_loop()
-    start = loop.time()
-    async for _ in realtime_pcm_pacer(_instant_producer(), pcm_format):
-        pass
-    elapsed = loop.time() - start
+    with virtual_loop_clock():
+        start = loop.time()
+        async for _ in realtime_pcm_pacer(_instant_producer(), pcm_format, initial_burst_s=0.5):
+            pass
+        elapsed = loop.time() - start
 
-    # 1.0s of audio with a 0.5s burst allowance should take ~0.5s: clearly less
-    # than realtime (burst granted) but still paced (not instant). Bounds are
-    # deliberately wide to stay robust on loaded CI runners.
-    assert 0.3 < elapsed < 0.9
+    # 1.0s of audio with a 0.5s burst allowance takes 0.5s: less than realtime
+    # (burst granted) but still paced (not instant)
+    assert elapsed == pytest.approx(0.5)
 
 
 @pytest.mark.parametrize("content_type", [ContentType.PCM_S16LE, ContentType.MP3])
@@ -188,7 +188,7 @@ async def test_realtime_pcm_pacer_closes_its_source_when_it_is_closed(
             closed.append(True)
 
     pcm_format = AudioFormat(content_type=content_type, sample_rate=8000, bit_depth=16, channels=1)
-    pacer = realtime_pcm_pacer(_source(), pcm_format)
+    pacer = realtime_pcm_pacer(_source(), pcm_format, initial_burst_s=0.5)
 
     assert await anext(pacer)
     await pacer.aclose()
@@ -254,18 +254,19 @@ async def test_a_source_slower_than_real_time_is_kept_ahead_with_silence() -> No
             yield _audio(0.05)
 
     loop = asyncio.get_running_loop()
-    started = loop.time()
     handed_over = 0
     leads: list[float] = []
     silence_s = 0.0
-    async for chunk in audio_source_head_start(_source(), _HEAD_START_FORMAT, 0.2):
-        handed_over += len(chunk)
-        leads.append(handed_over / _BYTES_PER_SECOND - (loop.time() - started))
-        if not any(chunk):
-            silence_s += len(chunk) / _BYTES_PER_SECOND
+    with virtual_loop_clock():
+        started = loop.time()
+        async for chunk in audio_source_head_start(_source(), _HEAD_START_FORMAT, 0.2):
+            handed_over += len(chunk)
+            leads.append(handed_over / _BYTES_PER_SECOND - (loop.time() - started))
+            if not any(chunk):
+                silence_s += len(chunk) / _BYTES_PER_SECOND
 
-    # loose bounds for a loaded test runner: the lead never runs out, silence made up for it
-    assert min(leads) > 0.05
+    # the lead never falls under half the head start
+    assert min(leads) >= 0.2 / 2
     assert silence_s >= 0.2 + 0.2
 
 

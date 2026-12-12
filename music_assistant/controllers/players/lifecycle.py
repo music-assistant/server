@@ -866,6 +866,7 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         self._clear_sleep_timer(player)
         self._drop_power_state(player)
         self.mass.cancel_timer(f"player_update_state_{player_id}")
+        self.mass.cancel_timer(f"player_grouping_update_{player_id}")
         # once the player is gone its id can be a legacy id of another player, whose queue
         # this update must not reach
         self.mass.cancel_timer(f"queue_on_player_update_{player_id}")
@@ -1066,7 +1067,7 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         :param player: The player that is removed.
         """
         try:
-            if self._resolve_playback_owner(player) is player:
+            if self.get_playback_owner(player) is player:
                 if player.available_for_playback and player.playback_state != PlaybackState.IDLE:
                     await self._handle_cmd_stop(player.player_id)
                 return

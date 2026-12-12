@@ -15,6 +15,9 @@ beta (for a pull request into ``stable``: the channel of its next release), and 
 the catalog expects to move must be in the moved list. Only then does it use the network, and a
 lookup that fails fails the check.
 
+``ready_providers`` returns the providers the community catalog is ready to take over from ``dev``;
+``scripts/moved_providers_issue.py`` keeps an issue that lists them.
+
 Usage:
     uv run -m scripts.check_moved_providers
     <changed files> | uv run -m scripts.check_moved_providers --base-branch dev --base-sha <sha>
@@ -31,6 +34,7 @@ import sys
 import urllib.error
 import urllib.request
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +63,17 @@ class LookupFailedError(Exception):
 
 class NotFoundError(LookupFailedError):
     """The community catalog has no such file."""
+
+
+@dataclass(frozen=True)
+class ReadyProvider:
+    """A provider the community catalog is ready to take over from the server."""
+
+    domain: str
+    # the repository the community catalog builds it from, as owner/name
+    repository: str
+    # the version that passed, by channel
+    versions: dict[str, str]
 
 
 def parse_moved(source: str) -> frozenset[str]:
@@ -176,6 +191,49 @@ def channels_for(base_branch: str) -> list[str]:
     return [release] if base_branch == "stable" else ["nightly", "beta", release]
 
 
+def ready_providers(root: Path = REPO_ROOT) -> list[ReadyProvider]:
+    """
+    Return the providers that can move out of ``dev`` now.
+
+    A provider can move when the registry lists it as moving, the server still ships it and the
+    community catalog offers it with a version that passed on every channel a move into ``dev``
+    reaches.
+
+    :param root: The root of the server repository.
+    :raises LookupFailedError: The community catalog or the server repository did not answer.
+    """
+    moving = json.loads(_fetch(RESERVED_URL)).get("moving", [])
+    shipped = sorted(
+        domain
+        for domain in moving
+        if (root / PROVIDERS_FOLDER / domain / "manifest.json").is_file()
+    )
+    if not shipped:
+        return []
+    indexes = {channel: _index_providers(channel) or {} for channel in channels_for("dev")}
+    ready: list[ReadyProvider] = []
+    for domain in shipped:
+        offers = {
+            channel: entry
+            for channel, providers in indexes.items()
+            if (entry := _offered(providers, domain))
+        }
+        if len(offers) == len(indexes):
+            repository = next(iter(offers.values()))["repository"]
+            versions = {channel: entry["latest"] for channel, entry in offers.items()}
+            ready.append(ReadyProvider(domain, repository, versions))
+    return ready
+
+
+def channel_name(channel: str) -> str:
+    """
+    Return a channel as a contributor reads it: nightly, beta or stable <major>.<minor>.
+
+    :param channel: The channel of the community catalog.
+    """
+    return f"stable {channel}" if channel[:1].isdigit() else channel
+
+
 def main(argv: list[str] | None = None) -> int:
     """
     Run the check and return the exit code.
@@ -209,30 +267,43 @@ def _index_problems(channel: str, domains: Iterable[str]) -> list[str]:
     :param domains: The domains that move.
     :raises LookupFailedError: The index exists but could not be fetched.
     """
-    try:
-        index: dict[str, Any] = json.loads(_fetch(INDEX_URL.format(channel=channel)))
-    except NotFoundError:
-        return [f"the community catalog has no index for the {_channel_name(channel)} channel yet"]
-    providers = index.get("providers", {})
+    providers = _index_providers(channel)
+    if providers is None:
+        return [f"the community catalog has no index for the {channel_name(channel)} channel yet"]
     return [
-        f"{domain}: the community catalog index of the {_channel_name(channel)} channel "
+        f"{domain}: the community catalog index of the {channel_name(channel)} channel "
         "offers no version that passed"
         for domain in domains
-        if not (
-            (entry := providers.get(domain))
-            and entry.get("status") == "listed"
-            and entry.get("latest") is not None
-        )
+        if not _offered(providers, domain)
     ]
 
 
-def _channel_name(channel: str) -> str:
+def _index_providers(channel: str) -> dict[str, Any] | None:
     """
-    Return a channel as a contributor reads it: nightly, beta or stable <major>.<minor>.
+    Return the providers in the index of a channel, or None when the channel has no index yet.
 
     :param channel: The channel of the community catalog.
+    :raises LookupFailedError: The index exists but could not be fetched.
     """
-    return f"stable {channel}" if channel[:1].isdigit() else channel
+    try:
+        index: dict[str, Any] = json.loads(_fetch(INDEX_URL.format(channel=channel)))
+    except NotFoundError:
+        return None
+    providers: dict[str, Any] = index.get("providers", {})
+    return providers
+
+
+def _offered(providers: dict[str, Any], domain: str) -> dict[str, Any] | None:
+    """
+    Return the index entry of a provider when the index offers a version of it that passed.
+
+    :param providers: The providers in the index of a channel.
+    :param domain: The domain of the provider.
+    """
+    entry: dict[str, Any] | None = providers.get(domain)
+    if entry and entry.get("status") == "listed" and entry.get("latest") is not None:
+        return entry
+    return None
 
 
 def _server_tags() -> list[str]:

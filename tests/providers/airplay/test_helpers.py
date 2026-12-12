@@ -50,19 +50,24 @@ ALAC_48000_24 = 1 << 21
 def test_cli_clock_time_ignores_wall_clock_steps() -> None:
     """A wall clock step does not move the cliairplay timeline."""
     clock = TimelineClock()
-    before = cli_clock_time(clock)
-    with (
-        patch("time.time", return_value=time.time() + 3600),
-        patch("time.time_ns", return_value=time.time_ns() + 3600 * 10**9),
-    ):
-        during = cli_clock_time(clock)
+    with patch("music_assistant.helpers.timeline_clock.raw_clock_ns", return_value=4 * 10**14):
+        before = cli_clock_time(clock)
+        with (
+            patch("time.time", return_value=time.time() + 3600),
+            patch("time.time_ns", return_value=time.time_ns() + 3600 * 10**9),
+        ):
+            during = cli_clock_time(clock)
 
-    assert 0 <= during - before < 1
+    assert during == before
 
 
 def test_cli_clock_time_starts_at_unix_time() -> None:
     """The cliairplay timeline reads as unix time when the clock is created."""
-    assert abs(cli_clock_time(TimelineClock()) - time.time()) < 0.1
+    with (
+        patch("music_assistant.helpers.timeline_clock.raw_clock_ns", return_value=4 * 10**14),
+        patch("time.time_ns", return_value=1_700_000_000 * 10**9),
+    ):
+        assert cli_clock_time(TimelineClock()) == 1_700_000_000
 
 
 @pytest.mark.parametrize("rate_ppb", [0, 857_000, -857_000, 2_000_000])
@@ -535,21 +540,46 @@ _ALL_COMMANDS = [
     AirPlayRemoteCommand.NEXT,
     AirPlayRemoteCommand.PREVIOUS,
     AirPlayRemoteCommand.SEEK,
+    AirPlayRemoteCommand.SHUFFLE,
+    AirPlayRemoteCommand.REPEAT,
 ]
+
+
+def _queue(items: int = 3, *, is_dynamic: bool = False) -> PlayerQueue:
+    """Return a queue that plays, holding the given number of items."""
+    return PlayerQueue(
+        queue_id="queue",
+        active=True,
+        display_name="Queue",
+        available=True,
+        items=items,
+        is_dynamic=is_dynamic,
+    )
 
 
 @pytest.mark.parametrize(
     ("playing", "media", "commands"),
     [
-        (MagicMock(spec=PlayerQueue), _TRACK, _ALL_COMMANDS),
-        (None, None, _ALL_COMMANDS),
+        (_queue(), _TRACK, _ALL_COMMANDS),
+        (None, None, _ALL_COMMANDS[:5]),
         (
-            MagicMock(spec=PlayerQueue),
+            _queue(),
             PlayerMedia(uri="library://track/2", media_type=MediaType.TRACK),
-            _ALL_COMMANDS[:-1],
+            [command for command in _ALL_COMMANDS if command != AirPlayRemoteCommand.SEEK],
         ),
         (
-            MagicMock(spec=PlayerQueue),
+            _queue(items=1),
+            _TRACK,
+            [
+                AirPlayRemoteCommand.PLAY,
+                AirPlayRemoteCommand.PAUSE,
+                AirPlayRemoteCommand.SEEK,
+                AirPlayRemoteCommand.SHUFFLE,
+                AirPlayRemoteCommand.REPEAT,
+            ],
+        ),
+        (
+            _queue(),
             _RADIO,
             [
                 AirPlayRemoteCommand.PLAY,
@@ -558,14 +588,45 @@ _ALL_COMMANDS = [
                 AirPlayRemoteCommand.PREVIOUS,
             ],
         ),
+        (_queue(items=1), _RADIO, [AirPlayRemoteCommand.PLAY, AirPlayRemoteCommand.STOP]),
+        (
+            _queue(),
+            PlayerMedia(uri="spotify_connect://source", media_type=MediaType.AUDIO_SOURCE),
+            _ALL_COMMANDS[:4],
+        ),
+        (_queue(is_dynamic=True), _TRACK, _ALL_COMMANDS[:5]),
     ],
-    ids=["queue", "nothing_known", "track_of_unknown_length", "radio_in_a_queue"],
+    ids=[
+        "queue",
+        "nothing_known",
+        "track_of_unknown_length",
+        "single_track",
+        "radio_stations",
+        "single_radio_station",
+        "audio_source",
+        "dynamic_queue",
+    ],
 )
-def test_a_queue_offers_every_command(
+def test_a_queue_offers_what_it_can_do(
     playing: PlayerQueue | None, media: PlayerMedia | None, commands: list[AirPlayRemoteCommand]
 ) -> None:
-    """A queue can do everything, seek only within a known length, and radio stops."""
+    """
+    A queue offers next and previous with more than one item, and seek within a known length.
+
+    Shuffle and repeat are left out for a stream without an end and for a queue that orders
+    itself, and radio stops.
+    """
     assert supported_remote_commands(playing, media) == commands
+
+
+def test_a_receiver_that_keeps_its_first_list_gets_next_and_previous() -> None:
+    """A receiver that keeps the first list of its session gets them also for a single item."""
+    assert supported_remote_commands(_queue(items=1), _RADIO, keeps_first_list=True) == [
+        AirPlayRemoteCommand.PLAY,
+        AirPlayRemoteCommand.STOP,
+        AirPlayRemoteCommand.NEXT,
+        AirPlayRemoteCommand.PREVIOUS,
+    ]
 
 
 @pytest.mark.parametrize(
@@ -583,7 +644,13 @@ def test_a_queue_offers_every_command(
         ),
         (
             PlayerSource(
-                id="app", name="App", can_play_pause=True, can_seek=True, can_next_previous=True
+                id="app",
+                name="App",
+                can_play_pause=True,
+                can_seek=True,
+                can_next_previous=True,
+                can_shuffle=True,
+                can_repeat=True,
             ),
             _TRACK,
             _ALL_COMMANDS,

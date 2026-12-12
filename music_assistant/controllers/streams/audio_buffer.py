@@ -183,7 +183,6 @@ class AudioBuffer:
             RADIO_BUFFER_SIZE if mode == BufferMode.ROLLING else BUFFER_SIZE_MAP[buffer_size]
         )
         self.mode = mode
-        self._ready_threshold = ready_threshold
         self._ready_at_chunk = ready_threshold  # updated by get_buffer to account for seek
         self._chunks: deque[bytes] = deque()
         self._discarded_chunks = 0
@@ -234,16 +233,6 @@ class AudioBuffer:
         return self._producer_error is not None
 
     @property
-    def chunk_size_bytes(self) -> int:
-        """Return the size in bytes of one second of PCM audio."""
-        return self.pcm_format.pcm_sample_size
-
-    @property
-    def size_seconds(self) -> int:
-        """Return current size of the buffer in seconds."""
-        return len(self._chunks)
-
-    @property
     def seconds_available(self) -> int:
         """Return number of seconds of audio currently available."""
         return len(self._chunks)
@@ -272,12 +261,6 @@ class AudioBuffer:
     def first_buffered_chunk(self) -> int:
         """Return the chunk number of the oldest chunk still retained in the buffer."""
         return self._discarded_chunks
-
-    @property
-    def seconds_ahead(self) -> int:
-        """Return the seconds of audio the buffer holds beyond the furthest a reader asked for."""
-        total_chunks = self._discarded_chunks + len(self._chunks)
-        return total_chunks - max(self._read_position, self._discarded_chunks)
 
     @property
     def source_name(self) -> str:
@@ -624,8 +607,8 @@ class AudioBuffer:
             made and before its source is probed. Not asked when an existing buffer is reused.
         :raises AudioNotWanted: If the audio is no longer wanted before a buffer is made, or
             the buffer gave its audio up while this call waited for it.
-        :raises AudioError: If the buffer does not become ready, wrapping the typed
-            producer error (e.g. ProviderStreamLimitError) when there is one.
+        :raises AudioError: If the buffer does not become ready: the producer's own AudioError
+            (such as ProviderStreamLimitError) as it is, any other failure wrapped in one.
         :raises ProviderStreamLimitError: If a source in an unknown format can not get a
             source-stream slot to detect that format within the timeout.
         """

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call
 
 import pytest
-from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.errors import InvalidCommand, InvalidDataError
 
 from music_assistant.providers.fastmcp_server.commands.queue import remove_items_safe
 
@@ -56,15 +56,24 @@ async def test_remove_items_safe_keeps_partial_batch_ack(mock_mass: MagicMock) -
     assert result.not_found == ["missing"]
 
 
-async def test_remove_items_safe_detects_silently_ignored_delete(mock_mass: MagicMock) -> None:
-    """A row still present after delete is reported as buffered, not removed."""
-    _wire_queue(mock_mass, ["racy"])
-    mock_mass.player_queues.delete_item.side_effect = None
+async def test_remove_items_safe_reports_a_refused_delete_as_buffered_and_goes_on(
+    mock_mass: MagicMock,
+) -> None:
+    """A delete the queue refuses is reported as buffered and the rest of the batch is removed."""
+    _wire_queue(mock_mass, ["racy", "after"])
+    remove = mock_mass.player_queues.delete_item.side_effect
 
-    result = await remove_items_safe(mock_mass, "q1", ["racy"])
+    def _delete(queue_id: str, item_id: str) -> None:
+        if item_id == "racy":
+            raise InvalidCommand("already lined up")
+        remove(queue_id, item_id)
 
-    assert result.removed == []
+    mock_mass.player_queues.delete_item.side_effect = _delete
+
+    result = await remove_items_safe(mock_mass, "q1", ["racy", "after"])
+
     assert result.skipped_buffered == ["racy"]
+    assert result.removed == ["after"]
 
 
 async def test_remove_items_safe_requires_ids(mock_mass: MagicMock) -> None:

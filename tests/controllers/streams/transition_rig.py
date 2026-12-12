@@ -8,6 +8,7 @@ controls, for the flow stream and for the stream of a single item.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -26,9 +27,10 @@ from music_assistant_models.streamdetails import TailOverlap
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.smart_fades.fades import VoiceOverFade
+from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Awaitable, Callable
 
     import pytest
 
@@ -88,11 +90,10 @@ def flow_queue_item(item_id: str, name: str, duration: int = 300) -> SimpleNames
         uri=f"test://{item_id}",
         seek_position=0,
         seconds_streamed=0,
-        duration=300,
+        duration=duration,
         is_realtime=False,
         volume_normalization_mode=None,
     )
-    streamdetails.duration = duration
     return SimpleNamespace(
         queue_id="queue-1",
         queue_item_id=item_id,
@@ -105,6 +106,62 @@ def flow_queue_item(item_id: str, name: str, duration: int = 300) -> SimpleNames
         duration=duration,
         extra_attributes={},
     )
+
+
+@dataclass
+class LosslessMixer:
+    """The stand-in for the smart fades mixer that `install_lossless_mixer` puts in place."""
+
+    build: AsyncMock
+    # one entry for every mix that was started
+    mixes: list[None]
+
+
+def install_lossless_mixer(
+    monkeypatch: pytest.MonkeyPatch,
+    audio: StreamsAudio,
+    timing: CrossfadeTimingInfo | None = None,
+    while_building: Callable[[], Awaitable[None]] | None = None,
+) -> LosslessMixer:
+    """
+    Replace the smart fades mixer with a stand-in whose mix loses no audio.
+
+    Its mix plays the outgoing part and then the incoming one, so every byte of both items
+    stays countable.
+
+    :param monkeypatch: The test's monkeypatch.
+    :param audio: The audio whose mixer is replaced.
+    :param timing: The timing of every fade it builds; by default an overlap of the standard
+        crossfade duration, with nothing before or after it.
+    :param while_building: Runs while a stream builds its fade.
+    """
+    timing = timing or CrossfadeTimingInfo(crossfade_duration=STANDARD_CROSSFADE_DURATION)
+    mixes: list[None] = []
+
+    async def _build(**_kwargs: object) -> SimpleNamespace:
+        if while_building is not None:
+            await while_building()
+        return SimpleNamespace(timing_info=timing)
+
+    async def _concat_mix(
+        _smart_fade: object,
+        *,
+        fade_in_part: bytes | AsyncGenerator[bytes],
+        fade_out_part: bytes,
+        **_kwargs: object,
+    ) -> AsyncGenerator[bytes]:
+        mixes.append(None)
+        yield fade_out_part
+        if isinstance(fade_in_part, bytes):
+            yield fade_in_part
+        else:
+            async for fade_in_chunk in fade_in_part:
+                yield fade_in_chunk
+
+    build = AsyncMock(side_effect=_build)
+    monkeypatch.setattr(audio.smart_fades_mixer, "build", build)
+    monkeypatch.setattr(audio.smart_fades_mixer, "mix", _concat_mix)
+    return LosslessMixer(build=build, mixes=mixes)
 
 
 def two_track_flow_audio(
@@ -144,37 +201,11 @@ def two_track_flow_audio(
     audio = StreamsAudio(cast("Any", mass))
     audio.setup()
     audio.crossfade_allowed = MagicMock(return_value=crossfade_allowed)  # type: ignore[method-assign]
-    monkeypatch.setattr(
-        audio.smart_fades_mixer,
-        "build",
-        AsyncMock(
-            return_value=build_result
-            or SimpleNamespace(
-                timing_info=SimpleNamespace(
-                    fadein_trimmed_duration=0.0,
-                    crossfade_duration=float(STANDARD_CROSSFADE_DURATION),
-                    pre_crossfade_duration=0.0,
-                )
-            )
-        ),
-    )
-
-    async def _concat_mix(
-        _smart_fade: object,
-        *,
-        fade_in_part: bytes | AsyncGenerator[bytes],
-        fade_out_part: bytes,
-        **_kwargs: object,
-    ) -> AsyncGenerator[bytes]:
-        # a lossless stand-in for the mixer, so the emitted total stays checkable
-        yield fade_out_part
-        if isinstance(fade_in_part, bytes):
-            yield fade_in_part
-        else:
-            async for fade_in_chunk in fade_in_part:
-                yield fade_in_chunk
-
-    monkeypatch.setattr(audio.smart_fades_mixer, "mix", _concat_mix)
+    # a lossless mixer, so the emitted total stays checkable
+    mixer = install_lossless_mixer(monkeypatch, audio)
+    if build_result is not None:
+        mixer.build.side_effect = None
+        mixer.build.return_value = build_result
     return audio, queue, mass
 
 
@@ -221,29 +252,6 @@ def reported_crossfade_modes(mass: MagicMock) -> list[tuple[str, CrossfadeMode]]
     ]
 
 
-def install_counting_mix(monkeypatch: pytest.MonkeyPatch, audio: StreamsAudio) -> list[None]:
-    """Replace the mixer with the lossless concat stand-in, recording each invocation."""
-    calls: list[None] = []
-
-    async def _counting_mix(
-        _smart_fade: object,
-        *,
-        fade_in_part: bytes | AsyncGenerator[bytes],
-        fade_out_part: bytes,
-        **_kwargs: object,
-    ) -> AsyncGenerator[bytes]:
-        calls.append(None)
-        yield fade_out_part
-        if isinstance(fade_in_part, bytes):
-            yield fade_in_part
-        else:
-            async for fade_in_chunk in fade_in_part:
-                yield fade_in_chunk
-
-    monkeypatch.setattr(audio.smart_fades_mixer, "mix", _counting_mix)
-    return calls
-
-
 def voice_over_clip(next_queue_item_id: str = "item-2") -> SimpleNamespace:
     """Build a DJ clip that declares a voice over into the given queue item."""
     clip = flow_queue_item("item-1", "Clip", duration=CLIP_SECONDS)
@@ -281,11 +289,7 @@ def voice_over_flow_audio(
             fade.build(len(kwargs["fade_out_data"]), kwargs["fade_in_bytes_len"], TEST_PCM_FORMAT)
             return fade
         return SimpleNamespace(
-            timing_info=SimpleNamespace(
-                fadein_trimmed_duration=0.0,
-                crossfade_duration=float(STANDARD_CROSSFADE_DURATION),
-                pre_crossfade_duration=0.0,
-            )
+            timing_info=CrossfadeTimingInfo(crossfade_duration=STANDARD_CROSSFADE_DURATION)
         )
 
     build = cast("Any", audio.smart_fades_mixer.build)

@@ -397,6 +397,10 @@ _DATE_PREFIX_RE = re.compile(
 )
 
 
+# a trailing year marker: " (1994)", " [1994]" or " - 1994"
+_YEAR_SUFFIX_RE = re.compile(r"(?:\s*[(\[]\d{4}[)\]]|\s+-\s+\d{4})$")
+
+
 def _strip_date_prefix(name: str) -> str:
     """Strip one recognized leading release-date/year marker from a folder name, if present."""
     return _DATE_PREFIX_RE.sub("", name, count=1)
@@ -497,6 +501,24 @@ def get_album_dir(
                 return parentdir
             parentdir = os.path.dirname(parentdir)
     return None
+
+
+def album_from_folder_name(dirname: str) -> tuple[str, str | None]:
+    """
+    Return the album name and the artist name, if any, a folder name gives.
+
+    Reads the folder names `get_album_dir` matches to an album: a year in front or behind
+    ("1978 - Jazz", "Jazz (1978)") is left out, and "Artist - Album" gives the artist as well.
+
+    :param dirname: The name of the folder.
+    """
+    name = _YEAR_SUFFIX_RE.sub("", _strip_date_prefix(dirname.strip()))
+    artist: str | None = None
+    if " - " in name:
+        artist, name = (part.strip() for part in name.split(" - ", 1))
+    album = _YEAR_SUFFIX_RE.sub("", _strip_date_prefix(name)).strip()
+    # a folder named after a year alone keeps its whole name
+    return (album, artist or None) if album else (dirname.strip(), None)
 
 
 def get_relative_path(base_path: str, path: str) -> str:

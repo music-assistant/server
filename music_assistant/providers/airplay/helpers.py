@@ -13,7 +13,7 @@ from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import ClientError, ClientTimeout
-from music_assistant_models.enums import ContentType, MediaType
+from music_assistant_models.enums import ContentType, MediaType, RepeatMode
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerSource
 
@@ -577,19 +577,37 @@ def get_final_output_format(audio_format: AudioFormat) -> AudioFormat:
     )
 
 
+@dataclass(frozen=True)
+class RemoteControls:
+    """The controls a receiver offers for what plays."""
+
+    commands: list[AirPlayRemoteCommand]
+    # the state its shuffle and repeat buttons show
+    shuffle_enabled: bool = False
+    repeat_mode: RepeatMode = RepeatMode.OFF
+
+
 def supported_remote_commands(
-    playing: PlayerQueue | PlayerSource | None, media: PlayerMedia | None
+    playing: PlayerQueue | PlayerSource | None,
+    media: PlayerMedia | None,
+    *,
+    keeps_first_list: bool = False,
 ) -> list[AirPlayRemoteCommand]:
     """
-    Return the transport commands a receiver can offer for what plays.
+    Return the commands a receiver can offer for what plays.
 
-    A queue offers them all, seek only within an item with a known length, and a source what
-    it supports. Where what plays cannot be paused, stop takes the place of pause: a receiver
-    shows one of the two.
+    A queue offers next and previous when it holds more than one item, or always to a receiver
+    that keeps its first list; seek only within an item with a known length; and shuffle and
+    repeat unless it plays radio or an audio source or orders itself (a dynamic queue). A
+    source offers what it supports. Where what plays cannot be paused, stop takes the place of
+    pause: a receiver shows one of the two.
 
     :param playing: The queue that plays, else the source that plays; None when that is not
-        known, which offers what a queue does.
+        known, which offers what a queue does, without shuffle and repeat.
     :param media: The media that plays.
+    :param keeps_first_list: Whether the receiver shows the commands of the first list it gets
+        for its whole session, also for what plays later in it (an Apple TV's own Now Playing
+        panel).
     """
     # radio has nothing to resume where it was paused
     radio = media is not None and media.media_type == MediaType.RADIO
@@ -597,11 +615,18 @@ def supported_remote_commands(
         commands = [
             AirPlayRemoteCommand.PLAY,
             AirPlayRemoteCommand.STOP if radio else AirPlayRemoteCommand.PAUSE,
-            AirPlayRemoteCommand.NEXT,
-            AirPlayRemoteCommand.PREVIOUS,
         ]
+        if playing is None or playing.items > 1 or keeps_first_list:
+            commands += [AirPlayRemoteCommand.NEXT, AirPlayRemoteCommand.PREVIOUS]
         if media is None or media.duration:
             commands.append(AirPlayRemoteCommand.SEEK)
+        # a stream without an end, or a queue that orders itself, has no order to change
+        endless = media is not None and media.media_type in (
+            MediaType.RADIO,
+            MediaType.AUDIO_SOURCE,
+        )
+        if playing is not None and not playing.is_dynamic and not endless:
+            commands += [AirPlayRemoteCommand.SHUFFLE, AirPlayRemoteCommand.REPEAT]
         return commands
     can_pause = playing.can_play_pause and not radio
     supported = {
@@ -612,6 +637,8 @@ def supported_remote_commands(
         AirPlayRemoteCommand.NEXT: playing.can_next_previous,
         AirPlayRemoteCommand.PREVIOUS: playing.can_next_previous,
         AirPlayRemoteCommand.SEEK: playing.can_seek,
+        AirPlayRemoteCommand.SHUFFLE: playing.can_shuffle,
+        AirPlayRemoteCommand.REPEAT: playing.can_repeat,
     }
     return [command for command, is_supported in supported.items() if is_supported]
 
