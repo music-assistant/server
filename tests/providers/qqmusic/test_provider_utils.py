@@ -19,6 +19,7 @@ from music_assistant_models.errors import (
     UnplayableMediaError,
 )
 from music_assistant_models.media_items import Album
+from qqmusic_api import RatelimitedError
 from qqmusic_api.models.lyric import GetLyricResponse
 from qqmusic_api.models.request import Credential
 from qqmusic_api.models.singer import (
@@ -35,6 +36,7 @@ from qqmusic_api.models.songlist import CreateDeleteSonglistResp
 from qqmusic_api.modules.song import SongFileType
 
 from music_assistant.controllers.cache import BYPASS_CACHE
+from music_assistant.helpers.throttle_retry import ThrottlerManager
 from music_assistant.providers.qqmusic import (
     _CDN_DISPATCH_CACHE_KEY,
     SUPPORTED_FEATURES,
@@ -46,8 +48,6 @@ from music_assistant.providers.qqmusic.constants import (
     CONF_QUALITY,
     QUALITY_HI_RES,
 )
-from qqmusic_api import RatelimitedError
-from music_assistant.helpers.throttle_retry import ThrottlerManager
 
 
 def test_parse_playlist_id_composite() -> None:
@@ -204,6 +204,36 @@ async def test_search_uses_general_search_results() -> None:
 
     assert [track.name for track in result.tracks] == ["稻香"]
     provider._qq_search.general_search.assert_awaited_once_with("周杰伦", num=1)
+
+
+@pytest.mark.asyncio
+async def test_remove_playlist_tracks_reads_target_page_and_reuses_song_info() -> None:
+    """Removing a later playlist position reads its page and uses the returned song fields."""
+    provider = QQMusicProvider.__new__(QQMusicProvider)
+    page_one = SimpleNamespace(
+        songs=[SimpleNamespace(id=index, type=1) for index in range(1, 201)],
+        hasmore=1,
+    )
+    page_two = SimpleNamespace(songs=[SimpleNamespace(id=999, type=2)], hasmore=0)
+    provider._qq_songlist = SimpleNamespace(
+        get_detail=AsyncMock(side_effect=[page_one, page_two]),
+        del_songs=AsyncMock(return_value=True),
+    )
+
+    async def _run_with_session(coro):
+        return await coro
+
+    provider._run_with_session = _run_with_session
+
+    await provider.remove_playlist_tracks("123:4", (201,))
+
+    assert provider._qq_songlist.get_detail.await_count == 2
+    assert provider._qq_songlist.get_detail.await_args_list[1].kwargs["page"] == 2
+    provider._qq_songlist.del_songs.assert_awaited_once_with(
+        dirid=4,
+        song_info=[(999, 2)],
+        tid=123,
+    )
 
 
 def test_get_candidate_file_types_hires_with_fallback_chain() -> None:

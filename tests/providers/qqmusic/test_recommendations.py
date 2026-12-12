@@ -58,7 +58,6 @@ def _make_provider() -> QQMusicProvider:
     provider.config = SimpleNamespace(instance_id="qqmusic_instance")
     provider.logger = Mock()
     provider._credential = Mock()
-    provider._recommend_payload_cache = {}
     provider._qq_recommend = SimpleNamespace(
         get_guess_recommend=AsyncMock(return_value=GUESS_RESPONSE),
         get_radar_recommend=AsyncMock(return_value=RADAR_RESPONSE),
@@ -71,6 +70,13 @@ def _make_provider() -> QQMusicProvider:
 
     provider._run_with_session = _run_with_session
     return provider
+
+
+async def _recommendation_items(provider: QQMusicProvider, item_id: str):
+    """Run the recommendation implementation without the real cache controller."""
+    return await QQMusicProvider.get_recommendation_items.__wrapped__(  # type: ignore[attr-defined]
+        provider, item_id
+    )
 
 
 def _assert_no_backend_calls(provider: QQMusicProvider) -> None:
@@ -113,7 +119,7 @@ async def test_get_recommendation_items_guess_recommend() -> None:
     """guess_recommend triggers only the guess fetch and returns its tracks."""
     provider = _make_provider()
 
-    items = await provider.get_recommendation_items("guess_recommend")
+    items = await _recommendation_items(provider, "guess_recommend")
 
     provider._qq_recommend.get_guess_recommend.assert_awaited_once()
     provider._qq_recommend.get_radar_recommend.assert_not_awaited()
@@ -128,7 +134,7 @@ async def test_get_recommendation_items_guess_falls_back_to_radar() -> None:
     provider = _make_provider()
     provider._qq_recommend.get_guess_recommend.return_value = SimpleNamespace(songs=[])
 
-    items = await provider.get_recommendation_items("guess_recommend")
+    items = await _recommendation_items(provider, "guess_recommend")
 
     provider._qq_recommend.get_guess_recommend.assert_awaited_once()
     provider._qq_recommend.get_radar_recommend.assert_awaited_once()
@@ -142,7 +148,7 @@ async def test_get_recommendation_items_new_songs() -> None:
     """new_songs triggers only the newsong fetch and returns its tracks."""
     provider = _make_provider()
 
-    items = await provider.get_recommendation_items("new_songs")
+    items = await _recommendation_items(provider, "new_songs")
 
     provider._qq_recommend.get_recommend_newsong.assert_awaited_once()
     provider._qq_recommend.get_guess_recommend.assert_not_awaited()
@@ -156,7 +162,7 @@ async def test_get_recommendation_items_recommended_playlists() -> None:
     """recommended_playlists triggers only the songlist fetch and returns its playlists."""
     provider = _make_provider()
 
-    items = await provider.get_recommendation_items("recommended_playlists")
+    items = await _recommendation_items(provider, "recommended_playlists")
 
     provider._qq_recommend.get_recommend_songlist.assert_awaited_once()
     provider._qq_recommend.get_guess_recommend.assert_not_awaited()
@@ -171,20 +177,13 @@ async def test_get_recommendation_items_unknown_id_returns_empty() -> None:
     """An unknown row item_id returns an empty UniqueList without backend calls."""
     provider = _make_provider()
 
-    items = await provider.get_recommendation_items("bogus_row")
+    items = await _recommendation_items(provider, "bogus_row")
 
     _assert_no_backend_calls(provider)
     assert isinstance(items, UniqueList)
     assert len(items) == 0
 
 
-@pytest.mark.asyncio
-async def test_get_recommendation_items_uses_payload_cache() -> None:
-    """A repeated items call within the TTL is served from the payload cache."""
-    provider = _make_provider()
-
-    first = await provider.get_recommendation_items("new_songs")
-    second = await provider.get_recommendation_items("new_songs")
-
-    provider._qq_recommend.get_recommend_newsong.assert_awaited_once()
-    assert [item.item_id for item in first] == [item.item_id for item in second] == ["t3"]
+def test_recommendation_items_use_server_cache() -> None:
+    """Recommendation items use the server cache decorator instead of a local cache."""
+    assert QQMusicProvider.get_recommendation_items._use_cache_category == 0
