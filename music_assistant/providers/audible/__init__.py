@@ -13,9 +13,10 @@ from urllib.parse import quote, unquote
 import audible
 from music_assistant_models.enums import MediaType, ProviderFeature
 from music_assistant_models.errors import LoginFailed, MediaNotFoundError
-from music_assistant_models.media_items import BrowseFolder, ItemMapping
+from music_assistant_models.media_items import Audiobook, BrowseFolder, ItemMapping, UniqueList
 
 from music_assistant.constants import CONF_ENTRY_UNOFFICIAL_PROVIDER
+from music_assistant.controllers.music.media.base import AudiobookSyncDetails
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.audible.audible_helper import (
     AudibleHelper,
@@ -31,7 +32,6 @@ if TYPE_CHECKING:
         ProviderConfig,
     )
     from music_assistant_models.media_items import (
-        Audiobook,
         MediaItemType,
         Podcast,
         PodcastEpisode,
@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from music_assistant_models.provider import ProviderManifest
     from music_assistant_models.streamdetails import StreamDetails
 
+    from music_assistant.controllers.music.media.base import LibraryItemSyncDetails
     from music_assistant.mass import MusicAssistant
     from music_assistant.models import ProviderInstanceType
 
@@ -293,6 +294,22 @@ class Audibleprovider(MusicProvider):
         except Exception as e:
             self.logger.error("Failed to authenticate with Audible: %s", e)
             raise LoginFailed(f"Failed to authenticate with Audible: {e}") from e
+
+    def _library_item_needs_update(
+        self, library_item: MediaItemType | LibraryItemSyncDetails, prov_item: MediaItemType
+    ) -> bool:
+        """Keep known volume numbers when a regional catalog is temporarily incomplete."""
+        changed = super()._library_item_needs_update(library_item, prov_item)
+        if not isinstance(library_item, AudiobookSyncDetails) or not isinstance(
+            prov_item, Audiobook
+        ):
+            return changed
+        if library_item.collections and (incoming := prov_item.metadata.collections):
+            numbered = {c.title: c for c in library_item.collections if c.sequence is not None}
+            prov_item.metadata.collections = UniqueList(
+                numbered.get(c.title, c) if c.sequence is None else c for c in incoming
+            )
+        return changed or library_item.collections_changed(prov_item)
 
     def _browse_root(self, base_path: str) -> list[BrowseFolder]:
         """Return root browse folders."""

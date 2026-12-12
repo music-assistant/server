@@ -38,6 +38,7 @@ from music_assistant_models.media_items import (
     AudioFormat,
     ItemMapping,
     MediaItemChapter,
+    MediaItemCollection,
     MediaItemImage,
     Podcast,
     PodcastEpisode,
@@ -231,6 +232,7 @@ class AudibleHelper:
             "product_desc",
             "product_details",
             "product_extended_attrs",
+            "series",
         ]
 
         async for item in self._fetch_library_items(
@@ -262,7 +264,7 @@ class AudibleHelper:
             f"library/{asin}",
             response_groups="""
                 contributors, media, price, product_attrs, product_desc, product_details,
-                product_extended_attrs,is_finished
+                product_extended_attrs,is_finished,series
                 """,
         )
 
@@ -824,6 +826,8 @@ class AudibleHelper:
 
         try:
             if cached_book is not None:
+                if series := audiobook_data.get("series"):
+                    return self._parse_audiobook({**cached_book, "series": series})
                 return self._parse_audiobook(cached_book)
             return self._parse_audiobook(audiobook_data)
         except (MediaNotFoundError, AttributeError, KeyError, TypeError, ValueError) as exc:
@@ -1084,6 +1088,24 @@ class AudibleHelper:
             str(audiobook_data.get("extended_product_description", ""))
         )
         book.metadata.languages = UniqueList([audiobook_data.get("language") or ""])
+        collections: list[MediaItemCollection] = []
+        for series in audiobook_data.get("series") or []:
+            if not isinstance(series, dict):
+                continue
+            series_title = series.get("title")
+            if not isinstance(series_title, str) or not series_title.strip():
+                continue
+            sequence = series.get("sequence")
+            if isinstance(sequence, str):
+                sequence = sequence.strip() or None
+            collections.append(
+                MediaItemCollection(
+                    title=series_title.strip(),
+                    sequence=sequence if isinstance(sequence, str | int | float) else None,
+                )
+            )
+        if collections:
+            book.metadata.collections = UniqueList(collections)
         if release_date := audiobook_data.get("release_date"):
             with suppress(ValueError):
                 parsed_date = datetime.strptime(release_date, "%Y-%m-%d").astimezone(UTC)

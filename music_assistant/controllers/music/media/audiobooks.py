@@ -22,6 +22,7 @@ from music_assistant_models.media_items import (
     ItemMapping,
     ItemMappingSummary,
     MediaCollection,
+    MediaItemCollection,
     ProviderMapping,
     UniqueList,
 )
@@ -640,7 +641,8 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
         )
         await self.set_provider_mappings(db_id, provider_mappings, overwrite)
         self.logger.debug("updated %s in database: (id %s)", update.name, db_id)
-        if set_playlog:
+        # A metadata-only refresh must not clear provider progress without a replacement.
+        if set_playlog and ResumePoint.from_item(update) is not None:
             await self._set_playlog(db_id, update)
         await self._set_artist_mappings(update, db_id, overwrite=overwrite)
 
@@ -755,6 +757,7 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
             ) AS artist_links
             , audiobooks.authors AS stored_authors
             , audiobooks.narrators AS stored_narrators
+            , json_extract(audiobooks.metadata, '$.collections') AS stored_collections
             , playlog.fully_played AS fully_played
             , playlog.seconds_played * 1000 AS resume_position_ms
             , playlog.timestamp AS resume_position_timestamp
@@ -792,6 +795,10 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
             ),
             narrators=tuple(
                 x for x in json_loads(db_row["stored_narrators"] or "[]") if isinstance(x, str)
+            ),
+            collections=frozenset(
+                MediaItemCollection.from_dict(collection)
+                for collection in json_loads(db_row["stored_collections"] or "[]")
             ),
             fully_played=parse_optional_bool(db_row["fully_played"]),
             resume_position_ms=int(resume_position_ms) if resume_position_ms is not None else None,

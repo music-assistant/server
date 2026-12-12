@@ -48,6 +48,7 @@ from music_assistant_models.media_items import (
     MediaCollection,
     MediaCollectionMetadata,
     MediaItem,
+    MediaItemCollection,
     MediaItemImage,
     MediaItemMetadata,
     MediaItemMetadataSummary,
@@ -273,6 +274,16 @@ class AudiobookSyncDetails(LibraryItemSyncDetails):
     fully_played: bool | None
     resume_position_ms: int | None
     resume_position_timestamp: datetime | None
+    collections: frozenset[MediaItemCollection] = frozenset()
+
+    def collections_changed(self, audiobook: Audiobook) -> bool:
+        """
+        Return whether the provider reports different audiobook collections.
+
+        :param audiobook: The audiobook as the provider currently reports it.
+        """
+        incoming = audiobook.metadata.collections
+        return incoming is not None and frozenset(incoming) != self.collections
 
     def resume_point_changed(self, incoming_audiobook: Audiobook) -> bool:
         """
