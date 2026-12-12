@@ -26,6 +26,7 @@ from music_assistant.constants import (
     CONF_PASSWORD,
     PlaybackQuality,
 )
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 from music_assistant.models.setup_flow import SetupFlowError
 
@@ -179,7 +180,10 @@ class MPDPlayer(PlayerProtocol):
 
     def reconnect(self) -> None:
         """Schedule a reconnect attempt, deduplicating any pending reconnect tasks."""
-        self.mass.call_later(RECONNECT_DELAY, self._connect, task_id=self._reconnect_task_id)
+        # a timer keeps the context it is armed in: the listener of the new connection runs as
+        # the server, not as the user whose command found the connection dead
+        with system_auth_context():
+            self.mass.call_later(RECONNECT_DELAY, self._connect, task_id=self._reconnect_task_id)
 
     # ------------------------------------------------------------------
     # Player commands

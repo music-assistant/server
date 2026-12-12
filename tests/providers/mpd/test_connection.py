@@ -11,9 +11,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from mpd import CommandError
 from mpd import ConnectionError as MPDConnectionError
+from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import PlaybackState
 from music_assistant_models.errors import PlayerCommandFailed
 
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    user_auth_context,
+)
 from music_assistant.providers.mpd.constants import (
     ELAPSED_POLL_INTERVAL,
     HEALTHCHECK_POLL_INTERVAL,
@@ -155,6 +160,29 @@ async def test_command_failure_reconnects_instead_of_staying_available(
 
     assert player.available is False
     _assert_reconnect_scheduled(player)
+
+
+async def test_reconnect_after_a_users_command_runs_as_the_server(
+    make_mpd_player: Callable[..., MPDPlayer],
+) -> None:
+    """A reconnect armed by a user's failed command runs as the server, not as that user."""
+    player = make_mpd_player()
+    client = _mock_client()
+    client.setvol = AsyncMock(side_effect=MPDConnectionError("connection lost"))
+    player._client = client
+    # the timer keeps the context it is armed in, so that is the one its reconnect runs in
+    arming_users: list[User | None] = []
+    cast("MagicMock", player.mass).call_later.side_effect = lambda *_args, **_kwargs: (
+        arming_users.append(get_current_user())
+    )
+
+    with (
+        user_auth_context(User(user_id="user-a", username="a", role=UserRole.USER)),
+        pytest.raises(PlayerCommandFailed),
+    ):
+        await player.volume_set(42)
+
+    assert arming_users == [None]
 
 
 async def test_play_media_failure_reconnects_instead_of_staying_available(
