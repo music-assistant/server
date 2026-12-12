@@ -2408,17 +2408,19 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
 
         folders = []
         for hub in hubs:
+            is_mixes_hub = "music.mixes" in (hub.hubIdentifier or "")
             # Create a recommendation folder for each hub
             folder = RecommendationFolder(
                 name=hub.title,
                 item_id=f"{self.instance_id}_{hub.hubIdentifier}",
                 provider=self.instance_id,
                 icon="mdi-music",
+                enabled_by_default=is_mixes_hub,
             )
 
             # Mixes For You are synthetic smart playlists; build them from
             # their partial hub items (see _mix_playlist_fields).
-            if "music.mixes" in (hub.hubIdentifier or ""):
+            if is_mixes_hub:
                 folder.items.extend(
                     self._build_mix_playlist(*self._mix_playlist_fields(plex_mix))
                     for plex_mix in hub._partialItems

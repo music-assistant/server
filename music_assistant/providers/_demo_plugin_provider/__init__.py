@@ -505,6 +505,8 @@ class MyDemoPluginprovider(PluginProvider):
         # the row shells and the recommendations settings page.
         # Keep each row's item_id stable across calls and restarts: the user's
         # per-row preferences (enabled/hidden, order) are keyed on it.
+        # A row is off by default: turning a row on for every user needs the
+        # core team's agreement, so a new row stays off (enabled_by_default=False).
         return []
 
     async def get_recommendation_items(

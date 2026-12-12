@@ -219,6 +219,7 @@ class ITunesPodcastsProvider(MusicProvider):
                 icon="mdi-trending-up",
                 translation_key="trending_podcasts",
                 provider=self.instance_id,
+                enabled_by_default=True,
             ),
             RecommendationFolder(
                 item_id=RECOMMENDATION_ROW_FOR_YOU,
@@ -226,6 +227,7 @@ class ITunesPodcastsProvider(MusicProvider):
                 icon="mdi-podcast",
                 translation_key="podcasts_you_might_like",
                 provider=self.instance_id,
+                enabled_by_default=True,
             ),
         ]
 

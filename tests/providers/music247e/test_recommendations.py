@@ -120,8 +120,41 @@ async def test_get_recommendations_returns_rows_without_items(
         "Tracks picked for you",
         "Fresh finds",
     ]
+    assert [row.enabled_by_default for row in rows] == [False, False, True]
     assert all(row.provider == provider.instance_id for row in rows)
     assert all(not row.items for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_only_the_weekly_discoveries_and_first_mix_are_enabled_by_default(
+    provider: Music247eProvider,
+) -> None:
+    """Weekly discoveries and the first personal mix are on by default, the other rows off."""
+    api = _stub_api(provider)
+    api.post_graphql.return_value = {
+        "data": {
+            "me": {
+                "recommendations": {
+                    key: {"id": rec_id, "title": rec_id, "tracks": {"items": []}}
+                    for key, rec_id in (
+                        ("trackRecommendations", "discovertracks"),
+                        ("weeklyDiscoveries", "weeklyDiscoveries"),
+                        ("historyRecentTracks", "recenttracks"),
+                        ("yourmix1", "yourmix"),
+                        ("yourmix2", "yourmix2"),
+                    )
+                }
+            }
+        }
+    }
+
+    rows = await provider.get_recommendations()
+
+    assert {row.item_id for row in rows if row.enabled_by_default} == {
+        "weeklyDiscoveries",
+        "yourmix",
+    }
+    assert len(rows) == 5
 
 
 @pytest.mark.asyncio
