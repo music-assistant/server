@@ -1389,6 +1389,7 @@
     "sign_in_expired": "This sign-in has expired or was already used. Please sign in again.",
     "self_registration_disabled": "Self-registration is disabled. Please contact an administrator.",
     "user_account_disabled": "This user account is disabled.",
+    "home_assistant_link_refused": "This Home Assistant account can not be linked to the Music Assistant account with the same username. Please ask an administrator.",
     "join_code_invalid": "This code is invalid or has expired.",
     "builtin_role_readonly": "A builtin role can not be changed or removed.",
     "role_not_found": "This role does not exist.",
