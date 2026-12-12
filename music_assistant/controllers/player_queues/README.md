@@ -243,6 +243,12 @@ derives the current index and item, and recomputes elapsed time (bridging media-
 stream-time). It diffs the incoming state against the previous-state snapshot to detect transitions
 — a track played to completion on idle, the end of the queue — and emits queue and time events.
 
+A live stream whose provider updates its own now-playing info (`stream_metadata_update_callback`)
+is refreshed on that provider's interval while the queue plays it, whatever the player reports: the
+track of a station is its own clock, so a player that reports no position for the stream cannot
+freeze it. A refresh that changes what clients show emits a queue update, which also carries the
+change to the player's own media.
+
 **Flow mode** is the special case here: instead of one stream per track, the whole queue is a
 single continuous stream of concatenated items, so the player's cumulative stream index and
 position must be mapped back to a per-track index and per-track elapsed time. A track that repeats
