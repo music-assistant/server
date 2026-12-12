@@ -135,6 +135,94 @@ async def test_tools_list(mass: MusicAssistant, admin_token: str) -> None:
             assert prop["description"], f"{tool['name']}.{name} has no description"
 
 
+async def test_import_history_tool_previews_by_default(
+    mass: MusicAssistant, admin_token: str
+) -> None:
+    """The MCP tool forwards the track and timestamp without importing by default."""
+    with patch.object(
+        mass.statistics, "import_track_play", AsyncMock(return_value="would_import")
+    ) as importer:
+        response = await _post(
+            mass,
+            _call("import_track_play", {"track_id": "42", "played_at": 1_000.25}),
+            admin_token,
+            headers={"MCP-Protocol-Version": "2025-06-18"},
+        )
+
+    assert _body(response)["result"]["structuredContent"] == {"status": "would_import"}
+    importer.assert_awaited_once_with(
+        track_id="42",
+        played_at=1_000.25,
+        dry_run=True,
+        allow_duplicate=False,
+        provider="library",
+        search_artist=None,
+        search_title=None,
+        fallback_title=None,
+    )
+
+
+async def test_history_candidates_tool_forwards_results(
+    mass: MusicAssistant, admin_token: str
+) -> None:
+    """The MCP tool forwards bounded search inputs and incomplete results."""
+    arguments = {
+        "titles": ["Title"],
+        "artists": ["Artist"],
+        "albums": ["Album"],
+        "recording_mbids": [""],
+        "providers": ["test-provider"],
+        "search_by_title": True,
+    }
+    with patch.object(
+        mass.statistics, "search_history_candidates", AsyncMock(return_value=[None])
+    ) as search:
+        response = await _post(
+            mass,
+            _call("search_history_candidates", arguments),
+            admin_token,
+            headers={"MCP-Protocol-Version": "2025-06-18"},
+        )
+    assert _body(response)["result"]["structuredContent"] == {"results": [None]}
+    search.assert_awaited_once_with(["Title"], ["Artist"], ["Album"], [""], ["test-provider"], True)
+
+
+@pytest.mark.parametrize("title_field", ["search_title", "fallback_title"])
+async def test_import_history_tool_forwards_title_search(
+    mass: MusicAssistant, admin_token: str, title_field: str
+) -> None:
+    """The MCP tool forwards title searches for provider validation."""
+    with patch.object(
+        mass.statistics, "import_track_play", AsyncMock(return_value="would_import")
+    ) as importer:
+        response = await _post(
+            mass,
+            _call(
+                "import_track_play",
+                {
+                    "track_id": "42",
+                    "played_at": 1_000.25,
+                    "provider": "test-provider",
+                    "search_artist": "Artist",
+                    title_field: "Title",
+                },
+            ),
+            admin_token,
+            headers={"MCP-Protocol-Version": "2025-06-18"},
+        )
+    assert _body(response)["result"]["structuredContent"] == {"status": "would_import"}
+    importer.assert_awaited_once_with(
+        track_id="42",
+        played_at=1_000.25,
+        dry_run=True,
+        allow_duplicate=False,
+        provider="test-provider",
+        search_artist="Artist",
+        search_title="Title" if title_field == "search_title" else None,
+        fallback_title="Title" if title_field == "fallback_title" else None,
+    )
+
+
 async def test_control_player(mass: MusicAssistant, admin_token: str) -> None:
     """control_player sends the command to the player named in the call."""
     player = _fake_player("kitchen_id", "Kitchen")
@@ -272,6 +360,10 @@ async def test_guest_refused_on_write_tool(mass: MusicAssistant) -> None:
         response = await _post(mass, _call("add_favorite", {"uri": "library://track/1"}), token)
     assert _body(response)["error"]["message"] == "Unknown tool: add_favorite"
     set_favorite.assert_not_awaited()
+    response = await _post(
+        mass, _call("import_track_play", {"track_id": "1", "played_at": 1_000}), token
+    )
+    assert _body(response)["error"]["message"] == "Unknown tool: import_track_play"
 
 
 async def test_public_site_requires_token(mass: MusicAssistant) -> None:

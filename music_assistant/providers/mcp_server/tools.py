@@ -224,6 +224,97 @@ async def get_recently_played(mass: MusicAssistant, limit: int = 20) -> dict[str
     return {"items": [_compact_item(item) for item in items]}
 
 
+@mcp_tool("get_play_history_events", Scope.LIBRARY_READ)
+async def get_play_history_events(
+    mass: MusicAssistant,
+    limit: int = 20,
+    offset: int = 0,
+    played_after_timestamp: int | None = None,
+) -> dict[str, Any]:
+    """
+    List completed plays with their event IDs and timestamps for the current user.
+
+    :param limit: The maximum number of items to return, at most 50.
+    :param offset: Number of matching plays to skip.
+    :param played_after_timestamp: Earliest play time in Unix seconds.
+    """
+    items = await mass.statistics.get_play_history_events(
+        limit=_clamp_limit(limit), offset=offset, played_after_timestamp=played_after_timestamp
+    )
+    return {"items": [item.to_dict() for item in items]}
+
+
+@mcp_tool("search_history_candidates", Scope.LIBRARY_READ)
+async def search_history_candidates(
+    mass: MusicAssistant,
+    titles: list[str],
+    artists: list[str],
+    albums: list[str],
+    recording_mbids: list[str],
+    providers: list[str] | None = None,
+    search_by_title: bool = False,
+) -> dict[str, Any]:
+    """
+    Find historical track candidates using bounded searches on selected providers.
+
+    Results follow the input order. Null means no candidate was found in incomplete results.
+    Candidate lists may be incomplete, and a single candidate is not proof of identity.
+    Unmatched tracks may be searched by artist and title when an artist search may be truncated.
+
+    :param titles: Track titles.
+    :param artists: Corresponding artists; at most five distinct artists.
+    :param albums: Corresponding albums; use an empty string when unknown.
+    :param recording_mbids: Corresponding recording MBIDs; use an empty string when unknown.
+    :param providers: Provider instance IDs, or None for all searchable music sources.
+    :param search_by_title: Search for one selected track by artist and title.
+    """
+    results = await mass.statistics.search_history_candidates(
+        titles, artists, albums, recording_mbids, providers, search_by_title
+    )
+    return {"results": [result.to_dict() if result is not None else None for result in results]}
+
+
+@mcp_tool("import_track_play", Scope.LIBRARY_WRITE)
+async def import_track_play(
+    mass: MusicAssistant,
+    track_id: str,
+    played_at: float,
+    dry_run: bool = True,
+    allow_duplicate: bool = False,
+    provider: str = "library",
+    search_artist: str | None = None,
+    search_title: str | None = None,
+    fallback_title: str | None = None,
+) -> dict[str, str]:
+    """
+    Preview or import one historical play of a library or provider track.
+
+    An exact track and timestamp match is reported as a possible duplicate. Other duplicates
+    cannot be detected automatically.
+
+    :param track_id: Track ID on the selected provider.
+    :param played_at: The play time in Unix seconds.
+    :param dry_run: Preview without changing history; defaults to True.
+    :param allow_duplicate: Import a possible duplicate after explicit user approval.
+    :param provider: Provider instance or domain, or ``library`` for a library track.
+    :param search_artist: Artist from a prior candidate search, required for provider imports.
+    :param search_title: Title from a prior single-track search, if applicable.
+    :param fallback_title: Title for a prior automatic fallback search, if applicable.
+    """
+    return {
+        "status": await mass.statistics.import_track_play(
+            track_id=track_id,
+            played_at=played_at,
+            dry_run=dry_run,
+            allow_duplicate=allow_duplicate,
+            provider=provider,
+            search_artist=search_artist,
+            search_title=search_title,
+            fallback_title=fallback_title,
+        )
+    }
+
+
 @mcp_tool("get_favorites", Scope.LIBRARY_READ)
 async def get_favorites(
     mass: MusicAssistant, media_type: SearchMediaType = "any", limit: int = 50
