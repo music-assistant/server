@@ -117,17 +117,23 @@ DACP_DISCOVERY_TYPE: Final[str] = "_dacp._tcp.local."
 AIRPLAY_DEFAULT_PORT: Final[int] = 7000
 RAOP_DEFAULT_PORT: Final[int] = 5000
 
-# Floor for a late joiner's anchor, and the one it rests on whenever the binary
-# reports no readiness projection ([STATUS] clock_ready). A joiner cannot
-# honour an instant in the past, and that second case has no device evidence at
-# all, so this carries it the whole way: the command's trip to the binary, the
-# binary's own 250 ms floor, and the receiver seating the anchor. The value is
-# field-proven, not derived from those.
+# Floor for the anchor of a late joiner whose binary reports no readiness
+# projection ([STATUS] clock_ready), and the one that anchor rests on. A joiner
+# cannot honour an instant in the past, and without a projection there is no
+# device evidence at all, so this carries the anchor the whole way: the
+# command's trip to the binary, the binary's own 250 ms floor, and the receiver
+# seating the anchor. The value is field-proven, not derived from those.
 # It is NOT headroom for the binary's post-commit clock verification, which
 # arms only when the receiver has still not probed by the time it reads the
 # START, and only for an anchor that clears the receiver queue depth plus
 # 500 ms - past ~2 s of effective depth, an anchor this close leaves no room.
 AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS: Final[int] = 2500
+# Floor for the anchor of a late joiner whose binary reported a readiness
+# projection; the projection plus AIRPLAY_CLOCK_READY_LEAD_MS governs the anchor
+# otherwise. It covers the START's trip to the binary, the binary's own 250 ms
+# floor and the receiver rendering from an anchor it accepts at once (a receiver
+# needs about 0.6 s after accepting an anchor to play from it).
+AIRPLAY_LATE_JOIN_PROJECTED_HEADROOM_MS: Final[int] = 1000
 # How long a group start, a join or the Sendspin bridge waits for the binary's
 # first receiver-clock projection ([STATUS] clock_ready with state=probing|
 # ready). The binary emits its first line right after [STATUS] connected and

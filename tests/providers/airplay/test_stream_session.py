@@ -22,6 +22,7 @@ from music_assistant.providers.airplay.constants import (
     AIRPLAY_COLD_GROUP_START_LEAD_MS,
     AIRPLAY_GROUP_START_LEAD_MS,
     AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS,
+    AIRPLAY_LATE_JOIN_PROJECTED_HEADROOM_MS,
     AIRPLAY_LATE_JOIN_RING_MARGIN_SECONDS,
     AIRPLAY_LATE_JOIN_RING_MAX_BYTES,
     AIRPLAY_LATE_JOIN_RING_MIN_SECONDS,
@@ -2097,10 +2098,40 @@ async def test_late_join_anchors_on_the_reported_clock_readiness(
 
 
 @pytest.mark.asyncio
+async def test_late_join_projection_inside_the_unprojected_floor_governs_the_anchor() -> None:
+    """A projection closer than the no-projection floor anchors the join on the projection."""
+    # Freeze time so both the test and the code under test agree on `now`.
+    now = 1_000_000.0
+    session = _make_session(now - 5.0, 5.0)
+    session._pcm_buffer = bytearray(b"\x01" * PCM_SAMPLE_SIZE * 5)
+    player = _make_late_joiner()
+    # Usable 1.25s out: past the projected floor once the lead is added, yet
+    # well inside the floor a joiner without a projection rests on.
+    ready_at_unix_ms = int((now + 1.25) * 1000)
+
+    def setup_with_projection(*_args: Any, **_kwargs: Any) -> None:
+        _setup_stream(player)()
+        player.stream.wait_clock_ready = AsyncMock(
+            return_value=(ClockReadiness.PROJECTED, ready_at_unix_ms)
+        )
+
+    with (
+        patch.object(session, "_start_client", side_effect=setup_with_projection),
+        patch.object(session, "_write_chunk_to_player", new_callable=AsyncMock),
+        patch("music_assistant.providers.airplay.stream_session.cli_clock_time", return_value=now),
+    ):
+        await session.add_client(player)
+
+    expected = 1.25 + AIRPLAY_CLOCK_READY_LEAD_MS / 1000
+    assert expected < AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS / 1000
+    assert _captured_start_at(player) - now == pytest.approx(expected, abs=0.01)
+
+
+@pytest.mark.asyncio
 async def test_late_join_floor_wins_over_a_clock_that_is_already_ready(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A receiver whose clock is already locked still gets the join floor as its anchor."""
+    """A receiver whose clock is already locked anchors on the projected join floor."""
     # Freeze time so both the test and the code under test agree on `now`.
     now = 1_000_000.0
     session = _make_session(now - 5.0, 5.0)
@@ -2124,7 +2155,7 @@ async def test_late_join_floor_wins_over_a_clock_that_is_already_ready(
     ):
         await session.add_client(player)
 
-    expected_headroom = AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS / 1000
+    expected_headroom = AIRPLAY_LATE_JOIN_PROJECTED_HEADROOM_MS / 1000
     assert _captured_start_at(player) - now == pytest.approx(expected_headroom, abs=0.01)
     assert "receiver clock became usable 1.00s ago; anchoring on the join floor" in caplog.text
 
@@ -2180,6 +2211,8 @@ async def test_late_join_without_a_projection_still_joins(readiness: ClockReadin
         await session.add_client(player)
 
     assert player in session.sync_clients
+    expected_headroom = AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS / 1000
+    assert _captured_start_at(player) - now == pytest.approx(expected_headroom, abs=0.01)
 
 
 @pytest.mark.asyncio
