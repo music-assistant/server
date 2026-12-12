@@ -120,6 +120,7 @@ from .constants import (
     CONF_ENTRY_LIBRARY_SYNC_PLAYLISTS_HIDDEN,
     CONF_ENTRY_LIBRARY_SYNC_RADIOS_HIDDEN,
     CONF_ENTRY_LIBRARY_SYNC_TRACKS_HIDDEN,
+    CONF_KEY_ALBUM_YEARS_FILLED,
     CONF_KEY_RADIOS,
     CONF_KEY_TRACKS,
     DYNAMIC_BUILTIN_PLAYLISTS,
@@ -2066,8 +2067,10 @@ class BuiltinProvider(MusicProvider):
         """
         # fix user playlists that have unresolved URIs, or entries whose
         # manually set name or artwork was lost, by re-saving them with enriched metadata;
-        # track entries without an album year get it from the library
+        # track entries without an album year get it from the library, in one clean run only:
+        # an entry whose track is not in the library would be looked up again on every start
         errors = 0
+        fill_album_years = not self.mass.config.get(CONF_KEY_ALBUM_YEARS_FILLED, False)
         # built once: a lookup per entry would rescan the entire config list each time
         stored_by_media_type = {
             MediaType.RADIO.value: {
@@ -2111,7 +2114,7 @@ class BuiltinProvider(MusicProvider):
                     if not unresolved and not self._stored_details_differ(
                         item, stored_by_media_type
                     ):
-                        if await self._fill_album_year(item):
+                        if fill_album_years and await self._fill_album_year(item):
                             has_changes = True
                         continue
                     self.logger.debug(
@@ -2174,6 +2177,8 @@ class BuiltinProvider(MusicProvider):
             if errors > 25:
                 raise RuntimeError("Too many errors during playlist migration")
         self.logger.info("Playlist migration completed with %d errors", errors)
+        if errors == 0 and fill_album_years:
+            self.mass.config.set(CONF_KEY_ALBUM_YEARS_FILLED, True)
         # if there were no errors, we can safely unregister the migration task
         if errors == 0 and (current_task_id := get_current_task_id()):
             # defer unregistering the scheduled task to avoid cancelling the current task

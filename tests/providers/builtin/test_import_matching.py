@@ -41,6 +41,7 @@ from music_assistant.helpers.playlists import (
     sanitize_playlist_filename,
 )
 from music_assistant.providers.builtin import BuiltinProvider
+from music_assistant.providers.builtin.constants import CONF_KEY_ALBUM_YEARS_FILLED
 
 
 def _make_provider(
@@ -1952,13 +1953,19 @@ def _make_library_track(album_name: str = "Abbey Road", year: int | None = 1969)
     return track
 
 
-async def _run_migration(entry: PlaylistItem, library_lookup: AsyncMock) -> Any:
+async def _run_migration(
+    entry: PlaylistItem, library_lookup: AsyncMock, config: dict[str, Any] | None = None
+) -> Any:
     """Run the startup repair pass over one playlist holding the given entry."""
     prov = _make_provider()
     prov_any = cast("Any", prov)
     prov_any._playlists_dir = "stubbed-playlists-dir"
     prov_any.manifest = MagicMock(domain="builtin")
-    prov_any.mass.config.get = MagicMock(side_effect=lambda _key, default=None: default)
+    stored = config or {}
+    prov_any.mass.config.get = MagicMock(
+        side_effect=lambda key, default=None: stored.get(key, default)
+    )
+    prov_any.mass.config.set = MagicMock()
     prov_any.mass.music.tracks.get_library_item_by_prov_id = library_lookup
     prov_any._read_m3u_file = AsyncMock(return_value=generate_m3u("Mine", [entry]))
     prov_any.get_playlist = AsyncMock(return_value=_make_playlist("Mine"))
@@ -1992,6 +1999,24 @@ async def test_startup_migration_skips_write_when_track_not_in_library() -> None
 
     assert library_lookup.await_count == 2
     prov_any._write_m3u_file.assert_not_awaited()
+
+
+async def test_startup_migration_fills_album_years_in_one_clean_run_only() -> None:
+    """A clean run records that the album years were filled in, so later runs skip it."""
+    library_lookup = AsyncMock(return_value=None)
+
+    prov_any = await _run_migration(_make_album_entry(), library_lookup)
+
+    prov_any.mass.config.set.assert_called_once_with(CONF_KEY_ALBUM_YEARS_FILLED, True)
+
+    library_lookup.reset_mock()
+    prov_any = await _run_migration(
+        _make_album_entry(), library_lookup, config={CONF_KEY_ALBUM_YEARS_FILLED: True}
+    )
+
+    library_lookup.assert_not_awaited()
+    prov_any._write_m3u_file.assert_not_awaited()
+    prov_any.mass.config.set.assert_not_called()
 
 
 async def test_startup_migration_ignores_year_of_another_album() -> None:
