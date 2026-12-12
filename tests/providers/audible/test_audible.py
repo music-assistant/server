@@ -183,6 +183,39 @@ def imported_book(provider: Audibleprovider, mass_mock: AsyncMock) -> Audiobook:
     return book
 
 
+async def test_unplayed_reset_filters_older_audible_positions(
+    provider: Audibleprovider, helper: AudibleHelper, imported_book: Audiobook, mass_mock: AsyncMock
+) -> None:
+    """Only listening after a local reset can restore progress on import or resume."""
+    asin = "B000"
+    await provider.on_played(MediaType.AUDIOBOOK, asin, False, 0, imported_book)
+    mass_mock.cache.set.assert_awaited_once()
+    reset = mass_mock.cache.set.await_args.kwargs
+    assert reset["provider"] == provider.instance_id
+    assert reset["key"] == asin
+    mass_mock.cache.get_all.return_value = {asin: reset["data"]}
+    mass_mock.cache.get.return_value = reset["data"]
+
+    before = datetime.fromtimestamp(reset["data"], UTC).replace(microsecond=0) - timedelta(
+        minutes=1
+    )
+    after = before + timedelta(minutes=2)
+    annotation = {
+        "asin": asin,
+        "last_position_heard": {"position_ms": 120000},
+        "last_updated": before.isoformat(),
+    }
+    response = {"asin_last_position_heard_annots": [annotation]}
+    with patch.object(helper, "_request", AsyncMock(return_value=response)):
+        assert await helper.get_library_last_positions([asin]) == {}
+        with pytest.raises(NotImplementedError):
+            await helper.get_audible_resume_position(asin)
+
+        annotation["last_updated"] = after.isoformat()
+        assert await helper.get_library_last_positions([asin]) == {asin: (120000, after)}
+        assert await helper.get_audible_resume_position(asin) == (False, 120000, after)
+
+
 async def test_import_uses_original_timestamp_and_filters_invalid_positions(
     provider: Audibleprovider, mass_mock: AsyncMock, imported_book: Audiobook
 ) -> None:
