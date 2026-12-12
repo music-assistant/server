@@ -234,6 +234,7 @@ class PlayerProtocol(ABC):
     _attr_expose_to_ha_by_default: bool = True
     _attr_enabled_by_default: bool = True
     _attr_session_only: bool = False
+    _attr_name_identifies_device: bool = False
     _attr_needs_setup: bool = False
     _attr_setup_reason: str | None = None
     _attr_underlying_protocol_id: str | None = None
@@ -288,6 +289,7 @@ class PlayerProtocol(ABC):
         self._config = self.mass.config.get_base_protocol_config(protocol_id, self.provider_id)
         self._extra_attributes: dict[str, Any] = {}
         self._reported_mac: str | None = None
+        self._arp_mac: str | None = None
         # called once when the protocol is detached from its player
         self._on_detach_callbacks: list[Callable[[], None]] = []
 
@@ -760,6 +762,16 @@ class PlayerProtocol(ABC):
         a browser tab, an app or a virtual player.
         """
         return self._attr_session_only
+
+    @property
+    def name_identifies_device(self) -> bool:
+        """
+        Return if no other device on the network advertises the name of this one.
+
+        True where discovery keeps a name unique (e.g. an mDNS service name), so a protocol
+        that comes back under a new id with the name and host it had is that device.
+        """
+        return self._attr_name_identifies_device
 
     @property
     def static_group_members(self) -> list[str]:
@@ -2081,6 +2093,23 @@ class PlayerProtocol(ABC):
         :param player: The player, or None when the protocol is detached.
         """
         self._player = player
+
+    @property
+    @final
+    def arp_mac(self) -> str | None:
+        """Return the MAC address an ARP lookup found for the device when it registered."""
+        return self._arp_mac
+
+    @final
+    def set_arp_mac(self, mac_address: str | None) -> None:
+        """
+        Set the MAC address an ARP lookup found for the device, also when it was reported.
+
+        May only be called by the PlayerController.
+
+        :param mac_address: The MAC address, or None when the lookup found none.
+        """
+        self._arp_mac = mac_address
 
     @final
     def set_reported_mac(self, mac_address: str | None) -> None:

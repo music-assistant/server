@@ -156,6 +156,9 @@ class AirPlayPlayer(PlayerProtocol):
         # zero until that lands (or when the device publishes no format tables).
         self.advertised_audio_formats = 0
         self._attr_enabled_by_default = not is_macos_device(manufacturer, model)
+        # mDNS keeps the service name unique: a receiver with a new random id and the
+        # name and host of one that is away is that receiver
+        self._attr_name_identifies_device = True
         super().__init__(provider, protocol_id)
         self.address = address
         self.stream: AirPlayStream | None = None

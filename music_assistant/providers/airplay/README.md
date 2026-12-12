@@ -173,6 +173,13 @@ players controller, such as when a player is enabled or removed) offers exactly 
 have no attached protocol. A device whose services
 disappear from mDNS is unregistered: its player stays, unavailable, until the device returns.
 
+Some receivers (the AirPlay app of an Android TV) advertise a new random device id at every start,
+often without a goodbye for the old one, whose records then live on until they expire. mDNS keeps
+the `_airplay._tcp` service name unique, so when that name arrives with a new id from the address
+of a receiver that holds it, the old receiver is unregistered first
+(`_drop_receiver_restarted_under`), and the new one takes the place of its offline record on its
+player (`name_identifies_device`, see the [player controller](../../controllers/players/README.md#finding-the-player-of-a-protocol)).
+
 ### Device Address
 
 A player gets its address from the mDNS records of its device. A record leads to an address only
