@@ -144,6 +144,7 @@ async def test_enumerate_routes_metadata_files_separately_from_media() -> None:
             FileSystemItem("track.mp3", "Artist/track.mp3", "", is_dir=False, checksum="1"),
             FileSystemItem("artist.nfo", "Artist/artist.nfo", "", is_dir=False, checksum="1"),
             FileSystemItem("folder.jpg", "Artist/folder.jpg", "", is_dir=False, checksum="1"),
+            FileSystemItem("track.lrc", "Artist/track.lrc", "", is_dir=False, checksum="1"),
             FileSystemItem("notes.txt", "Artist/notes.txt", "", is_dir=False, checksum="1"),
         ],
     }
@@ -171,6 +172,7 @@ async def test_enumerate_routes_metadata_files_separately_from_media() -> None:
     assert sorted(item.relative_path for item in metadata_files) == [
         "Artist/artist.nfo",
         "Artist/folder.jpg",
+        "Artist/track.lrc",
     ]
     # metadata files are never recorded present (unrelated to deletion tracking); notes.txt
     # is neither media nor a recognized metadata file, so the walk skips it entirely
