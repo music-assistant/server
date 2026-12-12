@@ -2157,7 +2157,11 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         :param progress_timestamp: Time of the report in epoch seconds.
         """
         async with self._audiobook_progress_lock:
-            reference = await self._audiobook_progress_reference(book, userid)
+            reference = await self._audiobook_progress_reference(
+                book, userid, seconds_played, fully_played
+            )
+            if reference is None:
+                return
             await self.mark_item_played(
                 reference,
                 fully_played=fully_played,
@@ -4441,8 +4445,10 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             entry,
         )
 
-    async def _audiobook_progress_reference(self, book: Audiobook, userid: str) -> Audiobook:
-        """Reuse the listener's latest playlog identity, including plays from a provider folder."""
+    async def _audiobook_progress_reference(
+        self, book: Audiobook, userid: str, seconds_played: int, fully_played: bool
+    ) -> Audiobook | None:
+        """Return the listener's latest library or folder reference, or None if unchanged."""
         params = {"userid": userid, "library_id": book.item_id}
         matches = ["(provider = 'library' AND item_id = :library_id)"]
         for index, mapping in enumerate(book.provider_mappings):
@@ -4450,15 +4456,20 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             params[f"item{index}"] = mapping.item_id
             matches.append(f"(provider = :provider{index} AND item_id = :item{index})")
         rows = await self.database.get_rows_from_query(
-            f"SELECT provider, item_id FROM {DB_TABLE_MEDIA_PROGRESS} "
+            f"SELECT provider, item_id, seconds_played, fully_played FROM {DB_TABLE_MEDIA_PROGRESS} "
             "WHERE userid = :userid AND media_type = 'audiobook' "
             f"AND ({' OR '.join(matches)}) ORDER BY timestamp DESC, id DESC",
             params=params,
             limit=1,
         )
-        if not rows or rows[0]["provider"] == "library":
+        if not rows:
             return book
-        return replace(book, provider=rows[0]["provider"], item_id=rows[0]["item_id"], uri=None)
+        row = rows[0]
+        if row["seconds_played"] == seconds_played and bool(row["fully_played"]) == fully_played:
+            return None
+        if row["provider"] == "library":
+            return book
+        return replace(book, provider=row["provider"], item_id=row["item_id"], uri=None)
 
     async def _store_progress(
         self,

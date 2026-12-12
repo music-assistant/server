@@ -68,6 +68,7 @@ CACHE_CATEGORY_AUDIOBOOK = 1
 CACHE_CATEGORY_CHAPTERS = 2
 CACHE_CATEGORY_PODCAST = 3
 CACHE_CATEGORY_PODCAST_EPISODES = 4
+CACHE_CATEGORY_PROGRESS_RESET = 5
 
 # Content delivery types
 AUDIOBOOK_CONTENT_TYPES = ("SinglePartBook", "MultiPartBook")
@@ -507,7 +508,14 @@ class AudibleHelper:
                     asin not in positions or timestamp > positions[asin][1]
                 ):
                     positions[asin] = position_ms, timestamp
-        return positions
+        resets = await self.mass.cache.get_all(
+            provider=self.provider_instance, category=CACHE_CATEGORY_PROGRESS_RESET
+        )
+        return {
+            asin: position
+            for asin, position in positions.items()
+            if position[1].timestamp() > resets.get(asin, 0)
+        }
 
     async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
         """Fetch podcasts from the user's library with pagination."""
@@ -1016,7 +1024,16 @@ class AudibleHelper:
                 annotation.get("asin") == asin
                 or (len(annotations) == 1 and not annotation.get("asin"))
             ):
-                return self._parse_last_position(annotation)
+                position = self._parse_last_position(annotation)
+                if position and position[0]:
+                    reset = await self.mass.cache.get(
+                        key=asin,
+                        provider=self.provider_instance,
+                        category=CACHE_CATEGORY_PROGRESS_RESET,
+                    )
+                    if reset and (position[1] is None or position[1].timestamp() <= reset):
+                        return None
+                return position
         return None
 
     async def _call_api(self, path: str, **kwargs: Any) -> Any:

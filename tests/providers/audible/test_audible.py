@@ -35,6 +35,7 @@ def mass_mock() -> AsyncMock:
     mass = AsyncMock()
     mass.http_session = AsyncMock()
     mass.cache.get = AsyncMock(return_value=None)
+    mass.cache.get_all = AsyncMock(return_value={})
     mass.cache.set = AsyncMock()
     return mass
 

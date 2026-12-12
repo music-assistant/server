@@ -18,10 +18,11 @@ from music_assistant_models.errors import LoginFailed, MediaNotFoundError
 from music_assistant_models.media_items import Audiobook, BrowseFolder, ItemMapping
 
 from music_assistant.constants import CONF_ENTRY_UNOFFICIAL_PROVIDER
-from music_assistant.helpers.datetime import utc
+from music_assistant.helpers.datetime import utc, utc_timestamp
 from music_assistant.helpers.provider_access import source_owner, visible_music_sources
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.audible.audible_helper import (
+    CACHE_CATEGORY_PROGRESS_RESET,
     AudibleHelper,
     cached_authenticator_from_file,
     evict_cached_authenticator,
@@ -223,6 +224,17 @@ class Audibleprovider(MusicProvider):
         """
         lookup_acr = True
         if media_type == MediaType.AUDIOBOOK:
+            if position == 0 and not fully_played and not is_playing:
+                # Audible retains the previous position when MA marks a book unplayed.
+                await self.mass.cache.set(
+                    key=prov_item_id,
+                    data=utc_timestamp(),
+                    provider=self.instance_id,
+                    category=CACHE_CATEGORY_PROGRESS_RESET,
+                    expiration=int(PROGRESS_MAX_AGE.total_seconds()),
+                    persistent=True,
+                )
+                return
             library_instances = {
                 mapping.provider_instance
                 for mapping in media_item.provider_mappings
