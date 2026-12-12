@@ -2524,15 +2524,27 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         else:
             preferred_provider_instances = provider_instances
 
+        library_copies = {
+            (x.provider_domain, x.item_id)
+            for x in media_item.provider_mappings
+            if media_item.media_type == MediaType.AUDIOBOOK
+            and x.provider_instance in preferred_provider_instances
+            and x.in_library
+            and x.available
+            and exact_provider(self.mass, x.provider_instance) is not None
+        }
         preferred_providers = sorted(
             (
                 x
                 for x in media_item.provider_mappings
                 if x.provider_instance in preferred_provider_instances
             ),
-            # the copy the item plays from first, then the others in a fixed order
+            # Keep the pinned source first. Prefer a library account over a discovered
+            # copy of the same edition, without changing the order of unrelated editions.
             key=lambda x: (
                 (x.provider_instance, x.item_id) != pinned,
+                not (x.in_library and x.available)
+                and (x.provider_domain, x.item_id) in library_copies,
                 x.provider_instance,
                 x.item_id,
             ),
