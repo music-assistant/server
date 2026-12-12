@@ -533,36 +533,136 @@ async def test_flow_keeps_the_prefetch_clear_of_the_end_after_a_seek(
     assert opened.count("item-2") == 1
 
 
-async def test_prefetch_handover_gives_up_on_a_stalled_source(
+async def test_flow_starts_the_transition_without_waiting_for_the_next_incoming_chunk(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A source that stopped delivering must not hold the handover open."""
-    monkeypatch.setattr(audio_module, "PREFETCH_HANDOVER_TIMEOUT", 0.1)
+    """A source that delivers just in time does not hold the flow at the handover."""
+    first_item = flow_queue_item("item-1", "First")
+    second_item = flow_queue_item("item-2", "Second")
+    audio, queue, _mass = two_track_flow_audio(
+        monkeypatch, next_item=second_item, load_next=[second_item, QueueEmpty]
+    )
+    sample_size = TEST_PCM_FORMAT.pcm_sample_size
+    next_chunk_delivered = asyncio.Event()
+    opened: list[str] = []
+
+    async def _item_stream(
+        queue_item: SimpleNamespace, *_args: object, **_kwargs: object
+    ) -> AsyncGenerator[bytes]:
+        opened.append(queue_item.queue_item_id)
+        seconds = 40 if queue_item is first_item else 20
+        for second in range(seconds):
+            if queue_item is second_item and second == 1:
+                # the source has delivered its first second and is still on its way
+                await next_chunk_delivered.wait()
+            yield b"\x10\x20" * (sample_size // 2)
+            await asyncio.sleep(0)
+
+    monkeypatch.setattr(audio, "get_queue_item_stream", _item_stream)
+    stream = audio.get_queue_flow_stream(
+        cast("Any", queue), cast("Any", first_item), TEST_PCM_FORMAT, session_id="session-1"
+    )
+
+    # the whole outgoing track and the incoming audio already in hand come out while the
+    # incoming source is still on its way to its next chunk
+    emitted = 0
+    async with asyncio.timeout(2):
+        while emitted < sample_size * 41:
+            emitted += len(await anext(stream))
+    next_chunk_delivered.set()
+    emitted += await _drain(stream)
+
+    assert emitted == sample_size * 60
+    assert opened == ["item-1", "item-2"]
+
+
+async def _collecting_prefetcher(
+    stream: AsyncGenerator[bytes],
+) -> tuple[Any, SimpleNamespace]:
+    """
+    Return a prefetcher collecting the given stream, once it has its first chunk in hand.
+
+    :param stream: The incoming track's stream.
+    :return: The prefetcher and the queue item it collects for.
+    """
     prefetcher = audio_module._IncomingFadePrefetcher(
         cast("Any", MagicMock()), TEST_PCM_FORMAT, "session-1"
     )
-    stalled = asyncio.Event()
-
-    async def _stalled_stream() -> AsyncGenerator[bytes]:
-        # the source went quiet: the collector blocks here, never seeing a new target
-        await stalled.wait()
-        yield b""
-
     streamdetails = SimpleNamespace(stream_error=False)
     queue_item = SimpleNamespace(queue_item_id="item-2", streamdetails=streamdetails)
-    stream = _stalled_stream()
     prefetcher._queue_item_id = "item-2"
     prefetcher._streamdetails = cast("Any", streamdetails)
     prefetcher._seek_position = 0
     prefetcher._stream = stream
+    prefetcher._read_ahead = MagicMock()
     prefetcher._chunks = deque()
     prefetcher._target = TEST_PCM_FORMAT.pcm_sample_size * 45
     prefetcher._task = asyncio.create_task(prefetcher._collect(stream, prefetcher._chunks))
+    async with asyncio.timeout(1):
+        while not prefetcher._chunks:
+            await asyncio.sleep(0)
+    return prefetcher, queue_item
 
-    # the flow stream opens the track itself rather than waiting on a dead prefetch;
+
+async def test_prefetch_handover_does_not_wait_for_a_stalled_source() -> None:
+    """A source that stopped delivering must not hold the handover open."""
+    source_resumed = asyncio.Event()
+
+    async def _stalling_stream() -> AsyncGenerator[bytes]:
+        yield b"first"
+        # the source went quiet: the collector's read of the next chunk blocks here
+        await source_resumed.wait()
+        yield b"second"
+
+    prefetcher, queue_item = await _collecting_prefetcher(_stalling_stream())
+
     # the timeout keeps a regression here a failure instead of a hung test run
-    async with asyncio.timeout(10):
-        assert await prefetcher.take(cast("Any", queue_item), 0) is None
+    async with asyncio.timeout(1):
+        handed_over = await prefetcher.take(cast("Any", queue_item), 0)
+    assert handed_over is not None
+    assert prefetcher.collected_at_handover == len(b"first")
+    assert await anext(handed_over) == b"first"
+    # the read that was in flight at the handover completes on the stream handed on
+    next_chunk = asyncio.ensure_future(anext(handed_over))
+    await asyncio.sleep(0)
+    assert not next_chunk.done()
+    source_resumed.set()
+    assert await next_chunk == b"second"
+    assert [chunk async for chunk in handed_over] == []
+
+
+@pytest.mark.parametrize("release", ["prefetch_closed", "stream_closed", "reader_cancelled"])
+async def test_a_read_in_flight_is_released_with_the_stream(release: str) -> None:
+    """The incoming source is released while a read of it is still in flight."""
+    source_released = asyncio.Event()
+
+    async def _stalling_stream() -> AsyncGenerator[bytes]:
+        try:
+            yield b"first"
+            await asyncio.Event().wait()
+            yield b"never"  # pragma: no cover
+        finally:
+            source_released.set()
+
+    prefetcher, queue_item = await _collecting_prefetcher(_stalling_stream())
+
+    async with asyncio.timeout(1):
+        if release == "prefetch_closed":
+            await prefetcher.close()
+        else:
+            handed_over = await prefetcher.take(cast("Any", queue_item), 0)
+            assert handed_over is not None
+            assert await anext(handed_over) == b"first"
+            if release == "stream_closed":
+                await handed_over.aclose()
+            else:
+                reader = asyncio.ensure_future(anext(handed_over))
+                await asyncio.sleep(0)
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+                assert reader.cancelled()
+
+    assert source_released.is_set()
 
 
 async def test_enable_crossfade_mid_session_applies_after_current_track(
