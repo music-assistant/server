@@ -15,6 +15,10 @@ Music Assistant's core controller for the music library. It aggregates and norma
 - `helpers.py`: stateless helper functions (needing no controller state) used by the controller.
 - `strings.json`: translatable strings for this module (`core.music.*`), including the `manifest` name/description.
 
+## Library Search
+
+Library searches try literal matches first. If that leaves room, the shared media controller retrieves candidates from the trigram FTS index, ranked by trigram overlap and capped per query, then uses RapidFuzz (80% cutoff) to fill the remaining results. Artist and album searches additionally normalize number words only when the literal search has no matches; ambiguous spoken-number phrases can get a second, alternate grouping pass after the primary fuzzy pass misses. Album and track searches resolve matching library artists and search related items by artist ID and canonical name. For spaced-dash queries, each possible boundary is tried; a boundary is accepted only when fuzzy or literal title matching finds an item related to its resolved artist, preventing title-only matches from another artist while allowing dashes in artist names.
+
 ## Architecture & Design Notes
 
 - **Layering / dependency direction.** `MusicController` is the orchestrator; the `media/` sub-controllers hold the type-specific logic. The sub-controllers never import `MusicController` back, keeping the dependency direction one-way and avoiding import cycles.

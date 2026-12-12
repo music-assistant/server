@@ -466,44 +466,23 @@ class LocalFileSystemProvider(MusicProvider):
     ) -> SearchResults:
         """Perform search on this file based musicprovider."""
         result = SearchResults()
-        # searching the filesystem is slow and unreliable,
-        # so instead we just query the db...
-        if media_types is None or MediaType.TRACK in media_types:
-            result.tracks = await self.mass.music.tracks.get_library_items_by_query(
-                search=search_query, provider_filter=[self.instance_id], limit=limit
-            )
-
-        if media_types is None or MediaType.ALBUM in media_types:
-            result.albums = await self.mass.music.albums.get_library_items_by_query(
-                search=search_query,
+        search_targets = (
+            (MediaType.TRACK, "tracks", self.mass.music.tracks),
+            (MediaType.ALBUM, "albums", self.mass.music.albums),
+            (MediaType.ARTIST, "artists", self.mass.music.artists),
+            (MediaType.PLAYLIST, "playlists", self.mass.music.playlists),
+            (MediaType.AUDIOBOOK, "audiobooks", self.mass.music.audiobooks),
+            (MediaType.PODCAST, "podcasts", self.mass.music.podcasts),
+        )
+        for media_type, result_field, controller in search_targets:
+            if media_types is not None and media_type not in media_types:
+                continue
+            items = await controller.search_library_items(
+                search_query,
+                limit,
                 provider_filter=[self.instance_id],
-                limit=limit,
             )
-
-        if media_types is None or MediaType.ARTIST in media_types:
-            result.artists = await self.mass.music.artists.get_library_items_by_query(
-                search=search_query,
-                provider_filter=[self.instance_id],
-                limit=limit,
-            )
-        if media_types is None or MediaType.PLAYLIST in media_types:
-            result.playlists = await self.mass.music.playlists.get_library_items_by_query(
-                search=search_query,
-                provider_filter=[self.instance_id],
-                limit=limit,
-            )
-        if media_types is None or MediaType.AUDIOBOOK in media_types:
-            result.audiobooks = await self.mass.music.audiobooks.get_library_items_by_query(
-                search=search_query,
-                provider_filter=[self.instance_id],
-                limit=limit,
-            )
-        if media_types is None or MediaType.PODCAST in media_types:
-            result.podcasts = await self.mass.music.podcasts.get_library_items_by_query(
-                search=search_query,
-                provider_filter=[self.instance_id],
-                limit=limit,
-            )
+            setattr(result, result_field, items)
         return result
 
     async def browse(self, path: str) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:

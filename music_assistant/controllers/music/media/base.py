@@ -6,7 +6,7 @@ import asyncio
 import logging
 import random
 from abc import ABCMeta, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -86,7 +86,11 @@ from music_assistant.controllers.music.constants import (
 )
 from music_assistant.controllers.music.helpers import (
     ResumePoint,
+    fuzzy_search_clause,
+    fuzzy_search_items,
     mappings_within_sources,
+    number_search_fallback_variants,
+    number_search_variants,
     preferred_thumb,
     provider_mappings_from_urls,
     search_name_match_clause,
@@ -891,9 +895,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         # create safe search string
         search_query = search_query.replace("/", " ").replace("'", "")
         if provider_instance_id_or_domain == "library":
-            return await self.library_items(
-                search=search_query, limit=limit, summary=False, collapse_collections=False
-            )
+            return await self.search_library_items(search_query, limit)
         if not (prov := self.mass.music.get_visible_provider(provider_instance_id_or_domain)):
             return []
         if prov.type != ProviderType.MUSIC:
@@ -925,6 +927,127 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 return cast("list[ItemCls]", searchresult.radio)
             case _:
                 return []
+
+    async def search_library_items(
+        self,
+        search_query: str,
+        limit: int,
+        provider_filter: list[str] | None = None,
+    ) -> list[ItemCls]:
+        """Search library items literally first, then fill remaining slots with fuzzy matches."""
+        if limit <= 0:
+            return []
+        if self.media_type in (MediaType.ALBUM, MediaType.TRACK) and " - " in search_query:
+            separators: list[int] = []
+            search_from = 0
+            while (separator_index := search_query.find(" - ", search_from)) >= 0:
+                separators.append(separator_index)
+                search_from = separator_index + 3
+            matches: dict[str, ItemCls] = {}
+            for separator_index in separators:
+                if len(matches) >= limit:
+                    break
+                artist_query = search_query[:separator_index].strip()
+                title_query = search_query[separator_index + 3 :].strip()
+                if not artist_query or not title_query:
+                    continue
+                artists = await self.mass.music.artists.search_library_items(
+                    artist_query, limit, provider_filter
+                )
+                artist_matches = [artist for artist in artists if isinstance(artist, Artist)]
+                for item in await self._search_library_items_by_artists(
+                    title_query, artist_matches, limit - len(matches), provider_filter
+                ):
+                    matches.setdefault(item.item_id, item)
+                    if len(matches) >= limit:
+                        break
+            if not matches:
+                return await self.library_items(
+                    search=search_query,
+                    limit=limit,
+                    provider=provider_filter,
+                    summary=False,
+                )
+            return list(matches.values())
+
+        exact_items = await self.library_items(
+            search=search_query,
+            limit=limit,
+            provider=provider_filter,
+            summary=False,
+        )
+        if len(exact_items) >= limit:
+            return exact_items
+        normalize_numbers = self.media_type in (MediaType.ARTIST, MediaType.ALBUM)
+        candidate_terms = [search_query]
+        if not exact_items and normalize_numbers:
+            candidate_terms.extend(number_search_variants(search_query))
+        query_params: dict[str, Any] = {}
+        fuzzy_clause = fuzzy_search_clause(self.db_table, candidate_terms, query_params)
+        fuzzy_matches: list[MediaItemType] = []
+        if fuzzy_clause is not None:
+            candidates = await self.get_library_items_by_query(
+                limit=0,
+                provider_filter=self._ensure_provider_filter(provider_filter),
+                extra_query_parts=[fuzzy_clause, *self.listing_filter(query_params)],
+                extra_query_params=query_params,
+                in_library_only=True,
+                summary=True,
+            )
+            exact_ids = {item.item_id for item in exact_items}
+            fuzzy_candidates: Sequence[MediaItemType] = [
+                item for item in candidates if item.item_id not in exact_ids
+            ]
+            fuzzy_matches = await asyncio.to_thread(
+                fuzzy_search_items,
+                search_query,
+                fuzzy_candidates,
+                limit - len(exact_items),
+                normalize_numbers=normalize_numbers and not exact_items,
+            )
+        if not fuzzy_matches and normalize_numbers and not exact_items:
+            fallback_terms = number_search_fallback_variants(search_query)
+            if fallback_terms:
+                fallback_params: dict[str, Any] = {}
+                fallback_clause = fuzzy_search_clause(
+                    self.db_table, [search_query, *fallback_terms], fallback_params
+                )
+                if fallback_clause is not None:
+                    fallback_candidates = await self.get_library_items_by_query(
+                        limit=0,
+                        provider_filter=self._ensure_provider_filter(provider_filter),
+                        extra_query_parts=[
+                            fallback_clause,
+                            *self.listing_filter(fallback_params),
+                        ],
+                        extra_query_params=fallback_params,
+                        in_library_only=True,
+                        summary=True,
+                    )
+                    fuzzy_matches = await asyncio.to_thread(
+                        fuzzy_search_items,
+                        search_query,
+                        fallback_candidates,
+                        limit,
+                        normalize_numbers=True,
+                        alternate_number_grouping=True,
+                    )
+        results: list[ItemCls] = [
+            *exact_items,
+            *await asyncio.gather(*(self.get_library_item(item.item_id) for item in fuzzy_matches)),
+        ]
+        if self.media_type not in (MediaType.ALBUM, MediaType.TRACK) or limit <= len(results):
+            return results
+        artist_results = await self.mass.music.artists.search_library_items(
+            search_query, limit, provider_filter
+        )
+        artists = [artist for artist in artist_results if isinstance(artist, Artist)]
+        related_items = await self._search_library_items_by_artists(
+            None, artists, limit, provider_filter
+        )
+        merged_items: dict[str, ItemCls] = {item.item_id: item for item in results}
+        merged_items.update((item.item_id, item) for item in related_items)
+        return list(merged_items.values())[:limit]
 
     async def get_collection(
         self,
@@ -3059,6 +3182,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         """
         seen: set[Any] = set()
         merged: list[ItemCls] = []
+        fallback_kwargs = {k: v for k, v in call_kwargs.items() if k != "artist_ids"}
         # iterate the canonical names in a stable order, and fetch each from the start so the
         # offset/limit window can be applied to the merged, de-duplicated result set
         for name in sorted(await self.mass.translations.reverse_lookup_media_names(search_query)):
@@ -3067,13 +3191,96 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 limit=limit + offset,
                 offset=0,
                 _localized_fallback=False,
-                **call_kwargs,
+                **fallback_kwargs,
                 random_seed=random_seed,
             ):
                 if item.item_id not in seen:
                     seen.add(item.item_id)
                     merged.append(item)
         return merged[offset : offset + limit]
+
+    async def _search_library_items_by_artists(
+        self,
+        title_query: str | None,
+        artists: Sequence[Artist],
+        limit: int,
+        provider_filter: list[str] | None = None,
+    ) -> list[ItemCls]:
+        """Search albums or tracks related to resolved library artists."""
+        if self.media_type not in (MediaType.ALBUM, MediaType.TRACK) or not artists or limit <= 0:
+            return []
+        relation_table, relation_item_column = (
+            (DB_TABLE_ALBUM_ARTISTS, "album_id")
+            if self.media_type == MediaType.ALBUM
+            else (DB_TABLE_TRACK_ARTISTS, "track_id")
+        )
+        exact_params: dict[str, Any] = {}
+        related_artist_clauses: list[str] = []
+        for index, artist in enumerate(artists):
+            artist_id_param = f"search_artist_id_{index}"
+            exact_params[artist_id_param] = artist.item_id
+            artist_name_clause = search_name_match_clause(
+                "artists",
+                create_safe_string(artist.name, True, True),
+                f"artist_name_{index}",
+                exact_params,
+            )
+            related_artist_clauses.append(
+                f"(related_artist.artist_id = :{artist_id_param} AND {artist_name_clause})"
+            )
+        relation_clause = (
+            f"{self.db_table}.item_id IN (SELECT related_artist.{relation_item_column} "
+            f"FROM {relation_table} AS related_artist "
+            "JOIN artists ON artists.item_id = related_artist.artist_id "
+            f"WHERE {' OR '.join(related_artist_clauses)})"
+        )
+        exact_query_parts = [relation_clause]
+        if title_query:
+            exact_query_parts.append(
+                search_name_match_clause(
+                    self.db_table,
+                    create_safe_string(title_query, True, True),
+                    "search_related_title",
+                    exact_params,
+                )
+            )
+        exact_items = await self.get_library_items_by_query(
+            limit=limit,
+            provider_filter=self._ensure_provider_filter(provider_filter),
+            extra_query_parts=[*exact_query_parts, *self.listing_filter(exact_params)],
+            extra_query_params=exact_params,
+            in_library_only=True,
+        )
+        if not title_query or limit <= len(exact_items):
+            return exact_items
+
+        fuzzy_params: dict[str, Any] = {}
+        fuzzy_clause = fuzzy_search_clause(self.db_table, [title_query], fuzzy_params)
+        if fuzzy_clause is None:
+            return exact_items
+        artist_ids = [artist.item_id for artist in artists]
+        for index, artist_id in enumerate(artist_ids):
+            fuzzy_params[f"search_artist_id_{index}"] = artist_id
+            fuzzy_params[f"artist_name_{index}"] = exact_params[f"artist_name_{index}"]
+        fuzzy_candidates = await self.get_library_items_by_query(
+            limit=0,
+            provider_filter=self._ensure_provider_filter(provider_filter),
+            extra_query_parts=[fuzzy_clause, relation_clause, *self.listing_filter(fuzzy_params)],
+            extra_query_params=fuzzy_params,
+            in_library_only=True,
+            summary=True,
+        )
+        exact_ids = {item.item_id for item in exact_items}
+        fuzzy_candidates = [item for item in fuzzy_candidates if item.item_id not in exact_ids]
+        fuzzy_matches = await asyncio.to_thread(
+            fuzzy_search_items, title_query, fuzzy_candidates, limit - len(exact_items)
+        )
+        if not fuzzy_matches:
+            return exact_items
+        return [
+            *exact_items,
+            *await asyncio.gather(*(self.get_library_item(item.item_id) for item in fuzzy_matches)),
+        ]
 
     @abstractmethod
     async def _add_library_item(
