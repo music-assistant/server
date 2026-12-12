@@ -130,10 +130,10 @@ RAOP_DEFAULT_PORT: Final[int] = 5000
 AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS: Final[int] = 2500
 # Floor for the anchor of a late joiner whose binary reported a readiness
 # projection; the projection plus AIRPLAY_CLOCK_READY_LEAD_MS governs the anchor
-# otherwise. It covers the START's trip to the binary, the binary's own 250 ms
-# floor and the receiver rendering from an anchor it accepts at once (a receiver
-# needs about 0.6 s after accepting an anchor to play from it).
-AIRPLAY_LATE_JOIN_PROJECTED_HEADROOM_MS: Final[int] = 1000
+# otherwise. It covers the join's two waits for the session lock before the joiner
+# is primed (one feed round each, up to ~0.4 s, see AIRPLAY_FEED_SLICE_MS) and the
+# ~0.55 s of audio a receiver needs ahead of its anchor to start on it.
+AIRPLAY_LATE_JOIN_PROJECTED_HEADROOM_MS: Final[int] = 1300
 # How long a group start, a join or the Sendspin bridge waits for the binary's
 # first receiver-clock projection ([STATUS] clock_ready with state=probing|
 # ready). The binary emits its first line right after [STATUS] connected and
@@ -328,10 +328,14 @@ AIRPLAY_SILENT_MEMBER_JOIN_POLL_INTERVAL: Final[float] = 0.25
 # Longest the session waits on the Apple TV of a set (a flush, a START, or an audio write once
 # it was started) before it plays on without it.
 AIRPLAY_SILENT_MEMBER_TIMEOUT: Final[float] = 5.0
+# Longest piece of a source chunk the feed writes to the members in one round. A round holds
+# the session lock until every member took its piece, which goes at playback speed, so a late
+# joiner (or any other user of that lock) waits for about this long.
+AIRPLAY_FEED_SLICE_MS: Final[int] = 200
 # How long a member that plays may keep the others of its group waiting for its audio write,
 # counted from the first of them taking theirs, before it is taken out to re-join. It stays
 # under the 4 s the binary's input ring holds at the hi-res rate, so the others never run dry,
-# and well over the one chunk (about a second) an ordinary write waits for.
+# and well over the one feed slice an ordinary write waits for.
 AIRPLAY_MEMBER_WRITE_GRACE: Final[float] = 3.0
 # Steps in which that wait is counted: a stalled event loop holds up every write alike, so a
 # step that ran late does not count.

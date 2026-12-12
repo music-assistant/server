@@ -21,6 +21,7 @@ from .constants import (
     AIRPLAY_CLOCK_READY_LEAD_MS,
     AIRPLAY_CLOCK_READY_TIMEOUT_MS,
     AIRPLAY_COLD_GROUP_START_LEAD_MS,
+    AIRPLAY_FEED_SLICE_MS,
     AIRPLAY_FEED_START_TIMEOUT,
     AIRPLAY_GROUP_START_LEAD_MS,
     AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS,
@@ -1093,11 +1094,19 @@ class AirPlayStreamSession:
     async def _audio_streamer(self, audio_source: AsyncGenerator[bytes]) -> None:
         """Stream audio to all players."""
         stream_error: BaseException | None = None
+        slice_size = self._pcm_byte_rate * AIRPLAY_FEED_SLICE_MS // 1000
+        slice_size -= slice_size % self._pcm_frame_size
+        # each slice is a write round of its own, so the session lock comes free between them
+        feed = (
+            source_chunk[start : start + slice_size]
+            async for source_chunk in audio_source
+            for start in range(0, len(source_chunk), slice_size)
+        )
         try:
             # the loop below leaves early once the clients are gone; closing the source
             # from here releases its decoders instead of waiting on the garbage collector
-            async with aclosing(audio_source):
-                async for chunk in audio_source:
+            async with aclosing(audio_source), aclosing(feed):
+                async for chunk in feed:
                     if not self.sync_clients:
                         break
 
@@ -2171,6 +2180,11 @@ class AirPlayStreamSession:
             audio_output=audio_output,
         )
         await ffmpeg.start()
+        assert ffmpeg.proc
+        assert ffmpeg.proc.stdin
+        # without a write buffer a write waits until its slice reached the pipe, so a feed
+        # round holds the session lock for about one slice
+        ffmpeg.proc.stdin.transport.set_write_buffer_limits(high=0)
         self._player_ffmpeg[player.protocol_id] = ffmpeg
 
 

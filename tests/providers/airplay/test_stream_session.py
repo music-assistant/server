@@ -20,6 +20,7 @@ from music_assistant.providers.airplay.constants import (
     AIRPLAY_CLOCK_READY_LEAD_MS,
     AIRPLAY_CLOCK_READY_TIMEOUT_MS,
     AIRPLAY_COLD_GROUP_START_LEAD_MS,
+    AIRPLAY_FEED_SLICE_MS,
     AIRPLAY_GROUP_START_LEAD_MS,
     AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS,
     AIRPLAY_LATE_JOIN_PROJECTED_HEADROOM_MS,
@@ -1146,6 +1147,39 @@ async def test_start_player_ffmpeg_wires_persistent_cli_stdin() -> None:
     assert ffmpeg_factory.call_args.kwargs["audio_output"] == 77
     new_ffmpeg.start.assert_awaited_once()
     assert session._player_ffmpeg[player.protocol_id] is new_ffmpeg
+
+
+@pytest.mark.asyncio
+async def test_start_player_ffmpeg_keeps_no_write_buffer_on_the_member_stdin() -> None:
+    """A feed write to a member returns once its audio reached the pipe, not before."""
+    session = _make_session(0, 0)
+    player: Any = session.sync_clients[0]
+    stream = _stream_defaults(MagicMock())
+    stream.pcm_format = session.pcm_format
+    stream._cli_proc = MagicMock()
+    ffmpeg_stdin = MagicMock()
+    new_ffmpeg = MagicMock(proc=None)
+
+    async def start() -> None:
+        new_ffmpeg.proc = MagicMock(stdin=ffmpeg_stdin)
+
+    new_ffmpeg.start = AsyncMock(side_effect=start)
+
+    with (
+        patch(
+            "music_assistant.providers.airplay.stream_session.get_final_output_format",
+            return_value=MagicMock(),
+        ),
+        patch(
+            "music_assistant.providers.airplay.stream_session.get_media_session_id",
+            return_value="session-id",
+        ),
+        patch("music_assistant.providers.airplay.stream_session.FFMpeg", return_value=new_ffmpeg),
+    ):
+        await session._start_player_ffmpeg(player, MagicMock(), stream)
+
+    # set on the stdin of the process the start spawned
+    ffmpeg_stdin.transport.set_write_buffer_limits.assert_called_once_with(high=0)
 
 
 @pytest.mark.asyncio
@@ -2449,6 +2483,44 @@ async def test_write_chunk_drains_skip_counter_across_chunks() -> None:
     # first chunk fully consumed, second chunk sliced in half, third whole
     assert written == [b"\x02" * (PCM_SAMPLE_SIZE // 2), chunk_three]
     assert session._client_skip_bytes[player.protocol_id] == 0
+
+
+@pytest.mark.asyncio
+async def test_feed_frees_the_session_lock_between_slices_of_a_source_chunk() -> None:
+    """A late joiner gets the session lock after one feed slice, not after a whole chunk."""
+    session = _make_session(0, 0)
+    slice_size = PCM_SAMPLE_SIZE * AIRPLAY_FEED_SLICE_MS // 1000
+    # a second of audio that differs at every offset, so a lost or reordered byte shows
+    chunk = (bytes(range(251)) * (PCM_SAMPLE_SIZE // 251 + 1))[:PCM_SAMPLE_SIZE]
+    written: list[bytes] = []
+    fed_when_locked: list[int] = []
+    contenders: list[asyncio.Task[None]] = []
+
+    async def take_lock() -> None:
+        async with session._lock:
+            fed_when_locked.append(session._pcm_total_fed)
+
+    async def capture_write(_player: Any, piece: bytes) -> None:
+        if not contenders:
+            # a late joiner asks for the lock while the first round holds it
+            contenders.append(asyncio.create_task(take_lock()))
+            await asyncio.sleep(0)
+        written.append(piece)
+
+    async def source() -> AsyncGenerator[bytes]:
+        yield chunk
+
+    with patch.object(session, "_write_chunk_to_player", side_effect=capture_write):
+        await session._audio_streamer(source())
+    await asyncio.gather(*contenders)
+
+    # the joiner got the lock right after the first slice, not after the whole chunk
+    assert fed_when_locked == [slice_size]
+    assert len(written) == PCM_SAMPLE_SIZE // slice_size
+    assert all(
+        len(piece) <= slice_size and len(piece) % session._pcm_frame_size == 0 for piece in written
+    )
+    assert b"".join(written) == chunk
 
 
 def test_effective_start_time_adds_reference_member_shift() -> None:

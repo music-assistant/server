@@ -363,7 +363,10 @@ The `AirPlayStreamSession` class in [stream_session.py](stream_session.py) manag
 
 3. **Audio Streaming** (`_audio_streamer()` method)
    - Receives PCM audio chunks from Music Assistant core
-   - Distributes chunks to all players via FFmpeg
+   - Distributes chunks to all players via FFmpeg, in pieces of at most
+     `AIRPLAY_FEED_SLICE_MS` of audio, one write round each: a round holds the session
+     lock until every member took its piece, so a late joiner waits for one round
+     rather than a whole source chunk
    - Tracks elapsed time based on bytes sent
    - Handles silence padding if audio source is slow
 
