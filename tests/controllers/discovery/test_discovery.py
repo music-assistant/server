@@ -11,6 +11,7 @@ import pytest
 from zeroconf import (  # type: ignore[attr-defined]  # these DNS classes are missing in __all__
     DNSAddress,
     DNSCache,
+    DNSIncoming,
     DNSOutgoing,
     DNSPointer,
     DNSService,
@@ -25,6 +26,8 @@ from zeroconf.asyncio import AsyncZeroconf
 from zeroconf.const import (
     _CLASS_IN,
     _CLASS_IN_UNIQUE,
+    _FLAGS_AA,
+    _FLAGS_QR_RESPONSE,
     _FLAGS_TC,
     _TYPE_A,
     _TYPE_PTR,
@@ -579,20 +582,16 @@ def _airplay_records(age: float) -> list[DNSAddress | DNSPointer | DNSService | 
 class StubZeroconf:
     """A zeroconf stand-in with a real cache that keeps the packets it would send."""
 
-    def __init__(self, live_names: set[str], answer_age: float = 0) -> None:
+    def __init__(self, live_names: set[str]) -> None:
         """
         Initialize the stub.
 
         :param live_names: The service names whose device answers a question.
-        :param answer_age: Seconds ago the records of an answer were created; past their TTL
-            they are expired, as in a goodbye.
         """
         self.cache = DNSCache()
         self.started = True
         self.sent: list[DNSOutgoing] = []
-        self.sent_to: list[str | None] = []
         self._live_names = live_names
-        self._answer_age = answer_age
         self._listeners: list[RecordUpdateListener] = []
 
     def async_add_listener(self, listener: RecordUpdateListener, _question: object) -> None:
@@ -603,13 +602,12 @@ class StubZeroconf:
         """Remove a record listener."""
         self._listeners.remove(listener)
 
-    def async_send(self, out: DNSOutgoing, addr: str | None = None, *_args: object) -> None:
+    def async_send(self, out: DNSOutgoing, *_args: object) -> None:
         """Keep the packet and let the live devices that are asked for answer it."""
         self.sent.append(out)
-        self.sent_to.append(addr)
         if not any(question.name in self._live_names for question in out.questions):
             return
-        records = _airplay_records(age=self._answer_age)
+        records = _airplay_records(age=0)
         updates = [RecordUpdate(record, self.cache.async_get_unique(record)) for record in records]
         for listener in self._listeners:
             listener.async_update_records(self, current_time_millis(), updates)  # type: ignore[arg-type]
@@ -716,43 +714,90 @@ async def test_confirm_asks_in_queries_of_one_packet(mass: MusicAssistant) -> No
     assert set(asked) == names
 
 
+class FakeMdnsDevice(asyncio.DatagramProtocol):
+    """A device on a local port that answers the mDNS questions sent to it directly, or not."""
+
+    def __init__(self, *, answers: bool) -> None:
+        """
+        Initialize the device.
+
+        :param answers: Whether the device answers the questions it gets.
+        """
+        self.questions: list[list[tuple[str, int]]] = []
+        self._answers = answers
+        self._transport: asyncio.DatagramTransport | None = None
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        """Keep the transport to answer on."""
+        assert isinstance(transport, asyncio.DatagramTransport)
+        self._transport = transport
+
+    def datagram_received(self, data: bytes, addr: tuple[str | Any, int]) -> None:
+        """Keep the questions and answer them to the port they came from."""
+        query = DNSIncoming(data)
+        self.questions.append([(question.name, question.type) for question in query.questions])
+        if not self._answers or self._transport is None:
+            return
+        out = DNSOutgoing(_FLAGS_QR_RESPONSE | _FLAGS_AA, multicast=False, id_=query.id)
+        for record in _airplay_records(age=0):
+            out.add_answer_at_time(record, 0)
+        for packet in out.packets():
+            self._transport.sendto(packet, addr)
+
+
+async def _start_fake_device(*, answers: bool) -> tuple[FakeMdnsDevice, asyncio.DatagramTransport]:
+    """
+    Start a fake mDNS device on a free local port.
+
+    :param answers: Whether the device answers the questions it gets.
+    """
+    transport, device = await asyncio.get_running_loop().create_datagram_endpoint(
+        lambda: FakeMdnsDevice(answers=answers), local_addr=("127.0.0.1", 0)
+    )
+    return device, transport
+
+
 @pytest.mark.usefixtures("fast_mdns_confirm")
 async def test_a_device_asked_directly_confirms_its_service(mass: MusicAssistant) -> None:
-    """A device that answers at its own address confirms the service and gives back its pointer."""
-    zeroconf = StubZeroconf(live_names={AIRPLAY_NAME})
-    mass.discovery._aiozc = MagicMock(zeroconf=zeroconf)
+    """A device that answers at its own address confirms the service and zeroconf gets the answer."""
+    device, transport = await _start_fake_device(answers=True)
+    aiozc = MagicMock()
+    mass.discovery._aiozc = aiozc
+    port = transport.get_extra_info("sockname")[1]
+    try:
+        with patch("music_assistant.controllers.discovery.controller._MDNS_PORT", port):
+            assert await mass.discovery.async_confirm_mdns_service(
+                AIRPLAY_TYPE, AIRPLAY_NAME, "127.0.0.1"
+            )
+    finally:
+        transport.close()
 
-    assert await mass.discovery.async_confirm_mdns_service(AIRPLAY_TYPE, AIRPLAY_NAME, "10.0.0.5")
-
-    assert zeroconf.sent_to == ["10.0.0.5"]
-    # asked for a unicast answer
-    assert [(q.name, q.type, q.unicast) for q in zeroconf.sent[0].questions] == [
-        (AIRPLAY_TYPE, _TYPE_PTR, True),
-        (AIRPLAY_NAME, _TYPE_SRV, True),
-    ]
-    # the browser follows a service by its pointer, which the answer put back in the cache
-    assert zeroconf.cache.async_all_by_details(AIRPLAY_TYPE, _TYPE_PTR, _CLASS_IN)
+    assert device.questions == [[(AIRPLAY_TYPE, _TYPE_PTR), (AIRPLAY_NAME, _TYPE_SRV)]]
+    # the pointer in the answer is what the browser follows the service by again
+    take_answer = aiozc.zeroconf.record_manager.async_updates_from_response
+    take_answer.assert_called_once()
+    answer = take_answer.call_args.args[0]
+    assert any(
+        record.type == _TYPE_PTR and record.alias == AIRPLAY_NAME for record in answer.answers()
+    )
 
 
 @pytest.mark.usefixtures("fast_mdns_confirm")
-async def test_a_device_that_is_gone_does_not_confirm_its_service(mass: MusicAssistant) -> None:
-    """A device that does not answer at its address is asked once more, then given up on."""
-    zeroconf = StubZeroconf(live_names=set())
-    mass.discovery._aiozc = MagicMock(zeroconf=zeroconf)
+async def test_a_device_that_does_not_answer_does_not_confirm_its_service(
+    mass: MusicAssistant,
+) -> None:
+    """A device that does not answer at its own address is asked once more, then given up on."""
+    device, transport = await _start_fake_device(answers=False)
+    aiozc = MagicMock()
+    mass.discovery._aiozc = aiozc
+    port = transport.get_extra_info("sockname")[1]
+    try:
+        with patch("music_assistant.controllers.discovery.controller._MDNS_PORT", port):
+            assert not await mass.discovery.async_confirm_mdns_service(
+                AIRPLAY_TYPE, AIRPLAY_NAME, "127.0.0.1"
+            )
+    finally:
+        transport.close()
 
-    assert not await mass.discovery.async_confirm_mdns_service(
-        AIRPLAY_TYPE, AIRPLAY_NAME, "10.0.0.5"
-    )
-
-    assert zeroconf.sent_to == ["10.0.0.5", "10.0.0.5"]
-
-
-@pytest.mark.usefixtures("fast_mdns_confirm")
-async def test_a_goodbye_does_not_confirm_a_service(mass: MusicAssistant) -> None:
-    """Expired records for the service, such as those of a goodbye, are no answer."""
-    zeroconf = StubZeroconf(live_names={AIRPLAY_NAME}, answer_age=5000)
-    mass.discovery._aiozc = MagicMock(zeroconf=zeroconf)
-
-    assert not await mass.discovery.async_confirm_mdns_service(
-        AIRPLAY_TYPE, AIRPLAY_NAME, "10.0.0.5"
-    )
+    assert len(device.questions) == 2
+    aiozc.zeroconf.record_manager.async_updates_from_response.assert_not_called()

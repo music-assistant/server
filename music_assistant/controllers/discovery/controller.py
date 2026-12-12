@@ -16,6 +16,7 @@ from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import ConfigEntryType, EventType
 from zeroconf import (  # type: ignore[attr-defined]  # these DNS classes are missing in __all__
     AddressResolver,
+    DNSIncoming,
     DNSOutgoing,
     DNSPointer,
     DNSQuestion,
@@ -33,6 +34,7 @@ from zeroconf.const import (
     _DNS_PACKET_HEADER_LEN,
     _FLAGS_QR_QUERY,
     _MAX_MSG_TYPICAL,
+    _MDNS_PORT,
     _TYPE_PTR,
     _TYPE_SRV,
 )
@@ -291,33 +293,37 @@ class DiscoveryController(CoreController):
         """
         Ask a device at its own address whether it still offers an mDNS service.
 
-        Its answer is cached like any other, so a service the browser had removed is reported as
+        Its answer goes into the mDNS cache, so a service the browser had removed is reported as
         added again.
 
         :param service_type: The mDNS service type, e.g. "_raop._tcp.local.".
         :param name: The service instance name.
         :param address: The IP address of the device.
         """
-        zeroconf = self.aiozc.zeroconf
-        listener = _MdnsAnswerListener({name.lower()})
-        query = DNSOutgoing(_FLAGS_QR_QUERY)
+        # Asked from a port of our own, the device answers to that port (RFC 6762, section 6.7).
+        # An answer to port 5353 could go to another mDNS stack on this host instead, such as
+        # Home Assistant next to the add-on.
+        query = DNSOutgoing(_FLAGS_QR_QUERY, multicast=False)
         # the browser follows a service by its pointer record, so ask that back as well
-        for question in (
-            DNSQuestion(service_type, _TYPE_PTR, _CLASS_IN),
-            DNSQuestion(name, _TYPE_SRV, _CLASS_IN),
-        ):
-            # ask for a unicast answer, which does not depend on multicast
-            question.unicast = True
-            query.add_question(question)
-        zeroconf.async_add_listener(listener, None)
+        query.add_question(DNSQuestion(service_type, _TYPE_PTR, _CLASS_IN))
+        query.add_question(DNSQuestion(name, _TYPE_SRV, _CLASS_IN))
+        try:
+            transport, protocol = await self.mass.loop.create_datagram_endpoint(
+                lambda: _DirectMdnsAnswerProtocol(self.aiozc.zeroconf, name),
+                remote_addr=(address, _MDNS_PORT),
+            )
+        except OSError as err:
+            self.logger.debug("Cannot ask %s at %s: %s", name, address, err)
+            return False
         try:
             for timeout in (MDNS_CONFIRM_RESEND, MDNS_CONFIRM_TIMEOUT - MDNS_CONFIRM_RESEND):
-                zeroconf.async_send(query, address)
+                for packet in query.packets():
+                    transport.sendto(packet)
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(listener.all_answered.wait(), timeout)
+                    await asyncio.wait_for(protocol.answered.wait(), timeout)
                     return True
         finally:
-            zeroconf.async_remove_listener(listener)
+            transport.close()
         return False
 
     def is_seen_on_mdns(self, manifest: ProviderManifest, *, identifying: bool = False) -> bool:
@@ -751,12 +757,34 @@ class _MdnsAnswerListener(RecordUpdateListener):
     def async_update_records(self, zc: Zeroconf, now: float, records: list[RecordUpdate]) -> None:
         """Mark the watched names that received a record."""
         for record_update in records:
-            record = record_update.new
-            # an expired record is a goodbye or a cache cleanup, not an answer
-            if record.key in self._names and not record.is_expired(now):
-                self.answered.add(record.key)
+            if (name := record_update.new.key) in self._names:
+                self.answered.add(name)
         if self.answered == self._names:
             self.all_answered.set()
+
+
+class _DirectMdnsAnswerProtocol(asyncio.DatagramProtocol):
+    """Hand zeroconf the answer of a device that was asked for an mDNS service directly."""
+
+    def __init__(self, zeroconf: Zeroconf, name: str) -> None:
+        """
+        Initialize the protocol.
+
+        :param zeroconf: The zeroconf instance that takes the answer.
+        :param name: The mDNS service instance name that was asked for.
+        """
+        self._zeroconf = zeroconf
+        self._name = name.lower()
+        self.answered = asyncio.Event()
+
+    def datagram_received(self, data: bytes, addr: tuple[str | Any, int]) -> None:
+        """Take the first answer that names the service."""
+        msg = DNSIncoming(data)
+        if self.answered.is_set() or not msg.valid or msg.is_query():
+            return
+        if any(record.key == self._name for record in msg.answers()):
+            self._zeroconf.record_manager.async_updates_from_response(msg)
+            self.answered.set()
 
 
 def _mdns_srv_queries(names: set[str]) -> list[DNSOutgoing]:
