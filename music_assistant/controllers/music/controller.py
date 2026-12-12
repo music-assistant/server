@@ -160,6 +160,7 @@ from music_assistant.helpers.compare import (
     ALBUM_RETAIL_SUFFIX_KEYS,
     album_retail_suffix_sql_match,
     compare_album_name,
+    compare_artist_credit,
     compare_strings,
     compare_track,
     compare_version,
@@ -2425,13 +2426,20 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 if not compare_version(version, search_track.version):
                     continue
                 # check optional artist(s)
-                if artist_name and isinstance(search_track, Track):
-                    for artist in search_track.artists:
-                        if compare_strings(artist_name, artist.name, False):
-                            break
-                    else:
-                        # no artist match found: abort
-                        continue
+                if (
+                    artist_name
+                    and isinstance(search_track, Track)
+                    and not (
+                        any(
+                            compare_strings(artist_name, artist.name, False)
+                            for artist in search_track.artists
+                        )
+                        # a station credits several artists as one name
+                        or compare_artist_credit(artist_name, search_track.artists)
+                    )
+                ):
+                    # no artist match found: abort
+                    continue
                 # check optional album
                 if album_name and isinstance(search_track, Track):
                     track_album = search_track.album
