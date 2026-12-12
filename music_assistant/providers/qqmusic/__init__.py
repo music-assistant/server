@@ -1034,7 +1034,7 @@ class QQMusicProvider(MusicProvider):
                 track = self._parse_track(song.model_dump())
                 track.position = index
                 results.append(track)
-            except (InvalidDataError, TypeError, ValueError):
+            except InvalidDataError, TypeError, ValueError:
                 continue
         return results
 
