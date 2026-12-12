@@ -88,6 +88,8 @@ class PlayerQueueData:
     # runtime-only fields below; not persisted, reset to these defaults on restart
     prev_state: CompareState | None = None
     transitioning: bool = False
+    # Output protocol and monotonic deadline for retrying an in-place audiobook seek.
+    seek_retry: tuple[str, float] | None = None
     # the queue's own play action runs (a skip, a seek, a resume, a replace, a play now): it
     # goes on to the track that action plays, though its player can still report a pause until
     # that track plays

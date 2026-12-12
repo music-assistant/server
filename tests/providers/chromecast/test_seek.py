@@ -65,6 +65,7 @@ def test_can_seek_in_file(
     player = _player(model_name, cast_type, manufacturer, supports_seek=supports_seek)
 
     assert player.can_seek_in_file is expected
+    assert player.audiobook_seek_timeouts == ((5.0, 20.0) if expected else None)
 
 
 async def test_seek_keeps_the_playback_state() -> None:

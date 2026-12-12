@@ -369,6 +369,16 @@ class PlayerProtocol(ABC):
         return False
 
     @property
+    def audiobook_seek_timeouts(self) -> tuple[float, float] | None:
+        """
+        Return request and delivery timeouts in seconds for verifying a playing audiobook seek.
+
+        Only opt in if the player can acknowledge a seek without fetching the new audio.
+        Other players use their normal in-file seek without a timer.
+        """
+        return None
+
+    @property
     def requires_complete_files(self) -> bool:
         """
         Return if the player needs every file to have the length it declared.
