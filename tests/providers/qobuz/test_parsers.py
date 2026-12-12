@@ -238,6 +238,17 @@ class TestParseAlbum:
         # album type
         assert result.album_type == AlbumType.ALBUM
 
+    async def test_parse_album_sample_rate_is_int(self, mock_provider: QobuzProvider) -> None:
+        """Test a 44.1 kHz album gets an integer sample rate."""
+        album_obj = deepcopy(ALBUM_OBJ)
+        album_obj["maximum_sampling_rate"] = 44.1
+
+        result = await mock_provider._parse_album(album_obj)
+
+        sample_rate = next(iter(result.provider_mappings)).audio_format.sample_rate
+        assert type(sample_rate) is int
+        assert sample_rate == 44100
+
     @pytest.mark.parametrize(
         ("product_type", "expected"),
         [
@@ -343,6 +354,17 @@ class TestParseTrack:
         # image
         assert result.metadata.images is not None
         assert len(result.metadata.images) == 1
+
+    async def test_parse_track_sample_rate_is_int(self, mock_provider: QobuzProvider) -> None:
+        """Test a 44.1 kHz track gets an integer sample rate, as playlist files store it."""
+        track_obj = deepcopy(TRACK_OBJ)
+        track_obj["maximum_sampling_rate"] = 44.1
+
+        result = await mock_provider._parse_track(track_obj)
+
+        sample_rate = next(iter(result.provider_mappings)).audio_format.sample_rate
+        assert type(sample_rate) is int
+        assert sample_rate == 44100
 
     async def test_parse_track_performer_various_artists(
         self, mock_provider: QobuzProvider
