@@ -123,8 +123,9 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   starting an album, podcast, podcast episode, audiobook or radio station
   (`ORDERED_MEDIA_TYPES`) with *play* or *replace* switches shuffle off, because those are
   sequenced content, or a single endless stream for a radio station, rather than a pool of tracks.
-  An artist counts as sequenced too when it plays its albums under an album order. Top tracks, an
-  artist without library albums, and authors or narrators keep the queue's shuffle. An explicit
+  An artist counts as sequenced too when it plays its albums under an album order, or its top
+  tracks in rank order. Shuffled top tracks, an artist without library albums, and authors or
+  narrators keep the queue's shuffle. An explicit
   `shuffle` argument on `play_media` sets the queue's shuffle for every
   enqueue option and always wins, and the first item of a batch decides for the whole batch — it
   is the only media type known before the items are resolved. Switching shuffle on or off goes
@@ -787,8 +788,10 @@ the global value.
 How artists and albums expand into tracks: an artist plays its top tracks, its library tracks,
 its library tracks with the top tracks as fallback (`prefer_library`), or the tracks of its library
 albums; an album plays all of its tracks or only its library tracks. An artist plays its tracks
-shuffled, or its library albums in random or release order. An album played on its own goes
-through `_resolve_album`: one source, the album's loudness, and the play credited to the album.
+shuffled, its top tracks in the order the provider ranks them (falling back to the selected tracks
+when no provider ranks it), or its library albums in random or release order. An album played on
+its own goes through `_resolve_album`: one source, the album's loudness, and the play credited to
+the album.
 Inside an artist, a genre or an Endless Mix its tracks come from the album's track listing
 (`albums.tracks`, following the album selection), and each plays the best copy of that track.
 The album orders leave out singles. They fall back to shuffled tracks for the top tracks selection

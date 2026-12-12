@@ -136,9 +136,10 @@
     },
     "default_enqueue_order_artist": {
       "label": "Order to play an artist in",
-      "description": "With an album order, an artist plays its albums in your library, each as it plays on its own. Singles are left out. Top tracks, or an artist without albums in your library, play shuffled tracks.",
+      "description": "With an album order, an artist plays its albums in your library, each as it plays on its own. Singles are left out. The ranked order plays the artist's top tracks in the order the provider ranks them, falling back to the selected tracks when no provider ranks the artist. Any other order plays the selected tracks shuffled.",
       "options": {
         "shuffled_tracks": "Shuffled tracks",
+        "top_tracks_in_order": "Top tracks in rank order",
         "random_albums": "Albums in random order, each album in track order",
         "albums_by_release": "Albums by release year, oldest first"
       }
