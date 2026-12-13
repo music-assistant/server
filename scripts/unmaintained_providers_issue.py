@@ -103,7 +103,7 @@ def unmaintained_since(root: Path, manifest: Path) -> date:
     since: str | None = None
     for line in log.splitlines():
         sha, committed = line.split()
-        if json.loads(_git(root, "show", f"{sha}:{path}")).get("stage") != STAGE:
+        if _stage_at(root, sha, path) != STAGE:
             break
         since = committed
     if since is None:
@@ -254,6 +254,21 @@ def _announced_domains(body: str) -> set[str]:
     """
     match = _MARKER.search(body)
     return set(match.group(1).split()) if match else set()
+
+
+def _stage_at(root: Path, commit: str, path: str) -> str | None:
+    """
+    Return the stage of a manifest at a commit, None when the commit removed the manifest.
+
+    :param root: The root of the repository.
+    :param commit: The commit.
+    :param path: The path of the manifest in the repository.
+    :raises HistoryError: git failed.
+    """
+    if not _git(root, "ls-tree", "--name-only", commit, "--", path).strip():
+        return None
+    stage: str | None = json.loads(_git(root, "show", f"{commit}:{path}")).get("stage")
+    return stage
 
 
 def _git(root: Path, *args: str) -> str:

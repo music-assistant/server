@@ -77,15 +77,18 @@ def _listing(providers: list[UnmaintainedProvider], today: date = TODAY) -> dict
     }
 
 
-def _commit(repo: Path, domain: str, stage: str, day: str, indent: int | None = 2) -> None:
-    """Commit a manifest of a provider with a stage, as landed on a day."""
+def _commit(repo: Path, domain: str, stage: str | None, day: str, indent: int | None = 2) -> None:
+    """Commit a manifest of a provider with a stage, or its removal, as landed on a day."""
     manifest = repo / "music_assistant" / "providers" / domain / "manifest.json"
-    manifest.parent.mkdir(parents=True, exist_ok=True)
-    manifest.write_text(
-        json.dumps({"domain": domain, "name": domain.title(), "stage": stage}, indent=indent)
-        + "\n",
-        encoding="utf-8",
-    )
+    if stage is None:
+        manifest.unlink()
+    else:
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(
+            json.dumps({"domain": domain, "name": domain.title(), "stage": stage}, indent=indent)
+            + "\n",
+            encoding="utf-8",
+        )
     env = {
         **os.environ,
         "GIT_AUTHOR_NAME": "test",
@@ -130,6 +133,15 @@ def test_the_latest_change_to_unmaintained_counts(repo: Path) -> None:
     _commit(repo, "jellyfin", "unmaintained", "2026-04-30")
 
     assert unmaintained_providers(repo) == [_provider("jellyfin", date(2026, 4, 30))]
+
+
+def test_a_provider_that_came_back_counts_from_its_return(repo: Path) -> None:
+    """A provider that left the server and came back unmaintained counts from its return."""
+    _commit(repo, "qqmusic", "unmaintained", "2026-01-05")
+    _commit(repo, "qqmusic", None, "2026-02-02")
+    _commit(repo, "qqmusic", "unmaintained", "2026-06-01")
+
+    assert unmaintained_providers(repo) == [_provider("qqmusic", date(2026, 6, 1))]
 
 
 def test_providers_are_sorted_by_move_date(repo: Path) -> None:
