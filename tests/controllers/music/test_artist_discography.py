@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -309,22 +309,22 @@ async def test_discography_keeps_every_same_titled_release_group() -> None:
     """An identified library album is only the group it carries; same-titled groups stay listed."""
     library_album = _library_album("7", "OK Computer", RG_OK_COMPUTER)
     groups = [
-        _release_group(RG_OK_COMPUTER, "OK Computer", first_release_date="1997-05-21"),
+        _release_group(RG_OK_COMPUTER_REISSUE, "OK Computer", first_release_date="2017-06-23"),
         _release_group(
             RG_OK_COMPUTER_LIVE, "OK Computer", secondary_types=["Live"], first_release_date="1998"
         ),
-        _release_group(RG_OK_COMPUTER_REISSUE, "OK Computer", first_release_date="2017-06-23"),
+        _release_group(RG_OK_COMPUTER, "OK Computer", first_release_date="1997-05-21"),
     ]
     with _harness(_artist(), release_groups=groups, artist_albums=[library_album]) as harness:
         discography = await harness.discography()
 
-    assert discography[0] is library_album
+    assert discography[2] is library_album
     assert [album.uri for album in discography] == [
-        "library://album/7",
-        f"external://album/musicbrainz_releasegroupid:{RG_OK_COMPUTER_LIVE}",
         f"external://album/musicbrainz_releasegroupid:{RG_OK_COMPUTER_REISSUE}",
+        f"external://album/musicbrainz_releasegroupid:{RG_OK_COMPUTER_LIVE}",
+        "library://album/7",
     ]
-    assert [album.album_type for album in discography[1:]] == [AlbumType.LIVE, AlbumType.ALBUM]
+    assert [album.album_type for album in discography[:2]] == [AlbumType.ALBUM, AlbumType.LIVE]
 
 
 async def test_discography_name_matches_same_titled_release_groups_by_year() -> None:
@@ -354,9 +354,11 @@ async def test_discography_leaves_an_ambiguous_name_match_unresolved() -> None:
     with _harness(_artist(), release_groups=groups, artist_albums=[library_album]) as harness:
         discography = await harness.discography()
 
+    # it is listed on its own, after the groups it might be
     assert [album.uri for album in discography] == [
         f"external://album/musicbrainz_releasegroupid:{RG_OK_COMPUTER_REISSUE}",
         f"external://album/musicbrainz_releasegroupid:{RG_OK_COMPUTER}",
+        "library://album/7",
     ]
 
 
@@ -412,7 +414,7 @@ async def test_discography_identifies_an_artist_without_a_musicbrainz_id_in_memo
     harness.musicbrainz.browse_release_groups_by_artist.assert_awaited_once_with(ARTIST_MBID)
     assert artist.mbid is None
     assert harness.get_library_item.await_count == 1
-    assert len(discography) == 1
+    assert [album.name for album in discography] == ["In Rainbows", "OK Computer"]
     harness.assert_nothing_written()
 
 
@@ -490,15 +492,92 @@ async def test_discography_count_matches_the_searchable_release_groups() -> None
         _release_group(RG_OK_COMPUTER, "OK Computer"),
         _release_group(RG_KARMA_POLICE, "Karma Police", primary_type="Single"),
     ]
-    with (
-        _harness(_artist(), release_groups=groups) as harness,
-        patch.object(harness.ctrl, "albums", new_callable=AsyncMock) as albums,
-    ):
+    with _harness(_artist(), release_groups=groups) as harness:
         assert await harness.ctrl.discography_count(LIBRARY_ARTIST_ID, "library") == 3
-        albums.assert_not_awaited()
         assert (
             await harness.ctrl.discography_count(LIBRARY_ARTIST_ID, "library", search="karma") == 1
         )
+
+
+async def test_discography_lists_a_library_album_musicbrainz_does_not_list_by_its_year() -> None:
+    """A library album no listed release group stands for is listed, newest first by its year."""
+    unlisted = _library_album("7", "Bootleg Sessions", year=2012, album_type=AlbumType.ALBUM)
+    undated = _library_album("8", "Mystery Tape")
+    groups = [
+        _release_group(RG_IN_RAINBOWS, "In Rainbows", first_release_date="2007-10-10"),
+        _release_group(RG_OK_COMPUTER, "OK Computer", first_release_date="1997-05-21"),
+        _release_group(RG_BEST_OF, "The Best Of", first_release_date="2012-06-01"),
+        _release_group(RG_KARMA_POLICE, "Karma Police", first_release_date=None),
+    ]
+    with _harness(_artist(), release_groups=groups, artist_albums=[undated, unlisted]) as harness:
+        discography = await harness.discography()
+
+    assert [album.name for album in discography] == [
+        "The Best Of",
+        "Bootleg Sessions",
+        "In Rainbows",
+        "OK Computer",
+        "Karma Police",
+        "Mystery Tape",
+    ]
+    assert discography[1] is unlisted
+    assert discography[5] is undated
+
+
+async def test_discography_lists_a_library_album_whose_release_group_is_left_out() -> None:
+    """A library album identified as a release group MusicBrainz' listing lacks is still listed."""
+    library_album = _library_album("7", "Remix Album", RG_BEST_OF, year=2003)
+    groups = [_release_group(RG_IN_RAINBOWS, "In Rainbows")]
+    with _harness(_artist(), release_groups=groups, artist_albums=[library_album]) as harness:
+        discography = await harness.discography()
+
+    assert [album.name for album in discography] == ["In Rainbows", "Remix Album"]
+    assert discography[1] is library_album
+
+
+async def test_discography_lists_a_library_album_once() -> None:
+    """A library album that stands for a release group is not listed a second time."""
+    library_album = _library_album("7", "OK Computer", RG_OK_COMPUTER, year=1997)
+    unidentified = _library_album("8", "In Rainbows", year=2007)
+    groups = [
+        _release_group(RG_IN_RAINBOWS, "In Rainbows"),
+        _release_group(RG_OK_COMPUTER, "OK Computer", first_release_date="1997-05-21"),
+    ]
+    with _harness(
+        _artist(), release_groups=groups, artist_albums=[library_album, unidentified]
+    ) as harness:
+        discography = await harness.discography()
+
+    assert discography == [unidentified, library_album]
+
+
+async def test_discography_keeps_a_library_album_in_its_release_groups_place() -> None:
+    """A library album standing for a release group sorts under the group's year, not its own."""
+    reissue = _library_album("7", "OK Computer", RG_OK_COMPUTER, year=2017)
+    groups = [
+        _release_group(RG_IN_RAINBOWS, "In Rainbows", first_release_date="2007-10-10"),
+        _release_group(RG_OK_COMPUTER, "OK Computer", first_release_date="1997-05-21"),
+    ]
+    with _harness(_artist(), release_groups=groups, artist_albums=[reissue]) as harness:
+        discography = await harness.discography()
+
+    assert discography[1] is reissue
+
+
+async def test_discography_lists_the_library_albums_when_no_release_group_is_listed() -> None:
+    """An artist MusicBrainz knows, with no release group to list, still shows its library albums."""
+    library_album = _library_album("7", "Bootleg Sessions", year=2012)
+    with _harness(_artist(), artist_albums=[library_album]) as harness:
+        assert await harness.discography() == [library_album]
+        assert await harness.ctrl.discography_count(LIBRARY_ARTIST_ID, "library") == 1
+
+
+async def test_discography_does_not_list_library_albums_of_an_unknown_artist() -> None:
+    """Without a MusicBrainz identity there is no discography, library albums or not."""
+    library_album = _library_album("7", "Bootleg Sessions", year=2012)
+    with _harness(_artist(mbid=None), artist_albums=[library_album]) as harness:
+        assert await harness.discography() == []
+        assert await harness.ctrl.discography_count(LIBRARY_ARTIST_ID, "library") == 0
 
 
 async def test_discography_filters_by_album_type() -> None:
@@ -540,19 +619,55 @@ async def test_discography_filters_a_library_album_on_its_musicbrainz_type() -> 
         assert singles == []
 
 
-async def test_discography_count_honors_the_album_type_filter() -> None:
-    """The count covers the release groups of the given types, without the library albums."""
+async def test_discography_filters_an_unlisted_library_album_on_its_own_type() -> None:
+    """A library album no release group stands for is filtered on the type its provider gave it."""
+    live_album = _library_album("7", "Live Sessions", year=2012, album_type=AlbumType.LIVE)
+    untyped_album = _library_album("8", "Mystery Tape", year=2011)
+    groups = [_release_group(RG_IN_RAINBOWS, "In Rainbows")]
+    with _harness(
+        _artist(), release_groups=groups, artist_albums=[live_album, untyped_album]
+    ) as harness:
+
+        async def _listed(album_types: list[AlbumType] | None) -> list[Album]:
+            return await harness.ctrl.discography(
+                LIBRARY_ARTIST_ID, "library", album_types=album_types
+            )
+
+        assert await _listed([AlbumType.LIVE]) == [live_album]
+        assert [album.name for album in await _listed([AlbumType.ALBUM])] == ["In Rainbows"]
+        assert await _listed([AlbumType.UNKNOWN]) == [untyped_album]
+        assert len(await _listed([AlbumType.LIVE, AlbumType.ALBUM, AlbumType.UNKNOWN])) == 3
+
+
+async def test_discography_count_matches_the_listing() -> None:
+    """The count equals what the listing holds, whatever the type filter or the search."""
+    library_album = _library_album("7", "OK Computer", RG_OK_COMPUTER, album_type=AlbumType.ALBUM)
+    unlisted = _library_album("8", "Live Karma", year=2012, album_type=AlbumType.LIVE)
     groups = [
         _release_group(RG_IN_RAINBOWS, "In Rainbows"),
         _release_group(RG_OK_COMPUTER, "OK Computer"),
         _release_group(RG_KARMA_POLICE, "Karma Police", primary_type="Single"),
     ]
-    with _harness(_artist(), release_groups=groups) as harness:
-        count = await harness.ctrl.discography_count(
-            LIBRARY_ARTIST_ID, "library", album_types=[AlbumType.SINGLE]
+    with _harness(
+        _artist(), release_groups=groups, artist_albums=[library_album, unlisted]
+    ) as harness:
+        for album_types in (None, [AlbumType.ALBUM], [AlbumType.SINGLE, AlbumType.LIVE], []):
+            for search in (None, "karma", "nothing"):
+                listed = await harness.ctrl.discography(
+                    LIBRARY_ARTIST_ID, "library", search=search, limit=0, album_types=album_types
+                )
+                count = await harness.ctrl.discography_count(
+                    LIBRARY_ARTIST_ID, "library", search=search, album_types=album_types
+                )
+                assert count == len(listed)
+
+        assert await harness.ctrl.discography_count(LIBRARY_ARTIST_ID, "library") == 4
+        assert (
+            await harness.ctrl.discography_count(
+                LIBRARY_ARTIST_ID, "library", album_types=[AlbumType.LIVE]
+            )
+            == 1
         )
-        assert count == 1
-        cast("AsyncMock", harness.ctrl.albums).assert_not_awaited()
 
 
 async def test_discography_keeps_musicbrainz_reference_if_provider_unloads_during_lookup() -> None:

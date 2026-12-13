@@ -3111,8 +3111,24 @@ async def test_browse_release_groups_pages_through_a_discography() -> None:
     assert [
         (*request.args, request.kwargs) for request in api_client.get_browse_data.await_args_list
     ] == [
-        ("release-group", {"artist": RADIOHEAD_MBID, "limit": "100", "offset": "0"}),
-        ("release-group", {"artist": RADIOHEAD_MBID, "limit": "100", "offset": "100"}),
+        (
+            "release-group",
+            {
+                "artist": RADIOHEAD_MBID,
+                "limit": "100",
+                "offset": "0",
+                "release-group-status": "website-default",
+            },
+        ),
+        (
+            "release-group",
+            {
+                "artist": RADIOHEAD_MBID,
+                "limit": "100",
+                "offset": "100",
+                "release-group-status": "website-default",
+            },
+        ),
     ]
     api_client.get_data.assert_not_awaited()
 
@@ -3134,7 +3150,7 @@ async def test_browse_release_groups_stops_at_the_page_cap() -> None:
 
 
 async def test_browse_release_groups_keeps_albums_eps_and_singles_only() -> None:
-    """Broadcasts and untyped groups are left out, while secondary types are kept."""
+    """Broadcasts and untyped groups are left out, while the mapped secondary types are kept."""
     listing = [
         _release_group("rg-album"),
         _release_group("rg-live", secondary_types=["Live"]),
@@ -3150,6 +3166,29 @@ async def test_browse_release_groups_keeps_albums_eps_and_singles_only() -> None
 
     assert [group.id for group in groups] == ["rg-album", "rg-live", "rg-ep", "rg-single"]
     assert MusicbrainzProvider.album_type_from_release_group(groups[1]) == AlbumType.LIVE
+
+
+async def test_browse_release_groups_leaves_out_unmapped_secondary_types() -> None:
+    """A group with any secondary type that is not an album type of its own is left out."""
+    listing = [
+        _release_group("rg-compilation", secondary_types=["Compilation"]),
+        _release_group("rg-soundtrack", secondary_types=["Soundtrack"]),
+        _release_group("rg-live-compilation", secondary_types=["Compilation", "Live"]),
+        _release_group("rg-remix", primary_type="Single", secondary_types=["Remix"]),
+        _release_group("rg-dj-mix", secondary_types=["Compilation", "DJ-mix"]),
+        _release_group("rg-live-demo", secondary_types=["Live", "Demo"]),
+        _release_group("rg-mixtape", secondary_types=["Mixtape/Street"]),
+        _release_group("rg-interview", secondary_types=["Interview"]),
+    ]
+    provider, _ = _browsing_provider({"0": _browse_page(listing, 0, len(listing))})
+
+    groups = await provider.browse_release_groups_by_artist(RADIOHEAD_MBID)
+
+    assert [group.id for group in groups] == [
+        "rg-compilation",
+        "rg-soundtrack",
+        "rg-live-compilation",
+    ]
 
 
 async def test_browse_release_groups_sorts_newest_first_with_undated_last() -> None:

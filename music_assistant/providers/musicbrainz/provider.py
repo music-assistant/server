@@ -53,6 +53,7 @@ from .api_client import AggregateMissError, MusicBrainzAPIClient, url_relation_i
 from .constants import (
     DISCOGRAPHY_MAX_PAGES,
     DISCOGRAPHY_PRIMARY_TYPES,
+    DISCOGRAPHY_RELEASE_GROUP_STATUS,
     LUCENE_SPECIAL,
     MAX_BARCODE_DETAIL_FETCHES,
     MAX_NAME_SEARCH_DETAIL_FETCHES,
@@ -812,6 +813,10 @@ class MusicbrainzProvider(MetadataProvider):
         """
         Get the discography of a MusicBrainz artist: the albums, EPs and singles credited to it.
 
+        Release groups that only hold bootleg or promotional releases are left out, and so are
+        the ones typed as anything but a compilation, soundtrack or live release (a remix,
+        demo or mixtape, for instance).
+
         :param artist_mbid: MusicBrainz artist id.
         :return: The artist's release groups, the most recently released first and undated
             ones last. A catalog-sized discography is cut off after a thousand groups.
@@ -823,6 +828,7 @@ class MusicbrainzProvider(MetadataProvider):
                 artist=artist_mbid,
                 limit=str(RELEASE_GROUP_BROWSE_LIMIT),
                 offset=str(page * RELEASE_GROUP_BROWSE_LIMIT),
+                **{"release-group-status": DISCOGRAPHY_RELEASE_GROUP_STATUS},
             )
             if not result or not (listing := result.get("release-groups")):
                 break
@@ -835,7 +841,10 @@ class MusicbrainzProvider(MetadataProvider):
                         "Skipping malformed release group %s: %s", entry.get("id"), err
                     )
                     continue
-                if release_group.primary_type in DISCOGRAPHY_PRIMARY_TYPES:
+                if release_group.primary_type in DISCOGRAPHY_PRIMARY_TYPES and all(
+                    secondary_type in SECONDARY_TYPE_MAPPING
+                    for secondary_type in release_group.secondary_types or []
+                ):
                     release_groups.append(release_group)
             offset = result.get("release-group-offset", page * RELEASE_GROUP_BROWSE_LIMIT)
             if offset + len(listing) >= result.get("release-group-count", 0):
