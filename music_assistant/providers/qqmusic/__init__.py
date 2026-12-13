@@ -646,13 +646,14 @@ class QQMusicProvider(MusicProvider):
                 self.logger.warning("Skipping track %s while adding to playlist: %s", track_id, err)
         if not song_info:
             raise InvalidDataError("No valid QQ Music tracks to add")
-        await self._run_with_session(
+        if not await self._run_with_session(
             self._qq_songlist.add_songs(
                 dirid=target_dirid,
                 song_info=song_info,
                 tid=dissid,
             )
-        )
+        ):
+            raise InvalidDataError(f"QQ Music refused to add tracks to playlist {prov_playlist_id}")
 
     async def remove_playlist_tracks(
         self, prov_playlist_id: str, positions_to_remove: tuple[int, ...]
@@ -686,13 +687,16 @@ class QQMusicProvider(MusicProvider):
             page += 1
         if not song_info:
             return
-        await self._run_with_session(
+        if not await self._run_with_session(
             self._qq_songlist.del_songs(
                 dirid=target_dirid,
                 song_info=song_info,
                 tid=dissid,
             )
-        )
+        ):
+            raise InvalidDataError(
+                f"QQ Music refused to remove tracks from playlist {prov_playlist_id}"
+            )
 
     @use_cache(3600 * 24, allow_expired_cache=True)
     async def get_similar_artists(self, prov_artist_id: str, limit: int = 25) -> list[Artist]:

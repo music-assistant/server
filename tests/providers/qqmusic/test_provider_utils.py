@@ -260,6 +260,29 @@ async def test_add_playlist_tracks_propagates_transient_errors() -> None:
 
 
 @pytest.mark.asyncio
+async def test_playlist_edits_raise_when_qq_refuses() -> None:
+    """A playlist edit that QQ Music refuses is not reported as a success."""
+    provider = QQMusicProvider.__new__(QQMusicProvider)
+    provider._qq_songlist = SimpleNamespace(
+        get_detail=AsyncMock(
+            return_value=SimpleNamespace(songs=[SimpleNamespace(id=999, type=0)], hasmore=0)
+        ),
+        add_songs=AsyncMock(return_value=False),
+        del_songs=AsyncMock(return_value=False),
+    )
+
+    async def _run_with_session(coro):
+        return await coro
+
+    provider._run_with_session = _run_with_session
+
+    with pytest.raises(InvalidDataError, match="refused to add tracks"):
+        await provider.add_playlist_tracks("123:4", ["999"])
+    with pytest.raises(InvalidDataError, match="refused to remove tracks"):
+        await provider.remove_playlist_tracks("123:4", (1,))
+
+
+@pytest.mark.asyncio
 async def test_get_playlist_tracks_logs_invalid_track() -> None:
     """Malformed playlist tracks are logged instead of disappearing silently."""
     provider = QQMusicProvider.__new__(QQMusicProvider)
