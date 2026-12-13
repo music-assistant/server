@@ -476,6 +476,9 @@ class AudibleHelper:
         self, asins: Sequence[str]
     ) -> dict[str, tuple[int, datetime]]:
         """Fetch dated listening positions for the given library ASINs."""
+        resets = await self.mass.cache.get_all(
+            provider=self.provider_instance, category=CACHE_CATEGORY_PROGRESS_RESET
+        )
         positions: dict[str, tuple[int, datetime]] = {}
         for batch_index, batch in enumerate(batched(asins, PROGRESS_BATCH_SIZE, strict=False)):
             try:
@@ -504,18 +507,11 @@ class AudibleHelper:
                 if (position := self._parse_last_position(annotation)) is None:
                     continue
                 position_ms, timestamp = position
-                if timestamp is not None and (
-                    asin not in positions or timestamp > positions[asin][1]
-                ):
+                if timestamp is None or timestamp.timestamp() <= resets.get(asin, 0):
+                    continue
+                if asin not in positions or timestamp > positions[asin][1]:
                     positions[asin] = position_ms, timestamp
-        resets = await self.mass.cache.get_all(
-            provider=self.provider_instance, category=CACHE_CATEGORY_PROGRESS_RESET
-        )
-        return {
-            asin: position
-            for asin, position in positions.items()
-            if position[1].timestamp() > resets.get(asin, 0)
-        }
+        return positions
 
     async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
         """Fetch podcasts from the user's library with pagination."""
