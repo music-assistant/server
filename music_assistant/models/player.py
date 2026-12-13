@@ -1208,6 +1208,31 @@ class Player:
             return PLAYER_CONTROL_NONE
         return control
 
+    def output_owns_volume(self, output_protocol_id: str) -> bool:
+        """
+        Return whether the given output itself handles the volume of the audio it renders.
+
+        It does when the volume control of that output is the output, or a bridge protocol
+        that rides on it.
+
+        :param output_protocol_id: Id of the output protocol rendering the audio.
+        """
+        return self._control_is_of_output(
+            self.volume_control_for_output(output_protocol_id), output_protocol_id
+        )
+
+    def output_owns_mute(self, output_protocol_id: str) -> bool:
+        """
+        Return whether the given output itself handles the mute of the audio it renders.
+
+        The mute counterpart of :meth:`output_owns_volume`.
+
+        :param output_protocol_id: Id of the output protocol rendering the audio.
+        """
+        return self._control_is_of_output(
+            self.mute_control_for_output(output_protocol_id), output_protocol_id
+        )
+
     def get_control_protocol(self, control: str) -> PlayerProtocol | None:
         """
         Return the attached protocol a resolved power, volume or mute control stands for.
@@ -1940,6 +1965,24 @@ class Player:
         if self._own_controls(feature):
             return PLAYER_CONTROL_NATIVE
         return PLAYER_CONTROL_NONE
+
+    def _control_is_of_output(self, control: str, output_protocol_id: str) -> bool:
+        """Return whether a resolved control is the given output or a bridge that rides on it."""
+        control_protocol = self.get_control_protocol(control)
+        output = (
+            self._own_protocol
+            if output_protocol_id == OUTPUT_PROTOCOL_NATIVE
+            else self._protocols.get(output_protocol_id)
+        )
+        if control_protocol is None or output is None:
+            return False
+        # A native control lives on the own protocol, so only that output owns it: an audio
+        # protocol rendering the audio has no way to reach it. A bridge (such as Sendspin
+        # over AirPlay) forwards its volume to the output it rides on.
+        return (
+            control_protocol is output
+            or control_protocol.underlying_protocol_id == output.protocol_id
+        )
 
     def _commandable_protocol(self, protocol_id: str) -> PlayerProtocol | None:
         """

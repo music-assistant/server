@@ -589,6 +589,12 @@ output changes and another protocol becomes the control, it gets the level and m
 before it is made the active output and before the stream starts. So does the output a group
 member kept while its group played nothing, before the group starts again.
 
+Which control handles the audio of one given output is asked separately
+(`volume_control_for_output`, `mute_control_for_output`), so the answer does not depend on whether
+that output is marked active yet. `output_owns_volume` and `output_owns_mute` tell whether that
+control is the output itself or a bridge that rides on it: only then does AirPlay set the volume of
+its receiver, and does a protocol that plays its own announcement clip get a level.
+
 While its own protocol is attached but can not be reached, a player keeps the level and mute it had
 when that began: what any of its protocols reports may be stale then. It is shown as the quieter of
 that and what the protocol in control reports, nothing is sent when the control moves, and the

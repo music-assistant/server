@@ -1332,7 +1332,7 @@ class AirPlayPlayer(PlayerProtocol):
         if (player := self.player) is None:
             # not attached to a player, so there is no other interface to defer to
             return True
-        return self._control_routes_to_self(player.volume_control_for_output(self.protocol_id))
+        return player.output_owns_volume(self.protocol_id)
 
     @property
     def native_start_volume(self) -> int | None:
@@ -1373,7 +1373,7 @@ class AirPlayPlayer(PlayerProtocol):
             return
         if (player := self.player) is None:
             return
-        if self._control_routes_to_self(player.mute_control_for_output(self.protocol_id)):
+        if player.output_owns_mute(self.protocol_id):
             # our own mute, applied through the player
             return
         # The mute belongs to a control that does not own this output (a sibling interface,
@@ -1589,17 +1589,6 @@ class AirPlayPlayer(PlayerProtocol):
         for endpoint in self.endpoints:
             if endpoint.stream and endpoint.stream.running:
                 await endpoint.stream.send_cli_command(command)
-
-    def _control_routes_to_self(self, control: str) -> bool:
-        """Return True if the given (resolved) control of the player routes to this protocol."""
-        if (player := self.player) is None:
-            return False
-        if (control_protocol := player.get_control_protocol(control)) is None:
-            return False
-        if control_protocol is self:
-            return True
-        # bridge protocols riding on this one (e.g. Sendspin-over-AirPlay) forward to us
-        return control_protocol.underlying_protocol_id == self.protocol_id
 
     def _sync_bridge_volume(self) -> None:
         """Hand the volume and mute this protocol reports to its Sendspin bridge, if any."""
