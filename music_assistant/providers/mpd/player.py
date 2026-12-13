@@ -180,10 +180,7 @@ class MPDPlayer(PlayerProtocol):
 
     def reconnect(self) -> None:
         """Schedule a reconnect attempt, deduplicating any pending reconnect tasks."""
-        # a timer keeps the context it is armed in: the listener of the new connection runs as
-        # the server, not as the user whose command found the connection dead
-        with system_auth_context():
-            self.mass.call_later(RECONNECT_DELAY, self._connect, task_id=self._reconnect_task_id)
+        self.mass.call_later(RECONNECT_DELAY, self._connect, task_id=self._reconnect_task_id)
 
     # ------------------------------------------------------------------
     # Player commands
@@ -281,7 +278,10 @@ class MPDPlayer(PlayerProtocol):
             self._attr_setup_reason = None
             self._attr_device_info.model = f"MPD {client.mpd_version}"
             self.logger.info("Connected to MPD at %s:%s", self.host, self.port)
-            self._idle_task = self.mass.create_task(self._idle_loop())
+            # a task keeps the context it is created in: what MPD reports is handled as the
+            # server, not as the user whose command or settings change connected it
+            with system_auth_context():
+                self._idle_task = self.mass.create_task(self._idle_loop())
             await self._sync_state(status)
             self.update_state()
 

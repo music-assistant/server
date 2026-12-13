@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import AsyncIterator, Callable
 from typing import cast
@@ -25,6 +26,7 @@ from music_assistant.providers.mpd.constants import (
     RECONNECT_DELAY,
 )
 from music_assistant.providers.mpd.player import MPDPlayer
+from tests.common import use_real_create_task
 
 
 def _mock_client() -> MagicMock:
@@ -162,27 +164,37 @@ async def test_command_failure_reconnects_instead_of_staying_available(
     _assert_reconnect_scheduled(player)
 
 
-async def test_reconnect_after_a_users_command_runs_as_the_server(
+async def test_idle_loop_does_not_run_as_the_user_who_connected(
     make_mpd_player: Callable[..., MPDPlayer],
 ) -> None:
-    """A reconnect armed by a user's failed command runs as the server, not as that user."""
+    """What MPD reports is handled as the server, not as the user whose call connected it."""
     player = make_mpd_player()
-    client = _mock_client()
-    client.setvol = AsyncMock(side_effect=MPDConnectionError("connection lost"))
-    player._client = client
-    # the timer keeps the context it is armed in, so that is the one its reconnect runs in
-    arming_users: list[User | None] = []
-    cast("MagicMock", player.mass).call_later.side_effect = lambda *_args, **_kwargs: (
-        arming_users.append(get_current_user())
-    )
+    player.password = None
+    use_real_create_task(player.mass)
+    listening_users: list[User | None] = []
+
+    async def _idle(_subsystems: tuple[str, ...] = ()) -> AsyncIterator[list[str]]:
+        listening_users.append(get_current_user())
+        await asyncio.Event().wait()
+        yield ["player"]
+
+    idle_client = _mock_client()
+    idle_client.idle = _idle
 
     with (
+        patch(
+            "music_assistant.providers.mpd.player.MPDClient",
+            side_effect=[_mock_client(), idle_client],
+        ),
         user_auth_context(User(user_id="user-a", username="a", role=UserRole.USER)),
-        pytest.raises(PlayerCommandFailed),
     ):
-        await player.volume_set(42)
+        await player._connect()
+    idle_task = player._idle_task
+    await player._disconnect()
+    with contextlib.suppress(asyncio.CancelledError):
+        await idle_task  # type: ignore[misc]
 
-    assert arming_users == [None]
+    assert listening_users == [None]
 
 
 async def test_play_media_failure_reconnects_instead_of_staying_available(
