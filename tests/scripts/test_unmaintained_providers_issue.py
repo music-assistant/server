@@ -315,6 +315,32 @@ def test_a_newly_due_provider_is_announced(monkeypatch: pytest.MonkeyPatch) -> N
     ]
 
 
+def test_a_provider_that_is_due_when_the_issue_opens_is_announced_by_the_next_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new issue records no provider as announced, so the next run announces the due one."""
+    providers = [_provider("audible", date(2026, 1, 1))]
+    opened = issue_body(providers, TODAY, {}, announced=False)
+    gh = _gh(monkeypatch)
+
+    sync_issue(GitHub(), providers, TODAY)
+
+    assert gh.writes == [(["issue", "create", "--title", TITLE, "--body-file", "-"], opened)]
+    assert "**due**" in opened
+
+    gh = _gh(monkeypatch, {**_listing(providers), "body": opened})
+
+    sync_issue(GitHub(), providers, TODAY)
+
+    assert gh.writes == [
+        (
+            ["issue", "comment", "7", "--body-file", "-"],
+            f"{TEAM} `audible` can move out of the server now.",
+        ),
+        (["issue", "edit", "7", "--body-file", "-"], issue_body(providers, TODAY, {})),
+    ]
+
+
 def test_the_issue_closes_when_no_provider_is_unmaintained(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

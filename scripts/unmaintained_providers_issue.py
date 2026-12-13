@@ -39,7 +39,7 @@ MOVE_AFTER = timedelta(weeks=12)
 UNMAINTAINED_REPOSITORY = "https://github.com/music-assistant/unmaintained-providers"
 CLOSING_COMMENT = "No provider is unmaintained now."
 GIT_TIMEOUT = 60
-# finds the issue and holds the domains it lists as due
+# finds the issue and holds the domains of the due providers it announced
 _MARKER = re.compile(r"<!-- unmaintained-providers due:([a-z0-9_ ]*) -->")
 # the title of the issue that looks for a maintainer, which names the provider or its domain
 _MAINTAINER_ISSUE_TITLE = re.compile(r"(.+) is looking for a maintainer", re.IGNORECASE)
@@ -125,10 +125,12 @@ def sync_issue(github: GitHub, providers: list[UnmaintainedProvider], today: dat
         if issue:
             github.close_issue(issue.number, CLOSING_COMMENT)
         return
-    body = issue_body(providers, today, _maintainer_issues(github.open_issues(), providers))
+    maintainer_issues = _maintainer_issues(github.open_issues(), providers)
     if issue is None:
-        github.create_issue(TITLE, body)
+        # a new issue has announced nothing: the next run announces a provider that is already due
+        github.create_issue(TITLE, issue_body(providers, today, maintainer_issues, announced=False))
         return
+    body = issue_body(providers, today, maintainer_issues)
     if issue.body == body:
         return
     # the comment goes first: the body records what was announced, so a failed comment is retried
@@ -144,7 +146,11 @@ def sync_issue(github: GitHub, providers: list[UnmaintainedProvider], today: dat
 
 
 def issue_body(
-    providers: list[UnmaintainedProvider], today: date, maintainer_issues: dict[str, int]
+    providers: list[UnmaintainedProvider],
+    today: date,
+    maintainer_issues: dict[str, int],
+    *,
+    announced: bool = True,
 ) -> str:
     """
     Return the body of the issue that lists the unmaintained providers.
@@ -152,9 +158,10 @@ def issue_body(
     :param providers: The unmaintained providers, the first to move first.
     :param today: The day, in UTC, of the run.
     :param maintainer_issues: The number of the open issue that looks for a maintainer, by domain.
+    :param announced: Whether the body records the due providers as announced to the core team.
     """
     due = [provider.domain for provider in providers if provider.move_date <= today]
-    marker = f"<!-- unmaintained-providers due: {' '.join(due)} -->"
+    marker = f"<!-- unmaintained-providers due: {' '.join(due if announced else [])} -->"
     rows = "\n".join(
         _row(provider, provider.domain in due, maintainer_issues.get(provider.domain))
         for provider in providers
