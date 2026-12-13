@@ -3919,13 +3919,13 @@ async def test_wait_for_connection_sends_the_native_level_read_before_connecting
     player = _make_player()
     player.owns_volume = False
     player.volume_muted = False
-    player.native_start_volume = 7
+    player.native_start_volume = -27.975
     stream = AirPlayStream(player)
     process = MagicMock(closed=False)
 
     async def start_process() -> None:
         # the device jumps to a level of its own as the session is set up
-        player.native_start_volume = 60
+        player.native_start_volume = -12.0
 
     def consume_task(awaitable: Any) -> MagicMock:
         awaitable.close()
@@ -3947,39 +3947,39 @@ async def test_wait_for_connection_sends_the_native_level_read_before_connecting
         stream._connected.set()
         await stream.wait_for_connection()
 
-    send_command.assert_awaited_once_with("VOLUME=7")
+    send_command.assert_awaited_once_with("VOLUME_DB=-27.975000")
     player.provider.mass.call_later.assert_called_once_with(
-        2, stream._resend_native_start_volume, 7, ANY
+        2, stream._resend_native_start_volume, -27.975, ANY
     )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("native_level", "commanded", "resent"),
+    ("native_volume", "commanded", "resent"),
     [
-        (7, False, True),  # nothing changed
-        (60, False, True),  # the device set a level of its own after the first command
-        (25, True, False),  # a volume command went through Music Assistant meanwhile
+        (-27.975, False, True),  # nothing changed
+        (-12.0, False, True),  # the device set a level of its own after the first command
+        (-22.5, True, False),  # a volume command went through Music Assistant meanwhile
         (None, False, False),  # the player was muted meanwhile
     ],
 )
 async def test_native_start_volume_goes_out_again_unless_overruled(
-    native_level: int | None, commanded: bool, resent: bool
+    native_volume: float | None, commanded: bool, resent: bool
 ) -> None:
     """The repeat corrects the device itself, but never undoes a volume set meanwhile."""
     player = _make_player()
-    player.native_start_volume = native_level
+    player.native_start_volume = native_volume
     player.volume_commanded_since = MagicMock(return_value=commanded)
     stream = AirPlayStream(player)
 
     with patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send_command:
-        await stream._resend_native_start_volume(7, 123.0)
+        await stream._resend_native_start_volume(-27.975, 123.0)
 
     if resent:
-        send_command.assert_awaited_once_with("VOLUME=7")
+        send_command.assert_awaited_once_with("VOLUME_DB=-27.975000")
     else:
         send_command.assert_not_awaited()
-    if native_level is not None:
+    if native_volume is not None:
         player.volume_commanded_since.assert_called_once_with(123.0)
 
 

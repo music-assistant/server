@@ -1329,16 +1329,27 @@ def test_owns_volume_is_what_its_player_says_of_this_output(
     player.output_owns_volume.assert_called_once_with(airplay_player.protocol_id)
 
 
-@pytest.mark.parametrize("domain", ["wiim", "bose_soundtouch"])
+@pytest.mark.parametrize(
+    ("domain", "level", "airplay_volume"),
+    [
+        # a whole percent can land a WiiM on its next level up, so its level goes out below it
+        ("wiim", 7, -27.975),
+        ("wiim", 1, -29.775),
+        ("bose_soundtouch", 7, -27.9),
+        # below the AirPlay scale there is only mute
+        ("wiim", 0, -144.0),
+        ("bose_soundtouch", 0, -144.0),
+    ],
+)
 def test_native_start_volume_is_the_level_of_a_device_that_sets_its_own(
-    airplay_player: AirPlayPlayer, domain: str
+    airplay_player: AirPlayPlayer, domain: str, level: int, airplay_volume: float
 ) -> None:
     """A WiiM or Bose SoundTouch whose native protocol owns the volume starts at that level."""
-    player = _attach_to_player(airplay_player, own=_native_protocol(domain, volume_level=7))
+    player = _attach_to_player(airplay_player, own=_native_protocol(domain, volume_level=level))
     player.volume_control_for_output.return_value = PLAYER_CONTROL_NATIVE
     player.volume_muted = False
 
-    assert airplay_player.native_start_volume == 7
+    assert airplay_player.native_start_volume == pytest.approx(airplay_volume)
     player.volume_control_for_output.assert_called_once_with(airplay_player.protocol_id)
 
 
