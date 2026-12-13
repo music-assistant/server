@@ -1,9 +1,10 @@
 """Tests for the core Music Assistant server object."""
 
 import asyncio
+import gc
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock, patch
 
 from music_assistant_models.auth import User, UserRole
@@ -28,6 +29,9 @@ if TYPE_CHECKING:
     from aiohttp import ClientSession
     from music_assistant_models.config_entries import CoreConfig
     from music_assistant_models.event import MassEvent
+
+# the real freeze, before the test harness stubs it out
+_FREEZE_STARTUP_OBJECTS = MusicAssistant._freeze_startup_objects
 
 
 async def test_start_and_stop_server(mass: MusicAssistant) -> None:
@@ -71,6 +75,25 @@ async def test_runtime_dir_lives_while_the_server_runs(tmp_path: Path) -> None:
         runtime_path = Path(mass.runtime_path)
         assert runtime_path.is_dir()
     assert not runtime_path.exists()
+
+
+async def test_startup_objects_are_frozen_until_a_startup_provider_unloads(
+    tmp_path: Path,
+) -> None:
+    """The start leaves its objects out of garbage collection, until one of its providers unloads."""
+    async with full_mass_context(tmp_path) as mass:
+        # the test harness stubs the freeze out of every boot, so the real one runs here
+        cast("MagicMock", MusicAssistant._freeze_startup_objects).assert_called_once_with(mass)
+        startup_provider_id = mass.providers[0].instance_id
+        _FREEZE_STARTUP_OBJECTS(mass)
+        assert gc.get_freeze_count() > 0
+        assert not any(obj is mass for obj in gc.get_objects())
+        # a provider loaded after the start holds no frozen objects
+        later_provider = await mass.config._create_provider_instance("profiler", {})
+        await mass.unload_provider(later_provider.instance_id)
+        assert gc.get_freeze_count() > 0
+        await mass.unload_provider(startup_provider_id)
+        assert gc.get_freeze_count() == 0
 
 
 async def test_server_info(mass: MusicAssistant) -> None:
