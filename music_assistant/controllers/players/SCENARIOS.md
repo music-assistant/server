@@ -2594,6 +2594,18 @@ sleep timer that stops the speaker at the end of the last track ends the queue a
   - `test_stopped_queue.py::test_a_queue_that_played_out_is_refilled_from_its_dynamic_source`
   - `test_stopped_queue.py::test_a_queue_stopped_by_its_sleep_timer_at_the_end_is_taken_for_ended`
 
+### PAUSE-24 · A sleep timer to the end of a track stops a speaker before the next track it holds
+
+The Kitchen speaker, which takes its next track ahead of time, plays a track of its queue and
+holds the track after it. A sleep timer to the end of the track is set 5 s in. The speaker is
+stopped just before the end of the track, so it never starts the next one. The queue waits on
+that next track at its start and the sleep timer is ended.
+
+- End-to-end: **possible with** a check of the lab on a player that takes its next track ahead of
+  time (a DLNA renderer) that sets the timer and reads the queue after the track end.
+- Proven by:
+  `test_stopped_queue.py::test_a_sleep_timer_stops_a_speaker_before_it_plays_the_track_it_holds`
+
 ### PAUSE-6 · A stop is not the end of a queue
 
 The Kitchen speaker is stopped 5 s into the last track of its queue, or paused there and stopped
