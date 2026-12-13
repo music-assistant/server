@@ -895,6 +895,8 @@ class MusicbrainzProvider(MetadataProvider):
             listing.extend((page_result or {}).get("releases") or [])
         linked: list[MusicBrainzReleaseLinks] = []
         for entry in listing:
+            # a much released artist has a thousand releases to parse
+            await asyncio.sleep(0)
             try:
                 release = MusicBrainzBarcodeRelease.from_raw(entry)
             except (MissingField, InvalidFieldValue) as err:

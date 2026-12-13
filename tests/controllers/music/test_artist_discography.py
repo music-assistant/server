@@ -1025,6 +1025,17 @@ async def test_discography_browses_no_releases_when_nothing_could_be_linked() ->
         harness.musicbrainz.browse_release_links_by_artist.assert_not_awaited()
 
 
+async def test_discography_count_browses_no_releases() -> None:
+    """Counting a discography needs no copies of its external albums, so nothing is browsed."""
+    with _harness(
+        _artist(),
+        release_groups=[_release_group(RG_IN_RAINBOWS, "In Rainbows")],
+        sources=[_source("spotify", "spotify_1")],
+    ) as harness:
+        assert await harness.ctrl.discography_count(LIBRARY_ARTIST_ID, "library") == 1
+        harness.musicbrainz.browse_release_links_by_artist.assert_not_awaited()
+
+
 async def test_discography_lists_external_albums_without_copies_when_musicbrainz_fails() -> None:
     """A release browse that fails leaves the external albums as they are, the listing stands."""
     with _harness(
