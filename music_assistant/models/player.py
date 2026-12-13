@@ -2328,6 +2328,8 @@ class Player:
                     group_protocol.is_active_session if group_protocol else False,
                     group_protocol.counts_in(self.player_id) if group_protocol else False,
                     group_player.state,
+                    is_device=group_protocol is not None
+                    and group_protocol.role != ProtocolRole.VIRTUAL,
                 )
             )
         return tuple(groups)

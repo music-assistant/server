@@ -147,6 +147,10 @@ comparison, to hand it on. It:
 - Marks one of those protocols `active`, its current playback path: the protocol of an app from
   outside that the player shows, else the one of its active output (the own protocol for
   `"native"`), none without either; `active_output_protocol` only names Music Assistant's own output
+- Takes the playback state and position of a synced player from its leader, and those of a member
+  without an active output from the group that holds it when that group is a device of its own (a
+  Cast group); the members of a group Music Assistant forms (`VIRTUAL`) keep their own, as that
+  group takes its state from them
 - Contains only serializable data suitable for API consumers
 
 A player is available while it is enabled and one of its protocols that can render audio reaches
