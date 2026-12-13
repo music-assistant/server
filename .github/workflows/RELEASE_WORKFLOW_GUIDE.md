@@ -48,6 +48,28 @@ RC window: it carries the release candidates and only ever moves by a fast-forwa
 4. **After `X.Y.0`:** once `stable` has moved, delete `rc` (`git push origin --delete rc`).
    The next RC1 creates it again.
 
+## Base image rebuilds
+
+The base image (`Dockerfile.base`) brings Python and the Debian packages of every release.
+**Refresh base images** runs every Sunday at 22:00 UTC, and on a manual dispatch:
+
+1. It reads `ARG BASE_IMAGE_VERSION` from the `Dockerfile` on `dev` and `stable`, and
+   rebuilds a pinned version when its Python is behind the newest
+   `python:<.python-version>-slim-trixie` or a Debian package in it has an update.
+2. **Build base image** builds it from the branch that pins it, as the next patch of its
+   `X.Y`. A version both branches pin is built once, from `stable`.
+3. The musicassistant-bot opens a pull request per branch that changes only that pin, and
+   closes its previous one. Its tests run on the new base image; once they pass, the
+   auto-merge workflow merges it, into `dev` through the merge queue. On `stable` that
+   workflow runs from `stable`'s own copy.
+
+`rc` gets no pull request: its next fast-forward brings the pin of `dev`.
+
+A base image version is never overwritten: **Build base image** refuses one that exists,
+and only its manual runs move `latest`. To roll back, revert the bump pull request or set
+the pin back to the previous version. `gh workflow disable refresh-base-images.yml` pauses
+the weekly run.
+
 ## Publishing sequence
 
 Only one release workflow runs at a time, and queued runs are never cancelled.
