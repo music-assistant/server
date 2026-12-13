@@ -22,6 +22,7 @@ import subprocess
 import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Any
 
 from scripts.check_moved_providers import (
     LookupFailedError,
@@ -67,8 +68,8 @@ class GitHub:
         """
         self.dry_run = dry_run
 
-    def find_issue(self) -> Issue | None:
-        """Return the open issue of the bot that lists the ready providers, if there is one."""
+    def open_issues(self) -> list[dict[str, Any]]:
+        """Return the open issues, each with its number, title, author and body."""
         output = subprocess.run(  # noqa: S603
             ["gh", "issue", "list", "--state", "open", "--limit", "1000", "--json", ISSUE_FIELDS],  # noqa: S607
             stdout=subprocess.PIPE,
@@ -76,13 +77,23 @@ class GitHub:
             check=True,
             timeout=GH_TIMEOUT,
         ).stdout
+        issues: list[dict[str, Any]] = json.loads(output)
+        return issues
+
+    def find_issue(self, title: str, marker: re.Pattern[str]) -> Issue | None:
+        """
+        Return the open issue of the bot with a title and a marker in its body, if there is one.
+
+        :param title: The title of the issue.
+        :param marker: The pattern its body holds.
+        """
         return next(
             (
                 Issue(issue["number"], issue["body"])
-                for issue in json.loads(output)
-                if issue["title"] == TITLE
+                for issue in self.open_issues()
+                if issue["title"] == title
                 and issue["author"]["login"] == AUTHOR
-                and _MARKER.search(issue["body"])
+                and marker.search(issue["body"])
             ),
             None,
         )
@@ -145,7 +156,7 @@ def sync_issue(github: GitHub, ready: list[ReadyProvider]) -> None:
     :param github: The issues of the repository.
     :param ready: The providers that are ready to move.
     """
-    issue = github.find_issue()
+    issue = github.find_issue(TITLE, _MARKER)
     if not ready:
         if issue:
             github.close_issue(issue.number, CLOSING_COMMENT)
@@ -159,7 +170,7 @@ def sync_issue(github: GitHub, ready: list[ReadyProvider]) -> None:
     # the comment goes first: the body records what was announced, so a failed comment is retried
     listed = _listed_domains(issue.body)
     if new := [provider.domain for provider in ready if provider.domain not in listed]:
-        domains = _join(f"`{domain}`" for domain in new)
+        domains = join_items(f"`{domain}`" for domain in new)
         github.comment(issue.number, f"{TEAM} {domains} can move out of the server now.")
     github.edit_issue(issue.number, body)
 
@@ -171,7 +182,7 @@ def issue_body(ready: list[ReadyProvider]) -> str:
     :param ready: The providers that are ready to move.
     """
     marker = f"<!-- moved-providers: {' '.join(provider.domain for provider in ready)} -->"
-    channels = _join(channel_name(channel) for channel in ready[0].versions)
+    channels = join_items(channel_name(channel) for channel in ready[0].versions)
     rows = "\n".join(
         f"| `{provider.domain}` | {_versions_text(provider.versions)} "
         f"| [{provider.repository}](https://github.com/{provider.repository}) |"
@@ -198,6 +209,16 @@ and its English texts from `music_assistant/translations/en.json`
 
 [Moved Providers]({README_URL}) has the details. This issue updates daily and closes when no \
 provider is ready."""
+
+
+def join_items(items: Iterable[str]) -> str:
+    """
+    Return items as a reader lists them: a, b and c.
+
+    :param items: The items.
+    """
+    *rest, last = items
+    return f"{', '.join(rest)} and {last}" if rest else last
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -247,16 +268,6 @@ def _versions_text(versions: dict[str, str]) -> str:
     return ", ".join(
         f"{version} on {channel_name(channel)}" for channel, version in versions.items()
     )
-
-
-def _join(items: Iterable[str]) -> str:
-    """
-    Return items as a reader lists them: a, b and c.
-
-    :param items: The items.
-    """
-    *rest, last = items
-    return f"{', '.join(rest)} and {last}" if rest else last
 
 
 if __name__ == "__main__":
