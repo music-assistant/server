@@ -2063,8 +2063,6 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     source.instance_id,
                     force_refresh=True,
                 )
-                provider = media_item.provider
-                item_id = media_item.item_id
                 break
         else:
             # try to find a substitute using search
@@ -2094,8 +2092,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             else:
                 # raise if we didn't find a substitute
                 raise MediaNotFoundError(f"Could not find a substitute for {media_item.name}")
-        # fetch full (provider) item
-        media_item = await ctrl.get_provider_item(item_id, provider, force_refresh=True)
+            # fetch full (provider) item
+            media_item = await ctrl.get_provider_item(item_id, provider, force_refresh=True)
         # update library item if needed (including refresh of the metadata etc.)
         if library_id is None:
             # the item's listings (album tracks, ...) are assembled anew from here on
