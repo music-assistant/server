@@ -27,6 +27,7 @@ from .harness import (
     FakePlayerProvider,
     FakePowerControl,
     FakeProtocol,
+    Role,
     Scenario,
 )
 
@@ -495,6 +496,52 @@ async def test_a_member_that_goes_offline_is_let_go_by_its_leader(scenario: Scen
 
     assert _grouping_commands(kitchen)[-1] == ("set_members", None, ["sonos_office"])
     assert _state(scenario, kitchen_id).group_members == [kitchen_id, den_id]
+
+
+@pytest.mark.parametrize(("group_role", "follows_group"), [("native", True), ("virtual", False)])
+async def test_a_member_of_a_speaker_group_of_its_own_shows_what_the_group_plays(
+    scenario: Scenario, group_role: Role, follows_group: bool
+) -> None:
+    """
+    A member that only plays through a speaker group of its own shows what that group plays.
+
+    Den has a Cast and a DLNA receiver and no protocol of its own. The Cast group Downstairs
+    plays and pauses on Den's Cast receiver: Den shows the state and position of Downstairs. A
+    group Music Assistant forms of the same member leaves Den with its own state.
+    """
+    chromecast = await scenario.add_provider("chromecast")
+    dlna = await scenario.add_provider("dlna")
+    den_cast = chromecast.protocol("cast_den", "Den", role="audio", identifiers=_device(50))
+    den_dlna = dlna.protocol("dlna_den", "Den", role="audio", identifiers=_device(50))
+    downstairs = chromecast.protocol(
+        "cast_downstairs", "Downstairs", role=group_role, type=PlayerType.GROUP, powered=True
+    )
+    for protocol in (den_cast, den_dlna, downstairs):
+        await scenario.register(protocol)
+    await scenario.idle()
+    den_id = scenario.single_player(den_cast, den_dlna).player_id
+    group_id = _player_id(scenario, downstairs)
+    # a device group names its members by their protocol, a virtual group by their player
+    members = ["cast_den"] if group_role == "native" else [den_id]
+    await scenario.report(downstairs, group_members=members, static_group_members=members)
+
+    for group_state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
+        position_at = scenario.wall_time()
+        await scenario.report(
+            downstairs,
+            playback_state=group_state,
+            elapsed_time=12,
+            elapsed_time_last_updated=position_at,
+        )
+        await scenario.idle()
+
+        den = _state(scenario, den_id)
+        assert den.active_group == group_id
+        if follows_group:
+            assert (den.playback_state, den.elapsed_time) == (group_state, 12)
+            assert den.elapsed_time_last_updated == position_at
+        else:
+            assert (den.playback_state, den.elapsed_time) == (PlaybackState.IDLE, None)
 
 
 async def _sync_group(scenario: Scenario, *member_ids: str) -> str:
