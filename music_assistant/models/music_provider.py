@@ -2345,6 +2345,11 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
 
     async def _sync_library_podcasts(self) -> set[int]:
         """Sync Library Podcasts to Music Assistant library."""
+        # imported here: the music controller package imports this module
+        from music_assistant.controllers.music.listing_cache import (  # noqa: PLC0415
+            invalidate_listings,
+        )
+
         self.logger.debug("Start sync of Podcasts to Music Assistant library.")
         cur_db_ids: set[int] = set()
         item_count = 0
@@ -2404,6 +2409,9 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                         db_id,
                         fallback_genres,
                     )
+                # the episode listing is assembled anew, also when the episode count is
+                # unchanged: a feed can add an episode and drop another
+                await invalidate_listings(self.mass, prov_item)
                 await asyncio.sleep(0)  # yield to eventloop
             except Exception as err:  # noqa: BLE001 - one bad item must not stop the sync
                 self._handle_sync_item_failure(MediaType.PODCAST, prov_item.uri, err)

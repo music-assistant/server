@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from json import loads as json_loads
 from typing import TYPE_CHECKING, Any, cast
@@ -187,7 +188,7 @@ class PodcastsController(MediaControllerBase[Podcast]):
             )
         return result
 
-    async def episodes(
+    async def episodes(  # noqa: PLR0913
         self,
         item_id: str,
         provider_instance_id_or_domain: str,
@@ -199,6 +200,7 @@ class PodcastsController(MediaControllerBase[Podcast]):
         offset: int = 0,
         exclude_item_id: str | None = None,
         random_seed: int | None = None,
+        force_refresh: bool = False,
     ) -> list[PodcastEpisode]:
         """
         Return the episodes of a podcast, searched, sorted and paged.
@@ -217,6 +219,7 @@ class PodcastsController(MediaControllerBase[Podcast]):
         :param offset: Number of episodes to skip.
         :param random_seed: Keep random ordering stable across pages with the same seed.
         :param exclude_item_id: Episode item ID to omit from the listing.
+        :param force_refresh: Fetch the episodes anew instead of serving them from a cache.
         :raises InvalidDataError: When the sort field is not offered for podcast episodes.
         """
         # an unsupported sort is rejected before the podcast is fetched
@@ -231,13 +234,15 @@ class PodcastsController(MediaControllerBase[Podcast]):
         if not isinstance(provider, MusicProvider):
             return []
         try:
-            episodes = await cached_listing(
-                self.mass,
-                ListingType.PODCAST_EPISODES,
-                create_uri(MediaType.PODCAST, provider.instance_id, item_id),
-                lambda: self._list_provider_podcast(item_id, provider),
-                item_type=PodcastEpisode,
-            )
+            # a refresh assembles the listing anew and replaces the cached one
+            async with self.mass.cache.handle_refresh(True) if force_refresh else nullcontext():
+                episodes = await cached_listing(
+                    self.mass,
+                    ListingType.PODCAST_EPISODES,
+                    create_uri(MediaType.PODCAST, provider.instance_id, item_id),
+                    lambda: self._list_provider_podcast(item_id, provider),
+                    item_type=PodcastEpisode,
+                )
         except MediaNotFoundError:
             await self._mark_source_available(library_podcast, provider.instance_id, item_id, False)
             raise

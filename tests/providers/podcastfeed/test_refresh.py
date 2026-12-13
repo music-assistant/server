@@ -69,3 +69,21 @@ async def test_lookup_without_refresh_does_not_retrieve_the_feed() -> None:
         podcast = await provider.get_podcast("testpodcast")
     refresh.assert_not_called()
     assert podcast.total_episodes == 2
+
+
+async def test_only_a_refresh_of_the_episodes_retrieves_the_feed() -> None:
+    """A refresh of the episodes retrieves the feed again, a plain listing does not."""
+    provider = _provider(_feed("a", "b"))
+    with patch(
+        "music_assistant.providers.podcastfeed.refresh_cached_podcast",
+        AsyncMock(return_value=_feed("a", "b", "c")),
+    ) as refresh:
+        listed = await collect_cooperatively(provider.get_podcast_episodes("testpodcast"))
+        refresh.assert_not_called()
+        token = BYPASS_CACHE.set(True)
+        try:
+            refreshed = await collect_cooperatively(provider.get_podcast_episodes("testpodcast"))
+        finally:
+            BYPASS_CACHE.reset(token)
+    assert [episode.item_id for episode in listed] == ["b", "a"]
+    assert [episode.item_id for episode in refreshed] == ["c", "b", "a"]
