@@ -1529,6 +1529,7 @@ class PlayerQueuesController(
         :param target_queue_id: queue_id of the queue to move them to.
         :param auto_play: Start playback on the target; omit to play only when the source
             was playing.
+        :raises QueueEmpty: When the source queue has no items.
         """
         source_queue_id = self._resolve_queue_id(source_queue_id)
         target_queue_id = self._resolve_queue_id(target_queue_id)
@@ -1567,6 +1568,14 @@ class PlayerQueuesController(
                 raise PlayerUnavailableError(f"Queue {source_queue_id} is not available")
             if not (target_queue := self.get(target_queue_id)):
                 raise PlayerUnavailableError(f"Queue {target_queue_id} is not available")
+            if not self._queue_data[source_queue_id].items:
+                # the target would lose its own items to an empty queue
+                raise QueueEmpty(
+                    f"Queue {source_queue.display_name} has no items to transfer",
+                    translation_key="player_queue_empty",
+                    translation_owner=self.translation_owner,
+                    translation_args=[source_queue.display_name],
+                )
             if auto_play is None:
                 auto_play = source_queue.state == PlaybackState.PLAYING
 
