@@ -1755,6 +1755,8 @@ class AlbumsController(MediaControllerBase[Album]):
         """
         Return the album a MusicBrainz release is on one of the user's music providers, if any.
 
+        The album carries the release's group id, unless it has one of its own.
+
         :param release_id: MusicBrainz release id.
         :raises ProviderUnavailableError: The MusicBrainz provider is not loaded.
         :raises MusicAssistantError: One of TEMPORARY_LOOKUP_ERRORS, when the album was not
@@ -1772,7 +1774,15 @@ class AlbumsController(MediaControllerBase[Album]):
         except InvalidDataError as err:
             self.logger.debug("Release %s could not be looked up: %s", release_id, err)
             return None
-        return await self._album_of_release(release, allow_update_metadata=False)
+        album = await self._album_of_release(release, allow_update_metadata=False)
+        if (
+            album
+            and release.release_group
+            and not album.get_external_id(ExternalID.MB_RELEASEGROUP)
+        ):
+            # the artist discography finds a stored album by its release group
+            album.add_external_id(ExternalID.MB_RELEASEGROUP, release.release_group.id)
+        return album
 
     async def _album_of_release(
         self, release: MusicBrainzRelease, allow_update_metadata: bool

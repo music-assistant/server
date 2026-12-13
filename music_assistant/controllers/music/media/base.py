@@ -858,8 +858,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         :param item_id: The provider item id to fetch.
         :param provider_instance_id_or_domain: The provider instance id or
             domain to fetch the item from.
-        :param allow_update_metadata: Schedule a metadata refresh on access.
-            Set to False when fetching items in bulk (e.g. provider sync).
+        :param allow_update_metadata: Schedule a metadata refresh on access of an item in the
+            library. Set to False when fetching items in bulk (e.g. provider sync).
         :raises InvalidProviderID: The item id is no valid external item id.
         :raises MediaNotFoundError: The item is not in the library or on a music provider.
         :raises ResourceTemporarilyUnavailable: An external item was not found while a
@@ -876,8 +876,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             # schedule a refresh of the metadata on access of the item
             # e.g. the item is being played or opened in the UI
             if allow_update_metadata:
-                assert library_item.uri is not None
-                self.mass.metadata.schedule_update_metadata(library_item)
+                self._schedule_metadata_refresh_if_in_library(library_item)
             return library_item
         if provider_instance_id_or_domain == "library":
             # a library item is either served above, or on no source the user may see
@@ -1326,12 +1325,6 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 return None
             external_id = normalize_external_id(external_id_type, external_id)
 
-        if external_id_type in self.stored_external_id_types:
-            # the stored row is what the library lookup above finds the next time
-            if result := await self._resolve_external_id(external_id, external_id_type):
-                return await self._store_external_id_find(external_id, external_id_type, result)
-            return None
-
         could_not_answer: MusicAssistantError | None = None
         try:
             if remembered := await self._remembered_external_id(external_id, external_id_type):
@@ -1342,6 +1335,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         result = await self._resolve_external_id(external_id, external_id_type)
         if result is None and could_not_answer is not None:
             raise could_not_answer
+        if result is not None and external_id_type in self.stored_external_id_types:
+            # the stored row is what the library lookup above finds the next time
+            return await self._store_external_id_find(external_id, external_id_type, result)
         if result is None or result.provider == "library":
             return result
         await self._remember_external_id(external_id, external_id_type, result)
@@ -2653,7 +2649,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         Return the item an external item id names, from the library or a music provider.
 
         :param item_id: Item id as external_item_id() builds it.
-        :param allow_update_metadata: Schedule a metadata refresh of a library item.
+        :param allow_update_metadata: Schedule a metadata refresh of an item in the library.
         :raises InvalidProviderID: The item id is no valid external item id.
         :raises MediaNotFoundError: The item is not in the library or on a music provider.
         :raises MusicAssistantError: One of TEMPORARY_LOOKUP_ERRORS, when the item was not
@@ -2668,8 +2664,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 translation_key=self.not_available_translation_key,
                 translation_owner=self.translation_owner,
             )
-        if allow_update_metadata and item.provider == "library":
-            self.mass.metadata.schedule_update_metadata(item)
+        if allow_update_metadata:
+            self._schedule_metadata_refresh_if_in_library(item)
         return item
 
     async def _resolve_external_id(
@@ -2815,12 +2811,17 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
 
         :param external_id: The external identifier.
         :param external_id_type: Type of the identifier.
-        :param item: The item as the music provider serves it.
+        :param item: The item as the music provider serves it, or its database row.
         """
+        hidden = self._hidden_sources()
         # a streaming catalogue id is the same for every account of a service, so the service
-        # and the id are kept rather than the account the item was found through
+        # and the id are kept rather than the account the item was found through; a database
+        # row is kept as one of its copies the user may play
         for mapping in item.provider_mappings:
-            if mapping.item_id != item.item_id:
+            if item.provider == "library":
+                if not mapping.available or mapping.provider_instance in hidden:
+                    continue
+            elif mapping.item_id != item.item_id:
                 continue
             await self.mass.cache.set(
                 self._external_id_cache_key(external_id, external_id_type),
@@ -2839,17 +2840,20 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         Store the item an external id was found as under that id, and return its database row.
 
         An item without a row is given one, which stays out of the user's library. An item
-        that carries an id of this type already keeps its own.
+        that carries another id of this type keeps its own, and what the external id found
+        is remembered for a while instead.
 
         :param external_id: The external identifier.
         :param external_id_type: Type of the identifier.
         :param item: The item as the music provider serves it, or as the library holds it.
         """
-        if item.get_external_id(external_id_type) is None:
+        if (own_id := item.get_external_id(external_id_type)) is None:
             item.add_external_id(external_id_type, external_id)
-            if item.provider == "library":
-                await self.set_external_ids(item.item_id, item.external_ids)
+        elif own_id != external_id:
+            await self._remember_external_id(external_id, external_id_type, item)
         if item.provider == "library":
+            # also keeps the ids the lookup itself gave a library row
+            await self.set_external_ids(item.item_id, item.external_ids)
             return item
         return await self._add_outside_library(item)
 
@@ -3963,6 +3967,16 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             for mapping in item.provider_mappings
             if mapping.provider_instance not in hidden
         )
+
+    @final
+    def _schedule_metadata_refresh_if_in_library(self, item: ItemCls) -> None:
+        """Schedule a metadata refresh of a database row that is in the library of any user."""
+        # a row outside the library, such as an album stored for a lookup or kept for a
+        # library track, is not worth the lookups a refresh makes
+        if item.provider == "library" and any(
+            mapping.in_library for mapping in item.provider_mappings
+        ):
+            self.mass.metadata.schedule_update_metadata(item)
 
     @final
     async def _without_hidden_library_items(self, item: ItemCls) -> ItemCls:

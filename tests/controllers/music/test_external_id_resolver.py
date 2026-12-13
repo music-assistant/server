@@ -58,6 +58,7 @@ from .helpers import ISRC, create_album, create_track, media_item_events
 RECORDING_ID = "9e2ad5bc-c6f9-40d2-a36f-3122ee2072a3"
 RELEASE_ID = "6b47c9a0-b9e1-3df9-a5e7-50a6ce0dbdbd"
 RELEASE_GROUP_ID = "b1392450-e666-3926-a536-22c65f834433"
+OTHER_RELEASE_GROUP_ID = "f5093c06-23e3-404f-aeaa-40f72885ee3a"
 OTHER_ISRC = "GBUM71505078"
 BARCODE = "634904032463"
 SPOTIFY_TRACK_ID = "4uLU6hMCjMI75M1A2tKUQC"
@@ -810,6 +811,8 @@ async def test_opening_an_external_library_item_refreshes_its_metadata(
     """A library item opened by an external id gets its metadata refreshed like any other."""
     track = create_track("spotify_1", "t1")
     track.external_ids.add((ExternalID.MB_RECORDING, RECORDING_ID))
+    for mapping in track.provider_mappings:
+        mapping.in_library = True
     await music.tracks.add_item_to_library(track)
     _load(music)
     schedule = cast("MagicMock", music.mass.metadata.schedule_update_metadata)
@@ -819,6 +822,29 @@ async def test_opening_an_external_library_item_refreshes_its_metadata(
 
     found = await music.tracks.get(RECORDING_ITEM_ID, EXTERNAL_ID_PROVIDER)
     schedule.assert_called_once_with(found)
+
+    schedule.reset_mock()
+    found = await music.tracks.get(found.item_id, "library")
+    schedule.assert_called_once_with(found)
+
+
+async def test_opening_an_album_outside_the_library_does_not_refresh_its_metadata(
+    music: MusicController,
+) -> None:
+    """An album stored outside the library is opened without a metadata refresh, both ways."""
+    _load(music, _album_provider("spotify_1"))
+    schedule = cast("MagicMock", music.mass.metadata.schedule_update_metadata)
+    resolve = AsyncMock(return_value=create_album("spotify_1", SPOTIFY_ALBUM_ID))
+    item_id = external_item_id(ExternalID.MB_RELEASEGROUP, RELEASE_GROUP_ID)
+
+    with patch.object(music.albums, "resolve_musicbrainz_release_group", resolve):
+        found = await music.albums.get(item_id, EXTERNAL_ID_PROVIDER, allow_update_metadata=True)
+        again = await music.albums.get(item_id, EXTERNAL_ID_PROVIDER, allow_update_metadata=True)
+    opened = await music.albums.get(found.item_id, "library", allow_update_metadata=True)
+
+    assert found.provider == "library"
+    assert again.item_id == opened.item_id == found.item_id
+    schedule.assert_not_called()
 
 
 @pytest.mark.parametrize("item_id", ["isrc", f"spotify:{SPOTIFY_TRACK_ID}", "isrc:not-an-isrc"])
@@ -1051,13 +1077,81 @@ async def test_album_found_by_a_musicbrainz_id_keeps_its_own_id_of_that_type(
             "spotify_1", SPOTIFY_ALBUM_ID, external_ids={(ExternalID.MB_ALBUM, own_release_id)}
         )
     )
-    _load(music, spotify, release=_release(urls=[SPOTIFY_ALBUM_URL]))
+    musicbrainz = _load(music, spotify, release=_release(urls=[SPOTIFY_ALBUM_URL]))
+
+    found = await _resolve_release(music)
+    again = await _resolve_release(music)
+
+    assert _found_on(found) == ("spotify_1", SPOTIFY_ALBUM_ID)
+    assert found is not None
+    assert found.get_external_id(ExternalID.MB_ALBUM) == own_release_id
+    # the release asked for is remembered instead, so the next lookup asks no one
+    assert again is not None
+    assert again.item_id == found.item_id
+    musicbrainz.get_release_details.assert_awaited_once()
+    spotify.get_album.assert_awaited_once()
+
+
+async def test_library_album_carrying_another_release_id_is_remembered_for_the_one_asked(
+    music: MusicController,
+) -> None:
+    """A library album found for a release it carries no id of is returned again, unasked."""
+    own_release_id = "0d4f6a1c-5b8e-4c2a-9f3d-7e6b5a4c3d2e"
+    album = create_album(
+        "spotify_1", SPOTIFY_ALBUM_ID, external_ids={(ExternalID.MB_ALBUM, own_release_id)}
+    )
+    for mapping in album.provider_mappings:
+        mapping.in_library = True
+    library_album = await music.albums.add_item_to_library(album)
+    spotify = _album_provider("spotify_1")
+    release = _release(urls=[SPOTIFY_ALBUM_URL])
+    release.release_group = MusicBrainzReleaseGroup(id=RELEASE_GROUP_ID, title="Test Album")
+    musicbrainz = _load(music, spotify, release=release)
+
+    found = await _resolve_release(music)
+    again = await _resolve_release(music)
+
+    assert found is not None
+    assert again is not None
+    assert found.item_id == again.item_id == library_album.item_id
+    assert again.get_external_id(ExternalID.MB_ALBUM) == own_release_id
+    assert again.get_external_id(ExternalID.MB_RELEASEGROUP) == RELEASE_GROUP_ID
+    musicbrainz.get_release_details.assert_awaited_once()
+    assert _requests(spotify) == 0
+
+
+@pytest.mark.parametrize(
+    ("own_group_id", "stored_group_id"),
+    [(None, RELEASE_GROUP_ID), (OTHER_RELEASE_GROUP_ID, OTHER_RELEASE_GROUP_ID)],
+    ids=["given the release's group", "keeps its own group"],
+)
+async def test_album_found_by_its_release_is_stored_under_the_release_group(
+    music: MusicController, own_group_id: str | None, stored_group_id: str
+) -> None:
+    """An album found by a release id carries the release's group id, unless it has its own."""
+    spotify = _album_provider("spotify_1")
+    spotify.get_album = AsyncMock(
+        return_value=create_album(
+            "spotify_1",
+            SPOTIFY_ALBUM_ID,
+            external_ids={(ExternalID.MB_RELEASEGROUP, own_group_id)} if own_group_id else None,
+        )
+    )
+    release = _release(urls=[SPOTIFY_ALBUM_URL])
+    release.release_group = MusicBrainzReleaseGroup(id=RELEASE_GROUP_ID, title="Test Album")
+    _load(music, spotify, release=release)
 
     found = await _resolve_release(music)
 
     assert _found_on(found) == ("spotify_1", SPOTIFY_ALBUM_ID)
     assert found is not None
-    assert found.get_external_id(ExternalID.MB_ALBUM) == own_release_id
+    assert found.get_external_id(ExternalID.MB_ALBUM) == RELEASE_ID
+    assert found.get_external_id(ExternalID.MB_RELEASEGROUP) == stored_group_id
+    # so an artist discography lists it under its group
+    stored = await music.albums.get_library_items_by_external_id_batch(
+        ExternalID.MB_RELEASEGROUP, [stored_group_id]
+    )
+    assert stored[stored_group_id].item_id == found.item_id
 
 
 async def test_stored_album_whose_copy_is_gone_is_looked_up_again(
