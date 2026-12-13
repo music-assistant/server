@@ -170,6 +170,7 @@ def parse_track(
     track_subtitle = clean_text(track_obj.get("subtitle") or track_obj.get("title_extra"), "")
     track_name, track_version = parse_title_and_version(raw_track_name, track_subtitle)
     duration = track_obj.get("interval")
+    track_number = track_obj.get("index_album") or 0
     max_audio_format, max_quality_label = get_max_supported_audio_format(track_obj)
     track = Track(
         item_id=track_id,
@@ -177,6 +178,9 @@ def parse_track(
         name=track_name,
         version=track_version,
         duration=int(duration) if duration else 0,
+        # QQ counts discs from 0
+        disc_number=(track_obj.get("index_cd") or 0) + 1 if track_number else 0,
+        track_number=track_number,
         provider_mappings={
             ProviderMapping(
                 item_id=track_id,

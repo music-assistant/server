@@ -575,6 +575,29 @@ def test_parse_track_sets_version_and_description() -> None:
     assert track.metadata.description == "热门现场版"
 
 
+@pytest.mark.parametrize(
+    ("index_cd", "index_album", "expected"),
+    [(0, 14, (1, 14)), (1, 3, (2, 3)), (0, 0, (0, 0))],
+)
+def test_parse_track_sets_disc_and_track_number(
+    index_cd: int, index_album: int, expected: tuple[int, int]
+) -> None:
+    """Track parser should number tracks from QQ's 0-based disc and 1-based track index."""
+    provider = QQMusicProvider.__new__(QQMusicProvider)
+    provider.manifest = SimpleNamespace(domain="qqmusic")  # type: ignore[attr-defined]
+    provider.config = SimpleNamespace(instance_id="qqmusic_instance")  # type: ignore[attr-defined]
+
+    track = provider._parse_track(
+        {
+            "mid": "003aAYrm3GE0Ac",
+            "title": "反方向的钟",
+            "index_cd": index_cd,
+            "index_album": index_album,
+        }
+    )
+    assert (track.disc_number, track.track_number) == expected
+
+
 def test_parse_track_sets_max_quality_from_file_info() -> None:
     """Track parser should expose max supported quality on provider mapping."""
     provider = QQMusicProvider.__new__(QQMusicProvider)
