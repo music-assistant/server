@@ -663,7 +663,9 @@ protocol path (RAOP, AirPlay 2 RAOP-compat and native).
    stops feeding old audio, kills the per-seek ffmpeg (never the persistent
    stdin), sends `ACTION=FLUSH` to every member and awaits `[STATUS] flushed`,
    then feeds a fresh ffmpeg into the same stdin, awaits `[STATUS] audio` and
-   sends one shared `START`.
+   sends one shared `START`. That `START` gives every member the full start lead on
+   its own instant, so a positive `sync_adjust`, which commands that member earlier,
+   moves the shared instant out by as much.
    Standby keeps each protocol connection alive for the same flush-refill resume.
    The park is sent with `STANDBY_TIMEOUT_MS` set to the pause timeout plus 90 s,
    so the binary's own 120 s idle timeout never ends a park before the pause

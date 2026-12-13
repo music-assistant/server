@@ -1081,6 +1081,30 @@ def test_warm_anchor_clears_the_receivers_queued_audio(
     assert anchor == 100_000 + expected_requirement_ms + AIRPLAY_SPLICE_LEAD_MARGIN_MS
 
 
+def test_warm_anchor_leaves_a_member_its_lead_after_its_sync_adjust() -> None:
+    """
+    A warm re-anchor leaves a member with a sync_adjust the full lead on its own instant.
+
+    A member is commanded at the anchor minus its sync_adjust. A member that reports
+    no warm lead (an AirPlay 1 receiver) still needs the group lead on that instant,
+    or it misses it and every warm start pays a corrective round.
+    """
+    session = _make_session(0, 0)
+    first: Any = session.sync_clients[0]
+    first.sync_offset_ms = -300
+    second = MagicMock(protocol_id="second", protocol=StreamingProtocol.AIRPLAY2)
+    second.stream = _stream_defaults(MagicMock(running=True, connected=True))
+    second.sync_offset_ms = 0
+    session.sync_clients.append(second)
+
+    with patch(
+        "music_assistant.providers.airplay.stream_session.cli_clock_time", return_value=100.0
+    ):
+        anchor = session._anchor_start_unix_ms(warm=True)
+
+    assert anchor == 100_000 + AIRPLAY_GROUP_START_LEAD_MS + 300
+
+
 def test_warm_anchor_clears_the_head_every_flushed_member_froze() -> None:
     """
     A warm re-anchor lands beyond the frozen head the flushed members reported.
