@@ -172,9 +172,7 @@ async def test_sync_keeps_the_shared_track_whole(
     mass: MusicAssistant, caplog: pytest.LogCaptureFixture, case: str
 ) -> None:
     """The shared track stays whole unless an own file now carries a different recording id."""
-    shared = await _sync_two_files_sharing_a_recording(
-        mass, streaming=case == "streaming_provider"
-    )
+    shared = await _sync_two_files_sharing_a_recording(mass, streaming=case == "streaming_provider")
     recording = {
         "same_recording": RECORDING_A,
         "streaming_provider": RECORDING_B,
