@@ -100,6 +100,9 @@ DISCOGRAPHY_PRIMARY_TYPES: tuple[str, ...] = ("Album", "EP", "Single")
 # MusicBrainz' own website overview of an artist: it leaves out the release groups that only
 # hold promotional, bootleg or pseudo-releases, which no music service offers.
 DISCOGRAPHY_RELEASE_GROUP_STATUS = "website-default"
+# The releases of an artist's discography, browsed for their streaming links, are cut off
+# after this many pages: a much released artist has thousands.
+DISCOGRAPHY_RELEASE_MAX_PAGES = 10
 
 # A recording's length may deviate this much from the track's duration and still be it.
 RECORDING_LENGTH_TOLERANCE_MS = 8000

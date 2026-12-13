@@ -96,7 +96,10 @@ from music_assistant.models.music_provider import (
     MusicProvider,
     provider_fetch_log_level,
 )
-from music_assistant.providers.musicbrainz.constants import MUSICBRAINZ_WEB_URL
+from music_assistant.providers.musicbrainz.constants import (
+    MUSICBRAINZ_WEB_URL,
+    REVERSE_URL_DOMAINS,
+)
 from music_assistant.providers.musicbrainz.listenbrainz import ListenBrainzClient
 
 from .base import MediaControllerBase
@@ -108,6 +111,7 @@ if TYPE_CHECKING:
     from music_assistant.models.media_capabilities import MusicDiscoveryMixin
     from music_assistant.providers.musicbrainz import MusicbrainzProvider, MusicBrainzReleaseGroup
     from music_assistant.providers.musicbrainz.listenbrainz import TopRecording
+    from music_assistant.providers.musicbrainz.models import MusicBrainzReleaseLinks
 
 
 class ArtistsController(MediaControllerBase[Artist]):
@@ -706,6 +710,8 @@ class ArtistsController(MediaControllerBase[Artist]):
         those albums themselves; the others are external albums known by their MusicBrainz
         release group id, which resolve to the user's music providers when opened or added to
         the library. The artist's other library albums are listed too, by their own type and year.
+        An external album carries the copies on the user's music providers that MusicBrainz links
+        it to.
 
         :param item_id: The library item id of the artist.
         :param provider_instance_id_or_domain: The provider of the artist, must be ``library``.
@@ -720,83 +726,22 @@ class ArtistsController(MediaControllerBase[Artist]):
         :raises InvalidDataError: When the artist is not a library artist, or the sort field
             is not offered for a discography.
         """
-        sort_field, sort_direction = resolve_listing_sort(
-            ListingType.ARTIST_DISCOGRAPHY, sort_field, sort_direction
-        )
-        data = await self._get_artist_discography_data(item_id, provider_instance_id_or_domain)
-        if data is None:
-            return []
-        artist, musicbrainz, library_albums, release_groups = data
-        albums_by_release_group: dict[str, Album] = {}
-        unidentified_albums: list[Album] = []
-        for album in library_albums:
-            if release_group_id := album.get_external_id(ExternalID.MB_RELEASEGROUP):
-                albums_by_release_group[release_group_id] = album
-            else:
-                unidentified_albums.append(album)
-        for album in unidentified_albums:
-            if group := _release_group_of(
-                album,
-                release_groups,
-                albums_by_release_group,
-                musicbrainz.album_type_from_release_group,
-            ):
-                albums_by_release_group[group.id] = album
-        # an album found on a music provider before is stored outside the library under its
-        # release group id, and not necessarily credited to this library artist; once its
-        # copies are gone, the release is listed (and looked up) as an external album again
-        stored_albums = await self.mass.music.albums.get_library_items_by_external_id_batch(
-            ExternalID.MB_RELEASEGROUP,
-            [group.id for group in release_groups if group.id not in albums_by_release_group],
-        )
-        albums_by_release_group.update(
-            (group_id, album)
-            for group_id, album in stored_albums.items()
-            if self._in_library_or_available(album)
-        )
-        artist_mapping = ItemMapping.from_item(artist)
-        # the Cover Art Archive provider, if loaded, fetches a cover once its image is shown,
-        # so the listing itself costs no lookups
-        cover_provider = "coverartarchive" if self.mass.get_provider("coverartarchive") else None
-        # each album with the year it is listed under; a library album in a release group's
-        # place is listed under the group's year
-        listed: list[tuple[int, Album]] = []
-        placed_library_albums: set[str] = set()
-        for group in release_groups:
-            library_album = albums_by_release_group.get(group.id)
-            if library_album:
-                placed_library_albums.add(library_album.item_id)
-            # filtered on the MusicBrainz type, also where a library album takes the group's
-            # place: its own type comes from a music provider and may differ or be unknown
-            album_type = musicbrainz.album_type_from_release_group(group)
-            if album_types and album_type not in album_types:
-                continue
-            listed.append(
-                (
-                    group.first_release_year or 0,
-                    library_album
-                    or _album_from_release_group(group, artist_mapping, album_type, cover_provider),
-                )
-            )
-        # the library albums no listed release group stands for are the artist's all the same
-        listed.extend(
-            (album.year or 0, album)
-            for album in library_albums
-            if album.item_id not in placed_library_albums
-            and (not album_types or album.album_type in album_types)
-        )
-        # stable: the release groups' own order holds within a year, undated ones come last
-        listed.sort(key=itemgetter(0), reverse=True)
-        return apply_listing(
-            [album for _, album in listed],
-            ListingType.ARTIST_DISCOGRAPHY,
+        listing = await self._discography_listing(
+            item_id,
+            provider_instance_id_or_domain,
             search=search,
             sort_field=sort_field,
             sort_direction=sort_direction,
             limit=limit,
             offset=offset,
+            album_types=album_types,
             random_seed=random_seed,
         )
+        if listing is None:
+            return []
+        albums, musicbrainz, artist_mbid = listing
+        await self._add_release_group_copies(albums, musicbrainz, artist_mbid)
+        return albums
 
     async def discography_count(
         self,
@@ -813,15 +758,11 @@ class ArtistsController(MediaControllerBase[Artist]):
         :param search: Apply the discography search.
         :param album_types: Only count the releases of these types, as the listing filters them.
         """
-        return len(
-            await self.discography(
-                item_id,
-                provider_instance_id_or_domain,
-                search=search,
-                limit=0,
-                album_types=album_types,
-            )
+        # only the number is needed, not the copies on the user's music providers
+        listing = await self._discography_listing(
+            item_id, provider_instance_id_or_domain, search=search, limit=0, album_types=album_types
         )
+        return len(listing[0]) if listing else 0
 
     async def top_tracks(
         self,
@@ -2386,7 +2327,140 @@ class ArtistsController(MediaControllerBase[Artist]):
         if not mbid or mbid == VARIOUS_ARTISTS_MBID:
             return None
         release_groups = await musicbrainz.browse_release_groups_by_artist(mbid)
-        return _DiscographyData(artist, musicbrainz, library_albums, release_groups)
+        return _DiscographyData(artist, musicbrainz, library_albums, release_groups, mbid)
+
+    async def _discography_listing(
+        self,
+        item_id: str,
+        provider_instance_id_or_domain: str,
+        search: str | None = None,
+        sort_field: SortField | None = None,
+        sort_direction: SortDirection | None = None,
+        limit: int | None = 500,
+        offset: int = 0,
+        album_types: list[AlbumType] | None = None,
+        random_seed: int | None = None,
+    ) -> tuple[list[Album], MusicbrainzProvider, str] | None:
+        """
+        Return a discography as discography() lists it, without the copies of its external albums.
+
+        The albums come with the MusicBrainz provider and artist id they were listed with. None
+        when MusicBrainz can not list the artist's discography.
+        """
+        sort_field, sort_direction = resolve_listing_sort(
+            ListingType.ARTIST_DISCOGRAPHY, sort_field, sort_direction
+        )
+        data = await self._get_artist_discography_data(item_id, provider_instance_id_or_domain)
+        if data is None:
+            return None
+        artist, musicbrainz, library_albums, release_groups, artist_mbid = data
+        albums_by_release_group: dict[str, Album] = {}
+        unidentified_albums: list[Album] = []
+        for album in library_albums:
+            if release_group_id := album.get_external_id(ExternalID.MB_RELEASEGROUP):
+                albums_by_release_group[release_group_id] = album
+            else:
+                unidentified_albums.append(album)
+        for album in unidentified_albums:
+            if group := _release_group_of(
+                album,
+                release_groups,
+                albums_by_release_group,
+                musicbrainz.album_type_from_release_group,
+            ):
+                albums_by_release_group[group.id] = album
+        # an album found on a music provider before is stored outside the library under its
+        # release group id, and not necessarily credited to this library artist; once its
+        # copies are gone, the release is listed (and looked up) as an external album again
+        stored_albums = await self.mass.music.albums.get_library_items_by_external_id_batch(
+            ExternalID.MB_RELEASEGROUP,
+            [group.id for group in release_groups if group.id not in albums_by_release_group],
+        )
+        albums_by_release_group.update(
+            (group_id, album)
+            for group_id, album in stored_albums.items()
+            if self._in_library_or_available(album)
+        )
+        artist_mapping = ItemMapping.from_item(artist)
+        # the Cover Art Archive provider, if loaded, fetches a cover once its image is shown,
+        # so the listing itself costs no lookups
+        cover_provider = "coverartarchive" if self.mass.get_provider("coverartarchive") else None
+        # each album with the year it is listed under; a library album in a release group's
+        # place is listed under the group's year
+        listed: list[tuple[int, Album]] = []
+        placed_library_albums: set[str] = set()
+        for group in release_groups:
+            library_album = albums_by_release_group.get(group.id)
+            if library_album:
+                placed_library_albums.add(library_album.item_id)
+            # filtered on the MusicBrainz type, also where a library album takes the group's
+            # place: its own type comes from a music provider and may differ or be unknown
+            album_type = musicbrainz.album_type_from_release_group(group)
+            if album_types and album_type not in album_types:
+                continue
+            listed.append(
+                (
+                    group.first_release_year or 0,
+                    library_album
+                    or _album_from_release_group(group, artist_mapping, album_type, cover_provider),
+                )
+            )
+        # the library albums no listed release group stands for are the artist's all the same
+        listed.extend(
+            (album.year or 0, album)
+            for album in library_albums
+            if album.item_id not in placed_library_albums
+            and (not album_types or album.album_type in album_types)
+        )
+        # stable: the release groups' own order holds within a year, undated ones come last
+        listed.sort(key=itemgetter(0), reverse=True)
+        albums = apply_listing(
+            [album for _, album in listed],
+            ListingType.ARTIST_DISCOGRAPHY,
+            search=search,
+            sort_field=sort_field,
+            sort_direction=sort_direction,
+            limit=limit,
+            offset=offset,
+            random_seed=random_seed,
+        )
+        return albums, musicbrainz, artist_mbid
+
+    async def _add_release_group_copies(
+        self, albums: Sequence[Album], musicbrainz: MusicbrainzProvider, artist_mbid: str
+    ) -> None:
+        """
+        Give the external albums the copies on the user's music sources MusicBrainz links them to.
+
+        :param albums: The albums of a discography.
+        :param musicbrainz: The MusicBrainz provider.
+        :param artist_mbid: MusicBrainz id of the artist whose discography lists the albums.
+        """
+        external_albums = [album for album in albums if album.provider == EXTERNAL_ID_PROVIDER]
+        # only a link to one of these services can become a copy
+        sources = [
+            source
+            for source in self.mass.music.providers
+            if source.available and source.domain in REVERSE_URL_DOMAINS
+        ]
+        if not external_albums or not sources:
+            return
+        try:
+            releases = await musicbrainz.browse_release_links_by_artist(artist_mbid)
+        except (MusicAssistantError, aiohttp.ClientError, TimeoutError) as err:
+            self.logger.debug("Discography links of artist %s not available: %s", artist_mbid, err)
+            return
+        editions_by_group: dict[str, list[MusicBrainzReleaseLinks]] = {}
+        for release in releases:
+            editions_by_group.setdefault(release.release_group_id, []).append(release)
+        for album in external_albums:
+            release_group_id = album.get_external_id(ExternalID.MB_RELEASEGROUP)
+            if release_group_id and (editions := editions_by_group.get(release_group_id)):
+                album.provider_mappings = await self.mass.music.albums.release_group_copies(
+                    editions, sources
+                )
+            # a discography listed whole can hold hundreds of albums
+            await asyncio.sleep(0)
 
     async def _get_library_artist_appears_on_query(
         self,
@@ -2593,6 +2667,7 @@ class _DiscographyData(NamedTuple):
     musicbrainz: MusicbrainzProvider
     library_albums: list[Album]
     release_groups: list[MusicBrainzReleaseGroup]
+    artist_mbid: str
 
 
 def _release_group_of(

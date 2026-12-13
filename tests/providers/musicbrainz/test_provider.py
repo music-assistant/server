@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -25,6 +25,7 @@ from music_assistant.constants import VARIOUS_ARTISTS_MBID
 from music_assistant.controllers.cache import BYPASS_CACHE
 from music_assistant.providers.musicbrainz.api_client import MusicBrainzAPIClient
 from music_assistant.providers.musicbrainz.constants import (
+    DISCOGRAPHY_RELEASE_MAX_PAGES,
     RELEASE_BROWSE_MAX_PAGES,
     SUPPORTED_FEATURES,
 )
@@ -35,6 +36,7 @@ from music_assistant.providers.musicbrainz.models import (
     MusicBrainzRelation,
     MusicBrainzRelease,
     MusicBrainzReleaseGroup,
+    MusicBrainzReleaseLinks,
 )
 from music_assistant.providers.musicbrainz.provider import (
     MusicbrainzProvider,
@@ -47,7 +49,7 @@ from music_assistant.providers.musicbrainz.provider import (
 from tests.common import use_real_create_task
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Awaitable, Callable, Sequence
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -3233,6 +3235,207 @@ async def test_browse_release_groups_is_empty_for_an_unknown_artist() -> None:
 
 
 # ---------------------------------------------------------------------------
+# browse_release_links_by_artist
+# ---------------------------------------------------------------------------
+
+
+def _release_page(releases: list[dict[str, Any]], offset: int, count: int) -> dict[str, Any]:
+    """Return one page of an artist's release browse."""
+    return {"release-count": count, "release-offset": offset, "releases": releases}
+
+
+def _release_links_provider(
+    pages: dict[str, Any], answer: Callable[..., Awaitable[Any]] | None = None
+) -> tuple[MusicbrainzProvider, MagicMock]:
+    """
+    Return a MusicbrainzProvider whose release browse answers each page by its offset.
+
+    Its own cache misses, so every browse is built from the pages.
+
+    :param pages: The answer per offset.
+    :param answer: Answers a page request instead of the pages, if given.
+    """
+    with patch.object(MusicbrainzProvider, "__init__", lambda *_a, **_kw: None):
+        provider = MusicbrainzProvider.__new__(MusicbrainzProvider)
+    provider.mass = _mass_without_proxy()
+    provider.mass.cache.get_with_freshness = AsyncMock(return_value=(None, False, False))
+    provider.mass.cache.set = AsyncMock()
+    use_real_create_task(provider.mass)
+    provider.config = MagicMock(instance_id="musicbrainz")
+    provider.manifest = MagicMock(domain="musicbrainz")
+    provider.logger = MagicMock()
+
+    async def _answer(_endpoint: str, **kwargs: Any) -> Any:
+        return pages.get(kwargs["offset"])
+
+    api_client = MagicMock()
+    api_client.get_data = AsyncMock(return_value=None)
+    api_client.get_browse_data = AsyncMock(return_value=None)
+    api_client.fetch_data = AsyncMock(side_effect=answer or _answer)
+    provider._api_client = api_client
+    return provider, api_client
+
+
+async def test_browse_release_links_by_artist_keeps_the_releases_linked_to_a_music_service() -> (
+    None
+):
+    """An artist's official releases are browsed, and those with album links are kept."""
+    first_page = [
+        _edition("rel-spotify", spotify_id="7eyQXxuf2nGj9d2367Gi5f", media_format="CD"),
+        _edition("rel-unlinked"),
+        {
+            **_edition("rel-mixed", country="GB", date="2007-12-03"),
+            "relations": [
+                _url_relation("https://www.discogs.com/release/1157205", type_="discogs"),
+                _url_relation(QOBUZ_ALBUM_URL),
+                _url_relation(SPOTIFY_TRACK_URL),
+                _url_relation("https://tidal.com/album/79280548", ended=True),
+            ],
+        },
+    ]
+    second_page = [_edition("rel-later", spotify_id="1HrMmB5useeZ0F5lHrMvl0")]
+    provider, api_client = _release_links_provider(
+        {"0": _release_page(first_page, 0, 101), "100": _release_page(second_page, 100, 101)}
+    )
+
+    releases = await provider.browse_release_links_by_artist(RADIOHEAD_MBID)
+
+    assert releases == [
+        MusicBrainzReleaseLinks(
+            id="rel-spotify",
+            release_group_id="rg-in-rainbows",
+            digital=False,
+            country="XW",
+            date="2016-05-06",
+            urls=["https://open.spotify.com/album/7eyQXxuf2nGj9d2367Gi5f"],
+        ),
+        MusicBrainzReleaseLinks(
+            id="rel-mixed",
+            release_group_id="rg-in-rainbows",
+            digital=True,
+            country="GB",
+            date="2007-12-03",
+            urls=[QOBUZ_ALBUM_URL],
+        ),
+        MusicBrainzReleaseLinks(
+            id="rel-later",
+            release_group_id="rg-in-rainbows",
+            digital=True,
+            country="XW",
+            date="2016-05-06",
+            urls=["https://open.spotify.com/album/1HrMmB5useeZ0F5lHrMvl0"],
+        ),
+    ]
+    assert [
+        (*request.args, request.kwargs) for request in api_client.fetch_data.await_args_list
+    ] == [
+        (
+            "release",
+            {
+                "artist": RADIOHEAD_MBID,
+                "status": "official",
+                "inc": "url-rels+media+release-groups",
+                "limit": "100",
+                "offset": offset,
+            },
+        )
+        for offset in ("0", "100")
+    ]
+    # the pages are not cached, only what is derived from them
+    api_client.get_browse_data.assert_not_awaited()
+    api_client.get_data.assert_not_awaited()
+
+
+async def test_browse_release_links_by_artist_caches_the_links_for_a_week() -> None:
+    """The cache holds the derived links of the artist, kept for seven days."""
+    listing = [_edition("rel-1", spotify_id="7eyQXxuf2nGj9d2367Gi5f"), _edition("rel-2")]
+    provider, _ = _release_links_provider({"0": _release_page(listing, 0, len(listing))})
+
+    releases = await provider.browse_release_links_by_artist(RADIOHEAD_MBID)
+    await asyncio.sleep(0)
+
+    (stored,) = [call.kwargs for call in cast("AsyncMock", provider.mass.cache.set).await_args_list]
+    assert stored["key"] == f"browse_release_links_by_artist.{RADIOHEAD_MBID}"
+    assert stored["expiration"] == 86400 * 7
+    assert stored["data"] == releases
+    assert [release.id for release in releases] == ["rel-1"]
+
+
+async def test_browse_release_links_by_artist_requests_the_later_pages_together() -> None:
+    """Once the first page gives the count, the other pages are requested side by side."""
+    requested: list[str] = []
+    all_requested = asyncio.Event()
+
+    async def _answer(_endpoint: str, **kwargs: Any) -> Any:
+        offset = kwargs["offset"]
+        requested.append(offset)
+        if offset != "0":
+            if len(requested) == 4:
+                all_requested.set()
+            # a page answers only once every page was asked for
+            await all_requested.wait()
+        return _release_page([_edition(f"rel-{offset}")], int(offset), 400)
+
+    provider, _ = _release_links_provider({}, answer=_answer)
+
+    await asyncio.wait_for(provider.browse_release_links_by_artist(RADIOHEAD_MBID), timeout=5)
+
+    assert requested[0] == "0"
+    assert sorted(requested[1:]) == ["100", "200", "300"]
+
+
+async def test_browse_release_links_by_artist_browses_the_latest_additions_past_the_cap() -> None:
+    """Of a much released artist, the first page and the most recently added ones are browsed."""
+    pages = {
+        str(offset): _release_page(
+            [
+                _edition(f"rel-{offset + index}", spotify_id="7eyQXxuf2nGj9d2367Gi5f")
+                for index in range(min(100, 1950 - offset))
+            ],
+            offset,
+            1950,
+        )
+        for offset in range(0, 2000, 100)
+    }
+    provider, api_client = _release_links_provider(pages)
+
+    releases = await provider.browse_release_links_by_artist(RADIOHEAD_MBID)
+
+    assert [request.kwargs["offset"] for request in api_client.fetch_data.await_args_list] == [
+        "0",
+        *(str(offset) for offset in range(1100, 2000, 100)),
+    ]
+    assert api_client.fetch_data.await_count == DISCOGRAPHY_RELEASE_MAX_PAGES
+    assert [release.id for release in releases] == [
+        *(f"rel-{index}" for index in range(100)),
+        *(f"rel-{index}" for index in range(1100, 1950)),
+    ]
+
+
+async def test_browse_release_links_by_artist_skips_a_malformed_release() -> None:
+    """One release that cannot be parsed does not sink the others."""
+    spotify_id = "7eyQXxuf2nGj9d2367Gi5f"
+    listing = [
+        _edition("rel-1", spotify_id=spotify_id),
+        {"id": "rel-without-group"},
+        _edition("rel-2", spotify_id=spotify_id),
+    ]
+    provider, _ = _release_links_provider({"0": _release_page(listing, 0, len(listing))})
+
+    releases = await provider.browse_release_links_by_artist(RADIOHEAD_MBID)
+
+    assert [release.id for release in releases] == ["rel-1", "rel-2"]
+
+
+async def test_browse_release_links_by_artist_is_empty_for_an_unknown_artist() -> None:
+    """An unknown artist, or one without official releases, has none."""
+    for response in (None, {"release-count": 0, "releases": []}):
+        provider, api_client = _release_links_provider({"0": response})
+        assert await provider.browse_release_links_by_artist("unknown") == []
+        assert api_client.fetch_data.await_count == 1
+
+
+# ---------------------------------------------------------------------------
 # api client
 # ---------------------------------------------------------------------------
 
@@ -3263,6 +3466,20 @@ def _api_client(payload: Any) -> tuple[MusicBrainzAPIClient, MagicMock]:
     mass.http_session.get = MagicMock(return_value=_RequestContext(response))
     use_real_create_task(mass)
     return MusicBrainzAPIClient(mass), mass
+
+
+async def test_api_client_fetches_through_the_throttler_without_caching() -> None:
+    """The uncached fetch asks the mirror through the throttler and leaves the cache alone."""
+    client, mass = _api_client({"releases": []})
+
+    with patch.object(client.throttler, "acquire", wraps=client.throttler.acquire) as acquire:
+        fetched = await client.fetch_data("release", artist=RADIOHEAD_MBID, offset="0")
+    await asyncio.sleep(0)
+
+    assert fetched == {"releases": []}
+    assert acquire.call_count == 1
+    mass.cache.get_with_freshness.assert_not_awaited()
+    mass.cache.set.assert_not_awaited()
 
 
 async def test_api_client_caches_a_browse_for_a_week_and_a_lookup_for_a_month() -> None:
