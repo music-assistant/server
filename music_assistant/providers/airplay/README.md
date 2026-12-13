@@ -172,6 +172,11 @@ replay of the cached mDNS records (when the provider loads, and on every discove
 players controller, such as when a player is enabled or removed) offers exactly the devices that
 have no attached protocol. A device whose services
 disappear from mDNS is unregistered: its player stays, unavailable, until the device returns.
+Before that, the device is asked for its `_raop._tcp` record at its own address
+(`mass.discovery.async_confirm_mdns_service()`): a record can run out without a goodbye when
+multicast between the server and the device gets lost, as happens over Wi-Fi. A device that
+answers keeps its player, and its answer brings the record back to the mDNS browser. While
+multicast stays lost, this repeats each time the record runs out again, about every 19 minutes.
 
 ### Device Address
 
@@ -363,7 +368,10 @@ The `AirPlayStreamSession` class in [stream_session.py](stream_session.py) manag
 
 3. **Audio Streaming** (`_audio_streamer()` method)
    - Receives PCM audio chunks from Music Assistant core
-   - Distributes chunks to all players via FFmpeg
+   - Distributes chunks to all players via FFmpeg, in pieces of at most
+     `AIRPLAY_FEED_SLICE_MS` of audio, one write round each: a round holds the session
+     lock until every member took its piece, so a late joiner waits for one round
+     rather than a whole source chunk
    - Tracks elapsed time based on bytes sent
    - Handles silence padding if audio source is slow
 
@@ -435,7 +443,7 @@ When adding a player to an already-playing session (`add_client()` in [stream_se
 3. **Anchor first, then prime**: The joiner's START is sent before the buffered chunks; pre-START the binary only buffers its bounded ring and sends nothing, so anchoring first lets it drain the prime as it streams in
 4. **Content mapped onto the acked instant**: The stream position due at that instant is primed from the ring tail (when it is at or behind the write head) or skipped off the head of the live feed (when it is ahead). There is no catch-up: the binary makes the first post-START stdin byte audible exactly at the acked instant and freezes the anchor there
 
-**Note**: The projection can only push a joiner's anchor later, never earlier — `AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS` is the floor, and the one the anchor rests on whenever no projection arrives or the projection does not clear it. The binary also runs a post-commit clock verification that can pull an anchor forward, but it only arms when the receiver has still not probed by the time it reads the START, and only for an anchor that clears the receiver queue depth plus 500 ms. The deeper defaults in `AIRPLAY_BUFFER_DEPTH_DEFAULTS` ([constants.py](constants.py)) reach past ~2 s of effective depth, where a joiner's anchor no longer clears that — by design: the queue starts releasing frames one depth *before* the anchor, and a line with audio on the wire cannot move.
+**Note**: A joiner's anchor never comes closer than a floor: `AIRPLAY_LATE_JOIN_PROJECTED_HEADROOM_MS` when its binary reported a projection, which governs the anchor wherever it lands later, and the deeper `AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS` when none arrived, which then carries the whole anchor. A negative sync offset commands the joiner that much earlier, so its anchor moves that much later. The binary also runs a post-commit clock verification that can pull an anchor forward, but it only arms when the receiver has still not probed by the time it reads the START, and only for an anchor that clears the receiver queue depth plus 500 ms. The deeper defaults in `AIRPLAY_BUFFER_DEPTH_DEFAULTS` ([constants.py](constants.py)) reach past ~2 s of effective depth, where a joiner's anchor no longer clears that — by design: the queue starts releasing frames one depth *before* the anchor, and a line with audio on the wire cannot move.
 
 **Stalled joiners**: A joiner whose receiver never answers the server's PTP clock renders silence, so it is removed from the session again (`remove_stalled_joiner()`) and the group plays on without it. The binary only reports that stall (`state=stalled`) at least five seconds after the join's START, well after the join is in place, so the removal follows the report rather than holding up the join.
 
@@ -532,6 +540,8 @@ An Apple receiver (a HomePod, an Apple TV, a HomeView, the card for it in an iPh
 `CONTROLS=<names>` on the command pipe tells the binary which of `play`, `pause`, `stop`, `next`, `previous`, `seek`, `shuffle` and `repeat` to offer (`get_remote_controls()`). A queue offers play and pause, next and previous when it holds more than one item (an Apple TV always gets them, as its own Now Playing panel keeps the first list of a session), seek within an item with a known length, and shuffle and repeat where Music Assistant's own player offers them: not for radio or an audio source, nor for a queue that orders itself (a dynamic queue). A source offers what its flags allow (`can_play_pause`, `can_next_previous`, `can_seek`, `can_shuffle`, `can_repeat`, and play also for a source Music Assistant can start again). Where what plays cannot be paused, such a source or radio, stop takes the place of pause: a receiver shows one of the two. While shuffle and repeat are offered, `SHUFFLE=<0|1>` and `REPEAT=<off|one|all>` tell the state of what plays (a repeat mode a source does not name shows as off). A tap does not change that state on the receiver: Music Assistant acts on it, and the button follows once the new state is sent. The list and the state go out when the connection is set up, again whenever they change after a player or queue update, and ride along with a now-playing push whenever they changed since they were last sent: an Apple TV's own Now Playing panel keeps the list of the first now-playing push for the whole session, whichever path gets there first, and never shows shuffle and repeat, while its Music app, an iPhone and a HomeView follow the later changes.
 
 A receiver can echo a command Music Assistant just sent, so play and play/pause are not acted on while Music Assistant's own stream to it starts. A stop is always acted on. MediaRemote also re-sends a command it sees unfulfilled at about 10 Hz, a stop about every 200 ms for as long as playback goes on, and an Apple TV sends one press of repeat as four of the same command about 105 ms apart: a command repeated within a short window counts once (two seconds for next/previous and stop, half a second for the others), but a seek to another position, or a shuffle or repeat asking another state, is a new command, and every skip counts.
+
+The binary names the Music Assistant iOS app as the app that plays (`--client-app-id`): an iPhone opens it when its Control Center card for the receiver is tapped, and opens nothing where it is not installed.
 
 ### Volume Ownership
 
@@ -892,7 +902,7 @@ The bridge consists of:
 
 Sendspin schedules the first chunk of a stream as far ahead of now as the lead the bridge reports, and each device is anchored on that chunk. A lead shorter than what an anchor needs cuts the start of every new item on that device.
 
-- **Cold start**: a fresh CLI connects and anchors as a late joiner, no closer than `AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS`, so the bridge reports `BRIDGE_COLD_START_LEAD_MS`: that floor plus the connect budget.
+- **Cold start**: a fresh CLI connects and anchors as a late joiner, no closer than `AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS`, the floor for a joiner without a readiness projection: the lead is reported before any projection exists. So the bridge reports `BRIDGE_COLD_START_LEAD_MS`: that floor plus the connect budget.
 - **Warm restart** (a seek or next on a connected CLI): the CLI is flushed and re-anchored with one `START` on its locked clock, like a warm native group start, no closer than `AIRPLAY_GROUP_START_LEAD_MS`. A realtime stream first plays out the audio it queued, so it anchors no closer than its warm lead plus `AIRPLAY_SPLICE_LEAD_MARGIN_MS`, and a negative sync offset commands the device earlier and adds to that. The bridge reports that anchor lead plus `BRIDGE_REPLACE_MARGIN_MS` for the flush and the command (`_BridgeTransport.warm_start_lead_ms`).
 
 A bridge that plays on several devices reports what its most demanding speaker needs; the device of a set joins after its speakers and never holds them up. Sendspin also cuts no closer than this lead, so it follows the CLIs while a stream plays: the cold lead again whenever one of them starts over.

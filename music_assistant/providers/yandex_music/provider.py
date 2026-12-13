@@ -1090,6 +1090,7 @@ class YandexMusicProvider(MusicProvider):
                 name="My Wave",
                 translation_key=MY_WAVE_PLAYLIST_ID,
                 icon="mdi-waveform",
+                enabled_by_default=True,
             ),
             RecommendationFolder(
                 item_id="feed",
@@ -1097,6 +1098,7 @@ class YandexMusicProvider(MusicProvider):
                 name="Made for You",
                 translation_key="feed",
                 icon="mdi-account-music",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 item_id="chart",
@@ -1104,6 +1106,7 @@ class YandexMusicProvider(MusicProvider):
                 name="Chart",
                 translation_key="chart",
                 icon="mdi-chart-line",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 item_id="new_releases",
@@ -1111,6 +1114,7 @@ class YandexMusicProvider(MusicProvider):
                 name="New Releases",
                 translation_key="new_releases",
                 icon="mdi-new-box",
+                enabled_by_default=True,
             ),
             RecommendationFolder(
                 item_id="new_playlists",
@@ -1118,6 +1122,7 @@ class YandexMusicProvider(MusicProvider):
                 name="New Playlists",
                 translation_key="new_playlists",
                 icon="mdi-playlist-star",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 item_id="top_picks",
@@ -1125,6 +1130,7 @@ class YandexMusicProvider(MusicProvider):
                 name="Top Picks",
                 translation_key="top_picks",
                 icon="mdi-star",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 item_id="mood_mix",
@@ -1133,6 +1139,7 @@ class YandexMusicProvider(MusicProvider):
                 translation_key="mood_mix",
                 subtitle=await self._rotating_row_tag_subtitle("mood"),
                 icon="mdi-emoticon-outline",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 item_id="activity_mix",
@@ -1141,6 +1148,7 @@ class YandexMusicProvider(MusicProvider):
                 translation_key="activity_mix",
                 subtitle=await self._rotating_row_tag_subtitle("activity"),
                 icon="mdi-run",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 item_id="seasonal_mix",
@@ -1149,6 +1157,7 @@ class YandexMusicProvider(MusicProvider):
                 translation_key="seasonal_mix",
                 translation_params=[seasonal_name],
                 icon="mdi-weather-sunny",
+                enabled_by_default=False,
             ),
         ]
 

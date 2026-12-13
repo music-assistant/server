@@ -19,9 +19,11 @@ from music_assistant_models.errors import ActionUnavailable, PlayerUnavailableEr
 
 from music_assistant.constants import CONF_PLAYER_PROTOCOLS, CONF_PLAYERS
 from music_assistant.controllers.players.lifecycle import REMOVE_UNAVAILABLE_GRACE
+from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from tests.common import as_user
 from tests.scenarios.harness import (
     DEFAULT_FEATURES,
+    FAKE_SETTING,
     Event,
     FakePlayerProvider,
     FakeProtocol,
@@ -29,6 +31,8 @@ from tests.scenarios.harness import (
 )
 
 if TYPE_CHECKING:
+    from music_assistant_models.auth import User
+
     from music_assistant.models.player import Player
 
 KITCHEN = {
@@ -86,6 +90,24 @@ def _record_hooks(protocol: FakeProtocol, gate: asyncio.Event | None = None) -> 
     return calls
 
 
+def _record_hook_users(protocol: FakeProtocol) -> list[tuple[str, User | None]]:
+    """Record the user each config and attach hook of a protocol object runs as."""
+    hook_users: list[tuple[str, User | None]] = []
+    hooks = {name: getattr(protocol, name) for name in ("on_config_updated", "on_attach")}
+
+    async def on_config_updated() -> None:
+        hook_users.append(("on_config_updated", get_current_user()))
+        await hooks["on_config_updated"]()
+
+    async def on_attach(player: Player) -> None:
+        hook_users.append(("on_attach", get_current_user()))
+        await hooks["on_attach"](player)
+
+    protocol.on_config_updated = on_config_updated  # type: ignore[method-assign]
+    protocol.on_attach = on_attach  # type: ignore[method-assign]
+    return hook_users
+
+
 async def test_new_device_gets_a_player_with_an_id_of_its_own(scenario: Scenario) -> None:
     """A device that is new becomes a player whose id is not the id of its protocol."""
     sonos = await scenario.add_provider("sonos")
@@ -109,6 +131,34 @@ async def test_new_device_gets_a_player_with_an_id_of_its_own(scenario: Scenario
     assert players.get_player("RINCON_KITCHEN") is None
     assert players.get_protocol(player_id) is None
     assert players.get_player_by_protocol("RINCON_KITCHEN") is players.get_player(player_id)
+
+
+async def test_hooks_of_an_attach_run_as_the_server(scenario: Scenario) -> None:
+    """The hooks of an attach run as the server, also when a user's action attaches it."""
+    sonos = await scenario.add_provider("sonos")
+    speaker = sonos.protocol("RINCON_KITCHEN", "Kitchen", identifiers=KITCHEN)
+    hook_users = _record_hook_users(speaker)
+
+    with as_user([]):
+        await scenario.register(speaker)
+
+    assert hook_users == [("on_config_updated", None), ("on_attach", None)]
+
+
+async def test_a_saved_setting_reaches_its_protocol_as_the_server(scenario: Scenario) -> None:
+    """A saved setting reaches its protocol as the server, not as the user who saved it."""
+    sonos = await scenario.add_provider("sonos")
+    speaker = sonos.protocol("RINCON_KITCHEN", "Kitchen", identifiers=KITCHEN)
+    await scenario.register(speaker)
+    player_id = scenario.single_player(speaker).player_id
+    hook_users = _record_hook_users(speaker)
+
+    with as_user([]):
+        # once as a setting of the protocol, once as one of the player it stands for
+        await scenario.mass.config.save_protocol_config(speaker.protocol_id, {FAKE_SETTING: "a"})
+        await scenario.mass.config.save_player_config(player_id, {FAKE_SETTING: "b"})
+
+    assert hook_users == [("on_config_updated", None), ("on_config_updated", None)]
 
 
 async def test_technical_name_of_a_new_device_is_shown_but_never_stored(

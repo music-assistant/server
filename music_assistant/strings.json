@@ -269,7 +269,7 @@
     },
     "play_media_overrides_group": {
       "label": "Play media overrides active group",
-      "description": "When this player is currently captured by an active group or sync session, an explicit Play Media command (e.g. starting a new playlist or track from Home Assistant) will release this player from the group/sync and play the new media directly on this player. Disable this to keep the legacy behavior where Play Media is redirected to the group leader. Other commands (next/prev/pause/resume) are always forwarded to the group leader as they act on the existing playback."
+      "description": "When this player is part of a group, playing something new on it takes it out of the group and plays it on this player alone. Turn this off to play it on the whole group instead."
     },
     "preview_note": {
       "label": "Please note that this feature/provider is still in early stages. \n\nFunctionality may still be limited and/or bugs may occur!"
@@ -353,7 +353,7 @@
     },
     "power_control": {
       "label": "Power control",
-      "description": "A Home Assistant entity chosen here, such as a smart plug, is used to turn this player on and off. If it cuts the power of the player itself, turn on the setting below.",
+      "description": "How Music Assistant turns this player on and off. Native power control uses the player's own control, a Home Assistant entity (such as a smart plug) switches it from outside, and Fake power control only keeps track of on and off within Music Assistant. If a Home Assistant entity cuts the power of the player itself, turn on the setting that then appears below.",
       "options": {
         "native": "Native power control",
         "none": "None",
@@ -1389,6 +1389,7 @@
     "sign_in_expired": "This sign-in has expired or was already used. Please sign in again.",
     "self_registration_disabled": "Self-registration is disabled. Please contact an administrator.",
     "user_account_disabled": "This user account is disabled.",
+    "home_assistant_link_refused": "This Home Assistant account can not be linked to the Music Assistant account with the same username. Please ask an administrator.",
     "join_code_invalid": "This code is invalid or has expired.",
     "builtin_role_readonly": "A builtin role can not be changed or removed.",
     "role_not_found": "This role does not exist.",

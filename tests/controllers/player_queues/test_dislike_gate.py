@@ -65,6 +65,9 @@ def _loader(*, userid: str | None) -> Any:
         )
     }
     loader.load = AsyncMock()
+    loader._append_autoplay_items = lambda queue_id, queue_items: (
+        QueueLoaderMixin._append_autoplay_items(loader, queue_id, queue_items)
+    )
     loader.mass.webserver.auth.get_user = AsyncMock()
     loader.mass.music.favorites.disliked_track_keys = AsyncMock(return_value=DISLIKED_KEYS)
     loader.mass.music.favorites.in_disliked_genres = AsyncMock(return_value=set())

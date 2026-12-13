@@ -106,6 +106,9 @@ CONF_NATIVE_MRP_CREDENTIALS: Final[str] = "native_mrp_credentials"
 # Bundle id of the Music Assistant tvOS dashboard app, launched over Companion on
 # eligible Apple TVs (see tvos/docs/launch-contract.md).
 TVOS_APP_BUNDLE_ID: Final[str] = "io.music-assistant.tvos"
+# Bundle id of the Music Assistant iOS app, which an iPhone opens when its Control
+# Center card for a receiver that plays our stream is tapped.
+IOS_APP_BUNDLE_ID: Final[str] = "io.music-assistant.mobile-client"
 
 AIRPLAY_DISCOVERY_TYPE: Final[str] = "_airplay._tcp.local."
 COMPANION_DISCOVERY_TYPE: Final[str] = "_companion-link._tcp.local."
@@ -117,17 +120,23 @@ DACP_DISCOVERY_TYPE: Final[str] = "_dacp._tcp.local."
 AIRPLAY_DEFAULT_PORT: Final[int] = 7000
 RAOP_DEFAULT_PORT: Final[int] = 5000
 
-# Floor for a late joiner's anchor, and the one it rests on whenever the binary
-# reports no readiness projection ([STATUS] clock_ready). A joiner cannot
-# honour an instant in the past, and that second case has no device evidence at
-# all, so this carries it the whole way: the command's trip to the binary, the
-# binary's own 250 ms floor, and the receiver seating the anchor. The value is
-# field-proven, not derived from those.
+# Floor for the anchor of a late joiner whose binary reports no readiness
+# projection ([STATUS] clock_ready), and the one that anchor rests on. A joiner
+# cannot honour an instant in the past, and without a projection there is no
+# device evidence at all, so this carries the anchor the whole way: the
+# command's trip to the binary, the binary's own 250 ms floor, and the receiver
+# seating the anchor. The value is field-proven, not derived from those.
 # It is NOT headroom for the binary's post-commit clock verification, which
 # arms only when the receiver has still not probed by the time it reads the
 # START, and only for an anchor that clears the receiver queue depth plus
 # 500 ms - past ~2 s of effective depth, an anchor this close leaves no room.
 AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS: Final[int] = 2500
+# Floor for the anchor of a late joiner whose binary reported a readiness
+# projection; the projection plus AIRPLAY_CLOCK_READY_LEAD_MS governs the anchor
+# otherwise. It covers the join's two waits for the session lock before the joiner
+# is primed (one feed round each, up to ~0.4 s, see AIRPLAY_FEED_SLICE_MS) and the
+# ~0.55 s of audio a receiver needs ahead of its anchor to start on it.
+AIRPLAY_LATE_JOIN_PROJECTED_HEADROOM_MS: Final[int] = 1300
 # How long a group start, a join or the Sendspin bridge waits for the binary's
 # first receiver-clock projection ([STATUS] clock_ready with state=probing|
 # ready). The binary emits its first line right after [STATUS] connected and
@@ -322,10 +331,14 @@ AIRPLAY_SILENT_MEMBER_JOIN_POLL_INTERVAL: Final[float] = 0.25
 # Longest the session waits on the Apple TV of a set (a flush, a START, or an audio write once
 # it was started) before it plays on without it.
 AIRPLAY_SILENT_MEMBER_TIMEOUT: Final[float] = 5.0
+# Longest piece of a source chunk the feed writes to the members in one round. A round holds
+# the session lock until every member took its piece, which goes at playback speed, so a late
+# joiner (or any other user of that lock) waits for about this long.
+AIRPLAY_FEED_SLICE_MS: Final[int] = 200
 # How long a member that plays may keep the others of its group waiting for its audio write,
 # counted from the first of them taking theirs, before it is taken out to re-join. It stays
 # under the 4 s the binary's input ring holds at the hi-res rate, so the others never run dry,
-# and well over the one chunk (about a second) an ordinary write waits for.
+# and well over the one feed slice an ordinary write waits for.
 AIRPLAY_MEMBER_WRITE_GRACE: Final[float] = 3.0
 # Steps in which that wait is counted: a stalled event loop holds up every write alike, so a
 # step that ran late does not count.

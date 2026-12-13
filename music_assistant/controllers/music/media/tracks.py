@@ -2172,15 +2172,14 @@ class TracksController(MediaControllerBase[Track]):
         ):
             db_album = existing
 
-        if not db_album or overwrite:
+        # an album is shared by all its tracks, so a track update links to it or adds it,
+        # but never writes over an album already in the library
+        if not db_album:
             # ensure we have an actual album object
             if isinstance(album, ItemMapping):
                 db_album = await self.mass.music.albums.add_item_mapping_as_album_to_library(album)
             else:
-                db_album = await self.mass.music.albums.add_item_to_library(
-                    album,
-                    overwrite_existing=overwrite,
-                )
+                db_album = await self.mass.music.albums.add_item_to_library(album)
         if not overwrite and not disc_subtitle:
             if existing_relation := await self.mass.music.database.get_row(
                 DB_TABLE_ALBUM_TRACKS, {"track_id": db_id, "album_id": int(db_album.item_id)}
@@ -2302,26 +2301,22 @@ class TracksController(MediaControllerBase[Track]):
 
     async def _assemble_versions(
         self, item_id: str, provider_instance_id_or_domain: str
-    ) -> UniqueList[Track]:
+    ) -> Listing[Track]:
         """Return all versions of a track we can find on all providers."""
         track = await self.get(item_id, provider_instance_id_or_domain)
         search_query = f"{track.artist_str} - {track.name}"
-        result: UniqueList[Track] = UniqueList()
-        for provider_id in self.mass.music.get_unique_providers():
-            provider = self.mass.music.get_visible_provider(provider_id)
-            if not isinstance(provider, MusicProvider):
-                continue
-            if MediaType.TRACK not in provider.supported_media_types:
-                continue
-            result.extend(
+
+        async def _find_versions(provider: MusicProvider) -> list[Track]:
+            return [
                 prov_item
                 for prov_item in await self.search(search_query, provider.instance_id)
                 if loose_compare_strings(track.name, prov_item.name)
                 and compare_artists(prov_item.artists, track.artists, any_match=True)
                 # make sure that the 'base' version is NOT included
                 and not track.provider_mappings.intersection(prov_item.provider_mappings)
-            )
-        return result
+            ]
+
+        return await self._gather_provider_versions(_find_versions)
 
     async def _assemble_similar_tracks(
         self,
