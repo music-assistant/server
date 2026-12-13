@@ -57,7 +57,7 @@ from qqmusic_api import (
 from qqmusic_api import Client as QQClient
 from qqmusic_api.modules.search import SearchType
 from qqmusic_api.modules.singer import TabType
-from qqmusic_api.modules.song import SongFileInfo, SongFileType, SpecialSongFileType
+from qqmusic_api.modules.song import SongFileInfo, SongFileType, SongQueryInfo, SpecialSongFileType
 
 from music_assistant.constants import CONF_ENTRY_UNOFFICIAL_PROVIDER
 from music_assistant.controllers.cache import use_cache
@@ -118,6 +118,7 @@ _CDN_DISPATCH_CACHE_KEY = "cdn_dispatch_sips_v1"
 _QQ_API_RATE_LIMIT = 2
 _QQ_API_RATE_PERIOD = 1.0
 _QQ_RATE_LIMIT_BACKOFF = 30
+_QUERY_SONG_BATCH_SIZE = 50
 
 
 async def setup(
@@ -638,12 +639,15 @@ class QQMusicProvider(MusicProvider):
         target_dirid = dirid or dissid
         if target_dirid <= 0:
             raise InvalidDataError("QQ Music playlist id is invalid for playlist edit")
+        resolved_song_info = await self._resolve_song_info_batch(prov_track_ids)
         song_info: list[tuple[int, int]] = []
         for track_id in prov_track_ids:
-            try:
-                song_info.append(await self._resolve_song_info(track_id))
-            except (MediaNotFoundError, InvalidDataError) as err:
-                self.logger.warning("Skipping track %s while adding to playlist: %s", track_id, err)
+            if track_song_info := resolved_song_info.get(track_id):
+                song_info.append(track_song_info)
+            else:
+                self.logger.warning(
+                    "Skipping track %s while adding to playlist: not found on QQ Music", track_id
+                )
         if not song_info:
             raise InvalidDataError("No valid QQ Music tracks to add")
         if not await self._run_with_session(
@@ -1138,6 +1142,33 @@ class QQMusicProvider(MusicProvider):
         if response.track.id > 0:
             return (response.track.id, response.track.type)
         raise MediaNotFoundError(f"Unable to resolve numeric song info for track {prov_track_id}")
+
+    async def _resolve_song_info_batch(
+        self, prov_track_ids: list[str]
+    ) -> dict[str, tuple[int, int]]:
+        """
+        Resolve provider track ids to numeric song ids and QQ song types.
+
+        Tracks QQ Music does not return are left out.
+
+        :param prov_track_ids: The provider track ids (song mid or numeric song id).
+        """
+        songs_info = {
+            track_id: (int(track_id), 0) for track_id in prov_track_ids if track_id.isdigit()
+        }
+        mids = list(
+            dict.fromkeys(track_id for track_id in prov_track_ids if not track_id.isdigit())
+        )
+        for start in range(0, len(mids), _QUERY_SONG_BATCH_SIZE):
+            response = await self._run_with_session(
+                self._qq_song.query_song(
+                    [SongQueryInfo(mid=mid) for mid in mids[start : start + _QUERY_SONG_BATCH_SIZE]]
+                )
+            )
+            songs_info.update(
+                {song.mid: (song.id, song.type) for song in response.tracks if song.id > 0}
+            )
+        return songs_info
 
     async def _ensure_user_euin(self) -> str:
         """Resolve and cache current user's encrypted uin."""

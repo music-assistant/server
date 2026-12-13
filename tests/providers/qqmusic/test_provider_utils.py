@@ -41,6 +41,7 @@ from music_assistant.controllers.cache import BYPASS_CACHE
 from music_assistant.helpers.throttle_retry import ThrottlerManager
 from music_assistant.providers.qqmusic import (
     _CDN_DISPATCH_CACHE_KEY,
+    _QUERY_SONG_BATCH_SIZE,
     SUPPORTED_FEATURES,
     QQMusicProvider,
     _store_credential,
@@ -248,15 +249,55 @@ async def test_remove_playlist_tracks_reads_target_page_and_reuses_song_info() -
 async def test_add_playlist_tracks_propagates_transient_errors() -> None:
     """Adding tracks must not report success when QQ temporarily rejects resolution."""
     provider = QQMusicProvider.__new__(QQMusicProvider)
-    provider._resolve_song_info = AsyncMock(
-        side_effect=ResourceTemporarilyUnavailable("temporary", backoff_time=30)
+    provider._qq_song = SimpleNamespace(
+        query_song=AsyncMock(
+            side_effect=ResourceTemporarilyUnavailable("temporary", backoff_time=30)
+        )
     )
     provider._qq_songlist = SimpleNamespace(add_songs=AsyncMock())
+
+    async def _run_with_session(coro):
+        return await coro
+
+    provider._run_with_session = _run_with_session
 
     with pytest.raises(ResourceTemporarilyUnavailable, match="temporary"):
         await provider.add_playlist_tracks("123", ["track-mid"])
 
     provider._qq_songlist.add_songs.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_add_playlist_tracks_resolves_songs_in_batches() -> None:
+    """Adding tracks looks up their song ids and types in batches, not one request per track."""
+    provider = QQMusicProvider.__new__(QQMusicProvider)
+    provider.logger = Mock()
+    mids = [f"mid{index}" for index in range(_QUERY_SONG_BATCH_SIZE + 1)]
+
+    async def _query_song(song_info):
+        return SimpleNamespace(
+            tracks=[
+                SimpleNamespace(mid=info.mid, id=int(info.mid.removeprefix("mid")) + 1, type=1)
+                for info in song_info
+                if info.mid != "mid1"
+            ]
+        )
+
+    provider._qq_song = SimpleNamespace(query_song=AsyncMock(side_effect=_query_song))
+    provider._qq_songlist = SimpleNamespace(add_songs=AsyncMock(return_value=True))
+
+    async def _run_with_session(coro):
+        return await coro
+
+    provider._run_with_session = _run_with_session
+
+    await provider.add_playlist_tracks("123:4", ["555", *mids])
+
+    assert provider._qq_song.query_song.await_count == 2
+    song_info = provider._qq_songlist.add_songs.await_args.kwargs["song_info"]
+    assert song_info[:3] == [(555, 0), (1, 1), (3, 1)]
+    assert len(song_info) == _QUERY_SONG_BATCH_SIZE + 1
+    provider.logger.warning.assert_called_once()
 
 
 @pytest.mark.asyncio
