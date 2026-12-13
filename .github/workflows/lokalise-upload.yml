@@ -9,8 +9,8 @@ name: Upload Lokalise source strings
 # Triggers on changes to the generated source file on dev (immediate sync) plus a weekly
 # safety-net run and manual dispatch.
 #
-# Keys that are no longer in en.json are removed from Lokalise, with their translations, unless
-# that would remove more than MAX_REMOVED_PERCENT of the keys: that points at an incomplete
+# On dev, keys that are no longer in en.json are removed from Lokalise, with their translations,
+# unless that would remove more than MAX_REMOVED_PERCENT of the keys: that points at an incomplete
 # en.json, so the upload then keeps every key and warns instead.
 #
 # Uses the org/repo secrets LOKALISE_RW_API_TOKEN (read-write token for upload) and
@@ -63,12 +63,16 @@ jobs:
           total=$(sort -u "${lokalise_keys}" | wc -l)
           removed=$(comm -23 <(sort -u "${lokalise_keys}") \
             <(jq -r 'keys[]' music_assistant/translations/en.json | sort -u) | wc -l)
-          if [ "${total}" -gt 0 ] && [ $((removed * 100)) -le $((total * MAX_REMOVED_PERCENT)) ]; then
+          if [ "${GITHUB_REF}" != "refs/heads/dev" ]; then
+            # an older branch lacks the keys added on dev since, so only dev removes keys
+            echo "cleanup=false" >> "${GITHUB_OUTPUT}"
+            echo "::warning::Not removing the ${removed} keys that are not in en.json: only a run on dev removes keys"
+          elif [ "${total}" -gt 0 ] && [ $((removed * 100)) -le $((total * MAX_REMOVED_PERCENT)) ]; then
             echo "cleanup=true" >> "${GITHUB_OUTPUT}"
             echo "Removing ${removed} of ${total} keys from Lokalise"
           else
             echo "cleanup=false" >> "${GITHUB_OUTPUT}"
-            echo "::warning::${removed} of ${total} Lokalise keys are not in en.json, which is more than ${MAX_REMOVED_PERCENT}%; keeping them all"
+            echo "::warning::Not removing the ${removed} of ${total} keys that are not in en.json: that is more than ${MAX_REMOVED_PERCENT}%, which points at an incomplete en.json"
           fi
       - name: Upload source strings
         env:
