@@ -54,6 +54,20 @@ async def test_record_converts_s16_at_another_rate_to_float_at_analysis_rate() -
     assert np.allclose(audio[1000:-1000], 0.5, atol=1e-3)
 
 
+async def test_packed_s24_samples_keep_sign_and_scale_also_split_between_frames() -> None:
+    """Three byte samples become floats in -1..1, also one whose bytes span two frames."""
+    rate = ANALYSIS_SAMPLE_RATE
+    connection = CaptureConnection(MagicMock(closed=True), rate, "s24le", ANDROID, "")
+    values = np.array([-(2**23), -0x123456, -1, 0, 1, 2**22, 2**23 - 1], dtype="<i4")
+    packed = values.view(np.uint8).reshape(-1, 4)[:, :3].tobytes()
+    await connection.feed(packed[:4], 10.0 + 1 / rate)
+    await connection.feed(packed[4:], 10.0 + len(values) / rate)
+
+    audio = connection.ring.cut(10.0, 10.0 + len(values) / rate)
+
+    np.testing.assert_array_equal(audio, values / 2**23)
+
+
 async def test_client_that_is_gone_holds_no_audio() -> None:
     """A disconnected client gives up the audio it sent, also a frame that arrives after it."""
     connection = CaptureConnection(

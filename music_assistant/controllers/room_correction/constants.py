@@ -34,7 +34,7 @@ ANALYSIS_SAMPLE_RATE: Final = 48000
 MIN_CAPTURE_SAMPLE_RATE: Final = 8000
 # a recording is analyzed at 48 kHz, a higher rate would only make the ring larger
 MAX_CAPTURE_SAMPLE_RATE: Final = ANALYSIS_SAMPLE_RATE
-CAPTURE_FORMATS: Final = ("f32le", "s16le")
+CAPTURE_FORMATS: Final = ("f32le", "s16le", "s24le")
 CAPTURE_PLATFORMS: Final = (
     RoomCorrectionCapturePlatform.ANDROID,
     RoomCorrectionCapturePlatform.IOS,

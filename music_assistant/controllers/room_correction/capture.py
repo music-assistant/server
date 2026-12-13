@@ -11,7 +11,7 @@ Wire format on the WebSocket:
 - text {"type":"hello","session_id":...,"sample_rate":...,"channels":1,"format":...,
         "platform":...,"device":{"model":...},"timestamps":false}
 - text {"type":"ready"} back, after which audio is accepted
-- binary frames of little-endian PCM (f32le or s16le), any size. With "timestamps":true in
+- binary frames of little-endian PCM (f32le, s16le or s24le), any size. With "timestamps":true in
   the hello, every frame starts with a little-endian float64: the capture time in seconds of
   its first sample on the client's own capture clock. The server then fills a gap between
   frames (a buffer the client's capture pipeline dropped) with silence and cuts an overlap.
@@ -75,8 +75,7 @@ if TYPE_CHECKING:
     from .controller import RoomCorrectionController
     from .session import RoomCorrectionSession
 
-SAMPLE_DTYPES: dict[str, np.dtype[Any]] = {"f32le": np.dtype("<f4"), "s16le": np.dtype("<i2")}
-S16_FULL_SCALE = 32768.0
+SAMPLE_BYTES: dict[str, int] = {"f32le": 4, "s16le": 2, "s24le": 3}
 TIMESTAMP_BYTES = 8
 # floor of the level meter, the log of digital silence
 LEVEL_FLOOR_DBFS = -120.0
@@ -192,7 +191,7 @@ class CaptureConnection:
 
         :param ws: The client's WebSocket.
         :param sample_rate: Sample rate the client sends.
-        :param sample_format: f32le or s16le.
+        :param sample_format: f32le, s16le or s24le.
         :param platform: The platform the client reported.
         :param model: The device model the client reported.
         :param timestamps: Whether every frame starts with its capture timestamp.
@@ -202,7 +201,7 @@ class CaptureConnection:
         self.model = model
         self.connected = True
         self.ring = CaptureRing(sample_rate)
-        self._dtype = SAMPLE_DTYPES[sample_format]
+        self._sample_format = sample_format
         self._timestamps = timestamps
         self._next_timestamp: float | None = None
         self._remainder = b""
@@ -240,11 +239,9 @@ class CaptureConnection:
             if not math.isfinite(timestamp):
                 timestamp = None
         data = self._remainder + data
-        usable = len(data) - len(data) % self._dtype.itemsize
+        usable = len(data) - len(data) % SAMPLE_BYTES[self._sample_format]
         self._remainder = data[usable:]
-        samples = np.frombuffer(data[:usable], dtype=self._dtype).astype(np.float32)
-        if self._dtype.kind == "i":
-            samples /= S16_FULL_SCALE
+        samples = _decode_samples(data[:usable], self._sample_format)
         if not len(samples):
             return
         duration = len(samples) / self.ring.sample_rate
@@ -474,3 +471,21 @@ class CaptureHandler:
 def _to_dbfs(value: float) -> float:
     """Return a linear level in dBFS, floored for silence."""
     return max(LEVEL_FLOOR_DBFS, 20 * math.log10(value)) if value > 0 else LEVEL_FLOOR_DBFS
+
+
+def _decode_samples(data: bytes, sample_format: str) -> npt.NDArray[np.float32]:
+    """Return little-endian PCM samples as floats with a full scale of 1.0."""
+    if sample_format == "f32le":
+        return np.frombuffer(data, dtype="<f4").astype(np.float32)
+    if sample_format == "s16le":
+        integers = np.frombuffer(data, dtype="<i2")
+        full_scale = 2**15
+    else:
+        # each packed 3 byte sample becomes the top three bytes of a 32 bit integer
+        padded = np.zeros((len(data) // 3, 4), dtype=np.uint8)
+        padded[:, 1:] = np.frombuffer(data, dtype=np.uint8).reshape(-1, 3)
+        integers = padded.view("<i4").ravel()
+        full_scale = 2**31
+    samples = integers.astype(np.float32)
+    samples /= full_scale
+    return samples
