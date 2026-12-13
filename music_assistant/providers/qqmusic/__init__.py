@@ -551,7 +551,7 @@ class QQMusicProvider(MusicProvider):
         for playlist in created.playlists:
             playlist_obj = playlist.model_dump()
             try:
-                yield self._parse_playlist(playlist_obj)
+                yield self._parse_playlist(playlist_obj, is_editable=True)
             except (InvalidDataError, TypeError, ValueError) as error:
                 self.report_skipped_sync_item(
                     MediaType.PLAYLIST, self._skipped_playlist_id(playlist_obj), error
@@ -597,7 +597,9 @@ class QQMusicProvider(MusicProvider):
         # Ensure parsed playlist keeps composite id including dirid.
         playlist_obj = response.info.model_dump()
         playlist_obj.update(id=dissid, dirid=dirid)
-        return self._parse_playlist(playlist_obj)
+        return self._parse_playlist(
+            playlist_obj, is_editable=response.info.creator.musicid == self._musicid
+        )
 
     @use_cache(3600, allow_expired_cache=True)
     async def get_playlist_tracks(
@@ -1154,8 +1156,8 @@ class QQMusicProvider(MusicProvider):
     def _parse_playlist_id(self, prov_playlist_id: str) -> tuple[int, int]:
         return parse_playlist_id(prov_playlist_id)
 
-    def _parse_playlist(self, playlist_obj: dict[str, Any]) -> Playlist:
-        return parse_playlist(playlist_obj, self.domain, self.instance_id)
+    def _parse_playlist(self, playlist_obj: dict[str, Any], is_editable: bool = False) -> Playlist:
+        return parse_playlist(playlist_obj, self.domain, self.instance_id, is_editable)
 
     def _skipped_playlist_id(self, playlist_obj: dict[str, Any]) -> str | None:
         """Return the provider playlist id of a playlist that could not be parsed."""

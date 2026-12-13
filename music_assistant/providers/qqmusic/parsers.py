@@ -245,8 +245,16 @@ def parse_playlist(
     playlist_obj: dict[str, Any],
     provider_domain: str,
     provider_instance_id: str,
+    is_editable: bool = False,
 ) -> Playlist:
-    """Parse an SDK song-list model dump."""
+    """
+    Parse an SDK song-list model dump.
+
+    :param playlist_obj: The SDK song-list model dump.
+    :param provider_domain: The domain of the QQ Music provider.
+    :param provider_instance_id: The instance id of the QQ Music provider.
+    :param is_editable: Whether the logged-in account owns the playlist.
+    """
     dissid = playlist_obj.get("id") or 0
     dirid = playlist_obj.get("dirid") or 0
     if not dissid:
@@ -266,8 +274,10 @@ def parse_playlist(
                 provider_domain=provider_domain,
                 provider_instance=provider_instance_id,
                 url=f"https://y.qq.com/n/ryqq/playlist/{dissid}",
+                is_unique=is_editable,
             )
         },
+        is_editable=is_editable,
     )
     owner_name = str(
         (playlist_obj.get("creator") or {}).get("nick")

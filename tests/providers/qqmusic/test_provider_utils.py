@@ -33,7 +33,7 @@ from qqmusic_api.models.song import (
     GetSongDetailResponse,
     GetSongUrlsResponse,
 )
-from qqmusic_api.models.songlist import CreateDeleteSonglistResp
+from qqmusic_api.models.songlist import CreateDeleteSonglistResp, GetSonglistDetailResponse
 from qqmusic_api.modules.song import SongFileType
 
 from music_assistant.controllers.cache import BYPASS_CACHE
@@ -380,6 +380,88 @@ def test_parse_playlist_allows_missing_creator() -> None:
 
     assert playlist.name == "No owner"
     assert not playlist.owner
+
+
+@pytest.mark.asyncio
+async def test_library_playlists_only_created_ones_are_editable() -> None:
+    """Created playlists are editable and unique to the account, favourited ones are not."""
+    provider = QQMusicProvider.__new__(QQMusicProvider)
+    provider.manifest = SimpleNamespace(domain="qqmusic")  # type: ignore[attr-defined]
+    provider.config = SimpleNamespace(instance_id="qqmusic_instance")  # type: ignore[attr-defined]
+    provider._musicid = 123
+    provider._euin = "encrypted-uin"
+    provider._qq_user = SimpleNamespace(
+        get_created_songlist=AsyncMock(
+            return_value=SimpleNamespace(
+                playlists=[
+                    SimpleNamespace(
+                        model_dump=Mock(return_value={"id": 1, "dirid": 10, "title": "Mine"})
+                    )
+                ]
+            )
+        ),
+        get_fav_songlist=AsyncMock(
+            return_value=SimpleNamespace(
+                playlists=[
+                    SimpleNamespace(model_dump=Mock(return_value={"id": 2, "title": "Theirs"}))
+                ]
+            )
+        ),
+    )
+
+    async def _run_with_session(coro):
+        return await coro
+
+    provider._run_with_session = _run_with_session
+
+    playlists = {playlist.name: playlist async for playlist in provider.get_library_playlists()}
+
+    assert playlists["Mine"].is_editable
+    assert next(iter(playlists["Mine"].provider_mappings)).is_unique
+    assert not playlists["Theirs"].is_editable
+    assert not next(iter(playlists["Theirs"].provider_mappings)).is_unique
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("creator_musicid", "is_editable"), [(123, True), (456, False)])
+async def test_get_playlist_is_editable_for_own_playlist(
+    creator_musicid: int, is_editable: bool
+) -> None:
+    """A playlist is editable when the logged-in account created it."""
+    provider = QQMusicProvider.__new__(QQMusicProvider)
+    provider.manifest = SimpleNamespace(domain="qqmusic")  # type: ignore[attr-defined]
+    provider.config = SimpleNamespace(instance_id="qqmusic_instance")  # type: ignore[attr-defined]
+    provider._musicid = 123
+    provider._qq_songlist = SimpleNamespace(
+        get_detail=AsyncMock(
+            return_value=GetSonglistDetailResponse.model_validate(
+                {
+                    "dirinfo": {
+                        "id": 7,
+                        "dirid": 10,
+                        "title": "Playlist",
+                        "creator": {"musicid": creator_musicid, "nick": "Owner"},
+                    },
+                    "songlist_size": 0,
+                    "songlist": [],
+                    "total_song_num": 0,
+                }
+            )
+        )
+    )
+
+    async def _run_with_session(coro):
+        return await coro
+
+    provider._run_with_session = _run_with_session
+
+    playlist = await QQMusicProvider.get_playlist.__wrapped__(  # type: ignore[attr-defined]
+        provider, "7:10"
+    )
+
+    assert playlist.item_id == "7:10"
+    assert playlist.is_editable is is_editable
+    assert bool(next(iter(playlist.provider_mappings)).is_unique) is is_editable
 
 
 def test_parse_track_album_mapping_uses_sdk_album_fields() -> None:
