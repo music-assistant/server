@@ -287,3 +287,15 @@ class MusicBrainzBarcodeRelease(DataClassDictMixin):
         if TYPE_CHECKING:
             alt_data = cast("dict[str, Any]", alt_data)
         return MusicBrainzBarcodeRelease.from_dict(alt_data)
+
+
+@dataclass
+class MusicBrainzReleaseLinks(DataClassDictMixin):
+    """An official release's links to albums on the music services, with what ranks its edition."""
+
+    id: str
+    release_group_id: str
+    digital: bool
+    country: str | None = None
+    date: str | None = None
+    urls: list[str] = field(default_factory=list)

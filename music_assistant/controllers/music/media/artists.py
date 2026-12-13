@@ -111,7 +111,7 @@ if TYPE_CHECKING:
     from music_assistant.models.media_capabilities import MusicDiscoveryMixin
     from music_assistant.providers.musicbrainz import MusicbrainzProvider, MusicBrainzReleaseGroup
     from music_assistant.providers.musicbrainz.listenbrainz import TopRecording
-    from music_assistant.providers.musicbrainz.models import MusicBrainzBarcodeRelease
+    from music_assistant.providers.musicbrainz.models import MusicBrainzReleaseLinks
 
 
 class ArtistsController(MediaControllerBase[Artist]):
@@ -2416,13 +2416,13 @@ class ArtistsController(MediaControllerBase[Artist]):
         if not external_albums or not sources:
             return
         try:
-            releases = await musicbrainz.browse_releases_by_artist(artist_mbid)
+            releases = await musicbrainz.browse_release_links_by_artist(artist_mbid)
         except (MusicAssistantError, aiohttp.ClientError, TimeoutError) as err:
             self.logger.debug("Discography links of artist %s not available: %s", artist_mbid, err)
             return
-        editions_by_group: dict[str, list[MusicBrainzBarcodeRelease]] = {}
+        editions_by_group: dict[str, list[MusicBrainzReleaseLinks]] = {}
         for release in releases:
-            editions_by_group.setdefault(release.release_group.id, []).append(release)
+            editions_by_group.setdefault(release.release_group_id, []).append(release)
         for album in external_albums:
             release_group_id = album.get_external_id(ExternalID.MB_RELEASEGROUP)
             if release_group_id and (editions := editions_by_group.get(release_group_id)):

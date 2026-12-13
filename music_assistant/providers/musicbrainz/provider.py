@@ -34,6 +34,7 @@ from music_assistant_models.media_items import (
 from music_assistant_models.media_items.metadata import LifeSpan
 
 from music_assistant.constants import VARIOUS_ARTISTS_MBID, VARIOUS_ARTISTS_NAME
+from music_assistant.controllers.cache import use_cache
 from music_assistant.controllers.provider_proxy.aggregate import AggregateEvidence
 from music_assistant.helpers.compare import (
     compare_album_name,
@@ -46,7 +47,7 @@ from music_assistant.helpers.external_ids import (
     is_valid_isrc,
     normalize_external_id,
 )
-from music_assistant.helpers.uri import canonical_mapping_url
+from music_assistant.helpers.uri import canonical_mapping_url, share_url_provider
 from music_assistant.helpers.util import parse_title_and_version
 from music_assistant.models.metadata_provider import MetadataProvider
 
@@ -84,6 +85,7 @@ from .models import (
     MusicBrainzRelation,
     MusicBrainzRelease,
     MusicBrainzReleaseGroup,
+    MusicBrainzReleaseLinks,
     MusicBrainzTag,
     MusicBrainzTrack,
     release_year,
@@ -855,18 +857,24 @@ class MusicbrainzProvider(MetadataProvider):
         release_groups.sort(key=lambda group: group.first_release_date or "", reverse=True)
         return release_groups
 
-    async def browse_releases_by_artist(self, artist_mbid: str) -> list[MusicBrainzBarcodeRelease]:
+    @use_cache(86400 * 7)  # a discography picks up new releases within a week
+    async def browse_release_links_by_artist(
+        self, artist_mbid: str
+    ) -> list[MusicBrainzReleaseLinks]:
         """
-        Get the official releases credited to a MusicBrainz artist, with their links.
+        Get the official releases credited to a MusicBrainz artist that link to a music service.
+
+        Results are cached for 7 days.
 
         :param artist_mbid: MusicBrainz artist id.
-        :return: The releases with their release group, media and URL relations. Of a much
-            released artist, the first hundred releases added to MusicBrainz and the most
-            recently added ones are returned, a thousand in all.
+        :return: Those releases with their links. Of a much released artist, only the first
+            hundred releases added to MusicBrainz and the most recently added ones are browsed,
+            a thousand in all.
         """
 
         def request_page(page: int) -> Awaitable[Any]:
-            return self._api_client.get_browse_data(
+            # each page is used once, to build the cached result
+            return self._api_client.fetch_data(
                 "release",
                 artist=artist_mbid,
                 status="official",
@@ -878,22 +886,23 @@ class MusicbrainzProvider(MetadataProvider):
         result = await request_page(0)
         if not result or not (first_page := result.get("releases")):
             return []
-        listing: list[dict[str, Any]] = list(first_page)
         page_count = math.ceil(result.get("release-count", 0) / RELEASE_GROUP_BROWSE_LIMIT)
         # MusicBrainz lists the releases in the order they were added; past the cap the most
         # recent ones are browsed, as they carry most of the links to the streaming services
-        for page in range(max(1, page_count - DISCOGRAPHY_RELEASE_MAX_PAGES + 1), page_count):
-            result = await request_page(page)
-            if not result or not (releases := result.get("releases")):
-                break
-            listing.extend(releases)
-        parsed: list[MusicBrainzBarcodeRelease] = []
+        later_pages = range(max(1, page_count - DISCOGRAPHY_RELEASE_MAX_PAGES + 1), page_count)
+        listing: list[dict[str, Any]] = list(first_page)
+        for page_result in await asyncio.gather(*(request_page(page) for page in later_pages)):
+            listing.extend((page_result or {}).get("releases") or [])
+        linked: list[MusicBrainzReleaseLinks] = []
         for entry in listing:
             try:
-                parsed.append(MusicBrainzBarcodeRelease.from_raw(entry))
+                release = MusicBrainzBarcodeRelease.from_raw(entry)
             except (MissingField, InvalidFieldValue) as err:
                 self.logger.debug("Skipping malformed release %s: %s", entry.get("id"), err)
-        return parsed
+                continue
+            if (links := release_links(release)).urls:
+                linked.append(links)
+        return linked
 
     async def get_releasegroup_details(self, releasegroup_id: str) -> MusicBrainzReleaseGroup:
         """Get ReleaseGroup details by providing a MusicBrainz ReleaseGroup id."""
@@ -1524,6 +1533,26 @@ def relation_urls(relations: Iterable[MusicBrainzRelation] | None) -> list[str]:
         if relation.url and not relation.ended and relation.url.resource not in urls:
             urls.append(relation.url.resource)
     return urls
+
+
+def release_links(release: MusicBrainzBarcodeRelease) -> MusicBrainzReleaseLinks:
+    """
+    Return a release's links to albums on the music services, with what ranks its edition.
+
+    :param release: The release as a barcode search or a release browse lists it.
+    """
+    return MusicBrainzReleaseLinks(
+        id=release.id,
+        release_group_id=release.release_group.id,
+        digital=is_digital_release(release),
+        country=release.country,
+        date=release.date,
+        urls=[
+            url
+            for url in relation_urls(release.relations)
+            if share_url_provider(url, MediaType.ALBUM)
+        ],
+    )
 
 
 def artist_type_and_life_span(
