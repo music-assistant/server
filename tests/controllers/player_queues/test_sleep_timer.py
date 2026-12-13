@@ -417,8 +417,25 @@ def test_a_player_that_holds_its_next_item_is_stopped_before_the_end_of_the_targ
     )
 
 
+def test_a_player_that_holds_the_repeat_of_the_target_is_stopped_before_its_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under repeat one the item the player was handed is the target itself."""
+    monkeypatch.setattr(time, "time", lambda: 1_000.0)
+    ctrl, queue, mass = _controller(RepeatMode.ONE)
+    ctrl._queue_data["q1"].next_item_id_enqueued = "item_1"
+    queue.elapsed_time = 590
+    queue.elapsed_time_last_updated = time.time()
+
+    ctrl.set_sleep_timer_target("q1", SleepTimerMode.END_OF_ITEM)
+
+    (timed,) = _timed_stops(mass)
+    assert timed.args[0] == 600 - 590 - SLEEP_TIMER_STOP_LEAD
+
+
 @pytest.mark.parametrize(
-    "case", ["nothing handed over", "chapter end", "flow mode", "track by track"]
+    "case",
+    ["nothing handed over", "moved on to it", "chapter end", "flow mode", "track by track"],
 )
 def test_no_timed_stop_where_the_player_does_not_move_on_at_the_target(
     monkeypatch: pytest.MonkeyPatch, case: str
@@ -430,9 +447,8 @@ def test_no_timed_stop_where_the_player_does_not_move_on_at_the_target(
     """
     monkeypatch.setattr(time, "time", lambda: 1_000.0)
     ctrl, queue, mass = _controller()
-    ctrl._queue_data["q1"].next_item_id_enqueued = (
-        None if case == "nothing handed over" else "item_2"
-    )
+    handed_over = {"nothing handed over": None, "moved on to it": "item_1"}
+    ctrl._queue_data["q1"].next_item_id_enqueued = handed_over.get(case, "item_2")
     queue.flow_mode = case == "flow mode"
     if case == "track by track":
         protocol = SimpleNamespace(playback_method=PlaybackMethod.TRACK_BY_TRACK)

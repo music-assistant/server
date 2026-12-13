@@ -12,7 +12,7 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING
 
-from music_assistant_models.enums import PlaybackState, SleepTimerMode
+from music_assistant_models.enums import PlaybackState, RepeatMode, SleepTimerMode
 from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.controllers.player_queues.base import _PlayerQueuesBase
@@ -221,6 +221,12 @@ class QueueSleepTimerMixin(_PlayerQueuesBase):
             or (item := queue.current_item) is None
             or target.stop_position < (item.duration or 0)
             or queue_data.next_item_id_enqueued is None
+            # the player already moved on to the item it was handed, so it holds nothing after
+            # it, unless that item repeats itself
+            or (
+                queue_data.next_item_id_enqueued == item.queue_item_id
+                and queue.repeat_mode != RepeatMode.ONE
+            )
             or not self._hands_over_next_item(queue)
         ):
             self.mass.cancel_timer(task_id)
