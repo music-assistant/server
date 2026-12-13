@@ -98,8 +98,9 @@ def unmaintained_since(root: Path, manifest: Path) -> date:
     :raises HistoryError: The history could not be read or no commit sets the stage.
     """
     path = manifest.relative_to(root).as_posix()
-    # the commits as they landed on the branch that changed a line with the stage, newest first
-    log = _git(root, "log", "--first-parent", "-G", '"stage"', "--format=%H %cI", "--", path)
+    # the commits that changed the manifest as they landed on the branch, newest first: the walk
+    # stops at the first one with another stage, so it reads few old versions of the manifest
+    log = _git(root, "log", "--first-parent", "--format=%H %cI", "--", path)
     since: str | None = None
     for line in log.splitlines():
         sha, committed = line.split()
