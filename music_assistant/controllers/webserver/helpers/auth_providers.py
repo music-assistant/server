@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 
 from aiohttp import ClientConnectorError
 from hass_client import HomeAssistantClient
-from hass_client.exceptions import BaseHassClientError
+from hass_client.exceptions import BaseHassClientError, NotConnected
 from hass_client.utils import base_url, get_auth_url, get_token, get_websocket_url
 from mashumaro import DataClassDictMixin, field_options
 from music_assistant_models.auth import AuthProviderType, User, UserRole
@@ -130,7 +130,11 @@ async def get_ha_user_role(
         if TYPE_CHECKING:
             hass_prov = cast("HomeAssistantProvider", hass_prov)
         # Query HA for user list to check admin status
-        result = await hass_prov.hass.send_command("config/auth/list")
+        try:
+            result = await hass_prov.hass.send_command("config/auth/list")
+        except NotConnected as err:
+            # its own message is empty
+            raise RuntimeError("the Home Assistant plugin is not connected") from err
         if not result:
             raise RuntimeError("Failed to retrieve user list from Home Assistant")  # noqa: TRY301 - converted to AuthenticationFailed below
         for ha_user in result:
