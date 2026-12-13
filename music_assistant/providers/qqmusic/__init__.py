@@ -7,7 +7,7 @@ import logging
 import re
 import time
 from asyncio import Semaphore
-from collections.abc import AsyncGenerator, Awaitable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
@@ -258,32 +258,24 @@ class QQMusicProvider(MusicProvider):
         items: UniqueList[MediaItemType | ItemMapping | BrowseFolder] = UniqueList()
         if item_id == "guess_recommend":
             guess_response = await self._run_with_session(self._qq_recommend.get_guess_recommend())
-            for song in guess_response.songs:
-                with suppress(InvalidDataError, TypeError, ValueError):
-                    items.append(self._parse_track(song.model_dump()))
+            items.extend(self._parse_items(self._parse_track, guess_response.songs))
             if not items:
                 # Fall back to radar recommendations when the personalised
                 # guess endpoint yields no usable tracks.
                 radar_response = await self._run_with_session(
                     self._qq_recommend.get_radar_recommend()
                 )
-                for song in radar_response.songs:
-                    with suppress(InvalidDataError, TypeError, ValueError):
-                        items.append(self._parse_track(song.model_dump()))
+                items.extend(self._parse_items(self._parse_track, radar_response.songs))
         elif item_id == "new_songs":
             new_song_response = await self._run_with_session(
                 self._qq_recommend.get_recommend_newsong()
             )
-            for song in new_song_response.songs:
-                with suppress(InvalidDataError, TypeError, ValueError):
-                    items.append(self._parse_track(song.model_dump()))
+            items.extend(self._parse_items(self._parse_track, new_song_response.songs))
         elif item_id == "recommended_playlists":
             playlist_response = await self._run_with_session(
                 self._qq_recommend.get_recommend_songlist()
             )
-            for playlist in playlist_response.songlists:
-                with suppress(InvalidDataError, TypeError, ValueError):
-                    items.append(self._parse_playlist(playlist.model_dump()))
+            items.extend(self._parse_items(self._parse_playlist, playlist_response.songlists))
         return items
 
     async def unload(self, is_removed: bool = False) -> None:
@@ -306,28 +298,24 @@ class QQMusicProvider(MusicProvider):
             self._qq_search.general_search(search_query, num=limit)
         )
         if MediaType.TRACK in media_types:
-            result.tracks = []
-            for track in getattr(response.song, "items", ())[:limit]:
-                with suppress(InvalidDataError, TypeError, ValueError):
-                    result.tracks.append(self._parse_track(track.model_dump()))
+            result.tracks = self._parse_items(
+                self._parse_track, getattr(response.song, "items", ())[:limit]
+            )
 
         if MediaType.ALBUM in media_types:
-            result.albums = []
-            for album in getattr(response.album, "items", ())[:limit]:
-                with suppress(InvalidDataError, TypeError, ValueError):
-                    result.albums.append(self._parse_album(album.model_dump()))
+            result.albums = self._parse_items(
+                self._parse_album, getattr(response.album, "items", ())[:limit]
+            )
 
         if MediaType.ARTIST in media_types:
-            result.artists = []
-            for artist in getattr(response.singer, "items", ())[:limit]:
-                with suppress(InvalidDataError, TypeError, ValueError):
-                    result.artists.append(self._parse_artist(artist.model_dump()))
+            result.artists = self._parse_items(
+                self._parse_artist, getattr(response.singer, "items", ())[:limit]
+            )
 
         if MediaType.PLAYLIST in media_types:
-            result.playlists = []
-            for playlist in getattr(response.songlist, "items", ())[:limit]:
-                with suppress(InvalidDataError, TypeError, ValueError):
-                    result.playlists.append(self._parse_playlist(playlist.model_dump()))
+            result.playlists = self._parse_items(
+                self._parse_playlist, getattr(response.songlist, "items", ())[:limit]
+            )
         return result
 
     @use_cache(3600 * 24 * 7)
@@ -375,13 +363,15 @@ class QQMusicProvider(MusicProvider):
                 )
             )
             source_albums = fallback_response.album_list
-        albums: list[Album] = []
-        for album in source_albums:
-            with suppress(InvalidDataError, TypeError, ValueError):
-                album_obj = album.model_dump()
-                album_obj["singers"] = [{"mid": prov_artist_id, "name": album.singer_name}]
-                albums.append(self._parse_album(album_obj))
-        return albums
+        return self._parse_items(
+            lambda album_obj: self._parse_album(
+                {
+                    **album_obj,
+                    "singers": [{"mid": prov_artist_id, "name": album_obj["singer_name"]}],
+                }
+            ),
+            source_albums,
+        )
 
     @use_cache(3600 * 6, allow_expired_cache=True)
     async def get_artist_tracks(self, prov_artist_id: str) -> list[Track]:
@@ -712,29 +702,15 @@ class QQMusicProvider(MusicProvider):
         response = await self._run_with_session(
             self._qq_singer.get_similar(prov_artist_id, number=limit)
         )
-        artists: list[Artist] = []
-        for artist in response.singerlist:
-            if len(artists) >= limit:
-                break
-            with suppress(InvalidDataError, TypeError, ValueError):
-                artists.append(self._parse_artist(artist.model_dump()))
-        return artists
+        return self._parse_items(self._parse_artist, response.singerlist)[:limit]
 
     @use_cache(3600 * 24, allow_expired_cache=True)
     async def get_similar_tracks(self, prov_track_id: str, limit: int = 25) -> list[Track]:
         """Retrieve a dynamic list of similar tracks based on the provided track."""
         song_id = await self._resolve_song_id(prov_track_id)
         response = await self._run_with_session(self._qq_song.get_similar_song(song_id))
-        tracks: list[Track] = []
-        for group in response.song:
-            if len(tracks) >= limit:
-                break
-            for song in group.song:
-                if len(tracks) >= limit:
-                    break
-                with suppress(InvalidDataError, TypeError, ValueError):
-                    tracks.append(self._parse_track(song.model_dump()))
-        return tracks
+        songs = [song for group in response.song for song in group.song]
+        return self._parse_items(self._parse_track, songs)[:limit]
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Return streamdetails for given track id."""
@@ -1111,6 +1087,23 @@ class QQMusicProvider(MusicProvider):
         if selected_file_type in (SongFileType.MP3_128, SpecialSongFileType.TRY):
             return AudioFormat(content_type=ContentType.MPEG, bit_rate=128000)
         return AudioFormat(content_type=ContentType.UNKNOWN)
+
+    def _parse_items[T](
+        self, parse: Callable[[dict[str, Any]], T], sdk_items: Iterable[Any]
+    ) -> list[T]:
+        """
+        Parse QQ Music SDK models, logging and skipping the ones that are malformed.
+
+        :param parse: The parser that turns an SDK model dump into a media item.
+        :param sdk_items: The SDK models to parse.
+        """
+        parsed: list[T] = []
+        for sdk_item in sdk_items:
+            try:
+                parsed.append(parse(sdk_item.model_dump()))
+            except InvalidDataError as err:
+                self.logger.warning("Skipping malformed QQ Music item: %s", err)
+        return parsed
 
     def _parse_artist(self, artist_obj: dict[str, Any]) -> Artist:
         return parse_artist(artist_obj, self.domain, self.instance_id)

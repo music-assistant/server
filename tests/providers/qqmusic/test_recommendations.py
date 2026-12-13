@@ -158,6 +158,20 @@ async def test_get_recommendation_items_new_songs() -> None:
 
 
 @pytest.mark.asyncio
+async def test_get_recommendation_items_logs_malformed_item() -> None:
+    """A malformed recommended track is logged and skipped, the others are kept."""
+    provider = _make_provider()
+    provider._qq_recommend.get_recommend_newsong.return_value = SimpleNamespace(
+        songs=[_TypedItem({"title": "No mid"}), *NEWSONG_RESPONSE.songs]
+    )
+
+    items = await _recommendation_items(provider, "new_songs")
+
+    assert [item.item_id for item in items] == ["t3"]
+    provider.logger.warning.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_get_recommendation_items_recommended_playlists() -> None:
     """recommended_playlists triggers only the songlist fetch and returns its playlists."""
     provider = _make_provider()
