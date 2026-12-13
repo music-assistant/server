@@ -33,7 +33,7 @@ from music_assistant_models.media_items import (
 )
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.controllers.cache import use_cache
+from music_assistant.controllers.cache import BYPASS_CACHE, use_cache
 from music_assistant.helpers.podcast_parsers import (
     enrich_episode_chapters,
     get_cached_podcast,
@@ -138,6 +138,14 @@ class PodcastMusicprovider(MusicProvider):
         """Get full artist details by id."""
         if prov_podcast_id != self.podcast_id:
             raise MediaNotFoundError(f"Podcast id not in provider: {prov_podcast_id}")
+        if BYPASS_CACHE.get():
+            # a refresh of the podcast also lists the episodes the feed gained since the sync
+            assert self.feed_url is not None
+            self.parsed_podcast = await refresh_cached_podcast(
+                mass=self.mass,
+                provider_instance_id=self.instance_id,
+                feed_url=self.feed_url,
+            )
         return self._parse_podcast()
 
     @use_cache(3600)  # Cache for 1 hour
