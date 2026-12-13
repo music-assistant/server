@@ -7,7 +7,7 @@
   "codeowners": ["@duanyudan86"],
   "provides": ["artist", "album", "track", "playlist"],
   "credits": ["[QQMusicApi](https://github.com/L-1124/QQMusicApi)"],
-  "requirements": ["qqmusic-api-python==0.9.0"],
+  "requirements": ["qqmusic-api-python==0.9.1"],
   "documentation": "https://music-assistant.io/music-providers/qqmusic",
   "multi_instance": true
 }
