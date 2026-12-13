@@ -2710,7 +2710,7 @@ class StreamsController(CoreController):
         assert queue_item.streamdetails is not None
         # kept under the id the url names: the protocol that renders it can change in between
         url_player_id = request.match_info["player_id"]
-        key = _queue_item_key(request, queue_item)
+        key = _live_item_key(request, queue_item)
         live = self._live_hls_streams.get(url_player_id, key)
         starts = request.method == "GET" and request.match_info["hls_part"] == PLAYLIST_NAME
         if starts and (live is None or live.played_out):
@@ -3544,13 +3544,12 @@ class StreamsController(CoreController):
         """
         assert queue_item.streamdetails is not None
         if "hls_part" in request.match_info:
-            url_player_id, key = (
-                request.match_info["player_id"],
-                _queue_item_key(request, queue_item),
-            )
+            url_player_id = request.match_info["player_id"]
+            hls_key = _queue_item_key(request, queue_item)
+            live_key = _live_item_key(request, queue_item)
             declares_length = (
-                self._hls_streams.get(url_player_id, key) is None
-                and self._live_hls_streams.get(url_player_id, key) is None
+                self._hls_streams.get(url_player_id, hls_key) is None
+                and self._live_hls_streams.get(url_player_id, live_key) is None
             )
         else:
             codec = ContentType.try_parse(request.match_info["fmt"])
@@ -3864,6 +3863,22 @@ def _queue_item_key(request: web.Request, queue_item: QueueItem) -> KeptStreamKe
         queue_item.queue_id,
         queue_item.queue_item_id,
         int(queue_item.streamdetails.seek_position),
+    )
+
+
+def _live_item_key(request: web.Request, queue_item: QueueItem) -> KeptStreamKey:
+    """
+    Return what makes the live HLS stream a request for a queue item asks for.
+
+    That is the item in its playback session, whatever position its stream details start at.
+
+    :param request: The request for a part of the stream.
+    :param queue_item: The queue item.
+    """
+    # the plays of an item in one session follow one another, and the start position moves
+    # while one plays: a fade into the item, or the next play of an item that repeats itself
+    return KeptStreamKey(
+        request.match_info["session_id"], queue_item.queue_id, queue_item.queue_item_id, 0
     )
 
 
