@@ -2,11 +2,11 @@
   "config_entries": {
     "enable_clap_index": {
       "label": "Enable Character index",
-      "description": "Also build a second usearch index over the 1024-dim CLAP audio embeddings already stored by sonic_analysis. Enables track-to-track semantic similarity via the sonic_similarity/similar_clap API. Requires no extra downloads — uses embeddings already on disk."
+      "description": "Also match tracks on their overall feel, using the sound analysis that is already stored, so nothing extra is downloaded. This makes Character available for Similar Tracks and the discover row."
     },
     "enable_text_search": {
       "label": "Enable free-text search",
-      "description": "Enable natural-language track search (e.g. 'super dancy disco') via the CLAP GPT2 text encoder, exposed as sonic_similarity/text_search. First-time use lazily downloads ~500MB of GPT2 weights to the local HuggingFace cache — the model is loaded on the first query, not at plugin start. Implicitly enables the Character index above (text and audio share the same 1024-dim joint embedding space)."
+      "description": "Find tracks by describing them in your own words, such as 'upbeat disco', in the Music Assistant search. The first search starts a download of about 500 MB and finds nothing yet; search again once the download is done. This also turns on the Character index."
     },
     "similar_tracks_engine": {
       "label": "Similar Tracks engine",
@@ -18,7 +18,7 @@
     },
     "similar_tracks_preset": {
       "label": "Similar Tracks preset",
-      "description": "Similarity weight preset applied to the Similar Tracks action (Traits engine only). 'balanced' weights each trait by how much it drives sonic similarity; 'vibe' weights mood + timbre; 'party' weights rhythm + regularity; 'genre_era' stays close to the seed's genre and decade; 'discover' favours novelty (low genre/era weighting).",
+      "description": "Which traits count most when finding similar tracks. Balanced mixes all traits, Vibe favors mood and timbre, Party favors rhythm, Genre + Era stays close to the genre and decade of the track, and Discover lets in more tracks from other genres and decades.",
       "options": {
         "balanced": "Balanced",
         "vibe": "Vibe (mood + timbre)",
@@ -29,15 +29,15 @@
     },
     "similar_tracks_diversity": {
       "label": "Similar Tracks diversity",
-      "description": "0 keeps results closest to the seed; 10 maximises variety via MMR (some results may be less similar but more distinct from each other). Traits engine only."
+      "description": "From 0 to 10. At 0 you get the closest matches to the track; higher values add variety, with results that differ more from each other but can be less similar."
     },
     "enable_discover_row": {
-      "label": "Show 'Inspired by recently played' on the discover page",
-      "description": "Yield a discover-page row seeded by your recently-played tracks. Disable to suppress the row without uninstalling the plugin."
+      "label": "Show 'Inspired by recently played' on the Discover page",
+      "description": "Add a row to the Discover page with tracks similar to the ones you played recently. Turn this off to hide the row and keep the rest of the plugin."
     },
     "discover_engine": {
       "label": "Discover row engine",
-      "description": "Which index seeds the discover row. Traits matches on measured sound traits; Character matches on overall feel. Character requires the Character index (Generic section) to be enabled — the row falls back to Traits otherwise.",
+      "description": "Which index picks the tracks for the row. Traits matches on measured sound traits, Character on overall feel. Character needs the Character index or free-text search turned on; without it, the row uses Traits.",
       "options": {
         "18dim": "Traits (default)",
         "clap": "Character"
@@ -45,7 +45,7 @@
     },
     "discover_preset": {
       "label": "Discover row preset",
-      "description": "Similarity weight preset used to rank candidates for the row (Traits engine only). 'discover' favours novelty (low genre/era weighting); 'balanced' weights each trait by how much it drives sonic similarity; 'vibe' weights mood + timbre; 'party' weights rhythm + regularity; 'genre_era' stays close to the seed's genre and decade.",
+      "description": "Which traits count most when picking tracks for the row. Discover lets in more tracks from other genres and decades, Balanced mixes all traits, Vibe favors mood and timbre, Party favors rhythm, and Genre + Era stays close to the genre and decade of your recent tracks.",
       "options": {
         "discover": "Discover (novelty-leaning)",
         "balanced": "Balanced",
@@ -56,16 +56,16 @@
     },
     "discover_diversity": {
       "label": "Discover row diversity",
-      "description": "0 keeps results closest to the seeds; 10 maximises variety via MMR (some results may be less similar but more distinct from each other). Traits engine only."
+      "description": "From 0 to 10. At 0 you get the closest matches to your recent tracks; higher values add variety, with results that differ more from each other but can be less similar."
     },
     "rebuild_18dim_index": {
       "label": "Rebuild Traits index",
-      "description": "Re-scan all stored signatures and rebuild the weighted-Euclidean search index. Runs in the background; refresh the page to see updated counts.",
+      "description": "Build the Traits index again from all analyzed tracks. This runs in the background; refresh the page to see the new counts.",
       "action_label": "Rebuild Traits index"
     },
     "rebuild_clap_index": {
       "label": "Rebuild Character index",
-      "description": "Incrementally re-scan audio_analysis rows and add any missing CLAP embeddings to the 1024-dim index. Runs in the background; refresh the page to see updated counts.",
+      "description": "Add analyzed tracks that are missing from the Character index. This runs in the background; refresh the page to see the new counts.",
       "action_label": "Rebuild Character index"
     }
   },

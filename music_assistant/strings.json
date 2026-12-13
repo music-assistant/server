@@ -30,19 +30,19 @@
     },
     "announce_volume": {
       "label": "Volume for announcements",
-      "description": "The percentual, relative or absolute volume level, used with the strategy for announcements."
+      "description": "Depending on the strategy above: the fixed volume, the amount to add to the current volume, or the percentage to raise it by."
     },
     "announce_volume_max": {
       "label": "Maximum volume level for announcements",
-      "description": "The volume (adjustment) of announcements should not go above this level."
+      "description": "When the volume changes for an announcement, it never goes above this level."
     },
     "announce_volume_min": {
       "label": "Minimum volume level for announcements",
-      "description": "The volume (adjustment) of announcements should not go below this level."
+      "description": "When the volume changes for an announcement, it never goes below this level."
     },
     "announce_volume_strategy": {
       "label": "Volume strategy for announcements",
-      "description": "When an announcement is being broadcast to this player, how should the volume be adjusted temporarily (use in combination with the volume value below)?",
+      "description": "How the volume of this player changes while an announcement plays.",
       "options": {
         "absolute": "Absolute volume",
         "relative": "Relative volume increase",
@@ -77,17 +77,17 @@
       "description": "Enable this option to allow crossfades between tracks that have different sample rates (e.g. 44.1kHz to 48kHz). \n\n Disable this option if you experience audio glitches during transitions between tracks."
     },
     "enable_icy_metadata": {
-      "label": "Try to inject metadata into stream (ICY)",
-      "description": "Try to inject metadata into the stream (ICY) to show track info on the player while it plays the queue as a continuous stream.\n\nThis is called ICY metadata and is what is used by online radio stations to show you what is playing. \n\nBe aware that not all players support this correctly. If you experience issues with playback, try disabling this setting.",
+      "label": "Send track info in the stream (ICY)",
+      "description": "Send track info along with the audio, so the player can show what is playing during a continuous stream. Not every player handles this well: if playback has problems, switch to Basic or turn it off.",
       "options": {
-        "disabled": "Disabled - do not send ICY metadata",
-        "basic": "Profile 1 - basic info",
-        "full": "Profile 2 - full info (including image)"
+        "disabled": "Off",
+        "basic": "Basic: title and artist",
+        "full": "Full: title, artist and cover art"
       },
       "option_descriptions": {
-        "disabled": "Don't inject metadata; the player won't show track info during a continuous stream.",
-        "basic": "Send title and artist only. Lightweight and widely compatible.",
-        "full": "Also send album name and cover art. Richer, but some players mishandle it — use Basic if you see playback issues."
+        "disabled": "Send no track info, so the player won't show what is playing during a continuous stream.",
+        "basic": "Send the title and artist only. Works with most players.",
+        "full": "Also send the cover art. Not every player handles this well: if playback has problems, switch to Basic."
       }
     },
     "playback_method": {
@@ -143,7 +143,7 @@
     },
     "library_sync_back": {
       "label": "Sync back library additions/removals (2-way sync)",
-      "description": "Specify the behavior if an item is manually added to (or removed from) the Music Assistant Library. \nShould we synchronise that action back to the source?\n\nPlease note that if you you don't sync back to the source and you have enabled automatic sync/import for this source, a removed item may reappear in the library the next time a sync is performed."
+      "description": "When you add or remove an item in the Music Assistant library, also add or remove it in the library of this source. If this is off, an item you removed comes back at the next sync, as long as syncing that kind of item from this source is on."
     },
     "library_sync_deletions": {
       "label": "Sync library deletions",
@@ -365,7 +365,7 @@
     },
     "volume_control": {
       "label": "Volume control",
-      "description": "Native volume control uses the player's own control, also while it plays over another protocol such as AirPlay. Follow protocol sets the volume through the protocol that plays, which may use a different scale.",
+      "description": "How Music Assistant sets the volume of this player. Native volume control uses the player's own control, also while it plays over another protocol such as AirPlay. Follow protocol sets it through the protocol that is playing, which may use a different scale, and a Home Assistant entity (such as an amplifier) sets it from outside.",
       "options": {
         "native": "Native volume control",
         "follow_protocol": "Follow protocol",
@@ -377,7 +377,7 @@
     },
     "mute_control": {
       "label": "Mute control",
-      "description": "Native mute control uses the player's own control, also while it plays over another protocol such as AirPlay. Follow protocol mutes through the protocol that plays.",
+      "description": "How Music Assistant mutes this player. Native mute control uses the player's own control, also while it plays over another protocol such as AirPlay. Follow protocol mutes through the protocol that is playing, a Home Assistant entity (such as an amplifier) mutes it from outside, and Fake mute control sets the volume to 0 and puts it back when you unmute.",
       "options": {
         "native": "Native mute control",
         "follow_protocol": "Follow protocol",
