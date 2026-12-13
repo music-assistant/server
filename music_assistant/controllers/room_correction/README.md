@@ -73,7 +73,7 @@ A session measures one player with a microphone, usually the one in a phone. A c
 Any number of clients may send the commands of one session, and each follows it through its events.
 An error of a command carries its `RoomCorrectionErrorCode` in the error data as `code`. `room_correction/session/get` returns a session. `room_correction/session/list` returns the sessions that have not ended, optionally only those of one `player_id`, so a client can find a session another client started. `room_correction/session/cancel` ends a session.
 
-The deep link `musicassistant://room-correction?session_id=<id>` opens the full wizard in the companion app, joined to that session.
+The deep link `musicassistant://room-correction?session_id=<id>` opens the full wizard in the companion app, joined to that session, and `musicassistant://room-correction?player_id=<id>` opens the start of a measurement for that player when no session runs yet.
 
 A session that gets no command for `IDLE_CLOSE_SECONDS` is closed and ends with `idle_closed`. `session/get` and `session/list` do not count.
 
