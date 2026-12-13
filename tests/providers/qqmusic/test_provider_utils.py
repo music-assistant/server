@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 from logging import INFO
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 from music_assistant_models.enums import MediaType, ProviderFeature
@@ -34,6 +34,7 @@ from qqmusic_api.models.song import (
     GetSongUrlsResponse,
 )
 from qqmusic_api.models.songlist import CreateDeleteSonglistResp, GetSonglistDetailResponse
+from qqmusic_api.modules.search import SearchType
 from qqmusic_api.modules.song import SongFileType
 
 from music_assistant.controllers.cache import BYPASS_CACHE
@@ -154,57 +155,63 @@ async def test_run_with_session_translates_qq_rate_limit() -> None:
 
 
 @pytest.mark.asyncio
-async def test_search_uses_general_search_results() -> None:
-    """Search uses the complete response shape returned by QQ Music's current API."""
+async def test_search_returns_requested_types_up_to_limit() -> None:
+    """Search asks QQ Music once per requested media type and returns at most limit items."""
     provider = QQMusicProvider.__new__(QQMusicProvider)
     provider.manifest = SimpleNamespace(domain="qqmusic")  # type: ignore[attr-defined]
     provider.config = SimpleNamespace(  # type: ignore[attr-defined]
         instance_id="qqmusic_instance",
         get_value=lambda key: QUALITY_HI_RES if key == CONF_QUALITY else None,
     )
-    provider._api_semaphore = asyncio.Semaphore(1)
-    provider._throttler = ThrottlerManager(rate_limit=2, period=1.0)
-    provider._ensure_valid_credential = AsyncMock()
-    provider._qq_search = SimpleNamespace(
-        general_search=AsyncMock(
-            return_value=SimpleNamespace(
-                song=SimpleNamespace(
-                    items=[
-                        SimpleNamespace(
-                            model_dump=Mock(
-                                return_value={
-                                    "mid": "003aAYrm3GE0Ac",
-                                    "title": "稻香",
-                                    "singer": [{"mid": "0025NhlN2yWrP4", "name": "周杰伦"}],
-                                    "album": {"mid": "001qu4I30eVFYb", "title": "魔杰座"},
-                                }
-                            )
-                        ),
-                        SimpleNamespace(
-                            model_dump=Mock(
-                                return_value={
-                                    "mid": "0039MnYb0qxYhV",
-                                    "title": "晴天",
-                                    "singer": [{"mid": "0025NhlN2yWrP4", "name": "周杰伦"}],
-                                    "album": {"mid": "000MkMni19ClKG", "title": "叶惠美"},
-                                }
-                            )
-                        ),
-                    ]
-                ),
-                album=SimpleNamespace(items=[]),
-                singer=SimpleNamespace(items=[]),
-                songlist=SimpleNamespace(items=[]),
+    provider.logger = Mock()
+
+    def _items(*payloads: dict) -> list[SimpleNamespace]:
+        return [SimpleNamespace(model_dump=Mock(return_value=payload)) for payload in payloads]
+
+    responses = {
+        SearchType.SONG: SimpleNamespace(
+            song=_items(
+                {"mid": "003aAYrm3GE0Ac", "title": "稻香"},
+                {"mid": "0039MnYb0qxYhV", "title": "晴天"},
+                {"mid": "004Z8Ihr0JIu5s", "title": "七里香"},
             )
+        ),
+        SearchType.ALBUM: SimpleNamespace(
+            album=_items(
+                {"mid": "001qu4I30eVFYb", "title": "魔杰座"},
+                {"mid": "000MkMni19ClKG", "title": "叶惠美"},
+                {"mid": "003DFRzD192KKD", "title": "七里香"},
+            )
+        ),
+        SearchType.SINGER: SimpleNamespace(
+            singer=_items({"mid": "0025NhlN2yWrP4", "name": "周杰伦"})
+        ),
+    }
+
+    provider._qq_search = SimpleNamespace(
+        search_by_type=AsyncMock(
+            side_effect=lambda _query, search_type, **_kwargs: responses[search_type]
         )
     )
 
+    async def _run_with_session(coro):
+        return await coro
+
+    provider._run_with_session = _run_with_session
+
     result = await QQMusicProvider.search.__wrapped__(  # type: ignore[attr-defined]
-        provider, "周杰伦", [MediaType.TRACK], limit=1
+        provider, "周杰伦", [MediaType.TRACK, MediaType.ALBUM, MediaType.ARTIST], limit=2
     )
 
-    assert [track.name for track in result.tracks] == ["稻香"]
-    provider._qq_search.general_search.assert_awaited_once_with("周杰伦", num=1)
+    assert [track.name for track in result.tracks] == ["稻香", "晴天"]
+    assert [album.name for album in result.albums] == ["魔杰座", "叶惠美"]
+    assert [artist.name for artist in result.artists] == ["周杰伦"]
+    assert not result.playlists
+    assert provider._qq_search.search_by_type.call_args_list == [
+        call("周杰伦", SearchType.SONG, num=2),
+        call("周杰伦", SearchType.ALBUM, num=2),
+        call("周杰伦", SearchType.SINGER, num=2),
+    ]
 
 
 @pytest.mark.asyncio

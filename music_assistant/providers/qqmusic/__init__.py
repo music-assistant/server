@@ -55,6 +55,7 @@ from qqmusic_api import (
     RatelimitedError,
 )
 from qqmusic_api import Client as QQClient
+from qqmusic_api.modules.search import SearchType
 from qqmusic_api.modules.singer import TabType
 from qqmusic_api.modules.song import SongFileInfo, SongFileType, SpecialSongFileType
 
@@ -294,28 +295,29 @@ class QQMusicProvider(MusicProvider):
     ) -> SearchResults:
         """Perform search on QQ Music."""
         result = SearchResults()
-        response = await self._run_with_session(
-            self._qq_search.general_search(search_query, num=limit)
-        )
         if MediaType.TRACK in media_types:
-            result.tracks = self._parse_items(
-                self._parse_track, getattr(response.song, "items", ())[:limit]
+            response = await self._run_with_session(
+                self._qq_search.search_by_type(search_query, SearchType.SONG, num=limit)
             )
+            result.tracks = self._parse_items(self._parse_track, response.song[:limit])
 
         if MediaType.ALBUM in media_types:
-            result.albums = self._parse_items(
-                self._parse_album, getattr(response.album, "items", ())[:limit]
+            response = await self._run_with_session(
+                self._qq_search.search_by_type(search_query, SearchType.ALBUM, num=limit)
             )
+            result.albums = self._parse_items(self._parse_album, response.album[:limit])
 
         if MediaType.ARTIST in media_types:
-            result.artists = self._parse_items(
-                self._parse_artist, getattr(response.singer, "items", ())[:limit]
+            response = await self._run_with_session(
+                self._qq_search.search_by_type(search_query, SearchType.SINGER, num=limit)
             )
+            result.artists = self._parse_items(self._parse_artist, response.singer[:limit])
 
         if MediaType.PLAYLIST in media_types:
-            result.playlists = self._parse_items(
-                self._parse_playlist, getattr(response.songlist, "items", ())[:limit]
+            response = await self._run_with_session(
+                self._qq_search.search_by_type(search_query, SearchType.SONGLIST, num=limit)
             )
+            result.playlists = self._parse_items(self._parse_playlist, response.songlist[:limit])
         return result
 
     @use_cache(3600 * 24 * 7)
