@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
@@ -54,6 +55,7 @@ from .constants import (
     DISCOGRAPHY_MAX_PAGES,
     DISCOGRAPHY_PRIMARY_TYPES,
     DISCOGRAPHY_RELEASE_GROUP_STATUS,
+    DISCOGRAPHY_RELEASE_MAX_PAGES,
     LUCENE_SPECIAL,
     MAX_BARCODE_DETAIL_FETCHES,
     MAX_NAME_SEARCH_DETAIL_FETCHES,
@@ -89,7 +91,7 @@ from .models import (
 from .recommendations import MusicBrainzRecommendationManager
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Sequence
 
     from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.media_items import (
@@ -852,6 +854,46 @@ class MusicbrainzProvider(MetadataProvider):
         # a date sorts after the empty string, so undated groups end up last
         release_groups.sort(key=lambda group: group.first_release_date or "", reverse=True)
         return release_groups
+
+    async def browse_releases_by_artist(self, artist_mbid: str) -> list[MusicBrainzBarcodeRelease]:
+        """
+        Get the official releases credited to a MusicBrainz artist, with their links.
+
+        :param artist_mbid: MusicBrainz artist id.
+        :return: The releases with their release group, media and URL relations. Of a much
+            released artist, the first hundred releases added to MusicBrainz and the most
+            recently added ones are returned, a thousand in all.
+        """
+
+        def request_page(page: int) -> Awaitable[Any]:
+            return self._api_client.get_browse_data(
+                "release",
+                artist=artist_mbid,
+                status="official",
+                inc="url-rels+media+release-groups",
+                limit=str(RELEASE_GROUP_BROWSE_LIMIT),
+                offset=str(page * RELEASE_GROUP_BROWSE_LIMIT),
+            )
+
+        result = await request_page(0)
+        if not result or not (first_page := result.get("releases")):
+            return []
+        listing: list[dict[str, Any]] = list(first_page)
+        page_count = math.ceil(result.get("release-count", 0) / RELEASE_GROUP_BROWSE_LIMIT)
+        # MusicBrainz lists the releases in the order they were added; past the cap the most
+        # recent ones are browsed, as they carry most of the links to the streaming services
+        for page in range(max(1, page_count - DISCOGRAPHY_RELEASE_MAX_PAGES + 1), page_count):
+            result = await request_page(page)
+            if not result or not (releases := result.get("releases")):
+                break
+            listing.extend(releases)
+        parsed: list[MusicBrainzBarcodeRelease] = []
+        for entry in listing:
+            try:
+                parsed.append(MusicBrainzBarcodeRelease.from_raw(entry))
+            except (MissingField, InvalidFieldValue) as err:
+                self.logger.debug("Skipping malformed release %s: %s", entry.get("id"), err)
+        return parsed
 
     async def get_releasegroup_details(self, releasegroup_id: str) -> MusicBrainzReleaseGroup:
         """Get ReleaseGroup details by providing a MusicBrainz ReleaseGroup id."""

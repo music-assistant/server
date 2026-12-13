@@ -16,14 +16,22 @@ from music_assistant_models.enums import (
     SortDirection,
     SortField,
 )
-from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.errors import InvalidDataError, ResourceTemporarilyUnavailable
 from music_assistant_models.helpers import set_global_cache_values
 from music_assistant_models.media_items import Album, Artist, ItemMapping, ProviderMapping
 
 from music_assistant.constants import EXTERNAL_ID_PROVIDER, VARIOUS_ARTISTS_MBID
+from music_assistant.controllers.music.media.albums import AlbumsController
 from music_assistant.controllers.music.media.artists import ArtistsController
 from music_assistant.helpers.external_ids import external_item_id
-from music_assistant.providers.musicbrainz.models import MusicBrainzArtist, MusicBrainzReleaseGroup
+from music_assistant.providers.musicbrainz.models import (
+    MusicBrainzArtist,
+    MusicBrainzBarcodeRelease,
+    MusicBrainzMedia,
+    MusicBrainzRelation,
+    MusicBrainzReleaseGroup,
+    MusicBrainzUrl,
+)
 from music_assistant.providers.musicbrainz.provider import MusicbrainzProvider
 
 if TYPE_CHECKING:
@@ -37,6 +45,12 @@ RG_OK_COMPUTER_LIVE = "b1392450-e666-3926-a536-22c65f834402"
 RG_OK_COMPUTER_REISSUE = "b1392450-e666-3926-a536-22c65f834405"
 RG_KARMA_POLICE = "b1392450-e666-3926-a536-22c65f834403"
 RG_BEST_OF = "b1392450-e666-3926-a536-22c65f834404"
+SPOTIFY_IN_RAINBOWS = "7eyQXxuf2nGj9d2367Gi5f"
+SPOTIFY_IN_RAINBOWS_DELUXE = "1HrMmB5useeZ0F5lHrMvl0"
+SPOTIFY_IN_RAINBOWS_DISK_2 = "5vkqYmiPBYLaalcmjujWxK"
+DEEZER_IN_RAINBOWS = "14879823"
+TIDAL_IN_RAINBOWS = "79280548"
+DISCOGS_IN_RAINBOWS = "https://www.discogs.com/release/1157205"
 
 
 # ---------------------------------------------------------------------------
@@ -105,6 +119,57 @@ def _release_group(
     )
 
 
+def _spotify_url(album_id: str) -> str:
+    """Return the share URL of a Spotify album."""
+    return f"https://open.spotify.com/album/{album_id}"
+
+
+def _edition(
+    release_id: str,
+    release_group_id: str,
+    *,
+    urls: Sequence[str] = (),
+    media_format: str = "Digital Media",
+    date: str = "2007-12-31",
+) -> MusicBrainzBarcodeRelease:
+    """Return an official release as the artist's release browse lists it."""
+    return MusicBrainzBarcodeRelease(
+        id=release_id,
+        release_group=MusicBrainzReleaseGroup(id=release_group_id, title="In Rainbows"),
+        status="Official",
+        country="XW",
+        date=date,
+        media=[MusicBrainzMedia(format=media_format, track_count=10)],
+        relations=[
+            MusicBrainzRelation(type="free streaming", url=MusicBrainzUrl(resource=url))
+            for url in urls
+        ],
+    )
+
+
+def _source(domain: str, instance_id: str, *, available: bool = True) -> Mock:
+    """Return a music source of the install."""
+    source = Mock()
+    source.domain = domain
+    source.instance_id = instance_id
+    source.available = available
+    return source
+
+
+def _copies(album: Album) -> set[tuple[str, str, str, bool, bool | None]]:
+    """Return the provider mappings of an album as (domain, instance, id, available, in library)."""
+    return {
+        (
+            mapping.provider_domain,
+            mapping.provider_instance,
+            mapping.item_id,
+            mapping.available,
+            mapping.in_library,
+        )
+        for mapping in album.provider_mappings
+    }
+
+
 @dataclass
 class _Harness:
     """An artists controller under test together with its mocked IO boundaries."""
@@ -134,6 +199,9 @@ def _harness(
     release_groups: Sequence[MusicBrainzReleaseGroup] = (),
     artist_albums: Sequence[Album] = (),
     stored_albums: Sequence[Album] = (),
+    releases: Sequence[MusicBrainzBarcodeRelease] = (),
+    sources: Sequence[Mock] = (),
+    other_sources: Sequence[Mock] = (),
     resolved_mbid: str | None = None,
     musicbrainz_loaded: bool = True,
     coverartarchive_loaded: bool = True,
@@ -145,12 +213,16 @@ def _harness(
     :param release_groups: What MusicBrainz lists as the artist's discography.
     :param artist_albums: The library albums credited to the artist.
     :param stored_albums: The albums stored under a release group id, in the library or not.
+    :param releases: What MusicBrainz lists as the artist's official releases.
+    :param sources: The music sources the user may see.
+    :param other_sources: The install's music sources the user may not see.
     :param resolved_mbid: The MusicBrainz id the identity lookup finds for an artist without one.
     :param musicbrainz_loaded: Whether the MusicBrainz provider is loaded.
     :param coverartarchive_loaded: Whether the Cover Art Archive provider is loaded.
     """
     musicbrainz = Mock()
     musicbrainz.browse_release_groups_by_artist = AsyncMock(return_value=list(release_groups))
+    musicbrainz.browse_releases_by_artist = AsyncMock(return_value=list(releases))
     musicbrainz.album_type_from_release_group = MusicbrainzProvider.album_type_from_release_group
     musicbrainz.resolve_artist = AsyncMock(
         return_value=(
@@ -179,6 +251,15 @@ def _harness(
     mass.music.albums.get_library_items_by_external_id_batch = AsyncMock(
         side_effect=_stored_by_release_group
     )
+    mass.music.providers = list(sources)
+    mass.music.get_provider_instances = Mock(
+        side_effect=lambda domain, **_kwargs: [
+            source for source in (*sources, *other_sources) if source.domain == domain
+        ]
+    )
+    albums = AlbumsController.__new__(AlbumsController)
+    albums.mass = mass
+    mass.music.albums.release_group_copies = albums.release_group_copies
     ctrl = ArtistsController.__new__(ArtistsController)
     ctrl.logger = logging.getLogger("test.artists.discography")
     ctrl.mass = mass
@@ -806,3 +887,164 @@ async def test_discography_rejects_an_unsupported_sort_before_browsing() -> None
         await harness.ctrl.discography(LIBRARY_ARTIST_ID, "library", sort_field=SortField.DURATION)
 
     harness.musicbrainz.browse_release_groups_by_artist.assert_not_awaited()
+
+
+async def test_discography_gives_an_external_album_the_copies_musicbrainz_links() -> None:
+    """An external album carries a copy on each of the user's services its releases link to."""
+    library_album = _library_album("7", "OK Computer", RG_OK_COMPUTER)
+    groups = [
+        _release_group(RG_IN_RAINBOWS, "In Rainbows"),
+        _release_group(RG_OK_COMPUTER, "OK Computer"),
+        _release_group(RG_KARMA_POLICE, "Karma Police", primary_type="Single"),
+    ]
+    releases = [
+        _edition(
+            "rel-in-rainbows",
+            RG_IN_RAINBOWS,
+            urls=[
+                _spotify_url(SPOTIFY_IN_RAINBOWS),
+                f"https://www.deezer.com/album/{DEEZER_IN_RAINBOWS}",
+                DISCOGS_IN_RAINBOWS,
+            ],
+        ),
+        _edition(
+            "rel-ok-computer", RG_OK_COMPUTER, urls=[_spotify_url(SPOTIFY_IN_RAINBOWS_DELUXE)]
+        ),
+    ]
+    with _harness(
+        _artist(),
+        release_groups=groups,
+        artist_albums=[library_album],
+        releases=releases,
+        sources=[_source("spotify", "spotify_1"), _source("deezer", "deezer_1")],
+    ) as harness:
+        in_rainbows, ok_computer, karma_police = await harness.discography()
+
+    assert _copies(in_rainbows) == {
+        ("spotify", "spotify_1", SPOTIFY_IN_RAINBOWS, True, False),
+        ("deezer", "deezer_1", DEEZER_IN_RAINBOWS, True, False),
+    }
+    # opening or playing it still resolves its release group
+    assert in_rainbows.provider == EXTERNAL_ID_PROVIDER
+    assert in_rainbows.item_id == external_item_id(ExternalID.MB_RELEASEGROUP, RG_IN_RAINBOWS)
+    assert in_rainbows.is_playable is False
+    assert ok_computer is library_album
+    assert _copies(ok_computer) == {("spotify", "spotify_1", "sp-7", True, None)}
+    assert karma_police.provider_mappings == set()
+    harness.musicbrainz.browse_releases_by_artist.assert_awaited_once_with(ARTIST_MBID)
+    harness.assert_nothing_written()
+
+
+async def test_discography_takes_each_services_copy_from_the_likeliest_edition() -> None:
+    """The editions of a group link different albums; each service's copy is one of them."""
+    releases = [
+        _edition("rel-cd", RG_IN_RAINBOWS, media_format="CD", urls=[_spotify_url("a" * 22)]),
+        _edition(
+            "rel-both-editions",
+            RG_IN_RAINBOWS,
+            urls=[
+                _spotify_url(SPOTIFY_IN_RAINBOWS_DELUXE),
+                _spotify_url(SPOTIFY_IN_RAINBOWS_DISK_2),
+                f"https://tidal.com/album/{TIDAL_IN_RAINBOWS}",
+            ],
+        ),
+        _edition(
+            "rel-reissue",
+            RG_IN_RAINBOWS,
+            urls=[_spotify_url(SPOTIFY_IN_RAINBOWS)],
+            date="2016-05-06",
+        ),
+    ]
+    with _harness(
+        _artist(),
+        release_groups=[_release_group(RG_IN_RAINBOWS, "In Rainbows")],
+        releases=releases,
+        sources=[_source("spotify", "spotify_1"), _source("tidal", "tidal_1")],
+    ) as harness:
+        (in_rainbows,) = await harness.discography()
+
+    # an edition linking two Spotify albums names neither; a digital edition goes before a CD
+    assert _copies(in_rainbows) == {
+        ("spotify", "spotify_1", SPOTIFY_IN_RAINBOWS, True, False),
+        ("tidal", "tidal_1", TIDAL_IN_RAINBOWS, True, False),
+    }
+
+
+async def test_discography_puts_the_copies_on_the_users_own_accounts() -> None:
+    """A copy is on an account the user may use; another user's service or a down one has none."""
+    releases = [
+        _edition(
+            "rel-in-rainbows",
+            RG_IN_RAINBOWS,
+            urls=[
+                _spotify_url(SPOTIFY_IN_RAINBOWS),
+                f"https://www.deezer.com/album/{DEEZER_IN_RAINBOWS}",
+                f"https://tidal.com/album/{TIDAL_IN_RAINBOWS}",
+            ],
+        )
+    ]
+    with _harness(
+        _artist(),
+        release_groups=[_release_group(RG_IN_RAINBOWS, "In Rainbows")],
+        releases=releases,
+        sources=[
+            _source("spotify", "spotify_mine"),
+            _source("tidal", "tidal_mine", available=False),
+        ],
+        other_sources=[
+            _source("spotify", "spotify_a_partner"),
+            _source("deezer", "deezer_partner"),
+        ],
+    ) as harness:
+        (in_rainbows,) = await harness.discography()
+
+    assert _copies(in_rainbows) == {
+        ("spotify", "spotify_mine", SPOTIFY_IN_RAINBOWS, True, False),
+    }
+
+
+async def test_discography_browses_no_releases_when_nothing_could_be_linked() -> None:
+    """Without an external album listed or a service MusicBrainz links to, nothing is browsed."""
+    library_album = _library_album("7", "OK Computer", RG_OK_COMPUTER)
+    groups = [
+        _release_group(RG_IN_RAINBOWS, "In Rainbows"),
+        _release_group(RG_OK_COMPUTER, "OK Computer"),
+    ]
+    spotify = _source("spotify", "spotify_1")
+    with _harness(
+        _artist(), release_groups=groups, artist_albums=[library_album], sources=[spotify]
+    ) as harness:
+        # a page that only holds the library album
+        assert await harness.ctrl.discography(LIBRARY_ARTIST_ID, "library", limit=1, offset=1) == [
+            library_album
+        ]
+        harness.musicbrainz.browse_releases_by_artist.assert_not_awaited()
+
+    with _harness(
+        _artist(),
+        release_groups=groups,
+        artist_albums=[library_album],
+        sources=[
+            _source("filesystem_local", "filesystem_local_1"),
+            _source("spotify", "spotify_1", available=False),
+        ],
+    ) as harness:
+        in_rainbows, _ = await harness.discography()
+        assert in_rainbows.provider_mappings == set()
+        harness.musicbrainz.browse_releases_by_artist.assert_not_awaited()
+
+
+async def test_discography_lists_external_albums_without_copies_when_musicbrainz_fails() -> None:
+    """A release browse that fails leaves the external albums as they are, the listing stands."""
+    with _harness(
+        _artist(),
+        release_groups=[_release_group(RG_IN_RAINBOWS, "In Rainbows")],
+        sources=[_source("spotify", "spotify_1")],
+    ) as harness:
+        harness.musicbrainz.browse_releases_by_artist.side_effect = ResourceTemporarilyUnavailable(
+            backoff_time=30
+        )
+        (in_rainbows,) = await harness.discography()
+
+    assert in_rainbows.provider == EXTERNAL_ID_PROVIDER
+    assert in_rainbows.provider_mappings == set()

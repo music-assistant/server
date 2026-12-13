@@ -260,7 +260,7 @@ class MusicBrainzRelease(DataClassDictMixin):
 @dataclass
 class MusicBrainzBarcodeRelease(DataClassDictMixin):
     """
-    Release summary as listed by a barcode search or a release group browse.
+    Release summary as listed by a barcode search or a release browse.
 
     Carries the release and release-group identity plus the edition data (status,
     country, date, barcode, media formats and URL relations) a listing includes, but no

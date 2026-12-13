@@ -96,7 +96,10 @@ from music_assistant.models.music_provider import (
     MusicProvider,
     provider_fetch_log_level,
 )
-from music_assistant.providers.musicbrainz.constants import MUSICBRAINZ_WEB_URL
+from music_assistant.providers.musicbrainz.constants import (
+    MUSICBRAINZ_WEB_URL,
+    REVERSE_URL_DOMAINS,
+)
 from music_assistant.providers.musicbrainz.listenbrainz import ListenBrainzClient
 
 from .base import MediaControllerBase
@@ -108,6 +111,7 @@ if TYPE_CHECKING:
     from music_assistant.models.media_capabilities import MusicDiscoveryMixin
     from music_assistant.providers.musicbrainz import MusicbrainzProvider, MusicBrainzReleaseGroup
     from music_assistant.providers.musicbrainz.listenbrainz import TopRecording
+    from music_assistant.providers.musicbrainz.models import MusicBrainzBarcodeRelease
 
 
 class ArtistsController(MediaControllerBase[Artist]):
@@ -706,6 +710,8 @@ class ArtistsController(MediaControllerBase[Artist]):
         those albums themselves; the others are external albums known by their MusicBrainz
         release group id, which resolve to the user's music providers when opened or added to
         the library. The artist's other library albums are listed too, by their own type and year.
+        An external album carries the copies on the user's music providers that MusicBrainz links
+        it to.
 
         :param item_id: The library item id of the artist.
         :param provider_instance_id_or_domain: The provider of the artist, must be ``library``.
@@ -726,7 +732,7 @@ class ArtistsController(MediaControllerBase[Artist]):
         data = await self._get_artist_discography_data(item_id, provider_instance_id_or_domain)
         if data is None:
             return []
-        artist, musicbrainz, library_albums, release_groups = data
+        artist, musicbrainz, library_albums, release_groups, artist_mbid = data
         albums_by_release_group: dict[str, Album] = {}
         unidentified_albums: list[Album] = []
         for album in library_albums:
@@ -787,7 +793,7 @@ class ArtistsController(MediaControllerBase[Artist]):
         )
         # stable: the release groups' own order holds within a year, undated ones come last
         listed.sort(key=itemgetter(0), reverse=True)
-        return apply_listing(
+        albums = apply_listing(
             [album for _, album in listed],
             ListingType.ARTIST_DISCOGRAPHY,
             search=search,
@@ -797,6 +803,8 @@ class ArtistsController(MediaControllerBase[Artist]):
             offset=offset,
             random_seed=random_seed,
         )
+        await self._add_release_group_copies(albums, musicbrainz, artist_mbid)
+        return albums
 
     async def discography_count(
         self,
@@ -2386,7 +2394,43 @@ class ArtistsController(MediaControllerBase[Artist]):
         if not mbid or mbid == VARIOUS_ARTISTS_MBID:
             return None
         release_groups = await musicbrainz.browse_release_groups_by_artist(mbid)
-        return _DiscographyData(artist, musicbrainz, library_albums, release_groups)
+        return _DiscographyData(artist, musicbrainz, library_albums, release_groups, mbid)
+
+    async def _add_release_group_copies(
+        self, albums: Sequence[Album], musicbrainz: MusicbrainzProvider, artist_mbid: str
+    ) -> None:
+        """
+        Give the external albums the copies on the user's music sources MusicBrainz links them to.
+
+        :param albums: The albums of a discography.
+        :param musicbrainz: The MusicBrainz provider.
+        :param artist_mbid: MusicBrainz id of the artist whose discography lists the albums.
+        """
+        external_albums = [album for album in albums if album.provider == EXTERNAL_ID_PROVIDER]
+        # only a link to one of these services can become a copy
+        sources = [
+            source
+            for source in self.mass.music.providers
+            if source.available and source.domain in REVERSE_URL_DOMAINS
+        ]
+        if not external_albums or not sources:
+            return
+        try:
+            releases = await musicbrainz.browse_releases_by_artist(artist_mbid)
+        except (MusicAssistantError, aiohttp.ClientError, TimeoutError) as err:
+            self.logger.debug("Discography links of artist %s not available: %s", artist_mbid, err)
+            return
+        editions_by_group: dict[str, list[MusicBrainzBarcodeRelease]] = {}
+        for release in releases:
+            editions_by_group.setdefault(release.release_group.id, []).append(release)
+        for album in external_albums:
+            release_group_id = album.get_external_id(ExternalID.MB_RELEASEGROUP)
+            if release_group_id and (editions := editions_by_group.get(release_group_id)):
+                album.provider_mappings = await self.mass.music.albums.release_group_copies(
+                    editions, sources
+                )
+            # a discography listed whole can hold hundreds of albums
+            await asyncio.sleep(0)
 
     async def _get_library_artist_appears_on_query(
         self,
@@ -2593,6 +2637,7 @@ class _DiscographyData(NamedTuple):
     musicbrainz: MusicbrainzProvider
     library_albums: list[Album]
     release_groups: list[MusicBrainzReleaseGroup]
+    artist_mbid: str
 
 
 def _release_group_of(

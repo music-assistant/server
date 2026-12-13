@@ -743,6 +743,34 @@ class AlbumsController(MediaControllerBase[Album]):
             translation_owner=self.translation_owner,
         )
 
+    async def release_group_copies(
+        self,
+        editions: Sequence[MusicBrainzBarcodeRelease],
+        sources: Sequence[MusicProvider],
+    ) -> set[ProviderMapping]:
+        """
+        Return the copies of a release group on the given music sources, as MusicBrainz links them.
+
+        One copy per music service; the services themselves are not asked.
+
+        :param editions: The release group's official editions, with their URL relations.
+        :param sources: The music sources a copy may be on.
+        """
+        services = {source.domain for source in sources}
+        linked: list[ProviderMapping] = []
+        # the editions of one group carry different ids on a service, so each service's copy
+        # comes from the likeliest edition that links to it
+        for edition in sorted(
+            editions, key=lambda edition: _streaming_edition_rank(edition, services)
+        ):
+            linked += await provider_mappings_from_urls(
+                self.mass,
+                relation_urls(edition.relations),
+                MediaType.ALBUM,
+                exclude_domains={mapping.provider_domain for mapping in linked},
+            )
+        return set(mappings_within_sources(linked, sources))
+
     async def get_library_album_tracks(
         self,
         item_id: str | int,

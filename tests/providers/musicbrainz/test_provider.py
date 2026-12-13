@@ -25,6 +25,7 @@ from music_assistant.constants import VARIOUS_ARTISTS_MBID
 from music_assistant.controllers.cache import BYPASS_CACHE
 from music_assistant.providers.musicbrainz.api_client import MusicBrainzAPIClient
 from music_assistant.providers.musicbrainz.constants import (
+    DISCOGRAPHY_RELEASE_MAX_PAGES,
     RELEASE_BROWSE_MAX_PAGES,
     SUPPORTED_FEATURES,
 )
@@ -3229,6 +3230,91 @@ async def test_browse_release_groups_is_empty_for_an_unknown_artist() -> None:
     for response in (None, {"release-group-count": 0, "release-groups": []}):
         provider, api_client = _browsing_provider({"0": response})
         assert await provider.browse_release_groups_by_artist("unknown") == []
+        assert api_client.get_browse_data.await_count == 1
+
+
+# ---------------------------------------------------------------------------
+# browse_releases_by_artist
+# ---------------------------------------------------------------------------
+
+
+def _release_page(releases: list[dict[str, Any]], offset: int, count: int) -> dict[str, Any]:
+    """Return one page of an artist's release browse."""
+    return {"release-count": count, "release-offset": offset, "releases": releases}
+
+
+async def test_browse_releases_by_artist_pages_through_the_official_releases() -> None:
+    """An artist's official releases are browsed with their links, through the browse cache."""
+    first_page = [_edition(f"rel-{index}", spotify_id=f"sp-{index}") for index in range(100)]
+    second_page = [_edition(f"rel-{100 + index}") for index in range(50)]
+    provider, api_client = _browsing_provider(
+        {"0": _release_page(first_page, 0, 150), "100": _release_page(second_page, 100, 150)}
+    )
+
+    releases = await provider.browse_releases_by_artist(RADIOHEAD_MBID)
+
+    assert [release.id for release in releases] == [f"rel-{index}" for index in range(150)]
+    assert releases[0].release_group.id == "rg-in-rainbows"
+    assert relation_urls(releases[0].relations) == ["https://open.spotify.com/album/sp-0"]
+    assert releases[0].media[0].format == "Digital Media"
+    assert [
+        (*request.args, request.kwargs) for request in api_client.get_browse_data.await_args_list
+    ] == [
+        (
+            "release",
+            {
+                "artist": RADIOHEAD_MBID,
+                "status": "official",
+                "inc": "url-rels+media+release-groups",
+                "limit": "100",
+                "offset": offset,
+            },
+        )
+        for offset in ("0", "100")
+    ]
+    api_client.get_data.assert_not_awaited()
+
+
+async def test_browse_releases_by_artist_browses_the_latest_additions_past_the_cap() -> None:
+    """Of a much released artist, the first page and the most recently added ones are browsed."""
+    pages = {
+        str(offset): _release_page(
+            [_edition(f"rel-{offset + index}") for index in range(min(100, 1950 - offset))],
+            offset,
+            1950,
+        )
+        for offset in range(0, 2000, 100)
+    }
+    provider, api_client = _browsing_provider(pages)
+
+    releases = await provider.browse_releases_by_artist(RADIOHEAD_MBID)
+
+    assert [request.kwargs["offset"] for request in api_client.get_browse_data.await_args_list] == [
+        "0",
+        *(str(offset) for offset in range(1100, 2000, 100)),
+    ]
+    assert api_client.get_browse_data.await_count == DISCOGRAPHY_RELEASE_MAX_PAGES
+    assert [release.id for release in releases] == [
+        *(f"rel-{index}" for index in range(100)),
+        *(f"rel-{index}" for index in range(1100, 1950)),
+    ]
+
+
+async def test_browse_releases_by_artist_skips_a_malformed_release() -> None:
+    """One release that cannot be parsed does not sink the others."""
+    listing = [_edition("rel-1"), {"id": "rel-without-group"}, _edition("rel-2")]
+    provider, _ = _browsing_provider({"0": _release_page(listing, 0, len(listing))})
+
+    releases = await provider.browse_releases_by_artist(RADIOHEAD_MBID)
+
+    assert [release.id for release in releases] == ["rel-1", "rel-2"]
+
+
+async def test_browse_releases_by_artist_is_empty_for_an_unknown_artist() -> None:
+    """An unknown artist, or one without official releases, has none."""
+    for response in (None, {"release-count": 0, "releases": []}):
+        provider, api_client = _browsing_provider({"0": response})
+        assert await provider.browse_releases_by_artist("unknown") == []
         assert api_client.get_browse_data.await_count == 1
 
 
