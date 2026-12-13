@@ -474,6 +474,21 @@ async def test_the_library_sync_drops_the_cached_episodes(mass: MusicAssistant) 
     assert _ids(episodes) == ["ep3", "ep2"]
 
 
+async def test_a_new_episode_count_lists_the_episodes_past_the_provider_cache(
+    mass: MusicAssistant,
+) -> None:
+    """A library sync that finds a new episode count lists the episodes past the provider cache."""
+    provider = _StubPodcastProvider(_episodes(2))
+    provider.mass = mass
+    with _with_provider(mass, provider):
+        await provider._sync_library_podcasts()
+        provider.episodes = _episodes(3)
+        await provider._sync_library_podcasts()
+        await provider._sync_library_podcasts()
+    # added, then a new episode count, then unchanged
+    assert provider.bypassed == [False, True, False]
+
+
 async def test_iter_episodes_walks_the_provider_with_the_users_progress(
     mass: MusicAssistant,
 ) -> None:

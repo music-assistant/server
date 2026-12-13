@@ -2366,6 +2366,16 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                     ),
                 )
                 db_id = sync_details.item_id if sync_details else None
+                # the service's episode count changed
+                episode_count_changed = (
+                    sync_details is not None
+                    and self.mass.music.podcasts.episode_count_to_store(
+                        sync_details.total_episodes,
+                        prov_item.total_episodes,
+                        sync_details.provider_mappings,
+                    )
+                    != sync_details.total_episodes
+                )
                 # batch all writes for this item into a single commit
                 async with self.mass.music.database.deferred_commit():
                     if not sync_details:
@@ -2379,13 +2389,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                         # the genre scan drops any genre link missing from the saved
                         # genres, so new provider genres must be saved to keep their links
                         or not set(prov_item.metadata.genres or ()) <= sync_details.genres
-                        # the service's episode count changed
-                        or self.mass.music.podcasts.episode_count_to_store(
-                            sync_details.total_episodes,
-                            prov_item.total_episodes,
-                            sync_details.provider_mappings,
-                        )
-                        != sync_details.total_episodes
+                        or episode_count_changed
                     ):
                         library_item = await self.mass.music.podcasts.update_item_in_library(
                             sync_details.item_id, prov_item
@@ -2422,9 +2426,11 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             # the podcast is already collected here, so a feed that fails to deliver its
             # episodes does not make the podcast result set incomplete
             try:
-                # precache podcast episodes
-                async for _ in self.mass.music.podcasts.iter_episodes(str(db_id), "library"):
-                    await asyncio.sleep(0)  # yield to eventloop
+                # precache podcast episodes; a changed episode count means the provider's
+                # own cache of them is outdated
+                async with self.mass.cache.handle_refresh(episode_count_changed):
+                    async for _ in self.mass.music.podcasts.iter_episodes(str(db_id), "library"):
+                        await asyncio.sleep(0)  # yield to eventloop
             except Exception as err:  # noqa: BLE001 - one bad item must not stop the sync
                 self._handle_sync_item_failure(MediaType.PODCAST, prov_item.uri, err)
         return cur_db_ids
