@@ -2811,7 +2811,7 @@ class LocalFileSystemProvider(MusicProvider):
                 await self.mass.music.podcasts.add_item_to_library(podcast)
                 return True
 
-            if prev_checksum is not None:
+            if prev_checksum not in (None, item.checksum):
                 # the file changed on disk: drop cached artwork derived from it
                 # (thumbnails, source bytes, palette) so re-read embedded art is
                 # served fresh, for both reference forms of the image path
