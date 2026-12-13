@@ -384,9 +384,9 @@ class FilterHandover:
         with suppress(TimeoutError):
             async with asyncio.timeout(_HANDOVER_START_TIMEOUT_SECONDS):
                 await process.produced.wait()
-        if process.retired:
+        if process.retired and (self._input_ended or self._closed):
             # the input ended or the handover was closed while the chain started
-            return None
+            return None  # type: ignore[unreachable]
         if not process.produced_audio:
             if process.eof:
                 with suppress(TimeoutError):

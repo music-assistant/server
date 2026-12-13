@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 from contextlib import suppress
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -133,6 +133,57 @@ async def test_chain_that_cannot_run_leaves_the_old_one_playing() -> None:
     await reader
     await handover.close()
 
+    result = np.frombuffer(bytes(output), dtype=np.float32).reshape(-1, 2)
+    np.testing.assert_allclose(result, 0.5 * audio, atol=1e-6)
+
+
+async def test_chain_that_dies_at_start_fails_also_when_a_read_drops_it_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new chain that a read drops for having ended before the handover sees it still fails."""
+
+    class _ProducedAfterTheRead(asyncio.Event):
+        def __init__(self, process: filter_handover._FilterProcess) -> None:
+            super().__init__()
+            self._process = process
+
+        async def wait(self) -> Literal[True]:
+            await super().wait()
+            while not self._process.retired:
+                await asyncio.sleep(0.01)
+            return True
+
+    read_ahead = filter_handover._FilterProcess.read_ahead
+
+    def _read_ahead(process: filter_handover._FilterProcess) -> None:
+        # the handover only sees that the new chain ended once a read has dropped it
+        produced = _ProducedAfterTheRead(process)
+        if process.produced.is_set():
+            produced.set()
+        process.produced = produced
+        read_ahead(process)
+
+    monkeypatch.setattr(filter_handover._FilterProcess, "read_ahead", _read_ahead)
+    audio = _tone(4)
+    handover = FilterHandover(PCM_FORMAT, ["volume=0.5"])
+    await handover.start()
+    output = bytearray()
+    reader = asyncio.create_task(_read_all(handover, output))
+    await handover.write(audio[:CHUNK_FRAMES].tobytes())
+    change = asyncio.create_task(handover.hand_over(["no_such_filter"]))
+    written = CHUNK_FRAMES
+    async with asyncio.timeout(10):
+        while not change.done():
+            assert written < len(audio)
+            await handover.write(audio[written : written + CHUNK_FRAMES].tobytes())
+            written += CHUNK_FRAMES
+            await asyncio.sleep(0.01)
+    await handover.write(audio[written:].tobytes())
+    await handover.write_eof()
+    await reader
+    await handover.close()
+
+    assert isinstance(change.exception(), AudioError)
     result = np.frombuffer(bytes(output), dtype=np.float32).reshape(-1, 2)
     np.testing.assert_allclose(result, 0.5 * audio, atol=1e-6)
 
