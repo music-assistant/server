@@ -4,8 +4,8 @@ ARG BASE_IMAGE_VERSION=latest
 FROM --platform=$BUILDPLATFORM ghcr.io/music-assistant/base:$BASE_IMAGE_VERSION AS cliairplay-download
 
 # Bump the version and checksum-manifest hash together.
-ARG CLIAIRPLAY_VERSION=v0.5.28
-ARG CLIAIRPLAY_CHECKSUMS_SHA256=1fc15fb738f071390fad5ab1315846481c48db3956675b2386b7dfa15d394511
+ARG CLIAIRPLAY_VERSION=v0.5.29
+ARG CLIAIRPLAY_CHECKSUMS_SHA256=3167c79b188a37ff5394086ba89d1870149751351270665de7c47e75fbe8cb99
 ARG TARGETARCH
 
 # Download the cliairplay release asset for this image architecture.
