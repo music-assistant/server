@@ -12,6 +12,7 @@ from aioslimproto.models import ButtonCode, MediaDetails, RemoteCode, SlimEvent
 from aioslimproto.models import EventType as SlimEventType
 from aioslimproto.models import PlayerState as SlimPlayerState
 from music_assistant_models.audio_processing import AudioOutputDetails, AudioProcessingChain
+from music_assistant_models.constants import PLAYER_CONTROL_NATIVE
 from music_assistant_models.enums import (
     ContentType,
     MediaType,
@@ -534,6 +535,64 @@ async def test_volume_changed_on_the_player_is_stored() -> None:
 
         player.handle_slim_event(event)
         mass.config.set_protocol_value.assert_called_once()
+
+
+def _protocol_of_a_device(volume_control: str = PLAYER_CONTROL_NATIVE) -> SqueezelitePlayer:
+    """
+    Return the protocol of a WiiM at level 20, attached to the player of that device.
+
+    :param volume_control: The control that owns the volume of what the protocol plays.
+    """
+    protocol, _mass = _connected_player("WiiM Player")
+    client = cast("MagicMock", protocol.client)
+    client.muted = False
+    client.volume_level = 20
+    protocol._player = MagicMock(own_protocol=MagicMock())
+    protocol._player.volume_control_for_output.return_value = volume_control
+    return protocol
+
+
+def test_a_level_told_by_a_device_with_its_own_volume_is_taken_over() -> None:
+    """The level a device tells is the one it is at, so it is not set on the device again."""
+    protocol = _protocol_of_a_device()
+    client = cast("MagicMock", protocol.client)
+
+    assert protocol.take_reported_volume(30) is True
+
+    assert client.volume_control.volume == 30
+    client.signal_update.assert_called_once_with()
+    client.volume_set.assert_not_called()
+
+
+def test_a_level_the_client_already_has_is_not_reported_again() -> None:
+    """A device also tells a level it was given, which changes nothing."""
+    protocol = _protocol_of_a_device()
+
+    assert protocol.take_reported_volume(20) is True
+
+    cast("MagicMock", protocol.client).signal_update.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "case", ["volume control of the client", "client is the own protocol", "muted", "not attached"]
+)
+def test_a_level_to_set_on_the_client_is_not_taken_over(case: str) -> None:
+    """Without the volume on the device's own protocol, a level is one to set on the client."""
+    protocol = _protocol_of_a_device(
+        "aa:bb:cc:dd:ee:ff" if case == "volume control of the client" else PLAYER_CONTROL_NATIVE
+    )
+    client = cast("MagicMock", protocol.client)
+    if case == "client is the own protocol":
+        cast("MagicMock", protocol._player).own_protocol = protocol
+    elif case == "muted":
+        # a level unmutes a muted client, which is left to aioslimproto
+        client.muted = True
+    elif case == "not attached":
+        protocol._player = None
+
+    assert protocol.take_reported_volume(30) is False
+
+    client.signal_update.assert_not_called()
 
 
 def test_the_player_offers_its_mute_to_music_assistant() -> None:

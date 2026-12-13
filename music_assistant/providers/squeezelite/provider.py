@@ -291,7 +291,8 @@ class SqueezelitePlayerProvider(PlayerProvider):
 
         A stop from a protocol-only device stops only that device, which then leaves the
         Sendspin session of its bridge. A client that plays for its Sendspin bridge acts on
-        the player that leads its Sendspin group.
+        the player that leads its Sendspin group. A level told by a device that has its
+        volume on its own protocol is taken over, and nothing is sent back.
 
         :param command: The CLI command as received from the client.
         :raises NotImplementedError: For any other command, an unknown player and a stop
@@ -319,6 +320,19 @@ class SqueezelitePlayerProvider(PlayerProvider):
                 # it most likely switched to another source: its Sendspin bridge would
                 # otherwise put its stream right back
                 self.bridge_manager.stop_streaming(protocol.protocol_id)
+                raise NotImplementedError
+            case ("mixer", "volume"):
+                level = command.args[1] if len(command.args) > 1 else None
+                # a device that has its volume on its own protocol tells every change of
+                # level here: a volume command in answer makes it read the level back,
+                # which undoes a change made in between
+                squeezelite_player = cast("SqueezelitePlayer", protocol)
+                if (
+                    isinstance(level, int)
+                    and level >= 0
+                    and squeezelite_player.take_reported_volume(level)
+                ):
+                    return
                 raise NotImplementedError
             case _:
                 raise NotImplementedError

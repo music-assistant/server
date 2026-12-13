@@ -10,6 +10,7 @@ from aioslimproto.models import EventType as SlimEventType
 from aioslimproto.models import Preset as SlimPreset
 from aioslimproto.models import VisualisationType as SlimVisualisationType
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
+from music_assistant_models.constants import PLAYER_CONTROL_NATIVE
 from music_assistant_models.enums import (
     ConfigEntryType,
     ContentType,
@@ -372,6 +373,21 @@ class SqueezelitePlayer(PlayerProtocol):
         self._attr_elapsed_time = 0
         self._attr_elapsed_time_last_updated = time.time()
 
+    def take_reported_volume(self, volume_level: int) -> bool:
+        """
+        Take over a level the device tells it is at, without sending it a volume command.
+
+        :param volume_level: The level the device tells (0..100).
+        :return: False when the level is one to set on this client instead: the volume is
+            that of the client, or the client is muted.
+        """
+        if not self._device_owns_volume or self.client.muted:
+            return False
+        if volume_level != self.client.volume_level:
+            self.client.volume_control.volume = volume_level
+            self.client.signal_update()
+        return True
+
     def handle_slim_event(self, event: SlimEvent) -> None:
         """Handle player event from slimproto server."""
         if event.type == SlimEventType.PLAYER_BUFFER_READY:
@@ -670,6 +686,16 @@ class SqueezelitePlayer(PlayerProtocol):
         extra_data["playlist repeat"] = repeat
         extra_data["playlist shuffle"] = shuffle
         self.client.signal_update()
+
+    @property
+    def _device_owns_volume(self) -> bool:
+        """Return whether the volume is that of the device's own protocol, not of this client."""
+        if (player := self.player) is None:
+            return False
+        return (
+            player.own_protocol is not self
+            and player.volume_control_for_output(self.protocol_id) == PLAYER_CONTROL_NATIVE
+        )
 
     @property
     def _plays_for_bridge(self) -> bool:

@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+from functools import partial
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from aiohttp import web
 from aiosendspin.clock import ManualClock
-from aioslimproto.cli import SlimCLICommand, parse_args
+from aioslimproto.cli import SlimCLICommand, SlimProtoCLI, parse_args
+from aioslimproto.client import SlimClient
 from aioslimproto.models import EventType as SlimEventType
 from aioslimproto.models import SlimEvent
+from music_assistant_models.constants import PLAYER_CONTROL_NATIVE
 from music_assistant_models.enums import EventType, ProtocolRole, ProviderFeature
 from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant_models.event import MassEvent
@@ -18,6 +23,7 @@ from music_assistant.helpers.timeline_clock import TimelineClock
 from music_assistant.models.player_provider import PlayerProvider
 from music_assistant.providers.squeezelite import SUPPORTED_FEATURES
 from music_assistant.providers.squeezelite.constants import CONF_STORED_POWER
+from music_assistant.providers.squeezelite.player import SqueezelitePlayer
 from music_assistant.providers.squeezelite.provider import SqueezelitePlayerProvider
 from music_assistant.providers.squeezelite.sendspin_bridge import (
     BRIDGE_STREAM_PATH,
@@ -297,6 +303,84 @@ async def test_cli_command_that_fails_is_logged() -> None:
     )
 
     provider.logger.warning.assert_called_once()
+
+
+def _cli_of_a_real_client(
+    *, device_owns_volume: bool
+) -> tuple[SlimProtoCLI, SlimClient, list[bytes]]:
+    """
+    Return the CLI of aioslimproto with a real client 'p1', attached to a player.
+
+    :param device_owns_volume: Whether the volume is that of the device's own protocol,
+        instead of that of the client.
+    :return: The CLI, the client and the commands that were sent to the client.
+    """
+    sent: list[bytes] = []
+    writer = MagicMock(drain=AsyncMock())
+    writer.is_closing.return_value = False
+    writer.write.side_effect = lambda packet: sent.append(packet[2:6])
+    client = SlimClient(asyncio.StreamReader(), writer, MagicMock())
+    provider = _cli_provider()
+    protocol = SqueezelitePlayer(provider, "p1", client)
+    player = MagicMock(own_protocol=MagicMock() if device_owns_volume else protocol)
+    player.volume_control_for_output.return_value = PLAYER_CONTROL_NATIVE
+    protocol._player = player
+    provider.get_protocol = {"p1": protocol}.get
+    server = MagicMock(logger=logging.getLogger("test.aioslimproto"))
+    server.get_player.side_effect = {"p1": client}.get
+    cli = SlimProtoCLI(
+        server,
+        cli_port=None,
+        cli_port_json=None,
+        command_handler=partial(SqueezelitePlayerProvider._handle_cli_command, provider),
+    )
+    return cli, client, sent
+
+
+async def test_cli_level_told_by_a_device_with_its_own_volume_is_not_sent_back() -> None:
+    """A device with the volume on its own protocol tells its level: no volume command answers it."""
+    cli, client, sent = _cli_of_a_real_client(device_owns_volume=True)
+    try:
+        await cli._handle_command(("p1", ["mixer", "volume", "30"]))
+        answer = await cli._handle_command(("p1", ["mixer", "volume", "?"]))
+    finally:
+        client._reader_task.cancel()
+
+    assert sent == []
+    assert client.volume_level == 30
+    assert answer == {"_volume": "30"}
+
+
+async def test_cli_level_for_a_client_with_the_volume_is_set_on_it() -> None:
+    """A level for a client that has the volume itself is sent to it."""
+    cli, client, sent = _cli_of_a_real_client(device_owns_volume=False)
+    try:
+        await cli._handle_command(("p1", ["mixer", "volume", "30"]))
+    finally:
+        client._reader_task.cancel()
+
+    assert b"audg" in sent
+    assert client.volume_level == 30
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        ["mixer", "volume", "+5"],
+        ["mixer", "volume", "-5"],
+        ["mixer", "volume", "?"],
+        ["mixer", "volume"],
+        ["mixer", "muting", "1"],
+    ],
+)
+async def test_cli_leaves_other_mixer_commands_to_aioslimproto(raw: list[str]) -> None:
+    """Only an absolute level can be one a device tells it is at."""
+    provider = _cli_provider(ProtocolRole.AUDIO)
+
+    with pytest.raises(NotImplementedError):
+        await SqueezelitePlayerProvider._handle_cli_command(provider, _cli_command("p1", raw))
+
+    provider.get_protocol("p1").take_reported_volume.assert_not_called()
 
 
 # ---------------------------------------------------------------- Sendspin bridge
