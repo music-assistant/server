@@ -97,6 +97,9 @@ RELEASE_BROWSE_MAX_PAGES = 3
 DISCOGRAPHY_MAX_PAGES = 10
 # The release group types that make up a discography: a broadcast or other type is noise.
 DISCOGRAPHY_PRIMARY_TYPES: tuple[str, ...] = ("Album", "EP", "Single")
+# MusicBrainz' own website overview of an artist: it leaves out the release groups that only
+# hold promotional, bootleg or pseudo-releases, which no music service offers.
+DISCOGRAPHY_RELEASE_GROUP_STATUS = "website-default"
 
 # A recording's length may deviate this much from the track's duration and still be it.
 RECORDING_LENGTH_TOLERANCE_MS = 8000

@@ -8,6 +8,7 @@ import logging
 import weakref
 from dataclasses import dataclass, field
 from itertools import zip_longest
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast, overload
 from urllib.parse import urlencode
 
@@ -700,10 +701,11 @@ class ArtistsController(MediaControllerBase[Artist]):
         """
         Return a library artist's discography as MusicBrainz knows it, searched, sorted and paged.
 
-        Every album, EP and single credited to the artist is listed, newest first by default.
-        The ones in the library are the library albums themselves; the others are external
-        albums known by their MusicBrainz release group id, which resolve to the user's music
-        providers when opened or added to the library.
+        The albums, EPs and singles MusicBrainz lists for the artist are listed, newest first
+        by default. The ones in the library are the library albums themselves; the others are
+        external albums known by their MusicBrainz release group id, which resolve to the
+        user's music providers when opened or added to the library. The artist's other library
+        albums are listed too, by their own type and year.
 
         :param item_id: The library item id of the artist.
         :param provider_instance_id_or_domain: The provider of the artist, must be ``library``.
@@ -713,16 +715,15 @@ class ArtistsController(MediaControllerBase[Artist]):
         :param limit: Maximum number of albums to return; 0 returns them all.
         :param offset: Number of albums to skip.
         :param random_seed: Keep random ordering stable across pages with the same seed.
-        :param album_types: Only list the releases MusicBrainz gives one of these types.
+        :param album_types: Only list the releases of these types: the type MusicBrainz gives
+            a release, or the album's own type for a library album MusicBrainz does not list.
         :raises InvalidDataError: When the artist is not a library artist, or the sort field
             is not offered for a discography.
         """
         sort_field, sort_direction = resolve_listing_sort(
             ListingType.ARTIST_DISCOGRAPHY, sort_field, sort_direction
         )
-        data = await self._get_artist_discography_data(
-            item_id, provider_instance_id_or_domain, include_library_albums=True
-        )
+        data = await self._get_artist_discography_data(item_id, provider_instance_id_or_domain)
         if data is None:
             return []
         artist, musicbrainz, library_albums, release_groups = data
@@ -745,21 +746,37 @@ class ArtistsController(MediaControllerBase[Artist]):
         # the Cover Art Archive provider, if loaded, fetches a cover once its image is shown,
         # so the listing itself costs no lookups
         cover_provider = "coverartarchive" if self.mass.get_provider("coverartarchive") else None
-        discography: list[Album] = []
+        # each album with the year it is listed under; a library album in a release group's
+        # place is listed under the group's year
+        listed: list[tuple[int, Album]] = []
+        placed_library_albums: set[str] = set()
         for group in release_groups:
+            library_album = albums_by_release_group.get(group.id)
+            if library_album:
+                placed_library_albums.add(library_album.item_id)
             # filtered on the MusicBrainz type, also where a library album takes the group's
             # place: its own type comes from a music provider and may differ or be unknown
             album_type = musicbrainz.album_type_from_release_group(group)
             if album_types and album_type not in album_types:
                 continue
-            if library_album := albums_by_release_group.get(group.id):
-                discography.append(library_album)
-                continue
-            discography.append(
-                _album_from_release_group(group, artist_mapping, album_type, cover_provider)
+            listed.append(
+                (
+                    group.first_release_year or 0,
+                    library_album
+                    or _album_from_release_group(group, artist_mapping, album_type, cover_provider),
+                )
             )
+        # the library albums no listed release group stands for are the artist's all the same
+        listed.extend(
+            (album.year or 0, album)
+            for album in library_albums
+            if album.item_id not in placed_library_albums
+            and (not album_types or album.album_type in album_types)
+        )
+        # stable: the release groups' own order holds within a year, undated ones come last
+        listed.sort(key=itemgetter(0), reverse=True)
         return apply_listing(
-            discography,
+            [album for _, album in listed],
             ListingType.ARTIST_DISCOGRAPHY,
             search=search,
             sort_field=sort_field,
@@ -782,30 +799,16 @@ class ArtistsController(MediaControllerBase[Artist]):
         :param item_id: The library artist ID.
         :param provider_instance_id_or_domain: Must be ``library``.
         :param search: Apply the discography search.
-        :param album_types: Only count the releases MusicBrainz gives one of these types.
+        :param album_types: Only count the releases of these types, as the listing filters them.
         """
-        # a search runs over the assembled listing, otherwise count release groups
-        if search:
-            return len(
-                await self.discography(
-                    item_id,
-                    provider_instance_id_or_domain,
-                    search=search,
-                    limit=0,
-                    album_types=album_types,
-                )
+        return len(
+            await self.discography(
+                item_id,
+                provider_instance_id_or_domain,
+                search=search,
+                limit=0,
+                album_types=album_types,
             )
-        data = await self._get_artist_discography_data(
-            item_id, provider_instance_id_or_domain, include_library_albums=False
-        )
-        if not data:
-            return 0
-        if not album_types:
-            return len(data.release_groups)
-        return sum(
-            1
-            for group in data.release_groups
-            if data.musicbrainz.album_type_from_release_group(group) in album_types
         )
 
     async def top_tracks(
@@ -2354,8 +2357,6 @@ class ArtistsController(MediaControllerBase[Artist]):
         self,
         item_id: str,
         provider_instance_id_or_domain: str,
-        *,
-        include_library_albums: bool,
     ) -> _DiscographyData | None:
         if provider_instance_id_or_domain != "library":
             msg = "A discography is only available for library artists"
@@ -2364,11 +2365,7 @@ class ArtistsController(MediaControllerBase[Artist]):
         musicbrainz = self.mass.metadata.musicbrainz
         if musicbrainz is None:
             return None
-        library_albums = (
-            await self.albums(item_id, "library", limit=None)
-            if include_library_albums or not artist.mbid
-            else []
-        )
+        library_albums = await self.albums(item_id, "library", limit=None)
         mbid = artist.mbid
         if not mbid:
             # An unidentified artist is resolved against its library albums without storing it.
@@ -2377,8 +2374,6 @@ class ArtistsController(MediaControllerBase[Artist]):
         if not mbid or mbid == VARIOUS_ARTISTS_MBID:
             return None
         release_groups = await musicbrainz.browse_release_groups_by_artist(mbid)
-        if not release_groups:
-            return None
         return _DiscographyData(artist, musicbrainz, library_albums, release_groups)
 
     async def _get_library_artist_appears_on_query(
