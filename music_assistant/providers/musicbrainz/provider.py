@@ -815,7 +815,7 @@ class MusicbrainzProvider(MetadataProvider):
 
         Release groups that only hold bootleg or promotional releases are left out, and so are
         the ones typed as anything but a compilation, soundtrack or live release (a remix,
-        demo or mixtape, for instance): a music service rarely offers those.
+        demo or mixtape, for instance).
 
         :param artist_mbid: MusicBrainz artist id.
         :return: The artist's release groups, the most recently released first and undated
