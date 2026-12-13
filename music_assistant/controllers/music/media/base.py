@@ -3963,8 +3963,14 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
     def _in_library_or_available(self, item: MediaItemType) -> bool:
         """Return whether a copy on the current user's sources is in the library or available."""
         hidden = self._hidden_sources()
+        # a copy on a disabled or unloaded provider is not available, as for MediaItem.available
+        available_providers: set[str] | None = get_global_cache_value("available_providers")
         return any(
-            mapping.in_library or mapping.available
+            mapping.in_library
+            or (
+                mapping.available
+                and (not available_providers or mapping.provider_instance in available_providers)
+            )
             for mapping in item.provider_mappings
             if mapping.provider_instance not in hidden
         )

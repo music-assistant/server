@@ -17,6 +17,7 @@ from music_assistant_models.enums import (
     SortField,
 )
 from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.helpers import set_global_cache_values
 from music_assistant_models.media_items import Album, Artist, ItemMapping, ProviderMapping
 
 from music_assistant.constants import EXTERNAL_ID_PROVIDER, VARIOUS_ARTISTS_MBID
@@ -364,6 +365,29 @@ async def test_discography_lists_a_release_whose_stored_album_is_gone_as_externa
     assert in_rainbows.provider == EXTERNAL_ID_PROVIDER
     assert in_rainbows.item_id == external_item_id(ExternalID.MB_RELEASEGROUP, RG_IN_RAINBOWS)
     assert karma_police is in_library
+
+
+async def test_discography_lists_a_release_whose_stored_album_is_on_an_unloaded_provider() -> None:
+    """An album found before whose only copy is on a provider that is not loaded gives way."""
+    # Spotify is no longer loaded; Tidal is
+    await set_global_cache_values({"available_providers": {"tidal_1"}})
+    unloaded = _library_album("9", "In Rainbows", RG_IN_RAINBOWS)
+    loaded = _library_album("10", "Karma Police", RG_KARMA_POLICE)
+    loaded.provider_mappings = {
+        ProviderMapping(item_id="td-10", provider_domain="tidal", provider_instance="tidal_1")
+    }
+    with _harness(
+        _artist(),
+        release_groups=[
+            _release_group(RG_IN_RAINBOWS, "In Rainbows"),
+            _release_group(RG_KARMA_POLICE, "Karma Police", primary_type="Single"),
+        ],
+        stored_albums=[unloaded, loaded],
+    ) as harness:
+        in_rainbows, karma_police = await harness.discography()
+
+    assert in_rainbows.provider == EXTERNAL_ID_PROVIDER
+    assert karma_police is loaded
 
 
 async def test_discography_prefers_the_artists_library_albums_over_one_found_before() -> None:
