@@ -131,7 +131,7 @@ if TYPE_CHECKING:
     from .stream import AirPlayStream
 
 # Docker bridge subnet, sometimes wrongly advertised via mDNS by containerized devices.
-_DOCKER_SUBNET = ipaddress.ip_network("172.16.0.0/12")
+_DOCKER_SUBNET = ipaddress.ip_network("172.17.0.0/16")
 
 
 class AirPlayPlayer(PlayerProtocol):
