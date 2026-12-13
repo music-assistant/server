@@ -6,7 +6,7 @@
     },
     "enable_text_search": {
       "label": "Enable free-text search",
-      "description": "Find tracks by describing them in your own words, such as 'upbeat disco', in the Music Assistant search. The first search downloads about 500 MB, and results show up once that is done. This also turns on the Character index."
+      "description": "Find tracks by describing them in your own words, such as 'upbeat disco', in the Music Assistant search. The first search starts a download of about 500 MB and finds nothing yet; search again once the download is done. This also turns on the Character index."
     },
     "similar_tracks_engine": {
       "label": "Similar Tracks engine",

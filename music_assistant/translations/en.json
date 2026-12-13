@@ -2913,7 +2913,7 @@
   "provider.sonic_similarity.config_entries.enable_clap_index.label": "Enable Character index",
   "provider.sonic_similarity.config_entries.enable_discover_row.description": "Add a row to the Discover page with tracks similar to the ones you played recently. Turn this off to hide the row and keep the rest of the plugin.",
   "provider.sonic_similarity.config_entries.enable_discover_row.label": "Show 'Inspired by recently played' on the Discover page",
-  "provider.sonic_similarity.config_entries.enable_text_search.description": "Find tracks by describing them in your own words, such as 'upbeat disco', in the Music Assistant search. The first search downloads about 500 MB, and results show up once that is done. This also turns on the Character index.",
+  "provider.sonic_similarity.config_entries.enable_text_search.description": "Find tracks by describing them in your own words, such as 'upbeat disco', in the Music Assistant search. The first search starts a download of about 500 MB and finds nothing yet; search again once the download is done. This also turns on the Character index.",
   "provider.sonic_similarity.config_entries.enable_text_search.label": "Enable free-text search",
   "provider.sonic_similarity.config_entries.rebuild_18dim_index.action_label": "Rebuild Traits index",
   "provider.sonic_similarity.config_entries.rebuild_18dim_index.description": "Build the Traits index again from all analyzed tracks. This runs in the background; refresh the page to see the new counts.",
