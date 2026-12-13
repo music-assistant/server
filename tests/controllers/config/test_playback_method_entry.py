@@ -245,8 +245,8 @@ async def test_method_specific_entries_depend_on_the_playback_method(
             {
                 "track_by_track": "This player gets one stream from Music Assistant that "
                 "carries every track.",
-                "player_queue": 'Only available with "Allow legacy clients" switched off in '
-                "the Sendspin settings.",
+                "player_queue": 'Only available with "Allow older Sendspin devices and apps" '
+                "switched off in the Sendspin settings.",
             },
         ),
         (
