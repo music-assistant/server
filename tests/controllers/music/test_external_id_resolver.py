@@ -1060,6 +1060,59 @@ async def test_album_found_by_a_musicbrainz_id_keeps_its_own_id_of_that_type(
     assert found.get_external_id(ExternalID.MB_ALBUM) == own_release_id
 
 
+async def test_stored_album_whose_copy_is_gone_is_looked_up_again(
+    music: MusicController,
+) -> None:
+    """A stored album its service no longer has is looked up again, and the new copy joins it."""
+    spotify, tidal = _album_provider("spotify_1"), _album_provider("tidal_1")
+    spotify.get_album = AsyncMock(return_value=create_album("spotify_1", SPOTIFY_ALBUM_ID))
+    musicbrainz = _load(music, spotify, tidal, release=_release(urls=[SPOTIFY_ALBUM_URL]))
+    stored = await _resolve_release(music)
+    assert stored is not None
+
+    # Spotify dropped the album, as listing its tracks found out; Tidal has it by its barcode
+    await music.albums.update_provider_mapping(
+        stored.item_id, "spotify_1", SPOTIFY_ALBUM_ID, available=False
+    )
+    spotify.get_album = AsyncMock(side_effect=MediaNotFoundError("gone"))
+    tidal_album = create_album("tidal_1", TIDAL_ALBUM_ID)
+    tidal.get_album_by_external_id = _has(tidal_album)
+    tidal.get_album = AsyncMock(return_value=tidal_album)
+    found = await _resolve_release(music)
+    again = await _resolve_release(music)
+
+    assert found is not None
+    assert again is not None
+    assert found.item_id == again.item_id == stored.item_id
+    assert {
+        (mapping.provider_instance, mapping.item_id, mapping.available)
+        for mapping in again.provider_mappings
+    } == {("spotify_1", SPOTIFY_ALBUM_ID, False), ("tidal_1", TIDAL_ALBUM_ID, True)}
+    # the link to the dropped album is checked once more, and the healed row ends the lookups
+    spotify.get_album.assert_awaited_once_with(SPOTIFY_ALBUM_ID)
+    assert musicbrainz.get_release_details.await_count == 2
+
+
+async def test_library_album_whose_copy_is_gone_is_still_found_by_its_id(
+    music: MusicController,
+) -> None:
+    """A library album is found by its id even when its copy is gone, as before."""
+    album = create_album(
+        "spotify_1", SPOTIFY_ALBUM_ID, external_ids={(ExternalID.MB_ALBUM, RELEASE_ID)}
+    )
+    for mapping in album.provider_mappings:
+        mapping.in_library = True
+        mapping.available = False
+    library_album = await music.albums.add_item_to_library(album)
+    musicbrainz = _load(music, _album_provider("spotify_1"), release=_release())
+
+    found = await _resolve_release(music)
+
+    assert found is not None
+    assert found.item_id == library_album.item_id
+    musicbrainz.get_release_details.assert_not_awaited()
+
+
 async def test_album_stored_through_a_hidden_service_is_found_anew(
     music: MusicController,
 ) -> None:

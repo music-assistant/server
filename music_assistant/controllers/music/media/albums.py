@@ -1849,9 +1849,11 @@ class AlbumsController(MediaControllerBase[Album]):
         could_not_answer: MusicAssistantError | None = None
         for candidate in candidates:
             try:
-                if library_album := await self.get_library_item_by_prov_id(
+                library_album = await self.get_library_item_by_prov_id(
                     candidate.item_id, candidate.provider_instance
-                ):
+                )
+                # a copy its provider no longer had is asked for again
+                if library_album and _copy_available(library_album, candidate):
                     return await self.get(
                         library_album.item_id,
                         "library",
@@ -2087,6 +2089,15 @@ class AlbumsController(MediaControllerBase[Album]):
         item.album_type = AlbumType(db_row["album_type"])
         item.artists = self._parse_summary_artist_mappings(db_row)
         return item
+
+
+def _copy_available(album: Album, copy: ProviderMapping) -> bool:
+    """Return whether a library album's copy on a provider is not marked unavailable."""
+    return any(
+        mapping.available
+        for mapping in album.provider_mappings
+        if (mapping.provider_instance, mapping.item_id) == (copy.provider_instance, copy.item_id)
+    )
 
 
 def _canonical_album_barcodes(album: Album) -> set[str]:

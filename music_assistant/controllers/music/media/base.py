@@ -1310,8 +1310,14 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         for library_item in await self.get_library_items_by_external_id(
             external_id, external_id_type, limit=None
         ):
-            if self._has_visible_source(library_item):
-                return library_item
+            if not self._has_visible_source(library_item):
+                continue
+            # a stored find whose copies are all gone is looked up again below
+            if external_id_type in self.stored_external_id_types and (
+                not self._in_library_or_available(library_item)
+            ):
+                continue
+            return library_item
 
         if external_id_type is None:
             return None
@@ -3947,6 +3953,16 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
     def _has_visible_source(self, item: MediaItemType) -> bool:
         """Return whether the current user may see one of the item's sources."""
         return has_visible_source(self.mass, item.provider_mappings, get_current_user())
+
+    @final
+    def _in_library_or_available(self, item: MediaItemType) -> bool:
+        """Return whether a copy on the current user's sources is in the library or available."""
+        hidden = self._hidden_sources()
+        return any(
+            mapping.in_library or mapping.available
+            for mapping in item.provider_mappings
+            if mapping.provider_instance not in hidden
+        )
 
     @final
     async def _without_hidden_library_items(self, item: ItemCls) -> ItemCls:

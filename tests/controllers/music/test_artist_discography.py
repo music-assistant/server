@@ -339,6 +339,33 @@ async def test_discography_lists_an_album_found_before_as_that_album() -> None:
     harness.assert_nothing_written()
 
 
+async def test_discography_lists_a_release_whose_stored_album_is_gone_as_external() -> None:
+    """An album found before whose copies are gone gives way; a library album never does."""
+    artist_album = _library_album("7", "OK Computer", RG_OK_COMPUTER)
+    gone = _library_album("9", "In Rainbows", RG_IN_RAINBOWS)
+    in_library = _library_album("10", "Karma Police", RG_KARMA_POLICE)
+    for album in (artist_album, gone, in_library):
+        for mapping in album.provider_mappings:
+            mapping.available = False
+            mapping.in_library = album is not gone
+    with _harness(
+        _artist(),
+        release_groups=[
+            _release_group(RG_OK_COMPUTER, "OK Computer"),
+            _release_group(RG_IN_RAINBOWS, "In Rainbows"),
+            _release_group(RG_KARMA_POLICE, "Karma Police", primary_type="Single"),
+        ],
+        artist_albums=[artist_album],
+        stored_albums=[gone, in_library],
+    ) as harness:
+        ok_computer, in_rainbows, karma_police = await harness.discography()
+
+    assert ok_computer is artist_album
+    assert in_rainbows.provider == EXTERNAL_ID_PROVIDER
+    assert in_rainbows.item_id == external_item_id(ExternalID.MB_RELEASEGROUP, RG_IN_RAINBOWS)
+    assert karma_police is in_library
+
+
 async def test_discography_prefers_the_artists_library_albums_over_one_found_before() -> None:
     """A release group a library album of the artist is, by its id or name, is not looked up."""
     by_id = _library_album("7", "In Rainbows", RG_IN_RAINBOWS)
