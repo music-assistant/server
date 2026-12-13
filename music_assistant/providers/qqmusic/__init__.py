@@ -801,7 +801,7 @@ class QQMusicProvider(MusicProvider):
         """Run qqmusic_api call with the provider-bound Client."""
         try:
             await self._ensure_valid_credential()
-            async with self._throttler.acquire(), self._api_semaphore:
+            async with self._api_semaphore, self._throttler.acquire():
                 return await coro
         except ValidationError as err:
             raise ResourceTemporarilyUnavailable(
