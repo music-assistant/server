@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import inspect
 import logging
 import os
@@ -324,6 +325,8 @@ class MusicAssistant:
         self._catalog_new_domains: frozenset[str] = frozenset()
         self._provider_icons: dict[str, dict[ProviderIconVariant, tuple[str, bytes]]] = {}
         self._providers: dict[str, ProviderInstanceType] = {}
+        # the providers among the startup objects that are left out of garbage collection
+        self._frozen_provider_ids: set[str] = set()
         self._tracked_tasks: dict[str, asyncio.Task[Any]] = {}
         self._tracked_timers: dict[str, asyncio.TimerHandle] = {}
         self._provider_ready_events: dict[str, asyncio.Event] = {}
@@ -476,6 +479,7 @@ class MusicAssistant:
         if not self.safe_mode:
             await self._load_providers()
             self.create_task(self.community_catalog.start(), task_name="community_catalog_start")
+        self._freeze_startup_objects()
         # at this point we are fully up and running,
         # set state to running to signal we're ready
         self._set_state(CoreState.RUNNING)
@@ -1484,6 +1488,11 @@ class MusicAssistant:
                 self._providers.pop(instance_id, None)
                 self.discovery.on_provider_unload(instance_id)
                 self.webserver.provider_pages.drop_instance(instance_id)
+                if instance_id in self._frozen_provider_ids:
+                    # give the frozen startup objects back, so the cycles of this provider
+                    # are collected
+                    self._frozen_provider_ids.clear()
+                    gc.unfreeze()
                 await self._update_available_providers_cache()
                 self.signal_event(EventType.PROVIDERS_UPDATED, data=self.providers)
 
@@ -2030,6 +2039,17 @@ class MusicAssistant:
         for timer in self._tracked_timers.values():
             timer.cancel()
         self._tracked_timers.clear()
+
+    def _freeze_startup_objects(self) -> None:
+        """Leave the objects that exist once the server has started out of garbage collection."""
+        # A full garbage collection holds the GIL, and so the event loop, while it walks every
+        # object it tracks: several hundred milliseconds on a slow host for the modules, classes
+        # and providers of the start. Frozen objects are skipped, but their cycles are not
+        # collected until the unload of a frozen provider gives them back.
+        gc.collect()
+        gc.freeze()
+        self._frozen_provider_ids = set(self._providers)
+        LOGGER.debug("Left %s startup objects out of garbage collection", gc.get_freeze_count())
 
     def _set_state(self, new_state: CoreState) -> None:
         """Set new state and signal state change."""
