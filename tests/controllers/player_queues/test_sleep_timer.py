@@ -23,8 +23,9 @@ from music_assistant_models.player_queue import PlayerQueue, PlayLogEntry
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS
+from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS, PlaybackMethod
 from music_assistant.controllers.player_queues import PlayerQueuesController
+from music_assistant.controllers.player_queues.constants import SLEEP_TIMER_STOP_LEAD
 from music_assistant.controllers.player_queues.helpers import (
     CompareState,
     get_sleep_timer_stop_position,
@@ -376,6 +377,101 @@ def test_a_report_lagging_behind_a_switch_leaves_the_target_alone() -> None:
     assert ctrl._queue_data["q1"].sleep_timer_target == SleepTimerTarget(
         SleepTimerMode.END_OF_ITEM, "item_2", 600
     )
+
+
+def _arm_before_next_item(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[PlayerQueuesController, PlayerQueue, MagicMock]:
+    """Set a sleep timer to the end of item_1 on q1 at 590 s, while its player holds item_2."""
+    monkeypatch.setattr(time, "time", lambda: 1_000.0)
+    ctrl, queue, mass = _controller()
+    ctrl._queue_data["q1"].next_item_id_enqueued = "item_2"
+    queue.elapsed_time = 590
+    queue.elapsed_time_last_updated = time.time()
+    ctrl.set_sleep_timer_target("q1", SleepTimerMode.END_OF_ITEM)
+    return ctrl, queue, mass
+
+
+def _timed_stops(mass: MagicMock) -> list[Any]:
+    """Return the calls that timed the stop of q1 before the end of its sleep timer target."""
+    return [
+        timed
+        for timed in mass.call_later.call_args_list
+        if timed.kwargs.get("task_id") == "sleep_timer_stop_q1"
+    ]
+
+
+def test_a_player_that_holds_its_next_item_is_stopped_before_the_end_of_the_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The player starts its next item on its own at the end, so the stop does not wait for it."""
+    ctrl, _, mass = _arm_before_next_item(monkeypatch)
+
+    (timed,) = _timed_stops(mass)
+    delay, stop, queue_id = timed.args
+    assert delay == 600 - 590 - SLEEP_TIMER_STOP_LEAD
+    stop(queue_id)
+    assert "_handle_stop" in _scheduled(mass)
+    assert ctrl._queue_data["q1"].sleep_timer_stopped_target == SleepTimerTarget(
+        SleepTimerMode.END_OF_ITEM, "item_1", 600
+    )
+
+
+@pytest.mark.parametrize(
+    "case", ["nothing handed over", "chapter end", "flow mode", "track by track"]
+)
+def test_no_timed_stop_where_the_player_does_not_move_on_at_the_target(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """
+    Only a player that starts its next item on its own at the end of the target is timed.
+
+    :param case: Why the player does not start a next item on its own at the target.
+    """
+    monkeypatch.setattr(time, "time", lambda: 1_000.0)
+    ctrl, queue, mass = _controller()
+    ctrl._queue_data["q1"].next_item_id_enqueued = (
+        None if case == "nothing handed over" else "item_2"
+    )
+    queue.flow_mode = case == "flow mode"
+    if case == "track by track":
+        protocol = SimpleNamespace(playback_method=PlaybackMethod.TRACK_BY_TRACK)
+        ctrl.get_playback_protocol = Mock(return_value=protocol)  # type: ignore[method-assign]
+    # 40 s into item_1, in its first chapter, which ends at 100 s
+    mode = SleepTimerMode.END_OF_CHAPTER if case == "chapter end" else SleepTimerMode.END_OF_ITEM
+
+    ctrl.set_sleep_timer_target("q1", mode)
+
+    assert not _timed_stops(mass)
+    mass.cancel_timer.assert_called_with("sleep_timer_stop_q1")
+
+
+@pytest.mark.parametrize("change", ["pause", "drop", "announcement"])
+def test_a_timed_stop_leaves_a_queue_that_no_longer_plays_to_the_target(
+    monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """
+    A pause or a dropped timer calls the timed stop off, an announcement holds it off.
+
+    :param change: What happened to the queue after the stop was timed.
+    """
+    ctrl, queue, mass = _arm_before_next_item(monkeypatch)
+    (timed,) = _timed_stops(mass)
+    mass.cancel_timer.reset_mock()
+
+    if change == "pause":
+        queue.state = PlaybackState.PAUSED
+        ctrl._handle_sleep_timer(queue, *_states(PlaybackState.PAUSED, "item_1", prev_elapsed=590))
+    elif change == "drop":
+        ctrl.drop_sleep_timer_target("q1")
+    else:
+        assert ctrl.hold_for_announcement("q1")
+
+    assert mass.cancel_timer.called is (change != "announcement")
+    # a timer that fires all the same
+    _, stop, queue_id = timed.args
+    stop(queue_id)
+    assert "_handle_stop" not in _scheduled(mass)
 
 
 @pytest.mark.parametrize(

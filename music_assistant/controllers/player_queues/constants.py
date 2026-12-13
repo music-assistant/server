@@ -180,6 +180,11 @@ SKIP_END_MARGIN = 1
 # point a sleep timer stops at ended there. One that changed earlier was skipped on the device.
 SLEEP_TIMER_NATURAL_END_MARGIN = 5
 
+# A player that holds its next item starts it at the end of the current one before any report
+# says it got there. A sleep timer that stops at the end of the item stops such a player this many
+# seconds before that end.
+SLEEP_TIMER_STOP_LEAD = 1.5
+
 # An item no command cut off counts as played to its end once its last reported position is
 # this close to its duration: the last report lags the end and is truncated to whole seconds.
 PLAYED_TO_END_MARGIN = 2
