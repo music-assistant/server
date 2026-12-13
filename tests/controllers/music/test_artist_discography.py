@@ -132,6 +132,7 @@ def _harness(
     *,
     release_groups: Sequence[MusicBrainzReleaseGroup] = (),
     artist_albums: Sequence[Album] = (),
+    stored_albums: Sequence[Album] = (),
     resolved_mbid: str | None = None,
     musicbrainz_loaded: bool = True,
     coverartarchive_loaded: bool = True,
@@ -142,6 +143,7 @@ def _harness(
     :param artist: The library artist under test.
     :param release_groups: What MusicBrainz lists as the artist's discography.
     :param artist_albums: The library albums credited to the artist.
+    :param stored_albums: The albums stored under a release group id, in the library or not.
     :param resolved_mbid: The MusicBrainz id the identity lookup finds for an artist without one.
     :param musicbrainz_loaded: Whether the MusicBrainz provider is loaded.
     :param coverartarchive_loaded: Whether the Cover Art Archive provider is loaded.
@@ -166,6 +168,16 @@ def _harness(
     mass.get_provider = Mock(side_effect=lambda domain, **_kwargs: providers.get(domain))
     mass.metadata.musicbrainz = musicbrainz if musicbrainz_loaded else None
     mass.metadata.link_item_to_musicbrainz = AsyncMock()
+
+    async def _stored_by_release_group(
+        external_id_type: ExternalID, external_ids: Sequence[str]
+    ) -> dict[str, Album]:
+        stored = {album.get_external_id(external_id_type): album for album in stored_albums}
+        return {group_id: stored[group_id] for group_id in external_ids if group_id in stored}
+
+    mass.music.albums.get_library_items_by_external_id_batch = AsyncMock(
+        side_effect=_stored_by_release_group
+    )
     ctrl = ArtistsController.__new__(ArtistsController)
     ctrl.logger = logging.getLogger("test.artists.discography")
     ctrl.mass = mass
@@ -303,6 +315,55 @@ async def test_discography_returns_the_artists_library_album_of_the_same_name() 
     assert discography[1].provider == EXTERNAL_ID_PROVIDER
     assert discography[1].image is not None
     assert discography[1].image.path == RG_IN_RAINBOWS
+
+
+async def test_discography_lists_an_album_found_before_as_that_album() -> None:
+    """An album found on a music provider before is listed in place of its release group."""
+    found_before = _library_album("9", "In Rainbows", RG_IN_RAINBOWS)
+    with _harness(
+        _artist(),
+        release_groups=[
+            _release_group(RG_IN_RAINBOWS, "In Rainbows"),
+            _release_group(RG_KARMA_POLICE, "Karma Police", primary_type="Single"),
+        ],
+        stored_albums=[found_before],
+    ) as harness:
+        in_rainbows, karma_police = await harness.discography()
+
+    assert in_rainbows is found_before
+    assert karma_police.provider == EXTERNAL_ID_PROVIDER
+    # all groups are looked up at once
+    harness.mass.music.albums.get_library_items_by_external_id_batch.assert_awaited_once_with(
+        ExternalID.MB_RELEASEGROUP, [RG_IN_RAINBOWS, RG_KARMA_POLICE]
+    )
+    harness.assert_nothing_written()
+
+
+async def test_discography_prefers_the_artists_library_albums_over_one_found_before() -> None:
+    """A release group a library album of the artist is, by its id or name, is not looked up."""
+    by_id = _library_album("7", "In Rainbows", RG_IN_RAINBOWS)
+    by_name = _library_album("8", "OK Computer")
+    with _harness(
+        _artist(),
+        release_groups=[
+            _release_group(RG_IN_RAINBOWS, "In Rainbows"),
+            _release_group(RG_OK_COMPUTER, "OK Computer"),
+            _release_group(RG_KARMA_POLICE, "Karma Police", primary_type="Single"),
+        ],
+        artist_albums=[by_id, by_name],
+        stored_albums=[
+            _library_album("9", "In Rainbows", RG_IN_RAINBOWS),
+            _library_album("10", "OK Computer", RG_OK_COMPUTER),
+        ],
+    ) as harness:
+        in_rainbows, ok_computer, karma_police = await harness.discography()
+
+    assert in_rainbows is by_id
+    assert ok_computer is by_name
+    assert karma_police.provider == EXTERNAL_ID_PROVIDER
+    harness.mass.music.albums.get_library_items_by_external_id_batch.assert_awaited_once_with(
+        ExternalID.MB_RELEASEGROUP, [RG_KARMA_POLICE]
+    )
 
 
 async def test_discography_keeps_every_same_titled_release_group() -> None:

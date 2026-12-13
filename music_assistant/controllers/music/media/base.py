@@ -357,6 +357,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
     db_table: str
     # translation key of the message for an item none of the user's music providers has
     not_available_translation_key: str | None = None
+    # the external id types under which an item found on a music provider is stored, on a
+    # database row outside the library; what any other type finds is cached for a while
+    stored_external_id_types: frozenset[ExternalID] = frozenset()
 
     def __init__(self, mass: MusicAssistant) -> None:
         """Initialize class."""
@@ -1293,6 +1296,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         """
         Get item by external ID, querying library then active providers.
 
+        An item a provider has under one of the stored_external_id_types is stored outside
+        the library under that id, and returned as its database row.
+
         :param external_id: External identifier value to look up.
         :param external_id_type: Type of the identifier; only the library is searched without.
         :raises ResourceTemporarilyUnavailable: The item was not found while a music
@@ -1313,6 +1319,12 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             if not is_valid_mbid(external_id):
                 return None
             external_id = normalize_external_id(external_id_type, external_id)
+
+        if external_id_type in self.stored_external_id_types:
+            # the stored row is what the library lookup above finds the next time
+            if result := await self._resolve_external_id(external_id, external_id_type):
+                return await self._store_external_id_find(external_id, external_id_type, result)
+            return None
 
         could_not_answer: MusicAssistantError | None = None
         try:
@@ -1664,15 +1676,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         :return: The copies the item's row holds.
         """
         copies = list(copies)
-        if item.provider == "library":
-            row = item
-        else:
-            # the row is no library change the user made, so creating it signals no event
-            token = SUPPRESS_MEDIA_ITEM_UPDATES.set(True)
-            try:
-                row = await self.add_item_to_library(item)
-            finally:
-                SUPPRESS_MEDIA_ITEM_UPDATES.reset(token)
+        row = item if item.provider == "library" else await self._add_outside_library(item)
         added = await self.add_unclaimed_provider_mappings(row.item_id, copies)
         # the row of an item the library already has may hold a copy already
         return [copy for copy in copies if copy in added or copy in row.provider_mappings]
@@ -2820,6 +2824,42 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 category=CACHE_CATEGORY_EXTERNAL_IDS,
             )
             return
+
+    @final
+    async def _store_external_id_find(
+        self, external_id: str, external_id_type: ExternalID, item: ItemCls
+    ) -> ItemCls:
+        """
+        Store the item an external id was found as under that id, and return its database row.
+
+        An item without a row is given one, which stays out of the user's library. An item
+        that carries an id of this type already keeps its own.
+
+        :param external_id: The external identifier.
+        :param external_id_type: Type of the identifier.
+        :param item: The item as the music provider serves it, or as the library holds it.
+        """
+        if item.get_external_id(external_id_type) is None:
+            item.add_external_id(external_id_type, external_id)
+            if item.provider == "library":
+                await self.set_external_ids(item.item_id, item.external_ids)
+        if item.provider == "library":
+            return item
+        return await self._add_outside_library(item)
+
+    @final
+    async def _add_outside_library(self, item: ItemCls) -> ItemCls:
+        """
+        Return the database row of a provider item, created outside the library when it has none.
+
+        :param item: The item as its music provider serves it.
+        """
+        # the row is no library change the user made, so creating it signals no event
+        token = SUPPRESS_MEDIA_ITEM_UPDATES.set(True)
+        try:
+            return await self.add_item_to_library(item)
+        finally:
+            SUPPRESS_MEDIA_ITEM_UPDATES.reset(token)
 
     @final
     def _unanswered_lookup_error(

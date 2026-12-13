@@ -702,10 +702,10 @@ class ArtistsController(MediaControllerBase[Artist]):
         Return a library artist's discography as MusicBrainz knows it, searched, sorted and paged.
 
         The albums, EPs and singles MusicBrainz lists for the artist are listed, newest first
-        by default. The ones in the library are the library albums themselves; the others are
-        external albums known by their MusicBrainz release group id, which resolve to the
-        user's music providers when opened or added to the library. The artist's other library
-        albums are listed too, by their own type and year.
+        by default. The ones in the library, or found on the user's music providers before, are
+        those albums themselves; the others are external albums known by their MusicBrainz
+        release group id, which resolve to the user's music providers when opened or added to
+        the library. The artist's other library albums are listed too, by their own type and year.
 
         :param item_id: The library item id of the artist.
         :param provider_instance_id_or_domain: The provider of the artist, must be ``library``.
@@ -742,6 +742,14 @@ class ArtistsController(MediaControllerBase[Artist]):
                 musicbrainz.album_type_from_release_group,
             ):
                 albums_by_release_group[group.id] = album
+        # an album found on a music provider before is stored outside the library under its
+        # release group id, and not necessarily credited to this library artist
+        albums_by_release_group.update(
+            await self.mass.music.albums.get_library_items_by_external_id_batch(
+                ExternalID.MB_RELEASEGROUP,
+                [group.id for group in release_groups if group.id not in albums_by_release_group],
+            )
+        )
         artist_mapping = ItemMapping.from_item(artist)
         # the Cover Art Archive provider, if loaded, fetches a cover once its image is shown,
         # so the listing itself costs no lookups
