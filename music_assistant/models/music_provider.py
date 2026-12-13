@@ -2296,6 +2296,10 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                     continue
                 # batch all writes for this item into a single commit
                 async with self.mass.music.database.deferred_commit():
+                    if sync_details and await self.mass.music.tracks.detach_retagged_file(
+                        sync_details, prov_item
+                    ):
+                        sync_details = None
                     if not sync_details:
                         # add item to the library
                         for prov_map in prov_item.provider_mappings:

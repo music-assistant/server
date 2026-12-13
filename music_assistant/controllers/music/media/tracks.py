@@ -996,6 +996,40 @@ class TracksController(MediaControllerBase[Track]):
             merged.add(other.item_id)
         return merged
 
+    async def detach_retagged_file(self, sync_details: TrackSyncDetails, prov_track: Track) -> bool:
+        """
+        Detach a file of the user's own from the library track it shares with other files.
+
+        A file is only detached when its recording id no longer matches the one of its library
+        track, so that the library sync adds it again as a track of its own.
+
+        :param sync_details: The sync snapshot of the library track the file is mapped to.
+        :param prov_track: The track as the provider now reports the file.
+        :return: True if the file was detached.
+        """
+        own_keys = {(x.provider_instance, x.item_id) for x in prov_track.provider_mappings}
+        shared_keys = {
+            (x.provider_instance, x.item_id) for x in sync_details.provider_mappings
+        } & own_keys
+        if not shared_keys or len(sync_details.provider_mappings) == len(shared_keys):
+            return False
+        prov_recordings = self._recording_ids(prov_track)
+        if not prov_recordings or not sync_details.recording_ids:
+            return False
+        if prov_recordings & sync_details.recording_ids:
+            return False
+        if not all(self._serves_own_files(instance) for instance, _ in shared_keys):
+            return False
+        for instance, file_id in shared_keys:
+            self.logger.debug(
+                "Detaching %s/%s from track %s: its recording id changed",
+                instance,
+                file_id,
+                sync_details.item_id,
+            )
+            await self.remove_provider_mapping(sync_details.item_id, instance, file_id)
+        return True
+
     async def get_preview_url(self, provider_instance_id_or_domain: str, item_id: str) -> str:
         """Return url to short preview sample."""
         track = await self.get_provider_item(item_id, provider_instance_id_or_domain)
@@ -2257,8 +2291,15 @@ class TracksController(MediaControllerBase[Track]):
                 JOIN artists ON artists.item_id = track_artists.artist_id
                 WHERE track_artists.track_id = tracks.item_id
             ) AS has_artists
+            , (
+                SELECT JSON_GROUP_ARRAY(external_id_lookup.external_id)
+                FROM external_id_lookup
+                WHERE external_id_lookup.media_type = 'track'
+                AND external_id_lookup.item_id = tracks.item_id
+                AND external_id_lookup.external_id_type = :recording_id_type
+            ) AS recording_ids
         """
-        return extra_columns, "", {}
+        return extra_columns, "", {"recording_id_type": ExternalID.MB_RECORDING.value}
 
     def _parse_sync_details_row(self, db_row: Mapping[str, Any]) -> TrackSyncDetails:
         """Parse a raw sync-details db row into a TrackSyncDetails object."""
@@ -2269,6 +2310,7 @@ class TracksController(MediaControllerBase[Track]):
             images=self._parse_sync_details_images(db_row),
             has_album=bool(db_row["has_album"]),
             has_artists=bool(db_row["has_artists"]),
+            recording_ids=frozenset(json_loads(db_row["recording_ids"])),
         )
 
     def _parse_summary_row(
