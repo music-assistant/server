@@ -9,6 +9,10 @@ name: Upload Lokalise source strings
 # Triggers on changes to the generated source file on dev (immediate sync) plus a weekly
 # safety-net run and manual dispatch.
 #
+# Keys that are no longer in en.json are removed from Lokalise, with their translations, unless
+# that would remove more than MAX_REMOVED_PERCENT of the keys: that points at an incomplete
+# en.json, so the upload then keeps every key and warns instead.
+#
 # Uses the org/repo secrets LOKALISE_RW_API_TOKEN (read-write token for upload) and
 # LOKALISE_SERVER_PROJECT_ID (the Lokalise server project id).
 
@@ -34,10 +38,43 @@ jobs:
       - name: Install Lokalise CLI
         # pin the installer and CLI to a tagged release (don't run a script off a moving branch)
         run: curl -sfL https://raw.githubusercontent.com/lokalise/lokalise-cli-2-go/v3.1.4/install.sh | sh -s -- -b ./bin v3.1.4
+      - name: Check which keys the upload removes
+        id: removed
+        # with pipefail, a failed Lokalise request stops the job instead of undercounting
+        shell: bash
+        env:
+          VAR_LOKALISE_API_TOKEN: ${{ secrets.LOKALISE_RW_API_TOKEN }}
+          VAR_LOKALISE_PROJECT_ID: ${{ secrets.LOKALISE_SERVER_PROJECT_ID }}
+          MAX_REMOVED_PERCENT: 10
+        run: |
+          lokalise_keys="${RUNNER_TEMP}/lokalise_keys.txt"
+          : > "${lokalise_keys}"
+          page=1
+          while :; do
+            curl --fail --silent --show-error \
+              --dump-header "${RUNNER_TEMP}/headers.txt" \
+              --header "X-Api-Token: ${VAR_LOKALISE_API_TOKEN}" \
+              "https://api.lokalise.com/api2/projects/${VAR_LOKALISE_PROJECT_ID}/keys?limit=5000&page=${page}" \
+              | jq -r '.keys[].key_name.other' >> "${lokalise_keys}"
+            pages=$(grep -i '^x-pagination-page-count:' "${RUNNER_TEMP}/headers.txt" | tr -dc '0-9')
+            [ "${page}" -ge "${pages:-1}" ] && break
+            page=$((page + 1))
+          done
+          total=$(sort -u "${lokalise_keys}" | wc -l)
+          removed=$(comm -23 <(sort -u "${lokalise_keys}") \
+            <(jq -r 'keys[]' music_assistant/translations/en.json | sort -u) | wc -l)
+          if [ "${total}" -gt 0 ] && [ $((removed * 100)) -le $((total * MAX_REMOVED_PERCENT)) ]; then
+            echo "cleanup=true" >> "${GITHUB_OUTPUT}"
+            echo "Removing ${removed} of ${total} keys from Lokalise"
+          else
+            echo "cleanup=false" >> "${GITHUB_OUTPUT}"
+            echo "::warning::${removed} of ${total} Lokalise keys are not in en.json, which is more than ${MAX_REMOVED_PERCENT}%; keeping them all"
+          fi
       - name: Upload source strings
         env:
           VAR_LOKALISE_API_TOKEN: ${{ secrets.LOKALISE_RW_API_TOKEN }}
           VAR_LOKALISE_PROJECT_ID: ${{ secrets.LOKALISE_SERVER_PROJECT_ID }}
+          CLEANUP_MODE: ${{ steps.removed.outputs.cleanup }}
         run: |
           ./bin/lokalise2 \
             --token "${VAR_LOKALISE_API_TOKEN}" \
@@ -46,9 +83,8 @@ jobs:
             --file music_assistant/translations/en.json \
             --lang-iso en \
             --replace-modified \
+            --cleanup-mode="${CLEANUP_MODE}" \
             --distinguish-by-file=false \
             --convert-placeholders=false \
             --poll \
             --poll-timeout 120s
-          # NOTE: add --cleanup-mode to prune keys removed from the source (destructive:
-          # also deletes their translations). Left off by default as a safety measure.
