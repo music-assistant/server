@@ -305,6 +305,9 @@ async def test_cli_command_that_fails_is_logged() -> None:
     provider.logger.warning.assert_called_once()
 
 
+DEVICE_ADDRESS = "192.0.2.10"
+
+
 def _cli_of_a_real_client(
     *, device_owns_volume: bool
 ) -> tuple[SlimProtoCLI, SlimClient, list[bytes]]:
@@ -319,6 +322,7 @@ def _cli_of_a_real_client(
     writer = MagicMock(drain=AsyncMock())
     writer.is_closing.return_value = False
     writer.write.side_effect = lambda packet: sent.append(packet[2:6])
+    writer.get_extra_info.return_value = (DEVICE_ADDRESS, 50000)
     client = SlimClient(asyncio.StreamReader(), writer, MagicMock())
     provider = _cli_provider()
     protocol = SqueezelitePlayer(provider, "p1", client)
@@ -341,8 +345,8 @@ async def test_cli_level_told_by_a_device_with_its_own_volume_is_not_sent_back()
     """A device with the volume on its own protocol tells its level: no volume command answers it."""
     cli, client, sent = _cli_of_a_real_client(device_owns_volume=True)
     try:
-        await cli._handle_command(("p1", ["mixer", "volume", "30"]))
-        answer = await cli._handle_command(("p1", ["mixer", "volume", "?"]))
+        await cli._handle_command(("p1", ["mixer", "volume", "30"]), DEVICE_ADDRESS)
+        answer = await cli._handle_command(("p1", ["mixer", "volume", "?"]), DEVICE_ADDRESS)
     finally:
         client._reader_task.cancel()
 
@@ -351,11 +355,23 @@ async def test_cli_level_told_by_a_device_with_its_own_volume_is_not_sent_back()
     assert answer == {"_volume": "30"}
 
 
-async def test_cli_level_for_a_client_with_the_volume_is_set_on_it() -> None:
-    """A level for a client that has the volume itself is sent to it."""
-    cli, client, sent = _cli_of_a_real_client(device_owns_volume=False)
+@pytest.mark.parametrize(
+    ("device_owns_volume", "sender_address"),
+    [
+        # a controller sets the level of a device that has the volume on its own protocol
+        (True, "192.0.2.99"),
+        (True, None),
+        # the client has the volume itself
+        (False, DEVICE_ADDRESS),
+    ],
+)
+async def test_cli_level_to_set_is_sent_to_the_client(
+    device_owns_volume: bool, sender_address: str | None
+) -> None:
+    """A level that is not one the device tells about itself is set on the client."""
+    cli, client, sent = _cli_of_a_real_client(device_owns_volume=device_owns_volume)
     try:
-        await cli._handle_command(("p1", ["mixer", "volume", "30"]))
+        await cli._handle_command(("p1", ["mixer", "volume", "30"]), sender_address)
     finally:
         client._reader_task.cancel()
 

@@ -373,14 +373,17 @@ class SqueezelitePlayer(PlayerProtocol):
         self._attr_elapsed_time = 0
         self._attr_elapsed_time_last_updated = time.time()
 
-    def take_reported_volume(self, volume_level: int) -> bool:
+    def take_reported_volume(self, volume_level: int, sender_address: str | None) -> bool:
         """
         Take over a level the device tells it is at, without sending it a volume command.
 
-        :param volume_level: The level the device tells (0..100).
-        :return: False when the level is one to set on this client instead: the volume is
-            that of the client, or the client is muted.
+        :param volume_level: The level that was sent (0..100).
+        :param sender_address: The IP address the level was sent from.
+        :return: False when the level is one to set on this client instead: it was not sent
+            by the device itself, the volume is that of the client, or the client is muted.
         """
+        if sender_address != self.client.device_address:
+            return False
         if not self._device_owns_volume or self.client.muted:
             return False
         if volume_level != self.client.volume_level:

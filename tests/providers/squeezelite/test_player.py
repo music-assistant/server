@@ -547,6 +547,7 @@ def _protocol_of_a_device(volume_control: str = PLAYER_CONTROL_NATIVE) -> Squeez
     client = cast("MagicMock", protocol.client)
     client.muted = False
     client.volume_level = 20
+    client.device_address = "192.0.2.10"
     protocol._player = MagicMock(own_protocol=MagicMock())
     protocol._player.volume_control_for_output.return_value = volume_control
     return protocol
@@ -557,7 +558,7 @@ def test_a_level_told_by_a_device_with_its_own_volume_is_taken_over() -> None:
     protocol = _protocol_of_a_device()
     client = cast("MagicMock", protocol.client)
 
-    assert protocol.take_reported_volume(30) is True
+    assert protocol.take_reported_volume(30, "192.0.2.10") is True
 
     assert client.volume_control.volume == 30
     client.signal_update.assert_called_once_with()
@@ -568,16 +569,24 @@ def test_a_level_the_client_already_has_is_not_reported_again() -> None:
     """A device also tells a level it was given, which changes nothing."""
     protocol = _protocol_of_a_device()
 
-    assert protocol.take_reported_volume(20) is True
+    assert protocol.take_reported_volume(20, "192.0.2.10") is True
 
     cast("MagicMock", protocol.client).signal_update.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    "case", ["volume control of the client", "client is the own protocol", "muted", "not attached"]
+    "case",
+    [
+        "volume control of the client",
+        "client is the own protocol",
+        "muted",
+        "not attached",
+        "sent by a controller",
+        "sender unknown",
+    ],
 )
 def test_a_level_to_set_on_the_client_is_not_taken_over(case: str) -> None:
-    """Without the volume on the device's own protocol, a level is one to set on the client."""
+    """A level is one to set on the client, unless the device tells its own volume itself."""
     protocol = _protocol_of_a_device(
         "aa:bb:cc:dd:ee:ff" if case == "volume control of the client" else PLAYER_CONTROL_NATIVE
     )
@@ -589,8 +598,11 @@ def test_a_level_to_set_on_the_client_is_not_taken_over(case: str) -> None:
         client.muted = True
     elif case == "not attached":
         protocol._player = None
+    sender_address = {"sent by a controller": "192.0.2.99", "sender unknown": None}.get(
+        case, "192.0.2.10"
+    )
 
-    assert protocol.take_reported_volume(30) is False
+    assert protocol.take_reported_volume(30, sender_address) is False
 
     client.signal_update.assert_not_called()
 
