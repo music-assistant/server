@@ -445,14 +445,14 @@ AIRPLAY_VOLUME_ECHO_GRACE_S: Final[float] = 2.0
 # Providers of the native protocol of devices that can set a level of their own when an
 # AirPlay session starts without one (a WiiM Mini jumps to 60%, a Bose SoundTouch to
 # 100%). While that native protocol owns the volume, a session to such a device starts
-# at its native level. The value is how far below the whole percent that level sits on
-# the device's AirPlay scale, in volume points: a WiiM puts everything from n - 1 up to
-# n percent on its level n and a whole percent itself on the next level up. Only devices
-# whose AirPlay scale has the steps of their native scale are listed: one with another
-# scale needs its level converted first. Any other device gets no start volume and keeps
-# the level it has. Only a protocol with the native role counts: a device such a
-# provider only controls (a generic LinkPlay device of the wiim provider) is not known
-# to set a level of its own.
+# at its native level. The value is how far below the whole percent that level is sent,
+# in volume points: on a WiiM a whole percent is the border between two of its levels,
+# of which it takes the higher one for most levels, and a quarter point lower is inside
+# the level itself. Only devices whose AirPlay scale has the steps of their native scale
+# are listed: one with another scale needs its level converted first. Any other device
+# gets no start volume and keeps the level it has. Only a protocol with the native role
+# counts: a device such a provider only controls (a generic LinkPlay device of the wiim
+# provider) is not known to set a level of its own.
 AIRPLAY_NATIVE_START_VOLUME_PROVIDERS: Final[dict[str, float]] = {
     "wiim": 0.25,
     "bose_soundtouch": 0.0,

@@ -1332,7 +1332,7 @@ def test_owns_volume_is_what_its_player_says_of_this_output(
 @pytest.mark.parametrize(
     ("domain", "level", "airplay_volume"),
     [
-        # a WiiM takes a whole percent as its next level up, so its level goes out below it
+        # a whole percent can land a WiiM on its next level up, so its level goes out below it
         ("wiim", 7, -27.975),
         ("wiim", 1, -29.775),
         ("bose_soundtouch", 7, -27.9),

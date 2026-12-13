@@ -549,7 +549,7 @@ An AirPlay volume command sets the receiver's own volume, and that level stays b
 
 A volume is still sent when the AirPlay output itself is the resolved volume control, and when a mute has to travel with the stream.
 
-A WiiM or Bose SoundTouch can set a level of its own when a session starts without one. While its native protocol owns the volume, its session therefore starts with the native level it had before connecting, sent once more after 2 seconds. The level goes out as it sits on the device's AirPlay scale (`AIRPLAY_NATIVE_START_VOLUME_PROVIDERS`): a WiiM puts a whole percent on its next level up, so its level is sent just below it.
+A WiiM or Bose SoundTouch can set a level of its own when a session starts without one. While its native protocol owns the volume, its session therefore starts with the native level it had before connecting, sent once more after 2 seconds. The level goes out as it sits on the device's AirPlay scale (`AIRPLAY_NATIVE_START_VOLUME_PROVIDERS`): on a WiiM a whole percent is the border between two of its levels, of which it mostly takes the higher one, so its level is sent just below that.
 
 ### Volume Feedback
 
