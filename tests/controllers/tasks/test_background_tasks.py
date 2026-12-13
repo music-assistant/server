@@ -1111,6 +1111,7 @@ async def test_schedule_update_metadata_uses_managed_background_task(
         provider="library",
         uri="artist://library/123",
         metadata=SimpleNamespace(last_refresh=0),
+        provider_mappings=[SimpleNamespace(in_library=True)],
     )
 
     async def fake_update_metadata(item: object, force_refresh: bool = False) -> object:

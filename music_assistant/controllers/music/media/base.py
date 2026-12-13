@@ -858,8 +858,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         :param item_id: The provider item id to fetch.
         :param provider_instance_id_or_domain: The provider instance id or
             domain to fetch the item from.
-        :param allow_update_metadata: Schedule a metadata refresh on access of an item in the
-            library. Set to False when fetching items in bulk (e.g. provider sync).
+        :param allow_update_metadata: Schedule a metadata refresh on access.
+            Set to False when fetching items in bulk (e.g. provider sync).
         :raises InvalidProviderID: The item id is no valid external item id.
         :raises MediaNotFoundError: The item is not in the library or on a music provider.
         :raises ResourceTemporarilyUnavailable: An external item was not found while a
@@ -876,7 +876,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             # schedule a refresh of the metadata on access of the item
             # e.g. the item is being played or opened in the UI
             if allow_update_metadata:
-                self._schedule_metadata_refresh_if_in_library(library_item)
+                assert library_item.uri is not None
+                self.mass.metadata.schedule_update_metadata(library_item)
             return library_item
         if provider_instance_id_or_domain == "library":
             # a library item is either served above, or on no source the user may see
@@ -2649,7 +2650,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         Return the item an external item id names, from the library or a music provider.
 
         :param item_id: Item id as external_item_id() builds it.
-        :param allow_update_metadata: Schedule a metadata refresh of an item in the library.
+        :param allow_update_metadata: Schedule a metadata refresh of a library item.
         :raises InvalidProviderID: The item id is no valid external item id.
         :raises MediaNotFoundError: The item is not in the library or on a music provider.
         :raises MusicAssistantError: One of TEMPORARY_LOOKUP_ERRORS, when the item was not
@@ -2664,8 +2665,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 translation_key=self.not_available_translation_key,
                 translation_owner=self.translation_owner,
             )
-        if allow_update_metadata:
-            self._schedule_metadata_refresh_if_in_library(item)
+        if allow_update_metadata and item.provider == "library":
+            self.mass.metadata.schedule_update_metadata(item)
         return item
 
     async def _resolve_external_id(
@@ -3967,16 +3968,6 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             for mapping in item.provider_mappings
             if mapping.provider_instance not in hidden
         )
-
-    @final
-    def _schedule_metadata_refresh_if_in_library(self, item: ItemCls) -> None:
-        """Schedule a metadata refresh of a database row that is in the library of any user."""
-        # a row outside the library, such as an album stored for a lookup or kept for a
-        # library track, is not worth the lookups a refresh makes
-        if item.provider == "library" and any(
-            mapping.in_library for mapping in item.provider_mappings
-        ):
-            self.mass.metadata.schedule_update_metadata(item)
 
     @final
     async def _without_hidden_library_items(self, item: ItemCls) -> ItemCls:

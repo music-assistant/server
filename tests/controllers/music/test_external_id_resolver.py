@@ -34,6 +34,7 @@ from music_assistant_models.media_items import Album, Track
 
 from music_assistant.constants import EXTERNAL_ID_PROVIDER
 from music_assistant.controllers.cache import use_cache
+from music_assistant.controllers.metadata import MetaDataController
 from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.music.constants import CACHE_CATEGORY_EXTERNAL_IDS
 from music_assistant.controllers.provider_proxy.aggregate import AggregateEvidence
@@ -811,8 +812,6 @@ async def test_opening_an_external_library_item_refreshes_its_metadata(
     """A library item opened by an external id gets its metadata refreshed like any other."""
     track = create_track("spotify_1", "t1")
     track.external_ids.add((ExternalID.MB_RECORDING, RECORDING_ID))
-    for mapping in track.provider_mappings:
-        mapping.in_library = True
     await music.tracks.add_item_to_library(track)
     _load(music)
     schedule = cast("MagicMock", music.mass.metadata.schedule_update_metadata)
@@ -823,28 +822,35 @@ async def test_opening_an_external_library_item_refreshes_its_metadata(
     found = await music.tracks.get(RECORDING_ITEM_ID, EXTERNAL_ID_PROVIDER)
     schedule.assert_called_once_with(found)
 
-    schedule.reset_mock()
-    found = await music.tracks.get(found.item_id, "library")
-    schedule.assert_called_once_with(found)
 
-
-async def test_opening_an_album_outside_the_library_does_not_refresh_its_metadata(
+async def test_only_an_album_in_the_library_gets_its_metadata_refreshed(
     music: MusicController,
 ) -> None:
-    """An album stored outside the library is opened without a metadata refresh, both ways."""
+    """An album stored outside the library is opened without a refresh, both ways, until added."""
     _load(music, _album_provider("spotify_1"))
-    schedule = cast("MagicMock", music.mass.metadata.schedule_update_metadata)
+    metadata = MetaDataController.__new__(MetaDataController)
+    metadata.mass = MagicMock()
+    refresh = metadata.mass.tasks.run_background_task
+    cast(
+        "MagicMock", music.mass.metadata
+    ).schedule_update_metadata = metadata.schedule_update_metadata
     resolve = AsyncMock(return_value=create_album("spotify_1", SPOTIFY_ALBUM_ID))
     item_id = external_item_id(ExternalID.MB_RELEASEGROUP, RELEASE_GROUP_ID)
 
     with patch.object(music.albums, "resolve_musicbrainz_release_group", resolve):
         found = await music.albums.get(item_id, EXTERNAL_ID_PROVIDER, allow_update_metadata=True)
-        again = await music.albums.get(item_id, EXTERNAL_ID_PROVIDER, allow_update_metadata=True)
-    opened = await music.albums.get(found.item_id, "library", allow_update_metadata=True)
+    await music.albums.get(found.item_id, "library", allow_update_metadata=True)
 
     assert found.provider == "library"
-    assert again.item_id == opened.item_id == found.item_id
-    schedule.assert_not_called()
+    refresh.assert_not_called()
+
+    await music.albums.update_provider_mapping(
+        found.item_id, "spotify_1", SPOTIFY_ALBUM_ID, in_library=True
+    )
+    await music.albums.get(item_id, EXTERNAL_ID_PROVIDER, allow_update_metadata=True)
+    await music.albums.get(found.item_id, "library", allow_update_metadata=True)
+
+    assert refresh.call_count == 2
 
 
 @pytest.mark.parametrize("item_id", ["isrc", f"spotify:{SPOTIFY_TRACK_ID}", "isrc:not-an-isrc"])

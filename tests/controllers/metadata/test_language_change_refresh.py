@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
 import pytest
-from music_assistant_models.media_items import Album, MediaItemMetadata
+from music_assistant_models.media_items import Album, MediaItemMetadata, ProviderMapping
 
 from music_assistant.constants import CONF_LANGUAGE
 from music_assistant.controllers.metadata import MetaDataController
@@ -96,7 +96,10 @@ async def test_open_item_with_outdated_description_is_scheduled() -> None:
     """Opening an item refreshed recently, but before the language change, schedules a refresh."""
     ctrl = _controller(changed=int(time()) - 10)
     run_task = ctrl.mass.tasks.run_background_task = MagicMock()  # type: ignore[method-assign]
-    album = Album(item_id="1", provider="library", name="Album", provider_mappings=set())
+    in_library = ProviderMapping(
+        item_id="a1", provider_domain="spotify", provider_instance="spotify_1", in_library=True
+    )
+    album = Album(item_id="1", provider="library", name="Album", provider_mappings={in_library})
     album.metadata = _metadata(last_refresh=int(time()) - 20)
 
     ctrl.schedule_update_metadata(album)

@@ -395,11 +395,15 @@ class MetaDataController(
         """
         Schedule metadata update for given MediaItem.
 
-        An artist whose metadata is up to date is linked to the music providers loaded since
-        it was last looked up on MusicBrainz instead.
+        Only an item in the library is updated. An artist whose metadata is up to date is
+        linked to the music providers loaded since it was last looked up on MusicBrainz instead.
         """
         if item.provider != "library":
             # this shouldn't happen but just in case.
+            return
+        if not any(mapping.in_library for mapping in item.provider_mappings):
+            # a row outside the library, such as an album stored for a lookup or kept for a
+            # library track, is not worth the lookups an update makes
             return
         last_refresh = item.metadata.last_refresh or 0
         needs_update = (time() - last_refresh) > REFRESH_INTERVAL or (
