@@ -472,6 +472,7 @@ class QQMusicProvider(MusicProvider):
             if not response.users:
                 break
             for artist in response.users:
+                await asyncio.sleep(0)
                 artist_obj = artist.model_dump()
                 try:
                     yield self._parse_artist(artist_obj)
@@ -502,6 +503,7 @@ class QQMusicProvider(MusicProvider):
             if not response.songs:
                 break
             for song in response.songs:
+                await asyncio.sleep(0)
                 try:
                     yield self._parse_track(song.model_dump())
                     yielded += 1
@@ -525,6 +527,7 @@ class QQMusicProvider(MusicProvider):
             if not response.albums:
                 break
             for album in response.albums:
+                await asyncio.sleep(0)
                 album_obj = album.model_dump()
                 try:
                     yield self._parse_album(album_obj)
@@ -542,6 +545,7 @@ class QQMusicProvider(MusicProvider):
         euin = await self._ensure_user_euin()
         created = await self._run_with_session(self._qq_user.get_created_songlist(self._musicid))
         for playlist in created.playlists:
+            await asyncio.sleep(0)
             playlist_obj = playlist.model_dump()
             try:
                 yield self._parse_playlist(playlist_obj, is_editable=True)
@@ -560,6 +564,7 @@ class QQMusicProvider(MusicProvider):
             if not response.playlists:
                 break
             for playlist in response.playlists:
+                await asyncio.sleep(0)
                 playlist_obj = playlist.model_dump()
                 try:
                     yield self._parse_playlist(playlist_obj)
@@ -613,6 +618,7 @@ class QQMusicProvider(MusicProvider):
         )
         results: list[Track] = []
         for index, song in enumerate(response.songs, start=1 + page * 200):
+            await asyncio.sleep(0)
             try:
                 track = self._parse_track(song.model_dump())
                 track.position = index
