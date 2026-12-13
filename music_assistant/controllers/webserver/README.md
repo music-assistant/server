@@ -639,6 +639,23 @@ builtin admin role holds it, and a custom role can not be granted it.
 Scopes are granted to users through their role, see `ROLE_SCOPES` in
 [helpers/auth_middleware.py](helpers/auth_middleware.py) for the builtin role definitions.
 
+**Starting work that outlives a command:**
+The calling user is held in ContextVars, and every task, timer and server connection handler
+keeps the context it is created in. A listener, reconnect or server started inside a user's
+command would act as that user for as long as it runs: the commands it later sends for a device
+would be logged as that user, checked against their player access, and playback it starts would
+be theirs. Start such work inside `system_auth_context()`, so it runs as the server:
+```python
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
+
+with system_auth_context():
+    self._listen_task = self.mass.create_task(self._listen())
+```
+
+Event subscribers, provider (re)loads, discovery callbacks, and the `on_attach` and
+`on_config_updated` hooks the players controller calls when it attaches a protocol or applies its
+saved settings already run as the server.
+
 ### Database Migrations
 
 When modifying the auth database schema:

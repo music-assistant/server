@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from music_assistant_models.auth import User, UserRole
 from zeroconf import (  # type: ignore[attr-defined]  # these DNS classes are missing in __all__
     DNSAddress,
     DNSCache,
@@ -36,7 +37,15 @@ from zeroconf.const import (
 )
 
 from music_assistant.constants import CONF_SERVER_ID, VERBOSE_LOG_LEVEL
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    user_auth_context,
+)
 from music_assistant.mass import MusicAssistant
+from music_assistant.models.player_provider import PlayerProvider
+
+# a user whose action starts a discovery, which the providers must not act as
+USER = User(user_id="user-a", username="a", role=UserRole.USER)
 
 
 class StubUpnpProvider:
@@ -171,6 +180,55 @@ async def test_run_provider_discovery_dispatches_upnp_callbacks(mass: MusicAssis
     provider.on_upnp_service_discovered.assert_awaited_once()
     mass._providers.pop(provider.instance_id, None)
     mass.discovery.on_provider_unload(provider.instance_id)
+
+
+async def test_an_ssdp_result_reaches_its_provider_as_the_server(mass: MusicAssistant) -> None:
+    """An SSDP result reaches its provider as the server, also in a search a user started."""
+    provider = StubUpnpProvider()
+    provider_users: list[User | None] = []
+    provider.on_upnp_service_discovered.side_effect = lambda *_args: provider_users.append(
+        get_current_user()
+    )
+    mass._providers[provider.instance_id] = provider  # type: ignore[assignment]
+
+    async def fake_async_search(callback: Any, search_target: str, target: Any = None) -> None:
+        del target
+        await callback({"st": search_target, "usn": "uuid:roku-123::roku:ecp"})
+
+    with (
+        patch(
+            "music_assistant.controllers.discovery.controller.async_upnp_search",
+            new=AsyncMock(side_effect=fake_async_search),
+        ),
+        user_auth_context(USER),
+    ):
+        await mass.discovery.run_provider_discovery(provider)  # type: ignore[arg-type]
+    mass._providers.pop(provider.instance_id, None)
+    mass.discovery.on_provider_unload(provider.instance_id)
+
+    assert provider_users == [None]
+
+
+async def test_a_player_provider_looks_for_its_devices_as_the_server(
+    mass: MusicAssistant,
+) -> None:
+    """A player provider looks for its devices as the server, also when a user asked for it."""
+    provider = MagicMock(spec=PlayerProvider, instance_id="stub_players")
+    provider_users: list[User | None] = []
+    provider.discover_players = AsyncMock(
+        side_effect=lambda: provider_users.append(get_current_user())
+    )
+
+    with (
+        patch.object(mass, "get_provider", return_value=provider),
+        patch.object(mass.discovery, "run_provider_discovery", new=AsyncMock()),
+        user_auth_context(USER),
+    ):
+        await mass.run_provider_discovery(provider.instance_id)
+        # the call that asked for the discovery goes on as its own user
+        assert get_current_user() is USER
+
+    assert provider_users == [None]
 
 
 async def test_discovery_controller_owns_async_zeroconf(mass_minimal: MusicAssistant) -> None:
@@ -694,6 +752,43 @@ async def test_replay_trusts_a_service_heard_recently(mass: MusicAssistant) -> N
 
     assert zeroconf.sent == []
     provider.on_mdns_service_state_change.assert_awaited_once()
+
+
+async def test_a_replayed_service_reaches_its_provider_as_the_server(mass: MusicAssistant) -> None:
+    """A replayed mDNS service reaches its provider as the server, also when a user asked."""
+    zeroconf = StubZeroconf(live_names=set())
+    zeroconf.cache.async_add_records(_airplay_records(age=5))
+    mass.discovery._aiozc = MagicMock(zeroconf=zeroconf)
+    provider = _mdns_provider()
+    provider_users: list[User | None] = []
+    provider.on_mdns_service_state_change.side_effect = lambda *_args: provider_users.append(
+        get_current_user()
+    )
+
+    with user_auth_context(USER):
+        await mass.discovery._replay_mdns_discovery(provider)
+
+    assert provider_users == [None]
+
+
+async def test_an_mdns_change_reaches_its_provider_as_the_server(mass: MusicAssistant) -> None:
+    """An mDNS change reaches its provider as the server, whatever context the browser has."""
+    provider = _mdns_provider()
+    provider_users: list[User | None] = []
+    provider.on_mdns_service_state_change.side_effect = lambda *_args: provider_users.append(
+        get_current_user()
+    )
+    mass._providers[provider.instance_id] = provider
+
+    # the browser calls back in the context it was created in, such as a user's call
+    with user_auth_context(USER):
+        mass.discovery._on_mdns_service_state_change(
+            MagicMock(), AIRPLAY_TYPE, AIRPLAY_NAME, ServiceStateChange.Removed
+        )
+    await asyncio.sleep(0)
+    mass._providers.pop(provider.instance_id, None)
+
+    assert provider_users == [None]
 
 
 @pytest.mark.usefixtures("fast_mdns_confirm")

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
+from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import EventType
 from music_assistant_models.player_queue import PlayerQueue
 
@@ -15,6 +16,10 @@ from music_assistant.controllers.player_queues.constants import (
 )
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.storage import StorageController
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    user_auth_context,
+)
 from music_assistant.mass import MusicAssistant
 from music_assistant.testing import full_mass_context
 
@@ -126,6 +131,34 @@ async def test_events(mass: MusicAssistant) -> None:
         mass.signal_event(EventType.UNKNOWN)
         await asyncio.sleep(0)
         assert flag is False
+
+
+async def test_subscribers_do_not_act_as_the_user_who_signalled_the_event(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """A subscriber runs as the server, also for an event that a user's action signalled."""
+    subscriber_users: list[User | None] = []
+
+    def _on_event(_event: MassEvent) -> None:
+        subscriber_users.append(get_current_user())
+
+    async def _on_event_async(_event: MassEvent) -> None:
+        subscriber_users.append(get_current_user())
+
+    remove_callbacks = [
+        mass_minimal.subscribe(_on_event, EventType.UNKNOWN),
+        mass_minimal.subscribe(_on_event_async, EventType.UNKNOWN),
+    ]
+    user = User(user_id="user-a", username="a", role=UserRole.USER)
+    with user_auth_context(user):
+        mass_minimal.signal_event(EventType.UNKNOWN)
+        # the call that signalled the event goes on as its own user
+        assert get_current_user() is user
+    await asyncio.sleep(0)
+    for remove_callback in remove_callbacks:
+        remove_callback()
+
+    assert subscriber_users == [None, None]
 
 
 async def test_create_task_failure_logged(
