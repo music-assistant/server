@@ -230,9 +230,10 @@ class AirPlayStream:
         # Whether the stream awaits its first state report since connecting or the last
         # START. A receiver can echo a play command for that start before it arrives.
         self.start_pending: bool = False
-        # The native level the session starts at, read when connecting (None when the
-        # device keeps its own level, see AirPlayPlayer.native_start_volume).
-        self._native_start_volume: int | None = None
+        # The native level the session starts at as an AirPlay volume (dB), read when
+        # connecting (None when the device keeps its own level, see
+        # AirPlayPlayer.native_start_volume).
+        self._native_start_volume: float | None = None
         # Receiver storm guard state: last-honored monotonic time per remote
         # command, with its arguments (the position of a seek, the state a
         # shuffle or repeat asks for), plus a counter of suppressed repeats.
@@ -491,13 +492,13 @@ class AirPlayStream:
             # the level when it fires, so it never replays a value that changed since.
             await self._send_current_volume()
             self.mass.call_later(2, self._send_current_volume)
-        elif self.player.renders_audio and (level := self._native_start_volume) is not None:
+        elif self.player.renders_audio and (volume := self._native_start_volume) is not None:
             # A device that sets a level of its own when a session starts without one is
             # handed the native level it had before connecting. The repeat also corrects a
             # level the device only sets after this first command, but never undoes a
             # volume command given through Music Assistant meanwhile.
-            await self.send_cli_command(f"VOLUME={level}")
-            self.mass.call_later(2, self._resend_native_start_volume, level, time.monotonic())
+            await self.send_cli_command(f"VOLUME_DB={volume:.6f}")
+            self.mass.call_later(2, self._resend_native_start_volume, volume, time.monotonic())
         # settle the position and any artwork that missed the bundle budget
         # on top of the identity push above
         self.player.on_player_media_updated()
@@ -2193,18 +2194,18 @@ class AirPlayStream:
         volume = 0 if self.player.volume_muted else self.player.volume_level
         await self.send_cli_command(f"VOLUME={volume}")
 
-    async def _resend_native_start_volume(self, level: int, sent_at: float) -> None:
+    async def _resend_native_start_volume(self, volume: float, sent_at: float) -> None:
         """
         Send the native start volume again, unless it no longer applies or was overruled.
 
         It is overruled by a volume command given through Music Assistant since it was sent.
 
-        :param level: The native level the session started at.
-        :param sent_at: When that level was first sent, as a time.monotonic() timestamp.
+        :param volume: The AirPlay volume (dB) the session started at.
+        :param sent_at: When that volume was first sent, as a time.monotonic() timestamp.
         """
         if self.player.native_start_volume is None or self.player.volume_commanded_since(sent_at):
             return
-        await self.send_cli_command(f"VOLUME={level}")
+        await self.send_cli_command(f"VOLUME_DB={volume:.6f}")
 
     async def _cleanup_failed_start(self) -> None:
         """Release all resources owned by a cliairplay process that failed to start."""

@@ -67,7 +67,9 @@ from .constants import (
     AIRPLAY_NATIVE_START_VOLUME_PROVIDERS,
     AIRPLAY_PCM_FORMAT,
     AIRPLAY_REJOIN_ATTEMPT_DELAYS,
+    AIRPLAY_VOLUME_DB_PER_POINT,
     AIRPLAY_VOLUME_ECHO_GRACE_S,
+    AIRPLAY_VOLUME_MUTE,
     BASE_PLAYER_FEATURES,
     CONF_AIRPLAY_CREDENTIALS,
     CONF_BUFFER_DEPTH,
@@ -1335,9 +1337,9 @@ class AirPlayPlayer(PlayerProtocol):
         return player.output_owns_volume(self.protocol_id)
 
     @property
-    def native_start_volume(self) -> int | None:
+    def native_start_volume(self) -> float | None:
         """
-        Return the level a session starts at while the native protocol owns the volume.
+        Return the AirPlay volume (dB) of the native level a session starts at.
 
         None when the native protocol does not own the volume of this output, the player
         is muted, or its device keeps its own level when a session starts without one.
@@ -1347,13 +1349,14 @@ class AirPlayPlayer(PlayerProtocol):
         if player.volume_control_for_output(self.protocol_id) != PLAYER_CONTROL_NATIVE:
             return None
         native = player.get_control_protocol(PLAYER_CONTROL_NATIVE)
-        if (
-            native is None
-            or native.role != ProtocolRole.NATIVE
-            or native.provider.domain not in AIRPLAY_NATIVE_START_VOLUME_PROVIDERS
-        ):
+        if native is None or native.role != ProtocolRole.NATIVE:
             return None
-        return native.volume_level
+        points_below = AIRPLAY_NATIVE_START_VOLUME_PROVIDERS.get(native.provider.domain)
+        if points_below is None or (level := native.volume_level) is None:
+            return None
+        if level <= 0:
+            return AIRPLAY_VOLUME_MUTE
+        return (level - points_below - 100) * AIRPLAY_VOLUME_DB_PER_POINT
 
     def volume_commanded_since(self, since: float) -> bool:
         """
