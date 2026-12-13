@@ -145,6 +145,8 @@ class AlbumsController(MediaControllerBase[Album]):
     item_cls = Album
     summary_item_cls = AlbumSummary
     not_available_translation_key = "album_not_available_on_music_services"
+    # an album found by a MusicBrainz id is kept under it, for later lookups and discographies
+    stored_external_id_types = frozenset({ExternalID.MB_RELEASEGROUP, ExternalID.MB_ALBUM})
 
     def __init__(self, mass: MusicAssistant) -> None:
         """Initialize class."""
@@ -1753,6 +1755,8 @@ class AlbumsController(MediaControllerBase[Album]):
         """
         Return the album a MusicBrainz release is on one of the user's music providers, if any.
 
+        The album carries the release's group id, unless it has one of its own.
+
         :param release_id: MusicBrainz release id.
         :raises ProviderUnavailableError: The MusicBrainz provider is not loaded.
         :raises MusicAssistantError: One of TEMPORARY_LOOKUP_ERRORS, when the album was not
@@ -1770,7 +1774,15 @@ class AlbumsController(MediaControllerBase[Album]):
         except InvalidDataError as err:
             self.logger.debug("Release %s could not be looked up: %s", release_id, err)
             return None
-        return await self._album_of_release(release, allow_update_metadata=False)
+        album = await self._album_of_release(release, allow_update_metadata=False)
+        if (
+            album
+            and release.release_group
+            and not album.get_external_id(ExternalID.MB_RELEASEGROUP)
+        ):
+            # the artist discography finds a stored album by its release group
+            album.add_external_id(ExternalID.MB_RELEASEGROUP, release.release_group.id)
+        return album
 
     async def _album_of_release(
         self, release: MusicBrainzRelease, allow_update_metadata: bool
@@ -1847,9 +1859,11 @@ class AlbumsController(MediaControllerBase[Album]):
         could_not_answer: MusicAssistantError | None = None
         for candidate in candidates:
             try:
-                if library_album := await self.get_library_item_by_prov_id(
+                library_album = await self.get_library_item_by_prov_id(
                     candidate.item_id, candidate.provider_instance
-                ):
+                )
+                # a copy its provider no longer had is asked for again
+                if library_album and _copy_available(library_album, candidate):
                     return await self.get(
                         library_album.item_id,
                         "library",
@@ -2085,6 +2099,15 @@ class AlbumsController(MediaControllerBase[Album]):
         item.album_type = AlbumType(db_row["album_type"])
         item.artists = self._parse_summary_artist_mappings(db_row)
         return item
+
+
+def _copy_available(album: Album, copy: ProviderMapping) -> bool:
+    """Return whether a library album's copy on a provider is not marked unavailable."""
+    return any(
+        mapping.available
+        for mapping in album.provider_mappings
+        if (mapping.provider_instance, mapping.item_id) == (copy.provider_instance, copy.item_id)
+    )
 
 
 def _canonical_album_barcodes(album: Album) -> set[str]:
