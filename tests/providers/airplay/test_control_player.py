@@ -366,6 +366,45 @@ async def test_power_follows_a_forced_reconnect_while_it_waits() -> None:
     device.power.turn_on.assert_awaited_once()
 
 
+async def test_power_waits_for_the_pass_a_dropped_channel_starts() -> None:
+    """A channel that drops during a pass starts the next one, which a power command waits for."""
+    player = _make_control_player(setup_data={CONF_COMPANION_CREDENTIALS: "companion-creds"})
+    device = MagicMock(spec=AppleTV)
+    device.features.in_state.side_effect = lambda _state, feature: feature == FeatureName.TurnOn
+    device.power.turn_on = AsyncMock(
+        side_effect=lambda: player._handle_power_update("companion", PowerState.On)
+    )
+    first_pass = asyncio.Event()
+    connected = asyncio.Event()
+    passes = 0
+
+    async def _connect() -> bool:
+        nonlocal passes
+        passes += 1
+        if passes == 1:
+            await first_pass.wait()
+            # a channel that came up dropped again before the pass ended
+            player._reconnect_wakeup.set()
+            return True
+        await connected.wait()
+        player._companion_device = device
+        return False
+
+    with patch.object(player, "_connect_control_services", side_effect=_connect):
+        _start_connection(player)
+        power = asyncio.create_task(player.power(True))
+        await asyncio.sleep(0)
+        first_pass.set()
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert not power.done()
+
+        connected.set()
+        await asyncio.wait_for(power, 1)
+
+    device.power.turn_on.assert_awaited_once()
+
+
 async def test_power_fails_right_away_without_a_connection_being_made() -> None:
     """Without a connection pass running, an unavailable power control fails at once."""
     player = _make_control_player(setup_data={CONF_COMPANION_CREDENTIALS: "companion-creds"})

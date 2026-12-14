@@ -572,24 +572,25 @@ class AirPlayControlPlayer(AirPlayPlayer):
 
     async def _connection_loop(self) -> None:
         """Connect control services and retry transient failures."""
-        while not self._unloading:
-            self._reconnect_wakeup.clear()
-            self._connection_idle.clear()
-            try:
+        try:
+            while not self._unloading:
+                self._reconnect_wakeup.clear()
+                self._connection_idle.clear()
                 retry = await self._connect_control_services()
-            finally:
-                # a forced reconnect replaced this loop, and the pass of its successor still runs
-                if self._connection_task is asyncio.current_task():
-                    self._connection_idle.set()
-            if self._reconnect_wakeup.is_set():
-                # a channel dropped during this pass
-                continue
-            if not retry:
-                return
-            delay = self._reconnect_delay
-            self._reconnect_delay = min(delay * 2, _CONTROL_RECONNECT_MAX_DELAY)
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._reconnect_wakeup.wait(), delay)
+                if self._reconnect_wakeup.is_set():
+                    # a channel dropped during this pass
+                    continue
+                if not retry:
+                    return
+                delay = self._reconnect_delay
+                self._reconnect_delay = min(delay * 2, _CONTROL_RECONNECT_MAX_DELAY)
+                self._connection_idle.set()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._reconnect_wakeup.wait(), delay)
+        finally:
+            # a forced reconnect replaced this loop, and the pass of its successor still runs
+            if self._connection_task is asyncio.current_task():
+                self._connection_idle.set()
 
     async def _connect_control_services(self) -> bool:
         """Connect Companion, MRP and a speaker of the home theater set independently."""
