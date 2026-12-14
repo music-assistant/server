@@ -29,8 +29,14 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 from music_assistant_models.unique_list import UniqueList
 
+from music_assistant.constants import ATTR_MIXED_IN
 from music_assistant.controllers.player_queues import PlayerQueuesController
-from music_assistant.controllers.player_queues.helpers import CompareState, origin_for
+from music_assistant.controllers.player_queues.helpers import (
+    CompareState,
+    origin_for,
+    played_as_part_of_album,
+    played_from_album,
+)
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 
@@ -185,7 +191,7 @@ def _take_over_like_a_quiz(ctrl: Any) -> None:
 
 
 def _mix_in_a_used_up_album(ctrl: Any) -> Album:
-    """Let the queue's last item come from an album the mix used up, and return the album."""
+    """Let the queue's last item be a song the mix picked from an album it used up, return it."""
     queue_data = ctrl._queue_data[QUEUE_ID]
     album = Album(
         item_id="top40",
@@ -196,6 +202,7 @@ def _mix_in_a_used_up_album(ctrl: Any) -> Album:
         },
     )
     queue_data.items[2].origin = origin_for(album, queue_data.items[2].media_item)
+    queue_data.items[2].extra_attributes[ATTR_MIXED_IN] = True
     queue_data.retired_source_items = [album]
     ctrl.store_sources(queue_data.queue, queue_data.source_items)
     return album
@@ -279,6 +286,9 @@ async def test_restore_puts_back_a_used_up_source_whose_song_is_still_to_play() 
         "test://playlist/radio",
         album.uri,
     ]
+    # the song still plays on its own, as the mix picked it
+    assert played_from_album(queue_data.items[2]) is not None
+    assert played_as_part_of_album(queue_data.items[2]) is None
 
 
 async def test_restore_keeps_its_position_when_the_stopped_player_reports_late() -> None:

@@ -46,7 +46,11 @@ from music_assistant_models.media_items import (
     media_from_dict,
 )
 
-from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS, EXTERNAL_ID_PROVIDER
+from music_assistant.constants import (
+    ATTR_ANNOUNCEMENT_IN_PROGRESS,
+    ATTR_MIXED_IN,
+    EXTERNAL_ID_PROVIDER,
+)
 from music_assistant.controllers.music.favorites import without_disliked_tracks
 from music_assistant.controllers.music.recency import song_keys
 from music_assistant.controllers.player_queues.autoplay import (
@@ -569,7 +573,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         # a track repeating on its own is its own playback, whatever seeded the queue around it
         if queue_data.queue.repeat_mode == RepeatMode.ONE:
             return False
-        return played_as_part_of_album(queue_data, queue_item) is not None
+        return played_as_part_of_album(queue_item) is not None
 
     def _reset_enqueued_media_items(self, queue_data: PlayerQueueData) -> None:
         """
@@ -759,16 +763,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         played = 0 if queue.current_index is None else queue.current_index + 1
         unplayed = max(len(queue_data.items) - played, 0)
         headroom = max(MANAGED_POOL_MAX - unplayed, 0)
-        queue_items = [
-            build_queue_item(
-                queue_id,
-                cast("PlayableMediaItemType", resolved.item),
-                userid=queue_data.userid,
-                origin=resolved.origin,
-            )
-            for resolved in pool_tracks[:headroom]
-            if can_be_enqueued(resolved.item)
-        ]
+        queue_items = _mixed_in_items(queue_id, pool_tracks[:headroom], queue_data.userid)
         if not queue_items:
             return
         await self.load(
@@ -1582,16 +1577,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                     for resolved in pool_tracks
                     if resolved.item not in held and held_songs.isdisjoint(song_keys(resolved.item))
                 ]
-            queue_items = [
-                build_queue_item(
-                    queue_id,
-                    cast("PlayableMediaItemType", resolved.item),
-                    userid=queue_data.userid,
-                    origin=resolved.origin,
-                )
-                for resolved in pool_tracks
-                if can_be_enqueued(resolved.item)
-            ]
+            queue_items = _mixed_in_items(queue_id, pool_tracks, queue_data.userid)
             # kept picks that already fill the pool target leave the mix to the next top-up
             if not queue_items and not picks:
                 raise MediaNotFoundError(
@@ -1635,6 +1621,9 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         finally:
             play_action.close()
             self._set_transitioning(queue_id, False)
+            if queue_data.retired_source_items:
+                # the used-up sources wait for the items and the position the queue ended up with
+                self.signal_update(queue_id)
         # the rebuild published its items while the queue was still transitioning, so the player
         # was not told about the upcoming track it replaced
         self.update_next_item_on_player(queue_id)
@@ -1681,16 +1670,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         self._set_transitioning(queue_id, True)
         try:
             tracks = await self._managed_pool.blend(queue_id, sources)
-            queue_items = [
-                build_queue_item(
-                    queue_id,
-                    cast("PlayableMediaItemType", resolved.item),
-                    userid=queue_data.userid,
-                    origin=resolved.origin,
-                )
-                for resolved in tracks
-                if can_be_enqueued(resolved.item)
-            ]
+            queue_items = _mixed_in_items(queue_id, tracks, queue_data.userid)
             if not queue_items:
                 return
             insert_at = self._first_unheld_index(queue_id)
@@ -1704,6 +1684,9 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             )
         finally:
             self._set_transitioning(queue_id, False)
+            if queue_data.retired_source_items:
+                # the used-up sources wait for the items and the position the queue ended up with
+                self.signal_update(queue_id)
         # the items were published while the queue was still transitioning, so the player was not
         # told about a new upcoming track
         self.update_next_item_on_player(queue_id)
@@ -1724,7 +1707,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         """
         Return the queue's play-next picks from the given index on, in their queue order.
 
-        The queue forgets the picks before its current item.
+        The queue forgets the picks it no longer holds there.
 
         :param queue_id: The queue to read.
         :param start: The first index that counts as upcoming.
@@ -1735,12 +1718,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             for item in queue_data.items[start:]
             if item.queue_item_id in queue_data.play_next_item_ids
         ]
-        # the current pick and those the player holds still play as picked to play next
-        queue_data.play_next_item_ids = {
-            item.queue_item_id
-            for item in queue_data.items[queue_data.queue.current_index or 0 :]
-            if item.queue_item_id in queue_data.play_next_item_ids
-        }
+        queue_data.play_next_item_ids = {item.queue_item_id for item in picks}
         return picks
 
     async def _get_similar_tracks(
@@ -1914,6 +1892,33 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                     "Plugin %s failed to prepare the start of queue %s", plugin.name, queue_id
                 )
         await self.play_index(queue_id, start_index)
+
+
+def _mixed_in_items(
+    queue_id: str, tracks: list[ResolvedItem], userid: str | None
+) -> list[QueueItem]:
+    """
+    Build the queue items of the tracks the managed pool picked, leaving out unplayable ones.
+
+    Each item comes from the source its track was picked from and is marked as mixed in.
+
+    :param queue_id: The queue the tracks were picked for.
+    :param tracks: The picked tracks, each with the source it came from.
+    :param userid: The user the queue plays for.
+    """
+    queue_items: list[QueueItem] = []
+    for resolved in tracks:
+        if not can_be_enqueued(resolved.item):
+            continue
+        queue_item = build_queue_item(
+            queue_id,
+            cast("PlayableMediaItemType", resolved.item),
+            userid=userid,
+            origin=resolved.origin,
+        )
+        queue_item.extra_attributes[ATTR_MIXED_IN] = True
+        queue_items.append(queue_item)
+    return queue_items
 
 
 def _track_keys(track: Track) -> set[tuple[str, str]]:

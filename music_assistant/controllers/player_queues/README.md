@@ -663,10 +663,10 @@ and items played on their own):
 A track played from an album, or from the album's own folder, plays as part of that album: it
 uses the album loudness, and it is not crossfaded into the next track played from the same album
 unless the streams setting `allow_crossfade_same_album` is on. The first of those tracks to play to
-the end counts the album as played, once until the album is played again. On a mix (a dynamic
-queue) only a track picked to play next gets the album loudness and the album play
-(`helpers.played_as_part_of_album`): the tracks the managed pool spreads through the mix from an
-album play on their own.
+the end counts the album as played, once until the album is played again. A track the managed
+pool mixes in from an album is marked `mixed_in` in its `extra_attributes` and plays on its own,
+also once the queue is no longer a mix: it gets neither the album loudness nor the album play
+(`helpers.played_as_part_of_album`).
 
 **Album source.** An album plays all of its tracks from one source. `_resolve_album` asks the Music
 Controller for the album's `playback_listing` (which entry each source lists for each track),

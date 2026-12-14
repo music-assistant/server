@@ -2221,7 +2221,9 @@ class PlayerQueuesController(
         queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
         # clients may only move or remove the items after this index
         queue.last_locked_index = self._locked_index(queue_id)
-        if queue_data.retired_source_items:
+        # mid-transition the items and the position do not match yet, so the used-up sources
+        # are settled by the first update after it
+        if queue_data.retired_source_items and not queue_data.transitioning:
             self._drop_used_up_sources(queue_data)
         if items_changed:
             queue_data.items_cache_dirty = True

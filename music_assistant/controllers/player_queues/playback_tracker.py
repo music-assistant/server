@@ -1276,16 +1276,16 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         """
         Claim the album play this track credits, or None when there is nothing to credit.
 
-        Only a track played from an album, or from the album's own folder, is eligible (on a
-        mix only a pick to play next), and only the first of the album's tracks to complete, so
-        an album play is credited once however its tracks ended up ordered in the queue.
-        Claiming marks the album as credited on this queue, so a second call for it returns None
-        until the album is played again.
+        Only a track played from an album, or from the album's own folder, is eligible (not one
+        a mix picked from it), and only the first of the album's tracks to complete, so an album
+        play is credited once however its tracks ended up ordered in the queue. Claiming marks
+        the album as credited on this queue, so a second call for it returns None until the
+        album is played again.
 
         :param queue_data: The queue the track played on.
         :param queue_item: The queue item of the track that played to the end.
         """
-        album = played_as_part_of_album(queue_data, queue_item)
+        album = played_as_part_of_album(queue_item)
         if album is None or album.uri in queue_data.credited_albums:
             return None
         # a credit only matters while tracks of its album are on the queue

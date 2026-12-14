@@ -1,10 +1,9 @@
 """
-Tests for which songs of an album play as part of it on a mix (a dynamic queue).
+Tests for which songs of an album play as part of it, with a mix (a dynamic queue) in play.
 
-On a mix only an album picked to play next plays as an album: on the album loudness, with an
-album play to its credit. The songs the mix picks from an album it was given are spread among
-its other songs, so they play on their own. A queue without a mix plays every song played from
-an album as part of it.
+A song played from an album plays as part of it: on the album loudness, with an album play to
+its credit. A song a mix picks from an album it was given is spread among the mix's other songs,
+so it plays on its own, also once the queue is no longer a mix.
 """
 
 from __future__ import annotations
@@ -14,6 +13,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
 from music_assistant_models.enums import QueueOption
+from music_assistant_models.media_items import Playlist, ProviderMapping
 
 from music_assistant.controllers.music.recency import RecencySnapshot
 from music_assistant.controllers.player_queues.helpers import origin_for, played_from_album
@@ -25,6 +25,7 @@ from .test_play_next_on_dynamic_queue import (
     _controller,
     _dynamic_playing_queue,
     _linear_playing_queue,
+    _radio,
     _track,
 )
 
@@ -66,6 +67,12 @@ def _album_songs(ctrl: PlayerQueuesController) -> list[QueueItem]:
     """Return the queue's songs that come from the album, in play order."""
     items = ctrl._queue_data["q1"].items
     return [item for item in items if (album := played_from_album(item)) and album.uri == ALBUM.uri]
+
+
+def _play(ctrl: PlayerQueuesController, song: QueueItem) -> None:
+    """Let the player play the given song of the queue."""
+    queue = ctrl._queue_data["q1"].queue
+    queue.current_index = queue.index_in_buffer = ctrl._queue_data["q1"].items.index(song)
 
 
 def _credits(ctrl: PlayerQueuesController, songs: list[QueueItem]) -> list[str | None]:
@@ -124,10 +131,7 @@ async def test_the_album_song_that_plays_stays_picked_when_more_is_picked_to_pla
     await ctrl._handle_play_media("q1", ALBUM, QueueOption.NEXT)
     queue_data = ctrl._queue_data["q1"]
     songs = _album_songs(ctrl)
-    # the player plays the first song of the album
-    queue_data.queue.current_index = queue_data.queue.index_in_buffer = queue_data.items.index(
-        songs[0]
-    )
+    _play(ctrl, songs[0])
     wish = _track("wish", artist="Wish")
     ctrl._media_resolver._resolve_media_items = AsyncMock(  # type: ignore[method-assign]
         return_value=[ResolvedItem(wish)]
@@ -147,3 +151,52 @@ async def test_the_album_song_that_plays_stays_picked_when_more_is_picked_to_pla
     ]
     assert all(ctrl._plays_as_album_track(song) for song in songs)
     assert _credits(ctrl, songs) == [ALBUM.uri, None, None, None, None]
+
+
+async def test_a_mixed_in_album_song_plays_on_its_own_once_the_mix_is_replaced() -> None:
+    """The album song a mix picked keeps playing on its own when a playlist replaces the mix."""
+    ctrl = _queue(mix=True)
+    await ctrl._handle_play_media("q1", ALBUM, QueueOption.ADD)
+    song = _album_songs(ctrl)[0]
+    _play(ctrl, song)
+    playlist = Playlist(
+        item_id="pl",
+        provider="test",
+        name="Playlist",
+        provider_mappings={
+            ProviderMapping(item_id="pl", provider_domain="test", provider_instance="test")
+        },
+    )
+    playlist_tracks = [_track(f"p{i}", artist=f"PlArtist{i}") for i in range(3)]
+    ctrl._media_resolver._resolve_media_items = AsyncMock(  # type: ignore[method-assign]
+        side_effect=lambda item, *_args, **_kwargs: [
+            ResolvedItem(track, origin_for(item, track)) for track in playlist_tracks
+        ]
+    )
+
+    await ctrl._handle_play_media("q1", playlist, QueueOption.REPLACE_NEXT)
+
+    queue_data = ctrl._queue_data["q1"]
+    assert not queue_data.queue.is_dynamic
+    assert queue_data.items.index(song) == queue_data.queue.current_index
+    assert not ctrl._plays_as_album_track(song)
+    assert _credits(ctrl, [song]) == [None]
+
+
+async def test_the_album_song_that_plays_when_the_queue_becomes_a_mix_plays_as_an_album() -> None:
+    """The album song that plays when a station turns the queue into a mix keeps its album play."""
+    ctrl = _queue(mix=False)
+    await ctrl._handle_play_media("q1", ALBUM, QueueOption.ADD)
+    song = _album_songs(ctrl)[0]
+    _play(ctrl, song)
+    ctrl.get_dynamic_source_tracks = AsyncMock(  # type: ignore[method-assign]
+        return_value=[_track(f"d{i}", artist=f"Artist{i}") for i in range(40)]
+    )
+
+    await ctrl._handle_play_media("q1", _radio("dyn"), QueueOption.ADD)
+
+    queue_data = ctrl._queue_data["q1"]
+    assert queue_data.queue.is_dynamic
+    assert queue_data.items.index(song) == queue_data.queue.current_index
+    assert ctrl._plays_as_album_track(song)
+    assert _credits(ctrl, [song]) == [ALBUM.uri]
