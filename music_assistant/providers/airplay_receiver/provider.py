@@ -81,6 +81,15 @@ AUDIO_PIPE_READER_TIMEOUT = 1.0
 FLUSH_PAUSE_DELAY = 2.0
 
 
+def airplay_receiver_mdns_host(server_id: str) -> str:
+    """
+    Return the mDNS host name the AirPlay receivers of a server are announced under.
+
+    :param server_id: The id of the Music Assistant server.
+    """
+    return f"ma-airplay-receiver-{server_id[:8]}.local."
+
+
 def airplay_receiver_ports(instance_id: str, player_ids: Iterable[str]) -> dict[str, int]:
     """
     Return the AirPlay port used for each connected player of a receiver instance.
@@ -874,7 +883,7 @@ class AirPlayReceiverProvider(PluginProvider):
                     addresses=[await get_ip_pton(address) for address in ips],
                     # a host name of our own: other mDNS responders on this host also
                     # answer for its host name, with addresses senders may not reach
-                    server=f"ma-airplay-receiver-{self.mass.server_id[:8]}.local.",
+                    server=airplay_receiver_mdns_host(self.mass.server_id),
                 )
                 if daemon.mdns_info is None:
                     # no probing: the name derives from this host's MAC address, and a

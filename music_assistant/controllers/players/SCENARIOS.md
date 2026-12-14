@@ -1685,6 +1685,17 @@ only use Office ungroups it: Kitchen lets Office go, and Office is synced to not
 - End-to-end: **possible with** two Squeezelite players and a user limited to one of them.
 - Proven by: `test_grouping.py::test_a_member_is_controlled_through_its_leader_and_leaves_on_its_own_access`
 
+### GROUP-77 · A member of a speaker group of its own shows what the group plays
+
+Den has a Cast and a DLNA receiver and no protocol of its own. The Cast group Downstairs, a
+speaker group the Cast devices form themselves, plays on Den's Cast receiver. Den shows that it
+plays, and later that it is paused, at the position of Downstairs, as clients and Home Assistant
+read it. A group Music Assistant forms of the same member, which takes its state from its
+members, leaves Den with its own state.
+
+- End-to-end: **possible with** a Cast group that holds a Cast receiver of another brand.
+- Proven by: `test_grouping.py::test_a_member_of_a_speaker_group_of_its_own_shows_what_the_group_plays`
+
 ## Sync groups and their leaders
 
 A sync group is a player of its own whose members are grouped on one of them, its leader, while
@@ -2582,6 +2593,18 @@ sleep timer that stops the speaker at the end of the last track ends the queue a
   - `test_stopped_queue.py::test_a_queue_that_played_out_is_taken_for_ended`
   - `test_stopped_queue.py::test_a_queue_that_played_out_is_refilled_from_its_dynamic_source`
   - `test_stopped_queue.py::test_a_queue_stopped_by_its_sleep_timer_at_the_end_is_taken_for_ended`
+
+### PAUSE-24 · A sleep timer to the end of a track stops a speaker before the next track it holds
+
+The Kitchen speaker, which takes its next track ahead of time, plays a track of its queue and
+holds the track after it. A sleep timer to the end of the track is set 5 s in. The speaker is
+stopped just before the end of the track, so it never starts the next one. The queue waits on
+that next track at its start and the sleep timer is ended.
+
+- End-to-end: **possible with** a check of the lab on a player that takes its next track ahead of
+  time (a DLNA renderer) that sets the timer and reads the queue after the track end.
+- Proven by:
+  `test_stopped_queue.py::test_a_sleep_timer_stops_a_speaker_before_it_plays_the_track_it_holds`
 
 ### PAUSE-6 · A stop is not the end of a queue
 

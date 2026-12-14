@@ -760,6 +760,84 @@ class TestPlaybackPosition:
         assert state.elapsed_time == 8.0
         assert state.elapsed_time_last_updated == NOW - 2
 
+    @pytest.mark.parametrize(
+        "group_state", [PlaybackState.PLAYING, PlaybackState.PAUSED, PlaybackState.IDLE]
+    )
+    def test_member_of_a_speaker_group_plays_what_the_group_reports(
+        self, group_state: PlaybackState
+    ) -> None:
+        """A member that only plays through a speaker group of its own shows its playback."""
+        group = _group(
+            is_device=True,
+            playback_state=group_state,
+            elapsed_time=12.0,
+            elapsed_time_last_updated=NOW - 1,
+        )
+
+        state = _derive(
+            own=_own(role=None, elapsed_time=3.0, elapsed_time_last_updated=NOW - 9),
+            groups=(group,),
+            peers={"group_1": _group_peer(group)},
+        )
+
+        assert state.active_group == "group_1"
+        assert state.playback_state == group_state
+        assert state.elapsed_time == 12.0
+        assert state.elapsed_time_last_updated == NOW - 1
+
+    def test_member_of_a_virtual_group_keeps_its_own_playback(self) -> None:
+        """A group Music Assistant forms reads its members, so they do not read it back."""
+        group = _group(playback_state=PlaybackState.PLAYING, elapsed_time=12.0)
+
+        state = _derive(groups=(group,), peers={"group_1": _group_peer(group)})
+
+        assert state.active_group == "group_1"
+        assert state.playback_state == PlaybackState.IDLE
+        assert state.elapsed_time is None
+
+    def test_member_with_an_active_output_keeps_what_that_output_reports(self) -> None:
+        """An output that renders the audio of the member outranks its speaker group."""
+        group = _group(is_device=True, playback_state=PlaybackState.PLAYING, elapsed_time=12.0)
+        protocol = make_protocol_snapshot(
+            "cast_1",
+            playback_state=PlaybackState.PAUSED,
+            elapsed_time=30.0,
+            elapsed_time_last_updated=NOW - 5,
+        )
+
+        state = _derive(
+            groups=(group,),
+            peers={"group_1": _group_peer(group)},
+            active_output_protocol="cast_1",
+            active_protocol=protocol,
+            linked=(protocol,),
+        )
+
+        assert state.playback_state == PlaybackState.PAUSED
+        assert state.elapsed_time == 30.0
+        assert state.elapsed_time_last_updated == NOW - 5
+
+    def test_member_that_fell_out_of_a_speaker_group_keeps_its_own_playback(self) -> None:
+        """A member that the group still counts but no longer plays on does not hear it."""
+        group = _group(
+            is_device=True,
+            group_members=["other"],
+            static_group_members=["other", PLAYER_ID],
+            counts_in=True,
+            playback_state=PlaybackState.PLAYING,
+            elapsed_time=12.0,
+        )
+
+        state = _derive(
+            own=_own(playback_state=PlaybackState.PAUSED, elapsed_time=3.0),
+            groups=(group,),
+            peers={"group_1": _group_peer(group)},
+        )
+
+        assert state.active_group == "group_1"
+        assert state.playback_state == PlaybackState.PAUSED
+        assert state.elapsed_time == 3.0
+
     def test_live_source_reports_its_own_position(self) -> None:
         """The position a live source reports replaces the position of the device."""
         metadata = StreamMetadata(title="Song", elapsed_time=42, elapsed_time_last_updated=NOW - 3)
@@ -803,8 +881,12 @@ class TestPlaybackPosition:
                 "peers": {"group_1": _group_peer(_group())},
                 "own": _own(elapsed_time=8.0),
             },
+            {
+                "groups": (_group(is_device=True, elapsed_time=8.0),),
+                "peers": {"group_1": _group_peer(_group(is_device=True, elapsed_time=8.0))},
+            },
         ],
-        ids=["synced", "grouped"],
+        ids=["synced", "grouped", "speaker_grouped"],
     )
     def test_live_source_position_is_only_for_the_player_playing_the_source(
         self, values: dict[str, Any]
@@ -2609,6 +2691,30 @@ class TestEffects:
         effects = _effects(
             previous_state=make_player_state(PLAYER_ID, playback_state=previous),
             own=_own(playback_state=current),
+        )
+
+        assert effects.left_idle is left_idle
+        assert effects.went_idle is went_idle
+
+    @pytest.mark.parametrize(
+        ("previous", "group_state", "left_idle", "went_idle"),
+        [
+            (PlaybackState.IDLE, PlaybackState.PLAYING, True, False),
+            (PlaybackState.PLAYING, PlaybackState.IDLE, False, True),
+        ],
+        ids=["group_starts", "group_stops"],
+    )
+    def test_playback_of_a_speaker_group_starts_and_ends_it_on_its_member(
+        self, previous: PlaybackState, group_state: PlaybackState, left_idle: bool, went_idle: bool
+    ) -> None:
+        """A member that plays what its speaker group reports starts and stops with it."""
+        group = _group(is_device=True, playback_state=group_state)
+
+        effects = _effects(
+            previous_state=make_player_state(PLAYER_ID, playback_state=previous),
+            own=_own(role=None),
+            groups=(group,),
+            peers={"group_1": _group_peer(group)},
         )
 
         assert effects.left_idle is left_idle

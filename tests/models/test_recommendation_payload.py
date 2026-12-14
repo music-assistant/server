@@ -14,6 +14,7 @@ from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.models.recommendation_payload import (
     _PAYLOAD_CACHE_KEY,
+    _PAYLOAD_CACHE_VERSION,
     RecommendationPayloadMixin,
 )
 from tests.common import collect_loop_errors
@@ -70,10 +71,10 @@ class _PayloadProvider(RecommendationPayloadMixin, _UnloadableBase):
         result: list[RecommendationFolder] = await self._fetch()
         return result
 
-    def seed_cache(self, payload: list[RecommendationFolder], checksum: str | None = None) -> None:
+    def seed_cache(self, payload: list[RecommendationFolder]) -> None:
         """Pre-fill the persistent cache store, as a previous run's store task would."""
         self._cache_store[_PAYLOAD_CACHE_KEY] = _payload_dicts(payload)
-        self._cache_checksums[_PAYLOAD_CACHE_KEY] = checksum
+        self._cache_checksums[_PAYLOAD_CACHE_KEY] = self._recommendation_payload_checksum()
 
     async def _cache_get(self, key: str, **kwargs: Any) -> tuple[Any, bool, bool]:
         if key not in self._cache_store:
@@ -356,18 +357,28 @@ async def test_fresh_persistent_entry_serves_cold_instance_without_fetch() -> No
     assert [item.item_id for item in items] == ["t1"]
 
 
-@pytest.mark.parametrize(("stored_version", "fetched"), [(None, True), ("2", False)])
+@pytest.mark.parametrize(
+    ("stored_checksum", "fetched"),
+    [
+        (None, True),
+        ("2", True),
+        (f"{_PAYLOAD_CACHE_VERSION}-1", True),
+        (f"{_PAYLOAD_CACHE_VERSION - 1}-2", True),
+        (f"{_PAYLOAD_CACHE_VERSION}-2", False),
+    ],
+)
 @pytest.mark.asyncio
 async def test_persisted_payload_of_other_version_is_refetched(
-    stored_version: str | None, fetched: bool
+    stored_checksum: str | None, fetched: bool
 ) -> None:
-    """A payload persisted by code with another payload version is refetched, then stored."""
+    """A payload persisted with another provider or shared payload version is refetched."""
     stale = _make_payload()
     fresh = _make_fresh_payload()
     fetch = AsyncMock(return_value=fresh)
     provider = _PayloadProvider(fetch)
     provider.recommendation_payload_version = "2"
-    provider.seed_cache(stale, checksum=stored_version)
+    provider.seed_cache(stale)
+    provider._cache_checksums[_PAYLOAD_CACHE_KEY] = stored_checksum
 
     rows = await provider._recommendation_rows_from_payload()
     await _drain_background(provider)
@@ -375,7 +386,7 @@ async def test_persisted_payload_of_other_version_is_refetched(
     assert fetch.await_count == int(fetched)
     expected = fresh if fetched else stale
     assert [row.item_id for row in rows] == [folder.item_id for folder in expected]
-    assert provider._cache_checksums[_PAYLOAD_CACHE_KEY] == "2"
+    assert provider._cache_checksums[_PAYLOAD_CACHE_KEY] == f"{_PAYLOAD_CACHE_VERSION}-2"
 
 
 @pytest.mark.asyncio

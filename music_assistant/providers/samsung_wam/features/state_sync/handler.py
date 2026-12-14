@@ -16,6 +16,7 @@ from pywam.lib.exceptions import PywamError
 from pywam.speaker import Speaker
 
 from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.providers.samsung_wam.consts import MANUFACTURER_NAME
 from music_assistant.providers.samsung_wam.features.base import (
     WamPlayerFeatureBase,
@@ -208,7 +209,10 @@ class StateSyncHandler(WamPlayerFeatureBase):
         """Ensure the speaker is connected, reconnecting if necessary."""
         async with self.player.connection_lock:
             if not self.player.connected:
-                await self._reconnect_speaker()
+                # the speaker's listener keeps the context it is created in: what the speaker
+                # reports is handled as the server, not as the user whose command reconnected it
+                with system_auth_context():
+                    await self._reconnect_speaker()
 
     @staticmethod
     def suppress_speaker_status_events(speaker: Speaker) -> None:

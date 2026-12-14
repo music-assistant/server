@@ -516,6 +516,36 @@ async def test_refresh_item_non_library_item_skips_update() -> None:
     ctrl_mock.update_item_in_library.assert_not_called()
 
 
+async def test_refresh_item_fetches_the_item_once_from_its_provider() -> None:
+    """Refreshing a library item whose provider answers asks that provider only once."""
+    mapping = create_provider_mapping(provider_instance="spotify_1", item_id="abc")
+    library_item = create_mock_album(item_id="1", provider="library", provider_mappings=[mapping])
+    fresh_item = create_mock_album(item_id="abc", provider="spotify_1", provider_mappings=[mapping])
+
+    # use TRACK media_type for the returned library_item to skip album-tracks branch
+    returned_item = Mock()
+    returned_item.media_type = MediaType.TRACK
+    returned_item.provider_mappings = set()
+
+    ctrl_mock = AsyncMock()
+    ctrl_mock.get_provider_item = AsyncMock(return_value=fresh_item)
+    ctrl_mock.update_item_in_library = AsyncMock(return_value=returned_item)
+
+    mass = Mock()
+    mass.get_provider.return_value = Mock(instance_id="spotify_1")
+    mass.metadata = AsyncMock()
+    mass.cache.delete = AsyncMock()
+
+    music_ctrl = MusicController.__new__(MusicController)
+    music_ctrl.mass = mass
+
+    with patch.object(music_ctrl, "get_controller", return_value=ctrl_mock):
+        await music_ctrl.refresh_item(library_item)
+
+    ctrl_mock.get_provider_item.assert_awaited_once_with("abc", "spotify_1", force_refresh=True)
+    ctrl_mock.update_item_in_library.assert_awaited_once_with("1", fresh_item, overwrite=True)
+
+
 @pytest.mark.parametrize(
     ("media_type", "cleared"), [(MediaType.TRACK, True), (MediaType.ALBUM, False)]
 )

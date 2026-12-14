@@ -61,6 +61,8 @@ Each provider has at least `__init__.py` (logic) and `manifest.json` (metadata/c
 
 Check `helpers/` for reusable utilities before writing new ones.
 
+A recommendation row is off by default (`enabled_by_default=False`). Turning a row on for every user needs the core team's agreement, so a new row from a contribution stays off.
+
 ## Code Style
 
 ### Comments

@@ -20,7 +20,7 @@ from math import ceil
 from typing import TYPE_CHECKING, cast
 
 from music_assistant_models.auth import Scope
-from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
+from music_assistant_models.constants import PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
     MediaType,
     PlaybackState,
@@ -1193,28 +1193,8 @@ class AnnouncementsMixin(_PlayerControllerBase):
             AnnouncementFeature.SUPPORTS_VOLUME in features
             and PlayerFeature.VOLUME_SET in announce_player.supported_features
             # the level is resolved on the scale of the control that owns the player's volume
-            and self._output_owns_volume(player, announce_player)
+            and player.output_owns_volume(announce_player.protocol_id)
         )
-
-    def _output_owns_volume(self, player: Player, announce_player: PlayerProtocol) -> bool:
-        """
-        Return True if the volume of the player is handled by the announcing output.
-
-        :param player: The player the announcement is played on.
-        :param announce_player: The protocol of the player that plays the announcement.
-        """
-        volume_control = player.volume_control_for_output(announce_player.protocol_id)
-        if volume_control == PLAYER_CONTROL_NATIVE:
-            # A native volume lives on the player itself, so only its own output can
-            # apply it: an audio protocol rendering the audio has no way to reach it.
-            return announce_player is player.own_protocol
-        if volume_control == announce_player.protocol_id:
-            # the volume lives on the device the announcing output talks to
-            return True
-        # a bridge protocol riding on the announcing output forwards its volume to it
-        if control_protocol := player.attached_protocols.get(volume_control):
-            return control_protocol.underlying_protocol_id == announce_player.protocol_id
-        return False
 
     async def _set_announcement_mute(self, player: Player, muted: bool) -> None:
         """

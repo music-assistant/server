@@ -212,7 +212,12 @@ class ListenBrainzEventHandler(ScrobblerHelper):
         # album artist and track number are not available without an extra API call
         # so they won't be scrobbled
 
-        additional_info = {}
+        additional_info: dict[str, str | int] = {
+            "media_player": "Music Assistant",
+            "media_player_version": self.mass.version,
+            "submission_client": "Music Assistant",
+            "submission_client_version": self.mass.version,
+        }
 
         if report.duration:
             additional_info["duration"] = round(report.duration)
@@ -228,8 +233,9 @@ class ListenBrainzEventHandler(ScrobblerHelper):
             release_name=report.album,
             release_mbid=report.album_mbid,
             recording_mbid=report.mbid,
+            # Preserve the legacy field for older or custom ListenBrainz servers.
             listening_from="music-assistant",
-            additional_info=additional_info or None,
+            additional_info=additional_info,
         )
 
     async def _update_now_playing(self, report: MediaItemPlaybackProgressReport) -> None:

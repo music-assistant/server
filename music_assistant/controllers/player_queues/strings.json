@@ -136,7 +136,7 @@
     },
     "default_enqueue_order_artist": {
       "label": "Order to play an artist in",
-      "description": "With an album order, an artist plays its albums in your library, each as it plays on its own. Singles are left out. Top tracks, or an artist without albums in your library, play shuffled tracks.",
+      "description": "With an album order, an artist plays its albums in your library one after the other. Singles are left out. Top tracks, or an artist without albums in your library, play shuffled tracks.",
       "options": {
         "shuffled_tracks": "Shuffled tracks",
         "random_albums": "Albums in random order, each album in track order",

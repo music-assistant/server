@@ -1072,3 +1072,109 @@ class TestControlForOutput:
         _link_protocols(player, [_make_protocol_link("proto_a")])
         assert player.volume_control_for_output("proto_a") == PLAYER_CONTROL_NONE
         assert player.mute_control_for_output("proto_a") == PLAYER_CONTROL_NONE
+
+
+# whether an output owns the volume or the mute, with the feature and config key of each
+_OWNED_CONTROLS = pytest.mark.parametrize(
+    ("feature", "conf_key", "owns"),
+    [
+        (PlayerFeature.VOLUME_SET, CONF_VOLUME_CONTROL, "output_owns_volume"),
+        (PlayerFeature.VOLUME_MUTE, CONF_MUTE_CONTROL, "output_owns_mute"),
+    ],
+)
+
+
+class TestOutputOwnsControl:
+    """Test whether an output handles the volume and mute of the audio it renders itself."""
+
+    @_OWNED_CONTROLS
+    def test_output_that_is_its_own_control_owns_it(
+        self, mock_mass: MagicMock, feature: PlayerFeature, conf_key: str, owns: str
+    ) -> None:
+        """Each output with the feature owns it on a player without a control of its own."""
+        _create_protocol(mock_mass, "proto_a", {feature})
+        _create_protocol(mock_mass, "proto_b", {feature})
+        player = _create_player(mock_mass)
+        _link_protocols(player, [_make_protocol_link("proto_a"), _make_protocol_link("proto_b")])
+        assert getattr(player, owns)("proto_a") is True
+        assert getattr(player, owns)("proto_b") is True
+
+    @_OWNED_CONTROLS
+    def test_native_control_is_owned_by_the_own_protocol_only(
+        self, mock_mass: MagicMock, feature: PlayerFeature, conf_key: str, owns: str
+    ) -> None:
+        """The control of the device itself is not that of an audio output rendering for it."""
+        _create_protocol(mock_mass, "proto_a", {feature})
+        player = _create_player(mock_mass, features={feature})
+        _link_protocols(player, [_make_protocol_link("proto_a")])
+        assert getattr(player, owns)("proto_a") is False
+        assert getattr(player, owns)(_own(player).protocol_id) is True
+        assert getattr(player, owns)("native") is True
+
+    @_OWNED_CONTROLS
+    def test_control_of_a_bridge_is_owned_by_the_output_it_rides_on(
+        self, mock_mass: MagicMock, feature: PlayerFeature, conf_key: str, owns: str
+    ) -> None:
+        """A bridge forwards to the output it rides on, and to no other output."""
+        _create_protocol(mock_mass, "proto_a", {feature})
+        _create_protocol(mock_mass, "proto_b", {feature})
+        bridge = _create_protocol(mock_mass, "bridge", {feature})
+        bridge._attr_underlying_protocol_id = "proto_a"
+        mock_mass.config.get_player_value = MagicMock(
+            side_effect=_make_config_side_effect({conf_key: "bridge"})
+        )
+        player = _create_player(mock_mass)
+        _link_protocols(
+            player,
+            [
+                _make_protocol_link("proto_a"),
+                _make_protocol_link("proto_b"),
+                _make_protocol_link("bridge"),
+            ],
+        )
+        assert getattr(player, owns)("proto_a") is True
+        assert getattr(player, owns)("bridge") is True
+        assert getattr(player, owns)("proto_b") is False
+
+    @_OWNED_CONTROLS
+    def test_control_of_a_sibling_output_is_not_owned(
+        self, mock_mass: MagicMock, feature: PlayerFeature, conf_key: str, owns: str
+    ) -> None:
+        """An output does not own a control the user gave to another output."""
+        _create_protocol(mock_mass, "proto_a", {feature})
+        _create_protocol(mock_mass, "proto_b", {feature})
+        mock_mass.config.get_player_value = MagicMock(
+            side_effect=_make_config_side_effect({conf_key: "proto_a"})
+        )
+        player = _create_player(mock_mass)
+        _link_protocols(player, [_make_protocol_link("proto_a"), _make_protocol_link("proto_b")])
+        assert getattr(player, owns)("proto_a") is True
+        assert getattr(player, owns)("proto_b") is False
+
+    @_OWNED_CONTROLS
+    @pytest.mark.parametrize("selected", [PLAYER_CONTROL_NONE, PLAYER_CONTROL_FAKE])
+    def test_control_that_is_no_protocol_is_owned_by_no_output(
+        self,
+        mock_mass: MagicMock,
+        feature: PlayerFeature,
+        conf_key: str,
+        owns: str,
+        selected: str,
+    ) -> None:
+        """No output owns a control that none of the protocols of the player stands for."""
+        _create_protocol(mock_mass, "proto_a", {feature})
+        mock_mass.config.get_player_value = MagicMock(
+            side_effect=_make_config_side_effect({conf_key: selected})
+        )
+        player = _create_player(mock_mass, features={feature})
+        _link_protocols(player, [_make_protocol_link("proto_a")])
+        assert getattr(player, owns)("proto_a") is False
+        assert getattr(player, owns)("native") is False
+
+    @_OWNED_CONTROLS
+    def test_unknown_output_owns_nothing(
+        self, mock_mass: MagicMock, feature: PlayerFeature, conf_key: str, owns: str
+    ) -> None:
+        """An output that is not attached to the player owns nothing."""
+        player = _create_player(mock_mass, features={feature})
+        assert getattr(player, owns)("nope") is False

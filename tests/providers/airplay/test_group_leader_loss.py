@@ -954,6 +954,107 @@ async def test_a_pair_that_loses_a_speaker_leaves_a_sync_group_as_a_whole(
         await _stop(scenario, group)
 
 
+@contextmanager
+def _connections(out_of_reach: set[str]) -> Iterator[list[str]]:
+    """
+    Record each attempt to connect to a receiver, and keep some receivers from answering.
+
+    :param out_of_reach: Protocol ids of the receivers that do not answer, for as long as
+        they are in it.
+    :return: The protocol id of each attempt to connect, in order.
+    """
+    attempts: list[str] = []
+    connect = AirPlayStream.connect
+
+    async def _connect(stream: AirPlayStream, use_shared_ptp: bool = False) -> None:
+        attempts.append(stream.player.protocol_id)
+        if stream.player.protocol_id not in out_of_reach:
+            await connect(stream, use_shared_ptp)
+            return
+        with patch.object(_Cli, "start", AsyncMock()):
+            await connect(stream, use_shared_ptp)
+
+    with patch.object(AirPlayStream, "connect", _connect):
+        yield attempts
+
+
+@pytest.mark.parametrize("dynamic", [None, True, False], ids=["ad_hoc", "dynamic", "fixed"])
+@pytest.mark.parametrize("unreachable", ["carrier", "speaker"])
+async def test_a_pair_comes_back_to_its_group_only_on_both_speakers(
+    scenario: Scenario, provider: AirPlayProvider, unreachable: str, dynamic: bool | None
+) -> None:
+    """
+    A stereo pair that tries to come back while one of its speakers cannot be reached tries again.
+
+    :param unreachable: Which HomePod of the pair cannot be reached at the first attempt.
+    :param dynamic: Whether the members of the sync group can change, None for an ad-hoc group.
+    """
+    scenario.expect_log("cliairplay did not connect")
+    scenario.expect_log("did not produce a running stream")
+    with patch.object(
+        AirPlayControlPlayer, "_connect_control_services", AsyncMock(return_value=False)
+    ):
+        for record in (
+            _pair_homepod(FIRST_HOMEPOD_ID, 0),
+            _pair_homepod(SECOND_PAIR_HOMEPOD_ID, 1),
+        ):
+            await _announce(scenario, provider, record)
+        pair = provider.get_player("apaabbcc003301")
+        assert pair is not None
+        (speaker,) = pair.speakers
+        b, c = await _receivers(scenario, provider, "BC")
+        leader = _player_of(b)
+        group: Player | None = None
+        if dynamic is None:
+            await scenario.mass.players.cmd_set_members(
+                leader.player_id, player_ids_to_add=[_player_of(x).player_id for x in (pair, c)]
+            )
+            await scenario.settle()
+            await scenario.play(leader.player_id)
+            await scenario.idle()
+        else:
+            group = await _play_group(scenario, [b, pair, c], dynamic=dynamic)
+        remaining = [_cli(b), _cli(c)]
+        lost = pair if unreachable == "carrier" else speaker
+        out_of_reach = {lost.protocol_id}
+
+        with _connections(out_of_reach) as attempts:
+            await _end_pair_streams(scenario, pair, "both")
+            await scenario.advance(AFTER_REJOIN)
+            # the first attempt runs into the HomePod that cannot be reached
+            assert lost.protocol_id in attempts
+            await scenario.advance(15)
+
+            # the attempt did not bring the pair back, and the other HomePod was not
+            # started on its own
+            expected = [pair.protocol_id] if lost is pair else [pair.protocol_id, lost.protocol_id]
+            assert attempts == expected
+            assert b.session is not None
+            assert pair not in b.session.sync_clients
+            assert speaker not in b.session.sync_clients
+            assert pair.protocol_id not in b.group_members
+            assert [x.playback_state for x in (pair, speaker)] == [PlaybackState.IDLE] * 2
+            assert pair._rejoin_task is not None
+            assert not pair._rejoin_task.done()
+
+            out_of_reach.clear()
+            await scenario.advance(30)
+
+            # the next attempt brings it back on both speakers
+            assert attempts == [*expected, pair.protocol_id, speaker.protocol_id]
+        assert {pair, speaker} <= set(b.session.sync_clients)
+        assert pair.protocol_id in b.group_members
+        assert "Loft" in _members(scenario, leader)
+        assert [x.playback_state for x in (pair, speaker)] == [PlaybackState.PLAYING] * 2
+        assert [_cli(b), _cli(c)] == remaining
+        assert not any(process.closed for process in remaining)
+        if group is None:
+            await scenario.command(scenario.mass.players.cmd_stop(leader.player_id))
+            await scenario.idle()
+        else:
+            await _stop(scenario, group)
+
+
 async def test_a_handover_waits_for_a_command_on_the_group(
     scenario: Scenario, provider: AirPlayProvider
 ) -> None:

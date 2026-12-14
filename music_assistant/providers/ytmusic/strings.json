@@ -21,7 +21,7 @@
     },
     "stream_profile": {
       "label": "Stream resolver profile",
-      "description": "Stable is the proven default. Fast resolves streams several times quicker by skipping requests yt-dlp only needs for the PO token. Experimental, and it relies on YouTube Music Premium, which this provider requires anyway. Brand accounts always use Stable.",
+      "description": "Stable is the proven default. Fast starts tracks several times quicker by skipping some steps, but it is experimental: if tracks don't start, switch back to Stable. Brand accounts always use Stable.",
       "options": {
         "stable": "Stable",
         "fast": "Fast (experimental)"
