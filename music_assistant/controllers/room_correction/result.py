@@ -394,6 +394,8 @@ class Result(Measuring):
         self._edited = profile
         await self._open_room(room, profile.sound, profile.options, profile.variant)
         self._auto_preview = True
+        if self._player_playing():
+            await self._preview_selected()
 
     def level_match_gain(self, key: DesignKey) -> float:
         """Return the gain that plays a designed version as loud as the result's reference."""
