@@ -2331,7 +2331,11 @@ class PlayerQueuesController(
             },
         )
         if media_item := queue_item.media_item:
-            media.title = media_item.name
+            media.title = (
+                f"{media_item.name} ({media_item.version})"
+                if media_item.version
+                else media_item.name
+            )
             # a podcast episode has no artists, the podcast name takes the artist line
             podcast = getattr(media_item, "podcast", None)
             media.artist = getattr(media_item, "artist_str", "") or (
