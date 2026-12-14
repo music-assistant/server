@@ -126,6 +126,18 @@
       "my_wave_presets": {
         "name": "My Presets"
       },
+      "my_waves_hub": {
+        "name": "My Waves"
+      },
+      "catalog": {
+        "name": "Music Catalog"
+      },
+      "chart": {
+        "name": "[%key:provider.yandex_music::media::recommendations::chart::name%]"
+      },
+      "new_releases": {
+        "name": "[%key:provider.yandex_music::media::recommendations::new_releases::name%]"
+      },
       "for_you": {
         "name": "For You"
       },
@@ -133,7 +145,7 @@
         "name": "Collection"
       },
       "radio": {
-        "name": "Radio"
+        "name": "[%key:common::media::folder::radio_stations::name%]"
       },
       "my_waves_set": {
         "name": "AI Wave Sets"
@@ -169,7 +181,7 @@
         "name": "My Audiobooks"
       },
       "my_waves": {
-        "name": "Personal"
+        "name": "Personal Waves"
       },
       "waves_landing": {
         "name": "Featured Waves"
