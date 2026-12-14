@@ -387,6 +387,27 @@ def played_from_album(queue_item: QueueItem) -> ItemMapping | None:
     return container
 
 
+def played_as_part_of_album(
+    queue_data: PlayerQueueData, queue_item: QueueItem
+) -> ItemMapping | None:
+    """
+    Return the album a queue item plays as part of, if it plays as part of one.
+
+    That is the album it was played from, except on a mix (a dynamic queue), where only a pick
+    to play next plays as part of its album: the mix spreads the songs it picks from an album
+    among its other songs, so those play on their own.
+
+    :param queue_data: The queue the item is on.
+    :param queue_item: The queue item to check.
+    """
+    if (
+        queue_data.queue.is_dynamic
+        and queue_item.queue_item_id not in queue_data.play_next_item_ids
+    ):
+        return None
+    return played_from_album(queue_item)
+
+
 def album_release_order(album: Album) -> tuple[bool, int, str, str]:
     """
     Return the sort key for release order: oldest first, albums without a year last.

@@ -148,10 +148,24 @@ async def _prefer_album_loudness(
     index: int,
     enqueued: list[Album | Playlist | Track] | None = None,
     repeat_mode: RepeatMode = RepeatMode.OFF,
+    play_next_on_a_mix: set[str] | None = None,
 ) -> bool:
-    """Load the item at the given index and read the loudness decision taken for it."""
+    """
+    Load the item at the given index and read the loudness decision taken for it.
+
+    :param items: The items the queue holds.
+    :param index: The index of the item to load.
+    :param enqueued: The parent media items the user enqueued on the queue.
+    :param repeat_mode: The repeat mode of the queue.
+    :param play_next_on_a_mix: Make the queue a mix with the items of these ids picked to play
+        next.
+    """
     controller = _controller(items, enqueued)
-    controller._queue_data[QUEUE_ID].queue.repeat_mode = repeat_mode
+    queue_data = controller._queue_data[QUEUE_ID]
+    queue_data.queue.repeat_mode = repeat_mode
+    if play_next_on_a_mix is not None:
+        queue_data.queue.is_dynamic = True
+        queue_data.play_next_item_ids = play_next_on_a_mix
     await controller._load_item(items[index])
     get_stream_details = cast("AsyncMock", controller.mass.streams.audio.get_stream_details)
     return cast("bool", get_stream_details.call_args.kwargs["prefer_album_loudness"])
@@ -212,6 +226,16 @@ async def test_track_of_an_enqueued_album_played_from_elsewhere_uses_track_loudn
     enqueued: list[Album | Playlist | Track] = [LIBRARY_ALBUM, PLAYLIST]
     assert not await _prefer_album_loudness(items, 0, enqueued=enqueued)
     assert not await _prefer_album_loudness(items, 1, enqueued=enqueued)
+
+
+async def test_a_mix_plays_only_an_album_picked_to_play_next_on_the_album_loudness() -> None:
+    """The album songs a mix spreads through itself play on their own loudness."""
+    items = [
+        _queue_item("track-1", PROVIDER_ALBUM, origin=ALBUM_ORIGIN),
+        _queue_item("track-2", PROVIDER_ALBUM, origin=ALBUM_ORIGIN),
+    ]
+    assert await _prefer_album_loudness(items, 0, play_next_on_a_mix={"track-1"})
+    assert not await _prefer_album_loudness(items, 1, play_next_on_a_mix={"track-1"})
 
 
 async def test_track_played_from_an_album_folder_uses_album_loudness() -> None:

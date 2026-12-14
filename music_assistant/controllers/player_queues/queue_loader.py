@@ -74,6 +74,7 @@ from music_assistant.controllers.player_queues.helpers import (
     is_finite_radio,
     origin_for,
     play_request_deadline,
+    played_as_part_of_album,
     played_from_album,
     replace_media_item,
 )
@@ -568,7 +569,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         # a track repeating on its own is its own playback, whatever seeded the queue around it
         if queue_data.queue.repeat_mode == RepeatMode.ONE:
             return False
-        return played_from_album(queue_item) is not None
+        return played_as_part_of_album(queue_data, queue_item) is not None
 
     def _reset_enqueued_media_items(self, queue_data: PlayerQueueData) -> None:
         """
