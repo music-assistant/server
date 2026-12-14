@@ -578,7 +578,9 @@ class AirPlayControlPlayer(AirPlayPlayer):
             try:
                 retry = await self._connect_control_services()
             finally:
-                self._connection_idle.set()
+                # a forced reconnect replaced this loop, and the pass of its successor still runs
+                if self._connection_task is asyncio.current_task():
+                    self._connection_idle.set()
             if self._reconnect_wakeup.is_set():
                 # a channel dropped during this pass
                 continue

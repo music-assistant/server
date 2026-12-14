@@ -317,7 +317,7 @@ async def test_power_waits_for_the_control_connection_being_made() -> None:
         return False
 
     with patch.object(player, "_connect_control_services", side_effect=_connect):
-        connection = asyncio.create_task(player._connection_loop())
+        connection = _start_connection(player)
         await connecting.wait()
         power = asyncio.create_task(player.power(True))
         await asyncio.sleep(0)
@@ -329,6 +329,41 @@ async def test_power_waits_for_the_control_connection_being_made() -> None:
 
     device.power.turn_on.assert_awaited_once()
     assert player.powered is True
+
+
+async def test_power_follows_a_forced_reconnect_while_it_waits() -> None:
+    """A power command waiting on a pass that a forced reconnect replaces waits for the new one."""
+    player = _make_control_player(setup_data={CONF_COMPANION_CREDENTIALS: "companion-creds"})
+    device = MagicMock(spec=AppleTV)
+    device.features.in_state.side_effect = lambda _state, feature: feature == FeatureName.TurnOn
+    device.power.turn_on = AsyncMock(
+        side_effect=lambda: player._handle_power_update("companion", PowerState.On)
+    )
+    replaced = asyncio.Event()
+    connected = asyncio.Event()
+
+    async def _connect() -> bool:
+        if not replaced.is_set():
+            replaced.set()
+            # the forced reconnect cancels this first pass
+            await asyncio.Event().wait()
+        await connected.wait()
+        player._companion_device = device
+        return False
+
+    with patch.object(player, "_connect_control_services", side_effect=_connect):
+        _start_connection(player)
+        power = asyncio.create_task(player.power(True))
+        await asyncio.sleep(0)
+        player._schedule_connection(force=True)
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert not power.done()
+
+        connected.set()
+        await asyncio.wait_for(power, 1)
+
+    device.power.turn_on.assert_awaited_once()
 
 
 async def test_power_fails_right_away_without_a_connection_being_made() -> None:
@@ -354,7 +389,7 @@ async def test_power_fails_once_a_connection_pass_ends_without_power_control(
         return True
 
     with patch.object(player, "_connect_control_services", side_effect=_connect):
-        task = asyncio.create_task(player._connection_loop())
+        task = _start_connection(player)
         await connecting.wait()
         power = asyncio.create_task(player.power(True))
         await asyncio.sleep(0)
@@ -370,6 +405,16 @@ async def test_power_fails_once_a_connection_pass_ends_without_power_control(
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+
+
+def _start_connection(player: AirPlayControlPlayer) -> asyncio.Task[None]:
+    """Start the connection loop of a player as an eager task, as mass.create_task does."""
+    cast("MagicMock", player.mass.create_task).side_effect = lambda coro, **_: asyncio.Task(
+        coro, eager_start=True
+    )
+    player._schedule_connection()
+    assert player._connection_task is not None
+    return player._connection_task
 
 
 def test_native_transport_features_follow_live_capabilities() -> None:
