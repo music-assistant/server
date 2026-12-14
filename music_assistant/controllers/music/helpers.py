@@ -188,13 +188,17 @@ def fuzzy_search_clause(
         normalized_term = create_safe_string(search_term, True, True)
         if len(normalized_term) < MIN_FTS_TERM_LENGTH:
             if normalized_term.isdigit():
-                short_clause = search_name_match_clause(
+                like_clause = search_name_match_clause(
                     db_table, normalized_term, f"fuzzy_{term_index}_short", query_params
                 )
                 candidate_filters = " AND ".join(candidate_filter_parts or [])
                 if candidate_filters:
-                    short_clause = f"({short_clause} AND {candidate_filters})"
-                clauses.append(short_clause)
+                    candidate_filters = f" AND ({candidate_filters})"
+                clauses.append(
+                    f"{db_table}.item_id IN (SELECT {db_table}.item_id FROM {db_table} "
+                    f"WHERE {like_clause}{candidate_filters} "
+                    f"LIMIT {MAX_FUZZY_SEARCH_CANDIDATES})"
+                )
             continue
         trigrams = list(
             dict.fromkeys(

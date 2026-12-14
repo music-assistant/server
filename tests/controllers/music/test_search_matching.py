@@ -95,14 +95,36 @@ def test_fuzzy_search_clause_applies_filters_before_candidate_limit() -> None:
 
 
 def test_fuzzy_search_clause_matches_short_numeric_variants_with_like() -> None:
-    """Short numeric terms use the search-name LIKE fallback instead of FTS trigrams."""
+    """Short numeric LIKE matching applies scope before enforcing the candidate cap."""
     params: dict[str, object] = {}
     clause = fuzzy_search_clause("albums", ["twenty one", "21"], params, ["albums.allowed = 1"])
 
     assert clause is not None
     assert "albums.search_name LIKE :fuzzy_1_short" in clause
-    assert "albums.allowed = 1" in clause
+    assert f"LIMIT {MAX_FUZZY_SEARCH_CANDIDATES}" in clause
     assert params["fuzzy_1_short"] == "%21%"
+    with sqlite3.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE albums (item_id INTEGER, search_name TEXT, allowed INTEGER)"
+        )
+        connection.execute(
+            "CREATE VIRTUAL TABLE albums_fts USING fts5(search_name, tokenize='trigram')"
+        )
+        candidates = [
+            (item_id, "21 album", int(item_id == MAX_FUZZY_SEARCH_CANDIDATES))
+            for item_id in range(MAX_FUZZY_SEARCH_CANDIDATES + 1)
+        ]
+        connection.executemany("INSERT INTO albums VALUES (?, ?, ?)", candidates)
+        connection.executemany(
+            "INSERT INTO albums_fts (rowid, search_name) VALUES (?, ?)",
+            [(item_id, name) for item_id, name, _ in candidates],
+        )
+
+        rows = connection.execute(
+            f"SELECT albums.item_id FROM albums WHERE {clause}", params
+        ).fetchall()
+
+    assert rows == [(MAX_FUZZY_SEARCH_CANDIDATES,)]
 
 
 def test_fuzzy_search_supports_typos_and_number_forms() -> None:
