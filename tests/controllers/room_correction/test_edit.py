@@ -29,7 +29,6 @@ from tests.controllers.room_correction.common import (
     add_second_player,
     correction_taps,
     measure_to_result,
-    music_queue,
     sound_setting,
     start_session,
 )
@@ -39,20 +38,22 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
 
 
-async def test_edited_result_starts_no_preview(
-    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+async def test_edit_opened_while_music_plays_previews_the_saved_version(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Opening a stored result leaves the music as it plays."""
+    """Music that already plays when a profile opens plays the profile's version at once."""
     monkeypatch.setattr(mass.config, "follow_dsp_change", AsyncMock())
-    queue = music_queue(PlaybackState.PLAYING)
-    monkeypatch.setattr(mass.player_queues, "get_active_queue", lambda _player_id: queue)
     session = await start_session(controller)
     await measure_to_result(session)
-    saved = await controller.save_profile(session.session_id, PARAMETRIC, "Sofa")
+    saved = await controller.save_profile(session.session_id, DETAILED, "Sofa")
+    player.state.playback_state = PlaybackState.PLAYING
 
     edited = await controller.edit_profile(saved.profile_id)
 
-    assert edited.preview is None
+    assert edited.preview == DETAILED
 
 
 async def test_edit_opens_what_the_profile_plays_and_saves_it_in_place(
