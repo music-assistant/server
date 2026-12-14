@@ -990,7 +990,12 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         if not exact_items and normalize_numbers:
             candidate_terms.extend(number_search_variants(search_query))
         query_params: dict[str, Any] = {}
-        fuzzy_clause = fuzzy_search_clause(self.db_table, candidate_terms, query_params)
+        fuzzy_clause = fuzzy_search_clause(
+            self.db_table,
+            candidate_terms,
+            query_params,
+            self._fuzzy_search_filter_parts(query_params, provider_filter),
+        )
         fuzzy_matches: list[MediaItemType] = []
         if fuzzy_clause is not None:
             candidates = await self.get_library_items_by_query(
@@ -1017,7 +1022,10 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             if fallback_terms:
                 fallback_params: dict[str, Any] = {}
                 fallback_clause = fuzzy_search_clause(
-                    self.db_table, [search_query, *fallback_terms], fallback_params
+                    self.db_table,
+                    [search_query, *fallback_terms],
+                    fallback_params,
+                    self._fuzzy_search_filter_parts(fallback_params, provider_filter),
                 )
                 if fallback_clause is not None:
                     fallback_candidates = await self.get_library_items_by_query(
@@ -5066,13 +5074,21 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             return exact_items
 
         fuzzy_params: dict[str, Any] = {}
-        fuzzy_clause = fuzzy_search_clause(self.db_table, [title_query], fuzzy_params)
-        if fuzzy_clause is None:
-            return exact_items
         artist_ids = [artist.item_id for artist in artists]
         for index, artist_id in enumerate(artist_ids):
             fuzzy_params[f"search_artist_id_{index}"] = artist_id
             fuzzy_params[f"artist_name_{index}"] = exact_params[f"artist_name_{index}"]
+        fuzzy_clause = fuzzy_search_clause(
+            self.db_table,
+            [title_query, *number_search_variants(title_query)],
+            fuzzy_params,
+            [
+                relation_clause,
+                *self._fuzzy_search_filter_parts(fuzzy_params, provider_filter),
+            ],
+        )
+        if fuzzy_clause is None:
+            return exact_items
         fuzzy_candidates = await self.get_library_items_by_query(
             limit=0,
             provider_filter=self._ensure_provider_filter(provider_filter),
@@ -5084,7 +5100,11 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         exact_ids = {item.item_id for item in exact_items}
         fuzzy_candidates = [item for item in fuzzy_candidates if item.item_id not in exact_ids]
         fuzzy_matches = await asyncio.to_thread(
-            fuzzy_search_items, title_query, fuzzy_candidates, limit - len(exact_items)
+            fuzzy_search_items,
+            title_query,
+            fuzzy_candidates,
+            limit - len(exact_items),
+            normalize_numbers=True,
         )
         if not fuzzy_matches:
             return exact_items
@@ -5124,3 +5144,16 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         )
         items_by_id = {item.item_id: item for item in items}
         return [items_by_id[item_id] for item_id in item_ids if item_id in items_by_id]
+
+    def _fuzzy_search_filter_parts(
+        self, query_params: dict[str, Any], provider_filter: list[str] | None
+    ) -> list[str]:
+        """Return provider, library, and user listing filters for fuzzy candidate selection."""
+        return [
+            self._provider_filter_clause(
+                query_params,
+                self._ensure_provider_filter(provider_filter),
+                in_library_only=True,
+            ),
+            *self.listing_filter(query_params),
+        ]

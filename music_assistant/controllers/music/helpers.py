@@ -177,13 +177,24 @@ _NUMBER_WORD_SCALES = {"thousand": 1_000, "million": 1_000_000, "billion": 1_000
 
 
 def fuzzy_search_clause(
-    db_table: str, search_terms: list[str], query_params: dict[str, Any]
+    db_table: str,
+    search_terms: list[str],
+    query_params: dict[str, Any],
+    candidate_filter_parts: list[str] | None = None,
 ) -> str | None:
     """Return an overlap-filtered FTS candidate condition for fuzzy library matching."""
     clauses: list[str] = []
     for term_index, search_term in enumerate(search_terms):
         normalized_term = create_safe_string(search_term, True, True)
         if len(normalized_term) < MIN_FTS_TERM_LENGTH:
+            if normalized_term.isdigit():
+                short_clause = search_name_match_clause(
+                    db_table, normalized_term, f"fuzzy_{term_index}_short", query_params
+                )
+                candidate_filters = " AND ".join(candidate_filter_parts or [])
+                if candidate_filters:
+                    short_clause = f"({short_clause} AND {candidate_filters})"
+                clauses.append(short_clause)
             continue
         trigrams = list(
             dict.fromkeys(
@@ -201,11 +212,15 @@ def fuzzy_search_clause(
         ]
         overlap_score = " + ".join(overlap_terms)
         minimum_overlap = max(1, (len(trigrams) + 2) // 3)
+        candidate_filters = " AND ".join(candidate_filter_parts or [])
+        if candidate_filters:
+            candidate_filters = f" AND ({candidate_filters})"
         clauses.append(
-            f"{db_table}.item_id IN (SELECT rowid FROM {db_table}_fts "
+            f"{db_table}.item_id IN (SELECT {db_table}_fts.rowid FROM {db_table}_fts "
+            f"JOIN {db_table} ON {db_table}.item_id = {db_table}_fts.rowid "
             f"WHERE {db_table}_fts MATCH :{param_prefix}_fts "
-            f"AND ({overlap_score}) >= {minimum_overlap} "
-            f"ORDER BY ({overlap_score}) DESC, rowid "
+            f"AND ({overlap_score}) >= {minimum_overlap}{candidate_filters} "
+            f"ORDER BY ({overlap_score}) DESC, {db_table}_fts.rowid "
             f"LIMIT {MAX_FUZZY_SEARCH_CANDIDATES})"
         )
     return f"({' OR '.join(clauses)})" if clauses else None

@@ -32,7 +32,7 @@ def test_fuzzy_search_clause_ranks_and_caps_candidates_by_trigram_overlap() -> N
     assert "+" in clause
     assert ">= 2" in clause
     assert "ORDER BY" in clause
-    assert "DESC, rowid" in clause
+    assert "DESC, artists_fts.rowid" in clause
     assert f"LIMIT {MAX_FUZZY_SEARCH_CANDIDATES}" in clause
     assert params["fuzzy_0_fts"] == '"nir" OR "irv" OR "rvn" OR "vna"'
 
@@ -62,6 +62,47 @@ def test_fuzzy_search_clause_caps_candidates_in_fts_query() -> None:
         ).fetchall()
 
     assert len(rows) == MAX_FUZZY_SEARCH_CANDIDATES
+
+
+def test_fuzzy_search_clause_applies_filters_before_candidate_limit() -> None:
+    """The candidate cap is applied after scoped filters, preserving eligible rows."""
+    params: dict[str, object] = {}
+    clause = fuzzy_search_clause("artists", ["Nirvna"], params, ["artists.allowed = 1"])
+    assert clause is not None
+    with sqlite3.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE artists (item_id INTEGER, allowed INTEGER)")
+        connection.execute(
+            "CREATE VIRTUAL TABLE artists_fts USING fts5(search_name, tokenize='trigram')"
+        )
+        candidates = [
+            (item_id, "nirvna artist", int(item_id == MAX_FUZZY_SEARCH_CANDIDATES))
+            for item_id in range(MAX_FUZZY_SEARCH_CANDIDATES + 1)
+        ]
+        connection.executemany(
+            "INSERT INTO artists (item_id, allowed) VALUES (?, ?)",
+            [(item_id, allowed) for item_id, _, allowed in candidates],
+        )
+        connection.executemany(
+            "INSERT INTO artists_fts (rowid, search_name) VALUES (?, ?)",
+            [(item_id, name) for item_id, name, _ in candidates],
+        )
+
+        rows = connection.execute(
+            f"SELECT artists.item_id FROM artists WHERE {clause}", params
+        ).fetchall()
+
+    assert rows == [(MAX_FUZZY_SEARCH_CANDIDATES,)]
+
+
+def test_fuzzy_search_clause_matches_short_numeric_variants_with_like() -> None:
+    """Short numeric terms use the search-name LIKE fallback instead of FTS trigrams."""
+    params: dict[str, object] = {}
+    clause = fuzzy_search_clause("albums", ["twenty one", "21"], params, ["albums.allowed = 1"])
+
+    assert clause is not None
+    assert "albums.search_name LIKE :fuzzy_1_short" in clause
+    assert "albums.allowed = 1" in clause
+    assert params["fuzzy_1_short"] == "%21%"
 
 
 def test_fuzzy_search_supports_typos_and_number_forms() -> None:
@@ -126,6 +167,33 @@ async def test_artist_search_fuzzy_matches_number_variants(query: str, candidate
     assert hydration_call.kwargs["extra_query_parts"][0] == "artists.item_id IN :search_item_ids"
     assert hydration_call.kwargs["extra_query_params"]["search_item_ids"] == ["1"]
     assert hydration_call.kwargs["summary"] is False
+
+
+async def test_related_title_fuzzy_search_matches_spoken_short_number() -> None:
+    """Artist-constrained fuzzy title search expands and normalizes spoken numbers."""
+    artist = Artist(item_id="42", provider="library", name="Adele", provider_mappings=set())
+    candidate = Album(item_id="5", provider="library", name="21", provider_mappings=set())
+    controller = cast("Any", AlbumsController.__new__(AlbumsController))
+    controller.media_type = MediaType.ALBUM
+    controller.db_table = "albums"
+    controller.get_library_items_by_query = AsyncMock(side_effect=[[], [candidate], [candidate]])
+    controller._ensure_provider_filter = Mock(return_value=None)
+    controller._provider_filter_clause = Mock(return_value="provider_scope")
+    controller.listing_filter = Mock(return_value=[])
+    fuzzy_search = Mock(side_effect=lambda _query, candidates, limit, **_kwargs: candidates[:limit])
+
+    with patch("music_assistant.controllers.music.media.base.fuzzy_search_items", fuzzy_search):
+        results = await controller._search_library_items_by_artists("twenty one", [artist], 5)
+
+    assert results == [candidate]
+    candidate_call = controller.get_library_items_by_query.await_args_list[1]
+    assert "albums.search_name LIKE :fuzzy_1_short" in candidate_call.kwargs["extra_query_parts"][0]
+    assert candidate_call.kwargs["extra_query_params"]["fuzzy_1_short"] == "%21%"
+    assert any(
+        "related_artist.artist_id = :search_artist_id_0" in part
+        for part in candidate_call.kwargs["extra_query_parts"]
+    )
+    assert fuzzy_search.call_args.kwargs["normalize_numbers"] is True
 
 
 async def test_search_skips_fuzzy_lookup_when_exact_results_fill_limit() -> None:
