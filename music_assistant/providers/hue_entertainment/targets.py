@@ -1,8 +1,9 @@
 """
 Light targets: where a Hue Lights Sync player streams its light frames to.
 
-A target is an entertainment area on the paired Hue bridge, or a set of Hue lamps on ZHA
-that is streamed to through ZHA's Ziggurat server.
+A target is an entertainment area on the paired Hue bridge, or a set of Hue lamps streamed
+to over Zigbee: on ZHA through its Ziggurat server, or on Zigbee2MQTT through its Hue
+entertainment extension, which speaks the same protocol.
 """
 
 from __future__ import annotations
@@ -24,11 +25,18 @@ from .constants import CONF_CLIENTKEY, CONF_USERNAME
 from .zigbee import ZhaUnavailableError, stream_info
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from hue_entertainment import EntertainmentArea, LightColorCommand
     from hue_entertainment.api import HueEntertainmentAPI
 
+    from music_assistant.mass import MusicAssistant
+
     from .provider import HueEntertainmentProvider
     from .zigbee import ZhaDevice
+
+    # looks up the websocket URL to stream to and the network's devices by IEEE
+    type StreamInfo = Callable[[MusicAssistant], Awaitable[tuple[str, dict[str, ZhaDevice]]]]
 
 LOGGER = logging.getLogger(__name__)
 
@@ -185,7 +193,7 @@ class HueAreaTarget:
 
 class ZigbeeTarget:
     """
-    Hue lamps on ZHA, streamed to through ZHA's Ziggurat server.
+    Hue lamps streamed to over Zigbee: on ZHA through Ziggurat, or on Zigbee2MQTT.
 
     Music Assistant streams to one Zigbee target at a time: a start takes the stream over
     from the target that has it, which restores its lamps and stays parked until closed.
@@ -200,7 +208,13 @@ class ZigbeeTarget:
     _restoring: ClassVar[set[asyncio.Task[None]]] = set()
 
     def __init__(
-        self, provider: HueEntertainmentProvider, lights: list[tuple[str, int]], name: str
+        self,
+        provider: HueEntertainmentProvider,
+        lights: list[tuple[str, int]],
+        name: str,
+        *,
+        network: str = "ZHA",
+        lookup: StreamInfo | None = None,
     ) -> None:
         """
         Initialize the target (no network I/O until :meth:`start`).
@@ -209,9 +223,14 @@ class ZigbeeTarget:
         :param lights: The lamps as (IEEE, zones) in channel order; each zone of a gradient
             lamp gets a channel of its own.
         :param name: Display name of the target's player.
+        :param network: Name of the Zigbee integration the lamps are on, for logs and the
+            product name.
+        :param lookup: Returns the URL to stream to and the devices; ZHA's when omitted.
         """
         self._provider = provider
         self._name = name
+        self._network = network
+        self._lookup = lookup
         self._zones = [(ieee, zone) for ieee, zones in lights for zone in range(zones)]
         last = len(self._zones) - 1
         # the channels on an evenly spaced row from left (-1) to right (1)
@@ -245,7 +264,7 @@ class ZigbeeTarget:
     @property
     def product_name(self) -> str:
         """Return the product name shown for the target's player."""
-        return "Hue Lights (ZHA)"
+        return f"Hue Lights ({self._network})"
 
     @property
     def is_streaming(self) -> bool:
@@ -256,17 +275,18 @@ class ZigbeeTarget:
         """
         Take the Zigbee stream over and open it to the lamps.
 
-        Lamps that are no longer in ZHA are skipped. When a newer start takes the stream over
-        before this one completes, this returns without streaming. While another app streams
-        to one of the lamps, this returns without streaming and the stream starts by itself
-        once the lamps are free.
+        Lamps that are no longer on the Zigbee network are skipped. When a newer start takes
+        the stream over before this one completes, this returns without streaming. While
+        another app streams to one of the lamps, this returns without streaming and the stream
+        starts by itself once the lamps are free.
 
         :raises TargetUnavailableError: When the Home Assistant plugin is not connected, ZHA
-            does not run on Ziggurat, or none of the lamps is in ZHA.
-        :raises ZigguratError: When Ziggurat can not be reached.
+            does not run on Ziggurat, or none of the lamps is on the Zigbee network.
+        :raises ZigguratError: When Ziggurat or the Zigbee2MQTT extension can not be reached.
         """
+        lookup = self._lookup or stream_info
         try:
-            url, devices = await stream_info(self._provider.mass)
+            url, devices = await lookup(self._provider.mass)
         except ZhaUnavailableError as err:
             raise TargetUnavailableError(str(err)) from err
         lights = self._zigbee_lights(devices)
@@ -344,8 +364,8 @@ class ZigbeeTarget:
         """
         Return the channels with their lamp's current network address and name.
 
-        :param devices: The ZHA devices by IEEE.
-        :raises TargetUnavailableError: When none of the lamps is in ZHA.
+        :param devices: The devices on the Zigbee network by IEEE.
+        :raises TargetUnavailableError: When none of the lamps is on the Zigbee network.
         """
         lights: list[ZigbeeLight] = []
         missing: list[str] = []
@@ -356,10 +376,13 @@ class ZigbeeTarget:
             elif zone == 0:
                 missing.append(ieee)
         if not lights:
-            msg = "none of the lamps is in ZHA"
+            msg = f"none of the lamps is in {self._network}"
             raise TargetUnavailableError(msg)
         if missing:
             LOGGER.warning(
-                "Lamps of '%s' no longer in ZHA, skipped: %s", self._name, ", ".join(missing)
+                "Lamps of '%s' no longer in %s, skipped: %s",
+                self._name,
+                self._network,
+                ", ".join(missing),
             )
         return lights
