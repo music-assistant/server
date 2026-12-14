@@ -6,12 +6,12 @@ Brotli>=1.0.9
 aioaudiobookshelf==0.2.2
 aiodns>=4.0.4
 aiofiles==25.1.0
-aiohttp==3.14.4
+aiohttp==3.14.5
 aiohttp_asyncmdnsresolver==0.2.0
 aiohttp-fast-zlib==0.3.0
 aiohttp-socks==0.12.0
 aiojellyfin==0.14.1
-aiolibdatachannel @ git+https://github.com/music-assistant/aiolibdatachannel@feat/certpem-testdrive
+aiolibdatachannel @ git+https://github.com/music-assistant/aiolibdatachannel@950e7f0fef33000e701bae48e4872913cebbcc9a
 aiomusiccast==0.15.0
 aiosendspin[server]==13.1.0
 aioslimproto==3.6.14
@@ -19,7 +19,7 @@ aiosonos==0.5.2
 aiosqlite==0.22.1
 aiosxm==0.3.1
 aiovban==1.1.0
-alexapy==1.40.0
+alexapy==1.40.1
 async-upnp-client==0.49.0
 audible==0.13.1
 auntie-sounds==3.3.2
@@ -49,7 +49,7 @@ librosa==1.0.0
 lifx-entertainment==0.1.0
 lyricsgenius==3.12.2
 markdownify==1.2.3
-mashumaro==3.22
+mashumaro==3.23
 meteorjson==3.13.0
 meteorjson-orjson==0.1.0
 modern_colorthief==0.3.0
@@ -112,7 +112,7 @@ ya-passport-auth[ma]==2.2.0
 yadisk==3.4.1
 yandex-music[async]==3.2.3
 yappi @ git+https://github.com/sumerc/yappi@d6593ea0bce0a13c65bd44511c3cee858b5985e8
-yoto-api==4.6.0
+yoto-api==4.6.1
 ytmusicapi==1.12.3
 zeroconf==0.151.5
 zvuk-music[async]==0.6.3
