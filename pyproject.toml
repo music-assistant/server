@@ -50,8 +50,8 @@ dependencies = [
   "torch==2.13.0",
   "torchaudio==2.11.1",
   "gql[all]==4.4.0",
-  # TEMPORARY test-drive pin — replace with PyPI release before merge (see webrtc_aiolibdatachannel_plan.md Phase C)
-  "aiolibdatachannel @ git+https://github.com/music-assistant/aiolibdatachannel@feat/certpem-testdrive",
+  # our fork adds certificate_pem/key_pem (persistent DTLS identity), which upstream has not released yet
+  "aiolibdatachannel @ git+https://github.com/music-assistant/aiolibdatachannel@950e7f0fef33000e701bae48e4872913cebbcc9a",
   "pyjwt[crypto]>=2.10.1",
 ]
 description = "Music Assistant"
