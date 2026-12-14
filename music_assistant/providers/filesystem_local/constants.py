@@ -17,6 +17,9 @@ CONF_AUTHOR_NARRATOR_REPARSE_DONE = "author_narrator_reparse_done"
 # Hidden conf: Do we still need to store the folder signature of multi-file audiobooks?
 CONF_CHAPTER_FOLDER_REPARSE_DONE = "chapter_folder_reparse_done"
 
+# Hidden conf: Do we still need to remove the extra books stored for the files of one audiobook?
+CONF_MULTI_BOOK_FOLDER_REPARSE_DONE = "multi_book_folder_reparse_done"
+
 # Hidden conf: Do we still need to prune dead mappings/ images of albums and artists?
 CONF_STALE_REFS_PRUNE_DONE = "stale_refs_prune_done"
 
