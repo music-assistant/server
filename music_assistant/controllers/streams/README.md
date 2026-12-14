@@ -133,7 +133,7 @@ Supporting modules in `helpers/`:
 ### Buffer Modes
 
 - **SEEKABLE** (tracks): Maintains a deque of 1-second PCM chunks with seek support. Old chunks are discarded when the buffer reaches max size, keeping a fifth of the window, at most 60 seconds (`PLAYED_AUDIO_RETENTION`), of played audio for skipping back: 12 seconds on Minimal, 60 on Balanced and Maximum
-- **ROLLING** (radio/non-seekable): Short FIFO buffer (~15 seconds) where the consumer pops chunks sequentially
+- **ROLLING** (radio/non-seekable): Short FIFO buffer (~15 seconds) where the consumer pops chunks sequentially. A radio station has no start: a request for any position joins its buffer where it is, while its source runs and no other request reads it, so a player that asks twice at the start (a Sonos does) gets one stream of the station. A request that would share the buffer with another reader gets a buffer of its own, as each chunk goes to one reader only. An item that can not seek but has a start gets a new buffer when asked for audio that was already read
 
 ### Filling and Reading
 
