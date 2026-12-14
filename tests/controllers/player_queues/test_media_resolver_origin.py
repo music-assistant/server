@@ -19,6 +19,7 @@ import pytest
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
 from music_assistant_models.enums import ContentType, ExternalID, MediaType, ProviderSharing
+from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.helpers import get_global_cache_value, set_global_cache_values
 from music_assistant_models.media_items import (
     Album,
@@ -296,6 +297,14 @@ def _album(provider: str = "library") -> Album:
     )
 
 
+def _in_library_album() -> Album:
+    """Build the album being played as a library album the user added to the library."""
+    album = _album()
+    for mapping in album.provider_mappings:
+        mapping.in_library = True
+    return album
+
+
 def _two_sources_and_a_bonus() -> AlbumListing:
     """
     Return an album whose two tracks are on the files and on Tidal, in hi-res, plus a bonus.
@@ -493,9 +502,37 @@ async def test_an_album_outside_the_library_pins_its_tracks_to_their_own_copies(
 
 @pytest.mark.usefixtures("loaded_sources")
 async def test_an_album_plays_only_its_library_tracks_when_set_to() -> None:
-    """The album selection setting decides whether only the library tracks are listed."""
+    """The album selection setting decides whether an album in the library lists only those."""
     resolver = _album_resolver(mapped_album_listing([_track("t1", TIDAL)]))
     resolver.mass.config.get_raw_core_config_value = Mock(return_value="library_tracks")  # type: ignore[method-assign]
+
+    with _sources():
+        await resolver._resolve_media_items(_in_library_album())
+
+    cast("AsyncMock", resolver.mass.music.albums.playback_listing).assert_awaited_once_with(
+        "7", "library", in_library_only=True, sort_field=None, sort_direction=None
+    )
+
+
+@pytest.mark.usefixtures("loaded_sources")
+async def test_an_album_without_library_tracks_says_so_when_set_to_play_only_those() -> None:
+    """An album in the library none of whose tracks are in it fails with its own message."""
+    resolver = _album_resolver(mapped_album_listing([]))
+    resolver.mass.config.get_raw_core_config_value = Mock(return_value="library_tracks")  # type: ignore[method-assign]
+
+    with _sources(), pytest.raises(MediaNotFoundError) as err:
+        await resolver._resolve_media_items(_in_library_album())
+
+    assert err.value.translation_key == "no_library_tracks_in_album"
+
+
+@pytest.mark.usefixtures("loaded_sources")
+async def test_a_service_album_in_the_library_plays_only_its_library_tracks() -> None:
+    """An album opened from its service follows the setting when the user added it."""
+    resolver = _album_resolver(mapped_album_listing([_track("t1", TIDAL)]))
+    resolver.mass.config.get_raw_core_config_value = Mock(return_value="library_tracks")  # type: ignore[method-assign]
+    stored = cast("AsyncMock", resolver.mass.music.albums.get_library_item_by_prov_id)
+    stored.return_value = _in_library_album()
 
     with _sources():
         await resolver._resolve_media_items(_album(TIDAL))
@@ -503,6 +540,24 @@ async def test_an_album_plays_only_its_library_tracks_when_set_to() -> None:
     cast("AsyncMock", resolver.mass.music.albums.playback_listing).assert_awaited_once_with(
         "al1", TIDAL, in_library_only=True, sort_field=None, sort_direction=None
     )
+
+
+@pytest.mark.usefixtures("loaded_sources")
+async def test_an_album_stored_outside_the_library_plays_all_its_tracks() -> None:
+    """An album stored without being added to the library ignores the library tracks setting."""
+    resolver = _album_resolver(mapped_album_listing([_track("t1", TIDAL)]))
+    resolver.mass.config.get_raw_core_config_value = Mock(return_value="library_tracks")  # type: ignore[method-assign]
+    # the row an album opened from an artist's discography is stored under
+    stored = cast("AsyncMock", resolver.mass.music.albums.get_library_item_by_prov_id)
+    stored.return_value = _album()
+
+    with _sources():
+        resolved = await resolver._resolve_media_items(_album(TIDAL))
+
+    cast("AsyncMock", resolver.mass.music.albums.playback_listing).assert_awaited_once_with(
+        "al1", TIDAL, in_library_only=False, sort_field=None, sort_direction=None
+    )
+    assert [_pin(x) for x in resolved] == [(TIDAL, "t1")]
 
 
 @pytest.mark.usefixtures("loaded_sources")
@@ -1049,7 +1104,7 @@ async def test_an_album_playing_only_its_library_tracks_is_not_searched_for() ->
     resolver.mass.config.get_raw_core_config_value = Mock(return_value="library_tracks")  # type: ignore[method-assign]
 
     with _sources():
-        assert await resolver._resolve_media_items(_album(TIDAL)) == []
+        assert await resolver._resolve_media_items(_in_library_album()) == []
 
     cast("AsyncMock", resolver.mass.music.albums.link_playable_copy).assert_not_awaited()
 
