@@ -504,15 +504,23 @@ def _raop_record(address: str) -> AsyncServiceInfo:
     )
 
 
-def test_a_lan_address_in_the_172_private_range_replaces_an_ipv6_address(
-    airplay_player: AirPlayPlayer,
+@pytest.mark.parametrize(
+    "lan_address",
+    [
+        "10.0.1.60",  # class A private range
+        "172.20.1.60",  # class B private range
+        "192.168.1.60",  # class C private range
+    ],
+)
+def test_a_private_lan_address_replaces_an_ipv6_address(
+    airplay_player: AirPlayPlayer, lan_address: str
 ) -> None:
-    """A LAN such as 172.20.10.0/24 is not Docker: its IPv4 record must not be dropped."""
+    """A LAN address is not Docker: its IPv4 record must not be dropped."""
     airplay_player.address = "fde2:6c8d:f3f:4155::1"
 
-    airplay_player.set_discovery_info(_raop_record("172.20.10.101"), "Test Player")
+    airplay_player.set_discovery_info(_raop_record(lan_address), "Test Player")
 
-    assert airplay_player.address == "172.20.10.101"
+    assert airplay_player.address == lan_address
 
 
 def test_a_docker_bridge_address_does_not_replace_a_routable_address(
