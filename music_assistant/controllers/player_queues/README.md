@@ -816,7 +816,10 @@ the global value.
 
 How artists and albums expand into tracks: an artist plays its top tracks, its library tracks,
 its library tracks with the top tracks as fallback (`prefer_library`), or the tracks of its library
-albums; an album plays all of its tracks or only its library tracks. An artist plays its tracks
+albums; an album plays all of its tracks or only its library tracks. Like the artist setting,
+the album setting applies only to an album the user added to the library: any other album, such as
+one stored when it was opened from an artist's discography, plays all of its tracks. An album in
+the library none of whose tracks are in it fails with its own message. An artist plays its tracks
 shuffled, or its library albums in random or release order. An album played on its own goes
 through `_resolve_album`: one source, the album's loudness, and the play credited to the album.
 Inside an artist, a genre or an Endless Mix its tracks come from the album's track listing
