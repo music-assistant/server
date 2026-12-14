@@ -92,6 +92,7 @@ if TYPE_CHECKING:
 _CONTROL_RECONNECT_INITIAL_DELAY: Final[float] = 30.0
 _CONTROL_RECONNECT_MAX_DELAY: Final[float] = 600.0
 _WAKE_TIMEOUT: Final[float] = 10.0
+_CONNECTION_WAIT_TIMEOUT: Final[float] = 10.0
 _SPEAKER_CONNECT_TIMEOUT: Final[float] = 10.0
 _VOLUME_READ_TIMEOUT: Final[float] = 2.0
 
@@ -195,6 +196,9 @@ class AirPlayControlPlayer(AirPlayPlayer):
         self._speaker_listener: _AirPlayStateListener | None = None
         self._connection_task: asyncio.Task[None] | None = None
         self._connection_lock = asyncio.Lock()
+        # set while no connection pass runs, so a command can wait for the one that does
+        self._connection_idle = asyncio.Event()
+        self._connection_idle.set()
         self._reconnect_delay = _CONTROL_RECONNECT_INITIAL_DELAY
         self._reconnect_wakeup = asyncio.Event()
         self._power_on_event = asyncio.Event()
@@ -305,6 +309,11 @@ class AirPlayControlPlayer(AirPlayPlayer):
         """Turn the controlled device on or off."""
         feature = FeatureName.TurnOn if powered else FeatureName.TurnOff
         device = self._device_for_power_feature(feature)
+        if device is None and not self._connection_idle.is_set():
+            # POWER is advertised for a stored pairing that may still be connecting
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._connection_idle.wait(), _CONNECTION_WAIT_TIMEOUT)
+            device = self._device_for_power_feature(feature)
         if device is None:
             raise PlayerCommandFailed(f"Power control is unavailable for {self.display_name}")
         if powered:
@@ -565,7 +574,11 @@ class AirPlayControlPlayer(AirPlayPlayer):
         """Connect control services and retry transient failures."""
         while not self._unloading:
             self._reconnect_wakeup.clear()
-            retry = await self._connect_control_services()
+            self._connection_idle.clear()
+            try:
+                retry = await self._connect_control_services()
+            finally:
+                self._connection_idle.set()
             if self._reconnect_wakeup.is_set():
                 # a channel dropped during this pass
                 continue

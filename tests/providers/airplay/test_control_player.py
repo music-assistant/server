@@ -299,6 +299,79 @@ async def test_power_command_refuses_transient_mrp_tunnels() -> None:
     device.power.turn_on.assert_not_called()
 
 
+async def test_power_waits_for_the_control_connection_being_made() -> None:
+    """A power command while the stored pairing still connects is served once it connects."""
+    player = _make_control_player(setup_data={CONF_COMPANION_CREDENTIALS: "companion-creds"})
+    device = MagicMock(spec=AppleTV)
+    device.features.in_state.side_effect = lambda _state, feature: feature == FeatureName.TurnOn
+    device.power.turn_on = AsyncMock(
+        side_effect=lambda: player._handle_power_update("companion", PowerState.On)
+    )
+    connecting = asyncio.Event()
+    connected = asyncio.Event()
+
+    async def _connect() -> bool:
+        connecting.set()
+        await connected.wait()
+        player._companion_device = device
+        return False
+
+    with patch.object(player, "_connect_control_services", side_effect=_connect):
+        connection = asyncio.create_task(player._connection_loop())
+        await connecting.wait()
+        power = asyncio.create_task(player.power(True))
+        await asyncio.sleep(0)
+        assert not power.done()
+
+        connected.set()
+        await asyncio.wait_for(power, 1)
+        await connection
+
+    device.power.turn_on.assert_awaited_once()
+    assert player.powered is True
+
+
+async def test_power_fails_right_away_without_a_connection_being_made() -> None:
+    """Without a connection pass running, an unavailable power control fails at once."""
+    player = _make_control_player(setup_data={CONF_COMPANION_CREDENTIALS: "companion-creds"})
+
+    with pytest.raises(PlayerCommandFailed):
+        await asyncio.wait_for(player.power(True), 1)
+
+
+@pytest.mark.parametrize("ending", ["failed", "cancelled"])
+async def test_power_fails_once_a_connection_pass_ends_without_power_control(
+    ending: str,
+) -> None:
+    """A power command waiting on a pass that connects nothing fails as soon as it ends."""
+    player = _make_control_player(setup_data={CONF_COMPANION_CREDENTIALS: "companion-creds"})
+    connecting = asyncio.Event()
+    failing = asyncio.Event()
+
+    async def _connect() -> bool:
+        connecting.set()
+        await failing.wait()
+        return True
+
+    with patch.object(player, "_connect_control_services", side_effect=_connect):
+        task = asyncio.create_task(player._connection_loop())
+        await connecting.wait()
+        power = asyncio.create_task(player.power(True))
+        await asyncio.sleep(0)
+        assert not power.done()
+
+        if ending == "cancelled":
+            task.cancel()
+        else:
+            failing.set()
+        with pytest.raises(PlayerCommandFailed):
+            await asyncio.wait_for(power, 1)
+        # a failed pass leaves the loop waiting out its backoff
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
 def test_native_transport_features_follow_live_capabilities() -> None:
     """External next/previous controls are advertised only while available."""
     player = _make_control_player()
