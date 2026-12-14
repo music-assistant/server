@@ -339,3 +339,42 @@ def test_recommended_playable_items_fill_required_fields() -> None:
 def test_recommended_playable_items_empty_without_wave_list() -> None:
     """Old or non-wave queues simply yield no recommended items."""
     assert recommended_playable_items({"playable_list": []}, set()) == []
+
+
+def test_wave_append_advances_recommendations_for_phone_next() -> None:
+    """Phone Next uses the first recommendation to replace the last queued item."""
+    items = [{"playable_id": value} for value in ("673674", "45293719", "115431364", "40967491")]
+    wave = {"recommended_playable_list": items[1:], "entity_options": {"keep": True}}
+    state: dict[str, Any] = {
+        "player_queue": {
+            "entity_type": "RADIO",
+            "current_playable_index": 0,
+            "playable_list": items[:2],
+            "queue": {"wave_queue": wave},
+        }
+    }
+
+    replace_items(state, items[:3])
+    published = state["player_queue"]["queue"]["wave_queue"]
+    assert published["recommended_playable_list"] == items[2:]
+    assert published["entity_options"] == {"keep": True}
+    assert wave["recommended_playable_list"] == items[1:]
+
+    state["player_queue"]["current_playable_index"] = 1
+    replace_items(state, items)
+    assert state["player_queue"]["queue"]["wave_queue"]["recommended_playable_list"] == items[3:]
+
+
+def test_wave_rotor_append_replaces_exhausted_recommendations() -> None:
+    """A stale native recommendation cannot overwrite a new rotor track on phone Next."""
+    items = [{"playable_id": value} for value in ("a", "b", "c")]
+    state: dict[str, Any] = {
+        "player_queue": {
+            "entity_type": "RADIO",
+            "current_playable_index": 0,
+            "playable_list": items[:2],
+            "queue": {"wave_queue": {"recommended_playable_list": items[1:2]}},
+        }
+    }
+    replace_items(state, items)
+    assert state["player_queue"]["queue"]["wave_queue"]["recommended_playable_list"] == items[2:]

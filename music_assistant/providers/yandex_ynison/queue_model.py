@@ -193,6 +193,8 @@ def replace_items(player_state: dict[str, Any], items: list[dict[str, Any]]) -> 
     queue = dict(player_state["player_queue"])
     old_count = len(queue.get("playable_list", []))
     queue["playable_list"] = list(items)
+    if len(items) > old_count and queue.get("entity_type") in RADIO_ENTITY_TYPES:
+        _align_wave_recommendations(queue, items)
     shuffle = queue.get("shuffle_optional")
     dropped = 0
     if isinstance(shuffle, dict) and isinstance(shuffle.get("playable_indices"), list):
@@ -326,3 +328,29 @@ def recommended_playable_items(
         if len(items) >= limit:
             break
     return items
+
+
+def _align_wave_recommendations(queue: dict[str, Any], items: list[dict[str, Any]]) -> None:
+    """Keep the wave preview consistent with the appended queue tail."""
+    inner = queue.get("queue")
+    if not isinstance(inner, Mapping):
+        return
+    wave = inner.get("wave_queue")
+    if not isinstance(wave, Mapping):
+        return
+    recommended = wave.get("recommended_playable_list")
+    if not isinstance(recommended, list) or not recommended:
+        return
+
+    # Android Next replaces the last playable with the first recommendation.
+    # Leaving the old preview here makes the phone queue the same track again.
+    queued = {item.get("playable_id") for item in items}
+    remaining = [
+        item
+        for item in recommended
+        if isinstance(item, Mapping) and item.get("playable_id") not in queued
+    ]
+    queue["queue"] = {
+        **inner,
+        "wave_queue": {**wave, "recommended_playable_list": [items[-1], *remaining]},
+    }

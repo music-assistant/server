@@ -2602,6 +2602,73 @@ class TestRadioReplenishmentLimit:
         assert result is not None
         assert [item["playable_id"] for item in result] == ["old", "new1"]
 
+    async def test_rotor_tail_rechecks_queue_and_current_track(self) -> None:
+        """Use the remaining batch across phone edits, skipping queued and playing items."""
+        provider = _make_provider()
+        client = _mock_ynison(_make_ynison_state(playable_list=[{"playable_id": "old"}]))
+        provider._ynison = client
+        provider._yandex_provider = MagicMock(available=True)
+        fetch = AsyncMock(
+            side_effect=[
+                ([_prefetch_track(i) for i in ("a", "b", "b", "c", "d", "e")], "batch1"),
+                ([_prefetch_track("f")], "batch2"),
+            ]
+        )
+        provider._yandex_provider.get_rotor_station_tracks = fetch
+        items = [{"playable_id": "old"}]
+        first = await provider._replenish_radio_queue("station", "RADIO", items, limit=1)
+        assert first is not None
+        assert [i["playable_id"] for i in first] == ["old", "a"]
+
+        client.queue_generation += 1
+        client.state.player_state["player_queue"]["playable_list"] = [{"playable_id": "c"}]
+        second = await provider._replenish_radio_queue(
+            "station", "RADIO", [*first, {"playable_id": "b"}], limit=1
+        )
+        assert second is not None
+        assert [i["playable_id"] for i in second] == ["old", "a", "b", "d"]
+        assert second[-1]["track_info"] == {"batch_id_optional": "batch1"}
+        third = await provider._replenish_radio_queue("station", "RADIO", second, limit=1)
+        assert third is not None
+        assert third[-1]["playable_id"] == "e"
+        fetch.assert_awaited_once()
+        fourth = await provider._replenish_radio_queue("station", "RADIO", third, limit=1)
+        assert fourth is not None
+        assert fourth[-1]["playable_id"] == "f"
+        fetch.assert_awaited_with("station", queue="e")
+
+    @pytest.mark.parametrize("change", ["station", "session", "replacement", "handoff"])
+    async def test_rotor_tail_expires_with_wave(self, change: str) -> None:
+        """A different wave or owner must not inherit unpublished tracks."""
+        provider = _make_provider()
+        client = _mock_ynison()
+        provider._ynison = client
+        session = {"session_id": "wave1"}
+        client.state.player_state["player_queue"]["queue"] = {
+            "wave_queue": {"entity_options": {"wave_entity_optional": session}}
+        }
+        provider._yandex_provider = MagicMock(available=True)
+        provider._yandex_provider.get_rotor_station_tracks = AsyncMock(
+            side_effect=[
+                ([_prefetch_track("a"), _prefetch_track("stale")], "batch1"),
+                ([_prefetch_track("fresh")], "batch2"),
+            ]
+        )
+        first = await provider._replenish_radio_queue(
+            "station", "RADIO", [{"playable_id": "old"}], limit=1
+        )
+        assert first is not None
+        if change == "session":
+            session["session_id"] = "wave2"
+        elif change == "replacement":
+            first = [{"playable_id": "other"}]
+        elif change == "handoff":
+            provider._clear_active_player()
+        station = "other" if change == "station" else "station"
+        result = await provider._replenish_radio_queue(station, "RADIO", first, limit=1)
+        assert result is not None
+        assert result[-1]["playable_id"] == "fresh"
+
 
 class TestRadioReplenishmentErrors:
     """Radio queue fallback owns typed MA failures only."""

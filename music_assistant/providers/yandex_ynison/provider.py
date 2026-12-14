@@ -232,9 +232,10 @@ class YandexYnisonProvider(PluginProvider):
         self._last_player_update_time: float = 0.0
         self._prefetched_list: list[dict[str, Any]] | None = None
         self._prefetched_queue_generation: int | None = None
-        # Unpublished tracks from the last rotor fallback batch. Keyed by
-        # station only: Ynison reindexes the queue on ordinary peer edits and
-        # a generation key would discard the tail almost immediately.
+        # Phone navigation changes the queue generation even within the same wave.
+        self._rotor_pending: list[dict[str, Any]] = []
+        self._rotor_wave: tuple[str, str | None] | None = None
+        self._rotor_anchor: str | None = None
         # Recommended ids this device already appended for the current
         # station. Ynison keeps returning the same recommended window even
         # when its queue echo briefly omits our appended item.
@@ -1703,6 +1704,7 @@ class YandexYnisonProvider(PluginProvider):
         self._last_volume_applied = None
         self._prefetched_list = None
         self._prefetched_queue_generation = None
+        self._rotor_pending.clear()
         self._command_idempotency.clear()
         if self._prefetch_task and not self._prefetch_task.done():
             self._prefetch_task.cancel()
@@ -2381,6 +2383,36 @@ class YandexYnisonProvider(PluginProvider):
             )
         return NavigationOutcome.FAILED
 
+    def _rotor_wave_key(self, entity_id: str) -> tuple[str, str | None]:
+        """Identify the wave even when the same station is started again."""
+        value: Any = self._ynison.state.player_state if self._ynison else None
+        for key in (
+            "player_queue",
+            "queue",
+            "wave_queue",
+            "entity_options",
+            "wave_entity_optional",
+            "session_id",
+        ):
+            if not isinstance(value, Mapping):
+                return entity_id, None
+            value = value.get(key)
+        return entity_id, value if isinstance(value, str) else None
+
+    def _take_rotor_pending(self, existing_ids: set[str]) -> dict[str, Any] | None:
+        """Return the next buffered track still absent from playback and the live queue."""
+        while self._rotor_pending:
+            pending = self._rotor_pending.pop(0)
+            pending_id = str(pending["playable_id"])
+            if pending_id in existing_ids:
+                continue
+            self._rotor_anchor = pending_id
+            self.logger.debug(
+                "Using buffered Rotor track %s (%d left)", pending_id, len(self._rotor_pending)
+            )
+            return pending
+        return None
+
     async def _replenish_radio_queue(
         self,
         entity_id: str,
@@ -2407,6 +2439,15 @@ class YandexYnisonProvider(PluginProvider):
 
         client = self._ynison
         generation = client.queue_generation if client else None
+
+        wave = self._rotor_wave_key(entity_id)
+        existing_ids = {str(item.get("playable_id", "")) for item in playable_list}
+        if self._rotor_wave != wave or self._rotor_anchor not in existing_ids or limit != 1:
+            self._rotor_pending.clear()
+        if client and client.state.current_track_id:
+            existing_ids.add(client.state.current_track_id)
+        if pending := self._take_rotor_pending(existing_ids):
+            return [*playable_list, pending]
 
         # Determine the last track ID for pagination from the raw queue tail.
         last_track_id: str | None = None
@@ -2437,11 +2478,8 @@ class YandexYnisonProvider(PluginProvider):
             self.logger.warning("No tracks returned for station %s", entity_id)
             return None
 
-        existing_ids = {str(item.get("playable_id", "")) for item in playable_list}
-        if last_track_id:
-            existing_ids.add(str(last_track_id))
         if client and client.state.current_track_id:
-            existing_ids.add(str(client.state.current_track_id))
+            existing_ids.add(client.state.current_track_id)
         fetched_ids = [str(getattr(track, "id", "")) for track in tracks]
         seen_ids = set(existing_ids)
         unique_tracks: list[Any] = []
@@ -2464,8 +2502,6 @@ class YandexYnisonProvider(PluginProvider):
             len(duplicates),
             batch_id,
         )
-        if limit is not None:
-            unique_tracks = unique_tracks[:limit]
         if not unique_tracks:
             self.logger.warning(
                 "Rotor batch for station %s only repeated tracks already in the queue",
@@ -2477,6 +2513,12 @@ class YandexYnisonProvider(PluginProvider):
             playable_list[0].get("from", "") if playable_list else "",
             batch_id=batch_id,
         )
+        if limit == 1 and len(new_items) > 1:
+            self._rotor_wave = wave
+            self._rotor_anchor = str(new_items[0]["playable_id"])
+            self._rotor_pending = new_items[1:]
+        if limit is not None:
+            new_items = new_items[:limit]
         self.logger.info(
             "Fetched %d new tracks for station %s (batch=%s)",
             len(new_items),
