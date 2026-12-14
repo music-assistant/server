@@ -572,12 +572,13 @@ class LiveProgrammeConverter(BaseConverter):
 class BrowseConverter(BaseConverter):
     """Converts browsable objects like menus, categories, collections."""
 
-    ConvertableTypes = MenuItem | Category | Collection | Schedule | RecommendedMenuItem | Playlist
+    ConvertableTypes = (
+        MenuItem | Category | Collection | Schedule | RecommendedMenuItem | Playlist | ScheduleItem
+    )
     OutputTypes = BrowseFolder | RecommendationFolder
 
     def can_convert(self, source_obj: Any) -> bool:
         """Check if this converter can convert to a Browsable object."""
-        can_convert = False
         if self.context.force_type:
             can_convert = issubclass(self.context.force_type, self.OutputTypes)
         else:
@@ -596,6 +597,8 @@ class BrowseConverter(BaseConverter):
             return self._convert_category_or_collection(source_obj)
         if isinstance(source_obj, Schedule):
             return self._convert_schedule(source_obj)
+        if isinstance(source_obj, ScheduleItem):
+            return self._convert_schedule_item(source_obj)
         if isinstance(source_obj, RecommendedMenuItem):
             return await self._convert_recommended_item(source_obj)
         self.logger.error(
@@ -666,6 +669,20 @@ class BrowseConverter(BaseConverter):
             translation_key="schedule",
             provider=self.context.provider.instance_id,
             path=self._build_path("schedule"),
+        )
+
+    def _convert_schedule_item(self, schedule_item: ScheduleItem) -> BrowseFolder:
+        """Convert ScheduleItem to BrowseFolder."""
+        return BrowseFolder(
+            item_id="",
+            name=programme_title(schedule_item, self.context.title_parts),
+            provider=self.context.provider.instance_id,
+            path="/".join(self.context.path_parts) if self.context.path_parts else "",
+            image=ImageProvider.create_image(
+                url=schedule_item.image_url, provider=self.context.provider.instance_id
+            )
+            if schedule_item.image_url
+            else None,
         )
 
     async def _convert_recommended_item(self, item: RecommendedMenuItem) -> RecommendationFolder:
