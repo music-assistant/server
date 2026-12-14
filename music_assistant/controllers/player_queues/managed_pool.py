@@ -439,6 +439,10 @@ class ManagedPool:
             self._materialized.pop(queue_id, None)
         if exhausted:
             self._retire_sources(queue_id, exhausted)
+            # a batch is published by its load, once its songs are on the queue: an update before
+            # that would drop the used-up sources its last songs come from
+            if not chosen:
+                self.queues.signal_update(queue_id)
 
     async def _page_in(self, mat: _MaterializedSource) -> None:
         """Pull the next as-yet-unseen tracks from a larger-than-cap source as its deque drains."""
@@ -477,8 +481,6 @@ class ManagedPool:
         self.logger.debug(
             "Finite source(s) exhausted on queue %s; %d source(s) remain", queue_id, len(remaining)
         )
-        # no update is signalled here: it would drop the used-up sources from the queue's sources
-        # before the batch with their last songs is on the queue, which signals it instead
 
 
 def allocate_refill(

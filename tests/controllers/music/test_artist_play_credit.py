@@ -88,8 +88,10 @@ async def _add_album(mass: MusicAssistant, name: str, artists: list[Artist]) -> 
 
 
 def _queue_data(items: list[QueueItem]) -> PlayerQueueData:
-    """Build the queue record the album-credit decision reads (only its items matter)."""
-    return PlayerQueueData(queue=cast("PlayerQueue", Mock(queue_id="q1")), items=list(items))
+    """Build the queue record the album-credit decision reads (a queue without a mix)."""
+    return PlayerQueueData(
+        queue=cast("PlayerQueue", Mock(queue_id="q1", is_dynamic=False)), items=list(items)
+    )
 
 
 def _library_album(item_id: str, name: str) -> Album:

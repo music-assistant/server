@@ -116,3 +116,34 @@ async def test_an_album_on_a_queue_without_a_mix_plays_as_an_album() -> None:
     assert not ctrl._queue_data["q1"].play_next_item_ids
     assert all(ctrl._plays_as_album_track(song) for song in songs)
     assert _credits(ctrl, songs) == [ALBUM.uri, None, None, None, None]
+
+
+async def test_the_album_song_that_plays_stays_picked_when_more_is_picked_to_play_next() -> None:
+    """The album song that plays keeps its album loudness and credit when more is picked next."""
+    ctrl = _queue(mix=True)
+    await ctrl._handle_play_media("q1", ALBUM, QueueOption.NEXT)
+    queue_data = ctrl._queue_data["q1"]
+    songs = _album_songs(ctrl)
+    # the player plays the first song of the album
+    queue_data.queue.current_index = queue_data.queue.index_in_buffer = queue_data.items.index(
+        songs[0]
+    )
+    wish = _track("wish", artist="Wish")
+    ctrl._media_resolver._resolve_media_items = AsyncMock(  # type: ignore[method-assign]
+        return_value=[ResolvedItem(wish)]
+    )
+
+    await ctrl._handle_play_media("q1", wish, QueueOption.NEXT)
+
+    # the new pick plays right behind the album song that plays
+    assert [item.media_item.item_id for item in queue_data.items if item.media_item] == [
+        "current",
+        "a0",
+        "wish",
+        "a1",
+        "a2",
+        "a3",
+        "a4",
+    ]
+    assert all(ctrl._plays_as_album_track(song) for song in songs)
+    assert _credits(ctrl, songs) == [ALBUM.uri, None, None, None, None]

@@ -3936,7 +3936,9 @@ class PlayerQueuesController(
 
     def _drop_used_up_sources(self, queue_data: PlayerQueueData) -> None:
         """Drop the used-up sources that neither the current nor an upcoming item comes from."""
-        upcoming = queue_data.items[queue_data.queue.current_index or 0 :]
+        queue = queue_data.queue
+        # a queue that played to its end stays parked on its last item, but plays none anymore
+        upcoming = [] if queue.ended else queue_data.items[queue.current_index or 0 :]
         played_from = {
             item.origin.container.uri for item in upcoming if item.origin and item.origin.container
         }

@@ -14,9 +14,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 from music_assistant_models.enums import QueueOption
+from music_assistant_models.media_items import Playlist, ProviderMapping
 
 from music_assistant.controllers.music.recency import RecencySnapshot
 from music_assistant.controllers.player_queues import PlayerQueuesController
+from music_assistant.controllers.player_queues.helpers import played_from_album
 
 from .test_play_next_on_dynamic_queue import (
     NOW,
@@ -169,3 +171,44 @@ async def test_clearing_the_queue_drops_the_used_up_sources() -> None:
 
     assert ctrl._queue_data["q1"].retired_source_items == []
     assert _source_uris(ctrl) == []
+
+
+async def test_a_mix_that_played_to_its_end_drops_its_used_up_sources() -> None:
+    """A mix that ended on a song of a used-up album no longer lists the album."""
+    album = _album("alb")
+    ctrl = _mix(album, [_track(f"a{i}", artist=f"AlbArtist{i}") for i in range(3)])
+    await ctrl._handle_play_media("q1", album, QueueOption.ADD)
+    queue_data = ctrl._queue_data["q1"]
+    # the mix ends on a song of the album
+    last_album = played_from_album(queue_data.items[-1])
+    assert last_album is not None
+    assert last_album.uri == album.uri
+
+    ctrl.mark_ended("q1")
+
+    assert queue_data.queue.current_index == len(queue_data.items) - 1
+    assert queue_data.retired_source_items == []
+    assert _source_uris(ctrl) == [STATION.uri]
+
+
+async def test_a_refill_that_only_uses_up_a_source_drops_it() -> None:
+    """A refill that picks nothing, but finds a playlist empty, drops it from the sources."""
+    ctrl = _mix(_album("alb"), [])
+    queue_data = ctrl._queue_data["q1"]
+    empty = Playlist(
+        item_id="empty",
+        provider="test",
+        name="Empty",
+        provider_mappings={
+            ProviderMapping(item_id="empty", provider_domain="test", provider_instance="test")
+        },
+    )
+    ctrl.store_sources(queue_data.queue, [STATION, empty])
+    # the station has nothing to offer either
+    ctrl.get_dynamic_source_tracks = AsyncMock(return_value=[])  # type: ignore[method-assign]
+
+    await ctrl._fill_dynamic_tracks("q1")
+
+    assert queue_data.source_items == [STATION]
+    assert queue_data.retired_source_items == []
+    assert _source_uris(ctrl) == [STATION.uri]

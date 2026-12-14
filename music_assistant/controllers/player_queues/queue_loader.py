@@ -1724,7 +1724,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         """
         Return the queue's play-next picks from the given index on, in their queue order.
 
-        The queue forgets the picks it no longer holds there.
+        The queue forgets the picks before its current item.
 
         :param queue_id: The queue to read.
         :param start: The first index that counts as upcoming.
@@ -1735,7 +1735,12 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             for item in queue_data.items[start:]
             if item.queue_item_id in queue_data.play_next_item_ids
         ]
-        queue_data.play_next_item_ids = {item.queue_item_id for item in picks}
+        # the current pick and those the player holds still play as picked to play next
+        queue_data.play_next_item_ids = {
+            item.queue_item_id
+            for item in queue_data.items[queue_data.queue.current_index or 0 :]
+            if item.queue_item_id in queue_data.play_next_item_ids
+        }
         return picks
 
     async def _get_similar_tracks(
