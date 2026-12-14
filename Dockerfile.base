@@ -147,8 +147,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Tags are mutable, so the fetched tag is verified against the pinned SHA. Renovate bumps
 # both together.
 # renovate: datasource=github-tags depName=mikebrady/shairport-sync
-ARG SHAIRPORT_VERSION=5.6.3
-ARG SHAIRPORT_SHA=7ce90d89529dd760488f20592a7cbff626672f6c
+ARG SHAIRPORT_VERSION=5.8.2
+ARG SHAIRPORT_SHA=28b969a4137090d59c7fc8c18c2e1665d6ef7822
 RUN set -x \
     && git init /tmp/shairport-sync \
     && cd /tmp/shairport-sync \
