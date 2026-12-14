@@ -490,10 +490,12 @@ Two refill paths share the same "running low" trigger:
   best-effort spaced so adjacent tracks avoid sharing an artist (seam-aware against the current
   tail). A finite item added once offers its tracks heard within the song window after its fresh
   ones (never one played within the duplicate gap), so a small playlist keeps its share next to an
-  endless source. A finite item leaves the sources once it has played through, or once a loaded
-  service the queue's user may play it from no longer finds it (or that user may play it from
-  none); when its fetch fails (its service throttled, unreachable or not loaded) it stays and is
-  fetched again on the next top-up.
+  endless source. A finite item leaves the sources once all of its tracks are on the queue, or
+  once a loaded service the queue's user may play it from no longer finds it (or that user may
+  play it from none); when its fetch fails (its service throttled, unreachable or not loaded) it
+  stays and is fetched again on the next top-up. A used-up item stays listed in `sources`, behind
+  the others, while the current or an upcoming item comes from it; the queue persists these items
+  (`retired_source_items`) and a snapshot or transfer takes them along with its sources.
 - **Autoplay** is the single "keep going" switch; what it appends is dispatched on the media type of
   the queue's last item, since that is the item the appended ones follow. Music continues with the
   configured mode: similar tracks (seeded from the enqueued items), an infinite library mix
@@ -653,13 +655,18 @@ and items played on their own):
   folder (an album folder below it, or an album a folder lists) plays as part of the folder it
   sits in: its tracks keep their pins but record that folder.
 - An artist, a genre or a finite radio station records itself without pinning anything.
+- A track the managed pool mixes in records the source it was picked from, pinned by the rules
+  above (an album to the copy it lists); a track added as a source has no origin.
 - An audiobook or podcast episode played on its own is pinned to the copy it was started from, so
   its progress and resume stay on that account. A single track played on its own has no origin.
 
 A track played from an album, or from the album's own folder, plays as part of that album: it
 uses the album loudness, and it is not crossfaded into the next track played from the same album
 unless the streams setting `allow_crossfade_same_album` is on. The first of those tracks to play to
-the end counts the album as played, once until the album is played again.
+the end counts the album as played, once until the album is played again. A track the managed
+pool mixes in from an album is marked `mixed_in` in its `extra_attributes` and plays on its own,
+also once the queue is no longer a mix: it gets neither the album loudness nor the album play
+(`helpers.played_as_part_of_album`).
 
 **Album source.** An album plays all of its tracks from one source. `_resolve_album` asks the Music
 Controller for the album's `playback_listing` (which entry each source lists for each track),

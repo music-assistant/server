@@ -2179,6 +2179,7 @@ class PlayerQueuesController(
             self.mass.cancel_task(task_id)
         self._clear(queue_id, skip_stop=True)
         saved = snapshot.data
+        queue_data.retired_source_items = list(saved.retired_source_items)
         self.store_sources(queue, list(saved.source_items))
         self._put_content_state(queue_id, saved, saved.queue.current_index, saved.queue.resume_pos)
         # the tracker's last state and flow stream describe the replaced content: left in place,
@@ -2220,6 +2221,10 @@ class PlayerQueuesController(
         queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
         # clients may only move or remove the items after this index
         queue.last_locked_index = self._locked_index(queue_id)
+        # mid-transition the items and the position do not match yet, so the used-up sources
+        # are settled by the first update after it
+        if queue_data.retired_source_items and not queue_data.transitioning:
+            self._drop_used_up_sources(queue_data)
         if items_changed:
             queue_data.items_cache_dirty = True
             self.mass.signal_event(EventType.QUEUE_ITEMS_UPDATED, object_id=queue_id, data=queue)
@@ -2405,33 +2410,18 @@ class PlayerQueuesController(
         """
         Hold the queue's full dynamic-source items server-side and project them onto `sources`.
 
+        The managed pool's used-up sources are listed behind them while their songs are still to
+        play.
+
         :param queue: The queue whose sources are being set.
-        :param items: The full source media items; an empty list clears the queue's sources.
+        :param items: The full source media items; an empty list clears the queue's sources,
+            the used-up ones included.
         """
-        self._queue_data[queue.queue_id].source_items = items
-        # keep every occurrence server-side (a source added more than once weights it up in the
-        # managed pool), but expose only the distinct container sources on the wire for clients to
-        # show. Individual items (tracks, live radio streams, podcast episodes, ...) are omitted; see
-        # `_WIRE_SOURCE_MEDIA_TYPES`. Autoplay/pool refill reads the full `source_items` above, not
-        # this projected list, so it is unaffected.
-        seen: set[str] = set()
-        sources: list[ItemMapping] = []
-        for item in items:
-            # a finite radio is a container too, unlike a live stream (dynamic stations
-            # pass is_dynamic_source); its uri is also how the AI Radio DJ finds its show
-            if (
-                item.media_type not in _WIRE_SOURCE_MEDIA_TYPES
-                and not is_dynamic_source(item)
-                and not is_finite_radio(item)
-            ):
-                continue
-            mapping = ItemMapping.from_item(item)
-            if mapping.uri and mapping.uri in seen:
-                continue
-            if mapping.uri:
-                seen.add(mapping.uri)
-            sources.append(mapping)
-        queue.sources = sources
+        queue_data = self._queue_data[queue.queue_id]
+        queue_data.source_items = items
+        if not items:
+            queue_data.retired_source_items = []
+        self._project_sources(queue_data)
         # release any materialized finite-source state whose source is no longer present
         self._managed_pool.retain(
             queue.queue_id, {item.uri for item in items if item.uri is not None}
@@ -3900,6 +3890,9 @@ class PlayerQueuesController(
         self._queue_data[target_queue_id].source_items = list(
             self._queue_data[source_queue_id].source_items
         )
+        self._queue_data[target_queue_id].retired_source_items = list(
+            self._queue_data[source_queue_id].retired_source_items
+        )
         target_queue.sources = list(source_queue.sources)
         self._put_content_state(
             target_queue_id,
@@ -3916,3 +3909,42 @@ class PlayerQueuesController(
             item.queue_id = target_queue_id
         self.update_items(target_queue_id, source_items)
         return source_current_item, source_resume_pos
+
+    def _project_sources(self, queue_data: PlayerQueueData) -> None:
+        """Project the queue's sources, followed by its used-up ones, onto the wire `sources`."""
+        # keep every occurrence server-side (a source added more than once weights it up in the
+        # managed pool), but expose only the distinct container sources on the wire for clients to
+        # show. Individual items (tracks, live radio streams, podcast episodes, ...) are omitted; see
+        # `_WIRE_SOURCE_MEDIA_TYPES`. Autoplay/pool refill reads the full `source_items`, not
+        # this projected list, so it is unaffected.
+        seen: set[str] = set()
+        sources: list[ItemMapping] = []
+        for item in queue_data.source_items + queue_data.retired_source_items:
+            # a finite radio is a container too, unlike a live stream (dynamic stations
+            # pass is_dynamic_source); its uri is also how the AI Radio DJ finds its show
+            if (
+                item.media_type not in _WIRE_SOURCE_MEDIA_TYPES
+                and not is_dynamic_source(item)
+                and not is_finite_radio(item)
+            ):
+                continue
+            mapping = ItemMapping.from_item(item)
+            if mapping.uri and mapping.uri in seen:
+                continue
+            if mapping.uri:
+                seen.add(mapping.uri)
+            sources.append(mapping)
+        queue_data.queue.sources = sources
+
+    def _drop_used_up_sources(self, queue_data: PlayerQueueData) -> None:
+        """Drop the used-up sources that neither the current nor an upcoming item comes from."""
+        queue = queue_data.queue
+        # a queue that played to its end stays parked on its last item, but plays none anymore
+        upcoming = [] if queue.ended else queue_data.items[queue.current_index or 0 :]
+        played_from = {
+            item.origin.container.uri for item in upcoming if item.origin and item.origin.container
+        }
+        retired = [item for item in queue_data.retired_source_items if item.uri in played_from]
+        if len(retired) < len(queue_data.retired_source_items):
+            queue_data.retired_source_items = retired
+            self._project_sources(queue_data)

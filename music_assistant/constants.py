@@ -1007,6 +1007,8 @@ ATTR_VOLUME_CONTROL: Final[str] = "volume_control"
 ATTR_POWER_CONTROL: Final[str] = "power_control"
 ATTR_PLAY_ACTION_IN_PROGRESS: Final[str] = "play_action_in_progress"
 ATTR_IDLE_SINCE: Final[str] = "idle_since"
+# a queue item the managed pool mixed into a dynamic queue
+ATTR_MIXED_IN: Final[str] = "mixed_in"
 
 # Album type detection patterns
 LIVE_INDICATORS = [

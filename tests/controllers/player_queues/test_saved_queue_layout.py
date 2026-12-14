@@ -65,6 +65,7 @@ def test_the_saved_state_restores_every_field() -> None:
     assert len(restored.source_items) == 1
     assert isinstance(source_item := restored.source_items[0], Playlist)
     assert (source_item.uri, source_item.is_dynamic) == (RADIO_PLAYLIST_URI, True)
+    assert restored.retired_source_items == []
     assert restored.credited_albums == {ALBUM_URI}
     assert restored.userid == "user-1"
     assert (restored.autoplay_override, restored.crossfade_override) == (False, True)
@@ -138,16 +139,22 @@ def test_a_queue_saved_by_the_2_11_betas_is_restored() -> None:
     """
     A queue saved by the 2.11 betas and release candidates restores as it was saved.
 
-    They saved no play next picks, no end of the Smart Fades ordering and no Autoplay mark, so it
-    has neither and its items count as the user's.
+    They saved no play next picks, no end of the Smart Fades ordering, no Autoplay mark and no
+    used-up sources, so it has none of them and its items count as the user's.
     """
     restored = _restore(STATE_2_11, ITEMS_2_11)
 
     assert (restored.play_next_item_ids, restored.fade_ordered_until) == (set(), None)
+    assert restored.retired_source_items == []
     assert [item.added_by_autoplay for item in restored.items] == [False, False]
     _assert_same_layout(
         restored.to_cache(),
-        {**STATE_2_11, "fade_ordered_until": None, "play_next_item_ids": []},
+        {
+            **STATE_2_11,
+            "retired_source_items": [],
+            "fade_ordered_until": None,
+            "play_next_item_ids": [],
+        },
         "state",
     )
     _assert_same_layout(
@@ -271,6 +278,7 @@ async def test_a_saved_state_that_cannot_be_read_gives_a_fresh_queue(
         pytest.param("credited_albums", None, id="credited albums"),
         pytest.param("enqueued_media_items", None, id="enqueued media"),
         pytest.param("source_items", [{"not": "a media item"}], id="source items"),
+        pytest.param("retired_source_items", [{"not": "a media item"}], id="used-up sources"),
     ],
 )
 def test_a_half_written_value_keeps_the_rest_of_the_queue(key: str, value: Any) -> None:
