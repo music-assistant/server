@@ -225,11 +225,6 @@ if TYPE_CHECKING:
     from music_assistant.models.player_protocol import PlayerProtocol
     from music_assistant.models.provider import Provider
 
-# Bounded wait for the fade-in prefetcher to release a stream at the handover. In
-# normal operation it returns on its next chunk; only a stalled source takes longer,
-# and then the flow stream is better off opening the track itself.
-PREFETCH_HANDOVER_TIMEOUT = 5.0
-
 # Bounded wait for a fade the outgoing stream is still mixing when the incoming
 # item's request arrives first (a speaker prefetches the next url well before the
 # current track ends, while the outgoing stream only reaches the handover at its own
@@ -663,8 +658,8 @@ class _IncomingFadePrefetcher:
     A flow stream emits nothing while it gathers the audio a transition blends in, so the
     player hears that wait as lost lead. Gathering it alongside the held-back tail instead
     of after it keeps audio flowing right up to the transition. The collected audio and the
-    still-open stream are handed over together, so the track is decoded exactly once and the
-    seam is a plain continuation.
+    still-open stream, with a read still in flight, are handed over together, so the track
+    is decoded exactly once and the seam is a plain continuation.
     """
 
     def __init__(
@@ -690,6 +685,7 @@ class _IncomingFadePrefetcher:
         self._failed = False
         self._collected_at_handover = 0
         self._task: asyncio.Task[None] | None = None
+        self._pending_read: asyncio.Task[bytes] | None = None
 
     def ensure_started(
         self,
@@ -789,24 +785,20 @@ class _IncomingFadePrefetcher:
         ):
             await self.close()
             return None
-        # stop collecting: from here the flow stream reads the same generator itself
-        self._target = 0
-        try:
-            # the collector only sees the new target once its next chunk arrives, so a
-            # source that stalled would hold the handover; give up on it instead
-            await asyncio.wait_for(self._task, timeout=PREFETCH_HANDOVER_TIMEOUT)
-        except TimeoutError:
-            await self.close()
-            return None
+        # stop collecting without waiting for the read in flight, which a source that
+        # delivers just in time completes up to a chunk later: the flow stream takes that
+        # read over and continues the same generator from there
+        await self._stop_collecting()
         if self._failed or (self._streamdetails is not None and self._streamdetails.stream_error):
             await self.close()
             return None
         chunks, stream, read_ahead = self._chunks, self._stream, self._read_ahead
+        pending_read = self._pending_read
         assert stream is not None
         assert read_ahead is not None
         self._collected_at_handover = sum(len(chunk) for chunk in chunks)
         self._reset()
-        return self._replay(chunks, stream, read_ahead)
+        return self._replay(chunks, stream, read_ahead, pending_read)
 
     @property
     def collected_at_handover(self) -> int:
@@ -815,17 +807,11 @@ class _IncomingFadePrefetcher:
 
     async def close(self) -> None:
         """Abandon a pending prefetch and release the incoming track's stream."""
-        task, stream = self._task, self._stream
         # stop the collector before dropping the handles, so a task still running
         # cannot write into the state a next prefetch starts from
-        self._target = 0
-        if task is not None:
-            task.cancel()
-            # gather consumes the collector's own cancellation but still lets a
-            # cancellation of this task through, so a stopped flow really stops
-            await asyncio.gather(task, return_exceptions=True)
-        if stream is not None:
-            await stream.aclose()
+        await self._stop_collecting()
+        if self._stream is not None:
+            await self._close_stream(self._stream, self._pending_read)
         self._reset()
 
     # --- Private methods ---
@@ -833,6 +819,7 @@ class _IncomingFadePrefetcher:
     def _reset(self) -> None:
         """Drop the handles of the current prefetch so a next one can start."""
         self._task = None
+        self._pending_read = None
         self._stream = None
         self._read_ahead = None
         self._queue_item_id = None
@@ -842,16 +829,27 @@ class _IncomingFadePrefetcher:
         self._target = 0
         self._failed = False
 
+    async def _stop_collecting(self) -> None:
+        """Stop the collector, leaving a read it has in flight running."""
+        if self._task is None:
+            return
+        self._task.cancel()
+        # gather consumes the collector's own cancellation but still lets a
+        # cancellation of this task through, so a stopped flow really stops
+        await asyncio.gather(self._task, return_exceptions=True)
+
     async def _collect(self, stream: AsyncGenerator[bytes], chunks: deque[bytes]) -> None:
         """Read the incoming track until the fade-in target is reached."""
         collected = 0
         try:
-            async for chunk in stream:
+            while collected < self._target:
+                self._pending_read = asyncio.ensure_future(anext(stream))
+                # shielded: stopping the collector leaves the read to the handover
+                chunk = await asyncio.shield(self._pending_read)
+                self._pending_read = None
                 chunks.append(chunk)
                 collected += len(chunk)
-                # re-read the target every chunk: it drops to zero on handover
-                if collected >= self._target:
-                    return
+        except StopAsyncIteration:
             # the target is kept clear of the track's end, so running out here means the
             # source gave up early and the flow stream is better off opening it again
             self._failed = True
@@ -861,16 +859,40 @@ class _IncomingFadePrefetcher:
             self._audio.logger.warning("Failed to prefetch the incoming fade-in: %s", err)
 
     async def _replay(
-        self, chunks: deque[bytes], stream: AsyncGenerator[bytes], read_ahead: ReadAhead
+        self,
+        chunks: deque[bytes],
+        stream: AsyncGenerator[bytes],
+        read_ahead: ReadAhead,
+        pending_read: asyncio.Task[bytes] | None,
     ) -> AsyncGenerator[bytes]:
         """Yield the collected audio, then continue from the same stream."""
-        async with aclosing(stream):
+        try:
             # the track plays from the first audio handed on, not from when it was collected
             read_ahead.start_playback()
             while chunks:
                 yield chunks.popleft()
+            if pending_read is not None:
+                try:
+                    chunk = await pending_read
+                except StopAsyncIteration:
+                    return
+                pending_read = None
+                yield chunk
             async for chunk in stream:
                 yield chunk
+        finally:
+            await self._close_stream(stream, pending_read)
+
+    @staticmethod
+    async def _close_stream(
+        stream: AsyncGenerator[bytes], pending_read: asyncio.Task[bytes] | None
+    ) -> None:
+        """Close the incoming track's stream, cancelling a read of it still in flight."""
+        if pending_read is not None:
+            # a stream cannot be closed while a read of it runs
+            pending_read.cancel()
+            await asyncio.gather(pending_read, return_exceptions=True)
+        await stream.aclose()
 
 
 class _SourceAnalysisTap:

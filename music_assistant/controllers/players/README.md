@@ -147,6 +147,10 @@ comparison, to hand it on. It:
 - Marks one of those protocols `active`, its current playback path: the protocol of an app from
   outside that the player shows, else the one of its active output (the own protocol for
   `"native"`), none without either; `active_output_protocol` only names Music Assistant's own output
+- Takes the playback state and position of a synced player from its leader, and those of a member
+  without an active output from the group that holds it when that group is a device of its own (a
+  Cast group); the members of a group Music Assistant forms (`VIRTUAL`) keep their own, as that
+  group takes its state from them
 - Contains only serializable data suitable for API consumers
 
 A player is available while it is enabled and one of its protocols that can render audio reaches
@@ -584,6 +588,12 @@ audio. A client only reads from them whether the player has a control (`none` if
 output changes and another protocol becomes the control, it gets the level and mute of the player
 before it is made the active output and before the stream starts. So does the output a group
 member kept while its group played nothing, before the group starts again.
+
+Which control handles the audio of one given output is asked separately
+(`volume_control_for_output`, `mute_control_for_output`), so the answer does not depend on whether
+that output is marked active yet. `output_owns_volume` and `output_owns_mute` tell whether that
+control is the output itself or a bridge that rides on it: only then does AirPlay set the volume of
+its receiver, and does a protocol that plays its own announcement clip get a level.
 
 While its own protocol is attached but can not be reached, a player keeps the level and mute it had
 when that began: what any of its protocols reports may be stale then. It is shown as the quieter of

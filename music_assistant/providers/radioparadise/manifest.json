@@ -2,7 +2,7 @@
   "domain": "radioparadise",
   "name": "Radio Paradise",
   "description": "Stream an eclectic, human-curated radio mix (always ad-free) — listener supported and globally loved.",
-  "documentation": "https://music-assistant.io/music-providers/radioparadise/",
+  "documentation": "https://music-assistant.io/music-providers/radio-paradise/",
   "type": "music",
   "requirements": [],
   "codeowners": ["@OzGav"],

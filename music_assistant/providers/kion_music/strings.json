@@ -24,7 +24,7 @@
     },
     "transport": {
       "label": "Streaming transport",
-      "description": "Transport mode for audio streaming. 'raw' — direct unencrypted stream (default). 'encraw' — AES-CTR encrypted stream (fallback).",
+      "description": "How audio is fetched from KION Music. Raw (unencrypted) is the default; switch to Encrypted (AES-CTR) only if tracks don't play with Raw.",
       "options": {
         "raw": "Raw (unencrypted)",
         "encraw": "Encrypted (AES-CTR)"

@@ -41,6 +41,7 @@ from music_assistant.constants import (
     CONF_REPORTED_MAC,
     CONF_SESSION_ONLY,
 )
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.util import enrich_device_mac_address, is_valid_mac_address
 from music_assistant.models.player import Player
@@ -487,11 +488,13 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         player.add_protocol(protocol, role)
         protocol.set_player(player)
         protocol.set_config(await self._get_protocol_config(protocol))
-        # call hooks after the protocol is bound and its config is set
-        if not self._attach_aborted(protocol, attach):
-            await protocol.on_config_updated()
-        if not self._attach_aborted(protocol, attach):
-            await protocol.on_attach(player)
+        # call hooks after the protocol is bound and its config is set, as the server: what a
+        # provider starts in them outlives the call that attaches the protocol
+        with system_auth_context():
+            if not self._attach_aborted(protocol, attach):
+                await protocol.on_config_updated()
+            if not self._attach_aborted(protocol, attach):
+                await protocol.on_attach(player)
         if self._attach_aborted(protocol, attach):
             # a hook may have finished after the detach that stopped this attach, which
             # also left a player nobody saw yet to it

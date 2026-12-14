@@ -43,6 +43,7 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.player_queues.constants import (
     CACHE_CATEGORY_PLAYER_QUEUE_ITEMS,
+    CONF_AUTOPLAY_ENABLED,
     PLAYBACK_START_TIMEOUT,
 )
 from music_assistant.controllers.streams.audio import StreamsAudio
@@ -491,9 +492,13 @@ class Scenario:
         self._server: contextlib.AsyncExitStack | None = None
 
     async def start(self) -> None:
-        """Boot the server."""
+        """Boot the server, with Autoplay off unless the scenario stored a value for it."""
         self._patches.enter_context(self._patch_environment())
         await self._boot()
+        # no scenario is about Autoplay, and a queue that tops itself up changes what they check
+        config = self.mass.config
+        if config.get_raw_core_config_value("player_queues", CONF_AUTOPLAY_ENABLED) is None:
+            config.set_raw_core_config_value("player_queues", CONF_AUTOPLAY_ENABLED, False)
 
     async def close(self) -> None:
         """

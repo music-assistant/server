@@ -42,6 +42,7 @@ async def test_get_recommendations_returns_static_row() -> None:
     assert folder.provider == plugin.instance_id
     assert folder.name == "Smart Playlists"
     assert folder.translation_key == "smart_playlists"
+    assert folder.enabled_by_default is True
     assert len(folder.items) == 0
     mass.music.playlists.get_library_item_by_prov_id.assert_not_awaited()
 

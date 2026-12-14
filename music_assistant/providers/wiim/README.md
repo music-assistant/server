@@ -169,6 +169,10 @@ Assistant source at once. A live audio source Music Assistant plays on the playe
 on one of its audio protocols, and a group or sync leader still decide the active source first.
 While an audio protocol is the active output, the device's own report is overruled.
 
+A session without a URI is one an app runs on the device, such as a Cast session. Once it stopped,
+the device's events report it as `paused` while its polled status says stopped. A pause that an
+event reports for such a session therefore starts a poll at once, which corrects the state.
+
 The device reports a source the app released as plain `paused`, the same as a real pause. The
 player therefore sets `_attr_external_pause_idle_timeout`: an external source that stays paused
 for 60 seconds counts as ended.

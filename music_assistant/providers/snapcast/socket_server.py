@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 from music_assistant_models.enums import EventType
 from music_assistant_models.media_items.metadata import IMAGE_PROXY_ID_RESOLVER
 
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.helpers.api import run_api_command
 
 if TYPE_CHECKING:
@@ -188,10 +189,12 @@ class SnapcastSocketServer:
         if handler is None:
             raise ValueError(f"Unknown command: {command}")
 
-        # Execute the handler
-        result = run_api_command(self.mass, handler, args)
-        if inspect.iscoroutine(result):
-            result = await result
+        # Execute the handler as the server: the connection keeps the context of the play that
+        # started this server, and a user that one command sets must not reach the next one
+        with system_auth_context():
+            result = run_api_command(self.mass, handler, args)
+            if inspect.iscoroutine(result):
+                result = await result
         return result
 
     async def _send_result(self, msg_id: str | None, result: Any) -> None:

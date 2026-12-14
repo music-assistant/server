@@ -38,6 +38,7 @@ from music_assistant.controllers.music.constants import (
     RESUME_POSITION_TOLERANCE_SECONDS,
 )
 from music_assistant.controllers.music.helpers import ResumePoint, select_resume_point
+from music_assistant.controllers.music.listing_cache import Listing
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.compare import (
     compare_audiobook,
@@ -431,25 +432,21 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
 
     async def _assemble_versions(
         self, item_id: str, provider_instance_id_or_domain: str
-    ) -> UniqueList[Audiobook]:
+    ) -> Listing[Audiobook]:
         """Return all versions of an audiobook we can find on all providers."""
         audiobook = await self.get_provider_item(item_id, provider_instance_id_or_domain)
         search_query = audiobook.name
-        result: UniqueList[Audiobook] = UniqueList()
-        for provider_id in self.mass.music.get_unique_providers():
-            provider = self.mass.music.get_visible_provider(provider_id)
-            if not isinstance(provider, MusicProvider):
-                continue
-            if MediaType.AUDIOBOOK not in provider.supported_media_types:
-                continue
-            result.extend(
+
+        async def _find_versions(provider: MusicProvider) -> list[Audiobook]:
+            return [
                 prov_item
                 for prov_item in await self.search(search_query, provider.instance_id)
                 if loose_compare_strings(audiobook.name, prov_item.name)
                 # make sure that the 'base' version is NOT included
                 and not audiobook.provider_mappings.intersection(prov_item.provider_mappings)
-            )
-        return result
+            ]
+
+        return await self._gather_provider_versions(_find_versions)
 
     async def _add_library_item(self, item: Audiobook, overwrite_existing: bool = False) -> int:
         """Add a new record to the database."""

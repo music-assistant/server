@@ -1409,6 +1409,105 @@ class TestPollRefreshesTransportState:
         assert player.poll_interval == 5
 
 
+class TestPauseOfAnAppSession:
+    """A pause an event reports for a session an app runs is checked with a poll at once."""
+
+    def _make_player(
+        self,
+        provider: MagicMock,
+        device: MagicMock,
+        state: PlaybackState,
+        polled_status: PlayingStatus,
+    ) -> WiimPlayer:
+        """
+        Return a player whose device reports an app session as paused in an event.
+
+        :param provider: The mocked WiiM provider.
+        :param device: The mocked SDK device.
+        :param state: The playback state of the player before the event.
+        :param polled_status: The playing status the device answers a poll with.
+        """
+        device.play_mode = SOURCE_NETWORK
+        device.current_media = None
+        device.playing_status = PlayingStatus.PAUSED
+        device.event_data = {"TransportState": "PAUSED_PLAYBACK"}
+        device._player_properties = {"mode": "5", "vendor": "CAST"}
+
+        async def _report_polled_status() -> None:
+            device.playing_status = polled_status
+
+        device.async_update_http_status = AsyncMock(side_effect=_report_polled_status)
+        player = _wiim_player(provider=provider, protocol_id="uuid:test", device=device)
+        player.update_state = MagicMock()  # type: ignore[misc,method-assign]
+        _attach(player)
+        player._attr_playback_state = state
+
+        def _schedule(coro: Any, **_kwargs: Any) -> Any:
+            # only the status poll runs for real, the position sync needs a live device
+            if coro.__name__ == "_refresh_device_status":
+                return asyncio.get_running_loop().create_task(coro)
+            coro.close()
+            return MagicMock()
+
+        provider.mass.create_task = _schedule
+        return player
+
+    @pytest.mark.parametrize("state", [PlaybackState.PLAYING, PlaybackState.IDLE])
+    async def test_a_stopped_session_goes_idle_at_once(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock, state: PlaybackState
+    ) -> None:
+        """A Cast session reported as paused after its stop goes idle: the poll says stopped."""
+        player = self._make_player(mock_provider, mock_wiim_device, state, PlayingStatus.STOPPED)
+
+        player._handle_sdk_av_transport_event(MagicMock(), [])
+        await asyncio.sleep(0)
+
+        assert player._attr_playback_state == PlaybackState.IDLE
+        mock_wiim_device.async_update_http_status.assert_awaited_once()
+
+    async def test_a_pause_the_poll_confirms_stays(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A session its app holds paused stays paused when the poll says so too."""
+        player = self._make_player(
+            mock_provider, mock_wiim_device, PlaybackState.PLAYING, PlayingStatus.PAUSED
+        )
+
+        player._handle_sdk_av_transport_event(MagicMock(), [])
+        await asyncio.sleep(0)
+
+        assert player._attr_playback_state == PlaybackState.PAUSED
+        assert player._attr_active_source == SOURCE_EXTERNAL
+
+    async def test_a_pause_of_a_loaded_stream_needs_no_poll(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A device that pauses the stream it loaded reports that pause truthfully."""
+        player = self._make_player(
+            mock_provider, mock_wiim_device, PlaybackState.PLAYING, PlayingStatus.STOPPED
+        )
+        mock_wiim_device.current_media = MagicMock(uri="http://192.168.1.80:8097/single/x.flac")
+
+        player._handle_sdk_av_transport_event(MagicMock(), [])
+        await asyncio.sleep(0)
+
+        assert player._attr_playback_state == PlaybackState.PAUSED
+        mock_wiim_device.async_update_http_status.assert_not_awaited()
+
+    async def test_a_repeated_pause_report_needs_no_poll(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A paused player is not polled again for every event that repeats the pause."""
+        player = self._make_player(
+            mock_provider, mock_wiim_device, PlaybackState.PAUSED, PlayingStatus.STOPPED
+        )
+
+        player._handle_sdk_av_transport_event(MagicMock(), [])
+        await asyncio.sleep(0)
+
+        mock_wiim_device.async_update_http_status.assert_not_awaited()
+
+
 class TestSetMembersDelegation:
     """The official player delegates grouping to the shared coordinator."""
 

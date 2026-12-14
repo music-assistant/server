@@ -154,7 +154,7 @@ RECOMMENDATION_ROWS = {
         "press-awards", "Press Awards", "mdi-trophy", "press_awards"
     ),
     "editor_picks": QobuzRecommendationRow(
-        "editor-picks", "Editor's Picks", "mdi-star", "editor_picks", enabled_by_default=True
+        "editor-picks", "Editor's Picks", "mdi-star", "editor_picks"
     ),
     # "qobuzissims" is the actual API type value; Qobuzissime is a brand name, so not translated
     "qobuzissime": QobuzRecommendationRow(
