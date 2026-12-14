@@ -49,7 +49,7 @@ librosa==1.0.0
 lifx-entertainment==0.1.0
 lyricsgenius==3.12.2
 markdownify==1.2.3
-mashumaro==3.22
+mashumaro==3.23
 meteorjson==3.13.0
 meteorjson-orjson==0.1.0
 modern_colorthief==0.3.0
