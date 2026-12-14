@@ -453,6 +453,7 @@ class ZvukMusicProvider(MusicProvider):
                 name="Made for you",
                 translation_key="made_for_you",
                 icon="mdi-playlist-music",
+                enabled_by_default=True,
             ),
             RecommendationFolder(
                 item_id="editorial",
@@ -461,6 +462,7 @@ class ZvukMusicProvider(MusicProvider):
                 subtitle="Editorial playlists from Zvuk by genre",
                 translation_key="editorial",
                 icon="mdi-music-box-multiple",
+                enabled_by_default=False,
             ),
         ]
 

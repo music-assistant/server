@@ -22,6 +22,7 @@ MIXED_DATA = {
                 ]
             },
         },
+        {"id": "chill", "title": "Chill", "items": {"collection": []}},
     ]
 }
 FEED_DATA = {
@@ -89,10 +90,13 @@ async def test_get_recommendations_returns_rows_without_items(
     api.get_subscribe_feed.assert_not_awaited()
     assert [row.item_id for row in rows] == [
         f"{provider.instance_id}_trending-music",
+        f"{provider.instance_id}_chill",
         f"{provider.instance_id}_sc_subscribed_feed",
     ]
     assert all(len(row.items) == 0 for row in rows)
-    trending, feed = rows
+    # the first collection and the feed are on by default, later collections off
+    assert [row.enabled_by_default for row in rows] == [True, False, True]
+    trending, _, feed = rows
     assert trending.name == "Trending"
     assert trending.icon == "mdi-playlist-music"
     assert trending.provider == provider.instance_id

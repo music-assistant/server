@@ -13,7 +13,7 @@
     },
     "min_score": {
       "label": "Minimum match score",
-      "description": "Confidence threshold (0.5 - 1.0) below which AcoustID matches are discarded. The default of 0.85 is a balance between recall and false-positive rate; raise it for stricter matching."
+      "description": "How sure AcoustID must be before a match is used, from 0 to 1. The default of 0.85 balances finding more tracks against wrong matches; raise it to only accept surer matches."
     },
     "analyse_streaming": {
       "label": "Analyse tracks from streaming providers",
@@ -21,7 +21,7 @@
     },
     "write_tags_back": {
       "label": "Write AcoustID/MusicBrainz tags back to files",
-      "description": "When the audio-analysis scan identifies a track via AcoustID, also write the Acoustid Id, MusicBrainz Recording Id, ISRC, and (where resolvable) MusicBrainz Artist Id tags back into the source audio file. Useful if other apps on your network rely on these tags for their own metadata. Requires a Filesystem music source with write access to the file; read-only files are silently skipped."
+      "description": "When AcoustID identifies a track, also save its AcoustID, MusicBrainz and ISRC identifiers in the music file, for other apps that use them. Only works for files Music Assistant may change; other files are skipped."
     }
   },
   "setup_flow": {
