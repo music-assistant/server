@@ -13,7 +13,7 @@ aiohttp-socks==0.12.0
 aiojellyfin==0.14.1
 aiolibdatachannel @ git+https://github.com/music-assistant/aiolibdatachannel@950e7f0fef33000e701bae48e4872913cebbcc9a
 aiomusiccast==0.15.0
-aiosendspin[server]==13.1.0
+aiosendspin[server]==14.0.0
 aioslimproto==3.6.14
 aiosonos==0.5.2
 aiosqlite==0.22.1
