@@ -435,7 +435,11 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                     entry_stream_duration = 0
             else:
                 entry_stream_duration = 3600 * 24 * 7
-            if elapsed_time_queue_total > (entry_stream_duration + played_time):
+            # a player can run past the end of a fully streamed flow before it reports idle,
+            # that position stays in the last entry
+            if elapsed_time_queue_total > (entry_stream_duration + played_time) and log_index < (
+                len(flow_log) - 1
+            ):
                 # total elapsed time is more than (streamed) track duration
                 # this track has been fully played, move on.
                 played_time += entry_stream_duration
