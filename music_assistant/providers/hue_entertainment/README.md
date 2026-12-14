@@ -109,7 +109,7 @@ The setup flow asks for the backend (`backend`: `hue_bridge`, `zha` or `zigbee2m
 ## Quick Setup
 
 1. In Music Assistant, go to Settings → Plugins → Add a plugin → Hue Lights Sync
-2. Choose the backend: Hue Bridge, or ZHA via Ziggurat (greyed out unless the Home Assistant plugin is connected and ZHA runs on Ziggurat)
+2. Choose the backend: Hue Bridge, ZHA via Ziggurat (greyed out unless the Home Assistant plugin is connected and ZHA runs on Ziggurat), or Zigbee2MQTT (always offered)
 3. Hue Bridge: create an Entertainment Area in the Philips Hue app first. Enter the bridge IP (filled in when mDNS found it), press the link button on the bridge and continue within 30 seconds. Each entertainment area appears as a Light player
 4. ZHA: tick the Hue lamps (only lamps that support Zigbee entertainment are listed) and optionally a name. The lamps appear together as one Light player
 5. Zigbee2MQTT: enter the address of the machine that runs Zigbee2MQTT with the extension loaded, then choose the lamps as for ZHA
