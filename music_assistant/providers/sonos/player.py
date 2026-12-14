@@ -75,6 +75,7 @@ from music_assistant.controllers.player_queues.constants import (
 )
 from music_assistant.controllers.streams.constants import STREAM_HEAD_START, PacingProfile
 from music_assistant.controllers.streams.hls_stream import is_hls_url, stream_url_codec
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.helpers.wake_on_lan import send_magic_packet
 from music_assistant.models.player import PlayerSource
@@ -1918,13 +1919,16 @@ class SonosPlayer(PlayerProtocol):
                 self._woken_from_sleep = True
             self.logger.debug("Connected to player API")
             init_ready = asyncio.Event()
-            self._listen_task = self.mass.create_task(
-                self._listen(init_ready),
-                task_name=f"sonos_listener_{self.protocol_id}",
-                # the listener logs its own errors, so only an expected NotAPlayer ends it
-                # with one
-                log_exceptions=False,
-            )
+            # a task keeps the context it is created in: what the speaker reports is handled
+            # as the server, not as the user whose command connected it
+            with system_auth_context():
+                self._listen_task = self.mass.create_task(
+                    self._listen(init_ready),
+                    task_name=f"sonos_listener_{self.protocol_id}",
+                    # the listener logs its own errors, so only an expected NotAPlayer ends it
+                    # with one
+                    log_exceptions=False,
+                )
             listen_task = self._listen_task
         # wait for the initial state fetch outside the lock: a listener that dies mid-init
         # never sets init_ready, and the reconnect it schedules needs the lock again

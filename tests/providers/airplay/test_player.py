@@ -1316,62 +1316,40 @@ def test_owns_volume_true_while_not_attached(airplay_player: AirPlayPlayer) -> N
     assert airplay_player.owns_volume is True
 
 
-def test_owns_volume_true_when_control_is_self(airplay_player: AirPlayPlayer) -> None:
-    """This output owns the volume when the player's control resolves to it directly."""
+@pytest.mark.parametrize("owned", [True, False])
+def test_owns_volume_is_what_its_player_says_of_this_output(
+    airplay_player: AirPlayPlayer, owned: bool
+) -> None:
+    """While attached, the player tells whether this output owns the volume."""
     player = _attach_to_player(airplay_player)
-    player.volume_control_for_output.return_value = "test_player"
+    player.output_owns_volume.return_value = owned
 
-    assert airplay_player.owns_volume is True
-    # the control must be resolved against this protocol as the rendering output
-    player.volume_control_for_output.assert_called_once_with(airplay_player.protocol_id)
-
-
-def test_owns_volume_true_for_the_native_protocol_of_its_player(
-    airplay_player: AirPlayPlayer,
-) -> None:
-    """An Apple TV is the native protocol of its player, so the native control is its own."""
-    player = _attach_to_player(airplay_player, own=airplay_player)
-    player.volume_control_for_output.return_value = PLAYER_CONTROL_NATIVE
-
-    assert airplay_player.owns_volume is True
+    assert airplay_player.owns_volume is owned
+    # asked for this protocol as the rendering output
+    player.output_owns_volume.assert_called_once_with(airplay_player.protocol_id)
 
 
-def test_owns_volume_true_when_control_is_bridge_on_self(
-    airplay_player: AirPlayPlayer,
-) -> None:
-    """This output owns the volume when the control is a bridge riding on it."""
-    bridge = MagicMock(underlying_protocol_id="test_player")
-    player = _attach_to_player(airplay_player, controls={"sendspin_bridge": bridge})
-    player.volume_control_for_output.return_value = "sendspin_bridge"
-
-    assert airplay_player.owns_volume is True
-
-
-@pytest.mark.parametrize("control", ["dlna_player", PLAYER_CONTROL_NATIVE])
-def test_owns_volume_false_when_another_control_owns_it(
-    airplay_player: AirPlayPlayer, control: str
-) -> None:
-    """Another control (a sibling interface, or the receiver's own native control) owns it."""
-    player = _attach_to_player(
-        airplay_player,
-        own=MagicMock(underlying_protocol_id=None),
-        controls={"dlna_player": MagicMock(underlying_protocol_id=None)},
-    )
-    player.volume_control_for_output.return_value = control
-
-    assert airplay_player.owns_volume is False
-
-
-@pytest.mark.parametrize("domain", ["wiim", "bose_soundtouch"])
+@pytest.mark.parametrize(
+    ("domain", "level", "airplay_volume"),
+    [
+        # a whole percent can land a WiiM on its next level up, so its level goes out below it
+        ("wiim", 7, -27.975),
+        ("wiim", 1, -29.775),
+        ("bose_soundtouch", 7, -27.9),
+        # below the AirPlay scale there is only mute
+        ("wiim", 0, -144.0),
+        ("bose_soundtouch", 0, -144.0),
+    ],
+)
 def test_native_start_volume_is_the_level_of_a_device_that_sets_its_own(
-    airplay_player: AirPlayPlayer, domain: str
+    airplay_player: AirPlayPlayer, domain: str, level: int, airplay_volume: float
 ) -> None:
     """A WiiM or Bose SoundTouch whose native protocol owns the volume starts at that level."""
-    player = _attach_to_player(airplay_player, own=_native_protocol(domain, volume_level=7))
+    player = _attach_to_player(airplay_player, own=_native_protocol(domain, volume_level=level))
     player.volume_control_for_output.return_value = PLAYER_CONTROL_NATIVE
     player.volume_muted = False
 
-    assert airplay_player.native_start_volume == 7
+    assert airplay_player.native_start_volume == pytest.approx(airplay_volume)
     player.volume_control_for_output.assert_called_once_with(airplay_player.protocol_id)
 
 
@@ -1584,10 +1562,8 @@ def test_release_foreign_mute_latch_clears_mute_owned_by_other_control(
     a sibling interface owned the player would otherwise start this stream silent and
     swallow every volume command after it.
     """
-    player = _attach_to_player(
-        airplay_player, controls={"cast_player": MagicMock(underlying_protocol_id=None)}
-    )
-    player.mute_control_for_output.return_value = "cast_player"
+    player = _attach_to_player(airplay_player)
+    player.output_owns_mute.return_value = False
     airplay_player._attr_volume_muted = True
 
     with patch.object(AirPlayPlayer, "update_state") as mock_update:
@@ -1595,8 +1571,8 @@ def test_release_foreign_mute_latch_clears_mute_owned_by_other_control(
 
     assert airplay_player._attr_volume_muted is False
     mock_update.assert_called_once()
-    # the control must be resolved against this protocol as the rendering output
-    player.mute_control_for_output.assert_called_once_with(airplay_player.protocol_id)
+    # asked for this protocol as the rendering output
+    player.output_owns_mute.assert_called_once_with(airplay_player.protocol_id)
 
 
 def test_release_foreign_mute_latch_keeps_mute_owned_by_this_output(
@@ -1604,7 +1580,7 @@ def test_release_foreign_mute_latch_keeps_mute_owned_by_this_output(
 ) -> None:
     """Keep our own mute when this protocol owns the player's mute."""
     player = _attach_to_player(airplay_player)
-    player.mute_control_for_output.return_value = "test_player"
+    player.output_owns_mute.return_value = True
     airplay_player._attr_volume_muted = True
 
     with patch.object(AirPlayPlayer, "update_state") as mock_update:
@@ -1625,7 +1601,7 @@ def test_release_foreign_mute_latch_does_nothing_when_not_muted(
         airplay_player.release_foreign_mute_latch()
 
     assert airplay_player._attr_volume_muted is False
-    player.mute_control_for_output.assert_not_called()
+    player.output_owns_mute.assert_not_called()
     mock_update.assert_not_called()
 
 
@@ -1680,10 +1656,8 @@ def test_a_released_mute_latch_reaches_the_sendspin_bridge(
     airplay_player: AirPlayPlayer,
 ) -> None:
     """Clearing a mute owned by another control unmutes the bridge too."""
-    player = _attach_to_player(
-        airplay_player, controls={"cast_player": MagicMock(underlying_protocol_id=None)}
-    )
-    player.mute_control_for_output.return_value = "cast_player"
+    player = _attach_to_player(airplay_player)
+    player.output_owns_mute.return_value = False
     airplay_player._attr_volume_level = 30
     airplay_player._attr_volume_muted = True
     seen = _bridge_sees(airplay_player)

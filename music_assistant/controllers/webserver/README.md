@@ -212,7 +212,13 @@ Manages individual WebSocket connections:
    (`WebserverController.get_auth_callback_base`)
 4. **Token Exchange**: Code exchanged for HA access token. The server exchanges the code itself;
    as add-on it reaches Home Assistant on its internal URL first, then the external and cloud URL
-5. **User Lookup/Creation**: User found or created with HA provider link
+5. **User Lookup/Creation**: The user linked to the HA account is used. Otherwise the HA account
+   is linked to the MA user with the same username, or a new user is created (when
+   self-registration allows it). Linking by username is refused for a service account or the
+   reserved system account, for an account already linked to another external account, and for an
+   administrator when the HA user is not one or its role can not be read. A refused link fails the
+   sign-in and creates no second account. An HA user with the reserved system username gets no
+   account
 6. **Token Generation**: A short-lived MA token is created and the callback answers with
    [oauth_callback.html](../../helpers/resources/oauth_callback.html), which carries the token and
    the `return_url` with the token appended as `code` parameter
@@ -256,7 +262,8 @@ over Remote Access.
 When running as a Home Assistant add-on:
 - A dedicated webserver TCP site is hosted (on port 8094) bound to the internal HA docker network only
 - Ingress requests include HA user headers (`X-Remote-User-ID`, `X-Remote-User-Name`)
-- Users are auto-created on first access
+- Users are linked by username or created on first access, with the same refusals as the OAuth
+  flow (step 5 above); a refused request is not signed in
 - A user whose Music Assistant account is disabled is refused
 - No password required (authentication handled by HA)
 - System user created for HA integration communication
@@ -631,6 +638,23 @@ builtin admin role holds it, and a custom role can not be granted it.
 
 Scopes are granted to users through their role, see `ROLE_SCOPES` in
 [helpers/auth_middleware.py](helpers/auth_middleware.py) for the builtin role definitions.
+
+**Starting work that outlives a command:**
+The calling user is held in ContextVars, and every task, timer and server connection handler
+keeps the context it is created in. A listener, reconnect or server started inside a user's
+command would act as that user for as long as it runs: the commands it later sends for a device
+would be logged as that user, checked against their player access, and playback it starts would
+be theirs. Start such work inside `system_auth_context()`, so it runs as the server:
+```python
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
+
+with system_auth_context():
+    self._listen_task = self.mass.create_task(self._listen())
+```
+
+Event subscribers, provider (re)loads, discovery callbacks, and the `on_attach` and
+`on_config_updated` hooks the players controller calls when it attaches a protocol or applies its
+saved settings already run as the server.
 
 ### Database Migrations
 

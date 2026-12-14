@@ -15,6 +15,7 @@ from aiosonos.const import EventType as SonosEventType
 from aiosonos.const import PlaybackErrorEvent
 from aiosonos.exceptions import CannotConnect, FailedCommand
 from aiosonos.group import PlaybackActions
+from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import PlayerConfig
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
@@ -34,6 +35,10 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant.constants import EXTERNAL_PAUSE_IDLE_TIMEOUT, PlaybackQuality
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    user_auth_context,
+)
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player
 from music_assistant.models.player_protocol import AnnouncementFeature
@@ -310,6 +315,28 @@ async def test_on_unload_disconnects_without_reconnecting(timer_mass: MusicAssis
     with pytest.raises(asyncio.CancelledError):
         await listener
     assert timer_mass._tracked_timers == {}
+
+
+@pytest.mark.asyncio
+async def test_listener_does_not_carry_the_user_who_connected_the_speaker(
+    timer_mass: MusicAssistant,
+) -> None:
+    """What the speaker reports is handled as the server, not as the user who connected it."""
+    player, client = _bind_player(timer_mass)
+    listeners: list[User | None] = []
+
+    async def _start_listening(init_ready: asyncio.Event) -> None:
+        listeners.append(get_current_user())
+        init_ready.set()
+        await asyncio.sleep(3600)
+
+    client.connect = AsyncMock()
+    client.start_listening = _start_listening
+    with user_auth_context(User(user_id="user-a", username="a", role=UserRole.USER)):
+        await player._connect()
+    await player.on_detach()
+
+    assert listeners == [None]
 
 
 @pytest.mark.asyncio

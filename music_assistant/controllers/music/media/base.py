@@ -140,7 +140,12 @@ from music_assistant.helpers.provider_access import (
 )
 from music_assistant.helpers.util import guard_single_request, parse_optional_bool
 from music_assistant.models.media_capabilities import MediaCatalogMixin
-from music_assistant.models.music_provider import PROVIDER_FETCH_ERRORS
+from music_assistant.models.music_provider import (
+    PROVIDER_FETCH_ERRORS,
+    MusicProvider,
+    describe_sync_error,
+    provider_fetch_log_level,
+)
 from music_assistant.providers.musicbrainz.provider import relation_urls
 
 if TYPE_CHECKING:
@@ -156,7 +161,6 @@ if TYPE_CHECKING:
     )
 
     from music_assistant import MusicAssistant
-    from music_assistant.models.music_provider import MusicProvider
     from music_assistant.providers.musicbrainz.models import (
         MusicBrainzArtist,
         MusicBrainzBarcodeRelease,
@@ -357,6 +361,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
     db_table: str
     # translation key of the message for an item none of the user's music providers has
     not_available_translation_key: str | None = None
+    # the external id types under which an item found on a music provider is stored, on a
+    # database row outside the library; what any other type finds is cached for a while
+    stored_external_id_types: frozenset[ExternalID] = frozenset()
 
     def __init__(self, mass: MusicAssistant) -> None:
         """Initialize class."""
@@ -1412,6 +1419,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         """
         Get item by external ID, querying library then active providers.
 
+        An item a provider has under one of the stored_external_id_types is stored outside
+        the library under that id, and returned as its database row.
+
         :param external_id: External identifier value to look up.
         :param external_id_type: Type of the identifier; only the library is searched without.
         :raises ResourceTemporarilyUnavailable: The item was not found while a music
@@ -1423,8 +1433,14 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         for library_item in await self.get_library_items_by_external_id(
             external_id, external_id_type, limit=None
         ):
-            if self._has_visible_source(library_item):
-                return library_item
+            if not self._has_visible_source(library_item):
+                continue
+            # a stored find whose copies are all gone is looked up again below
+            if external_id_type in self.stored_external_id_types and (
+                not self._in_library_or_available(library_item)
+            ):
+                continue
+            return library_item
 
         if external_id_type is None:
             return None
@@ -1443,6 +1459,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         result = await self._resolve_external_id(external_id, external_id_type)
         if result is None and could_not_answer is not None:
             raise could_not_answer
+        if result is not None and external_id_type in self.stored_external_id_types:
+            # the stored row is what the library lookup above finds the next time
+            return await self._store_external_id_find(external_id, external_id_type, result)
         if result is None or result.provider == "library":
             return result
         await self._remember_external_id(external_id, external_id_type, result)
@@ -1783,15 +1802,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         :return: The copies the item's row holds.
         """
         copies = list(copies)
-        if item.provider == "library":
-            row = item
-        else:
-            # the row is no library change the user made, so creating it signals no event
-            token = SUPPRESS_MEDIA_ITEM_UPDATES.set(True)
-            try:
-                row = await self.add_item_to_library(item)
-            finally:
-                SUPPRESS_MEDIA_ITEM_UPDATES.reset(token)
+        row = item if item.provider == "library" else await self._add_outside_library(item)
         added = await self.add_unclaimed_provider_mappings(row.item_id, copies)
         # the row of an item the library already has may hold a copy already
         return [copy for copy in copies if copy in added or copy in row.provider_mappings]
@@ -2924,12 +2935,17 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
 
         :param external_id: The external identifier.
         :param external_id_type: Type of the identifier.
-        :param item: The item as the music provider serves it.
+        :param item: The item as the music provider serves it, or its database row.
         """
+        hidden = self._hidden_sources()
         # a streaming catalogue id is the same for every account of a service, so the service
-        # and the id are kept rather than the account the item was found through
+        # and the id are kept rather than the account the item was found through; a database
+        # row is kept as one of its copies the user may play
         for mapping in item.provider_mappings:
-            if mapping.item_id != item.item_id:
+            if item.provider == "library":
+                if not mapping.available or mapping.provider_instance in hidden:
+                    continue
+            elif mapping.item_id != item.item_id:
                 continue
             await self.mass.cache.set(
                 self._external_id_cache_key(external_id, external_id_type),
@@ -2939,6 +2955,45 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 category=CACHE_CATEGORY_EXTERNAL_IDS,
             )
             return
+
+    @final
+    async def _store_external_id_find(
+        self, external_id: str, external_id_type: ExternalID, item: ItemCls
+    ) -> ItemCls:
+        """
+        Store the item an external id was found as under that id, and return its database row.
+
+        An item without a row is given one, which stays out of the user's library. An item
+        that carries another id of this type keeps its own, and what the external id found
+        is remembered for a while instead.
+
+        :param external_id: The external identifier.
+        :param external_id_type: Type of the identifier.
+        :param item: The item as the music provider serves it, or as the library holds it.
+        """
+        if (own_id := item.get_external_id(external_id_type)) is None:
+            item.add_external_id(external_id_type, external_id)
+        elif own_id != external_id:
+            await self._remember_external_id(external_id, external_id_type, item)
+        if item.provider == "library":
+            # also keeps the ids the lookup itself gave a library row
+            await self.set_external_ids(item.item_id, item.external_ids)
+            return item
+        return await self._add_outside_library(item)
+
+    @final
+    async def _add_outside_library(self, item: ItemCls) -> ItemCls:
+        """
+        Return the database row of a provider item, created outside the library when it has none.
+
+        :param item: The item as its music provider serves it.
+        """
+        # the row is no library change the user made, so creating it signals no event
+        token = SUPPRESS_MEDIA_ITEM_UPDATES.set(True)
+        try:
+            return await self.add_item_to_library(item)
+        finally:
+            SUPPRESS_MEDIA_ITEM_UPDATES.reset(token)
 
     @final
     def _unanswered_lookup_error(
@@ -3912,7 +3967,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         self,
         item_id: str,
         provider_instance_id_or_domain: str,
-        assemble: Callable[[str], Awaitable[Sequence[ItemCls]]],
+        assemble: Callable[[str], Awaitable[Listing[ItemCls] | Sequence[ItemCls]]],
         *,
         search: str | None,
         sort_field: SortField | None,
@@ -3961,6 +4016,49 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             limit=limit,
             offset=offset,
             random_seed=random_seed,
+        )
+
+    async def _gather_provider_versions(
+        self, find_versions: Callable[[MusicProvider], Awaitable[Iterable[ItemCls]]]
+    ) -> Listing[ItemCls]:
+        """
+        Return the versions of an item that the music providers find, in provider order.
+
+        A provider that fails is left out (and logged), which leaves the listing incomplete.
+
+        :param find_versions: Finds the versions of the item on the given provider.
+        """
+        providers = [
+            provider
+            for provider_id in self.mass.music.get_unique_providers()
+            if isinstance(
+                provider := self.mass.music.get_visible_provider(provider_id), MusicProvider
+            )
+            and self.media_type in provider.supported_media_types
+        ]
+
+        async def _find_versions(provider: MusicProvider) -> Iterable[ItemCls] | None:
+            try:
+                return await find_versions(provider)
+            except Exception as err:
+                # provider code can fail in any way (such as on a changed api response),
+                # which must not take down the versions of the other providers
+                self.logger.log(
+                    provider_fetch_log_level(err),
+                    "Unable to find %s versions on %s: %s",
+                    self.media_type.value,
+                    provider.name,
+                    describe_sync_error(err),
+                    exc_info=err if self.logger.isEnabledFor(logging.DEBUG) else None,
+                )
+                return None
+
+        per_provider = await asyncio.gather(*(_find_versions(p) for p in providers))
+        return Listing(
+            UniqueList(
+                version for provider_versions in per_provider for version in provider_versions or ()
+            ),
+            complete=None not in per_provider,
         )
 
     @final
@@ -4067,6 +4165,22 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
     def _has_visible_source(self, item: MediaItemType) -> bool:
         """Return whether the current user may see one of the item's sources."""
         return has_visible_source(self.mass, item.provider_mappings, get_current_user())
+
+    @final
+    def _in_library_or_available(self, item: MediaItemType) -> bool:
+        """Return whether a copy on the current user's sources is in the library or available."""
+        hidden = self._hidden_sources()
+        # a copy on a disabled or unloaded provider is not available, as for MediaItem.available
+        available_providers: set[str] | None = get_global_cache_value("available_providers")
+        return any(
+            mapping.in_library
+            or (
+                mapping.available
+                and (not available_providers or mapping.provider_instance in available_providers)
+            )
+            for mapping in item.provider_mappings
+            if mapping.provider_instance not in hidden
+        )
 
     @final
     async def _without_hidden_library_items(self, item: ItemCls) -> ItemCls:

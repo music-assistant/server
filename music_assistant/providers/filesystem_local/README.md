@@ -25,7 +25,8 @@ sync, by the checksum stored on the track's provider mapping. The tags of a musi
 track, its album and its artists; the file path is the track's id. An album is identified by its
 folder when a folder matches the album name, otherwise by its album artist and name. An artist is
 matched to a folder of the same name where there is one. `album.nfo`, `artist.nfo` and the images
-in those folders add metadata, and a change to one of them reads its album again.
+in those folders add metadata, and a change to one of them reads its album again. The album of a
+changed file is written to the library once per album, after the sync has read all its files.
 
 ## When tags are missing
 

@@ -67,7 +67,9 @@ from .constants import (
     AIRPLAY_NATIVE_START_VOLUME_PROVIDERS,
     AIRPLAY_PCM_FORMAT,
     AIRPLAY_REJOIN_ATTEMPT_DELAYS,
+    AIRPLAY_VOLUME_DB_PER_POINT,
     AIRPLAY_VOLUME_ECHO_GRACE_S,
+    AIRPLAY_VOLUME_MUTE,
     BASE_PLAYER_FEATURES,
     CONF_AIRPLAY_CREDENTIALS,
     CONF_BUFFER_DEPTH,
@@ -1332,12 +1334,12 @@ class AirPlayPlayer(PlayerProtocol):
         if (player := self.player) is None:
             # not attached to a player, so there is no other interface to defer to
             return True
-        return self._control_routes_to_self(player.volume_control_for_output(self.protocol_id))
+        return player.output_owns_volume(self.protocol_id)
 
     @property
-    def native_start_volume(self) -> int | None:
+    def native_start_volume(self) -> float | None:
         """
-        Return the level a session starts at while the native protocol owns the volume.
+        Return the AirPlay volume (dB) of the native level a session starts at.
 
         None when the native protocol does not own the volume of this output, the player
         is muted, or its device keeps its own level when a session starts without one.
@@ -1347,13 +1349,14 @@ class AirPlayPlayer(PlayerProtocol):
         if player.volume_control_for_output(self.protocol_id) != PLAYER_CONTROL_NATIVE:
             return None
         native = player.get_control_protocol(PLAYER_CONTROL_NATIVE)
-        if (
-            native is None
-            or native.role != ProtocolRole.NATIVE
-            or native.provider.domain not in AIRPLAY_NATIVE_START_VOLUME_PROVIDERS
-        ):
+        if native is None or native.role != ProtocolRole.NATIVE:
             return None
-        return native.volume_level
+        points_below = AIRPLAY_NATIVE_START_VOLUME_PROVIDERS.get(native.provider.domain)
+        if points_below is None or (level := native.volume_level) is None:
+            return None
+        if level <= 0:
+            return AIRPLAY_VOLUME_MUTE
+        return (level - points_below - 100) * AIRPLAY_VOLUME_DB_PER_POINT
 
     def volume_commanded_since(self, since: float) -> bool:
         """
@@ -1373,7 +1376,7 @@ class AirPlayPlayer(PlayerProtocol):
             return
         if (player := self.player) is None:
             return
-        if self._control_routes_to_self(player.mute_control_for_output(self.protocol_id)):
+        if player.output_owns_mute(self.protocol_id):
             # our own mute, applied through the player
             return
         # The mute belongs to a control that does not own this output (a sibling interface,
@@ -1589,17 +1592,6 @@ class AirPlayPlayer(PlayerProtocol):
         for endpoint in self.endpoints:
             if endpoint.stream and endpoint.stream.running:
                 await endpoint.stream.send_cli_command(command)
-
-    def _control_routes_to_self(self, control: str) -> bool:
-        """Return True if the given (resolved) control of the player routes to this protocol."""
-        if (player := self.player) is None:
-            return False
-        if (control_protocol := player.get_control_protocol(control)) is None:
-            return False
-        if control_protocol is self:
-            return True
-        # bridge protocols riding on this one (e.g. Sendspin-over-AirPlay) forward to us
-        return control_protocol.underlying_protocol_id == self.protocol_id
 
     def _sync_bridge_volume(self) -> None:
         """Hand the volume and mute this protocol reports to its Sendspin bridge, if any."""
