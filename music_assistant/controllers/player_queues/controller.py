@@ -138,7 +138,10 @@ from music_assistant.helpers.api import api_command
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 from music_assistant.helpers.player import get_shown_as
 from music_assistant.helpers.uri import parse_uri
-from music_assistant.models.music_provider import ProviderStreamLimitError
+from music_assistant.models.music_provider import (
+    ProviderStreamLimitError,
+    ProviderSubscriptionError,
+)
 from music_assistant.models.player import Player, PlayerMedia
 
 if TYPE_CHECKING:
@@ -2172,8 +2175,8 @@ class PlayerQueuesController(
                 # we're all set, this is our next item
                 next_item = queue_item
                 break
-            except ProviderStreamLimitError:
-                # transient source capacity, do not burn a playable item over it
+            except ProviderStreamLimitError, ProviderSubscriptionError:
+                # Account and capacity limits don't make the track unavailable.
                 raise
             except (MediaNotFoundError, AudioError) as err:
                 # No stream details found, skip this QueueItem
@@ -4019,14 +4022,14 @@ class PlayerQueuesController(
                         load_err,
                         (
                             ProviderStreamLimitError,
+                            ProviderSubscriptionError,
                             RadioStreamRefusedError,
                             ResourceTemporarilyUnavailable,
                             RetriesExhausted,
                         ),
                     ):
-                        # the requested item is playable, its provider is just at capacity,
-                        # asked us to back off or the radio station refused us: report that
-                        # instead of silently advancing to another item
+                        # Report account, capacity and connection errors instead of silently
+                        # advancing to another item that may have the same problem.
                         self.logger.error("%s", load_err)
                         await self._end_failed_start(queue_data)
                         raise

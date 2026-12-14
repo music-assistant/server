@@ -79,6 +79,7 @@ from music_assistant.helpers.dsp import (
     filter_to_ffmpeg_params,
     room_correction_params,
 )
+from music_assistant.models.music_provider import ProviderSubscriptionError
 from music_assistant.models.player_protocol import PlayableFormat
 from tests.common import (
     MockProtocol,
@@ -2104,15 +2105,16 @@ async def test_flow_stream_handler_continues_a_repeat_request_at_the_current_ite
     ("error", "available"),
     [
         (RetriesExhausted("Not retrying, asked to wait 3600 seconds"), True),
+        (ProviderSubscriptionError("Subscription expired"), True),
         (MediaNotFoundError("gone"), False),
     ],
-    ids=["provider_backs_off", "item_not_found"],
+    ids=["provider_backs_off", "subscription_expired", "item_not_found"],
 )
 @pytest.mark.asyncio
-async def test_item_stream_handler_keeps_an_item_whose_provider_backs_off(
+async def test_item_stream_handler_preserves_availability_on_provider_errors(
     monkeypatch: pytest.MonkeyPatch, error: MusicAssistantError, available: bool
 ) -> None:
-    """A provider asking to back off fails the request but leaves the item available."""
+    """Provider access errors leave the item available; a missing track does not."""
     controller, request, _ = native_handler_stopping_at_output_plan(monkeypatch)
     queue_item = controller.mass.player_queues.get_item.return_value
     queue_item.streamdetails = None

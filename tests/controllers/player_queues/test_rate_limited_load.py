@@ -19,6 +19,7 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant.constants import ATTR_PLAY_ACTION_IN_PROGRESS
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from music_assistant.models.music_provider import ProviderSubscriptionError
 from tests.common import bare_queue_controller
 
 from .test_play_request_timeout import _locked, _with_player_locks
@@ -142,6 +143,20 @@ async def test_next_item_load_stops_on_a_provider_backing_off(error: MusicAssist
     assert exc_info.value is error
     load_mock.assert_awaited_once()
     assert all(item.available for item in ctrl._queue_data[QUEUE_ID].items)
+
+
+async def test_next_item_can_be_retried_after_subscription_renewal() -> None:
+    """A subscription denial stops the lookup without skipping or disabling any tracks."""
+    ctrl, load_mock, _ = _controller(ProviderSubscriptionError("Subscription expired"))
+    items = ctrl._queue_data[QUEUE_ID].items
+
+    with pytest.raises(ProviderSubscriptionError):
+        await ctrl.load_next_queue_item(QUEUE_ID, "item0")
+
+    load_mock.assert_awaited_once()
+    assert all(item.available for item in items)
+    load_mock.side_effect = None
+    assert await ctrl.load_next_queue_item(QUEUE_ID, "item0") is items[1]
 
 
 async def test_next_item_load_skips_items_that_are_not_found() -> None:

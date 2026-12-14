@@ -21,7 +21,6 @@ from music_assistant_models.enums import (
     StreamType,
 )
 from music_assistant_models.errors import (
-    AudioError,
     InvalidDataError,
     LoginFailed,
     MediaNotFoundError,
@@ -60,7 +59,11 @@ from music_assistant.helpers.throttle_retry import (
     throttle_with_retries,
 )
 from music_assistant.helpers.util import infer_album_type, parse_title_and_version
-from music_assistant.models.music_provider import ARTIST_ALBUMS_LIMIT, MusicProvider
+from music_assistant.models.music_provider import (
+    ARTIST_ALBUMS_LIMIT,
+    MusicProvider,
+    ProviderSubscriptionError,
+)
 
 if TYPE_CHECKING:
     from aiohttp import ClientResponse
@@ -816,12 +819,20 @@ class NugsProvider(MusicProvider):
             raise InvalidDataError("Nugs catalog search failed")
         return result
 
-    # both are fixed for the account, so track starts spend no requests on account lookups
     @use_cache(3600 * 4)  # Cache for 4 hours
     async def _get_subscription_info(self) -> dict[str, Any]:
-        """Return the subscription details of the nugs.net account."""
+        """Return the account's accessible subscription with its regular or promotional plan."""
         subscription_info: dict[str, Any] = await self._get_data("subscription", "")
-        return subscription_info
+        # A lapsed subscription can still include a plan. Reject it before caching so the
+        # next playback attempt can pick up a renewal without waiting four hours.
+        plan = subscription_info.get("plan") or (subscription_info.get("promo") or {}).get("plan")
+        if not plan or not subscription_info.get("isContentAccessible", True):
+            raise ProviderSubscriptionError(
+                "This account doesn't have streaming access. Check your subscription at nugs.net.",
+                translation_key="subscription_required",
+                translation_owner=self.translation_owner,
+            )
+        return {**subscription_info, "plan": plan}
 
     @use_cache(3600 * 4)  # Cache for 4 hours
     async def _get_user_id(self) -> str:
@@ -836,17 +847,7 @@ class NugsProvider(MusicProvider):
         :param item_id: The nugs.net track id.
         """
         subscription_info = await self._get_subscription_info()
-        # trial and promo accounts have no regular plan: their plan sits on the promo object
-        plan = subscription_info.get("plan") or (subscription_info.get("promo") or {}).get("plan")
-        if not plan:
-            msg = "No active nugs.net subscription found for this account"
-            raise AudioError(msg)
-        dt_start = datetime.strptime(subscription_info["startedAt"], "%m/%d/%Y %H:%M:%S").replace(
-            tzinfo=UTC
-        )
-        dt_end = datetime.strptime(subscription_info["endsAt"], "%m/%d/%Y %H:%M:%S").replace(
-            tzinfo=UTC
-        )
+        plan = subscription_info["plan"]
         params: dict[str, Any] = {
             "app": 1,
             "HLS": 1,
@@ -854,8 +855,8 @@ class NugsProvider(MusicProvider):
             "method": "subPlayer",
             "trackId": item_id,
             "subCostplanIDAccessList": plan["id"],
-            "startDateStamp": int(dt_start.timestamp()),
-            "endDateStamp": int(dt_end.timestamp()),
+            "startDateStamp": self._subscription_timestamp(subscription_info.get("startedAt")),
+            "endDateStamp": self._subscription_timestamp(subscription_info.get("endsAt")),
             "nn_userID": await self._get_user_id(),
             "subscriptionID": subscription_info["legacySubscriptionId"],
         }
@@ -871,6 +872,14 @@ class NugsProvider(MusicProvider):
         ):
             return stream_url
         raise MediaNotFoundError(f"No stream found for song {item_id}.")
+
+    @staticmethod
+    def _subscription_timestamp(value: str | None) -> int:
+        """Return the UTC timestamp or zero for absent dates, matching the Nugs web player."""
+        if not value:
+            return 0
+        date = datetime.strptime(value, "%m/%d/%Y %H:%M:%S").replace(tzinfo=UTC)
+        return int(date.timestamp())
 
     def _get_quality(self, plan: dict[str, Any]) -> str:
         """

@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from music_assistant_models.errors import AudioError, MediaNotFoundError
 
+from music_assistant.models.music_provider import ProviderSubscriptionError
 from music_assistant.providers.nugs import CONF_QUALITY, NugsProvider
 from tests.common import use_real_create_task
 
@@ -20,10 +21,9 @@ SUBSCRIPTION_BASE = {
 
 
 def _stub_account_info(provider: NugsProvider, subscription: dict[str, Any]) -> None:
-    """Stub the cached account accessors with the given subscription payload."""
-    provider._get_subscription_info = AsyncMock(  # type: ignore[method-assign]
-        return_value=subscription
-    )
+    """Exercise the cached subscription lookup with a stubbed API response."""
+    _install_cache_miss(provider)
+    provider._get_data = AsyncMock(return_value=subscription)  # type: ignore[method-assign]
     provider._get_user_id = AsyncMock(return_value=USER_ID)  # type: ignore[method-assign]
 
 
@@ -131,6 +131,26 @@ async def test_stream_url_uses_regular_plan(provider: NugsProvider) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("missing_date", "start_stamp", "end_stamp"),
+    [("endsAt", 1785542400, 0), ("startedAt", 0, 1788220800)],
+)
+async def test_stream_url_with_null_subscription_date(
+    provider: NugsProvider, missing_date: str, start_stamp: int, end_stamp: int
+) -> None:
+    """The Nugs web player sends zero for a missing subscription date."""
+    subscription = {**SUBSCRIPTION_BASE, missing_date: None, "plan": {"id": "p"}}
+    _stub_account_info(provider, {**subscription, "isContentAccessible": True})
+    session_get = _stub_http_session(provider)
+
+    await provider._get_stream_url("123")
+
+    params = session_get.call_args.kwargs["params"]
+    assert params["startDateStamp"] == start_stamp
+    assert params["endDateStamp"] == end_stamp
+
+
+@pytest.mark.asyncio
 async def test_stream_url_falls_back_to_promo_plan(provider: NugsProvider) -> None:
     """A trial/promo subscription has plan set to None and its plan id under promo."""
     _stub_account_info(
@@ -141,6 +161,30 @@ async def test_stream_url_falls_back_to_promo_plan(provider: NugsProvider) -> No
 
     assert await provider._get_stream_url("123") == "https://stream.test/track.m3u8"
     assert session_get.call_args.kwargs["params"]["subCostplanIDAccessList"] == "promo-7"
+
+
+@pytest.mark.asyncio
+async def test_stream_url_lapsed_plan(provider: NugsProvider) -> None:
+    """A retained plan without streaming access must not trigger a stream request."""
+    _stub_account_info(
+        provider,
+        {**SUBSCRIPTION_BASE, "plan": {"id": "p"}, "endsAt": None, "isContentAccessible": False},
+    )
+    session_get = _stub_http_session(provider)
+
+    with pytest.raises(ProviderSubscriptionError, match="Check your subscription") as exc:
+        await provider._get_stream_url("123")
+
+    assert exc.value.translation_key == "subscription_required"
+    assert exc.value.translation_owner == provider.translation_owner
+    session_get.assert_not_called()
+    cache: Any = provider.mass.cache
+    cache.set.assert_not_called()
+
+    renewed = {**SUBSCRIPTION_BASE, "plan": {"id": "p"}, "isContentAccessible": True}
+    provider._get_data = AsyncMock(return_value=renewed)  # type: ignore[method-assign]
+    assert await provider._get_stream_url("123") == "https://stream.test/track.m3u8"
+    cache.set.assert_awaited_once()
 
 
 @pytest.mark.asyncio
