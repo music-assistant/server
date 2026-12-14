@@ -173,6 +173,10 @@ def sync_run_state() -> SyncRunState:
     return state
 
 
+class ProviderSubscriptionError(AudioError):
+    """Raised when a provider account lacks the subscription required for streaming."""
+
+
 class ProviderStreamLimitError(AudioError):
     """Raised when a music provider has no source-stream slot available."""
 

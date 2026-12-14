@@ -14,7 +14,11 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData, SleepTimerTarget
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
-from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
+from music_assistant.models.music_provider import (
+    MusicProvider,
+    ProviderStreamLimitError,
+    ProviderSubscriptionError,
+)
 
 QUEUE_ID = "q1"
 STALE_ELAPSED = 43_217.7
@@ -204,6 +208,25 @@ async def test_play_index_stops_and_reports_a_source_capacity_failure() -> None:
 
     assert queue_item.available
     assert ctrl._load_item.await_count == 1
+    ctrl.stop.assert_awaited_once_with(QUEUE_ID)
+
+
+@pytest.mark.asyncio
+async def test_play_index_reports_subscription_error_without_skipping() -> None:
+    """An account error reaches the caller without making the track unavailable."""
+    ctrl, _queue, _signals = _controller_with_stale_queue()
+    queue_item = ctrl._queue_data[QUEUE_ID].items[1]
+    error = ProviderSubscriptionError("Check your subscription")
+    ctrl._load_item = AsyncMock(side_effect=error)  # type: ignore[method-assign]
+    ctrl._get_next_index = Mock(return_value=0)  # type: ignore[method-assign]
+    ctrl.stop = AsyncMock()  # type: ignore[method-assign]
+
+    with pytest.raises(ProviderSubscriptionError) as exc:
+        await ctrl.play_index(QUEUE_ID, 1)
+
+    assert exc.value is error
+    assert queue_item.available
+    ctrl._load_item.assert_awaited_once()
     ctrl.stop.assert_awaited_once_with(QUEUE_ID)
 
 

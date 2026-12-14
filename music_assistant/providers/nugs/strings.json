@@ -13,6 +13,9 @@
       }
     }
   },
+  "errors": {
+    "subscription_required": "This account doesn't have streaming access. Check your subscription at nugs.net."
+  },
   "media": {
     "recommendations": {
       "nugs_popular_shows": { "name": "Most Popular" },
