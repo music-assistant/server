@@ -436,7 +436,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             else:
                 entry_stream_duration = 3600 * 24 * 7
             # a player can run past the end of a fully streamed flow before it reports idle,
-            # that position stays in the last entry
+            # that position stays at the end of the last entry
             if elapsed_time_queue_total > (entry_stream_duration + played_time) and log_index < (
                 len(flow_log) - 1
             ):
@@ -461,7 +461,9 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 # speed of the entry we broke on (queue.current_item may still be
                 # the previous entry during a transition)
                 entry_speed = get_playback_speed(queue_item)
-                stream_pos_in_item = elapsed_time_queue_total - played_time
+                stream_pos_in_item = min(
+                    elapsed_time_queue_total - played_time, entry_stream_duration
+                )
                 track_time = track_sec_skipped + stream_pos_in_item * entry_speed
                 break
         if not self._position_is_reliable(player):

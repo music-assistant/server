@@ -247,7 +247,7 @@ stream-time). It diffs the incoming state against the previous-state snapshot to
 single continuous stream of concatenated items, so the player's cumulative stream index and
 position must be mapped back to a per-track index and per-track elapsed time. A track that repeats
 is in that stream once per pass, and each pass keeps a position of its own. A position past the
-end of a stream that was streamed to its end stays in its last item.
+end of a stream that was streamed to its end stays at the end of its last item.
 
 A queue whose player goes idle on its last item, with that item played (or, in flow mode,
 streamed) to its end, is taken for ended 5 seconds later, unless it plays again by then: it is

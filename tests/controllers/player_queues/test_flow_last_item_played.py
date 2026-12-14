@@ -105,3 +105,16 @@ def test_position_past_the_end_of_the_flow_keeps_the_last_item_played() -> None:
     assert last_call.args[0].item_id == "b"
     assert last_call.kwargs["fully_played"] is True
     assert last_call.kwargs["is_playing"] is False
+
+
+def test_position_past_the_end_of_the_flow_stays_at_the_end_of_the_last_item() -> None:
+    """A playing report past the end of the streamed flow puts the queue at the last item's end."""
+    ctrl = _controller()
+    queue = ctrl._queue_data[QUEUE_ID].queue
+    flow_end = FIRST_DURATION + LAST_DURATION
+    for stream_elapsed in (FIRST_DURATION + 30, flow_end - 1, flow_end + 5):
+        _report(ctrl, PlaybackState.PLAYING, stream_elapsed)
+
+    assert queue.current_item is not None
+    assert queue.current_item.queue_item_id == "b"
+    assert queue.elapsed_time == LAST_DURATION
