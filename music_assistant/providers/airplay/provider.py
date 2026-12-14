@@ -1089,8 +1089,15 @@ class AirPlayProvider(PlayerProvider):
         :param discovery_info: The mdns service info that triggered the discovery.
         """
         from music_assistant.providers.airplay_receiver import (  # noqa: PLC0415
+            airplay_receiver_mdns_host,
             airplay_receiver_ports,
         )
+
+        # Our receivers are announced under a host name of their own: recognise them by it
+        # first, as the address check below misses while this host's addresses change.
+        advertised_host = (discovery_info.server or "").lower()
+        if advertised_host == airplay_receiver_mdns_host(self.mass.server_id).lower():
+            return True
 
         # Collect the advertised names and ports of all configured AirPlay Receiver
         # instances from raw config storage: this works regardless of provider load
