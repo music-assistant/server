@@ -298,6 +298,13 @@ is switched off. Like the check above it runs in a task of its own, waits for th
 holds the player's playback lock, and gives up when the queue is not idle any more, moved to
 another item or started another stream session.
 
+A sleep timer to the end of an item or chapter (`sleep_timer.py`) stops the queue once its player
+reports that point, runs out of audio there or moves on from it. A player that was handed its
+next item ahead of time starts that item on its own at the end of the target, and the queue
+cannot take it back. When the target ends with its item, such a player is stopped
+`SLEEP_TIMER_STOP_LEAD` seconds before that end instead, timed again on every report while the
+target plays; the stop when it reports the next item stays as the fallback.
+
 While an announcement plays on the queue's player, the queue ignores that player's updates. A
 playing queue the announcement interrupts (`hold_for_announcement`) keeps the position it was at
 (`announcement_position`), which a pause, a stop or a snapshot meanwhile reads as its position,

@@ -364,6 +364,10 @@ MY_WAVES_SET_FOLDER_ID: Final[str] = "my_waves_set"
 # Featured Waves subfolder inside Radio (from /landing-blocks/waves)
 WAVES_LANDING_FOLDER_ID: Final[str] = "waves_landing"
 
+# Browse hubs
+MY_WAVES_HUB_FOLDER_ID: Final[str] = "my_waves_hub"
+CATALOG_FOLDER_ID: Final[str] = "catalog"
+
 # Top-level browse group folders
 FOR_YOU_FOLDER_ID: Final[str] = "for_you"
 COLLECTION_FOLDER_ID: Final[str] = "collection"
