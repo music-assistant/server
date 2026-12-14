@@ -111,8 +111,7 @@ async def test_artist_search_fuzzy_matches_number_variants(query: str, candidate
         item_id="1", provider="library", name=candidate_name, provider_mappings=set()
     )
     controller.library_items = AsyncMock(return_value=[])
-    controller.get_library_items_by_query = AsyncMock(return_value=[candidate])
-    controller.get_library_item = AsyncMock(return_value=full_item)
+    controller.get_library_items_by_query = AsyncMock(side_effect=[[candidate], [full_item]])
     controller._ensure_provider_filter = Mock(return_value=["filesystem_local"])
     controller.listing_filter = Mock(return_value=[])
 
@@ -123,7 +122,10 @@ async def test_artist_search_fuzzy_matches_number_variants(query: str, candidate
     assert query_call is not None
     assert query_call.kwargs["limit"] == 0
     assert query_call.kwargs["provider_filter"] == ["filesystem_local"]
-    controller.get_library_item.assert_awaited_once_with("1")
+    hydration_call = controller.get_library_items_by_query.await_args_list[1]
+    assert hydration_call.kwargs["extra_query_parts"][0] == "artists.item_id IN :search_item_ids"
+    assert hydration_call.kwargs["extra_query_params"]["search_item_ids"] == ["1"]
+    assert hydration_call.kwargs["summary"] is False
 
 
 async def test_search_skips_fuzzy_lookup_when_exact_results_fill_limit() -> None:
@@ -232,10 +234,9 @@ async def test_related_title_fuzzy_search_is_scoped_to_artist_id_and_name() -> N
     controller = cast("Any", AlbumsController.__new__(AlbumsController))
     controller.media_type = MediaType.ALBUM
     controller.db_table = "albums"
-    controller.get_library_items_by_query = AsyncMock(side_effect=[[], [candidate]])
+    controller.get_library_items_by_query = AsyncMock(side_effect=[[], [candidate], [candidate]])
     controller._ensure_provider_filter = Mock(return_value=None)
     controller.listing_filter = Mock(return_value=[])
-    controller.get_library_item = AsyncMock(return_value=candidate)
 
     results = await controller._search_library_items_by_artists("Blurryfce", [artist], 5)
 
@@ -248,7 +249,31 @@ async def test_related_title_fuzzy_search_is_scoped_to_artist_id_and_name() -> N
         >= 0
     )
     assert fuzzy_call.kwargs["extra_query_params"]["artist_name_0"] == '"twentyonepilots"'
-    controller.get_library_item.assert_awaited_once_with("5")
+    hydration_call = controller.get_library_items_by_query.await_args_list[2]
+    assert hydration_call.kwargs["extra_query_parts"][0] == "albums.item_id IN :search_item_ids"
+    assert hydration_call.kwargs["extra_query_params"]["search_item_ids"] == ["5"]
+    assert any(
+        "related_artist.artist_id = :search_artist_id_0" in part
+        for part in hydration_call.kwargs["extra_query_parts"]
+    )
+    assert hydration_call.kwargs["summary"] is False
+
+
+async def test_batch_item_lookup_preserves_requested_order() -> None:
+    """Full items loaded in one query retain their fuzzy ranking order."""
+    first = Album(item_id="1", provider="library", name="First", provider_mappings=set())
+    second = Album(item_id="2", provider="library", name="Second", provider_mappings=set())
+    controller = cast("Any", AlbumsController.__new__(AlbumsController))
+    controller.media_type = MediaType.ALBUM
+    controller.db_table = "albums"
+    controller.get_library_items_by_query = AsyncMock(return_value=[first, second])
+    controller._ensure_provider_filter = Mock(return_value=None)
+    controller.listing_filter = Mock(return_value=[])
+
+    results = await controller._get_library_items_by_ids(["2", "1"])
+
+    assert results == [second, first]
+    controller.get_library_items_by_query.assert_awaited_once()
 
 
 async def test_number_variants_are_skipped_when_literal_search_has_results() -> None:
@@ -292,21 +317,21 @@ async def test_ambiguous_number_fallback_runs_only_after_primary_miss(primary_ma
     )
     controller.library_items = AsyncMock(return_value=[])
     controller.get_library_items_by_query = AsyncMock(
-        side_effect=[
-            [primary_candidate] if primary_match else [],
-            [fallback_candidate],
-        ]
-    )
-    controller.get_library_item = AsyncMock(
-        side_effect={"primary": primary_item, "fallback": fallback_item}.get
+        side_effect=(
+            [[primary_candidate], [primary_item]]
+            if primary_match
+            else [[], [fallback_candidate], [fallback_item]]
+        )
     )
     controller._ensure_provider_filter = Mock(return_value=None)
     controller.listing_filter = Mock(return_value=[])
+    fuzzy_search = Mock(side_effect=lambda _query, candidates, limit, **_kwargs: candidates[:limit])
 
-    results = await controller.search_library_items("two forty thousand", 5)
+    with patch("music_assistant.controllers.music.media.base.fuzzy_search_items", fuzzy_search):
+        results = await controller.search_library_items("two forty thousand", 5)
 
     assert results == [primary_item if primary_match else fallback_item]
-    assert controller.get_library_items_by_query.await_count == (1 if primary_match else 2)
+    assert controller.get_library_items_by_query.await_count == (2 if primary_match else 3)
 
 
 async def test_track_artist_title_search_resolves_artist_before_title_lookup() -> None:
