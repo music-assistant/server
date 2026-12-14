@@ -1209,6 +1209,31 @@ async def test_get_buffer_after_a_reader_took_the_start_of_a_rolling_buffer(
 
 
 @pytest.mark.asyncio
+async def test_get_buffer_opens_a_station_again_while_another_request_reads_it() -> None:
+    """A request for a station that another request still reads gets a buffer of its own."""
+    opened = 0
+
+    async def _endless_source() -> AsyncGenerator[bytes]:
+        nonlocal opened
+        opened += 1
+        while True:
+            yield ONE_SECOND_CHUNK
+
+    mass, _start_analysis, _scheduled_tasks = _make_mass_for_get_buffer()
+    mass.streams.audio.get_media_stream = lambda *_args, **_kwargs: _endless_source()
+    streamdetails = _make_stream_details(MediaType.RADIO, duration=None, allow_seek=False)
+    first = await AudioBuffer.get_buffer(mass, streamdetails, wait_ready=True, reason="test")
+    async with aclosing(first.get_raw_stream()) as stream:
+        await anext(stream)
+        second = await AudioBuffer.get_buffer(mass, streamdetails, wait_ready=True, reason="test")
+
+    assert second is not first
+    assert opened == 2
+    await first.clear()
+    await second.clear()
+
+
+@pytest.mark.asyncio
 async def test_live_stream_is_not_joined_once_its_source_ended() -> None:
     """A station whose source ended is opened again rather than joined."""
     buf = AudioBuffer(TEST_PCM_FORMAT, mode=BufferMode.ROLLING, is_live_stream=True)

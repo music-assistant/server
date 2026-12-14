@@ -332,7 +332,8 @@ class AudioBuffer:
         """
         Check if the buffer can serve the given seek position.
 
-        A live stream serves any position, from where it is, until its source ends.
+        A live stream serves any position, from where it is, while its source runs and
+        nobody else reads it.
 
         :param seek_position_ms: The position to seek to in milliseconds.
         """
@@ -343,7 +344,9 @@ class AudioBuffer:
         self._last_access_time = time.time()
 
         if self.is_live_stream:
-            return not self._eof_received
+            # a rolling buffer hands each chunk to one reader, so a second reader would
+            # split the audio with the first
+            return not self._eof_received and not self.has_readers
 
         seek_chunk = seek_position_ms // 1000
 
