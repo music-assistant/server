@@ -495,6 +495,37 @@ def test_a_device_without_an_airplay_record_takes_a_new_address_directly(
     cast("MagicMock", airplay_player.mass.create_task).assert_not_called()
 
 
+def _raop_record(address: str) -> AsyncServiceInfo:
+    return AsyncServiceInfo(
+        RAOP_DISCOVERY_TYPE,
+        f"001122334455@Test Player.{RAOP_DISCOVERY_TYPE}",
+        addresses=[socket.inet_aton(address)],
+        port=5000,
+    )
+
+
+def test_a_lan_address_in_the_172_private_range_replaces_an_ipv6_address(
+    airplay_player: AirPlayPlayer,
+) -> None:
+    """A LAN such as 172.20.10.0/24 is not Docker: its IPv4 record must not be dropped."""
+    airplay_player.address = "fde2:6c8d:f3f:4155::1"
+
+    airplay_player.set_discovery_info(_raop_record("172.20.10.101"), "Test Player")
+
+    assert airplay_player.address == "172.20.10.101"
+
+
+def test_a_docker_bridge_address_does_not_replace_a_routable_address(
+    airplay_player: AirPlayPlayer,
+) -> None:
+    """Containerized devices advertising 172.17.x.x must not displace the real address."""
+    airplay_player.address = "192.168.1.60"
+
+    airplay_player.set_discovery_info(_raop_record("172.17.0.1"), "Test Player")
+
+    assert airplay_player.address == "192.168.1.60"
+
+
 @pytest.mark.asyncio
 async def test_config_entries_include_ignore_volume(airplay_player: AirPlayPlayer) -> None:
     """The ignore_volume setting must be offered in the player config entries."""
