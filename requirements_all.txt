@@ -6,7 +6,7 @@ Brotli>=1.0.9
 aioaudiobookshelf==0.2.2
 aiodns>=4.0.4
 aiofiles==25.1.0
-aiohttp==3.14.4
+aiohttp==3.14.5
 aiohttp_asyncmdnsresolver==0.2.0
 aiohttp-fast-zlib==0.3.0
 aiohttp-socks==0.12.0
