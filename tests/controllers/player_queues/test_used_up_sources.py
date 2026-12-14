@@ -1,0 +1,171 @@
+"""
+Tests for the sources of a mix (a dynamic queue) and the songs it mixes in from them.
+
+Each song the mix adds comes from one of the queue's sources. A source the mix has used up leaves
+the sources the mix picks from, but stays listed with the queue's sources for as long as the
+current or an upcoming song comes from it.
+"""
+
+from __future__ import annotations
+
+import random
+from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
+
+import pytest
+from music_assistant_models.enums import QueueOption
+
+from music_assistant.controllers.music.recency import RecencySnapshot
+from music_assistant.controllers.player_queues import PlayerQueuesController
+
+from .test_play_next_on_dynamic_queue import (
+    NOW,
+    _add_tail,
+    _album,
+    _controller,
+    _dynamic_playing_queue,
+    _linear_playing_queue,
+    _radio,
+    _track,
+)
+
+if TYPE_CHECKING:
+    from music_assistant_models.media_items import Album, Track
+
+STATION = _radio("dyn")
+STATION_TRACKS = [_track(f"d{i}", artist=f"Artist{i}") for i in range(40)]
+
+
+def _mix(album: Album, album_tracks: list[Track]) -> PlayerQueuesController:
+    """
+    Build a controller playing a mix of a station, to which the given album can be added.
+
+    :param album: The album the mix can be given.
+    :param album_tracks: The tracks of the album.
+    """
+    random.seed(4)
+    ctrl = _controller(RecencySnapshot(now=NOW))
+    # the real update, which drops the used-up sources that no song to play comes from anymore
+    del ctrl.signal_update
+    _dynamic_playing_queue(ctrl, STATION_TRACKS)
+    ctrl.get_tracks_for_playback = AsyncMock(  # type: ignore[method-assign]
+        side_effect=lambda item: list(album_tracks) if item is album else []
+    )
+    return ctrl
+
+
+def _came_from(ctrl: PlayerQueuesController) -> dict[str, tuple[str | None, str | None] | None]:
+    """Return the source uri and pinned item id of each song on the queue, None without a source."""
+    return {
+        item.media_item.item_id: (
+            (item.origin.container.uri, item.origin.item_id)
+            if item.origin and item.origin.container
+            else None
+        )
+        for item in ctrl._queue_data["q1"].items
+        if item.media_item
+    }
+
+
+def _source_uris(ctrl: PlayerQueuesController) -> list[str | None]:
+    """Return the uris of the sources the queue lists."""
+    return [source.uri for source in ctrl._queue_data["q1"].queue.sources]
+
+
+async def test_the_songs_of_a_mix_come_from_its_sources() -> None:
+    """The songs an added album and a refill mix in each come from the source they were picked from."""
+    album = _album("alb")
+    album_tracks = [_track(f"a{i}", artist=f"AlbArtist{i}") for i in range(30)]
+    ctrl = _mix(album, album_tracks)
+
+    await ctrl._handle_play_media("q1", album, QueueOption.ADD)
+    await ctrl._fill_dynamic_tracks("q1")
+
+    came_from = _came_from(ctrl)
+    # the song that was playing before has no source to come from
+    assert came_from.pop("current") is None
+    # songs of both the album (a*) and the station (d*) are on the queue
+    assert {item_id[0] for item_id in came_from} == {"a", "d"}
+    assert came_from == {
+        item_id: ((album if item_id[0] == "a" else STATION).uri, item_id) for item_id in came_from
+    }
+
+
+async def test_the_songs_of_a_new_mix_come_from_its_source() -> None:
+    """The songs of the mix an added station starts each come from that station."""
+    random.seed(4)
+    ctrl = _controller(RecencySnapshot(now=NOW))
+    _linear_playing_queue(ctrl)
+    _add_tail(ctrl, [_track(f"t{i}", artist=f"Tail{i}") for i in range(3)])
+    ctrl.get_dynamic_source_tracks = AsyncMock(return_value=STATION_TRACKS)  # type: ignore[method-assign]
+
+    await ctrl._handle_play_media("q1", STATION, QueueOption.ADD)
+
+    came_from = _came_from(ctrl)
+    assert came_from.pop("current") is None
+    assert came_from
+    assert came_from == {item_id: (STATION.uri, item_id) for item_id in came_from}
+
+
+async def test_a_used_up_source_stays_listed_while_its_songs_are_to_play() -> None:
+    """An album the mix has used up stays listed until the songs that come from it have played."""
+    album = _album("alb")
+    ctrl = _mix(album, [_track(f"a{i}", artist=f"AlbArtist{i}") for i in range(3)])
+    queue_data = ctrl._queue_data["q1"]
+    queue = queue_data.queue
+
+    # the mix takes all three songs at once, which uses the album up
+    await ctrl._handle_play_media("q1", album, QueueOption.ADD)
+
+    assert album not in queue_data.source_items
+    assert queue_data.retired_source_items == [album]
+    assert _source_uris(ctrl) == [STATION.uri, album.uri]
+
+    _add_tail(ctrl, [_track("next", artist="Next")])
+    last_album_index = max(
+        index
+        for index, item in enumerate(queue_data.items)
+        if item.media_item and item.media_item.item_id.startswith("a")
+    )
+    queue.current_index = last_album_index
+    ctrl.signal_update("q1")
+    assert _source_uris(ctrl) == [STATION.uri, album.uri]
+
+    queue.current_index = last_album_index + 1
+    ctrl.signal_update("q1")
+    assert queue_data.retired_source_items == []
+    assert _source_uris(ctrl) == [STATION.uri]
+
+
+@pytest.mark.parametrize("option", [QueueOption.REPLACE, QueueOption.REPLACE_NEXT])
+async def test_replacing_the_sources_drops_the_used_up_ones(option: QueueOption) -> None:
+    """A play that replaces the sources of a mix drops the used-up ones, also while one plays."""
+    album = _album("alb")
+    ctrl = _mix(album, [_track(f"a{i}", artist=f"AlbArtist{i}") for i in range(3)])
+    ctrl._cleanup_queue_audio_data = AsyncMock()  # type: ignore[method-assign]
+    await ctrl._handle_play_media("q1", album, QueueOption.ADD)
+    queue_data = ctrl._queue_data["q1"]
+    # the player has moved on to a song of the used-up album
+    queue_data.queue.current_index = queue_data.queue.index_in_buffer = next(
+        index
+        for index, item in enumerate(queue_data.items)
+        if item.media_item and item.media_item.item_id.startswith("a")
+    )
+    other = _radio("other")
+
+    await ctrl._handle_play_media("q1", other, option)
+
+    assert queue_data.retired_source_items == []
+    assert _source_uris(ctrl) == [other.uri]
+
+
+async def test_clearing_the_queue_drops_the_used_up_sources() -> None:
+    """A cleared queue lists no sources, the used-up ones included."""
+    album = _album("alb")
+    ctrl = _mix(album, [_track(f"a{i}", artist=f"AlbArtist{i}") for i in range(3)])
+    await ctrl._handle_play_media("q1", album, QueueOption.ADD)
+
+    ctrl._clear("q1", skip_stop=True)
+
+    assert ctrl._queue_data["q1"].retired_source_items == []
+    assert _source_uris(ctrl) == []

@@ -17,6 +17,7 @@ from music_assistant_models.enums import (
     StreamType,
 )
 from music_assistant_models.media_items import (
+    Album,
     AudioFormat,
     ItemMapping,
     Playlist,
@@ -29,7 +30,7 @@ from music_assistant_models.streamdetails import StreamDetails
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
-from music_assistant.controllers.player_queues.helpers import CompareState
+from music_assistant.controllers.player_queues.helpers import CompareState, origin_for
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 
@@ -183,6 +184,23 @@ def _take_over_like_a_quiz(ctrl: Any) -> None:
     queue.repeat_mode = RepeatMode.ALL
 
 
+def _mix_in_a_used_up_album(ctrl: Any) -> Album:
+    """Let the queue's last item come from an album the mix used up, and return the album."""
+    queue_data = ctrl._queue_data[QUEUE_ID]
+    album = Album(
+        item_id="top40",
+        provider="test",
+        name="Top 40",
+        provider_mappings={
+            ProviderMapping(item_id="top40", provider_domain="test", provider_instance="test")
+        },
+    )
+    queue_data.items[2].origin = origin_for(album, queue_data.items[2].media_item)
+    queue_data.retired_source_items = [album]
+    ctrl.store_sources(queue_data.queue, queue_data.source_items)
+    return album
+
+
 async def test_restore_puts_back_the_content_a_takeover_replaced() -> None:
     """Items, position, shuffle, seeds, sources and owner come back; later settings stay."""
     ctrl = _controller()
@@ -243,6 +261,24 @@ async def test_restore_puts_back_the_play_next_picks() -> None:
     await ctrl.restore(QUEUE_ID, snapshot)
 
     assert queue_data.play_next_item_ids == {picked}
+
+
+async def test_restore_puts_back_a_used_up_source_whose_song_is_still_to_play() -> None:
+    """A source the mix used up is listed again, as the song that comes from it is still to play."""
+    ctrl = _controller()
+    queue_data = ctrl._queue_data[QUEUE_ID]
+    album = _mix_in_a_used_up_album(ctrl)
+    snapshot = ctrl.snapshot(QUEUE_ID)
+    _take_over_like_a_quiz(ctrl)
+    assert queue_data.retired_source_items == []
+
+    await ctrl.restore(QUEUE_ID, snapshot)
+
+    assert [item.uri for item in queue_data.retired_source_items] == [album.uri]
+    assert [source.uri for source in queue_data.queue.sources] == [
+        "test://playlist/radio",
+        album.uri,
+    ]
 
 
 async def test_restore_keeps_its_position_when_the_stopped_player_reports_late() -> None:

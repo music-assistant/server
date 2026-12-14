@@ -506,7 +506,7 @@ async def test_the_next_episode_is_marked() -> None:
 async def test_the_refill_of_a_dynamic_source_is_not_marked() -> None:
     """The tracks a dynamic source tops the queue up with are what the user chose to play."""
     loader = _loader()
-    loader._managed_pool.fill = AsyncMock(return_value=[_track("X")])
+    loader._managed_pool.fill = AsyncMock(return_value=[ResolvedItem(_track("X"))])
 
     await QueueLoaderMixin._fill_dynamic_tracks(loader, "q1")
 

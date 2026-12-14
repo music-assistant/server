@@ -490,10 +490,12 @@ Two refill paths share the same "running low" trigger:
   best-effort spaced so adjacent tracks avoid sharing an artist (seam-aware against the current
   tail). A finite item added once offers its tracks heard within the song window after its fresh
   ones (never one played within the duplicate gap), so a small playlist keeps its share next to an
-  endless source. A finite item leaves the sources once it has played through, or once a loaded
-  service the queue's user may play it from no longer finds it (or that user may play it from
-  none); when its fetch fails (its service throttled, unreachable or not loaded) it stays and is
-  fetched again on the next top-up.
+  endless source. A finite item leaves the sources once all of its tracks are on the queue, or
+  once a loaded service the queue's user may play it from no longer finds it (or that user may
+  play it from none); when its fetch fails (its service throttled, unreachable or not loaded) it
+  stays and is fetched again on the next top-up. A used-up item stays listed in `sources`, behind
+  the others, while the current or an upcoming item comes from it; the queue persists these items
+  (`retired_source_items`) and a snapshot or transfer takes them along with its sources.
 - **Autoplay** is the single "keep going" switch; what it appends is dispatched on the media type of
   the queue's last item, since that is the item the appended ones follow. Music continues with the
   configured mode: similar tracks (seeded from the enqueued items), an infinite library mix
@@ -653,6 +655,8 @@ and items played on their own):
   folder (an album folder below it, or an album a folder lists) plays as part of the folder it
   sits in: its tracks keep their pins but record that folder.
 - An artist, a genre or a finite radio station records itself without pinning anything.
+- A track the managed pool mixes in records the source it was picked from, pinned by the rules
+  above (an album to the copy it lists); a track added as a source has no origin.
 - An audiobook or podcast episode played on its own is pinned to the copy it was started from, so
   its progress and resume stay on that account. A single track played on its own has no origin.
 

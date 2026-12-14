@@ -132,7 +132,7 @@ async def test_refill_gates_recent_and_weights_by_multiplicity(e2e_mass: MusicAs
         await _insert_play(e2e_mass, f"1_0_{i}", now - 5 * HOUR, TEST_USER)
 
     pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=True)
-    ids = [track.item_id for track in pool]
+    ids = [resolved.item.item_id for resolved in pool]
 
     assert 0 < len(pool) <= MANAGED_POOL_TARGET
     # the singleton's fresh tracks fill its share, so its within-window tracks wait
@@ -165,7 +165,7 @@ async def test_refill_dedupes_only_active_tail_not_played_history(e2e_mass: Musi
     queue.current_index = 5
 
     pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=False)
-    ids = [track.item_id for track in pool]
+    ids = [resolved.item.item_id for resolved in pool]
 
     # the active (current) track isn't duplicated into the upcoming pool
     assert "0_0_5" not in ids
@@ -195,7 +195,7 @@ async def test_finite_source_materializes_and_plays_through_once(
     # generous guard; a 20-track album drains in ~4 refills at the patched target of 5
     while e2e_mass.player_queues.queue_data(queue_id).source_items and fills < 20:
         pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=(fills == 0))
-        played += [track.item_id for track in pool]
+        played += [resolved.item.item_id for resolved in pool]
         fills += 1
 
     # progressive: it took several refills, not one dump of the whole album
@@ -229,7 +229,7 @@ async def test_recency_denied_track_rotates_to_back_not_dropped(e2e_mass: MusicA
         await _insert_play(e2e_mass, item_id, now - HOUR, TEST_USER)
 
     pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=True)
-    ids = [track.item_id for track in pool]
+    ids = [resolved.item.item_id for resolved in pool]
 
     # the denied tracks are not handed to the queue this round ...
     assert not any(item_id in ids for item_id in denied)
@@ -246,7 +246,7 @@ async def test_recency_denied_track_rotates_to_back_not_dropped(e2e_mass: MusicA
         DB_TABLE_MEDIA_PROGRESS, {"provider": "test", "userid": TEST_USER}
     )
     pool2 = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=False)
-    ids2 = sorted(track.item_id for track in pool2)
+    ids2 = sorted(resolved.item.item_id for resolved in pool2)
 
     assert ids2 == sorted(denied)
     assert not e2e_mass.player_queues.queue_data(queue_id).source_items
@@ -285,7 +285,9 @@ async def test_source_heard_this_week_keeps_share_until_played_through(
     fills = 0
     while len(from_album) < len(oldest_first) and fills < 20:
         pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=False)
-        batch = [track.item_id for track in pool if track.item_id.startswith("0_0_")]
+        batch = [
+            resolved.item.item_id for resolved in pool if resolved.item.item_id.startswith("0_0_")
+        ]
         # the album keeps its half of every refill, least recently played first
         assert len(batch) == min(3, len(oldest_first) - len(from_album))
         from_album += batch
@@ -294,7 +296,7 @@ async def test_source_heard_this_week_keeps_share_until_played_through(
 
     # the track within the gap is held back, and the album stays until it has played
     pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=False)
-    assert "0_0_19" not in [track.item_id for track in pool]
+    assert "0_0_19" not in [resolved.item.item_id for resolved in pool]
     mat = e2e_mass.player_queues._managed_pool._materialized[queue_id][uri]
     assert [track.item_id for track in mat.tracks] == ["0_0_19"]
     assert album in e2e_mass.player_queues.queue_data(queue_id).source_items
@@ -304,7 +306,7 @@ async def test_source_heard_this_week_keeps_share_until_played_through(
         DB_TABLE_MEDIA_PROGRESS, {"provider": "test", "userid": TEST_USER, "item_id": "0_0_19"}
     )
     pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=False)
-    assert "0_0_19" in [track.item_id for track in pool]
+    assert "0_0_19" in [resolved.item.item_id for resolved in pool]
     assert e2e_mass.player_queues.queue_data(queue_id).source_items == [radio]
 
 
@@ -332,7 +334,7 @@ async def test_large_finite_source_is_paged_and_bounded(
     fills = 0
     while e2e_mass.player_queues.queue_data(queue_id).source_items and fills < 20:
         pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=False)
-        played += [track.item_id for track in pool]
+        played += [resolved.item.item_id for resolved in pool]
         if mat := e2e_mass.player_queues._managed_pool._materialized.get(queue_id, {}).get(uri):
             max_held = max(max_held, len(mat.tracks))
         fills += 1
@@ -405,7 +407,9 @@ async def test_failed_fetch_keeps_finite_source(
     # the next refill fetches the source again and brings its tracks in
     pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=False)
 
-    assert sorted(track.item_id for track in pool) == sorted(f"0_0_{i}" for i in range(20))
+    assert sorted(resolved.item.item_id for resolved in pool) == sorted(
+        f"0_0_{i}" for i in range(20)
+    )
 
 
 @pytest.mark.asyncio
@@ -460,7 +464,7 @@ async def test_failed_page_in_keeps_the_rest_of_a_large_source(
     fills = 0
     while e2e_mass.player_queues.queue_data(queue_id).source_items and fills < 20:
         pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=False)
-        played += [track.item_id for track in pool]
+        played += [resolved.item.item_id for resolved in pool]
         fills += 1
 
     assert sorted(played) == sorted(f"0_0_{i}" for i in range(20))
@@ -506,7 +510,9 @@ async def test_not_found_while_its_service_is_not_loaded_keeps_source(
     service_loaded = True
     pool = await e2e_mass.player_queues._managed_pool.fill(queue_id, is_initial=False)
 
-    assert sorted(track.item_id for track in pool) == sorted(f"0_0_{i}" for i in range(20))
+    assert sorted(resolved.item.item_id for resolved in pool) == sorted(
+        f"0_0_{i}" for i in range(20)
+    )
 
 
 @pytest.mark.asyncio

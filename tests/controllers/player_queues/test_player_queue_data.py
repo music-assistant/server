@@ -154,6 +154,18 @@ def test_album_play_credited_before_a_restart_is_not_credited_again() -> None:
     assert tracker._claim_album_credit(restored, restored.items[0]) is None
 
 
+def test_cache_round_trip_restores_the_used_up_sources() -> None:
+    """The sources a mix used up survive a restart, apart from the sources it still picks from."""
+    data = _data_with_dynamic_source()
+    data.retired_source_items = [_album("a1")]
+
+    restored = PlayerQueueData.from_cache(data.to_cache(), data.items_to_cache())
+
+    assert [type(item) for item in restored.retired_source_items] == [Album]
+    assert [item.uri for item in restored.retired_source_items] == ["library://album/a1"]
+    assert [item.uri for item in restored.source_items] == [_dynamic_playlist().uri]
+
+
 def test_cache_round_trip_non_dynamic_has_no_sources() -> None:
     """A queue with no dynamic source restores with is_dynamic False and empty sources."""
     queue = _queue()
