@@ -327,6 +327,22 @@ def _snap_supported_rate_up(target: int, supported_sample_rates: list[int]) -> i
     return max(same_family) if same_family else max(supported_sample_rates)
 
 
+def _turns_pacing_off(extra_input_args: list[str]) -> bool:
+    """
+    Return whether a provider's ffmpeg input arguments turn pacing off with `-readrate 0`.
+
+    :param extra_input_args: The ffmpeg input arguments of the stream details.
+    """
+    # like ffmpeg, the last occurrence of the option counts
+    for index in range(len(extra_input_args) - 2, -1, -1):
+        if extra_input_args[index] == "-readrate":
+            try:
+                return float(extra_input_args[index + 1]) == 0
+            except ValueError:
+                return False
+    return False
+
+
 def _item_sample_rate(player: PlayerProtocol, streamdetails: StreamDetails) -> int:
     """
     Return the sample rate a single queue item is read in for a player.
@@ -5326,6 +5342,8 @@ class StreamsAudio:
         """
         Open the raw PCM generator for an AudioSource, paced at its own sample rate.
 
+        A provider that turns pacing off with ``-readrate 0`` gets its source unpaced.
+
         :param streamdetails: Details of the AudioSource to stream.
         :param seek_position: Requested seek offset in seconds.
         """
@@ -5343,6 +5361,11 @@ class StreamsAudio:
             audio_source = read_named_pipe(streamdetails.path)
         else:
             raise AudioError(f"Unsupported stream_type {streamdetails.stream_type} for AudioSource")
+        if _turns_pacing_off(streamdetails.extra_input_args):
+            # The provider's source arrives at playback speed already (an AirPlay sender paces
+            # its own audio). Pacing it again would hold back the audio a source sends ahead
+            # after each start or flush, and with it the lead that audio needs to play on time.
+            return audio_source
         # -readrate limits how fast ffmpeg reads, not how fast the pipe in front of it
         # fills: unpaced, a producer that writes faster than realtime (librespot's pipe
         # backend) fills every buffer behind it with audio that a skip has to play out.
