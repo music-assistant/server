@@ -85,6 +85,7 @@ from music_assistant.controllers.music.constants import (
     RESUME_POSITION_TOLERANCE_SECONDS,
 )
 from music_assistant.controllers.music.helpers import (
+    MAX_FUZZY_SEARCH_CANDIDATES,
     ResumePoint,
     fuzzy_search_clause,
     fuzzy_search_items,
@@ -1053,6 +1054,13 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 [item.item_id for item in fuzzy_matches], provider_filter
             ),
         ]
+        if not results and self.media_type in (MediaType.ALBUM, MediaType.TRACK):
+            related_items = await self._search_related_items_by_artist_name(
+                search_query, limit - len(results), provider_filter
+            )
+            result_by_id = {item.item_id: item for item in results}
+            result_by_id.update((item.item_id, item) for item in related_items)
+            return list(result_by_id.values())[:limit]
         return results
 
     async def get_collection(
@@ -5146,3 +5154,32 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             ),
             *self.listing_filter(query_params),
         ]
+
+    async def _search_related_items_by_artist_name(
+        self, search_query: str, limit: int, provider_filter: list[str] | None
+    ) -> list[ItemCls]:
+        """Find related albums or tracks when the full query closely matches an artist name."""
+        if limit <= 0:
+            return []
+        artist_limit = min(max(limit, 25), MAX_FUZZY_SEARCH_CANDIDATES)
+        artist_candidates = await self.mass.music.artists.search_library_items(
+            search_query, artist_limit, provider_filter
+        )
+        artists = [artist for artist in artist_candidates if isinstance(artist, Artist)]
+        matched_artists = await asyncio.to_thread(
+            fuzzy_search_items,
+            search_query,
+            artists,
+            artist_limit,
+            normalize_numbers=True,
+            whole_name_match=True,
+            score_cutoff=80,
+        )
+        if not matched_artists:
+            return []
+        return await self._search_library_items_by_artists(
+            None,
+            cast("Sequence[Artist]", matched_artists),
+            limit,
+            provider_filter,
+        )

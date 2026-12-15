@@ -237,6 +237,8 @@ def fuzzy_search_items(
     *,
     normalize_numbers: bool = False,
     alternate_number_grouping: bool = False,
+    whole_name_match: bool = False,
+    score_cutoff: int = 80,
 ) -> list[MediaItemType]:
     """Return fuzzy matches sorted by RapidFuzz score, subject to the per-type limit."""
     if not items or limit <= 0:
@@ -255,9 +257,9 @@ def fuzzy_search_items(
     matches = process.extract(
         query,
         item_names,
-        scorer=fuzz.WRatio,
+        scorer=fuzz.ratio if whole_name_match else fuzz.WRatio,
         processor=utils.default_process,
-        score_cutoff=80,
+        score_cutoff=score_cutoff,
         limit=limit,
     )
     return [items[index] for _, _, index in matches]

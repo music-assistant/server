@@ -143,6 +143,36 @@ def test_fuzzy_search_supports_typos_and_number_forms() -> None:
         ]
 
 
+@pytest.mark.parametrize(
+    ("query", "candidate_name"),
+    [
+        ("21 Pilots", "Twenty One Pilots"),
+        ("twenty one pilots", "Twenty One Pilots"),
+        ("21 Pilot", "Twenty One Pilots"),
+        ("Hoodie Ellen", "Hoodie Allen"),
+        ("bedy rays", "beddy rays"),
+        ("betty rays", "beddy rays"),
+        ("beddy reys", "beddy rays"),
+    ],
+)
+def test_whole_name_fuzzy_search_matches_artist_typos(query: str, candidate_name: str) -> None:
+    """Whole-name fuzzy matching tolerates numeric forms and close artist typos."""
+    artist = Artist(item_id="1", provider="library", name=candidate_name, provider_mappings=set())
+
+    assert fuzzy_search_items(
+        query, [artist], 5, normalize_numbers=True, whole_name_match=True, score_cutoff=80
+    ) == [artist]
+
+
+def test_whole_name_fuzzy_search_rejects_partial_artist_matches() -> None:
+    """Whole-name fuzzy matching rejects title substrings of longer artist names."""
+    yellowcard = Artist(item_id="2", provider="library", name="Yellowcard", provider_mappings=set())
+
+    assert (
+        fuzzy_search_items("Yellow", [yellowcard], 5, whole_name_match=True, score_cutoff=80) == []
+    )
+
+
 def test_number_search_variants_cover_both_directions() -> None:
     """Digit queries expand to word forms and word queries normalize to digits."""
     assert "twenty-one pilots" in number_search_variants("21 pilots")
@@ -160,10 +190,14 @@ def test_number_search_variants_cover_both_directions() -> None:
         ("five seconds of summer", "5 Seconds of Summer"),
         ("blink one eighty two", "Blink 182"),
         ("blink one", "Blink-182"),
+        ("Hoodie Ellen", "Hoodie Allen"),
+        ("bedy rays", "beddy rays"),
+        ("betty rays", "beddy rays"),
+        ("beddy reys", "beddy rays"),
     ],
 )
 async def test_artist_search_fuzzy_matches_number_variants(query: str, candidate_name: str) -> None:
-    """Artist fallback preserves local provider scope when matching number forms."""
+    """Artist fallback preserves local provider scope when matching typos and number forms."""
     controller = cast("Any", ArtistsController.__new__(ArtistsController))
     controller.media_type = MediaType.ARTIST
     controller.db_table = "artists"
@@ -285,8 +319,9 @@ async def test_compound_search_resolves_artist_before_fuzzy_title_matching(
     controller.library_items.assert_not_awaited()
 
 
-async def test_title_search_does_not_expand_fuzzy_artist_catalogue() -> None:
+async def test_title_search_does_not_expand_partial_artist_match() -> None:
     """A partial artist-name match does not append that artist's albums to title results."""
+    artist = Artist(item_id="42", provider="library", name="Yellowcard", provider_mappings=set())
     controller = cast("Any", AlbumsController.__new__(AlbumsController))
     controller.media_type = MediaType.ALBUM
     controller.db_table = "albums"
@@ -297,7 +332,7 @@ async def test_title_search_does_not_expand_fuzzy_artist_catalogue() -> None:
     controller.listing_filter = Mock(return_value=[])
     controller._get_library_items_by_ids = AsyncMock(return_value=[])
     controller.mass = Mock()
-    controller.mass.music.artists.search_library_items = AsyncMock()
+    controller.mass.music.artists.search_library_items = AsyncMock(return_value=[artist])
     controller._search_library_items_by_artists = AsyncMock()
 
     with patch(
@@ -306,8 +341,72 @@ async def test_title_search_does_not_expand_fuzzy_artist_catalogue() -> None:
         results = await controller.search_library_items("Yellow", 5)
 
     assert results == []
+    controller.mass.music.artists.search_library_items.assert_awaited_once_with("Yellow", 25, None)
+    controller._search_library_items_by_artists.assert_not_awaited()
+
+
+async def test_artist_fallback_is_skipped_when_title_results_exist() -> None:
+    """Existing title matches avoid the additional artist search."""
+    album = Album(item_id="album", provider="library", name="Yellow", provider_mappings=set())
+    controller = cast("Any", AlbumsController.__new__(AlbumsController))
+    controller.media_type = MediaType.ALBUM
+    controller.db_table = "albums"
+    controller.library_items = AsyncMock(return_value=[album])
+    controller._get_library_items_by_ids = AsyncMock(return_value=[])
+    controller.mass = Mock()
+    controller.mass.music.artists.search_library_items = AsyncMock()
+    controller._search_library_items_by_artists = AsyncMock()
+
+    with patch(
+        "music_assistant.controllers.music.media.base.fuzzy_search_clause", return_value=None
+    ):
+        results = await controller.search_library_items("Yellow", 5)
+
+    assert results == [album]
     controller.mass.music.artists.search_library_items.assert_not_awaited()
     controller._search_library_items_by_artists.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("query", "artist_name"),
+    [
+        ("21 Pilots", "Twenty One Pilots"),
+        ("twenty one pilots", "Twenty One Pilots"),
+        ("21 Pilot", "Twenty One Pilots"),
+        ("Hoodie Ellen", "Hoodie Allen"),
+        ("bedy rays", "beddy rays"),
+        ("betty rays", "beddy rays"),
+        ("beddy reys", "beddy rays"),
+    ],
+)
+async def test_artist_typo_search_adds_related_albums(query: str, artist_name: str) -> None:
+    """Close whole-name artist matches append related albums, including numeric forms."""
+    artist = Artist(item_id="42", provider="library", name=artist_name, provider_mappings=set())
+    album = Album(item_id="album", provider="library", name="Blurryface", provider_mappings=set())
+    controller = cast("Any", AlbumsController.__new__(AlbumsController))
+    controller.media_type = MediaType.ALBUM
+    controller.db_table = "albums"
+    controller.library_items = AsyncMock(return_value=[])
+    controller._get_library_items_by_ids = AsyncMock(return_value=[])
+    controller._ensure_provider_filter = Mock(return_value=None)
+    controller._provider_filter_clause = Mock(return_value="provider_scope")
+    controller.listing_filter = Mock(return_value=[])
+    controller.mass = Mock()
+    controller.mass.music.artists.search_library_items = AsyncMock(return_value=[artist])
+    controller._search_library_items_by_artists = AsyncMock(return_value=[album])
+
+    with patch(
+        "music_assistant.controllers.music.media.base.fuzzy_search_clause", return_value=None
+    ):
+        results = await controller.search_library_items(query, 5, ["filesystem_local"])
+
+    assert results == [album]
+    controller.mass.music.artists.search_library_items.assert_awaited_once_with(
+        query, 25, ["filesystem_local"]
+    )
+    controller._search_library_items_by_artists.assert_awaited_once_with(
+        None, [artist], 5, ["filesystem_local"]
+    )
 
 
 async def test_related_title_fuzzy_search_is_scoped_to_artist_id_and_name() -> None:
