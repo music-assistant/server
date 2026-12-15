@@ -132,6 +132,7 @@ class TrackProviderMatch:
     confidence: TrackMatchConfidence
     # Hydrated album evidence, if album-level comparison was needed.
     album: Album | ItemMapping | None = None
+    title_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1052,6 +1053,7 @@ class TracksController(MediaControllerBase[Track]):
         allowed_provider_instances: set[str] | None = None,
         trust_base_mapping: bool = True,
         known_dead_mappings: frozenset[tuple[str, str]] | None = None,
+        retry_local_title: bool = False,
     ) -> TrackProviderMatchResult:
         """
         Find the best track match on a music provider.
@@ -1065,6 +1067,7 @@ class TracksController(MediaControllerBase[Track]):
         :param trust_base_mapping: Treat a direct base-track mapping as exact identity.
         :param known_dead_mappings: Exact ``(instance_id, item_id)`` pairs already
             confirmed unresolvable.
+        :param retry_local_title: Retry a local miss by title during playlist migration.
         """
         resolved_base_album = base_album
         mapped_match: TrackProviderMatch | None = None
@@ -1132,6 +1135,7 @@ class TracksController(MediaControllerBase[Track]):
             trust_base_mapping,
             mapped_match,
             known_dead_mappings,
+            retry_local_title,
         )
 
         if not candidates:
@@ -1141,6 +1145,8 @@ class TracksController(MediaControllerBase[Track]):
             (rank, match) for rank, match in candidates if match.confidence == best_confidence
         ]
         if not self._matches_are_compatible([match for _, match in best_matches], best_confidence):
+            if best_matches[0][1].title_only:
+                return TrackProviderMatchResult()
             # Treat tied top-tier candidates as ambiguous, not arbitrary.
             return TrackProviderMatchResult(ambiguous=True, ambiguous_confidence=best_confidence)
         _, best_match = max(
@@ -1163,6 +1169,7 @@ class TracksController(MediaControllerBase[Track]):
         known_dead_mappings: frozenset[tuple[str, str]] | None = None,
         search_non_streaming_without_mapping: bool = False,
         skip_streaming_after_local_match: bool = False,
+        retry_local_title: bool = False,
     ) -> TrackProviderEnrichment:
         """
         Resolve missing provider mappings without updating the library.
@@ -1181,6 +1188,7 @@ class TracksController(MediaControllerBase[Track]):
             without an existing mapping. Only use with an explicit target set.
         :param skip_streaming_after_local_match: Leave streaming providers out when the
             track already has, or gets, a match on a non-streaming provider.
+        :param retry_local_title: Retry local misses by title during playlist migration.
         """
         library_track = await self.get_library_match(track)
         enriched_track = deepcopy(track)
@@ -1224,6 +1232,7 @@ class TracksController(MediaControllerBase[Track]):
             known_dead_mappings=known_dead_mappings,
             search_non_streaming_without_mapping=search_non_streaming_without_mapping,
             skip_streaming_after_local_match=skip_streaming_after_local_match,
+            retry_local_title=retry_local_title,
         )
         (
             provider_matches,
@@ -1412,6 +1421,7 @@ class TracksController(MediaControllerBase[Track]):
         allow_item_id_match: bool,
         mapped_match: TrackProviderMatch | None,
         known_dead_mappings: frozenset[tuple[str, str]] | None = None,
+        retry_local_title: bool = False,
     ) -> list[tuple[int, TrackProviderMatch]]:
         """
         Return ranked provider candidates from every credited-artist search query.
@@ -1426,7 +1436,15 @@ class TracksController(MediaControllerBase[Track]):
             [(0, mapped_match)] if mapped_match else []
         )
         seen_candidates: set[tuple[str, str]] = set()
+        if retry_local_title and not provider.is_streaming_provider:
+            search_queries.append(base_track.name)
         for search_query in search_queries:
+            title_only = search_query == base_track.name
+            if title_only:
+                if candidates:
+                    break
+                # A weak local hit would suppress a better streaming match in Prefer local.
+                minimum_confidence = max(minimum_confidence, TrackMatchConfidence.LIKELY)
             try:
                 search_results = await self.mass.music.search_provider(
                     search_query,
@@ -1489,6 +1507,7 @@ class TracksController(MediaControllerBase[Track]):
                     mapping=mapping,
                     confidence=confidence,
                     album=candidate_album,
+                    title_only=title_only,
                 )
                 candidates.append((len(candidates), candidate_match))
         return candidates
@@ -1763,6 +1782,7 @@ class TracksController(MediaControllerBase[Track]):
         known_dead_mappings: frozenset[tuple[str, str]] | None = None,
         search_non_streaming_without_mapping: bool = False,
         skip_streaming_after_local_match: bool = False,
+        retry_local_title: bool = False,
     ) -> tuple[
         list[tuple[MusicProvider, TrackProviderMatch]],
         list[str],
@@ -1790,16 +1810,20 @@ class TracksController(MediaControllerBase[Track]):
                 for provider in providers
             )
         for provider in providers:
-            if provider_failures.blocked(provider.instance_id):
-                continue
-            if provider.domain in existing_domains:
+            if (
+                provider_failures.blocked(provider.instance_id)
+                or provider.domain in existing_domains
+            ):
                 continue
             if (
                 skip_streaming_after_local_match
                 and provider.is_streaming_provider
                 and (
                     has_local_copy
-                    or any(not prov.is_streaming_provider for prov, _ in provider_matches)
+                    or any(
+                        not prov.is_streaming_provider
+                        for prov, _ in self._filter_title_retries(provider_matches)
+                    )
                 )
             ):
                 break
@@ -1829,6 +1853,7 @@ class TracksController(MediaControllerBase[Track]):
                     allowed_provider_instances=evidence_provider_instances,
                     trust_base_mapping=trust_track_mappings,
                     known_dead_mappings=known_dead_mappings,
+                    retry_local_title=retry_local_title,
                 )
             except PROVIDER_MATCH_ERRORS as err:
                 provider_failures.record_failure(provider.instance_id, err)
@@ -1868,7 +1893,26 @@ class TracksController(MediaControllerBase[Track]):
                     or result.ambiguous_confidence > ambiguous_confidence
                 ):
                     ambiguous_confidence = result.ambiguous_confidence
-        return provider_matches, ambiguous_providers, ambiguous_confidence, rate_limited_providers
+        return (
+            self._filter_title_retries(provider_matches),
+            ambiguous_providers,
+            ambiguous_confidence,
+            rate_limited_providers,
+        )
+
+    def _filter_title_retries(
+        self, matches: list[tuple[MusicProvider, TrackProviderMatch]]
+    ) -> list[tuple[MusicProvider, TrackProviderMatch]]:
+        """Keep optional retries from turning an ordinary match into an ambiguous one."""
+        if not any(match.title_only for _, match in matches):
+            return matches
+        for index, (_, match) in enumerate(matches):
+            for _, other in matches[:index]:
+                if (match.title_only or other.title_only) and not self._matches_are_compatible(
+                    [match, other], min(match.confidence, other.confidence)
+                ):
+                    return [pair for pair in matches if not pair[1].title_only]
+        return matches
 
     def _resolve_allowed_providers(
         self,

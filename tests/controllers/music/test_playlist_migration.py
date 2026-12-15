@@ -1087,6 +1087,7 @@ async def test_builtin_migration_keeps_all_enriched_mappings(
         trust_track_mappings=True,
         provider_failures=ProviderMatchFailures(),
         search_non_streaming_without_mapping=True,
+        retry_local_title=True,
         skip_streaming_after_local_match=False,
     )
     assert create_builtin.await_args is not None

@@ -2025,6 +2025,78 @@ async def test_enrich_provider_mappings_searches_non_streaming_provider_when_opt
     assert result.matches == (filesystem_match,)
 
 
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        ("hit", "plex_1"),
+        ("artist-hit", "plex_1"),
+        ("weak", "deezer_1"),
+        ("wrong-artist", "deezer_1"),
+        ("tie", "deezer_1"),
+        ("local-conflict", "deezer_1"),
+        ("failure", "deezer_1"),
+        ("disabled", "deezer_1"),
+    ],
+)
+async def test_local_title_retry(music: MusicController, scenario: str, expected: str) -> None:
+    """Only a confident local fallback can take the place of a streaming match."""
+    providers = _local_and_streaming_providers()
+    if scenario == "local-conflict":
+        other = MagicMock(spec=MusicProvider)
+        other.domain = "emby"
+        other.instance_id = "emby_1"
+        other.available = True
+        other.is_streaming_provider = False
+        providers[other.instance_id] = other
+    for provider in providers.values():
+        provider.supported_features = {ProviderFeature.SEARCH}
+        provider.supported_media_types = {MediaType.TRACK}
+    source = create_track("builtin", "old")
+    source.external_ids.clear()
+    local = create_track("plex_1", "a", duration=0 if scenario == "weak" else 198)
+    if scenario == "wrong-artist":
+        local.artists[0].name = "Someone else"
+    second = create_track("emby_1" if scenario == "local-conflict" else "plex_1", "b", duration=202)
+    streaming = create_track("deezer_1", "stream")
+    tracks = {item.item_id: item for item in (local, second, streaming)}
+    for item in tracks.values():
+        item.external_ids.clear()
+    queries: list[tuple[str, str]] = []
+
+    async def search(query: str, instance: str, *_args: Any, **_kwargs: Any) -> SearchResults:
+        queries.append((instance, query))
+        if instance == "deezer_1":
+            return SearchResults(tracks=[streaming])
+        if query != source.name:
+            return SearchResults(tracks=[local] if scenario == "artist-hit" else [])
+        if scenario == "failure":
+            raise ProviderUnavailableError("offline")
+        if scenario == "tie":
+            return SearchResults(tracks=[local, second])
+        return SearchResults(tracks=[second if instance == "emby_1" else local])
+
+    with (
+        patch.object(music.tracks, "get_library_match", AsyncMock(return_value=None)),
+        patch.object(music.mass, "get_provider", side_effect=lambda key, **_kw: providers[key]),
+        patch.object(music, "search_provider", search),
+        patch.object(
+            music.tracks, "get_provider_item", side_effect=lambda key, *_a, **_kw: tracks[key]
+        ),
+    ):
+        result = await music.tracks.enrich_provider_mappings(
+            source,
+            minimum_confidence=TrackMatchConfidence.LOOSE,
+            provider_instance_ids=set(providers),
+            search_non_streaming_without_mapping=True,
+            skip_streaming_after_local_match=True,
+            retry_local_title=scenario != "disabled",
+        )
+    assert [match.mapping.provider_instance for match in result.matches] == [expected]
+    assert queries.count(("plex_1", source.name)) == int(scenario not in ("artist-hit", "disabled"))
+    assert ("deezer_1", source.name) not in queries
+    assert bool(result.failed_providers) == (scenario == "failure")
+
+
 def _local_and_streaming_providers() -> dict[str, MagicMock]:
     """Build a streaming provider that sorts before a local one by instance id."""
     deezer_provider = MagicMock(spec=MusicProvider)
