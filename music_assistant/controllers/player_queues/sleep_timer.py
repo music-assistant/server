@@ -202,6 +202,26 @@ class QueueSleepTimerMixin(_PlayerQueuesBase):
             mode = SleepTimerMode.END_OF_ITEM
         expires_at = self._sleep_timer_expires_at(queue)
         self.mass.players.update_sleep_timer(queue.queue_id, mode, expires_at)
+        data = self._queue_data[queue.queue_id]
+        timer = f"sleep_before_advance_{queue.queue_id}"
+        self.mass.cancel_timer(timer)
+        if (
+            expires_at is not None
+            and mode == SleepTimerMode.END_OF_ITEM
+            and data.next_item_id_enqueued not in (None, target.queue_item_id)
+            and self._hands_over_next_item(queue)
+        ):
+            def stop_if_current() -> None:
+                if (
+                    self._queue_data.get(queue.queue_id) is data
+                    and data.sleep_timer_target is target
+                    and data.announcement_position is None
+                    and self._sleep_timer_expires_at(queue) is not None
+                ):
+                    self._stop_for_sleep_timer(queue.queue_id)
+
+            delay = max(0.0, expires_at - time.time() - 0.5)
+            self.mass.call_later(delay, stop_if_current, task_id=timer)
         self._schedule_stop_before_next_item(queue, expires_at)
         return expires_at
 
