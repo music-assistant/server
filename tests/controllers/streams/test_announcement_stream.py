@@ -13,6 +13,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.enums import ContentType, MediaType
+from music_assistant_models.errors import AudioError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 
@@ -226,6 +227,67 @@ async def test_the_chime_alone_does_not_make_the_clip_ready() -> None:
         assert await asyncio.wait_for(waiter, timeout=1) is True
         assert render.duration == 2.0
         await renderer.release(render)
+
+
+# the log tail get_ffmpeg_stream raises for a source that answers 404
+FFMPEG_404_LOG_TAIL = (
+    "\n[in#0 @ 0x1] Error opening input: Server returned 404 Not Found"
+    "\nError opening input file <URL>"
+    "\nError opening input files: Server returned 404 Not Found"
+)
+
+
+def _failing_ffmpeg_stream(failing_url: str) -> Any:
+    """Return a get_ffmpeg_stream stand-in that fails on one url and yields a chunk for others."""
+
+    def _factory(*_args: Any, **kwargs: Any) -> AsyncGenerator[bytes]:
+        fails = kwargs["audio_input"] == failing_url
+
+        async def _stream() -> AsyncGenerator[bytes]:
+            if fails:
+                raise AudioError(FFMPEG_404_LOG_TAIL)
+            yield ONE_SECOND_CHUNK
+
+        return _stream()
+
+    return _factory
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pre_announce", [False, True])
+async def test_an_announcement_source_that_fails_leaves_no_audio_to_play(
+    pre_announce: bool,
+) -> None:
+    """A failed announcement source is not ready to play, chime or not, and tells why."""
+    renderer = AnnouncementRenderer()
+    with patch(
+        "music_assistant.controllers.streams.announcements.get_ffmpeg_stream",
+        side_effect=_failing_ffmpeg_stream("http://test/announcement.mp3"),
+    ):
+        render = renderer.acquire(_announce_data(pre_announce=pre_announce))
+        assert await render.wait_ready() is False
+        # the chime was rendered all the same
+        assert render.duration == (1.0 if pre_announce else 0.0)
+        assert render.failure == (
+            "http://test/announcement.mp3: Error opening input files: Server returned 404 Not Found"
+        )
+        await renderer.release(render)
+
+
+@pytest.mark.asyncio
+async def test_a_chime_that_fails_is_named_as_the_failing_source() -> None:
+    """A failed chime ends the render before the announcement, and is the source it names."""
+    renderer = AnnouncementRenderer()
+    factory = MagicMock(side_effect=_failing_ffmpeg_stream("http://test/chime.mp3"))
+    with patch("music_assistant.controllers.streams.announcements.get_ffmpeg_stream", factory):
+        render = renderer.acquire(_announce_data(pre_announce=True))
+        assert await render.wait_ready() is False
+        assert render.failure == (
+            "http://test/chime.mp3: Error opening input files: Server returned 404 Not Found"
+        )
+        await renderer.release(render)
+
+    assert factory.call_count == 1
 
 
 @pytest.mark.asyncio

@@ -74,6 +74,8 @@ class AnnouncementRender:
         self.ref_count = 0
         self._chunks: list[bytes] = []
         self._total_bytes = 0
+        self._chime_bytes = 0
+        self._failure: str | None = None
         self._closed = False
         self._task: asyncio.Task[None] | None = None
         self._audio_added = asyncio.Condition()
@@ -89,6 +91,15 @@ class AnnouncementRender:
     def key(self) -> str:
         """Return the key that identifies the audio of this render."""
         return _render_key(self.announcement_url, self.pre_announce, self.pre_announce_url)
+
+    @property
+    def failure(self) -> str | None:
+        """
+        Return why the render stopped early, as the url of the failing source and its error.
+
+        None while the render runs, and when no source failed.
+        """
+        return self._failure
 
     def start(self) -> None:
         """Start rendering the announcement audio."""
@@ -120,9 +131,11 @@ class AnnouncementRender:
 
     async def wait_ready(self, timeout: float = DEFAULT_RENDER_TIMEOUT) -> bool:
         """
-        Wait until there is audio available to start playback with.
+        Wait until there is announcement audio available to start playback with.
 
-        Returns False if the source did not deliver any audio within the timeout.
+        Returns False if the announcement source did not deliver any audio within the
+        timeout; the pre-announce chime alone does not count. Once the render stopped,
+        failure tells why.
 
         :param timeout: Maximum time to wait for the first audio.
         """
@@ -131,7 +144,7 @@ class AnnouncementRender:
         except TimeoutError:
             LOGGER.warning("Timeout waiting for announcement audio from %s", self.announcement_url)
             return False
-        return self._total_bytes > 0
+        return self._total_bytes > self._chime_bytes
 
     async def wait_finished(self, timeout: float = DEFAULT_RENDER_TIMEOUT) -> float | None:
         """
@@ -165,21 +178,24 @@ class AnnouncementRender:
 
     async def _render(self) -> None:
         """Decode the chime and the announcement into the clip."""
+        # the source being decoded, which a failure names
+        url = self.pre_announce_url if self.pre_announce else self.announcement_url
         try:
             if self.pre_announce:
-                await self._decode(self.pre_announce_url, MAX_CHIME_SECONDS)
+                await self._decode(url, MAX_CHIME_SECONDS)
+                url = self.announcement_url
             # only the announcement itself marks the clip ready to play: a player
             # started on the chime alone would run dry waiting for a slow source
-            await self._decode(self.announcement_url, MAX_ANNOUNCEMENT_SECONDS, signal_ready=True)
+            await self._decode(url, MAX_ANNOUNCEMENT_SECONDS, signal_ready=True)
         except AudioError as err:
             # a failed source ends the clip instead of propagating to every reader:
             # they receive whatever was rendered so far (possibly nothing) and stop
-            LOGGER.warning(
-                "Failed to fetch announcement audio from %s: %s", self.announcement_url, err
-            )
-        except Exception:
+            LOGGER.warning("Failed to fetch announcement audio from %s: %s", url, err)
+            self._failure = _describe_failure(url, err)
+        except Exception as err:
             # same reasoning, for anything the ffmpeg helper did not wrap in an AudioError
-            LOGGER.exception("Error rendering announcement audio from %s", self.announcement_url)
+            LOGGER.exception("Error rendering announcement audio from %s", url)
+            self._failure = _describe_failure(url, err)
         finally:
             async with self._audio_added:
                 self._ready.set()
@@ -215,6 +231,8 @@ class AnnouncementRender:
                     self._total_bytes += len(chunk)
                     if signal_ready:
                         self._ready.set()
+                    else:
+                        self._chime_bytes += len(chunk)
                     self._audio_added.notify_all()
 
     async def _read(self) -> AsyncGenerator[bytes]:
@@ -342,3 +360,10 @@ def _announce_data_key(announce_data: AnnounceData) -> str:
         announce_data["pre_announce"],
         announce_data["pre_announce_url"],
     )
+
+
+def _describe_failure(url: str, err: Exception) -> str:
+    """Return the url of a source that failed, with the last line of its error."""
+    # the error of ffmpeg holds the tail of its log, which ends with why it gave up
+    lines = str(err).strip().splitlines()
+    return f"{url}: {lines[-1].strip()}" if lines else url
