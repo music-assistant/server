@@ -2839,30 +2839,29 @@ class SendspinPlaybackSession:
 
     async def _wait_for_buffer_drain(self) -> None:
         """
-        Wait for clients to finish playing buffered audio.
+        Wait until every player of the group has handed the committed audio to its output.
 
         Called before stopping the push stream on natural EOF to prevent
         stream/end from clearing client buffers while audio is still playing.
-
-        Uses the push stream's public backpressure API with a zero buffer
-        target to sleep until the clock catches up with all committed audio.
-        Each internal sleep is capped at 1 second, so we loop until drained.
 
         Raises asyncio.CancelledError if a new playback request interrupts.
         """
         ps = self._push_stream
         if ps is None or ps.is_stopped:
             return
+        async with self._state_lock:
+            if not self._history:
+                return
+            committed_end_us = self._history[-1].start_time_us + self._history[-1].duration_us
         self.player.logger.debug("Waiting for client buffer drain before stream/end")
-        # Safety timeout: never wait longer than the max buffer depth.
-        deadline = time.monotonic() + (_PRODUCER_BUFFER_LIMIT_US / 1_000_000)
-        while time.monotonic() < deadline:
-            t0 = time.monotonic()
-            await ps.sleep_to_limit_buffer(0)
-            # sleep_to_limit_buffer returns immediately when the clock has
-            # caught up with all committed audio (nothing left to drain).
-            if time.monotonic() - t0 < 0.05:
+        # A player hands each chunk to its output early by its output delay,
+        # so the player with the smallest delay is the last to finish.
+        while output_delays_us := _players_output_delays_us(self.player.api.group.clients):
+            remaining_us = committed_end_us - min(output_delays_us) - ps.now_us()
+            if remaining_us <= 0:
                 break
+            # Wake every second to read the delays again, since players can leave or change them.
+            await asyncio.sleep(min(remaining_us, 1_000_000) / 1_000_000)
         self.player.logger.debug("Client buffer drain complete")
 
     def _stop_push_stream(
@@ -3128,6 +3127,16 @@ def _players_lead_us(clients: Iterable[SendspinClient], *, with_replace_lead: bo
         ),
         default=0,
     )
+
+
+def _players_output_delays_us(clients: Iterable[SendspinClient]) -> list[int]:
+    """Return the output delays of the players of a group that take audio."""
+    return [
+        role.get_output_delay_us()
+        for client in clients
+        for role in client.active_roles
+        if role.get_audio_requirements() is not None
+    ]
 
 
 def _session_pcm_formats(sample_rate: int) -> tuple[AudioFormat, SendspinAudioFormat]:
