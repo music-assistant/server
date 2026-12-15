@@ -1759,13 +1759,15 @@ the group itself works on them, and that costs them nothing. The user takes Kitc
 Downstairs plays on with Office leading and Den following Office. A member that only has AirPlay
 joins: Kitchen moves its members from its own group to AirPlay, and they stay members. An AirPlay
 member that lost its stream and is on its way back stays a member as well, and playing Downstairs
-again takes it back.
+again takes it back. So does a member that drops off the network right after Kitchen let it go,
+once it is back.
 
 - End-to-end: **possible with** three speakers of one kind and a fourth with AirPlay only.
 - Proven by:
   - `test_member_left_by_itself.py::test_the_members_follow_the_member_that_leads_once_the_leader_is_taken_out`
   - `test_member_left_by_itself.py::test_a_member_that_follows_its_leader_onto_airplay_stays_in_the_group`
   - `test_member_left_by_itself.py::test_a_member_that_rejoins_by_itself_is_taken_back_on_a_new_play`
+  - `test_member_left_by_itself.py::test_a_member_that_drops_off_the_network_is_taken_back_once_it_is_back`
 
 ### GROUP-17 · A member of a fixed group can not leave it alone
 

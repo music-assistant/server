@@ -352,3 +352,32 @@ async def test_a_member_that_rejoins_by_itself_is_taken_back_on_a_new_play(
     assert ("set_members", ["airplay_office"], None) in kitchen.commands
     assert _player_id(scenario, office) in _state(scenario, group_id).group_members
     await _stop(scenario, group_id)
+
+
+async def test_a_member_that_drops_off_the_network_is_taken_back_once_it_is_back(
+    scenario: Scenario,
+) -> None:
+    """
+    A member that drops off the network stays in the group while its leader lets it go.
+
+    Playing the group again once it is back takes it back.
+    """
+    kitchen, office, _den, group_id = await _playing_group(scenario)
+    await scenario.report(
+        kitchen, group_members=[x for x in kitchen.group_members if x != office.protocol_id]
+    )
+    # the member reports it is gone a moment after its leader let it go
+    await scenario.advance(0.5)
+    await scenario.report(office, available=False)
+    await scenario.advance(5)
+    await scenario.idle()
+    await scenario.report(office, available=True)
+    await scenario.idle()
+    kitchen.commands.clear()
+
+    await scenario.play(group_id)
+    await scenario.idle()
+
+    assert ("set_members", ["sonos_office"], None) in kitchen.commands
+    assert _player_id(scenario, office) in _state(scenario, group_id).group_members
+    await _stop(scenario, group_id)

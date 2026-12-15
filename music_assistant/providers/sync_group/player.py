@@ -2269,11 +2269,12 @@ class SyncGroupPlayer(PlayerProtocol):
         for member_id in left:
             if member_id not in self._attr_group_members or member_id in leader.group_members:
                 continue
-            if (
-                (member := self.mass.players.get_player(member_id))
-                and (target := self._resolve_session_target(member, domain))
-                and target.rejoins_group(group_id)
-            ):
+            member = self.mass.players.get_player(member_id)
+            if member is None or not _is_online(member):
+                # a member that dropped off the network stays in the group until it is back
+                continue
+            target = self._resolve_session_target(member, domain)
+            if target and target.rejoins_group(group_id):
                 continue
             self.logger.info(
                 "%s left the leader of group %s outside Music Assistant, dropping it as a member",
