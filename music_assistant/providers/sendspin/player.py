@@ -1433,9 +1433,10 @@ class SendspinPlayer(SendspinBasePlayer):
     _beat_retry_queue_item_id: str | None = None
     _metadata_generation: int = 0
     # Bumped by every play_media, stop command and group change, so a start still waiting
-    # for the Cast app can tell it was stopped, replaced or regrouped meanwhile. A group
-    # stop counts only while the app is waited for: during the status refresh before it,
-    # the outgoing session's natural end stops the group too and must not drop the start.
+    # for the Cast app or for the outgoing playback to end can tell it was stopped, replaced
+    # or regrouped meanwhile. A group stop counts only while the app is waited for: during
+    # the status refresh before it, the outgoing session's natural end stops the group
+    # too and must not drop the start.
     _play_generation: int = 0
     _pending_cast_app_ready: asyncio.Future[Any] | None = None
     _content_takeover_pending: bool = False
@@ -1818,6 +1819,9 @@ class SendspinPlayer(SendspinBasePlayer):
 
         # The spec reserves stream/end for queue-empty, not track changes.
         await self.playback_session.cancel("new media requested", keep_stream=True)
+        if generation != self._play_generation:
+            # stopped, replaced or regrouped during the cancel: don't start it
+            return
         await self.playback_session.start(media)
         self.update_state()
         if (
@@ -2497,7 +2501,7 @@ class SendspinPlayer(SendspinBasePlayer):
 
     def _on_group_changed(self, new_group: SendspinGroup) -> None:
         """Handle group change with controller commands and playback session cancellation."""
-        # a start still waiting for the Cast app was meant for the old group
+        # a start waiting for the Cast app or the outgoing playback was meant for the old group
         self._abort_pending_cast_start()
         self._publish_source_controls()
         # Cancel active playback - push stream belongs to the old group
@@ -2794,7 +2798,7 @@ class SendspinPlayer(SendspinBasePlayer):
         return True
 
     def _abort_pending_cast_start(self) -> None:
-        """Drop a playback start that is still waiting for a Sendspin Cast app."""
+        """Drop a playback start that waits for a Cast app or for the outgoing playback to end."""
         self._play_generation += 1
         if (pending := self._pending_cast_app_ready) is not None and not pending.done():
             pending.cancel()
