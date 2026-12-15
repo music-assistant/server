@@ -37,7 +37,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Coroutine
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -4482,6 +4482,51 @@ async def test_a_resume_racing_the_park_waits_for_it_and_keeps_the_stream() -> N
     stream.start.assert_awaited_once()
     stream.stop.assert_not_awaited()
     assert transport.stream is stream
+
+
+async def test_a_pause_while_the_resume_still_starts_tears_the_transport_down() -> None:
+    """
+    A pause before the resume has sent its START stops the speaker instead of parking it.
+
+    That START would otherwise reach the device after the standby, leaving it playing
+    while the bridge counts it as parked.
+    """
+    bridge, stream, tasks = _make_paused_bridge()
+    bridge._on_bridge_hold()
+    await _settle(tasks)
+    flush_answered = asyncio.Event()
+
+    async def _flush() -> bool:
+        await flush_answered.wait()
+        return True
+
+    stream.flush = AsyncMock(side_effect=_flush)
+    bridge._on_stream_start(MagicMock())
+    transport = _transport(bridge)
+    transport._drop_until_us = SENDSPIN_EPOCH_US + WARM_LEAD_MS * 1_000
+
+    with patch(
+        "music_assistant.providers.airplay.sendspin_bridge.cli_clock_time",
+        return_value=UNIX_NOW_S,
+    ):
+        start = asyncio.Task(transport._start_protocol_from_chunk(), eager_start=False)
+        transport._airplay_stream_start_task = start
+        for _ in range(5):
+            await asyncio.sleep(0)
+        stream.flush.assert_awaited_once_with()
+
+        bridge._on_bridge_stream_end()
+        bridge._on_bridge_hold()
+        flush_answered.set()
+        await _settle(tasks)
+        with suppress(asyncio.CancelledError):
+            await start
+
+    stream.start.assert_not_awaited()
+    stream.send_cli_command.assert_awaited_once_with(STANDBY_COMMAND)
+    stream.stop.assert_awaited_with(force=True)
+    assert transport.stream is None
+    assert not bridge._parked
 
 
 @pytest.mark.parametrize(

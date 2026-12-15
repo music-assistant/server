@@ -765,14 +765,22 @@ class SendspinAirPlayBridge:
         """
         if self._is_streaming or self._parked or self._transport_state_empty():
             return
-        if not self._can_reuse_stream_warm():
+        if not self._can_reuse_stream_warm() or any(
+            transport.start_in_progress and not transport.silent
+            for transport in self._transports.values()
+        ):
+            # a speaker that is still starting could send its START after the standby
             self._on_bridge_explicit_stop()
             return
         self.logger.debug("Hold for %s: parking the transport", self.airplay_player.display_name)
         self._parked = True
         streams: dict[_BridgeTransport, AirPlayStream] = {}
         for transport in self._transports.values():
-            if (stream := transport.stream) is None or not transport.warm_eligible:
+            if (
+                (stream := transport.stream) is None
+                or not transport.warm_eligible
+                or transport.start_in_progress
+            ):
                 # only the device of a set gets here: it joins again with the next stream
                 transport.release()
                 continue
@@ -1452,6 +1460,11 @@ class _BridgeTransport:
     def starting(self) -> bool:
         """Return whether a start was set off for the current stream."""
         return self._airplay_stream_start_task is not None
+
+    @property
+    def start_in_progress(self) -> bool:
+        """Return whether the start set off for the current stream has not finished yet."""
+        return (task := self._airplay_stream_start_task) is not None and not task.done()
 
     @property
     def warm_eligible(self) -> bool:
