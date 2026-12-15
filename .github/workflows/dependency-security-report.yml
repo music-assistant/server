@@ -63,7 +63,7 @@ jobs:
       statuses: write
     steps:
       - name: Check out the PR lookup
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           sparse-checkout: .github/scripts
           persist-credentials: false
