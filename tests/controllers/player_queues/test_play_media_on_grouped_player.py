@@ -28,7 +28,11 @@ from music_assistant_models.enums import (
     ProtocolRole,
     QueueOption,
 )
-from music_assistant_models.errors import InsufficientPermissions, MediaNotFoundError
+from music_assistant_models.errors import (
+    InsufficientPermissions,
+    MediaNotFoundError,
+    PlayerCommandFailed,
+)
 from music_assistant_models.media_items import (
     ItemMapping,
     MediaItemType,
@@ -94,6 +98,7 @@ class _Setup:
         overrides_group: bool,
         track_default: str,
         radio_default: str = QueueOption.REPLACE.value,
+        member_type: PlayerType = PlayerType.PLAYER,
     ) -> None:
         """
         Build players a and b (and group g), each with an empty queue.
@@ -104,6 +109,7 @@ class _Setup:
         :param track_default: The enqueue option a track uses when a request names none.
         :param radio_default: The enqueue option a radio station uses when a request names none;
             any other media type uses REPLACE.
+        :param member_type: The type of player a.
         """
         self.played: list[tuple[str, str | None]] = []
         self.released: list[str] = []
@@ -124,7 +130,11 @@ class _Setup:
         devices = MockProvider("test", instance_id="test", mass=mass)
         for player_id in ("a", "b"):
             _, protocol = attach_mock(
-                devices, PROTOCOL_IDS[player_id], f"Player {player_id.upper()}", player_id=player_id
+                devices,
+                PROTOCOL_IDS[player_id],
+                f"Player {player_id.upper()}",
+                player_id=player_id,
+                player_type=member_type if player_id == "a" else PlayerType.PLAYER,
             )
             protocol._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
             # devices of one provider name each other by protocol id
@@ -615,6 +625,51 @@ async def test_a_player_that_is_not_captured_is_untouched(option: QueueOption) -
 
     assert setup.items("a") == ["t1"]
     assert setup.played == ([("a", "a")] if option in STARTING_OPTIONS else [])
+    assert setup.released == []
+
+
+@pytest.mark.parametrize("option", [*ADDING_OPTIONS, *STARTING_OPTIONS])
+async def test_a_light_on_its_own_is_refused(option: QueueOption) -> None:
+    """A player that plays no audio refuses media for its own queue."""
+    setup = _Setup(None, True, QueueOption.PLAY.value, member_type=PlayerType.LIGHT)
+
+    with pytest.raises(PlayerCommandFailed, match="Player A is not capable of playback"):
+        await setup.queues.play_media("a", _track(), option)
+
+    assert setup.items("a") == []
+    assert setup.played == []
+
+
+@pytest.mark.parametrize("option", STARTING_OPTIONS)
+@pytest.mark.parametrize("kind", KINDS)
+async def test_new_content_on_a_grouped_light_is_refused(kind: str, option: QueueOption) -> None:
+    """A light keeps following its group instead of leaving it for media it can not play."""
+    setup = _Setup(kind, True, QueueOption.PLAY.value, member_type=PlayerType.LIGHT)
+
+    with pytest.raises(PlayerCommandFailed, match="Player A is not capable of playback"):
+        await setup.queues.play_media("a", _track(), option)
+
+    assert setup.items("a") == []
+    assert setup.items(OWNER[kind]) == []
+    assert setup.played == []
+    assert setup.released == []
+    member = setup.players._players["a"].state
+    assert (member.synced_to or member.active_group) == OWNER[kind]
+
+
+@pytest.mark.parametrize("option", ADDING_OPTIONS)
+@pytest.mark.parametrize("kind", KINDS)
+async def test_media_added_on_a_grouped_light_goes_to_the_owner(
+    kind: str, option: QueueOption
+) -> None:
+    """Media added on a light lands in the queue of the player it follows."""
+    setup = _Setup(kind, True, QueueOption.PLAY.value, member_type=PlayerType.LIGHT)
+
+    await setup.queues.play_media("a", _track(), option)
+
+    assert setup.items(OWNER[kind]) == ["t1"]
+    assert setup.items("a") == []
+    assert setup.played == []
     assert setup.released == []
 
 
