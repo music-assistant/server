@@ -241,6 +241,8 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         self._sent_volumes: dict[str, list[tuple[int, float]]] = {}
         self._sent_mutes: dict[str, list[tuple[bool, float]]] = {}
         self._sent_delays: dict[str, list[tuple[int, float]]] = {}
+        # the volume and mute each speaker reported last
+        self._reported_levels: dict[str, tuple[int | None, bool | None]] = {}
         # speakers that connected again, which still report the state they kept
         self._joining: set[str] = set()
         # speakers that left the group on their own, back at the next playback start
@@ -362,6 +364,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         self._set_aside.discard(client_id)
         for sent in (self._sent_volumes, self._sent_mutes, self._sent_delays):
             sent.pop(client_id, None)
+        self._reported_levels.pop(client_id, None)
         values = (self.mass.config.get_protocol_record(self.protocol_id) or {}).get("values") or {}
         self.mass.config.set(
             f"{CONF_PLAYER_PROTOCOLS}/{self.protocol_id}/values",
@@ -393,6 +396,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
             self._sent_volumes.pop(client_id, None)
             self._sent_mutes.pop(client_id, None)
             self._sent_delays.pop(client_id, None)
+            self._reported_levels.pop(client_id, None)
             if client is None:
                 self._stop_listening(client_id)
                 self._left.discard(client_id)
@@ -845,6 +849,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
             # the first speaker brings the volume of this player
             self._attr_volume_level = role.get_player_volume()
             self._attr_volume_muted = role.get_player_muted()
+        self._reported_levels[client_id] = (role.get_player_volume(), role.get_player_muted())
         self._send_level(client_id, role)
         self._send_output_delay(client_id, role)
         role.set_preferred_format(*self._session_format(role, self._session_sample_rate))
@@ -933,19 +938,24 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         Take a volume or mute a speaker reports, and give it to the other speakers.
 
         A report of a level this player sent changes nothing, so the speakers never
-        send each other's levels back and forth.
+        send each other's levels back and forth. A speaker reports its volume and mute
+        together, so a level it reports unchanged since its previous report changes nothing.
         """
+        previous_volume, previous_muted = self._reported_levels.get(client_id, (None, None))
+        self._reported_levels[client_id] = (volume, muted)
         if client_id in self._joining or not self.plays_with(client_id):
             return
         changed = False
         if (
-            not _take_echo(self._sent_volumes.setdefault(client_id, []), volume)
+            volume != previous_volume
+            and not _take_echo(self._sent_volumes.setdefault(client_id, []), volume)
             and volume != self._attr_volume_level
         ):
             self._attr_volume_level = volume
             changed = True
         if (
-            not _take_echo(self._sent_mutes.setdefault(client_id, []), muted)
+            muted != previous_muted
+            and not _take_echo(self._sent_mutes.setdefault(client_id, []), muted)
             and muted != self._attr_volume_muted
         ):
             self._attr_volume_muted = muted
