@@ -1,0 +1,61 @@
+# Creative Tonie
+
+Puts tracks of the user's own music files on the official Creative Tonies (Toniebox) of a
+mytonies account, through the Tonie Cloud (not TeddyCloud). The app shows them in the
+"Creative Tonies" view (`/creative-tonies`): the library on the left, the chapters of the
+selected tonie on the right.
+
+## Own files only
+
+Only tracks with a mapping on `FILESYSTEM_PROVIDER_DOMAINS` are added and exported: the same
+rule audio analysis follows. Audio of a streaming service is never written to disk or uploaded
+(see the Usage Policy). `add_to_draft` leaves other tracks out and reports how many it skipped;
+an item without any own-file track is refused with `no_own_files`.
+
+## Drafts
+
+Every tonie has a draft in memory: the chapters it should have. Adding, removing, renaming and
+reordering only change the draft. An entry is either a chapter already on the tonie (`"c"` +
+chapter id) or a track to upload (`"n"` + random hex, with its uri). A clean draft follows the
+cloud; a changed (dirty) one keeps its order and only takes the duration and transcoding state
+of its chapters, and drops chapters deleted elsewhere. Every change raises its version; an
+update based on an older version is refused, so two open views can not overwrite each other.
+
+Drafts are not stored: a restart discards unsaved changes.
+
+## Saving
+
+Saves run one at a time in a worker task:
+
+1. export each new track as MP3 (192 kbit/s) through the stream pipeline and upload it to the
+   Tonie Cloud; the tonie does not change yet
+2. set the kept chapters (removals, titles, order), which frees the space
+3. append the new chapters
+4. put everything in the order of the draft
+
+Tracks added while a save runs stay in the draft afterwards.
+
+After a save the cloud converts the new chapters for a while and reports them, and the tonie,
+as empty. Until it knows their length, the plugin counts them with the length they were
+uploaded with, keeps the largest capacity it has seen, and reloads the tonies every 15 seconds
+until nothing is converting any more.
+
+## Tempo
+
+A draft has a tempo (1.0 to `MAX_TEMPO`, 1.15): its new tracks are exported that much faster
+with ffmpeg's `atempo` filter, which keeps the pitch, so a little more fits on a tonie. Chapters
+already on the tonie keep their length; the cloud does not hand their audio back. The capacity
+check counts the new tracks at the tempo of the draft.
+
+## Commands and events
+
+All commands need `library.write`: `creative_tonie/tonies`, `creative_tonie/draft`,
+`creative_tonie/draft/update`, `creative_tonie/draft/add`, `creative_tonie/draft/discard` and
+`creative_tonie/save`. Every change of a draft or a save is announced as `PROVIDER_EVENT`
+`{"event": "updated", "tonie": <key>}` with the instance id `creative_tonie`; the app refetches
+on it.
+
+## Tonie Cloud
+
+`tonie_cloud.py` is a small client for the unofficial interface the mytonies app uses
+(`api.tonie.cloud/v2`, login at `login.tonies.com`).

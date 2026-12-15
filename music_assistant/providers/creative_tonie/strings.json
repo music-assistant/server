@@ -1,0 +1,34 @@
+{
+  "manifest": {
+    "name": "Creative Tonie",
+    "description": "Put tracks of your own music files on official Creative Tonies (Toniebox) through your mytonies account and the Tonie Cloud; not meant for TeddyCloud. Manage the chapters in two lists side by side: add, rename, remove and reorder them, then save. New tracks can play up to 15 % faster without changing the pitch, so a little more fits on a tonie. Open Creative Tonies from the main menu."
+  },
+  "config_entries": {
+    "username": {
+      "label": "E-mail address",
+      "description": "The e-mail address of your mytonies account."
+    },
+    "password": {
+      "label": "Password",
+      "description": "The password of your mytonies account."
+    }
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Log in to the Tonie Cloud",
+      "description": "Log in with your mytonies account. This plugin is for official Creative Tonies in the Tonie Cloud, not for TeddyCloud. It uses the unofficial Tonie Cloud interface that the mytonies app uses as well. Your Creative Tonies are then managed under \"Creative Tonies\" in the main menu. Only tracks of your own music files can be put on a tonie."
+    },
+    "abort": {
+      "no_tonies": "This mytonies account has no Creative Tonie. Add one in the mytonies app first."
+    }
+  },
+  "errors": {
+    "login_failed": "Login to the Tonie Cloud failed. Check e-mail address and password.",
+    "cloud_unreachable": "The Tonie Cloud could not be reached. Try again later.",
+    "no_tonies": "This account has no Creative Tonie.",
+    "no_tracks": "{0} has no playable tracks.",
+    "no_own_files": "{0} is not in your own music files. Only tracks of your own files can be put on a Creative Tonie.",
+    "too_long": "{0} would be {1} minutes long, but holds only {2} minutes.",
+    "too_many_chapters": "{0} would have {1} chapters, but holds only {2}."
+  }
+}
