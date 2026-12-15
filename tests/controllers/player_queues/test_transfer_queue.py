@@ -22,13 +22,17 @@ from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 
 from music_assistant.constants import ATTR_PLAY_ACTION_IN_PROGRESS
 from music_assistant.controllers.player_queues import PlayerQueuesController
-from music_assistant.controllers.player_queues.helpers import handle_play_action
+from music_assistant.controllers.player_queues.helpers import (
+    handle_play_action,
+    played_as_part_of_album,
+    played_from_album,
+)
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from tests.common import bare_player_controller, virtual_loop_clock
 
-from .test_queue_snapshot import QUEUE_ID, _track
+from .test_queue_snapshot import QUEUE_ID, _mix_in_a_used_up_album, _track
 from .test_queue_snapshot import _controller as _content_controller
 
 
@@ -1076,6 +1080,27 @@ async def test_transfer_queue_moves_the_whole_content_and_empties_the_source() -
     assert source_queue.is_dynamic is False
     assert source_queue.shuffle_enabled is False
     assert source_data.play_next_item_ids == set()
+
+
+async def test_transfer_queue_carries_a_used_up_source_whose_song_is_still_to_play() -> None:
+    """A source the mix used up stays listed on the target, as a song from it is still to play."""
+    ctrl, _ = _content_transfer()
+    album = _mix_in_a_used_up_album(ctrl)
+
+    await ctrl.transfer_queue(QUEUE_ID, "tgt", auto_play=False)
+
+    target_data = ctrl._queue_data["tgt"]
+    assert [item.uri for item in target_data.retired_source_items] == [album.uri]
+    assert [source.uri for source in target_data.queue.sources] == [
+        "test://playlist/radio",
+        album.uri,
+    ]
+    # the song still plays on its own, as the mix picked it
+    assert played_from_album(target_data.items[2]) is not None
+    assert played_as_part_of_album(target_data.items[2]) is None
+    source_data = ctrl._queue_data[QUEUE_ID]
+    assert source_data.retired_source_items == []
+    assert source_data.queue.sources == []
 
 
 async def test_transfer_queue_moves_a_queue_that_played_to_its_end() -> None:

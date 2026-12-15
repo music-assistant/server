@@ -57,6 +57,7 @@ from music_assistant.controllers.player_queues.helpers import (
     get_playback_speed,
     is_running_low,
     origin_for,
+    played_as_part_of_album,
     played_from_album,
 )
 from music_assistant.controllers.streams.inband_titles import apply_heard_inband_title
@@ -435,7 +436,11 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                     entry_stream_duration = 0
             else:
                 entry_stream_duration = 3600 * 24 * 7
-            if elapsed_time_queue_total > (entry_stream_duration + played_time):
+            # a player can run past the end of a fully streamed flow before it reports idle,
+            # that position stays at the end of the last entry
+            if elapsed_time_queue_total > (entry_stream_duration + played_time) and log_index < (
+                len(flow_log) - 1
+            ):
                 # total elapsed time is more than (streamed) track duration
                 # this track has been fully played, move on.
                 played_time += entry_stream_duration
@@ -457,7 +462,9 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 # speed of the entry we broke on (queue.current_item may still be
                 # the previous entry during a transition)
                 entry_speed = get_playback_speed(queue_item)
-                stream_pos_in_item = elapsed_time_queue_total - played_time
+                stream_pos_in_item = min(
+                    elapsed_time_queue_total - played_time, entry_stream_duration
+                )
                 track_time = track_sec_skipped + stream_pos_in_item * entry_speed
                 break
         if not self._position_is_reliable(player):
@@ -1269,15 +1276,16 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         """
         Claim the album play this track credits, or None when there is nothing to credit.
 
-        Only a track played from an album, or from the album's own folder, is eligible, and
-        only the first of the album's tracks to complete, so an album play is credited once
-        however its tracks ended up ordered in the queue. Claiming marks the album as credited
-        on this queue, so a second call for it returns None until the album is played again.
+        Only a track played from an album, or from the album's own folder, is eligible (not one
+        a mix picked from it), and only the first of the album's tracks to complete, so an album
+        play is credited once however its tracks ended up ordered in the queue. Claiming marks
+        the album as credited on this queue, so a second call for it returns None until the
+        album is played again.
 
         :param queue_data: The queue the track played on.
         :param queue_item: The queue item of the track that played to the end.
         """
-        album = played_from_album(queue_item)
+        album = played_as_part_of_album(queue_item)
         if album is None or album.uri in queue_data.credited_albums:
             return None
         # a credit only matters while tracks of its album are on the queue

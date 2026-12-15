@@ -1354,12 +1354,12 @@ async def test_external_track_stays_a_source_of_a_dynamic_queue(music: MusicCont
     ctrl._set_transitioning = Mock()
     ctrl.update_next_item_on_player = Mock()
     ctrl.is_smart_shuffle_active = Mock(return_value=False)
-    ctrl._managed_pool.fill = AsyncMock(return_value=[first, gone])
+    ctrl._managed_pool.fill = AsyncMock(return_value=[ResolvedItem(first), ResolvedItem(gone)])
     await ctrl._enter_dynamic_mode(QUEUE_ID, QueueOption.ADD)
     assert _media_items(ctrl) == [playing, first]
 
     # and when the mix is topped up
-    ctrl._managed_pool.fill = AsyncMock(return_value=[gone, second])
+    ctrl._managed_pool.fill = AsyncMock(return_value=[ResolvedItem(gone), ResolvedItem(second)])
     await ctrl._fill_dynamic_tracks(QUEUE_ID)
     assert _media_items(ctrl) == [playing, first, second]
 

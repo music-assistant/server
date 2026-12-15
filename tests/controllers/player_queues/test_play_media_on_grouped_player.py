@@ -487,7 +487,9 @@ async def test_a_radio_mode_request_follows_the_playlist_default(kind: str) -> N
     leaves its group and plays the radio playlist's tracks on its own queue.
     """
     setup = _Setup(kind, True, QueueOption.ADD.value)
-    setup.queues._managed_pool.fill = AsyncMock(return_value=[_track("p1"), _track("p2")])
+    setup.queues._managed_pool.fill = AsyncMock(
+        return_value=[ResolvedItem(_track("p1")), ResolvedItem(_track("p2"))]
+    )
 
     await setup.queues.play_media("a", _track(), radio_mode=True)
 

@@ -145,6 +145,7 @@ from .constants import (
     CONF_ENTRY_REREAD_ALL_FILES,
     CONF_FILE_NAMES_REREAD_DUE,
     CONF_FOLDER_NAMES_REREAD_DUE,
+    CONF_MULTI_BOOK_FOLDER_REPARSE_DONE,
     CONF_REREAD_ALL_FILES,
     CONF_REREAD_ALL_FILES_DUE,
     CONF_STALE_REFS_PRUNE_DONE,
@@ -184,6 +185,7 @@ from .helpers import (
     get_relative_path,
     get_valid_isrcs,
     is_image_file,
+    is_later_chapter_file,
     is_metadata_file,
     open_real_path,
     recursive_iter,
@@ -283,6 +285,9 @@ class LocalFileSystemProvider(MusicProvider):
     # set for the single sync that has to reparse the multi-file audiobooks that were
     # indexed before they stored the signature of their folder
     _reparse_chapter_folders: bool = False
+    # set for the single sync that has to remove the extra books an earlier version stored
+    # for the files of one multi-file audiobook
+    _reparse_multi_book_folders: bool = False
 
     def __init__(
         self,
@@ -628,6 +633,9 @@ class LocalFileSystemProvider(MusicProvider):
             self._reparse_chapter_folders = not self.mass.config.get_raw_provider_config_value(
                 self.instance_id, CONF_CHAPTER_FOLDER_REPARSE_DONE, False
             )
+            self._reparse_multi_book_folders = not self.mass.config.get_raw_provider_config_value(
+                self.instance_id, CONF_MULTI_BOOK_FOLDER_REPARSE_DONE, False
+            )
 
         elif self.media_content_type == "podcasts":
             if not self.config.get_value(CONF_ENTRY_LIBRARY_SYNC_PODCASTS.key):
@@ -898,6 +906,9 @@ class LocalFileSystemProvider(MusicProvider):
         if self._reparse_chapter_folders and not scan_errors.incomplete:
             self._reparse_chapter_folders = False
             self._update_config_value(CONF_CHAPTER_FOLDER_REPARSE_DONE, True, immediate=True)
+        if self._reparse_multi_book_folders and not scan_errors.incomplete:
+            self._reparse_multi_book_folders = False
+            self._update_config_value(CONF_MULTI_BOOK_FOLDER_REPARSE_DONE, True, immediate=True)
         # also after an incomplete scan: a folder that can never be read must not make every
         # next sync read all files again
         if self._reread_all_files:
@@ -1832,6 +1843,12 @@ class LocalFileSystemProvider(MusicProvider):
                     self._reparse_chapter_folders
                     and not folder_unchanged
                     and None in prev_checksums.values()
+                )
+                # an earlier version could store a book for several files of one multi-file
+                # book, so a folder with more than one stored book is read once more
+                or (
+                    self._reparse_multi_book_folders
+                    and sum(checksum is not None for checksum in prev_checksums.values()) > 1
                 )
             )
             for item in folder_files:
@@ -3818,22 +3835,18 @@ class LocalFileSystemProvider(MusicProvider):
         Parse Audiobook details from file tags.
 
         Audiobooks can be single files with embedded chapters or multiple files per folder.
-        Only the first file (by track number or alphabetically) is processed as the audiobook.
+        A folder of chapter files is one audiobook, held by the first file of its chapters.
 
         :param file_item: The audio file to parse.
         :param tags: The tags of the audio file.
         :param folder_signature: Signature of the file's folder, stored as change marker of a
             book that takes its chapters from the files in its folder.
+        :raises IsChapterFile: The file is a chapter of a book held by another file.
         """
         # Skip files that aren't the first chapter.
-        # A file carrying its own embedded chapter markers is a standalone audiobook,
-        # so it should never be treated as a chapter file of another book.
-        track_tag = tags.tags.get("track")
-        if track_tag:
-            track_num = try_parse_int(str(track_tag).split("/")[0], None)
-            if track_num and track_num > 1 and not tags.chapters:
-                raise IsChapterFile
-        elif not tags.chapters:
+        if is_later_chapter_file(tags):
+            raise IsChapterFile
+        if not tags.tags.get("track") and not tags.chapters:
             # No track tag and no embedded chapters -
             # assume part of a multi-file audiobook, only process the first file alphabetically
             items = await self._scandir(file_item.relative_parent_path)
@@ -4658,9 +4671,12 @@ class LocalFileSystemProvider(MusicProvider):
         Return the duration and chapters of an audiobook, and whether its own file holds them.
 
         Chapter sources in order of preference:
-        1. Multiple files with track tags - sorted by track number
+        1. Multiple files with track tags - sorted by disc and track number, or alphabetically
+           when those numbers repeat
         2. Single file with embedded chapters - use embedded chapter markers
         3. Multiple files without track tags - sorted alphabetically (fallback)
+
+        :raises IsChapterFile: The file is a chapter of a book held by another file.
         """
         chapters: list[MediaItemChapter] = []
         all_chapter_files: list[tuple[str, float]] = []
@@ -4692,7 +4708,27 @@ class LocalFileSystemProvider(MusicProvider):
         use_alphabetical = False
 
         if len(chapter_file_items) > 1:
-            chapter_file_items.sort(key=lambda x: (x[1].disc or 0, x[1].track or 0))
+            disc_track_numbers = {
+                (item_tags.disc or 0, item_tags.track or 0) for _, item_tags in chapter_file_items
+            }
+            # numbers that repeat (e.g. tracks restarting per part without disc tags) cannot
+            # order the book, so the files keep their alphabetical order then
+            if len(disc_track_numbers) == len(chapter_file_items):
+                chapter_file_items.sort(key=lambda x: (x[1].disc or 0, x[1].track or 0))
+            # the first file that its own tags do not mark as a later chapter holds the book
+            book_file_item = next(
+                (
+                    item
+                    for item, item_tags in chapter_file_items
+                    if not is_later_chapter_file(item_tags)
+                ),
+                None,
+            )
+            if (
+                book_file_item is not None
+                and book_file_item.absolute_path != audiobook_file_item.absolute_path
+            ):
+                raise IsChapterFile
         elif len(chapter_file_items) <= 1 and tags.chapters:
             use_embedded = True
         elif len(untagged_file_items) > 1:
