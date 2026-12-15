@@ -18,6 +18,7 @@ from music_assistant.providers.filesystem_local import LocalFileSystemProvider
 from music_assistant.providers.filesystem_local.constants import (
     CONF_AUTHOR_NARRATOR_REPARSE_DONE,
     CONF_CHAPTER_FOLDER_REPARSE_DONE,
+    CONF_FILE_NAME_ORDER_REPARSE_DONE,
     CONF_MULTI_BOOK_FOLDER_REPARSE_DONE,
     CONF_REREAD_ALL_FILES_DUE,
     CONF_STALE_REFS_PRUNE_DONE,
@@ -360,6 +361,48 @@ async def test_the_books_stored_for_chapter_files_are_removed_once(
     assert added == ["Author/Book/part1.mp3"]
     assert await _library_mappings(mass) == ["Author/Book/part1.mp3", "Author/Other/part1.mp3"]
     assert len(await mass.music.audiobooks.library_items()) == 2
+
+    read, _ = await _sync(provider)
+    assert read == []
+
+
+async def test_books_in_plain_file_name_order_are_reordered_once(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """The one-time reorder reads a book whose file names sort differently by number again."""
+    _write_files(tmp_path / "Author" / "Book", "Chapter 1.mp3", "Chapter 2.mp3", "Chapter 10.mp3")
+    _write_files(tmp_path / "Author" / "Other", "a.mp3", "b.mp3")
+    provider = await _load_provider(mass, tmp_path)
+    # what an earlier version stored, which ordered the files by their plain names
+    with patch("music_assistant.providers.filesystem_local.natural_sort_key", new=str.lower):
+        await _sync(provider)
+    audiobook = await mass.music.audiobooks.get_library_item_by_prov_id(
+        "Author/Book/Chapter 1.mp3", INSTANCE_ID
+    )
+    assert audiobook is not None
+    assert [chapter.name for chapter in audiobook.metadata.chapters or []] == [
+        "Chapter 1",
+        "Chapter 10",
+        "Chapter 2",
+    ]
+
+    mass.config.set_raw_provider_config_value(INSTANCE_ID, CONF_FILE_NAME_ORDER_REPARSE_DONE, False)
+    read, added = await _sync(provider)
+    assert read == [
+        "Author/Book/Chapter 1.mp3",
+        "Author/Book/Chapter 10.mp3",
+        "Author/Book/Chapter 2.mp3",
+    ]
+    assert added == ["Author/Book/Chapter 1.mp3"]
+    audiobook = await mass.music.audiobooks.get_library_item_by_prov_id(
+        "Author/Book/Chapter 1.mp3", INSTANCE_ID
+    )
+    assert audiobook is not None
+    assert [chapter.name for chapter in audiobook.metadata.chapters or []] == [
+        "Chapter 1",
+        "Chapter 2",
+        "Chapter 10",
+    ]
 
     read, _ = await _sync(provider)
     assert read == []

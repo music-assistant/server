@@ -708,6 +708,18 @@ def recursive_iter(
                         )
 
 
+def natural_sort_key(name: str) -> tuple[int | str, ...]:
+    """
+    Return the key that sorts names case insensitive with their numbers in numeric order.
+
+    This is the order the frontend sorts names in (Part 2 before Part 10).
+
+    :param name: The name to sort.
+    """
+    # isdigit() also matches characters like superscripts which int() cannot convert
+    return tuple(int(s) if s.isdecimal() else s.casefold() for s in re.split(r"(\d+)", name))
+
+
 def sorted_scandir(
     base_path: str, sub_path: str, sort: bool = False, dir_fd: int | None = None
 ) -> list[FileSystemItem]:
@@ -721,12 +733,6 @@ def sorted_scandir(
     :param sort: Sort the entries by (natural) name.
     :param dir_fd: Open descriptor of the directory at sub_path, listed instead of sub_path.
     """
-
-    def nat_key(name: str) -> tuple[int | str, ...]:
-        """Sort key for natural sorting, case insensitive to match the frontend sorting."""
-        # isdigit() also matches characters like superscripts which int() cannot convert
-        return tuple(int(s) if s.isdecimal() else s.casefold() for s in re.split(r"(\d+)", name))
-
     if base_path not in sub_path:
         sub_path = os.path.join(base_path, sub_path)
     items: list[FileSystemItem] = []
@@ -776,7 +782,7 @@ def sorted_scandir(
         return sorted(
             items,
             # sort by (natural) name
-            key=lambda x: nat_key(x.name),
+            key=lambda x: natural_sort_key(x.name),
         )
     return items
 
