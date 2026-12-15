@@ -30,7 +30,7 @@ from music_assistant_models.media_items import (
 from music_assistant.controllers.player_queues.helpers import build_queue_item
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.datetime import now, utc
-from music_assistant.helpers.json import json_loads
+from music_assistant.helpers.json import json_dumps, json_loads
 from music_assistant.helpers.plugin_engines import (
     resolve_ai_engine_setting,
     resolve_tts_engine,
@@ -518,7 +518,7 @@ class AIRadioRuntimeMixin:
                 ATTR_WEB_SEARCH_MODE: section.web_search_mode,
                 ATTR_WEATHER_REQUIRED: section.weather_required,
                 ATTR_ALLOW_POST: section.allow_post,
-                ATTR_SECTION_IDS: ",".join(section.section_ids),
+                ATTR_SECTION_IDS: json_dumps(section.section_ids),
                 ATTR_SLOT_WHEN: section.when,
             }
         )

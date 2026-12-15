@@ -84,6 +84,8 @@ class DJQueueState:
     # non-empty when this DJ was auto-armed by playing a show's radio item, empty for a
     # manual pick (which is never auto-detached)
     station_id: str = ""
+    show_last_track_id: str = ""
+    history_restored: bool = False
     clip_counter: int = 0
     # queue_item_id of the DJ clip whose current play got its aired stamp, empty between clips
     airing_clip_id: str = ""

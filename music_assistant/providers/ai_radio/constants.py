@@ -160,7 +160,7 @@ ATTR_RENDERED_TEXT = "ai_radio_rendered_text"
 ATTR_HOST_ID = "ai_radio_host_id"
 ATTR_QUEUE_DJ = "ai_radio_queue_dj"
 ATTR_GAP_NEXT_ID = "ai_radio_gap_next_id"
-# the section ids a clip airs, comma-joined
+# queue attributes are scalar, so the section ids travel as a JSON array
 ATTR_SECTION_IDS = "ai_radio_section_ids"
 # the slot kind a clip was planned for: between_songs, start_of_playlist or end_of_playlist
 ATTR_SLOT_WHEN = "ai_radio_slot_when"

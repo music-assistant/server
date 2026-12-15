@@ -2713,3 +2713,118 @@ async def test_a_pass_plans_no_further_ahead_than_its_limit(
     queues._queue.index_in_buffer = queues._queue.current_index
     await dummy._replan_queue("queue-1")
     assert announced() == [tracks[index].queue_item_id for index in (2, 3, 4, 5, 6)]
+
+
+async def test_jumping_back_to_the_song_before_aired_news_removes_the_news(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Jumping back to the preceding song must not replay the news within the hour."""
+    now = 10_000_000.0
+    monkeypatch.setattr(queue_dj, "time", SimpleNamespace(time=lambda: now))
+    tracks = [_track(index) for index in range(5)]
+    dj = _news_dj(tmp_path, list(tracks))
+    queues = dj.player_queues
+    queue = queues._queue
+    await dj._replan_queue("queue-1")
+    (news,) = [item for item in queues._items if item.extra_attributes.get(ATTR_QUEUE_DJ)]
+    assert news.extra_attributes[ATTR_GAP_NEXT_ID] == tracks[2].queue_item_id
+
+    queue.state = PlaybackState.PLAYING
+    event = MassEvent(EventType.QUEUE_UPDATED, "queue-1")
+    for current in (news, tracks[2], tracks[1]):
+        queue.current_item = current
+        queue.current_index = queue.index_in_buffer = queues._items.index(current)
+        await dj._on_dj_queue_event(event)
+        await asyncio.gather(*dj.mass.tasks)
+
+    assert news.extra_attributes[ATTR_AIRED_AT] == now
+    assert queues._items == tracks
+
+
+async def test_restored_news_keeps_its_hour_after_the_queue_is_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A regular replan sees restored news and remembers it after the clip disappears."""
+    now = 10_000_000.0
+    monkeypatch.setattr(queue_dj, "time", SimpleNamespace(time=lambda: now))
+    old = [_track(index) for index in range(5)]
+    news = _aired_news_clip(old[1].queue_item_id, aired_at=now - 600)
+    dj = _news_dj(tmp_path, [old[0], news, *old[1:]], current_index=2, index_in_buffer=2)
+    queues = dj.player_queues
+    queue = queues._queue
+    queue.state = PlaybackState.PLAYING
+    queue.current_item = old[1]
+    await dj._replan_queue("queue-1")
+    assert queues._items == [old[0], news, *old[1:]]
+
+    fresh = [_track(index) for index in range(5, 10)]
+    queues._items = list(fresh)
+    queue.current_index = queue.index_in_buffer = 0
+    queue.current_item = fresh[0]
+    await dj._replan_queue("queue-1")
+
+    assert queues._items == fresh
+
+
+async def test_a_long_shows_outro_goes_before_a_song_appended_during_playback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An append before the outro is planned does not change the show's final song."""
+    monkeypatch.setattr(queue_dj, "DJ_PLAN_AHEAD_TRACKS", 3)
+    tracks = [_track(index) for index in range(5)]
+    dj = _make_show_dj(tmp_path, list(tracks))
+    dj._hosts["rick"] = _outro_host()
+    queues = dj.player_queues
+    await dj.on_queue_start("queue-1", 0)
+    assert not any(
+        item.extra_attributes.get(ATTR_SLOT_WHEN) == "end_of_playlist" for item in queues._items
+    )
+
+    appended = _track(5)
+    queues._items.append(appended)
+    queue = queues._queue
+    queue.state = PlaybackState.PLAYING
+    queue.current_item = tracks[2]
+    queue.current_index = queue.index_in_buffer = queues._items.index(tracks[2])
+    await dj._replan_queue("queue-1")
+
+    (outro,) = [
+        item
+        for item in queues._items
+        if item.extra_attributes.get(ATTR_SLOT_WHEN) == "end_of_playlist"
+    ]
+    assert queues._items[-3:] == [tracks[-1], outro, appended]
+
+
+async def test_a_section_id_with_a_comma_survives_replanning_and_guards_the_hour(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the same news clip on replan and count its full section ID when it airs."""
+    monkeypatch.setattr(queue_dj, "time", SimpleNamespace(time=lambda: 10_000_000.0))
+    tracks = [_track(index) for index in range(5)]
+    dj = _news_dj(tmp_path, list(tracks))
+    section_id = "News,Local"
+    dj._sections[section_id] = {**dj._sections["News"], "id": section_id}
+    host = dj._hosts["rick"]
+    host["section_ids"][0] = section_id
+    host["section_order"][0]["flow"][0]["OPTIONAL"]["section"] = section_id
+    queues = dj.player_queues
+    queue = queues._queue
+
+    await dj._replan_queue("queue-1")
+    (original,) = [item for item in queues._items if item.extra_attributes.get(ATTR_QUEUE_DJ)]
+    await dj._replan_queue("queue-1")
+    (replanned,) = [item for item in queues._items if item.extra_attributes.get(ATTR_QUEUE_DJ)]
+
+    queue.state = PlaybackState.PLAYING
+    queue.current_item = replanned
+    queue.current_index = queue.index_in_buffer = queues._items.index(replanned)
+    await dj._on_dj_queue_event(MassEvent(EventType.QUEUE_UPDATED, "queue-1"))
+    await asyncio.gather(*dj.mass.tasks)
+    fresh = [_track(index) for index in range(5, 10)]
+    queues._items = list(fresh)
+    queue.current_index = queue.index_in_buffer = 0
+    queue.current_item = fresh[0]
+    await dj._replan_queue("queue-1")
+
+    assert (replanned.queue_item_id, len(queues._items)) == (original.queue_item_id, len(fresh))
