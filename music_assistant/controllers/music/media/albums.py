@@ -2228,10 +2228,19 @@ def _recording_isrcs(recording: MusicBrainzRecording) -> set[str]:
 
 
 def _recording_matches_track(release_track: MusicBrainzTrack, track: Track) -> bool:
-    """Return whether a release track's recording is the given library track, by title or ISRC."""
+    """Return whether a release track's recording is the given library track."""
     recording = release_track.recording
-    if recording is None or _lengths_agree(release_track, track) is False:
+    lengths_agree = _lengths_agree(release_track, track)
+    if recording is None or lengths_agree is False:
         return False
+    # the title on the release can differ from the recording's, so it only counts with a
+    # known agreeing length and no other recording id on the track
+    if (
+        track.mbid in (None, recording.id)
+        and lengths_agree
+        and compare_strings(release_track.title, track.name, strict=True)
+    ):
+        return True
     # a streaming title may name only the movement ("I. Allegro con brio") where MusicBrainz
     # names the work as well, so a shared ISRC identifies the recording too
     return compare_strings(recording.title, track.name, strict=False) or bool(

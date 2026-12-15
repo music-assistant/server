@@ -663,6 +663,84 @@ async def test_release_tracks_keep_an_existing_recording_id() -> None:
     assert (ExternalID.ISRC, "GBSTK0700001") in updated.external_ids
 
 
+def _retitled_release(
+    release_title: str, recording: MusicBrainzRecording, length: int | None
+) -> MusicBrainzRelease:
+    """Return a one-track release whose track is titled differently from its recording."""
+    release = _release([recording])
+    release_track = release.media[0].tracks[0]
+    release_track.title = release_title
+    release_track.length = length
+    return release
+
+
+async def test_release_title_matches_when_recording_title_differs() -> None:
+    """A track named as on the release, with a length that agrees, is that release's recording."""
+    db_tracks = [_library_track("t1", 1, name="Running Up That Hill")]
+    release = _retitled_release(
+        "Running Up That Hill", _recording(RECORDING_ID, "Studio Alternate Title", None), 237000
+    )
+    with _album_harness() as harness:
+        await harness.ctrl.link_album_tracks(_library_album(), db_tracks, release)
+
+    assert [(track.item_id, track.mbid) for track in harness.updated_tracks()] == [
+        ("t1", RECORDING_ID)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("release_title", "track_name", "length"),
+    [
+        pytest.param("Running Up That Hill", "Running Up That Hill", None, id="unknown-length"),
+        pytest.param("Running Up That Hill", "Running Up That Hill", 260000, id="length-differs"),
+        pytest.param("Running Up That Mill", "Running Up That Hill", 237000, id="near-title"),
+    ],
+)
+async def test_release_tracks_need_the_release_title_and_an_agreeing_length(
+    release_title: str, track_name: str, length: int | None
+) -> None:
+    """A near title, a differing length or an unknown length is not evidence of the recording."""
+    db_tracks = [_library_track("t1", 1, name=track_name)]
+    release = _retitled_release(
+        release_title, _recording(RECORDING_ID, "Studio Alternate Title", None), length
+    )
+    with _album_harness() as harness:
+        await harness.ctrl.link_album_tracks(_library_album(), db_tracks, release)
+
+    assert harness.updated_tracks() == []
+
+
+async def test_release_title_does_not_replace_another_tagged_recording_id() -> None:
+    """A track tagged with another recording keeps its id and gains none of the recording's ISRCs."""
+    db_tracks = [_library_track("t1", 1, name="Running Up That Hill", mbid=OTHER_RECORDING_ID)]
+    release = _retitled_release(
+        "Running Up That Hill",
+        _recording(RECORDING_ID, "Studio Alternate Title", None, "GBSTK0700001"),
+        237000,
+    )
+    with _album_harness() as harness:
+        await harness.ctrl.link_album_tracks(_library_album(), db_tracks, release)
+
+    assert harness.updated_tracks() == []
+    assert db_tracks[0].mbid == OTHER_RECORDING_ID
+    assert (ExternalID.ISRC, "GBSTK0700001") not in db_tracks[0].external_ids
+
+
+async def test_release_title_matches_a_track_tagged_with_the_same_recording_id() -> None:
+    """A track already tagged with the release's own recording id matches by the release title."""
+    db_tracks = [_library_track("t1", 1, name="Running Up That Hill", mbid=RECORDING_ID)]
+    release = _retitled_release(
+        "Running Up That Hill",
+        _recording(RECORDING_ID, "Studio Alternate Title", None, "GBSTK0700001"),
+        237000,
+    )
+    with _album_harness() as harness:
+        await harness.ctrl.link_album_tracks(_library_album(), db_tracks, release)
+
+    (updated,) = harness.updated_tracks()
+    assert (ExternalID.ISRC, "GBSTK0700001") in updated.external_ids
+
+
 async def test_release_tracks_are_matched_per_disc() -> None:
     """On a multi-disc release each disc's first track gets its own recording."""
     db_tracks = [
