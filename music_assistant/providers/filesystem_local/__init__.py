@@ -4001,12 +4001,10 @@ class LocalFileSystemProvider(MusicProvider):
         if is_later_chapter_file(tags):
             raise IsChapterFile
         book_folder = get_audiobook_folder(file_item.relative_parent_path)
-        if not tags.tags.get("track") and not tags.chapters:
-            # No track tag and no embedded chapters -
-            # assume part of a multi-file audiobook, only process the first file by name
-            book_files = await self._list_audiobook_files(book_folder)
-            if book_files and book_files[0].absolute_path != file_item.absolute_path:
-                raise IsChapterFile
+        if not tags.chapters and await self._is_chapter_of_earlier_file(
+            file_item, tags, book_folder
+        ):
+            raise IsChapterFile
 
         # For multi-file audiobooks, album tag is the book name, title is the chapter name
         if tags.album:
@@ -4962,6 +4960,34 @@ class LocalFileSystemProvider(MusicProvider):
         # not every source lists its files in this order
         files.sort(key=lambda x: natural_sort_key(get_relative_path(book_folder, x.relative_path)))
         return files
+
+    async def _is_chapter_of_earlier_file(
+        self, file_item: FileSystemItem, tags: AudioTags, book_folder: str
+    ) -> bool:
+        """
+        Return whether an earlier file of an audiobook folder holds the book of this file.
+
+        Only the first earlier file of the same book is read; when that does not settle it,
+        the chapter order of the whole book decides.
+        """
+        for item in await self._list_audiobook_files(book_folder):
+            if item.absolute_path == file_item.absolute_path:
+                return False
+            item_tags = await self._parse_tags(item)
+            # a file of another book in the folder, as the chapters of a book leave it out
+            if tags.album != item_tags.album and item_tags.tags.get("title") is not None:
+                continue
+            if not tags.tags.get("track"):
+                # files without track tags are held by the first of them
+                return True
+            # a file before this one in path order and in disc and track order comes first in
+            # either chapter order, so it holds the book when it is no later chapter itself
+            return (
+                item_tags.tags.get("track") is not None
+                and not is_later_chapter_file(item_tags)
+                and (item_tags.disc or 0, item_tags.track or 0) <= (tags.disc or 0, tags.track or 0)
+            )
+        return False
 
     async def _get_podcast_metadata(self, podcast_folder: str) -> dict[str, Any]:
         """Return metadata for a podcast."""

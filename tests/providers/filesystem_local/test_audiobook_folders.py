@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 from music_assistant.helpers.tags import AudioTags
 from music_assistant.providers.filesystem_local.constants import IsChapterFile
 from tests.providers.filesystem_local.conftest import make_provider
@@ -248,3 +250,54 @@ async def test_disc_folders_at_the_root_of_the_source_are_books_of_their_own(
 
     assert [book.item_id for book in books] == ["CD1/01.mp3", "CD2/01.mp3"]
     assert [_chapter_names(book) for book in books] == [["CD1/01", "CD1/02"], ["CD2/01", "CD2/02"]]
+
+
+@pytest.mark.parametrize("with_track_tags", [False, True])
+async def test_disc_folders_with_an_album_tag_per_disc_stay_books_of_their_own(
+    mass_minimal: MusicAssistant, tmp_path: Path, with_track_tags: bool
+) -> None:
+    """Disc folders whose files name a different album per disc give a book per disc."""
+    files = {
+        f"CD{disc}/{track:02d}.mp3": _make_tags(
+            f"CD{disc}/{track:02d}.mp3",
+            track if with_track_tags else None,
+            album=f"Book (Disc {disc})",
+        )
+        for disc in (1, 2)
+        for track in (1, 2)
+    }
+
+    books = await _parse_folder(mass_minimal, tmp_path, files)
+
+    assert [(book.item_id, book.name) for book in books] == [
+        (f"{BOOK_FOLDER}/CD1/01.mp3", "Book (Disc 1)"),
+        (f"{BOOK_FOLDER}/CD2/01.mp3", "Book (Disc 2)"),
+    ]
+    assert [_chapter_names(book) for book in books] == [["CD1/01", "CD1/02"], ["CD2/01", "CD2/02"]]
+
+
+async def test_the_first_file_of_a_later_disc_is_a_chapter_after_one_read(
+    mass_minimal: MusicAssistant, tmp_path: Path
+) -> None:
+    """The first file of a later disc is known as a chapter after reading one other file."""
+    files = {
+        f"CD{disc}/{track:02d}.mp3": _make_tags(f"CD{disc}/{track:02d}.mp3", track, disc)
+        for disc in (1, 2, 3)
+        for track in (1, 2, 3)
+    }
+    for name in files:
+        (tmp_path / BOOK_FOLDER / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / BOOK_FOLDER / name).write_bytes(b"dummy audio")
+    provider = make_provider(mass_minimal, tmp_path)
+    parse_tags = AsyncMock(
+        side_effect=lambda path, *_args, **_kwargs: files[
+            Path(path).relative_to(tmp_path / BOOK_FOLDER).as_posix()
+        ]
+    )
+
+    with patch(PARSE_TAGS_TARGET, parse_tags):
+        file_item = await provider.resolve(f"{BOOK_FOLDER}/CD3/01.mp3")
+        with pytest.raises(IsChapterFile):
+            await provider._parse_audiobook(file_item, files["CD3/01.mp3"])
+
+    assert parse_tags.await_count == 1
