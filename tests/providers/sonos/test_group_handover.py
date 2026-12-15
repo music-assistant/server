@@ -5,11 +5,11 @@ import copy
 import json
 import logging
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Iterator
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine
+from contextlib import asynccontextmanager
 from functools import partial
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock
 
 import pytest
 from aiosonos.client import SonosLocalApiClient
@@ -28,7 +28,6 @@ from music_assistant.providers.sonos.cloud_queue import SonosCloudQueue
 from music_assistant.providers.sonos.player import SonosPlayer
 from music_assistant.providers.sonos.provider import SonosPlayerProvider
 from music_assistant.providers.sync_group.player import SyncGroupPlayer
-from tests.common import virtual_loop_clock
 from tests.providers.sonos.test_cloud_queue import (
     QUEUE_ID,
     _FakeQueues,
@@ -151,6 +150,10 @@ class _Queues:
     def get_next_item(self, queue_id: str, index_or_id: int | str) -> QueueItem | None:
         """Return the item that plays after the given index or item id."""
         return self._queues[queue_id].get_next_item(queue_id, index_or_id)
+
+    def queue_data(self, queue_id: str) -> MagicMock:
+        """Return the record of the queue with the given id."""
+        return self._queues[queue_id].queue_data(queue_id)
 
     async def player_media_from_queue_item(self, queue_item: QueueItem) -> PlayerMedia:
         """Return the media for the given queue item."""
@@ -466,8 +469,13 @@ class _Household:
 @pytest.fixture
 async def make_home(
     monkeypatch: pytest.MonkeyPatch,
+    virtual_clock: None,  # noqa: ARG001
 ) -> AsyncGenerator[Callable[..., _Household]]:
-    """Return a factory of households, whose background work ends with the test."""
+    """
+    Return a factory of households, whose background work ends with the test.
+
+    A test with a household runs on the virtual clock: time passes only while it waits.
+    """
     homes: list[_Household] = []
 
     def _make(playback_quality: str = "lossless_uncompressed") -> _Household:
@@ -511,20 +519,16 @@ CLEAN: dict[str, object] = {
 }
 
 
+def _play_at_another_speed(home: _Household) -> None:
+    """Let the group's track play at another speed, which only a stream without a length does."""
+    queue_item = home.queues.get_item(QUEUE_ID, 0)
+    assert queue_item is not None
+    queue_item.extra_attributes["playback_speed"] = 1.5
+
+
 async def _step_out(home: _Household, leader: str = KITCHEN) -> None:
     """Let the sync group take its leader out, as its change of leader does."""
     await home.speakers[leader].set_members(player_ids_to_remove=[leader])
-
-
-@contextmanager
-def _on_loop_clock() -> Iterator[None]:
-    """Run the hand-over waits on loop time that moves only when the loop has nothing to do."""
-    loop = asyncio.get_running_loop()
-    with (
-        virtual_loop_clock(),
-        patch("music_assistant.providers.sonos.player.time.monotonic", lambda: loop.time()),
-    ):
-        yield
 
 
 async def _until(condition: Callable[[], bool]) -> None:
@@ -539,7 +543,8 @@ async def _until(condition: Callable[[], bool]) -> None:
     [
         ("plays a file of the group's queue", True),
         ("paused in it", True),
-        ("gets its tracks as flac", False),
+        ("gets its tracks as flac", True),
+        ("gets its track as a stream", False),
         ("plays a radio stream of the group's queue", False),
         ("plays its own queue", False),
         ("plays the queue as one stream", False),
@@ -548,15 +553,19 @@ async def _until(condition: Callable[[], bool]) -> None:
         ("plays nothing", False),
     ],
 )
-async def test_a_leader_hands_its_session_over_only_while_it_plays_a_file_of_a_group(
+async def test_a_leader_hands_its_session_over_only_while_it_plays_an_item_in_parts(
     make_home: Callable[..., _Household], state: str, hands_over: bool
 ) -> None:
-    """Test the session only survives a leader that plays a file out of a group's cloud queue."""
+    """Test the session only survives a leader that plays a file or HLS out of a group's queue."""
     home = make_home(
-        "lossless_compressed" if state == "gets its tracks as flac" else "lossless_uncompressed"
+        "lossless_compressed"
+        if state in ("gets its tracks as flac", "gets its track as a stream")
+        else "lossless_uncompressed"
     )
     kitchen, group = home.kitchen, home.kitchen.group_controller
-    if state == "paused in it":
+    if state == "gets its track as a stream":
+        _play_at_another_speed(home)
+    elif state == "paused in it":
         group._playback_status_data = cast(
             "Any", {**PLAYING, "playbackState": "PLAYBACK_STATE_PAUSED"}
         )
@@ -1021,7 +1030,7 @@ async def test_the_member_that_took_the_group_over_is_followed_in_its_turn(
 @pytest.mark.parametrize(
     "state",
     [
-        "gets its tracks as flac",
+        "gets its track as a stream",
         "paused",
         "the sync group does not follow",
     ],
@@ -1029,11 +1038,13 @@ async def test_the_member_that_took_the_group_over_is_followed_in_its_turn(
 async def test_a_move_made_outside_music_assistant_still_stops_the_group(
     make_home: Callable[..., _Household], state: str
 ) -> None:
-    """Test only a sync group that plays a file on is followed; any other one stops as before."""
+    """Test only a sync group that plays an item in parts on is followed; any other one stops."""
     home = make_home(
-        "lossless_compressed" if state == "gets its tracks as flac" else "lossless_uncompressed"
+        "lossless_compressed" if state == "gets its track as a stream" else "lossless_uncompressed"
     )
-    if state == "paused":
+    if state == "gets its track as a stream":
+        _play_at_another_speed(home)
+    elif state == "paused":
         home.kitchen.group_controller._playback_status_data = cast(
             "Any", {**PLAYING, "playbackState": "PLAYBACK_STATE_PAUSED"}
         )
@@ -1267,10 +1278,8 @@ async def test_a_speaker_that_was_asked_too_early_is_asked_again(
     for player_id in asked:
         home.asked_too_early[player_id] = 2
 
-    # the polls and their deadline run on loop time, which a busy CI worker does not move
-    with _on_loop_clock():
-        await _step_out(home)
-        await asyncio.gather(*home.tasks)
+    await _step_out(home)
+    await asyncio.gather(*home.tasks)
 
     assert home.bathroom.group_queue_id == QUEUE_ID
     assert _kept(home.kitchen) == CLEAN
@@ -1525,15 +1534,17 @@ async def test_the_old_leader_plays_something_else_next_to_the_group(home: _Hous
     ]
 
 
-@pytest.mark.parametrize("state", ["gets its tracks as flac", "leads a group made by hand"])
+@pytest.mark.parametrize("state", ["gets its track as a stream", "leads a group made by hand"])
 async def test_a_leader_that_can_not_hand_over_leaves_its_group_as_before(
     make_home: Callable[..., _Household], state: str
 ) -> None:
     """Test such a leader only leaves, and the move is handled as one the speakers made."""
     home = make_home(
-        "lossless_compressed" if state == "gets its tracks as flac" else "lossless_uncompressed"
+        "lossless_compressed" if state == "gets its track as a stream" else "lossless_uncompressed"
     )
-    if state == "leads a group made by hand":
+    if state == "gets its track as a stream":
+        _play_at_another_speed(home)
+    elif state == "leads a group made by hand":
         home.play(KITCHEN_QUEUE, "own0", group_queue=False)
 
     await _step_out(home)
@@ -1546,7 +1557,7 @@ async def test_a_leader_that_can_not_hand_over_leaves_its_group_as_before(
     assert home.bathroom.cloud_queue_id is None
     await home.settle()
     assert home.kitchen.cloud_queue_id is None
-    if state == "gets its tracks as flac":
+    if state == "gets its track as a stream":
         # the queue of a group player stops with the group
         assert home.commands(BATHROOM) == STOP
         home.queues.transfer_queue.assert_not_awaited()
@@ -1576,7 +1587,7 @@ async def test_a_queue_stays_where_it_is_when_no_member_is_known_to_lead_the_gro
     kept = _kept(home.kitchen)
     loop = asyncio.get_running_loop()
 
-    with caplog.at_level(logging.WARNING), _on_loop_clock():
+    with caplog.at_level(logging.WARNING):
         started = loop.time()
         await _step_out(home)
         elapsed = loop.time() - started

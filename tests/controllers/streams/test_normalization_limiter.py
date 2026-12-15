@@ -136,8 +136,9 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> _Harness:
             seek_position_ms: int = 0,
             filter_params: list[str] | None = None,
             exact_seek: bool = False,
+            gain_stage: object = None,
         ) -> AsyncGenerator[bytes]:
-            del output_format, seek_position_ms, exact_seek
+            del output_format, seek_position_ms, exact_seek, gain_stage
             test_harness.filter_params = filter_params or []
             empty: tuple[bytes, ...] = ()
             for chunk in empty:
@@ -271,15 +272,3 @@ async def test_player_dsp_decides_limiter(
     filters = await harness.stream_filters()
 
     assert (LIMITER in filters) is expect_limiter
-
-
-@pytest.mark.asyncio
-async def test_dynamic_normalization_has_no_limiter(harness: _Harness) -> None:
-    """Dynamic normalization limits its own true peak, so it gets loudnorm only."""
-    harness.mode = VolumeNormalizationMode.DYNAMIC
-    harness.add_player(QUEUE_ID)
-
-    filters = await harness.stream_filters()
-
-    assert len(filters) == 1
-    assert filters[0].startswith("loudnorm=")

@@ -15,17 +15,19 @@ from aiosonos.const import EventType as SonosEventType
 from aiosonos.const import PlaybackErrorEvent
 from aiosonos.exceptions import CannotConnect, FailedCommand
 from aiosonos.group import PlaybackActions
+from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import PlayerConfig
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
-    ContentType,
     IdentifierType,
+    ImageType,
     MediaType,
     PlaybackState,
     ProtocolRole,
     RepeatMode,
 )
 from music_assistant_models.errors import PlayerUnavailableError
+from music_assistant_models.media_items import MediaItemImage
 from music_assistant_models.player import DeviceInfo, OutputProtocol, PlayerMedia
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
@@ -33,6 +35,10 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant.constants import EXTERNAL_PAUSE_IDLE_TIMEOUT, PlaybackQuality
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    user_auth_context,
+)
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player
 from music_assistant.models.player_protocol import AnnouncementFeature
@@ -87,6 +93,7 @@ def _bind_player(mass: MusicAssistant | MagicMock) -> tuple[SonosPlayer, MagicMo
     player._evicted_cloud_queue = None
     player._flow_queue_id = None
     player._flow_media = None
+    player._stream_url_offset = None
     player._stream_media = None
     player._queue_session_id = None
     player._hand_over_tasks = set()
@@ -308,6 +315,28 @@ async def test_on_unload_disconnects_without_reconnecting(timer_mass: MusicAssis
     with pytest.raises(asyncio.CancelledError):
         await listener
     assert timer_mass._tracked_timers == {}
+
+
+@pytest.mark.asyncio
+async def test_listener_does_not_carry_the_user_who_connected_the_speaker(
+    timer_mass: MusicAssistant,
+) -> None:
+    """What the speaker reports is handled as the server, not as the user who connected it."""
+    player, client = _bind_player(timer_mass)
+    listeners: list[User | None] = []
+
+    async def _start_listening(init_ready: asyncio.Event) -> None:
+        listeners.append(get_current_user())
+        init_ready.set()
+        await asyncio.sleep(3600)
+
+    client.connect = AsyncMock()
+    client.start_listening = _start_listening
+    with user_auth_context(User(user_id="user-a", username="a", role=UserRole.USER)):
+        await player._connect()
+    await player.on_detach()
+
+    assert listeners == [None]
 
 
 @pytest.mark.asyncio
@@ -882,7 +911,7 @@ def test_a_lost_connection_is_only_a_warning_on_a_stream(
     player.cloud_queue_id = "queue1"
     player.cloud_queue_item_generation = 3
     mass = cast("MagicMock", player.mass)
-    mass.streams.serves_as_file.return_value = served_as_file
+    mass.streams.serves_in_parts.return_value = served_as_file
     _scheduled_tasks(mass)
 
     with caplog.at_level(logging.DEBUG, logger="test.sonos.player"):
@@ -910,6 +939,18 @@ def test_a_group_member_leaves_reporting_playback_errors_to_the_coordinator(
         player._on_playback_error(event)
 
     assert not caplog.records
+
+
+def test_the_whole_playback_error_is_logged_at_debug(caplog: pytest.LogCaptureFixture) -> None:
+    """Test every field the speaker sent is in the log, also those the warning leaves out."""
+    player = _make_named_player("Keuken")
+    event = _playback_error(reason="ERROR_CORRUPT_FILE", httpStatus=200, serviceName="ma")
+
+    with caplog.at_level(logging.DEBUG, logger="test.sonos.player"):
+        player._on_playback_error(event)
+
+    debug = [record.getMessage() for record in caplog.records if record.levelno == logging.DEBUG]
+    assert f"Speaker Keuken sent playbackError {event.data}" in debug
 
 
 @pytest.mark.parametrize("item_id", ["abc@3", "abc"], ids=["current load", "legacy bare id"])
@@ -1150,6 +1191,67 @@ def test_a_speaker_that_keeps_running_out_of_audio_is_named_once(
         player.note_failure("ERROR_LSE", "a@4")
 
     assert caplog.text.count("Kantoor keeps running out of audio") == 1
+
+
+def test_a_speaker_reporting_an_item_again_is_not_named_again(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An item reported again at the third item, in its final report, adds no second warning."""
+    player = _make_named_player("Kantoor")
+    warning = "Kantoor keeps running out of audio"
+
+    with caplog.at_level(logging.WARNING, logger="test.sonos.player"):
+        player._loaded_session_id = "session-1"
+        for wire_item_id in ("stream@1", "stream@2", "stream@3"):
+            player.note_failure("ERROR_LSE", wire_item_id)
+        assert caplog.text.count(warning) == 1
+        player.note_failure("ERROR_LSE", "stream@3")
+        player.note_failure("ERROR_BUFFERING", "stream@4")
+        assert caplog.text.count(warning) == 1
+        player._loaded_session_id = "session-2"
+        for wire_item_id in ("stream@1", "stream@2", "stream@3"):
+            player.note_failure("ERROR_LSE", wire_item_id)
+
+    assert caplog.text.count(warning) == 2
+
+
+def test_a_sync_error_on_items_the_speaker_played_on_in_is_not_running_out_of_audio(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A speaker that played on after each sync error did not run dry, so it is not named."""
+    player = _make_named_player("Keuken")
+
+    with caplog.at_level(logging.WARNING, logger="test.sonos.player"):
+        for wire_item_id in ("a@3", "b@3", "c@3", "d@3"):
+            player.note_failure("ERROR_LSE", wire_item_id, played_on=True)
+
+    assert "keeps running out of audio" not in caplog.text
+
+
+def test_a_rebuffer_is_running_out_of_audio_also_when_the_speaker_played_on(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Only a sync error is left out when the speaker played on: a rebuffer still counts."""
+    player = _make_named_player("Keuken")
+
+    with caplog.at_level(logging.WARNING, logger="test.sonos.player"):
+        for wire_item_id in ("a@3", "b@3", "c@3"):
+            player.note_failure("ERROR_BUFFERING", wire_item_id, played_on=True)
+
+    assert caplog.text.count("Keuken keeps running out of audio") == 1
+
+
+def test_a_sync_error_the_speaker_gave_up_on_is_running_out_of_audio(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A sync error that ends the item, as a starved speaker on Wi-Fi reports, still counts."""
+    player = _make_named_player("Move")
+
+    with caplog.at_level(logging.WARNING, logger="test.sonos.player"):
+        for item_id in ("a@3", "b@3", "c@3"):
+            player._on_playback_error(_playback_error(reason="ERROR_LSE", itemId=item_id))
+
+    assert caplog.text.count("Move keeps running out of audio") == 1
 
 
 def test_a_track_refused_by_our_stream_server_has_no_source_to_release() -> None:
@@ -1422,7 +1524,12 @@ def test_a_service_we_did_not_map_leaves_the_source_list_when_it_is_given_up_on(
 
 
 def _report_airplay(
-    player: SonosPlayer, client: MagicMock, state: SonosPlayBackState, *, our_output: bool
+    player: SonosPlayer,
+    client: MagicMock,
+    state: SonosPlayBackState,
+    *,
+    our_output: bool,
+    image_url: str = "http://192.168.1.20:1400/getaa?u=1",
 ) -> None:
     """Let the speaker report an AirPlay session, with or without our AirPlay output on it."""
     group = client.player.group
@@ -1435,7 +1542,7 @@ def _report_airplay(
         "currentItem": {
             "track": {
                 "name": "Shout",
-                "images": [{"url": "http://192.168.1.20:1400/getaa?u=1"}],
+                "images": [{"url": image_url}],
             }
         },
     }
@@ -1448,7 +1555,9 @@ def _report_airplay(
 
 def _speaker_on_airplay() -> tuple[SonosPlayer, MagicMock]:
     """Create a connected player that coordinates a group of its own."""
-    player, _, client = _connected_player()
+    player, mass, client = _connected_player()
+    mass.webserver.base_url = "http://192.168.1.10:8095"
+    mass.streams.base_url = "http://192.168.1.10:8097"
     client.player.is_coordinator = True
     client.player.group_members = ["sonos_player"]
     return player, client
@@ -1500,13 +1609,45 @@ def test_our_airplay_session_reports_no_artwork() -> None:
 
 
 def test_an_airplay_sender_of_its_own_reports_its_artwork() -> None:
-    """Test the artwork of a phone that plays over AirPlay is reported."""
+    """Test the speaker's own artwork URL of a phone that plays over AirPlay is proxied."""
     player, client = _speaker_on_airplay()
 
     _report_airplay(player, client, SonosPlayBackState.PLAYBACK_STATE_PLAYING, our_output=False)
 
+    get_image_url = cast("MagicMock", player.mass.metadata.get_image_url)
+    get_image_url.assert_called_once_with(
+        MediaItemImage(
+            type=ImageType.THUMB,
+            path="http://192.168.1.20:1400/getaa?u=1",
+            provider="sonos",
+            remotely_accessible=False,
+        )
+    )
     assert player._attr_current_media is not None
-    assert player._attr_current_media.image_url == "http://192.168.1.20:1400/getaa?u=1"
+    assert player._attr_current_media.image_url == get_image_url.return_value
+
+
+@pytest.mark.parametrize(
+    "image_url",
+    [
+        "https://i.scdn.co/image/ab67616d0000b273",
+        "http://192.168.1.10:8097/imageproxy/abc?size=512&fmt=jpeg",
+    ],
+)
+def test_artwork_a_client_can_load_is_reported_as_is(image_url: str) -> None:
+    """Test https artwork and our own imageproxy artwork are not proxied again."""
+    player, client = _speaker_on_airplay()
+
+    _report_airplay(
+        player,
+        client,
+        SonosPlayBackState.PLAYBACK_STATE_PLAYING,
+        our_output=False,
+        image_url=image_url,
+    )
+
+    assert player._attr_current_media is not None
+    assert player._attr_current_media.image_url == image_url
 
 
 def test_a_sender_that_takes_over_while_we_stream_keeps_the_session_ours() -> None:
@@ -1874,7 +2015,7 @@ def test_a_speaker_stops_on_a_pause_it_could_not_resume(
     player._player.active_source = "pl0123456789ab"
     mass.player_queues.get.return_value = MagicMock() if queue_playing else None
 
-    with patch.object(SonosPlayer, "_plays_file", return_value=served_as_file):
+    with patch.object(SonosPlayer, "_pauses_in_place", return_value=served_as_file):
         assert player.stops_on_pause is stops
 
 
@@ -1899,12 +2040,12 @@ async def test_pause_pauses_a_speaker_only_in_a_track_it_gets_as_a_file(
     player._config = MagicMock()
     player._config.get_value.return_value = "lossless_uncompressed"
     queue_item = mass.player_queues.get_item.return_value
-    mass.streams.serves_as_file.return_value = served_as_file
+    mass.streams.pauses_in_place.return_value = served_as_file
 
     await player.pause()
 
     mass.player_queues.get_item.assert_called_once_with("pl0123456789ab", "xyz")
-    mass.streams.serves_as_file.assert_called_once_with(player, queue_item, ContentType.WAV)
+    mass.streams.pauses_in_place.assert_called_once_with(player, queue_item)
     if served_as_file:
         group.pause.assert_awaited_once()
         group.stop.assert_not_awaited()
@@ -1945,7 +2086,7 @@ def _speaker_to_pause(
     mass.player_queues.get_item.side_effect = lambda _queue_id, item_id: MagicMock(
         queue_item_id=item_id
     )
-    mass.streams.serves_as_file.side_effect = lambda _player, queue_item, _codec: (
+    mass.streams.pauses_in_place.side_effect = lambda _player, queue_item: (
         queue_item.queue_item_id in file_item_ids
     )
     return player, group
@@ -2036,6 +2177,26 @@ def test_a_speaker_fetches_files() -> None:
     assert player.fetches_files is True
 
 
+@pytest.mark.parametrize(
+    ("connected", "flags", "expected"),
+    [
+        (True, {"canSeek": True}, True),
+        (True, {"canSeek": False}, False),
+        (True, {}, False),
+        (False, {"canSeek": True}, False),
+    ],
+)
+def test_a_speaker_seeks_in_a_file_when_it_reports_it_can_seek(
+    connected: bool, flags: dict[str, bool], expected: bool
+) -> None:
+    """Test a speaker seeks in the file it plays by itself only while it says it can seek."""
+    player, _ = _make_player()
+    player.connected = connected
+    cast("MagicMock", player.client.player.group).playback_actions = _actions(flags)
+
+    assert player.can_seek_in_file is expected
+
+
 def test_a_speaker_shows_the_titles_in_a_stream() -> None:
     """Test a radio station a speaker plays as one stream carries its titles by default."""
     player, _ = _make_player()
@@ -2043,11 +2204,11 @@ def test_a_speaker_shows_the_titles_in_a_stream() -> None:
     assert player.shows_stream_titles is True
 
 
-def test_a_speaker_defaults_to_lossless_uncompressed() -> None:
-    """Test a speaker the user picked no playback quality for is streamed lossless, uncompressed."""
+def test_a_speaker_defaults_to_lossless_compressed() -> None:
+    """Test a speaker the user picked no playback quality for gets FLAC, a track as HLS."""
     player, _ = _make_player()
 
-    assert player.default_playback_quality is PlaybackQuality.LOSSLESS_UNCOMPRESSED
+    assert player.default_playback_quality is PlaybackQuality.LOSSLESS_COMPRESSED
 
 
 def test_a_speaker_needs_no_content_length() -> None:

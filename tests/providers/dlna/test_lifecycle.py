@@ -98,16 +98,16 @@ async def test_a_new_renderer_reads_its_settings_from_its_own_record(
 
 
 @pytest.mark.parametrize(
-    ("replace_pause_with_stop", "can_stop"), [(True, True), (True, False), (False, True)]
+    ("replace_pause_with_stop", "has_stop"), [(True, True), (True, False), (False, True)]
 )
 async def test_a_renderer_set_to_stop_for_a_pause_stops_on_a_pause(
-    scenario: Scenario, replace_pause_with_stop: bool, can_stop: bool
+    scenario: Scenario, replace_pause_with_stop: bool, has_stop: bool
 ) -> None:
     """
-    A renderer stops on a pause when its user replaced its pause with a stop and it can stop.
+    A renderer stops on a pause when its user replaced its pause with a stop and it has Stop.
 
     :param replace_pause_with_stop: The setting of the renderer.
-    :param can_stop: Whether the renderer offers a stop.
+    :param has_stop: Whether the renderer has a Stop action.
     """
     protocol = await _attach_renderer(scenario)
     await scenario.mass.config.save_protocol_config(
@@ -116,9 +116,30 @@ async def test_a_renderer_set_to_stop_for_a_pause_stops_on_a_pause(
     await scenario.settle()
     device = protocol.device
     assert isinstance(device, MagicMock)
-    device.can_stop = can_stop
+    device.has_stop = has_stop
 
-    assert protocol.stops_on_pause is (replace_pause_with_stop and can_stop)
+    assert protocol.stops_on_pause is (replace_pause_with_stop and has_stop)
+
+
+async def test_a_renderer_set_to_stop_for_a_pause_stops_despite_stale_transport_actions(
+    scenario: Scenario,
+) -> None:
+    """A renderer whose transport actions omit Stop is still sent Stop, not Pause, on a pause."""
+    protocol = await _attach_renderer(scenario)
+    await scenario.mass.config.save_protocol_config(UDN, {"replace_pause_with_stop": True})
+    await scenario.settle()
+    device = protocol.device
+    assert isinstance(device, MagicMock)
+    device.can_stop = False
+    device.has_stop = True
+    actions = {name: MagicMock(async_call=AsyncMock()) for name in ("Stop", "Pause")}
+    device._action = MagicMock(side_effect=lambda _service, name: actions.get(name))
+
+    await protocol.pause()
+
+    actions["Stop"].async_call.assert_awaited_once_with(InstanceID=0)
+    actions["Pause"].async_call.assert_not_awaited()
+    device.async_pause.assert_not_awaited()
 
 
 async def test_two_renderers_on_one_host_are_two_players(scenario: Scenario) -> None:

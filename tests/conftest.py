@@ -8,7 +8,7 @@ import tempfile
 import threading
 from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, PropertyMock
 
 import pytest
 from music_assistant_models import helpers as models_helpers
@@ -19,6 +19,7 @@ from music_assistant.controllers.config import ConfigController
 from music_assistant.controllers.discovery import DiscoveryController
 from music_assistant.controllers.metadata.images import ImageProxyMixin
 from music_assistant.controllers.music import MusicController
+from music_assistant.controllers.provider_proxy import ProviderProxyController
 from music_assistant.controllers.statistics import StatisticsController
 from music_assistant.controllers.tasks import TasksController
 from music_assistant.controllers.translations import TranslationController
@@ -177,6 +178,7 @@ async def _minimal_mass_context(
     mass_instance.loop_thread_id = threading.get_ident()
     mass_instance.config = ConfigController(mass_instance)
     await mass_instance.config.setup()
+    mass_instance.provider_proxy = ProviderProxyController(mass_instance)
     mass_instance.discovery = DiscoveryController(mass_instance)
     mass_instance.cache = CacheController(mass_instance)
     mass_instance.translations = TranslationController(mass_instance)
@@ -202,6 +204,10 @@ async def _music_mass_context(
         mass_instance.metadata = MagicMock()
         mass_instance.metadata.schedule_update_metadata = MagicMock()
         mass_instance.metadata.invalidate_image_cache = AsyncMock()
+        # MusicBrainz as the real controller finds it: on the providers this server loaded
+        type(mass_instance.metadata).musicbrainz = PropertyMock(
+            side_effect=lambda: mass_instance.get_provider("musicbrainz")
+        )
         # real custom image storage on top of the mocked metadata controller
         image_store = ImageProxyMixin()
         image_store.mass = mass_instance

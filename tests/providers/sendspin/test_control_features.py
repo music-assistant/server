@@ -109,7 +109,11 @@ def test_a_server_that_allows_legacy_clients_keeps_the_flow_stream(
     """Players take a queue item by item only on a server for spec-compliant clients."""
     player = _player(None, allows_legacy_clients=allows_legacy_clients)
 
-    assert player.requires_flow_mode is allows_legacy_clients
+    assert player.playback_methods == (
+        {PlaybackMethod.CONTINUOUS}
+        if allows_legacy_clients
+        else {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS}
+    )
     assert player.replaces_enqueued_media is not allows_legacy_clients
     takes_items = {PlayerFeature.ENQUEUE, PlayerFeature.GAPLESS_PLAYBACK}
     assert player.supported_features & takes_items == (

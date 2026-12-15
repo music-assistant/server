@@ -111,7 +111,7 @@ def _controller(
 
 @pytest.mark.parametrize("build", [_episode, _audiobook], ids=["episode", "audiobook"])
 async def test_loading_the_item_fills_in_the_chapters_of_the_full_item(build: Any) -> None:
-    """An audiobook played from a listing used to stay without chapters, unlike an episode."""
+    """An audiobook played from a listing gets the chapters of its full item, as an episode does."""
     chapters = [MediaItemChapter(position=1, name="Intro", start=0)]
     queue_item = _queue_item(build())
     ctrl, signal_update = _controller(build(chapters), queue_item)

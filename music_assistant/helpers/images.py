@@ -26,6 +26,7 @@ from music_assistant_models.errors import (
     MediaNotFoundError,
     ProviderUnavailableError,
 )
+from music_assistant_models.unique_list import UniqueList
 from PIL import Image, UnidentifiedImageError
 
 from music_assistant.constants import APPLICATION_NAME, CONF_PROVIDERS
@@ -35,6 +36,9 @@ from music_assistant.helpers.tags import get_embedded_image
 from music_assistant.helpers.util import join_task
 
 if TYPE_CHECKING:
+    from collections.abc import Collection, Iterable
+
+    from music_assistant_models.media_items import MediaItemImage
     from PIL.Image import Image as ImageClass
 
     from music_assistant.mass import MusicAssistant
@@ -171,6 +175,33 @@ def create_thumb_hash(provider: str, path_or_url: str) -> str:
     """Create a safe filesystem hash from provider and image path."""
     raw = f"{provider}/{path_or_url}"
     return hashlib.sha256(raw.encode(), usedforsecurity=False).hexdigest()
+
+
+def replace_provider_images(
+    images: Iterable[MediaItemImage],
+    provider_ids: Collection[str],
+    new_images: Iterable[MediaItemImage],
+) -> UniqueList[MediaItemImage] | None:
+    """
+    Return the images with a provider's images swapped for the ones it supplies now.
+
+    Only the image types in the new images are swapped, so an empty list of new images keeps
+    everything. The new images take the place of the provider's first swapped image. Images
+    of other providers and of other types stay. Returns None when nothing changes.
+
+    :param images: The stored images.
+    :param provider_ids: The ids the provider's images are tagged with.
+    :param new_images: The images the provider supplies now.
+    """
+    stored = list(images)
+    new_own = [img for img in new_images if img.provider in provider_ids]
+    new_types = {img.type for img in new_own}
+    old_own = [img for img in stored if img.provider in provider_ids and img.type in new_types]
+    if old_own == new_own:
+        return None
+    position = stored.index(old_own[0]) if old_own else len(stored)
+    kept = [img for img in stored if img not in old_own]
+    return UniqueList([*kept[:position], *new_own, *kept[position:]])
 
 
 def _thumb_cache_filename(

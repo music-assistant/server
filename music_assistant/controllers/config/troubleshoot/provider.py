@@ -23,10 +23,19 @@ from music_assistant_models.enums import (
 )
 from music_assistant_models.errors import InvalidDataError
 
+from music_assistant.constants import MASS_LOGGER_NAME
+from music_assistant.controllers.config.troubleshoot.ai import (
+    AI_CHANGES_HINT,
+    AI_CHANGES_STEP_ID,
+    AITarget,
+    get_ai_engine,
+    run_ai_troubleshooter,
+)
 from music_assistant.controllers.config.troubleshoot.helpers import (
     CONF_PROBLEM,
     DECLARED_PROBLEM_STEP_ID,
     NOT_LISTED,
+    PROBLEM_DESCRIBE,
     PROBLEM_NOT_LISTED,
     PROVIDER_ERROR_STATUSES,
     PROVIDER_SAVED_STEP_ID,
@@ -49,6 +58,7 @@ if TYPE_CHECKING:
     from music_assistant_models.provider import ProviderManifest
 
     from music_assistant.mass import MusicAssistant
+    from music_assistant.models.plugin import AIEngine
     from music_assistant.models.provider import Provider
     from music_assistant.models.setup_flow import SetupSession
 
@@ -109,6 +119,8 @@ async def run_provider_troubleshooter(session: SetupSession, instance_id: str) -
         problems.append(PROBLEM_LIBRARY_MISSING)
     declared = await provider.get_troubleshoot_problems() if provider is not None else []
     problems.extend(problem.id for problem in declared if problem.id not in problems)
+    if (engine := await get_ai_engine(mass)) is not None:
+        problems.append(PROBLEM_DESCRIBE)
     problems.append(PROBLEM_NOT_LISTED)
     # the provider labels the problems it declares; its strings fall back to the common ones
     owner = f"provider.{conf.domain}"
@@ -133,6 +145,8 @@ async def run_provider_troubleshooter(session: SetupSession, instance_id: str) -
             hint=create_declared_hint(declared_problem, owner),
             finish_step_id=PROVIDER_SAVED_STEP_ID,
         )
+    elif problem == PROBLEM_DESCRIBE and engine is not None:
+        await _troubleshoot_described(session, conf, manifest, provider, engine)
     else:
         reported_problem = "" if problem == PROBLEM_NOT_LISTED else problem
         settings = (
@@ -236,6 +250,56 @@ async def _troubleshoot_library(
     await _finish_with_provider_report(session, conf, manifest, PROBLEM_LIBRARY_MISSING, details)
 
 
+async def _troubleshoot_described(
+    session: SetupSession,
+    conf: ProviderConfig,
+    manifest: ProviderManifest,
+    provider: Provider | None,
+    engine: AIEngine,
+) -> None:
+    """
+    Ask the AI engine about a problem of a provider in the user's own words.
+
+    :param session: The session of the flow.
+    :param conf: The config of the provider.
+    :param manifest: The manifest of the provider.
+    :param provider: The provider, None when it is not loaded.
+    :param engine: The AI engine to ask.
+    """
+    # its errors are logged under its domain until it is loaded, and under its name after
+    logger_names = (
+        f"{MASS_LOGGER_NAME}.{conf.domain}",
+        *((provider.logger.name,) if provider is not None else ()),
+    )
+    target = AITarget(
+        details=[
+            f"It is about a provider of the type {manifest.type.value}.",
+            *_get_provider_details(conf, manifest),
+        ],
+        settings=conf.values,
+        logger_names=logger_names,
+    )
+    if (outcome := await run_ai_troubleshooter(session, engine, target)) is None:
+        return
+    if outcome.changes:
+        await offer_changes(
+            session,
+            outcome.changes,
+            step_id=AI_CHANGES_STEP_ID,
+            hint=AI_CHANGES_HINT,
+            finish_step_id=PROVIDER_SAVED_STEP_ID,
+        )
+        return
+    await _finish_with_provider_report(
+        session,
+        conf,
+        manifest,
+        "",
+        description=outcome.description,
+        ai_analysis=outcome.analysis,
+    )
+
+
 async def _offer_sync_retry(session: SetupSession, task: BackgroundTask) -> bool:
     """
     Show what went wrong in the last sync and offer to run it again.
@@ -279,24 +343,21 @@ async def _finish_with_provider_report(
     manifest: ProviderManifest,
     problem: str,
     extra_details: list[str] | None = None,
+    description: str = "",
+    ai_analysis: str = "",
 ) -> None:
     """
     Finish the flow on the report step, with the details of a provider.
-
-    Names the provider by its manifest, never by the name of its instance, which can be
-    personal.
 
     :param session: The session of the flow.
     :param conf: The config of the provider.
     :param manifest: The manifest of the provider.
     :param problem: The problem the user picked, empty when it is not listed.
     :param extra_details: More lines of details, in English.
+    :param description: The problem in the user's own words, empty without one.
+    :param ai_analysis: The analysis of an AI engine, empty without one.
     """
-    lines = [f"Provider: {manifest.name}", f"Status: {conf.status}"]
-    if (error := conf.last_error) is not None:
-        lines.append(f"Error code: {error.error_code}")
-        lines.append(f"Error: {sanitize_text(error.message)}")
-    lines.extend(extra_details or [])
+    lines = [*_get_provider_details(conf, manifest), *(extra_details or [])]
     await finish_with_report(
         session,
         problem=problem,
@@ -304,7 +365,26 @@ async def _finish_with_provider_report(
         details="\n".join(lines),
         domain=conf.domain,
         instance_id=conf.instance_id,
+        description=description,
+        ai_analysis=ai_analysis,
     )
+
+
+def _get_provider_details(conf: ProviderConfig, manifest: ProviderManifest) -> list[str]:
+    """
+    Return the details of a provider, in plain English: its name, status and error.
+
+    Names the provider by its manifest, never by the name of its instance, which can be
+    personal.
+
+    :param conf: The config of the provider.
+    :param manifest: The manifest of the provider.
+    """
+    lines = [f"Provider: {manifest.name}", f"Status: {conf.status}"]
+    if (error := conf.last_error) is not None:
+        lines.append(f"Error code: {error.error_code}")
+        lines.append(f"Error: {sanitize_text(error.message)}")
+    return lines
 
 
 async def _finish_on(session: SetupSession, step_id: str, instance_id: str) -> None:

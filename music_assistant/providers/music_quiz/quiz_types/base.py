@@ -480,10 +480,9 @@ class QuizType(ABC):
             The year is reported even when the track already carries that year or an earlier one,
             and is None when MusicBrainz knows no year or only an implausible one.
         """
-        musicbrainz = self.mass.get_provider("musicbrainz")
-        if musicbrainz is None:
+        provider = self.mass.metadata.musicbrainz
+        if provider is None:
             return track, None
-        provider = cast("MusicbrainzProvider", musicbrainz)
         isrc_year: int | None = None
         name_year: int | None = None
         # callers wait for this and MusicBrainz throttles to 10 requests per 10 seconds, so a

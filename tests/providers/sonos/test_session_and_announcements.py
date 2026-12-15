@@ -178,7 +178,7 @@ async def test_a_session_evicted_while_our_queue_loads_releases_it() -> None:
     assert player.cloud_queue_id is None
     assert player._evicted_cloud_queue is not None
     assert player._evicted_cloud_queue[0] == "new_queue"
-    close_stale = cast("MagicMock", player.mass).streams.close_superseded_item_streams
+    close_stale = cast("MagicMock", player.mass).streams.close_superseded_streams
     close_stale.assert_not_called()
 
 
@@ -421,7 +421,7 @@ def _select_live_source(
         playback_session_id=playback_session_id,
     )
     mass = cast("MagicMock", player.mass)
-    mass.players.get_audio_source_session.side_effect = lambda player_id: (
+    mass.players.audio_sources.get.side_effect = lambda player_id: (
         selection if player_id == selected_on else None
     )
     mass.players.deselect_source = MagicMock()
@@ -602,6 +602,7 @@ def _announcement() -> PlayerMedia:
     return PlayerMedia(uri="http://192.168.1.10:8097/announcement.mp3")
 
 
+@pytest.mark.usefixtures("virtual_clock")
 @pytest.mark.asyncio
 async def test_an_announcement_returns_when_the_speaker_reports_the_clip_done() -> None:
     """The wait ends on the speaker's DONE, not after a fixed sleep."""
@@ -621,6 +622,7 @@ async def test_an_announcement_returns_when_the_speaker_reports_the_clip_done() 
     assert client.subscribe.call_args.args[1:] == (SonosEventType.AUDIO_CLIP_STATUS, PLAYER)
 
 
+@pytest.mark.usefixtures("virtual_clock")
 @pytest.mark.asyncio
 async def test_an_announcement_without_clip_status_waits_its_duration_at_most() -> None:
     """A speaker that reports nothing still releases the announcement after its duration."""
@@ -632,6 +634,7 @@ async def test_an_announcement_without_clip_status_waits_its_duration_at_most() 
         await asyncio.wait_for(player.play_announcement(_announcement()), 1)
 
 
+@pytest.mark.usefixtures("virtual_clock")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["DONE", "DISMISSED", "INTERRUPTED", "ERROR"])
 async def test_a_clip_already_done_when_played_ends_the_wait_at_once(status: str) -> None:
@@ -643,6 +646,7 @@ async def test_a_clip_already_done_when_played_ends_the_wait_at_once(status: str
     await asyncio.wait_for(player.play_announcement(_announcement()), 1)
 
 
+@pytest.mark.usefixtures("virtual_clock")
 @pytest.mark.asyncio
 async def test_a_clip_done_before_its_duration_is_known_ends_the_wait() -> None:
     """A clip reported done while its duration is still being looked up does not wait for that."""
@@ -669,6 +673,7 @@ async def test_a_clip_done_before_its_duration_is_known_ends_the_wait() -> None:
     assert lookup_cancelled.is_set()
 
 
+@pytest.mark.usefixtures("virtual_clock")
 @pytest.mark.asyncio
 async def test_a_done_status_already_replaced_by_the_next_one_still_ends_the_wait() -> None:
     """The DONE the listener is sent ends the wait though the speaker has moved on since."""
@@ -683,6 +688,7 @@ async def test_a_done_status_already_replaced_by_the_next_one_still_ends_the_wai
     await asyncio.wait_for(announcement, 1)
 
 
+@pytest.mark.usefixtures("virtual_clock")
 @pytest.mark.asyncio
 async def test_a_done_status_sent_before_the_clip_was_accepted_ends_the_wait() -> None:
     """A DONE that reaches the listener before the clip's id is known is kept for it."""
@@ -699,6 +705,7 @@ async def test_a_done_status_sent_before_the_clip_was_accepted_ends_the_wait() -
     await asyncio.wait_for(player.play_announcement(_announcement()), 1)
 
 
+@pytest.mark.usefixtures("virtual_clock")
 @pytest.mark.asyncio
 async def test_a_lookup_failing_after_the_clip_ended_is_only_logged(
     caplog: pytest.LogCaptureFixture,

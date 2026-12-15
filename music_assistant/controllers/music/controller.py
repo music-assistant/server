@@ -160,6 +160,7 @@ from music_assistant.helpers.compare import (
     ALBUM_RETAIL_SUFFIX_KEYS,
     album_retail_suffix_sql_match,
     compare_album_name,
+    compare_artist_credit,
     compare_strings,
     compare_track,
     compare_version,
@@ -197,6 +198,7 @@ from music_assistant.models.music_provider import (
     LIBRARY_FEATURE_BY_MEDIA_TYPE,
     MusicProvider,
     NothingToSync,
+    provider_fetch_log_level,
 )
 
 if TYPE_CHECKING:
@@ -316,6 +318,19 @@ class _BrowseItem:
             folder_cls = RecommendationFolder if "items" in raw else BrowseFolder
             return folder_cls.from_dict(raw)
         return media_from_dict(raw)
+
+
+# a play is logged under the id it was started from, so a playlog row (alias p) is resolved to the
+# library item its provider id maps to; one item can otherwise show up twice
+_PLAYLOG_ENTRY_COLUMNS = (
+    "COALESCE(CAST(l.item_id AS TEXT), p.item_id) AS entry_item_id, "
+    "CASE WHEN l.item_id IS NULL THEN p.provider ELSE 'library' END AS entry_provider"
+)
+_PLAYLOG_ENTRY_JOIN = (
+    f"LEFT JOIN {DB_TABLE_PROVIDER_MAPPINGS} l ON p.provider != 'library' "
+    "AND l.media_type = p.media_type AND l.provider_instance = p.provider "
+    "AND l.provider_item_id = p.item_id"
+)
 
 
 # Selects pairs of library track rows that are likely the same recording held twice,
@@ -461,6 +476,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 type=ConfigEntryType.ACTION,
                 category="generic",
                 advanced=True,
+                destructive=True,
             ),
             # the three entries below hold state kept across restarts; they are declared so a
             # config save carries them over
@@ -637,11 +653,19 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         tasks: list[BackgroundTask] = []
         if media_types is None:
             media_types = MediaType.ALL
+        visible = self.providers
+        # an admin manages every music source, also one that is not shared with them
+        syncable = [
+            provider
+            for provider in self.mass.providers
+            if isinstance(provider, MusicProvider)
+            and (provider in visible or self.mass.config.can_manage_provider(provider.instance_id))
+        ]
         if providers is None:
-            providers = [x.instance_id for x in self.providers]
+            providers = [x.instance_id for x in syncable]
 
         for media_type in media_types:
-            for provider in self.providers:
+            for provider in syncable:
                 if provider.instance_id not in providers:
                     continue
                 if not self.library_supported(provider, media_type):
@@ -1034,7 +1058,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 setattr(result, result_fields[media_type], items)
         return result
 
-    @api_command("music/browse", required_scope=Scope.LIBRARY_READ)
+    @api_command("music/browse", required_scope=Scope.LIBRARY_READ, allow_impersonation=True)
     async def browse(
         self,
         path: str | None = None,
@@ -1309,16 +1333,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             )
         else:
             provider_clause = f"p.provider IN {available_providers_str}"
-        # a play is logged under the id it was started from, so resolve provider rows to the
-        # library item they map to; one item can otherwise show up twice
-        entry_item_id = "COALESCE(CAST(l.item_id AS TEXT), p.item_id)"
-        entry_provider = "CASE WHEN l.item_id IS NULL THEN p.provider ELSE 'library' END"
         query = (
-            f"SELECT p.*, {entry_item_id} AS entry_item_id, {entry_provider} AS entry_provider "
-            f"FROM {DB_TABLE_MEDIA_PROGRESS} p "
-            f"LEFT JOIN {DB_TABLE_PROVIDER_MAPPINGS} l ON p.provider != 'library' "
-            "AND l.media_type = p.media_type AND l.provider_instance = p.provider "
-            "AND l.provider_item_id = p.item_id "
+            f"SELECT p.*, {_PLAYLOG_ENTRY_COLUMNS} "
+            f"FROM {DB_TABLE_MEDIA_PROGRESS} p {_PLAYLOG_ENTRY_JOIN} "
             f"WHERE {media_type_clause} AND {provider_clause} "
         )
         if fully_played_only:
@@ -1339,7 +1356,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         result: list[ItemMapping] = []
         available_providers = ("library", *get_global_cache_value("available_providers", []))
         # an entry keeps the id its newest play was logged under, so it matches a playlog row
-        for db_row in await self._get_newest_playlog_entries(query, params, limit):
+        db_rows = await self._get_newest_playlog_entries(query, params, limit)
+        images = await self._get_current_playlog_images(db_rows)
+        for db_row, image in zip(db_rows, images, strict=True):
             provider = db_row["provider"]
             result.append(
                 ItemMapping.from_dict(
@@ -1348,7 +1367,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                         "provider": provider,
                         "media_type": db_row["media_type"],
                         "name": db_row["name"],
-                        "image": json_loads(db_row["image"]) if db_row["image"] else None,
+                        "image": image,
                         "available": provider in available_providers,
                     }
                 )
@@ -1369,21 +1388,23 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         :param userid: Restrict to this user (defaults to the current session user, else all users).
         """
         query = (
-            f"SELECT item_id, provider, name, image, artists FROM {DB_TABLE_MEDIA_PROGRESS} "
-            "WHERE media_type = 'track' AND fully_played = 1 "
-            "AND timestamp >= :played_after_timestamp "
+            f"SELECT p.item_id, p.provider, p.name, p.image, p.artists, p.media_type, "
+            f"{_PLAYLOG_ENTRY_COLUMNS} FROM {DB_TABLE_MEDIA_PROGRESS} p {_PLAYLOG_ENTRY_JOIN} "
+            "WHERE p.media_type = 'track' AND p.fully_played = 1 "
+            "AND p.timestamp >= :played_after_timestamp "
         )
         params: dict[str, Any] = {"played_after_timestamp": played_after_timestamp}
         if userid:
-            query += "AND userid = :userid "
+            query += "AND p.userid = :userid "
             params["userid"] = userid
         elif user := get_current_user():
-            query += "AND userid = :userid "
+            query += "AND p.userid = :userid "
             params["userid"] = user.user_id
-        query += "ORDER BY timestamp DESC"
+        query += "ORDER BY p.timestamp DESC"
         db_rows = await self.mass.music.database.get_rows_from_query(
             query, params=params, limit=limit
         )
+        images = await self._get_current_playlog_images(db_rows)
         available_providers = ("library", *get_global_cache_value("available_providers", []))
         return [
             RecentPlayedTrack(
@@ -1393,7 +1414,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                         "provider": db_row["provider"],
                         "media_type": "track",
                         "name": db_row["name"],
-                        "image": json_loads(db_row["image"]) if db_row["image"] else None,
+                        "image": image,
                         "available": db_row["provider"] in available_providers,
                     }
                 ),
@@ -1401,7 +1422,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 if db_row["artists"]
                 else [],
             )
-            for db_row in db_rows
+            for db_row, image in zip(db_rows, images, strict=True)
         ]
 
     @api_command("music/recently_added_tracks", required_scope=Scope.LIBRARY_READ)
@@ -1444,8 +1465,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         # We then need to check the provider mappings table.
         one_week_ago = int(utc_timestamp()) - (7 * 86400)
         query = (
-            "SELECT p.item_id, p.media_type, p.name, p.image, p.provider "
-            f"FROM {DB_TABLE_MEDIA_PROGRESS} p "
+            "SELECT p.item_id, p.media_type, p.name, p.image, p.provider, "
+            f"{_PLAYLOG_ENTRY_COLUMNS} "
+            f"FROM {DB_TABLE_MEDIA_PROGRESS} p {_PLAYLOG_ENTRY_JOIN} "
             "WHERE p.media_type IN ('audiobook', 'podcast_episode') "
             "AND p.fully_played = 0 "
             "AND p.seconds_played > 0 "
@@ -1496,7 +1518,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             query, params=params or None, limit=limit
         )
         result: list[ItemMapping] = []
-        for db_row in db_rows:
+        images = await self._get_current_playlog_images(db_rows)
+        for db_row, image in zip(db_rows, images, strict=True):
             provider = db_row["provider"]
             result.append(
                 ItemMapping.from_dict(
@@ -1505,7 +1528,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                         "provider": provider,
                         "media_type": db_row["media_type"],
                         "name": db_row["name"],
-                        "image": json_loads(db_row["image"]) if db_row["image"] else None,
+                        "image": image,
                         "available": provider in available_providers,
                     }
                 )
@@ -1625,15 +1648,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             for entry in player.source_list
             if entry.is_input and not entry.passive and entry.id not in listed
         ]
-        # an input of another player carries its own name, as the provider delivers it
-        own = player.own_protocol
-        names = {x.id: x.name for x in own.source_list} if own else {}
         entries += [
-            replace(
-                entry,
-                name=names.get(entry.id, entry.name),
-                owner_player_id=entry.owner_player_id or player.player_id,
-            )
+            replace(entry, owner_player_id=entry.owner_player_id or player.player_id)
             for entry in self._without_inaccessible_audio_sources(inputs)
         ]
         return entries
@@ -1984,7 +2000,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         # optionally import all album tracks into the library, mirroring the behavior
         # of the library sync (which only triggers on a (scheduled) full sync run)
         if full_item.media_type == MediaType.ALBUM:
-            self._import_album_tracks_if_enabled(cast("Album", library_item))
+            await self._import_album_tracks_if_enabled(cast("Album", library_item))
         # perform full metadata scan
         await self.mass.metadata.update_metadata(library_item, overwrite_existing)
         if isinstance(library_item, Artist):
@@ -2047,8 +2063,6 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     source.instance_id,
                     force_refresh=True,
                 )
-                provider = media_item.provider
-                item_id = media_item.item_id
                 break
         else:
             # try to find a substitute using search
@@ -2078,12 +2092,14 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             else:
                 # raise if we didn't find a substitute
                 raise MediaNotFoundError(f"Could not find a substitute for {media_item.name}")
-        # fetch full (provider) item
-        media_item = await ctrl.get_provider_item(item_id, provider, force_refresh=True)
+            # fetch full (provider) item
+            media_item = await ctrl.get_provider_item(item_id, provider, force_refresh=True)
         # update library item if needed (including refresh of the metadata etc.)
         if library_id is None:
             # the item's listings (album tracks, ...) are assembled anew from here on
             await invalidate_listings(self.mass, media_item)
+            if isinstance(media_item, Podcast):
+                await self._refresh_podcast_episodes(media_item)
             return media_item
         # restore in_library state from before the refresh
         for prov_mapping in media_item.provider_mappings:
@@ -2118,6 +2134,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         # the item's listings (album tracks, ...) are assembled anew from here on, after
         # every change the refresh made
         await invalidate_listings(self.mass, library_item)
+        if isinstance(library_item, Podcast):
+            await self._refresh_podcast_episodes(library_item)
         return library_item
 
     @api_command("music/mark_played", required_scope=Scope.LIBRARY_WRITE)
@@ -2411,13 +2429,20 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 if not compare_version(version, search_track.version):
                     continue
                 # check optional artist(s)
-                if artist_name and isinstance(search_track, Track):
-                    for artist in search_track.artists:
-                        if compare_strings(artist_name, artist.name, False):
-                            break
-                    else:
-                        # no artist match found: abort
-                        continue
+                if (
+                    artist_name
+                    and isinstance(search_track, Track)
+                    and not (
+                        any(
+                            compare_strings(artist_name, artist.name, False)
+                            for artist in search_track.artists
+                        )
+                        # a station credits several artists as one name
+                        or compare_artist_credit(artist_name, search_track.artists)
+                    )
+                ):
+                    # no artist match found: abort
+                    continue
                 # check optional album
                 if album_name and isinstance(search_track, Track):
                     track_album = search_track.album
@@ -2510,15 +2535,27 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         else:
             preferred_provider_instances = provider_instances
 
+        library_copies = {
+            (x.provider_domain, x.item_id)
+            for x in media_item.provider_mappings
+            if media_item.media_type == MediaType.AUDIOBOOK
+            and x.provider_instance in preferred_provider_instances
+            and x.in_library
+            and x.available
+            and exact_provider(self.mass, x.provider_instance) is not None
+        }
         preferred_providers = sorted(
             (
                 x
                 for x in media_item.provider_mappings
                 if x.provider_instance in preferred_provider_instances
             ),
-            # the copy the item plays from first, then the others in a fixed order
+            # Keep the pinned source first. Prefer a library account over a discovered
+            # copy of the same edition, without changing the order of unrelated editions.
             key=lambda x: (
                 (x.provider_instance, x.item_id) != pinned,
+                not (x.in_library and x.available)
+                and (x.provider_domain, x.item_id) in library_copies,
                 x.provider_instance,
                 x.item_id,
             ),
@@ -3314,19 +3351,14 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         """
         Return a live audio source as a client gets it.
 
-        It is named for outside any player, and names the player it belongs to by its id.
+        It carries its own name, and names the player it belongs to by its player id.
 
         :param source: The source as its provider delivers it.
         """
         if source.owner_player_id is None:
             return source
         owner = self.mass.players.get_audio_source_owner(source)
-        return replace(
-            source,
-            name=self.mass.players.get_audio_source_name(source),
-            sort_name=None,
-            owner_player_id=owner.player_id if owner else None,
-        )
+        return replace(source, owner_player_id=owner.player_id if owner else None)
 
     def _live_source_entry(self, source: AudioSource, uri: str) -> PlayerSource:
         """
@@ -3446,6 +3478,41 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 if len(entries) == limit:
                     break
         return entries
+
+    async def _get_current_playlog_images(
+        self, db_rows: Sequence[Mapping[str, Any]]
+    ) -> list[dict[str, Any] | None]:
+        """
+        Return the image each playlog row should show, in row order.
+
+        A playlog row keeps the image its item had when it was played, which goes stale when
+        a provider later changes the artwork. A row that resolves to a library item (see
+        _PLAYLOG_ENTRY_COLUMNS) shows that item's current image; the stored image is the
+        fallback, and the image of every other row.
+
+        :param db_rows: Playlog rows that also select _PLAYLOG_ENTRY_COLUMNS.
+        """
+        library_ids: dict[str, set[str]] = {}
+        for db_row in db_rows:
+            # a podcast episode is no library item: the podcasts controller holds podcasts only
+            if db_row["entry_provider"] == "library" and db_row["media_type"] != "podcast_episode":
+                library_ids.setdefault(db_row["media_type"], set()).add(db_row["entry_item_id"])
+        current: dict[tuple[str, str], dict[str, Any]] = {}
+        for media_type, item_ids in library_ids.items():
+            controller = self.get_controller(MediaType(media_type))
+            for item in await controller.get_library_items_by_query(
+                extra_query_parts=[f"{controller.db_table}.item_id IN :playlog_item_ids"],
+                extra_query_params={"playlog_item_ids": list(item_ids)},
+                limit=len(item_ids),
+                summary=True,
+            ):
+                if item.image:
+                    current[(media_type, item.item_id)] = item.image.to_dict()
+        return [
+            current.get((db_row["media_type"], db_row["entry_item_id"]))
+            or (json_loads(db_row["image"]) if db_row["image"] else None)
+            for db_row in db_rows
+        ]
 
     async def _search_shareable_url(
         self,
@@ -3706,8 +3773,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     covered.add((item.media_type, prov_mapping.provider_instance))
         return covered
 
-    def _import_album_tracks_if_enabled(self, album: Album) -> None:
-        """Import all album tracks into the library for providers that have this enabled."""
+    async def _import_album_tracks_if_enabled(self, album: Album) -> None:
+        """Import all album tracks for providers that have this enabled and wait until done."""
+        tasks: list[asyncio.Task[None]] = []
         for prov_mapping in album.provider_mappings:
             # only consider mappings the album was actually added on; additional
             # mappings auto-created for other instances of the same provider
@@ -3719,7 +3787,25 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 continue
             if not provider.library_sync_album_tracks_enabled():
                 continue
-            self.mass.create_task(provider.import_album_tracks(prov_mapping.item_id, album))
+            tasks.append(
+                self.mass.create_task(provider.import_album_tracks(prov_mapping.item_id, album))
+            )
+        if tasks:
+            await asyncio.wait(tasks)
+
+    async def _refresh_podcast_episodes(self, podcast: Podcast) -> None:
+        """Fetch the episodes of a podcast anew from its provider, past every cache."""
+        try:
+            await self.podcasts.episodes(
+                podcast.item_id, podcast.provider, limit=0, force_refresh=True
+            )
+        except REFRESH_FETCH_ERRORS as err:
+            self.logger.log(
+                provider_fetch_log_level(err),
+                "Unable to refresh the episodes of podcast %s: %s",
+                podcast.name,
+                err,
+            )
 
     async def _shortcut_library_uri(
         self, media_type: MediaType, item_id: str, provider_instance: str
@@ -4653,10 +4739,13 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         # fast return for a provider uri on a music source this user may not use
         # MediaType.UNKNOWN is a plain url or local file resolved by the builtin provider,
         # not catalog content of a music service, so it must bypass the filter entirely
+        # only music sources carry an access record, so the items of any other provider (the
+        # live sources of a plugin or player provider) bypass it as well
         if (
             provider_instance_id_or_domain != "library"
             and media_type != MediaType.UNKNOWN
             and allowed is not None
+            and not self._is_non_music_provider(provider_instance_id_or_domain)
         ):
             allowed_instance = self._resolve_allowed_provider_instance(
                 provider_instance_id_or_domain, allowed
@@ -4700,6 +4789,14 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             if prov.available:
                 return prov.instance_id
         return allowed_instances[0].instance_id if allowed_instances else None
+
+    def _is_non_music_provider(self, provider_instance_id_or_domain: str) -> bool:
+        """Return whether the instance id or domain names a provider that is no music source."""
+        return any(
+            prov.type != ProviderType.MUSIC
+            and provider_instance_id_or_domain in (prov.instance_id, prov.domain)
+            for prov in self.mass.providers
+        )
 
     def _item_reachable_via(
         self,

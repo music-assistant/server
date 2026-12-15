@@ -11,6 +11,13 @@ from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import CONF_ENTRY_SYNC_ADJUST
 from music_assistant.controllers.streams.constants import SEEK_WAIT_THRESHOLD
+from music_assistant.helpers.announcements import (
+    ANNOUNCEMENT_DUCK_DB,
+    ANNOUNCEMENT_DUCK_LEAD_S,
+    ANNOUNCEMENT_DUCK_TAIL_S,
+    ANNOUNCEMENT_VOLUME_BUMP_DELAY_MS,
+    ANNOUNCEMENT_VOLUME_RESTORE_PAD_MS,
+)
 
 DOMAIN = "airplay"
 
@@ -23,14 +30,18 @@ class StreamingProtocol(IntEnum):
 
 
 class AirPlayRemoteCommand(StrEnum):
-    """Transport commands received from an AirPlay receiver."""
+    """Commands received from an AirPlay receiver."""
 
     PLAY = "play"
     PAUSE = "pause"
     PLAY_PAUSE = "play_pause"
+    STOP = "stop"
     NEXT = "next"
     PREVIOUS = "previous"
+    SEEK = "seek"
     SKIP = "skip"
+    SHUFFLE = "shuffle"
+    REPEAT = "repeat"
 
 
 class ClockReadiness(StrEnum):
@@ -95,6 +106,9 @@ CONF_NATIVE_MRP_CREDENTIALS: Final[str] = "native_mrp_credentials"
 # Bundle id of the Music Assistant tvOS dashboard app, launched over Companion on
 # eligible Apple TVs (see tvos/docs/launch-contract.md).
 TVOS_APP_BUNDLE_ID: Final[str] = "io.music-assistant.tvos"
+# Bundle id of the Music Assistant iOS app, which an iPhone opens when its Control
+# Center card for a receiver that plays our stream is tapped.
+IOS_APP_BUNDLE_ID: Final[str] = "io.music-assistant.mobile-client"
 
 AIRPLAY_DISCOVERY_TYPE: Final[str] = "_airplay._tcp.local."
 COMPANION_DISCOVERY_TYPE: Final[str] = "_companion-link._tcp.local."
@@ -106,17 +120,23 @@ DACP_DISCOVERY_TYPE: Final[str] = "_dacp._tcp.local."
 AIRPLAY_DEFAULT_PORT: Final[int] = 7000
 RAOP_DEFAULT_PORT: Final[int] = 5000
 
-# Floor for a late joiner's anchor, and the one it rests on whenever the binary
-# reports no readiness projection ([STATUS] clock_ready). A joiner cannot
-# honour an instant in the past, and that second case has no device evidence at
-# all, so this carries it the whole way: the command's trip to the binary, the
-# binary's own 250 ms floor, and the receiver seating the anchor. The value is
-# field-proven, not derived from those.
+# Floor for the anchor of a late joiner whose binary reports no readiness
+# projection ([STATUS] clock_ready), and the one that anchor rests on. A joiner
+# cannot honour an instant in the past, and without a projection there is no
+# device evidence at all, so this carries the anchor the whole way: the
+# command's trip to the binary, the binary's own 250 ms floor, and the receiver
+# seating the anchor. The value is field-proven, not derived from those.
 # It is NOT headroom for the binary's post-commit clock verification, which
 # arms only when the receiver has still not probed by the time it reads the
 # START, and only for an anchor that clears the receiver queue depth plus
 # 500 ms - past ~2 s of effective depth, an anchor this close leaves no room.
 AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS: Final[int] = 2500
+# Floor for the anchor of a late joiner whose binary reported a readiness
+# projection; the projection plus AIRPLAY_CLOCK_READY_LEAD_MS governs the anchor
+# otherwise. It covers the join's two waits for the session lock before the joiner
+# is primed (one feed round each, up to ~0.4 s, see AIRPLAY_FEED_SLICE_MS) and the
+# ~0.55 s of audio a receiver needs ahead of its anchor to start on it.
+AIRPLAY_LATE_JOIN_PROJECTED_HEADROOM_MS: Final[int] = 1300
 # How long a group start, a join or the Sendspin bridge waits for the binary's
 # first receiver-clock projection ([STATUS] clock_ready with state=probing|
 # ready). The binary emits its first line right after [STATUS] connected and
@@ -311,36 +331,54 @@ AIRPLAY_SILENT_MEMBER_JOIN_POLL_INTERVAL: Final[float] = 0.25
 # Longest the session waits on the Apple TV of a set (a flush, a START, or an audio write once
 # it was started) before it plays on without it.
 AIRPLAY_SILENT_MEMBER_TIMEOUT: Final[float] = 5.0
+# Longest piece of a source chunk the feed writes to the members in one round. A round holds
+# the session lock until every member took its piece, which goes at playback speed, so a late
+# joiner (or any other user of that lock) waits for about this long.
+AIRPLAY_FEED_SLICE_MS: Final[int] = 200
+# How long a member that plays may keep the others of its group waiting for its audio write,
+# counted from the first of them taking theirs, before it is taken out to re-join. It stays
+# under the 4 s the binary's input ring holds at the hi-res rate, so the others never run dry,
+# and well over the one feed slice an ordinary write waits for.
+AIRPLAY_MEMBER_WRITE_GRACE: Final[float] = 3.0
+# Steps in which that wait is counted: a stalled event loop holds up every write alike, so a
+# step that ran late does not count.
+AIRPLAY_MEMBER_WRITE_GRACE_STEP: Final[float] = 0.25
+
+# How far ahead of the audible position the binary sends audio to the receiver,
+# which is audio that can no longer be changed (AirPlayStream.delivery_lead_ms).
+# A native realtime stream reports it as its warm lead. The RAOP routes send
+# their playback lead ahead, the standard AirPlay buffer when they reported
+# none, plus what libraop adds to it. A buffered stream fills the buffer its
+# receiver reported up to a margin, and without a reported one that standard
+# buffer up to the margin, or the receiver queue depth it was started with when
+# that is deeper.
+AIRPLAY_STANDARD_BUFFER_MS: Final[int] = 2000
+AIRPLAY_RAOP_SEND_AHEAD_MS: Final[int] = 250
+AIRPLAY_BUFFERED_PACING_MARGIN_MS: Final[int] = 250
+# How long the binary gets to answer a command that takes back written audio.
+# One that does not know the command ignores it, so the wait is what detects that.
+AIRPLAY_REPLACE_ANSWER_TIMEOUT: Final[float] = 2.0
 
 # Shared audible instant for a native announcement over a live stream: now +
 # the largest member span + this margin. A member can only mix the clip into
-# audio it has not delivered yet, and its span (warm_lead_ms on the splice
-# timeline, the reported lead_ms otherwise) is how far its delivery head runs
-# ahead of the audible position - so the earliest instant EVERY member can
-# honor lies one max-span out. The margin covers fanning the command out over
-# the pipes and the per-member arm processing, so one shared instant stays
-# feasible for all members.
+# audio it has not delivered yet, and its span (the delivery lead of its
+# stream) is how far its delivery head runs ahead of the audible position - so
+# the earliest instant EVERY member can honor lies one max-span out. The margin
+# covers fanning the command out over the pipes and the per-member arm
+# processing, so one shared instant stays feasible for all members.
 AIRPLAY_ANNOUNCE_AT_MARGIN_MS: Final[int] = 300
-# Span assumed for a member whose binary reported neither a warm lead nor a
-# device lead (both read 0 = unreported): the binary's own default playback
-# lead, which bounds how far its delivery head can run ahead.
-AIRPLAY_ANNOUNCE_FALLBACK_SPAN_MS: Final[int] = 2000
 # Music gain (dB) under the clip while it plays; the binary ramps the duck in
-# and out itself. <= -60 mutes the music entirely. -18 dB puts the music
-# clearly in the background under speech (-12 was field-judged too shallow).
-AIRPLAY_ANNOUNCE_DUCK_DB: Final[int] = -18
+# and out itself. <= -60 mutes the music entirely.
+AIRPLAY_ANNOUNCE_DUCK_DB: Final[int] = ANNOUNCEMENT_DUCK_DB
 # Silence prepended to every announcement clip. The binary holds the music duck
 # for the whole clip file, so this is a window in which the music is already
-# ducked and the announcement has not started yet: the announcement volume is
-# raised inside it, where it cannot be heard as the music getting louder. It
-# has to cover the duck's ramp plus the round trip of the volume command.
-AIRPLAY_ANNOUNCE_DUCK_LEAD_S: Final[float] = 0.5
+# ducked and the announcement has not started yet.
+AIRPLAY_ANNOUNCE_DUCK_LEAD_S: Final[float] = ANNOUNCEMENT_DUCK_LEAD_S
 # Silence appended to every announcement clip, so the volume restore has a
 # cushion to land in. The binary holds the duck for the whole clip, so the
 # restore lands while the music is still ducked instead of racing the duck's
-# 200 ms tail ramp (a restore that lands after the ramp plays a moment of
-# full-level music at the still-bumped device volume).
-AIRPLAY_ANNOUNCE_DUCK_TAIL_S: Final[float] = 1.0
+# 200 ms tail ramp.
+AIRPLAY_ANNOUNCE_DUCK_TAIL_S: Final[float] = ANNOUNCEMENT_DUCK_TAIL_S
 # On top of the lead to the commanded instant: how long to wait for a member's
 # announce_started before treating that member as not announcing. An outdated
 # binary silently ignores the unknown command, so this bounded wait is also what
@@ -352,11 +390,9 @@ AIRPLAY_ANNOUNCE_STARTED_TIMEOUT_MS: Final[int] = 3000
 AIRPLAY_ANNOUNCE_DONE_TIMEOUT_MS: Final[int] = 5000
 # Pad after the clip's audible end before the pre-announcement volume is
 # restored: covers the jitter between the acked instant and true audibility.
-AIRPLAY_ANNOUNCE_VOLUME_RESTORE_PAD_MS: Final[int] = 500
-# Where inside the ducked lead-in the announcement volume is raised: past the
-# duck's own ramp, with the rest of the lead left for the command to reach the
-# receiver before the announcement itself becomes audible.
-AIRPLAY_ANNOUNCE_VOLUME_BUMP_DELAY_MS: Final[int] = 200
+AIRPLAY_ANNOUNCE_VOLUME_RESTORE_PAD_MS: Final[int] = ANNOUNCEMENT_VOLUME_RESTORE_PAD_MS
+# Where inside the ducked lead-in the announcement volume is raised.
+AIRPLAY_ANNOUNCE_VOLUME_BUMP_DELAY_MS: Final[int] = ANNOUNCEMENT_VOLUME_BUMP_DELAY_MS
 # The AirPlay volume parameter is linear dB: 0..100 maps onto -30..0 dB on
 # every flow (libraop raopcl_float_volume, reused verbatim by the native AP2
 # SET_PARAMETER path), so one volume point is exactly 0.3 dB of output. This
@@ -409,14 +445,18 @@ AIRPLAY_VOLUME_ECHO_GRACE_S: Final[float] = 2.0
 # Providers of the native protocol of devices that can set a level of their own when an
 # AirPlay session starts without one (a WiiM Mini jumps to 60%, a Bose SoundTouch to
 # 100%). While that native protocol owns the volume, a session to such a device starts
-# at its native level. Only devices whose AirPlay scale is their native scale are
-# listed: one with another scale needs its level converted first. Any other device gets
-# no start volume and keeps the level it has. Only a protocol with the native role
+# at its native level. The value is how far below the whole percent that level is sent,
+# in volume points: on a WiiM a whole percent is the border between two of its levels,
+# of which it takes the higher one for most levels, and a quarter point lower is inside
+# the level itself. Only devices whose AirPlay scale has the steps of their native scale
+# are listed: one with another scale needs its level converted first. Any other device
+# gets no start volume and keeps the level it has. Only a protocol with the native role
 # counts: a device such a provider only controls (a generic LinkPlay device of the wiim
 # provider) is not known to set a level of its own.
-AIRPLAY_NATIVE_START_VOLUME_PROVIDERS: Final[frozenset[str]] = frozenset(
-    {"wiim", "bose_soundtouch"}
-)
+AIRPLAY_NATIVE_START_VOLUME_PROVIDERS: Final[dict[str, float]] = {
+    "wiim": 0.25,
+    "bose_soundtouch": 0.0,
+}
 
 AIRPLAY_PCM_FORMAT = AudioFormat(
     content_type=ContentType.from_bit_depth(16), sample_rate=44100, bit_depth=16

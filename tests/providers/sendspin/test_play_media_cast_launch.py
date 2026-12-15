@@ -177,6 +177,27 @@ async def test_failed_launch_never_starts_the_stream() -> None:
     session.cancel.assert_awaited_with("cast app readiness failed")
 
 
+async def test_failed_launch_that_withdraws_the_output_still_fails_the_command() -> None:
+    """A refused launch fails the command even when withdrawing the output regrouped the player."""
+    ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    player, session, _, _ = _player(ready)
+
+    call = asyncio.create_task(_play_media(player))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    ready.set_exception(PlayerCommandFailed("the Cast receiver refused the launch"))
+    # removing the bridge moves the client to a group of its own before play_media resumes
+    with patch.object(
+        SendspinPlayer, "_controller_role", new_callable=PropertyMock, return_value=None
+    ):
+        SendspinPlayer._on_group_changed(player, Mock(playback_state=PlaybackStateType.STOPPED))
+
+    with pytest.raises(PlayerCommandFailed, match="refused the launch"):
+        await call
+
+    session.start.assert_not_awaited()
+
+
 async def test_new_media_is_set_only_after_the_status_refresh() -> None:
     """The playback still running during the refresh keeps reporting under its own media."""
     ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()

@@ -20,9 +20,10 @@ from music_assistant_models.media_items import (
 )
 from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 
-from music_assistant.constants import EXTERNAL_ID_PROVIDER
+from music_assistant.constants import ATTR_MIXED_IN, EXTERNAL_ID_PROVIDER
 from music_assistant.controllers.player_queues.constants import (
     PLAY_REQUEST_RESOLVE_TIMEOUT,
+    RUNNING_LOW_ITEMS,
     ArtistOrder,
 )
 from music_assistant.controllers.players.constants import SwitchedOffAction
@@ -137,9 +138,9 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
         playback, or run as is for actions that handle it themselves. An action that powers
         such a player on also waits for the switched-off members of the group player it
         starts: the queue's player itself, or the group that its playback goes to.
-    :param starts_unless_playing: The action makes a queue that does not play start playing
-        (a seek), so on such a queue it waits for the switched-off members of a group player
-        as well. A queue whose player itself is switched off is handled as switched_off says.
+    :param starts_unless_playing: The action can make a queue that does not play start
+        playing (a seek), so on such a queue it waits for the switched-off members of a group
+        player as well. A queue whose player itself is switched off is handled as switched_off says.
     """  # noqa: D401
 
     def decorator(
@@ -386,6 +387,20 @@ def played_from_album(queue_item: QueueItem) -> ItemMapping | None:
     return container
 
 
+def played_as_part_of_album(queue_item: QueueItem) -> ItemMapping | None:
+    """
+    Return the album a queue item plays as part of, if it plays as part of one.
+
+    That is the album it was played from, unless a mix (a dynamic queue) picked it from that
+    album: the mix spreads the songs it picks among its other songs, so those play on their own.
+
+    :param queue_item: The queue item to check.
+    """
+    if queue_item.extra_attributes.get(ATTR_MIXED_IN):
+        return None
+    return played_from_album(queue_item)
+
+
 def album_release_order(album: Album) -> tuple[bool, int, str, str]:
     """
     Return the sort key for release order: oldest first, albums without a year last.
@@ -412,11 +427,37 @@ def order_albums(albums: list[Album], order: ArtistOrder) -> list[Album]:
     return random.sample(albums, len(albums))
 
 
+def get_playback_speed(queue_item: QueueItem | None) -> float:
+    """Return the playback_speed of a queue item (1.0 if unset or no item)."""
+    if queue_item is None:
+        return 1.0
+    return float(queue_item.extra_attributes.get("playback_speed") or 1.0)
+
+
 def get_current_playback_speed(queue: PlayerQueue) -> float:
     """Return the playback_speed of the queue's current item (1.0 if unset)."""
-    if queue.current_item is None:
-        return 1.0
-    return float(queue.current_item.extra_attributes.get("playback_speed") or 1.0)
+    return get_playback_speed(queue.current_item)
+
+
+def is_running_low(queue: PlayerQueue) -> bool:
+    """Return True when the queue has few items left from its current item onward."""
+    return (
+        queue.current_index is not None and (queue.items - queue.current_index) < RUNNING_LOW_ITEMS
+    )
+
+
+def first_autoplay_index(items: list[QueueItem], start: int) -> int:
+    """
+    Return the index of the first item Autoplay added, from the given index on.
+
+    :param items: The queue's items.
+    :param start: The first index to look at.
+    :return: That index, or the number of items when no such item follows.
+    """
+    return next(
+        (index for index in range(start, len(items)) if items[index].added_by_autoplay),
+        len(items),
+    )
 
 
 def get_sleep_timer_stop_position(

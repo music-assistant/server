@@ -20,7 +20,8 @@ TRANSLATION_OWNER: Final[str] = "core.config"
 
 # FINISH step that hands the client a report of the problem, with nothing saved; its result
 # holds the player_id, the domain and instance_id of the provider, the problem (empty when not
-# listed), its summary and the details, the last two in English
+# listed), its summary and the details, the last two in English, the description of the
+# problem in the user's own words and the analysis of an AI engine
 REPORT_STEP_ID: Final[str] = "report_issue"
 # FINISH step once the chosen settings of a player are saved; its result holds the player_id
 PLAYER_SAVED_STEP_ID: Final[str] = "saved"
@@ -28,6 +29,8 @@ PLAYER_SAVED_STEP_ID: Final[str] = "saved"
 PROVIDER_SAVED_STEP_ID: Final[str] = "provider_saved"
 
 PROBLEM_NOT_LISTED: Final[str] = "not_listed"
+# the problem the user describes in their own words, to ask an AI engine about
+PROBLEM_DESCRIBE: Final[str] = "describe"
 # the option of a pick step for a target that is not among the options
 NOT_LISTED: Final[str] = "not_listed"
 
@@ -35,6 +38,9 @@ CONF_PROBLEM: Final[str] = "troubleshoot_problem"
 CONF_GROUP_LEADER_NOTE: Final[str] = "troubleshoot_group_leader_note"
 # the step that offers the settings of a problem a provider or player protocol declares
 DECLARED_PROBLEM_STEP_ID: Final[str] = "change_settings"
+# the step that asks how to fix a declared problem with a hand-over: on the FINISH step it
+# declares, whose result holds the player_id, or with its settings
+DECLARED_FIX_STEP_ID: Final[str] = "choose_fix"
 
 # the statuses of a provider that failed to load
 PROVIDER_ERROR_STATUSES: Final = (
@@ -120,6 +126,26 @@ def create_declared_hint(problem: TroubleshootProblem, translation_owner: str) -
     )
 
 
+def create_declared_fix_entry(problem: TroubleshootProblem, translation_owner: str) -> ConfigEntry:
+    """
+    Return the entry that asks how to fix a declared problem with a hand-over, picked by its card.
+
+    :param problem: The declared problem, which has a hand-over.
+    :param translation_owner: The namespace of the provider that declares it.
+    """
+    return ConfigEntry(
+        key=f"troubleshoot_{problem.id}_fix",
+        type=ConfigEntryType.STRING,
+        required=True,
+        options=[
+            ConfigValueOption(str(problem.handover_step_id)),
+            ConfigValueOption(DECLARED_PROBLEM_STEP_ID),
+        ],
+        expanded_options=True,
+        translation_owner=translation_owner,
+    )
+
+
 async def offer_changes(
     session: SetupSession,
     changes: list[ConfigEntry],
@@ -170,6 +196,8 @@ async def finish_with_report(
     domain: str = "",
     instance_id: str = "",
     player_id: str = "",
+    description: str = "",
+    ai_analysis: str = "",
 ) -> None:
     """
     Finish the flow on the report step, with nothing saved.
@@ -181,6 +209,8 @@ async def finish_with_report(
     :param domain: The domain of the provider that the report is about, empty for none.
     :param instance_id: The provider instance that the report is about, empty for none.
     :param player_id: The player that the report is about, empty for none.
+    :param description: The problem in the user's own words, empty without one.
+    :param ai_analysis: The analysis of an AI engine, empty without one.
     """
     session.finish_step_id = REPORT_STEP_ID
     await session.finish(
@@ -191,6 +221,8 @@ async def finish_with_report(
             "problem": problem,
             "summary": summary,
             "details": details,
+            "description": description,
+            "ai_analysis": ai_analysis,
         }
     )
 

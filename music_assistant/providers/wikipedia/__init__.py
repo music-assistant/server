@@ -37,7 +37,6 @@ if TYPE_CHECKING:
 
     from music_assistant.mass import MusicAssistant
     from music_assistant.models import ProviderInstanceType
-    from music_assistant.providers.musicbrainz import MusicbrainzProvider
     from music_assistant.providers.musicbrainz.models import MusicBrainzRelation
 
 
@@ -109,7 +108,7 @@ class WikipediaMetadataProvider(MetadataProvider):
 
     async def _musicbrainz_relations(self, mbid: str) -> list[MusicBrainzRelation] | None:
         """Return the MusicBrainz URL relations for an artist."""
-        mb_provider = cast("MusicbrainzProvider | None", self.mass.get_provider("musicbrainz"))
+        mb_provider = self.mass.metadata.musicbrainz
         if mb_provider is None:
             return None
         try:

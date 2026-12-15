@@ -86,7 +86,7 @@ class VocalCollisionPolicy(Policy):
             return Verdict.reject("vocal collision exceeds the guard limit")
         # quadratic in the normalized residue: overlap is a threshold percept,
         # so near-inaudible low-gain residue stays cheap while the cost climbs
-        # steeply toward the rejection boundary (panel-recommended shape)
+        # steeply toward the rejection boundary
         normalized = metrics.weighted_collision_seconds / self.weighted_collision_limit
         return Verdict.ok(normalized**2 * self.weighted_penalty_scale)
 

@@ -12,11 +12,11 @@
       "label": "Please pick the playback engine you'd like to use for Spotify Connect.",
       "options": {
         "soloist": "Spotify Soloist (official, recommended)",
-        "go_librespot": "go-librespot (community)"
+        "go_librespot": "go-librespot (deprecated)"
       },
       "option_descriptions": {
         "soloist": "Spotify's official playback engine. Setup takes a few extra steps and requires a Premium account to create a personal API key.",
-        "go_librespot": "Needs no API key or download, but is intended for accounts created before December 2024 and may stop working when Spotify changes its service."
+        "go_librespot": "Needs no API key or download, but Spotify is phasing this engine out: it only works for accounts that already used it in the past year, and Spotify can refuse it at any time."
       }
     },
     "soloist_download_consent": {
@@ -30,9 +30,9 @@
     },
     "volume_mode": {
       "label": "Spotify app volume behavior",
-      "description": "'Player volume only' keeps the volume slider in the Spotify app pinned at 100% so the audio always arrives untouched; you control the volume on the Music Assistant player instead. 'Sync Spotify app volume' keeps the Spotify app's volume slider and the player volume in sync, so you can use either. Note: with volume sync, a large upward volume jump in the Spotify app can cause a very brief loud artifact while the volume correction catches up.",
+      "description": "How the volume slider in the Spotify app works. With Player volume only, it stays at 100% so the audio arrives untouched, and you set the volume on the player in Music Assistant. With Sync Spotify app volume, the slider and the player volume follow each other, but a big jump up in the app can sound loud for a moment.",
       "options": {
-        "player_only": "Player volume only (quality-first, default)",
+        "player_only": "Player volume only (default)",
         "sync_spotify": "Sync Spotify app volume"
       }
     },
@@ -71,9 +71,9 @@
   },
   "errors": {
     "not_active_device": "'{0}' is not the active Spotify playback device. Open the Spotify app, select it as the playback device, and try again.",
-    "soloist_consent_required": "Spotify Soloist can only be used after you allow the download. Select Spotify Soloist again to review that step, or choose go-librespot (community) instead.",
+    "soloist_consent_required": "Spotify Soloist can only be used after you allow the download. Select Spotify Soloist again to review that step, or choose go-librespot (deprecated) instead.",
     "soloist_api_key_invalid": "This does not look like a complete API key. Copy the entire key from the Spotify page and paste it again.",
-    "soloist_unsupported_platform": "Spotify Soloist is not available for this system. Choose go-librespot (community) instead.",
+    "soloist_unsupported_platform": "Spotify Soloist is not available for this system. Choose go-librespot (deprecated) instead.",
     "soloist_download_failed": "The Spotify Soloist app could not be downloaded from Spotify. Check the server's internet connection and try again.",
     "soloist_invalid_archive": "The Spotify Soloist app downloaded from Spotify could not be used. Try again later.",
     "soloist_build_expired": "Spotify's current Soloist app version has expired and no newer version is available yet. Try again later."

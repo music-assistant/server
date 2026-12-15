@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
@@ -296,6 +297,7 @@ class OpenSonicProvider(MusicProvider):
                     provider=self.instance_id,
                     name="Newest Podcast Episodes",
                     translation_key="episodes_recently_added",
+                    enabled_by_default=False,
                 )
             )
         if self._show_faves:
@@ -305,6 +307,7 @@ class OpenSonicProvider(MusicProvider):
                     provider=self.instance_id,
                     name="Starred Items",
                     translation_key="starred_items",
+                    enabled_by_default=False,
                 )
             )
         if self._show_new:
@@ -314,6 +317,7 @@ class OpenSonicProvider(MusicProvider):
                     provider=self.instance_id,
                     name="New Albums",
                     translation_key="recently_added_albums",
+                    enabled_by_default=False,
                 )
             )
         if self._show_played:
@@ -323,6 +327,7 @@ class OpenSonicProvider(MusicProvider):
                     provider=self.instance_id,
                     name="Most Played Albums",
                     translation_key="most_played_albums",
+                    enabled_by_default=False,
                 )
             )
         return recos
@@ -668,6 +673,7 @@ class OpenSonicProvider(MusicProvider):
         async for episode in self.get_podcast_episodes(podcast_id):
             if episode.item_id == prov_episode_id:
                 return episode
+            await asyncio.sleep(0)  # yield to eventloop
         msg = f"Episode {prov_episode_id} not found"
         raise MediaNotFoundError(msg)
 

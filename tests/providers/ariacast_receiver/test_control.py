@@ -107,7 +107,7 @@ async def test_forward_action_without_exclusion_reaches_all_senders() -> None:
 def _playback_receiver(*, active_player_id: str | None, owner: str | None) -> SimpleNamespace:
     """Build a bare receiver namespace for driving _handle_playback_state."""
     mass = MagicMock()
-    mass.players.get_audio_source_session.return_value = SimpleNamespace(
+    mass.players.audio_sources.get.return_value = SimpleNamespace(
         playback_session_id="playback-session"
     )
     return SimpleNamespace(

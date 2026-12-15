@@ -872,6 +872,9 @@ def _set_players(mass: Mock, *players: Mock) -> None:
     mass.players.get_audio_source_owner.side_effect = lambda source: by_id.get(
         source.owner_player_id, by_protocol.get(source.owner_player_id)
     )
+    mass.players.get_audio_source_shown_owner.side_effect = partial(
+        PlayerController.get_audio_source_shown_owner, mass.players
+    )
     mass.players.get_audio_source_name.side_effect = partial(
         PlayerController.get_audio_source_name, mass.players
     )
@@ -957,8 +960,8 @@ async def test_browse_live_sources_folder_hides_bound_sources_of_other_players()
     assert _audio_source_item("vban", "input1") in result
 
 
-async def test_browse_live_sources_folder_names_each_source_with_its_player() -> None:
-    """Without a player scope the folder holds every source, named with its player, after a way back."""
+async def test_browse_live_sources_folder_gives_each_source_with_its_player() -> None:
+    """Without a player scope the folder holds every source by name and player, after a way back."""
     controller, _bound, _unbound = _audio_source_browse_controller()
 
     result = await controller.browse(path="live_sources://")
@@ -966,10 +969,10 @@ async def test_browse_live_sources_folder_names_each_source_with_its_player() ->
     back = result[0]
     assert isinstance(back, BrowseFolder)
     assert (back.path, back.name) == ("root", "..")
-    assert [item.name for item in result[1:]] == [
-        "Source kitchen (Kitchen)",
-        "Source office (Office)",
-        "Source input1",
+    assert [(item.name, getattr(item, "owner_player_id", None)) for item in result[1:]] == [
+        ("Source kitchen", "kitchen"),
+        ("Source office", "office"),
+        ("Source input1", None),
     ]
 
 

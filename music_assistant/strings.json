@@ -30,19 +30,19 @@
     },
     "announce_volume": {
       "label": "Volume for announcements",
-      "description": "The percentual, relative or absolute volume level, used with the strategy for announcements."
+      "description": "Depending on the strategy above: the fixed volume, the amount to add to the current volume, or the percentage to raise it by."
     },
     "announce_volume_max": {
       "label": "Maximum volume level for announcements",
-      "description": "The volume (adjustment) of announcements should not go above this level."
+      "description": "When the volume changes for an announcement, it never goes above this level."
     },
     "announce_volume_min": {
       "label": "Minimum volume level for announcements",
-      "description": "The volume (adjustment) of announcements should not go below this level."
+      "description": "When the volume changes for an announcement, it never goes below this level."
     },
     "announce_volume_strategy": {
       "label": "Volume strategy for announcements",
-      "description": "When an announcement is being broadcast to this player, how should the volume be adjusted temporarily (use in combination with the volume value below)?",
+      "description": "How the volume of this player changes while an announcement plays.",
       "options": {
         "absolute": "Absolute volume",
         "relative": "Relative volume increase",
@@ -77,17 +77,17 @@
       "description": "Enable this option to allow crossfades between tracks that have different sample rates (e.g. 44.1kHz to 48kHz). \n\n Disable this option if you experience audio glitches during transitions between tracks."
     },
     "enable_icy_metadata": {
-      "label": "Try to inject metadata into stream (ICY)",
-      "description": "Try to inject metadata into the stream (ICY) to show track info on the player while it plays the queue as a continuous stream.\n\nThis is called ICY metadata and is what is used by online radio stations to show you what is playing. \n\nBe aware that not all players support this correctly. If you experience issues with playback, try disabling this setting.",
+      "label": "Send track info in the stream (ICY)",
+      "description": "Send track info along with the audio, so the player can show what is playing during a continuous stream. Not every player handles this well: if playback has problems, switch to Basic or turn it off.",
       "options": {
-        "disabled": "Disabled - do not send ICY metadata",
-        "basic": "Profile 1 - basic info",
-        "full": "Profile 2 - full info (including image)"
+        "disabled": "Off",
+        "basic": "Basic: title and artist",
+        "full": "Full: title, artist and cover art"
       },
       "option_descriptions": {
-        "disabled": "Don't inject metadata; the player won't show track info during a continuous stream.",
-        "basic": "Send title and artist only. Lightweight and widely compatible.",
-        "full": "Also send album name and cover art. Richer, but some players mishandle it — use Basic if you see playback issues."
+        "disabled": "Send no track info, so the player won't show what is playing during a continuous stream.",
+        "basic": "Send the title and artist only. Works with most players.",
+        "full": "Also send the cover art. Not every player handles this well: if playback has problems, switch to Basic."
       }
     },
     "playback_method": {
@@ -99,31 +99,13 @@
         "continuous": "Continuous stream"
       },
       "option_descriptions": {
-        "track_by_track": "Music Assistant starts each track when the previous one has ended. There is a short silence between tracks and no crossfade. Each track plays in its own sample rate.",
+        "track_by_track": "Music Assistant starts each track when the previous one has ended. There is a silence between tracks and no crossfade. Each track plays in its own sample rate.",
         "player_queue": "The player gets its next track ahead of time and moves on by itself. The player shows each track and its progress. Gapless and crossfade where the player supports them.",
-        "continuous": "The whole queue as one stream. Gapless and crossfade on every player, and needed for the audio overlay. The player itself may not show which track plays."
+        "continuous": "The whole queue as one stream, in the sample rate of its first track. Gapless and crossfade on every player, and needed for the audio overlay. The player itself may not show which track plays."
       },
       "disabled_reasons": {
-        "track_by_track": "Not available for this kind of player.",
+        "track_by_track": "This player gets one stream from Music Assistant that carries every track.",
         "player_queue": "This player cannot be handed its next track."
-      }
-    },
-    "flow_mode_sample_rate": {
-      "label": "Flow mode sample rate",
-      "description": "When streaming in flow mode, the entire queue is sent as one gapless stream and must use a single sample rate for the whole stream.",
-      "options": {
-        "smart": "Smart",
-        "bit_perfect": "Bit-perfect",
-        "48000": "48 kHz",
-        "96000": "96 kHz",
-        "highest": "Highest supported by player"
-      },
-      "option_descriptions": {
-        "smart": "Starts at the first track's rate; upsamples lower-rate tracks to match, and restarts the stream only when a track has a higher rate. Best balance of quality and seamless playback.",
-        "bit_perfect": "Never resamples. Playback restarts between tracks of differing sample rates, which disables gapless and crossfade across those transitions.",
-        "48000": "Resamples everything to a fixed 48 kHz (or the closest rate the player supports). A good compromise of quality and bandwidth.",
-        "96000": "Resamples everything to a fixed 96 kHz (or the closest rate the player supports).",
-        "highest": "Resamples everything to the highest rate the player supports. Best quality, but can waste a lot of bandwidth."
       }
     },
     "icon": {
@@ -133,20 +115,6 @@
     "ignore_album_playlists": {
       "label": "Ignore playlists with album tracks within album folders",
       "description": "A digital album often comes with a playlist file (.m3u) that contains the tracks of the album. \nAdding all these playlists to the library, is not very practical so it's better to just ignore them.\n\nIf this option is enabled, all playlists will be ignored which are more than 1 level deep anywhere in the folder structure. E.g. /music/artistname/albumname/playlist.m3u"
-    },
-    "missing_album_artist_action": {
-      "label": "Action when a track has no album artist tag",
-      "description": "How to fill in the album artist for tracks with no album artist tag. This affects how those albums are grouped in your library. Changing it reads all files of this source again.",
-      "options": {
-        "track_artist": "Use track artist(s)",
-        "various_artists": "Use Various Artists",
-        "folder_name": "Use folder name (if possible)"
-      },
-      "option_descriptions": {
-        "track_artist": "Use the track's own artist(s). Can split an album across artists when its tracks differ.",
-        "various_artists": "Group everything under a single 'Various Artists' album artist. Keeps the album together; best for compilations.",
-        "folder_name": "Use the containing folder's name, falling back to 'Various Artists' when it can't be determined."
-      }
     },
     "propagate_track_genres": {
       "label": "Propagate track genres to albums and artists",
@@ -175,7 +143,7 @@
     },
     "library_sync_back": {
       "label": "Sync back library additions/removals (2-way sync)",
-      "description": "Specify the behavior if an item is manually added to (or removed from) the Music Assistant Library. \nShould we synchronise that action back to the source?\n\nPlease note that if you you don't sync back to the source and you have enabled automatic sync/import for this source, a removed item may reappear in the library the next time a sync is performed."
+      "description": "When you add or remove an item in the Music Assistant library, also add or remove it in the library of this source. If this is off, an item you removed comes back at the next sync, as long as syncing that kind of item from this source is on."
     },
     "library_sync_deletions": {
       "label": "Sync library deletions",
@@ -301,7 +269,7 @@
     },
     "play_media_overrides_group": {
       "label": "Play media overrides active group",
-      "description": "When this player is currently captured by an active group or sync session, an explicit Play Media command (e.g. starting a new playlist or track from Home Assistant) will release this player from the group/sync and play the new media directly on this player. Disable this to keep the legacy behavior where Play Media is redirected to the group leader. Other commands (next/prev/pause/resume) are always forwarded to the group leader as they act on the existing playback."
+      "description": "When this player is part of a group, playing something new on it takes it out of the group and plays it on this player alone. Turn this off to play it on the whole group instead."
     },
     "preview_note": {
       "label": "Please note that this feature/provider is still in early stages. \n\nFunctionality may still be limited and/or bugs may occur!"
@@ -385,7 +353,7 @@
     },
     "power_control": {
       "label": "Power control",
-      "description": "A Home Assistant entity chosen here, such as a smart plug, is used to turn this player on and off. If it cuts the power of the player itself, turn on the setting below.",
+      "description": "How Music Assistant turns this player on and off. Native power control uses the player's own control, a Home Assistant entity (such as a smart plug) switches it from outside, and Fake power control only keeps track of on and off within Music Assistant. If a Home Assistant entity cuts the power of the player itself, turn on the setting that then appears below.",
       "options": {
         "native": "Native power control",
         "none": "None",
@@ -397,7 +365,7 @@
     },
     "volume_control": {
       "label": "Volume control",
-      "description": "Native volume control uses the player's own control, also while it plays over another protocol such as AirPlay. Follow protocol sets the volume through the protocol that plays, which may use a different scale.",
+      "description": "How Music Assistant sets the volume of this player. Native volume control uses the player's own control, also while it plays over another protocol such as AirPlay. Follow protocol sets it through the protocol that is playing, which may use a different scale, and a Home Assistant entity (such as an amplifier) sets it from outside.",
       "options": {
         "native": "Native volume control",
         "follow_protocol": "Follow protocol",
@@ -409,7 +377,7 @@
     },
     "mute_control": {
       "label": "Mute control",
-      "description": "Native mute control uses the player's own control, also while it plays over another protocol such as AirPlay. Follow protocol mutes through the protocol that plays.",
+      "description": "How Music Assistant mutes this player. Native mute control uses the player's own control, also while it plays over another protocol such as AirPlay. Follow protocol mutes through the protocol that is playing, a Home Assistant entity (such as an amplifier) mutes it from outside, and Fake mute control sets the volume to 0 and puts it back when you unmute.",
       "options": {
         "native": "Native mute control",
         "follow_protocol": "Follow protocol",
@@ -547,8 +515,8 @@
         "out_of_sync": "Out of sync with other players or the TV",
         "provider_error": "It shows an error or does not work",
         "library_missing": "Something is missing from my library",
-        "album_split": "An album is split up, or shows under the wrong artist",
         "player_not_found": "My player is not found",
+        "describe": "Troubleshoot with the help of AI",
         "not_listed": "My problem is not listed, or nothing helped"
       },
       "option_descriptions": {
@@ -557,12 +525,9 @@
         "out_of_sync": "It plays a bit ahead of or behind the other players in its group, or the picture on the TV.",
         "provider_error": "It reports a problem, or it does not start.",
         "library_missing": "Artists, albums, tracks or other items you expect do not show up in your library.",
-        "album_split": "The tracks of one album show as more than one album, or the album shows under another artist than you expect.",
+        "describe": "Describe the problem in your own words, and your AI engine looks into it.",
         "not_listed": "Report the problem to the Music Assistant team."
       }
-    },
-    "troubleshoot_album_split": {
-      "label": "This setting decides the album artist of a track that has no album artist tag, which is what keeps the tracks of an album together. Saving a new value reads all files of this source again, so the albums in your library follow it too. Tagging the files with their album artist is the most reliable fix."
     }
   },
   "config_actions": {
@@ -582,11 +547,12 @@
     "source_selection": "Source selection",
     "items_to_select": "Tracks to play",
     "default_enqueue_option": "Default play action",
-    "click_actions": "Click actions",
+    "click_actions": "Album and playlist tracks",
     "autoplay": "Autoplay",
     "crossfade": "Crossfade",
     "volume_normalization": "Volume normalization",
     "smart_shuffle": "Smart shuffle",
+    "avoid_repeats": "Avoid repeats",
     "protocol_settings": "Output Protocol(s)",
     "protocol_output_settings": "Enable {0} support",
     "protocol_output_settings_via": "Enable {0} support (over {1})",
@@ -1312,9 +1278,6 @@
     "loudness": {
       "name": "Loudness"
     },
-    "mono_mode": {
-      "name": "Mono"
-    },
     "music_surround_level": {
       "name": "Surround level (music)"
     },
@@ -1332,9 +1295,6 @@
     },
     "sleep": {
       "name": "Sleep timer"
-    },
-    "spatial_audio": {
-      "name": "Spatial audio"
     },
     "speaker_a": {
       "name": "Speaker A"
@@ -1429,6 +1389,7 @@
     "sign_in_expired": "This sign-in has expired or was already used. Please sign in again.",
     "self_registration_disabled": "Self-registration is disabled. Please contact an administrator.",
     "user_account_disabled": "This user account is disabled.",
+    "home_assistant_link_refused": "This Home Assistant account can not be linked to the Music Assistant account with the same username. Please ask an administrator.",
     "join_code_invalid": "This code is invalid or has expired.",
     "builtin_role_readonly": "A builtin role can not be changed or removed.",
     "role_not_found": "This role does not exist.",

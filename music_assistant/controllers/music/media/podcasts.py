@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from json import loads as json_loads
 from typing import TYPE_CHECKING, Any, cast
@@ -23,7 +25,6 @@ from music_assistant_models.media_items import (
     PodcastEpisode,
     PodcastSummary,
     ProviderMapping,
-    UniqueList,
 )
 
 from music_assistant.constants import DB_TABLE_MEDIA_PROGRESS, DB_TABLE_PODCASTS
@@ -187,7 +188,7 @@ class PodcastsController(MediaControllerBase[Podcast]):
             )
         return result
 
-    async def episodes(
+    async def episodes(  # noqa: PLR0913
         self,
         item_id: str,
         provider_instance_id_or_domain: str,
@@ -199,6 +200,7 @@ class PodcastsController(MediaControllerBase[Podcast]):
         offset: int = 0,
         exclude_item_id: str | None = None,
         random_seed: int | None = None,
+        force_refresh: bool = False,
     ) -> list[PodcastEpisode]:
         """
         Return the episodes of a podcast, searched, sorted and paged.
@@ -217,6 +219,7 @@ class PodcastsController(MediaControllerBase[Podcast]):
         :param offset: Number of episodes to skip.
         :param random_seed: Keep random ordering stable across pages with the same seed.
         :param exclude_item_id: Episode item ID to omit from the listing.
+        :param force_refresh: Fetch the episodes anew instead of serving them from a cache.
         :raises InvalidDataError: When the sort field is not offered for podcast episodes.
         """
         # an unsupported sort is rejected before the podcast is fetched
@@ -231,13 +234,15 @@ class PodcastsController(MediaControllerBase[Podcast]):
         if not isinstance(provider, MusicProvider):
             return []
         try:
-            episodes = await cached_listing(
-                self.mass,
-                ListingType.PODCAST_EPISODES,
-                create_uri(MediaType.PODCAST, provider.instance_id, item_id),
-                lambda: self._list_provider_podcast(item_id, provider),
-                item_type=PodcastEpisode,
-            )
+            # a refresh assembles the listing anew and replaces the cached one
+            async with self.mass.cache.handle_refresh(True) if force_refresh else nullcontext():
+                episodes = await cached_listing(
+                    self.mass,
+                    ListingType.PODCAST_EPISODES,
+                    create_uri(MediaType.PODCAST, provider.instance_id, item_id),
+                    lambda: self._list_provider_podcast(item_id, provider),
+                    item_type=PodcastEpisode,
+                )
         except MediaNotFoundError:
             await self._mark_source_available(library_podcast, provider.instance_id, item_id, False)
             raise
@@ -481,25 +486,21 @@ class PodcastsController(MediaControllerBase[Podcast]):
 
     async def _assemble_versions(
         self, item_id: str, provider_instance_id_or_domain: str
-    ) -> UniqueList[Podcast]:
+    ) -> Listing[Podcast]:
         """Return all versions of a podcast we can find on all providers."""
         podcast = await self.get_provider_item(item_id, provider_instance_id_or_domain)
         search_query = podcast.name
-        result: UniqueList[Podcast] = UniqueList()
-        for provider_id in self.mass.music.get_unique_providers():
-            provider = self.mass.music.get_visible_provider(provider_id)
-            if not isinstance(provider, MusicProvider):
-                continue
-            if MediaType.PODCAST not in provider.supported_media_types:
-                continue
-            result.extend(
+
+        async def _find_versions(provider: MusicProvider) -> list[Podcast]:
+            return [
                 prov_item
                 for prov_item in await self.search(search_query, provider.instance_id)
                 if loose_compare_strings(podcast.name, prov_item.name)
                 # make sure that the 'base' version is NOT included
                 and not podcast.provider_mappings.intersection(prov_item.provider_mappings)
-            )
-        return result
+            ]
+
+        return await self._gather_provider_versions(_find_versions)
 
     async def _add_library_item(self, item: Podcast, overwrite_existing: bool = False) -> int:
         """Add a new record to the database."""
@@ -632,6 +633,7 @@ class PodcastsController(MediaControllerBase[Podcast]):
             self._apply_resume_row(item, resume_rows.get(item.item_id))
             await self._restore_probed_duration(item)
             yield item
+            await asyncio.sleep(0)  # yield to eventloop
 
     async def _list_provider_podcast(
         self, item_id: str, provider: MusicProvider
@@ -650,6 +652,7 @@ class PodcastsController(MediaControllerBase[Podcast]):
             async for episode in provider.get_podcast_episodes(item_id):
                 await self._restore_probed_duration(episode)
                 episodes.append(episode)
+                await asyncio.sleep(0)  # yield to eventloop
         except PROVIDER_FETCH_ERRORS as err:
             if not episodes:
                 raise
@@ -757,6 +760,7 @@ class PodcastsController(MediaControllerBase[Podcast]):
             item_id=db_row["item_id"],
             date_added=datetime.fromtimestamp(db_row["timestamp_added"], tz=UTC),
             provider_mappings=self._parse_sync_details_mappings(db_row),
+            images=self._parse_sync_details_images(db_row),
             genres=set(json_loads(db_row["genres"])) if db_row["genres"] else set(),
             total_episodes=db_row["total_episodes"] or 0,
         )

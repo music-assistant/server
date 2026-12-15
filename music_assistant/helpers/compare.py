@@ -75,6 +75,14 @@ _FEATURED_ARTIST_SPLITTER = re.compile(
 )
 # Split structured artist lists conservatively; '&' and 'with' often belong to band names.
 _ARTIST_LIST_SPLITTER = re.compile(r"\s*,\s*")
+# How a station joins the artists of one credit into a single name, where a provider lists
+# them separately ("FISHER & LAUREL", "Calvin Harris feat. Rihanna"). Only a credited string
+# is split this way: a provider's artist name may hold '&' or 'with' as part of a band name,
+# so a structured artist is split on commas only (see _ARTIST_LIST_SPLITTER).
+_CREDIT_ARTIST_SPLITTER = re.compile(
+    r"\s*(?:,|&|\+|\band\b|\bwith\b|\bfeat(?:uring)?\b\.?|\bft\b\.?)\s*",
+    re.IGNORECASE,
+)
 
 # retail suffixes a provider (notably Apple Music) appends to an EP/single title.
 # Entries must be a single ASCII alphanumeric word: album_retail_suffix_sql_match matches
@@ -333,7 +341,8 @@ def _compare_album_metadata(
     # compare album artist(s)
     # providers list different performers for the same retail product,
     # so a shared barcode/ASIN needs just one shared artist
-    if not compare_artists(
+    # a loose compare takes an album stored without artists as unknown, not as a conflict
+    if (strict or (base_item.artists and compare_item.artists)) and not compare_artists(
         base_item.artists, compare_item.artists, not strict or secondary_external_id_match
     ):
         return AlbumMatchEvidence.NO_MATCH
@@ -733,6 +742,23 @@ def compare_track_title(base_title: str, compare_title: str) -> bool:
     return compare_strings(base_search_title, compare_search_title, strict=True)
 
 
+def tracks_share_title_or_artist(base_item: Track, compare_item: Track) -> bool:
+    """
+    Return True if two tracks share their title or the name of one of their artists.
+
+    Case, punctuation, a version in the title and a small typo are ignored.
+    """
+    base_title, _ = parse_title_and_version(base_item.name, strip_for_search=True)
+    compare_title, _ = parse_title_and_version(compare_item.name, strip_for_search=True)
+    if _names_alike(base_title, compare_title):
+        return True
+    return any(
+        _names_alike(base_artist.name, other_artist.name)
+        for base_artist in base_item.artists
+        for other_artist in compare_item.artists
+    )
+
+
 def match_ranked_tracks(
     ranking: Iterable[tuple[str, str]], tracks: Sequence[Track]
 ) -> Iterator[Track | None]:
@@ -1082,6 +1108,30 @@ def compare_strings(str1: str, str2: str, strict: bool = True) -> bool:
     return SequenceMatcher(a=str1_lower, b=str2_lower).ratio() > required_accuracy
 
 
+def compare_artist_credit(artist_name: str, artists: Sequence[Artist | ItemMapping]) -> bool:
+    """
+    Return whether an artist credit names the artists of a track.
+
+    A station may credit several artists as one name ("FISHER & LAUREL",
+    "Calvin Harris feat. Rihanna") where a provider lists them as separate
+    artists. The first artist is the primary one: a track that lists only it
+    still matches, while a track that credits several artists must name them
+    all.
+
+    :param artist_name: The artist credit, as one string.
+    :param artists: The artists of the track, as a track lists them.
+    """
+    credited = _credit_artist_parts(artist_name)
+    # a provider's artist name is one credit, so only a comma-separated list splits it:
+    # 'Mumford & Sons' is one band, not 'Mumford' and 'Sons'
+    named = {part for artist in artists for part in _artist_credit_list_group(artist.name)}
+    if not credited or not named or credited[0] not in named:
+        return False
+    # a track that credits several artists must name all of them; one that lists only the
+    # primary artist is not refused over a featured credit it omits
+    return len(named) == 1 or set(credited) <= named
+
+
 def compare_version(base_version: str, compare_version: str) -> bool:
     """Compare version string."""
     return _normalize_version_tokens(base_version) == _normalize_version_tokens(compare_version)
@@ -1183,6 +1233,13 @@ def _compare_album_version(base_version: str, compare_version: str) -> AlbumMatc
         # vs. "Deluxe 2022 Remaster"): an ambiguous packaging difference a tracklist can resolve
         return AlbumMatchEvidence.INSUFFICIENT
     return AlbumMatchEvidence.NO_MATCH
+
+
+def _names_alike(base: str, compare: str) -> bool:
+    """Return True if two names are equal but for case, punctuation or a small typo."""
+    return compare_strings(base, compare, strict=True) or compare_strings(
+        base, compare, strict=False
+    )
 
 
 def _compare_safe_strings(base: str, compare: str) -> bool:
@@ -1382,6 +1439,12 @@ def _artist_credited(name: str, credit_groups: set[frozenset[str]]) -> bool:
 def _artist_credit_key(name: str) -> str:
     """Return a stable key for an artist credit."""
     return create_safe_string(name, True, True) or "".join(name.split()).casefold()
+
+
+def _credit_artist_parts(name: str) -> tuple[str, ...]:
+    """Return the normalized artist names of one credit string, in the order it names them."""
+    parts = (_artist_credit_key(part) for part in _CREDIT_ARTIST_SPLITTER.split(name) if part)
+    return tuple(dict.fromkeys(parts))
 
 
 def _track_versions_conflict(base_version: str, compare_version_value: str) -> bool:

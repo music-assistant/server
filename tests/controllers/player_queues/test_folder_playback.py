@@ -10,6 +10,7 @@ from music_assistant_models.enums import MediaType
 from music_assistant_models.media_items import (
     Album,
     Artist,
+    AudioSource,
     BrowseFolder,
     ItemMapping,
     Podcast,
@@ -117,6 +118,22 @@ async def test_folder_skips_dynamic_station_behind_item_mapping(mass: MusicAssis
         patch.object(mass.music, "browse", AsyncMock(return_value=[mapping, track])),
         patch.object(mass.music, "get_item_by_uri", AsyncMock(return_value=station)),
     ):
+        resolved = await mass.player_queues._media_resolver._resolve_media_items(folder)
+
+    assert [x.item.media_type for x in resolved] == [MediaType.TRACK]
+
+
+async def test_folder_leaves_out_a_live_source(mass: MusicAssistant) -> None:
+    """A live source in a folder is left out: it plays when it is selected on a player."""
+    source = AudioSource(
+        item_id="line-in", provider=PROVIDER, name="Line in", provider_mappings=_provider_mapping()
+    )
+    track = Track(
+        item_id="track-3", provider=PROVIDER, name="Track", provider_mappings=_provider_mapping()
+    )
+    folder = BrowseFolder(item_id="sources", provider=PROVIDER, name="Sources")
+
+    with patch.object(mass.music, "browse", AsyncMock(return_value=[source, track])):
         resolved = await mass.player_queues._media_resolver._resolve_media_items(folder)
 
     assert [x.item.media_type for x in resolved] == [MediaType.TRACK]

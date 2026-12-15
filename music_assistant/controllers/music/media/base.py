@@ -99,7 +99,11 @@ from music_assistant.controllers.music.listing import (
     legacy_sort,
     resolve_listing_sort,
 )
-from music_assistant.controllers.music.listing_cache import Listing, cached_listing
+from music_assistant.controllers.music.listing_cache import (
+    Listing,
+    cached_listing,
+    extend_listing,
+)
 from music_assistant.controllers.music.sorting import (
     MEDIA_TYPE_SORT_FIELDS,
     SORT_FIELD_DEFINITIONS,
@@ -122,6 +126,7 @@ from music_assistant.helpers.external_ids import (
     normalize_external_ids,
     parse_external_item_id,
 )
+from music_assistant.helpers.images import replace_provider_images
 from music_assistant.helpers.json import json_loads, serialize_to_json
 from music_assistant.helpers.provider_access import (
     exact_provider,
@@ -131,7 +136,12 @@ from music_assistant.helpers.provider_access import (
 )
 from music_assistant.helpers.util import guard_single_request, parse_optional_bool
 from music_assistant.models.media_capabilities import MediaCatalogMixin
-from music_assistant.models.music_provider import PROVIDER_FETCH_ERRORS
+from music_assistant.models.music_provider import (
+    PROVIDER_FETCH_ERRORS,
+    MusicProvider,
+    describe_sync_error,
+    provider_fetch_log_level,
+)
 from music_assistant.providers.musicbrainz.provider import relation_urls
 
 if TYPE_CHECKING:
@@ -139,6 +149,7 @@ if TYPE_CHECKING:
         AsyncGenerator,
         Awaitable,
         Callable,
+        Collection,
         Coroutine,
         Iterator,
         Mapping,
@@ -146,9 +157,9 @@ if TYPE_CHECKING:
     )
 
     from music_assistant import MusicAssistant
-    from music_assistant.models.music_provider import MusicProvider
     from music_assistant.providers.musicbrainz.models import (
         MusicBrainzArtist,
+        MusicBrainzBarcodeRelease,
         MusicBrainzRelation,
         MusicBrainzRelease,
     )
@@ -243,6 +254,7 @@ class LibraryItemSyncDetails:
     item_id: int
     date_added: datetime
     provider_mappings: set[ProviderMapping]
+    images: list[MediaItemImage]
 
 
 @dataclass(slots=True)
@@ -345,6 +357,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
     db_table: str
     # translation key of the message for an item none of the user's music providers has
     not_available_translation_key: str | None = None
+    # the external id types under which an item found on a music provider is stored, on a
+    # database row outside the library; what any other type finds is cached for a while
+    stored_external_id_types: frozenset[ExternalID] = frozenset()
 
     def __init__(self, mass: MusicAssistant) -> None:
         """Initialize class."""
@@ -393,6 +408,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             required_scope=Scope.LIBRARY_MANAGE,
         )
         self._db_add_lock = asyncio.Lock()
+        # the column list of a collection query, per summary flag; it follows the database
+        # schema, so it is kept for the life of the process rather than in the cache
+        self._collection_json_objects: dict[bool, str] = {}
 
     @property
     def translation_owner(self) -> str:
@@ -1100,7 +1118,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                         'in_library', pm.in_library,
                         'is_unique', pm.is_unique
                     )) FROM provider_mappings pm WHERE pm.item_id = {self.db_table}.item_id
-                        AND pm.media_type = '{self.media_type.value}') AS provider_mappings
+                        AND pm.media_type = '{self.media_type.value}') AS provider_mappings,
+                json_extract({self.db_table}.metadata, '$.images') AS images
                 {extra_columns}
             FROM {self.db_table}
             {extra_joins}
@@ -1277,6 +1296,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         """
         Get item by external ID, querying library then active providers.
 
+        An item a provider has under one of the stored_external_id_types is stored outside
+        the library under that id, and returned as its database row.
+
         :param external_id: External identifier value to look up.
         :param external_id_type: Type of the identifier; only the library is searched without.
         :raises ResourceTemporarilyUnavailable: The item was not found while a music
@@ -1288,8 +1310,14 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         for library_item in await self.get_library_items_by_external_id(
             external_id, external_id_type, limit=None
         ):
-            if self._has_visible_source(library_item):
-                return library_item
+            if not self._has_visible_source(library_item):
+                continue
+            # a stored find whose copies are all gone is looked up again below
+            if external_id_type in self.stored_external_id_types and (
+                not self._in_library_or_available(library_item)
+            ):
+                continue
+            return library_item
 
         if external_id_type is None:
             return None
@@ -1308,6 +1336,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         result = await self._resolve_external_id(external_id, external_id_type)
         if result is None and could_not_answer is not None:
             raise could_not_answer
+        if result is not None and external_id_type in self.stored_external_id_types:
+            # the stored row is what the library lookup above finds the next time
+            return await self._store_external_id_find(external_id, external_id_type, result)
         if result is None or result.provider == "library":
             return result
         await self._remember_external_id(external_id, external_id_type, result)
@@ -1632,6 +1663,26 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         return await self._add_provider_mappings(
             int(item_id), provider_mappings, merge_conflicts=False
         )
+
+    @final
+    async def store_found_copies(
+        self, item: ItemCls, copies: Iterable[ProviderMapping]
+    ) -> list[ProviderMapping]:
+        """
+        Store the copies of an item found on other music sources on its database row.
+
+        An item without a row is given one, which stays out of the user's library. A copy
+        another library item holds is left out, so the two items are never merged.
+
+        :param item: The item, as its own source lists it or as the library holds it.
+        :param copies: The copies found on other music sources.
+        :return: The copies the item's row holds.
+        """
+        copies = list(copies)
+        row = item if item.provider == "library" else await self._add_outside_library(item)
+        added = await self.add_unclaimed_provider_mappings(row.item_id, copies)
+        # the row of an item the library already has may hold a copy already
+        return [copy for copy in copies if copy in added or copy in row.provider_mappings]
 
     @final
     async def link_musicbrainz_mappings(
@@ -2000,6 +2051,39 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             self.db_table,
             {"item_id": db_id},
             {"metadata": serialize_to_json(updated)},
+        )
+        if not SUPPRESS_MEDIA_ITEM_UPDATES.get():
+            item = await self.get_library_item(db_id)
+            self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, item.uri, item)
+
+    @final
+    async def replace_provider_images(
+        self,
+        item_id: str | int,
+        provider_ids: Collection[str],
+        images: Iterable[MediaItemImage],
+    ) -> None:
+        """
+        Swap a provider's images stored for a library item for the ones it supplies now.
+
+        Only the image types in the given images are swapped, in the place of the stored ones,
+        so the item keeps showing the provider's image where it did. Images of other
+        providers and of other types stay.
+
+        :param item_id: The library item ID.
+        :param provider_ids: The ids the provider's images are tagged with.
+        :param images: The images the provider supplies now.
+        """
+        db_id = int(item_id)  # ensure integer
+        metadata = await self._get_stored_metadata(db_id)
+        new_images = replace_provider_images(metadata.images or [], provider_ids, images)
+        if new_images is None:
+            return
+        metadata.images = new_images or None
+        await self.mass.music.database.update(
+            self.db_table,
+            {"item_id": db_id},
+            {"metadata": serialize_to_json(metadata)},
         )
         if not SUPPRESS_MEDIA_ITEM_UPDATES.get():
             item = await self.get_library_item(db_id)
@@ -2523,13 +2607,18 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         """Return the MusicBrainz provider when it is loaded and linking through it is enabled."""
         if not self.mass.metadata.link_providers_via_musicbrainz:
             return None
-        return cast("MusicbrainzProvider | None", self.mass.get_provider("musicbrainz"))
+        return self.mass.metadata.musicbrainz
 
     @final
     async def _link_musicbrainz_entity(
         self,
         db_item: ItemCls,
-        resolve: Callable[[], Coroutine[Any, Any, MusicBrainzArtist | MusicBrainzRelease | None]],
+        resolve: Callable[
+            [],
+            Coroutine[
+                Any, Any, MusicBrainzArtist | MusicBrainzRelease | MusicBrainzBarcodeRelease | None
+            ],
+        ],
     ) -> set[str]:
         """
         Link a library item to the providers MusicBrainz knows it on, before any is searched.
@@ -2619,6 +2708,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         if (feature := PROVIDER_FEATURE_BY_MEDIA_TYPE.get(self.media_type)) is None:
             return None
         could_not_answer: MusicAssistantError | None = None
+        # each provider keeps its answer, a "not found" included, so an id no provider has costs
+        # no request the next time; a provider that could not answer raises and is asked again
         for prov in self.mass.music.providers:
             if feature not in prov.supported_features:
                 continue
@@ -2721,12 +2812,17 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
 
         :param external_id: The external identifier.
         :param external_id_type: Type of the identifier.
-        :param item: The item as the music provider serves it.
+        :param item: The item as the music provider serves it, or its database row.
         """
+        hidden = self._hidden_sources()
         # a streaming catalogue id is the same for every account of a service, so the service
-        # and the id are kept rather than the account the item was found through
+        # and the id are kept rather than the account the item was found through; a database
+        # row is kept as one of its copies the user may play
         for mapping in item.provider_mappings:
-            if mapping.item_id != item.item_id:
+            if item.provider == "library":
+                if not mapping.available or mapping.provider_instance in hidden:
+                    continue
+            elif mapping.item_id != item.item_id:
                 continue
             await self.mass.cache.set(
                 self._external_id_cache_key(external_id, external_id_type),
@@ -2736,6 +2832,45 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 category=CACHE_CATEGORY_EXTERNAL_IDS,
             )
             return
+
+    @final
+    async def _store_external_id_find(
+        self, external_id: str, external_id_type: ExternalID, item: ItemCls
+    ) -> ItemCls:
+        """
+        Store the item an external id was found as under that id, and return its database row.
+
+        An item without a row is given one, which stays out of the user's library. An item
+        that carries another id of this type keeps its own, and what the external id found
+        is remembered for a while instead.
+
+        :param external_id: The external identifier.
+        :param external_id_type: Type of the identifier.
+        :param item: The item as the music provider serves it, or as the library holds it.
+        """
+        if (own_id := item.get_external_id(external_id_type)) is None:
+            item.add_external_id(external_id_type, external_id)
+        elif own_id != external_id:
+            await self._remember_external_id(external_id, external_id_type, item)
+        if item.provider == "library":
+            # also keeps the ids the lookup itself gave a library row
+            await self.set_external_ids(item.item_id, item.external_ids)
+            return item
+        return await self._add_outside_library(item)
+
+    @final
+    async def _add_outside_library(self, item: ItemCls) -> ItemCls:
+        """
+        Return the database row of a provider item, created outside the library when it has none.
+
+        :param item: The item as its music provider serves it.
+        """
+        # the row is no library change the user made, so creating it signals no event
+        token = SUPPRESS_MEDIA_ITEM_UPDATES.set(True)
+        try:
+            return await self.add_item_to_library(item)
+        finally:
+            SUPPRESS_MEDIA_ITEM_UPDATES.reset(token)
 
     @final
     def _unanswered_lookup_error(
@@ -3579,11 +3714,53 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         )
 
     @final
+    async def _extend_item_listing[T: MediaItem](
+        self,
+        listing: ListingType,
+        item_id: str,
+        provider_instance_id_or_domain: str,
+        fetch_next: Callable[[str, str], Awaitable[Listing[T]]],
+        *,
+        item_type: Any,
+        loaded: int,
+    ) -> list[T] | None:
+        """
+        Extend a cached provider listing of one of this type's items with the provider's next page.
+
+        :param listing: The listing being served.
+        :param item_id: The item id on the provider.
+        :param provider_instance_id_or_domain: The provider the id belongs to.
+        :param fetch_next: Fetches the next page from the given provider instance, at the
+            given page token.
+        :param item_type: The type of the items, to rebuild them from the cache.
+        :param loaded: The number of items in the caller's copy of the listing.
+        :return: The extended listing; None when the provider holds no more.
+        """
+
+        async def _fetch_next(instance_id: str, page_token: str) -> Listing[T]:
+            # like a fill, never kept from another account of a dropped one
+            self.mass.music.resolve_visible_provider(instance_id, strict=True)
+            return await fetch_next(instance_id, page_token)
+
+        instance_id = self.mass.music.resolve_visible_provider(
+            provider_instance_id_or_domain
+        ).instance_id
+        return await extend_listing(
+            self.mass,
+            listing,
+            create_uri(self.media_type, instance_id, item_id),
+            lambda page_token: _fetch_next(instance_id, page_token),
+            item_type=item_type,
+            loaded=loaded,
+            narrowed_to=self._ensure_provider_filter(None),
+        )
+
+    @final
     async def _versions_listing(
         self,
         item_id: str,
         provider_instance_id_or_domain: str,
-        assemble: Callable[[str], Awaitable[Sequence[ItemCls]]],
+        assemble: Callable[[str], Awaitable[Listing[ItemCls] | Sequence[ItemCls]]],
         *,
         search: str | None,
         sort_field: SortField | None,
@@ -3632,6 +3809,49 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             limit=limit,
             offset=offset,
             random_seed=random_seed,
+        )
+
+    async def _gather_provider_versions(
+        self, find_versions: Callable[[MusicProvider], Awaitable[Iterable[ItemCls]]]
+    ) -> Listing[ItemCls]:
+        """
+        Return the versions of an item that the music providers find, in provider order.
+
+        A provider that fails is left out (and logged), which leaves the listing incomplete.
+
+        :param find_versions: Finds the versions of the item on the given provider.
+        """
+        providers = [
+            provider
+            for provider_id in self.mass.music.get_unique_providers()
+            if isinstance(
+                provider := self.mass.music.get_visible_provider(provider_id), MusicProvider
+            )
+            and self.media_type in provider.supported_media_types
+        ]
+
+        async def _find_versions(provider: MusicProvider) -> Iterable[ItemCls] | None:
+            try:
+                return await find_versions(provider)
+            except Exception as err:
+                # provider code can fail in any way (such as on a changed api response),
+                # which must not take down the versions of the other providers
+                self.logger.log(
+                    provider_fetch_log_level(err),
+                    "Unable to find %s versions on %s: %s",
+                    self.media_type.value,
+                    provider.name,
+                    describe_sync_error(err),
+                    exc_info=err if self.logger.isEnabledFor(logging.DEBUG) else None,
+                )
+                return None
+
+        per_provider = await asyncio.gather(*(_find_versions(p) for p in providers))
+        return Listing(
+            UniqueList(
+                version for provider_versions in per_provider for version in provider_versions or ()
+            ),
+            complete=None not in per_provider,
         )
 
     @final
@@ -3740,6 +3960,22 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         return has_visible_source(self.mass, item.provider_mappings, get_current_user())
 
     @final
+    def _in_library_or_available(self, item: MediaItemType) -> bool:
+        """Return whether a copy on the current user's sources is in the library or available."""
+        hidden = self._hidden_sources()
+        # a copy on a disabled or unloaded provider is not available, as for MediaItem.available
+        available_providers: set[str] | None = get_global_cache_value("available_providers")
+        return any(
+            mapping.in_library
+            or (
+                mapping.available
+                and (not available_providers or mapping.provider_instance in available_providers)
+            )
+            for mapping in item.provider_mappings
+            if mapping.provider_instance not in hidden
+        )
+
+    @final
     async def _without_hidden_library_items(self, item: ItemCls) -> ItemCls:
         """Leave the library artists and album the current user may not see out of an item."""
 
@@ -3819,7 +4055,13 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             item_id=db_row["item_id"],
             date_added=datetime.fromtimestamp(db_row["timestamp_added"], tz=UTC),
             provider_mappings=self._parse_sync_details_mappings(db_row),
+            images=self._parse_sync_details_images(db_row),
         )
+
+    @final
+    def _parse_sync_details_images(self, db_row: Mapping[str, Any]) -> list[MediaItemImage]:
+        """Parse the stored images of a sync-details db row."""
+        return [MediaItemImage.from_dict(x) for x in json_loads(db_row["images"] or "[]")]
 
     @final
     def _parse_sync_details_mappings(self, db_row: Mapping[str, Any]) -> set[ProviderMapping]:
@@ -3965,9 +4207,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             collection is computed over. None when sql_query applies no view filters
             (favorite, genre, played).
         """
-        cache_key_json_object = f"collection_{self.api_base}"
-        json_object = await self.mass.cache.get(key=cache_key_json_object, category=int(summary))
-        if json_object is None:
+        if (json_object := self._collection_json_objects.get(summary)) is None:
             # get column names of base query
             db_rows = await self.mass.music.database.get_rows_from_query(
                 sql_query, query_params, limit=1, offset=0
@@ -3977,9 +4217,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 json_object = (
                     "json_object(" + ",".join([f"'{x}',{x}" for x in db_rows[0].keys()]) + ")"  # noqa: SIM118
                 )
-                await self.mass.cache.set(
-                    key=cache_key_json_object, category=int(summary), data=json_object
-                )
+                self._collection_json_objects[summary] = json_object
             else:
                 json_object = "json_object()"
 

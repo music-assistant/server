@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import aiohttp
 import pytest
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
 from music_assistant_models.enums import (
+    EventType,
     ExternalID,
     MediaType,
     ProviderFeature,
@@ -32,8 +33,11 @@ from music_assistant_models.errors import (
 from music_assistant_models.media_items import Album, Track
 
 from music_assistant.constants import EXTERNAL_ID_PROVIDER
+from music_assistant.controllers.cache import use_cache
+from music_assistant.controllers.metadata import MetaDataController
 from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.music.constants import CACHE_CATEGORY_EXTERNAL_IDS
+from music_assistant.controllers.provider_proxy.aggregate import AggregateEvidence
 from music_assistant.helpers.external_ids import external_item_id, normalize_external_id
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
@@ -48,13 +52,14 @@ from music_assistant.providers.musicbrainz.models import (
     MusicBrainzUrl,
 )
 from music_assistant.providers.musicbrainz.provider import MusicbrainzProvider
-from tests.common import set_music_source_access
+from tests.common import set_music_source_access, wait_for_cache_writes
 
-from .helpers import ISRC, create_album, create_track
+from .helpers import ISRC, create_album, create_track, media_item_events
 
 RECORDING_ID = "9e2ad5bc-c6f9-40d2-a36f-3122ee2072a3"
 RELEASE_ID = "6b47c9a0-b9e1-3df9-a5e7-50a6ce0dbdbd"
 RELEASE_GROUP_ID = "b1392450-e666-3926-a536-22c65f834433"
+OTHER_RELEASE_GROUP_ID = "f5093c06-23e3-404f-aeaa-40f72885ee3a"
 OTHER_ISRC = "GBUM71505078"
 BARCODE = "634904032463"
 SPOTIFY_TRACK_ID = "4uLU6hMCjMI75M1A2tKUQC"
@@ -126,6 +131,10 @@ async def music(mass_minimal: MusicAssistant) -> AsyncGenerator[MusicController]
     mass_minimal.streams = MagicMock()
     mass_minimal.streams.audio_analysis.get_track_audio_metadata = AsyncMock(return_value=None)
     mass_minimal.metadata = MagicMock()
+    # MusicBrainz as the real controller finds it: on the providers this server loaded
+    type(mass_minimal.metadata).musicbrainz = PropertyMock(
+        side_effect=lambda: mass_minimal.get_provider("musicbrainz")
+    )
     await mass_minimal.cache._setup_database()
     await controller._setup_database()
     mass_minimal._providers = {}
@@ -182,6 +191,47 @@ def _track_provider(instance_id: str) -> MagicMock:
 def _album_provider(instance_id: str) -> MagicMock:
     """Return a streaming provider that looks albums up by barcode."""
     return _provider(instance_id, ProviderFeature.ALBUM_BY_EXTERNAL_ID)
+
+
+class _CachedService:
+    """
+    A streaming service whose lookups by external id keep their answers a week, as real ones do.
+
+    Load its `provider`. `requests` are the lookups that reach the service; they find nothing
+    unless told otherwise.
+    """
+
+    def __init__(self, music: MusicController, instance_id: str) -> None:
+        """
+        Initialize the service of a provider that looks tracks and albums up.
+
+        :param music: The music controller under test, whose cache keeps the answers.
+        :param instance_id: The instance id of the provider.
+        """
+        self.mass = music.mass
+        self.instance_id = instance_id
+        self.domain = instance_id.split("_", maxsplit=1)[0]
+        self.requests = AsyncMock(return_value=None)
+        provider = _provider(
+            instance_id, ProviderFeature.TRACK_BY_EXTERNAL_ID, ProviderFeature.ALBUM_BY_EXTERNAL_ID
+        )
+        provider.get_track_by_external_id = AsyncMock(side_effect=self.get_track_by_external_id)
+        provider.get_album_by_external_id = AsyncMock(side_effect=self.get_album_by_external_id)
+        self.provider = provider
+
+    @use_cache(3600 * 24 * 7)
+    async def get_track_by_external_id(
+        self, external_id: str, external_id_type: ExternalID
+    ) -> Track | None:
+        """Ask the service for the track an external id names."""
+        return cast("Track | None", await self.requests(external_id, external_id_type))
+
+    @use_cache(3600 * 24 * 7)
+    async def get_album_by_external_id(
+        self, external_id: str, external_id_type: ExternalID
+    ) -> Album | None:
+        """Ask the service for the album an external id names."""
+        return cast("Album | None", await self.requests(external_id, external_id_type))
 
 
 def _relations(urls: Sequence[str]) -> list[MusicBrainzRelation]:
@@ -251,6 +301,42 @@ def _load(
     return musicbrainz
 
 
+def _record_aggregate_scopes(
+    musicbrainz: MagicMock, lookup: str, options: list[dict[str, Any]] | None = None
+) -> list[Any]:
+    """
+    Record the aggregate scopes the MusicBrainz mock opens, and the scope a lookup ran in.
+
+    :param musicbrainz: The MusicBrainz provider mock.
+    :param lookup: The name of the lookup method whose scope is recorded.
+    :param options: When given, receives the keyword options each scope was opened with.
+    :return: Each scope's kind and evidence as it opens, then the scope the lookup ran in.
+    """
+    scopes: list[Any] = []
+    active: list[Any] = []
+
+    @asynccontextmanager
+    async def _scope(kind: MediaType, evidence: AggregateEvidence, **kwargs: Any) -> Any:
+        if options is not None:
+            options.append(kwargs)
+        scopes.append((kind, evidence))
+        active.append((kind, evidence))
+        try:
+            yield
+        finally:
+            active.pop()
+
+    original = getattr(musicbrainz, lookup)
+
+    async def _lookup(*args: Any) -> Any:
+        scopes.append(("lookup in", active[-1] if active else None))
+        return await original(*args)
+
+    musicbrainz.aggregate_answer = MagicMock(side_effect=_scope)
+    setattr(musicbrainz, lookup, AsyncMock(side_effect=_lookup))
+    return scopes
+
+
 def _requests(*providers: MagicMock) -> int:
     """Return how many requests the music providers were sent."""
     return sum(
@@ -283,6 +369,20 @@ async def _resolve_recording(music: MusicController) -> Track | None:
 async def _resolve_release(music: MusicController) -> Album | None:
     """Look the release under test up."""
     return await music.albums.get_item_by_external_id(RELEASE_ID, ExternalID.MB_ALBUM)
+
+
+def _found_on(album: Album | None) -> tuple[str, str]:
+    """
+    Return the provider album an album found by a MusicBrainz id is, as instance and item id.
+
+    Such an album is stored, so it is handed out as its database row.
+
+    :param album: The album the lookup returned.
+    """
+    assert album is not None
+    assert album.provider == "library"
+    (mapping,) = album.provider_mappings
+    return mapping.provider_instance, mapping.item_id
 
 
 # ---------------------------------------------------------------------------
@@ -570,11 +670,34 @@ async def test_release_is_fetched_through_its_link(music: MusicController) -> No
 
     found = await _resolve_release(music)
 
-    assert found is not None
-    assert (found.provider, found.item_id) == ("spotify_1", SPOTIFY_ALBUM_ID)
+    assert _found_on(found) == ("spotify_1", SPOTIFY_ALBUM_ID)
     musicbrainz.get_release_details.assert_awaited_once_with(RELEASE_ID)
     spotify.get_album.assert_awaited_once_with(SPOTIFY_ALBUM_ID)
     assert _requests(spotify, tidal) == 1
+
+
+async def test_release_is_read_through_the_aggregate_of_its_id(music: MusicController) -> None:
+    """A release opened by its id is read through the provider proxy's aggregate of that id."""
+    musicbrainz = _load(music, _album_provider("spotify_1"), release=_release())
+    options: list[dict[str, Any]] = []
+    scopes = _record_aggregate_scopes(musicbrainz, "get_release_details", options)
+
+    await _resolve_release(music)
+
+    scope = (MediaType.ALBUM, AggregateEvidence(mbid=RELEASE_ID))
+    assert scopes == [scope, ("lookup in", scope)]
+    assert options == [{"group_listing": False}]
+
+
+async def test_recording_is_read_through_the_aggregate_of_its_id(music: MusicController) -> None:
+    """A recording opened by its id is read through the provider proxy's aggregate of that id."""
+    musicbrainz = _load(music, _track_provider("spotify_1"), recording=_recording())
+    scopes = _record_aggregate_scopes(musicbrainz, "get_recording_details")
+
+    await _resolve_recording(music)
+
+    scope = (MediaType.TRACK, AggregateEvidence(mbid=RECORDING_ID))
+    assert scopes == [scope, ("lookup in", scope)]
 
 
 async def test_release_without_a_working_link_is_found_by_its_barcode(
@@ -589,8 +712,7 @@ async def test_release_without_a_working_link_is_found_by_its_barcode(
 
     found = await _resolve_release(music)
 
-    assert found is not None
-    assert (found.provider, found.item_id) == ("tidal_1", TIDAL_ALBUM_ID)
+    assert _found_on(found) == ("tidal_1", TIDAL_ALBUM_ID)
     spotify.get_album.assert_awaited_once_with(SPOTIFY_ALBUM_ID)
     tidal.get_album_by_external_id.assert_awaited_once_with(BARCODE, ExternalID.BARCODE)
 
@@ -616,13 +738,6 @@ async def test_release_group_takes_the_release_group_route(music: MusicControlle
     _load(music, _album_provider("spotify_1"))
     item_id = external_item_id(ExternalID.MB_RELEASEGROUP, RELEASE_GROUP_ID)
 
-    with patch.object(
-        music.albums, "resolve_musicbrainz_release_group", AsyncMock(return_value=album)
-    ) as resolve:
-        assert await music.get_item_by_uri(f"external://album/{item_id}") is album
-
-    assert [call.args for call in resolve.await_args_list] == [(RELEASE_GROUP_ID,)]
-
     not_found = MediaNotFoundError("no provider has it")
     with patch.object(
         music.albums, "resolve_musicbrainz_release_group", AsyncMock(side_effect=not_found)
@@ -634,6 +749,15 @@ async def test_release_group_takes_the_release_group_route(music: MusicControlle
         with pytest.raises(MediaNotFoundError) as excinfo:
             await music.albums.get(item_id, EXTERNAL_ID_PROVIDER)
     assert excinfo.value.translation_key == "album_not_available_on_music_services"
+
+    with patch.object(
+        music.albums, "resolve_musicbrainz_release_group", AsyncMock(return_value=album)
+    ) as resolve:
+        found = await music.get_item_by_uri(f"external://album/{item_id}")
+
+    assert isinstance(found, Album)
+    assert _found_on(found) == ("spotify_1", SPOTIFY_ALBUM_ID)
+    assert [call.args for call in resolve.await_args_list] == [(RELEASE_GROUP_ID,)]
 
 
 async def test_album_by_barcode_asks_the_library_then_the_providers(
@@ -697,6 +821,36 @@ async def test_opening_an_external_library_item_refreshes_its_metadata(
 
     found = await music.tracks.get(RECORDING_ITEM_ID, EXTERNAL_ID_PROVIDER)
     schedule.assert_called_once_with(found)
+
+
+async def test_only_an_album_in_the_library_gets_its_metadata_refreshed(
+    music: MusicController,
+) -> None:
+    """An album stored outside the library is opened without a refresh, both ways, until added."""
+    _load(music, _album_provider("spotify_1"))
+    metadata = MetaDataController.__new__(MetaDataController)
+    metadata.mass = MagicMock()
+    refresh = metadata.mass.tasks.run_background_task
+    cast(
+        "MagicMock", music.mass.metadata
+    ).schedule_update_metadata = metadata.schedule_update_metadata
+    resolve = AsyncMock(return_value=create_album("spotify_1", SPOTIFY_ALBUM_ID))
+    item_id = external_item_id(ExternalID.MB_RELEASEGROUP, RELEASE_GROUP_ID)
+
+    with patch.object(music.albums, "resolve_musicbrainz_release_group", resolve):
+        found = await music.albums.get(item_id, EXTERNAL_ID_PROVIDER, allow_update_metadata=True)
+    await music.albums.get(found.item_id, "library", allow_update_metadata=True)
+
+    assert found.provider == "library"
+    refresh.assert_not_called()
+
+    await music.albums.update_provider_mapping(
+        found.item_id, "spotify_1", SPOTIFY_ALBUM_ID, in_library=True
+    )
+    await music.albums.get(item_id, EXTERNAL_ID_PROVIDER, allow_update_metadata=True)
+    await music.albums.get(found.item_id, "library", allow_update_metadata=True)
+
+    assert refresh.call_count == 2
 
 
 @pytest.mark.parametrize("item_id", ["isrc", f"spotify:{SPOTIFY_TRACK_ID}", "isrc:not-an-isrc"])
@@ -843,6 +997,345 @@ async def test_remembered_item_on_a_hidden_service_is_not_handed_out(
     assert found is not None
     assert (found.provider, found.item_id) == (MINE, "t9")
     assert _requests(theirs) == 1
+
+
+# ---------------------------------------------------------------------------
+# storing an album found by a MusicBrainz id
+# ---------------------------------------------------------------------------
+
+
+async def test_album_found_by_its_release_group_is_stored_outside_the_library(
+    music: MusicController,
+) -> None:
+    """An album found by its release group is stored under it, and found there the next time."""
+    _load(music, _album_provider("spotify_1"))
+    resolve = AsyncMock(return_value=create_album("spotify_1", SPOTIFY_ALBUM_ID))
+
+    with (
+        patch.object(music.albums, "resolve_musicbrainz_release_group", resolve),
+        patch.object(music.mass, "signal_event") as signal_event,
+    ):
+        found = await music.albums.get_item_by_external_id(
+            RELEASE_GROUP_ID, ExternalID.MB_RELEASEGROUP
+        )
+        again = await music.albums.get_item_by_external_id(
+            RELEASE_GROUP_ID, ExternalID.MB_RELEASEGROUP
+        )
+
+    assert _found_on(found) == ("spotify_1", SPOTIFY_ALBUM_ID)
+    assert found is not None
+    assert found.get_external_id(ExternalID.MB_RELEASEGROUP) == RELEASE_GROUP_ID
+    assert again is not None
+    assert again.item_id == found.item_id
+    resolve.assert_awaited_once()
+    # the library and its clients see no new album
+    assert not any(mapping.in_library for mapping in found.provider_mappings)
+    assert await music.albums.library_count() == 0
+    assert await music.albums.library_items() == []
+    assert EventType.MEDIA_ITEM_ADDED not in media_item_events(signal_event)
+    # the row takes the place of the cache, and a discography finds it by its release group
+    await wait_for_cache_writes(music.mass)
+    assert (
+        await music.mass.cache.get(
+            music.albums._external_id_cache_key(RELEASE_GROUP_ID, ExternalID.MB_RELEASEGROUP),
+            provider=music.domain,
+            category=CACHE_CATEGORY_EXTERNAL_IDS,
+        )
+        is None
+    )
+    stored = await music.albums.get_library_items_by_external_id_batch(
+        ExternalID.MB_RELEASEGROUP, [RELEASE_GROUP_ID]
+    )
+    assert stored[RELEASE_GROUP_ID].item_id == found.item_id
+
+
+async def test_library_album_found_by_a_musicbrainz_id_is_given_that_id(
+    music: MusicController,
+) -> None:
+    """A library album a release is found as gets the release id, and stays in the library."""
+    album = create_album("spotify_1", SPOTIFY_ALBUM_ID)
+    for mapping in album.provider_mappings:
+        mapping.in_library = True
+    library_album = await music.albums.add_item_to_library(album)
+    spotify = _album_provider("spotify_1")
+    musicbrainz = _load(music, spotify, release=_release(urls=[SPOTIFY_ALBUM_URL]))
+
+    found = await _resolve_release(music)
+    again = await _resolve_release(music)
+
+    assert found is not None
+    assert again is not None
+    assert found.item_id == again.item_id == library_album.item_id
+    assert again.get_external_id(ExternalID.MB_ALBUM) == RELEASE_ID
+    musicbrainz.get_release_details.assert_awaited_once()
+    assert _requests(spotify) == 0
+    assert await music.albums.library_count() == 1
+
+
+async def test_album_found_by_a_musicbrainz_id_keeps_its_own_id_of_that_type(
+    music: MusicController,
+) -> None:
+    """An album that carries a release id of its own is stored with that id, not the one asked."""
+    own_release_id = "0d4f6a1c-5b8e-4c2a-9f3d-7e6b5a4c3d2e"
+    spotify = _album_provider("spotify_1")
+    spotify.get_album = AsyncMock(
+        return_value=create_album(
+            "spotify_1", SPOTIFY_ALBUM_ID, external_ids={(ExternalID.MB_ALBUM, own_release_id)}
+        )
+    )
+    musicbrainz = _load(music, spotify, release=_release(urls=[SPOTIFY_ALBUM_URL]))
+
+    found = await _resolve_release(music)
+    again = await _resolve_release(music)
+
+    assert _found_on(found) == ("spotify_1", SPOTIFY_ALBUM_ID)
+    assert found is not None
+    assert found.get_external_id(ExternalID.MB_ALBUM) == own_release_id
+    # the release asked for is remembered instead, so the next lookup asks no one
+    assert again is not None
+    assert again.item_id == found.item_id
+    musicbrainz.get_release_details.assert_awaited_once()
+    spotify.get_album.assert_awaited_once()
+
+
+async def test_library_album_carrying_another_release_id_is_remembered_for_the_one_asked(
+    music: MusicController,
+) -> None:
+    """A library album found for a release it carries no id of is returned again, unasked."""
+    own_release_id = "0d4f6a1c-5b8e-4c2a-9f3d-7e6b5a4c3d2e"
+    album = create_album(
+        "spotify_1", SPOTIFY_ALBUM_ID, external_ids={(ExternalID.MB_ALBUM, own_release_id)}
+    )
+    for mapping in album.provider_mappings:
+        mapping.in_library = True
+    library_album = await music.albums.add_item_to_library(album)
+    spotify = _album_provider("spotify_1")
+    release = _release(urls=[SPOTIFY_ALBUM_URL])
+    release.release_group = MusicBrainzReleaseGroup(id=RELEASE_GROUP_ID, title="Test Album")
+    musicbrainz = _load(music, spotify, release=release)
+
+    found = await _resolve_release(music)
+    again = await _resolve_release(music)
+
+    assert found is not None
+    assert again is not None
+    assert found.item_id == again.item_id == library_album.item_id
+    assert again.get_external_id(ExternalID.MB_ALBUM) == own_release_id
+    assert again.get_external_id(ExternalID.MB_RELEASEGROUP) == RELEASE_GROUP_ID
+    musicbrainz.get_release_details.assert_awaited_once()
+    assert _requests(spotify) == 0
+
+
+@pytest.mark.parametrize(
+    ("own_group_id", "stored_group_id"),
+    [(None, RELEASE_GROUP_ID), (OTHER_RELEASE_GROUP_ID, OTHER_RELEASE_GROUP_ID)],
+    ids=["given the release's group", "keeps its own group"],
+)
+async def test_album_found_by_its_release_is_stored_under_the_release_group(
+    music: MusicController, own_group_id: str | None, stored_group_id: str
+) -> None:
+    """An album found by a release id carries the release's group id, unless it has its own."""
+    spotify = _album_provider("spotify_1")
+    spotify.get_album = AsyncMock(
+        return_value=create_album(
+            "spotify_1",
+            SPOTIFY_ALBUM_ID,
+            external_ids={(ExternalID.MB_RELEASEGROUP, own_group_id)} if own_group_id else None,
+        )
+    )
+    release = _release(urls=[SPOTIFY_ALBUM_URL])
+    release.release_group = MusicBrainzReleaseGroup(id=RELEASE_GROUP_ID, title="Test Album")
+    _load(music, spotify, release=release)
+
+    found = await _resolve_release(music)
+
+    assert _found_on(found) == ("spotify_1", SPOTIFY_ALBUM_ID)
+    assert found is not None
+    assert found.get_external_id(ExternalID.MB_ALBUM) == RELEASE_ID
+    assert found.get_external_id(ExternalID.MB_RELEASEGROUP) == stored_group_id
+    # so an artist discography lists it under its group
+    stored = await music.albums.get_library_items_by_external_id_batch(
+        ExternalID.MB_RELEASEGROUP, [stored_group_id]
+    )
+    assert stored[stored_group_id].item_id == found.item_id
+
+
+async def test_stored_album_whose_copy_is_gone_is_looked_up_again(
+    music: MusicController,
+) -> None:
+    """A stored album its service no longer has is looked up again, and the new copy joins it."""
+    spotify, tidal = _album_provider("spotify_1"), _album_provider("tidal_1")
+    spotify.get_album = AsyncMock(return_value=create_album("spotify_1", SPOTIFY_ALBUM_ID))
+    musicbrainz = _load(music, spotify, tidal, release=_release(urls=[SPOTIFY_ALBUM_URL]))
+    stored = await _resolve_release(music)
+    assert stored is not None
+
+    # Spotify dropped the album, as listing its tracks found out; Tidal has it by its barcode
+    await music.albums.update_provider_mapping(
+        stored.item_id, "spotify_1", SPOTIFY_ALBUM_ID, available=False
+    )
+    spotify.get_album = AsyncMock(side_effect=MediaNotFoundError("gone"))
+    tidal_album = create_album("tidal_1", TIDAL_ALBUM_ID)
+    tidal.get_album_by_external_id = _has(tidal_album)
+    tidal.get_album = AsyncMock(return_value=tidal_album)
+    found = await _resolve_release(music)
+    again = await _resolve_release(music)
+
+    assert found is not None
+    assert again is not None
+    assert found.item_id == again.item_id == stored.item_id
+    assert {
+        (mapping.provider_instance, mapping.item_id, mapping.available)
+        for mapping in again.provider_mappings
+    } == {("spotify_1", SPOTIFY_ALBUM_ID, False), ("tidal_1", TIDAL_ALBUM_ID, True)}
+    # the link to the dropped album is checked once more, and the healed row ends the lookups
+    spotify.get_album.assert_awaited_once_with(SPOTIFY_ALBUM_ID)
+    assert musicbrainz.get_release_details.await_count == 2
+
+
+async def test_library_album_whose_copy_is_gone_is_still_found_by_its_id(
+    music: MusicController,
+) -> None:
+    """A library album is found by its id even when its copy is gone, as before."""
+    album = create_album(
+        "spotify_1", SPOTIFY_ALBUM_ID, external_ids={(ExternalID.MB_ALBUM, RELEASE_ID)}
+    )
+    for mapping in album.provider_mappings:
+        mapping.in_library = True
+        mapping.available = False
+    library_album = await music.albums.add_item_to_library(album)
+    musicbrainz = _load(music, _album_provider("spotify_1"), release=_release())
+
+    found = await _resolve_release(music)
+
+    assert found is not None
+    assert found.item_id == library_album.item_id
+    musicbrainz.get_release_details.assert_not_awaited()
+
+
+async def test_album_stored_through_a_hidden_service_is_found_anew(
+    music: MusicController,
+) -> None:
+    """An album one member found on a service another member can not use is looked up anew."""
+    _load(music, _album_provider(THEIRS), _album_provider(MINE))
+    set_music_source_access(music.mass, {THEIRS: _private(OWNER), MINE: _private(MEMBER)})
+    resolve = AsyncMock(
+        side_effect=[create_album(THEIRS, SPOTIFY_ALBUM_ID), create_album(MINE, TIDAL_ALBUM_ID)]
+    )
+
+    with patch.object(music.albums, "resolve_musicbrainz_release_group", resolve):
+        with _as_user(OWNER):
+            theirs = await music.albums.get_item_by_external_id(
+                RELEASE_GROUP_ID, ExternalID.MB_RELEASEGROUP
+            )
+        with _as_user(MEMBER):
+            mine = await music.albums.get_item_by_external_id(
+                RELEASE_GROUP_ID, ExternalID.MB_RELEASEGROUP
+            )
+        with _as_user(OWNER):
+            theirs_again = await music.albums.get_item_by_external_id(
+                RELEASE_GROUP_ID, ExternalID.MB_RELEASEGROUP
+            )
+
+    assert _found_on(theirs) == (THEIRS, SPOTIFY_ALBUM_ID)
+    assert resolve.await_count == 2
+    # the member's copy joins the row of the same album, which serves both members from then on
+    assert theirs is not None
+    assert mine is not None
+    assert theirs_again is not None
+    assert mine.item_id == theirs_again.item_id == theirs.item_id
+    assert {(mapping.provider_instance, mapping.item_id) for mapping in mine.provider_mappings} == {
+        (THEIRS, SPOTIFY_ALBUM_ID),
+        (MINE, TIDAL_ALBUM_ID),
+    }
+
+
+# ---------------------------------------------------------------------------
+# an id no service has
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("media_type", "external_id", "external_id_type"),
+    [
+        pytest.param(MediaType.TRACK, ISRC, ExternalID.ISRC, id="isrc"),
+        pytest.param(MediaType.ALBUM, BARCODE, ExternalID.BARCODE, id="barcode"),
+        pytest.param(MediaType.TRACK, RECORDING_ID, ExternalID.MB_RECORDING, id="recording"),
+    ],
+)
+async def test_id_no_service_has_is_asked_for_once(
+    music: MusicController, media_type: MediaType, external_id: str, external_id_type: ExternalID
+) -> None:
+    """An id no service has costs each service one request, however often it is looked up."""
+    spotify, tidal = _CachedService(music, "spotify_1"), _CachedService(music, "tidal_1")
+    _load(music, spotify.provider, tidal.provider, recording=_recording())
+    controller = music.get_controller(media_type)
+
+    assert await controller.get_item_by_external_id(external_id, external_id_type) is None
+    await wait_for_cache_writes(music.mass)
+    assert await controller.get_item_by_external_id(external_id, external_id_type) is None
+
+    assert spotify.requests.await_count == tidal.requests.await_count == 1
+
+
+@pytest.mark.parametrize("error", COULD_NOT_ANSWER)
+async def test_service_that_could_not_answer_is_asked_again(
+    music: MusicController, error: MusicAssistantError
+) -> None:
+    """A service that could not answer is asked again, while one that answered is not."""
+    spotify, tidal = _CachedService(music, "spotify_1"), _CachedService(music, "tidal_1")
+    spotify.requests.side_effect = [error, None]
+    _load(music, spotify.provider, tidal.provider)
+
+    with pytest.raises(type(error)) as excinfo:
+        await music.tracks.get_item_by_external_id(ISRC, ExternalID.ISRC)
+    assert excinfo.value is error
+    await wait_for_cache_writes(music.mass)
+    assert await music.tracks.get_item_by_external_id(ISRC, ExternalID.ISRC) is None
+    await wait_for_cache_writes(music.mass)
+
+    assert spotify.requests.await_count == 2
+    assert tidal.requests.await_count == 1
+
+
+async def test_service_added_later_is_still_asked(music: MusicController) -> None:
+    """A service added after an id was not found is asked for it, and what it has is found."""
+    spotify = _CachedService(music, "spotify_1")
+    _load(music, spotify.provider)
+    assert await music.tracks.get_item_by_external_id(ISRC, ExternalID.ISRC) is None
+    await wait_for_cache_writes(music.mass)
+
+    tidal = _CachedService(music, "tidal_1")
+    tidal.requests = _has(create_track("tidal_1", "t9"))
+    _load(music, spotify.provider, tidal.provider)
+    found = await music.tracks.get_item_by_external_id(ISRC, ExternalID.ISRC)
+    await wait_for_cache_writes(music.mass)
+
+    assert found is not None
+    assert (found.provider, found.item_id) == ("tidal_1", "t9")
+    assert spotify.requests.await_count == tidal.requests.await_count == 1
+
+
+async def test_another_members_own_service_is_still_asked(music: MusicController) -> None:
+    """An id one member's own service does not have is still asked for on another member's."""
+    theirs, mine = _CachedService(music, THEIRS), _CachedService(music, MY_SPOTIFY)
+    _load(music, theirs.provider, mine.provider)
+    set_music_source_access(music.mass, {THEIRS: _private(OWNER), MY_SPOTIFY: _private(MEMBER)})
+
+    with _as_user(OWNER):
+        assert await music.tracks.get_item_by_external_id(ISRC, ExternalID.ISRC) is None
+    await wait_for_cache_writes(music.mass)
+    assert (theirs.requests.await_count, mine.requests.await_count) == (1, 0)
+
+    with _as_user(MEMBER):
+        assert await music.tracks.get_item_by_external_id(ISRC, ExternalID.ISRC) is None
+    await wait_for_cache_writes(music.mass)
+    assert (theirs.requests.await_count, mine.requests.await_count) == (1, 1)
+
+    for user in (OWNER, MEMBER):
+        with _as_user(user):
+            assert await music.tracks.get_item_by_external_id(ISRC, ExternalID.ISRC) is None
+    assert (theirs.requests.await_count, mine.requests.await_count) == (1, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -1015,8 +1508,7 @@ async def test_release_a_provider_could_not_answer_for_is_not_a_miss(
     tidal.get_album_by_external_id = _has(tidal_album)
     tidal.get_album = AsyncMock(return_value=tidal_album)
     found = await _resolve_release(music)
-    assert found is not None
-    assert (found.provider, found.item_id) == ("tidal_1", TIDAL_ALBUM_ID)
+    assert _found_on(found) == ("tidal_1", TIDAL_ALBUM_ID)
 
 
 async def test_release_barcode_is_asked_for_until_a_provider_has_the_release(
@@ -1035,8 +1527,7 @@ async def test_release_barcode_is_asked_for_until_a_provider_has_the_release(
 
     found = await _resolve_release(music)
 
-    assert found is not None
-    assert (found.provider, found.item_id) == ("tidal_1", TIDAL_ALBUM_ID)
+    assert _found_on(found) == ("tidal_1", TIDAL_ALBUM_ID)
     spotify.get_album_by_external_id.assert_awaited_once_with(BARCODE, ExternalID.BARCODE)
     deezer.get_album_by_external_id.assert_not_awaited()
     # the lookup that had it, and the fetch of the album it named
@@ -1059,8 +1550,7 @@ async def test_release_barcode_answer_that_can_not_be_fetched_is_passed_over(
 
     found = await _resolve_release(music)
 
-    assert found is not None
-    assert (found.provider, found.item_id) == ("tidal_1", TIDAL_ALBUM_ID)
+    assert _found_on(found) == ("tidal_1", TIDAL_ALBUM_ID)
     spotify.get_album.assert_awaited_once_with(SPOTIFY_ALBUM_ID)
 
 
@@ -1229,8 +1719,7 @@ async def test_release_provider_that_could_not_be_reached_is_reported(
     tidal.get_album_by_external_id = _has(tidal_album)
     tidal.get_album = AsyncMock(return_value=tidal_album)
     found = await _resolve_release(music)
-    assert found is not None
-    assert (found.provider, found.item_id) == ("tidal_1", TIDAL_ALBUM_ID)
+    assert _found_on(found) == ("tidal_1", TIDAL_ALBUM_ID)
 
 
 @pytest.mark.parametrize("error", [*UNREACHABLE, *SERVER_ERRORS], ids=_error_id)

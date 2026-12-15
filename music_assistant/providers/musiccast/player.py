@@ -38,7 +38,7 @@ from music_assistant_models.player import (
 )
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.constants import PlaybackQuality
+from music_assistant.constants import CONF_PLAYBACK_METHOD, PlaybackMethod, PlaybackQuality
 from music_assistant.helpers.upnp import AVTransport, search_xml
 from music_assistant.helpers.util import format_ip_for_url, is_valid_mac_address
 from music_assistant.models.player_protocol import PlayerProtocol
@@ -959,6 +959,9 @@ class MusicCastPlayer(PlayerProtocol):
             key=CONF_PLAYER_AUTO_ADVANCE,
             type=ConfigEntryType.BOOLEAN,
             default_value=True,
+            # the receiver advances by itself only while it plays from its own queue
+            depends_on=CONF_PLAYBACK_METHOD,
+            depends_on_value=PlaybackMethod.PLAYER_QUEUE.value,
         )
 
         return base_entries + zone_entries + [auto_advance_entry] + PLAYER_CONFIG_ENTRIES
@@ -968,6 +971,8 @@ class MusicCastPlayer(PlayerProtocol):
         # The device sometimes drops the queued NextURI and stops instead of
         # transitioning. Recover by calling next() on the queue. Gated by a
         # per-player config so users who don't want the safety net can opt out.
+        # Only the player queue hands the device a NextURI: track by track, the
+        # queue starts each next item itself.
         _prev_state = self._last_playback_state
         self._last_playback_state = self._attr_playback_state
         if self._attr_playback_state == PlaybackState.PLAYING:
@@ -979,6 +984,7 @@ class MusicCastPlayer(PlayerProtocol):
             or self._attr_playback_state != PlaybackState.IDLE
             or self.upnp_update_helper is None
             or not self.upnp_update_helper.controlled_by_mass
+            or self.playback_method is not PlaybackMethod.PLAYER_QUEUE
         ):
             return
         if not bool(

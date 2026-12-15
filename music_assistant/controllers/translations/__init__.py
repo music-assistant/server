@@ -5,7 +5,9 @@ Covers config entries, config option titles, provider manifests and localizable 
 English source strings are authored in ``strings.json`` files (a shared
 ``music_assistant/strings.json`` plus a per-provider/per-controller ``strings.json``);
 ``build_translations.py`` compiles them into ``translations/en.json``, which Lokalise syncs against,
-and translated languages are downloaded to ``translations/<lang>.json``.
+and translated languages are downloaded to ``translations/<lang>.json``. A string that reuses
+another one through a ``[%key:...%]`` reference has no text of its own: the build lists it in
+``references.json`` next to this module, and a lookup of it returns the text it reuses.
 
 At runtime ``translations/en.json`` is loaded eagerly (the final fallback) and each translated
 locale lazily on first use, so a lookup is always an in-memory dict get. A provider installed
@@ -41,6 +43,8 @@ SOURCE_LANGUAGE = "en"
 SOURCE_FILE = os.path.join(TRANSLATIONS_PATH, f"{SOURCE_LANGUAGE}.json")
 # Home Assistant style reference token: [%key:owner::path::to::key%]
 REFERENCE_PATTERN = re.compile(r"^\[%key:(.+)%\]$")
+# referencing key -> the key whose text it reuses, written by build_translations.py
+REFERENCES_FILE = str(Path(__file__).with_name("references.json"))
 
 
 class TranslationController(CoreController):
@@ -65,6 +69,10 @@ class TranslationController(CoreController):
         self._available_locales: set[str] = {SOURCE_LANGUAGE}
         # provider domain -> locale -> {FQ key -> string} added by load_provider_strings
         self._provider_strings: dict[str, dict[str, dict[str, str]]] = {}
+        # referencing FQ key -> the FQ key whose text it reuses
+        self._references: dict[str, str] = {}
+        # provider domain -> the references added by load_provider_strings
+        self._provider_references: dict[str, dict[str, str]] = {}
 
     @property
     def available_locales(self) -> set[str]:
@@ -82,6 +90,7 @@ class TranslationController(CoreController):
         self._locale_files = await asyncio.to_thread(_discover_locale_files, TRANSLATIONS_PATH)
         self._available_locales = {SOURCE_LANGUAGE, *self._locale_files}
         self._source = await self._load_flat(SOURCE_FILE)
+        self._references = await self._load_flat(REFERENCES_FILE)
         self.logger.debug(
             "Loaded %s source strings across %s locale(s)",
             len(self._source),
@@ -157,12 +166,13 @@ class TranslationController(CoreController):
         :param provider_path: The provider folder.
         """
         prefix = f"provider.{domain}."
+        references: dict[str, str] = {}
         try:
             strings = await load_json_dict(os.path.join(provider_path, "strings.json"))
             locale_files = await asyncio.to_thread(
                 _discover_locale_files, os.path.join(provider_path, "translations")
             )
-            provider_strings = {SOURCE_LANGUAGE: _flatten(strings, prefix)}
+            provider_strings = {SOURCE_LANGUAGE: _flatten(strings, prefix, references)}
             for lang, path in locale_files.items():
                 provider_strings[lang] = _flatten(await load_json_dict(path), prefix)
         except FileNotFoundError:
@@ -173,6 +183,8 @@ class TranslationController(CoreController):
             return
         self.unload_provider_strings(domain)
         self._provider_strings[domain] = provider_strings
+        self._provider_references[domain] = references
+        self._references.update(references)
         for lang, flat in provider_strings.items():
             if (bundle := self._loaded_bundle(lang)) is not None:
                 bundle.update(flat)
@@ -187,6 +199,8 @@ class TranslationController(CoreController):
             if (bundle := self._loaded_bundle(lang)) is not None:
                 for key in flat:
                     bundle.pop(key, None)
+        for key in self._provider_references.pop(domain, {}):
+            self._references.pop(key, None)
 
     async def reverse_lookup_media_names(self, query: str) -> set[str]:
         """
@@ -226,13 +240,18 @@ class TranslationController(CoreController):
 
     def _lookup(self, key: str, locale: str | None) -> str | None:
         """Look up a single candidate key, locale bundle first then English source."""
+        # a referencing key reads the text it reuses, falling back to a translation of its own
+        target = self._references.get(key, key)
         if locale:
             for candidate in _locale_candidates(locale):
                 if candidate == SOURCE_LANGUAGE:
                     break
-                if (bundle := self._locales.get(candidate)) and key in bundle:
-                    return bundle[key]
-        return self._source.get(key)
+                if bundle := self._locales.get(candidate):
+                    if target in bundle:
+                        return bundle[target]
+                    if key in bundle:
+                        return bundle[key]
+        return self._source.get(target)
 
     def _loaded_bundle(self, lang: str) -> dict[str, str] | None:
         """Return the in-memory bundle of a language, None when that locale is not loaded."""
@@ -272,13 +291,24 @@ def _discover_locale_files(path: str) -> dict[str, str]:
     return locale_files
 
 
-def _flatten(data: dict[str, Any], prefix: str) -> dict[str, str]:
-    """Flatten nested strings into dotted, prefixed keys, leaving out reference values."""
+def _flatten(
+    data: dict[str, Any], prefix: str, references: dict[str, str] | None = None
+) -> dict[str, str]:
+    """
+    Flatten nested strings into dotted, prefixed keys, leaving out reference values.
+
+    :param data: The nested strings.
+    :param prefix: The prefix of every key.
+    :param references: Receives each left out reference as key -> the key it reuses, if given.
+    """
     out: dict[str, str] = {}
     for key, value in data.items():
         if isinstance(value, dict):
-            out.update(_flatten(value, f"{prefix}{key}."))
-        elif isinstance(value, str) and not REFERENCE_PATTERN.match(value):
+            out.update(_flatten(value, f"{prefix}{key}.", references))
+        elif isinstance(value, str) and (match := REFERENCE_PATTERN.match(value)):
+            if references is not None:
+                references[f"{prefix}{key}"] = match.group(1).replace("::", ".")
+        elif isinstance(value, str):
             out[f"{prefix}{key}"] = value
     return out
 

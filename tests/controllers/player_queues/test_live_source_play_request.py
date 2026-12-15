@@ -3,8 +3,7 @@ Tests for what a play request naming a live audio source does to the queue.
 
 A live source is not queue content: it plays on the player while the queue keeps
 its own items, so selecting it is the real operation and a play request naming one
-is forwarded there. Replaces the queue-release tests, which covered a source
-leaving a queue it can no longer be in.
+is forwarded there.
 """
 
 from typing import Any
@@ -101,8 +100,8 @@ async def test_a_source_media_item_is_selected_too() -> None:
     ctrl._handle_play_media.assert_not_awaited()
 
 
-async def test_ordinary_media_still_goes_to_the_queue() -> None:
-    """Anything that is not a live source is enqueued as before."""
+async def test_ordinary_media_goes_to_the_queue() -> None:
+    """Anything that is not a live source is enqueued."""
     ctrl = _controller()
 
     await ctrl.play_media(QUEUE_ID, _track(), QueueOption.PLAY)

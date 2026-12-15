@@ -414,7 +414,7 @@
   "provider.spotify.config_categories.developer_token": "开发者Token",
   "core.player_queues.config_entries.crossfade_duration.description": "曲目之间淡入淡出效果的持续时间（以秒为单位）。",
   "core.player_queues.config_entries.crossfade_duration.label": "标准淡入淡出时长",
-  "core.player_queues.config_entries.crossfade_mode.description": "启用淡入淡出功能时使用的淡入淡出类型。智能淡入淡出功能可实现曲目间的节拍匹配，需要在支持该功能的系统上安装智能淡入淡出分析提供程序；若该提供程序不可用，则会回退到标准模式。",
+  "core.player_queues.config_entries.crossfade_mode.description": "启用淡入淡出功能时使用的淡入淡出类型。智能淡入淡出功能可实现曲目间的节拍匹配，需要在支持该功能的系统上安装智能淡入淡出分析提供程序；若该提供程序不可用，则会回退到标准模式。播放器在使用“Continuous stream”播放方式时可淡入淡出；使用“Track by track, queued on the player”时，则需播放器支持。",
   "core.player_queues.config_entries.crossfade_mode.disabled_reasons.smart_crossfade": "此服务器不支持该功能：智能淡入淡出功能需要“智能淡入淡出”分析提供程序以及更大的音频缓冲区（平衡或更高）。",
   "core.player_queues.config_entries.crossfade_mode.label": "淡入淡出模式",
   "core.player_queues.config_entries.crossfade_mode.options.smart_crossfade": "智能淡入淡出（节拍同步）",

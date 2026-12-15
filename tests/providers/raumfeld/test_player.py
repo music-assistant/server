@@ -169,7 +169,7 @@ def test_sample_rates_are_chosen_per_room() -> None:
 
 def test_a_room_plays_the_rates_chosen_for_it() -> None:
     """The player declares no rates of its own, so the room's sample rate setting applies."""
-    assert _host_room_player().supported_sample_rates is None
+    assert _host_room_player().declares_supported_sample_rates is False
 
 
 def test_continuous_stream_is_the_default_playback_method() -> None:
@@ -177,7 +177,11 @@ def test_continuous_stream_is_the_default_playback_method() -> None:
     player = _host_room_player()
 
     assert player.default_playback_method is PlaybackMethod.CONTINUOUS
-    assert player.playback_methods == {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS}
+    assert player.playback_methods == {
+        PlaybackMethod.TRACK_BY_TRACK,
+        PlaybackMethod.PLAYER_QUEUE,
+        PlaybackMethod.CONTINUOUS,
+    }
     # the core adds the setting, with this default
     assert CONF_PLAYBACK_METHOD not in {entry.key for entry in PLAYER_CONFIG_ENTRIES}
 
@@ -188,7 +192,7 @@ def test_a_room_fetches_files() -> None:
 
 
 def test_a_room_plays_flac_by_default() -> None:
-    """Only WAV and MP3 are files, so a room gets none until its user picks such a quality."""
+    """A room starts on lossless compressed (FLAC), so a room joining the relay locks on cleanly."""
     assert _flow_player().output_codec is ContentType.FLAC
 
 
@@ -1274,13 +1278,14 @@ async def test_resuming_an_external_source_does_not_count_the_pause() -> None:
     player._attr_playback_state = PlaybackState.PAUSED
     player._attr_elapsed_time = 70.0
     player._attr_elapsed_time_last_updated = time.time() - 10
+    started = time.time()
     with (
         patch.object(player, "update_state"),
         patch.object(player, "_transport_action", AsyncMock()),
     ):
         await player.play()
     assert player._attr_elapsed_time == 70.0
-    assert time.time() - player._attr_elapsed_time_last_updated < 1
+    assert started <= player._attr_elapsed_time_last_updated <= time.time()
 
 
 async def test_a_poll_older_than_a_play_command_is_not_applied() -> None:

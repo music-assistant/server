@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from json import JSONDecodeError
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import quote
 
 import aiohttp.client_exceptions
 from music_assistant_models.config_entries import ConfigEntry
@@ -38,6 +39,8 @@ if TYPE_CHECKING:
 
     from music_assistant.mass import MusicAssistant
     from music_assistant.models import ProviderInstanceType
+
+API_BASE_URL = "https://www.theaudiodb.com/api/v2/json"
 
 SUPPORTED_FEATURES = {
     ProviderFeature.ARTIST_METADATA,
@@ -158,9 +161,9 @@ class AudioDbMetadataProvider(MetadataProvider):
             # for 100% accuracy we require the musicbrainz id for all lookups
             return None
         self.logger.debug("Fetching metadata for Artist %s on The Audio DB", artist.name)
-        if data := await self._get_data("artist-mb.php", i=artist.mbid):
-            if data.get("artists"):
-                metadata = self.__parse_artist(data["artists"][0])
+        if data := await self._get_data(f"lookup/artist_mb/{artist.mbid}"):
+            if data.get("lookup"):
+                metadata = self.__parse_artist(data["lookup"][0])
                 if metadata.description:
                     self.logger.debug(
                         "Found bio for %s on TheAudioDB in %s",
@@ -176,28 +179,32 @@ class AudioDbMetadataProvider(MetadataProvider):
             return None
         self.logger.debug("Fetching metadata for Album %s on The Audio DB", album.name)
         if mbid := album.get_external_id(ExternalID.MB_RELEASEGROUP):
-            result = await self._get_data("album-mb.php", i=mbid)
-            if result and result.get("album"):
-                adb_album = result["album"][0]
+            result = await self._get_data(f"lookup/album_mb/{mbid}")
+            if result and result.get("lookup"):
+                adb_album = result["lookup"][0]
                 return await self.__parse_album(album, adb_album)
             # if there was no match on mbid, there will certainly be no match by name
             return None
-        # fallback if no musicbrainzid: lookup by name
+        # fallback if no musicbrainzid: search by name, the search can't filter on the artist
+        # make sure to include the version in the album name
+        album_name = f"{album.name} {album.version}" if album.version else album.name
+        result = await self._get_data(f"search/album/{quote(album_name, safe='')}")
+        if not result or not result.get("search"):
+            return None
         for album_artist in album.artists:
-            # make sure to include the version in the album name
-            album_name = f"{album.name} {album.version}" if album.version else album.name
-            result = await self._get_data("searchalbum.php?", s=album_artist.name, a=album_name)
-            if result and result.get("album"):
-                for item in result["album"]:
-                    # some safety checks
-                    if album_artist.mbid:
-                        if album_artist.mbid != item["strMusicBrainzArtistID"]:
-                            continue
-                    elif not compare_strings(album_artist.name, item["strArtist"]):
+            for item in result["search"]:
+                # some safety checks
+                if album_artist.mbid:
+                    if album_artist.mbid != item["strMusicBrainzArtistID"]:
                         continue
-                    if compare_strings(album_name, item["strAlbum"], strict=False):
-                        # match found !
-                        return await self.__parse_album(album, item)
+                elif not compare_strings(album_artist.name, item["strArtist"]):
+                    continue
+                if compare_strings(album_name, item["strAlbum"], strict=False):
+                    # match found ! a search result only holds a few fields, so fetch the full one
+                    lookup = await self._get_data(f"lookup/album/{item['idAlbum']}")
+                    if lookup and lookup.get("lookup"):
+                        return await self.__parse_album(album, lookup["lookup"][0])
+                    return None
         return None
 
     async def get_track_metadata(self, track: Track) -> MediaItemMetadata | None:
@@ -205,38 +212,44 @@ class AudioDbMetadataProvider(MetadataProvider):
         if not self.config.get_value(CONF_ENABLE_TRACK_METADATA):
             return None
         if track.mbid:
-            result = await self._get_data("track-mb.php", i=track.mbid)
-            if result and result.get("track"):
-                return await self.__parse_track(track, result["track"][0])
+            result = await self._get_data(f"lookup/track_mb/{track.mbid}")
+            if result and result.get("lookup"):
+                adb_track = self._select_track_release(track, result["lookup"])
+                return await self.__parse_track(track, adb_track)
             # if there was no match on mbid, there will certainly be no match by name
             return None
-        # fallback if no musicbrainzid: lookup by name
+        # fallback if no musicbrainzid: search by name, the search can't filter on the artist
+        # make sure to include the version in the track name
+        track_name = f"{track.name} {track.version}" if track.version else track.name
+        result = await self._get_data(f"search/track/{quote(track_name, safe='')}")
+        if not result or not result.get("search"):
+            return None
         for track_artist in track.artists:
-            # make sure to include the version in the album name
-            track_name = f"{track.name} {track.version}" if track.version else track.name
-            result = await self._get_data("searchtrack.php?", s=track_artist.name, t=track_name)
-            if result and result.get("track"):
-                for item in result["track"]:
-                    # some safety checks
-                    if track_artist.mbid:
-                        if track_artist.mbid != item["strMusicBrainzArtistID"]:
-                            continue
-                    elif not compare_strings(track_artist.name, item["strArtist"]):
+            for item in result["search"]:
+                # some safety checks
+                if track_artist.mbid:
+                    if track_artist.mbid != item["strMusicBrainzArtistID"]:
                         continue
-                    if (
-                        track.album
-                        and (mb_rgid := track.album.get_external_id(ExternalID.MB_RELEASEGROUP))
-                        # AudioDb swapped MB Album ID and ReleaseGroup ID ?!
-                        and mb_rgid != item["strMusicBrainzAlbumID"]
-                    ):
-                        continue
-                    if track.album and not compare_strings(
-                        track.album.name, item["strAlbum"], strict=False
-                    ):
-                        continue
-                    if not compare_strings(track_name, item["strTrack"], strict=False):
-                        continue
-                    return await self.__parse_track(track, item)
+                elif not compare_strings(track_artist.name, item["strArtist"]):
+                    continue
+                if (
+                    track.album
+                    and (mb_rgid := track.album.get_external_id(ExternalID.MB_RELEASEGROUP))
+                    # AudioDb swapped MB Album ID and ReleaseGroup ID ?!
+                    and mb_rgid != item["strMusicBrainzAlbumID"]
+                ):
+                    continue
+                if track.album and not compare_strings(
+                    track.album.name, item["strAlbum"], strict=False
+                ):
+                    continue
+                if not compare_strings(track_name, item["strTrack"], strict=False):
+                    continue
+                # a search result only holds a few fields, so fetch the full one
+                lookup = await self._get_data(f"lookup/track/{item['idTrack']}")
+                if lookup and lookup.get("lookup"):
+                    return await self.__parse_track(track, lookup["lookup"][0])
+                return None
         return None
 
     def __parse_artist(self, artist_obj: dict[str, Any]) -> MediaItemMetadata:
@@ -416,15 +429,44 @@ class AudioDbMetadataProvider(MetadataProvider):
             return value, "en"
         return None, None
 
+    @staticmethod
+    def _select_track_release(track: Track, adb_tracks: list[dict[str, Any]]) -> dict[str, Any]:
+        """
+        Return TheAudioDB's record of the track on its own album, or the first record.
+
+        :param track: Track the records were looked up for.
+        :param adb_tracks: TheAudioDB's records of the recording, one per release it is on.
+        """
+        if track.album:
+            if mb_rgid := track.album.get_external_id(ExternalID.MB_RELEASEGROUP):
+                for adb_track in adb_tracks:
+                    # strMusicBrainzAlbumID holds the release group id
+                    if adb_track["strMusicBrainzAlbumID"] == mb_rgid:
+                        return adb_track
+            for adb_track in adb_tracks:
+                if compare_album_name(track.album.name, adb_track["strAlbum"]):
+                    return adb_track
+        return adb_tracks[0]
+
     # None here only signals a failed request (a miss still returns a body), so don't cache it
     @use_cache(86400 * 90, persistent=True, cache_none=False)  # Cache for 90 days
-    async def _get_data(self, /, endpoint: str, **kwargs: Any) -> dict[str, Any] | None:
-        """Get data from api."""
-        url = f"https://theaudiodb.com/api/v1/json/{app_var('theaudiodb_api_key')}/{endpoint}"
+    async def _get_data(self, /, endpoint: str) -> dict[str, Any] | None:
+        """
+        Get data from TheAudioDB's API, or None if the request failed.
+
+        :param endpoint: Endpoint path with its (url-quoted) parameters, e.g. ``lookup/album/123``.
+        """
+        url = f"{API_BASE_URL}/{endpoint}"
+        headers = {"X-API-KEY": app_var("theaudiodb_api_key")}
         async with (
             self.throttler,
-            self.mass.http_session.get(url, params=kwargs, ssl=False) as response,
+            self.mass.http_session.get(url, headers=headers) as response,
         ):
+            # a miss is a regular answer, an error status (e.g. a rejected key) is a failure
+            if response.status != 200:
+                self.logger.warning("Failed to retrieve %s: HTTP %s", endpoint, response.status)
+                self.logger.debug(await response.text())
+                return None
             try:
                 result = cast("dict[str, Any]", await response.json())
             except (

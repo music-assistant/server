@@ -2025,6 +2025,151 @@ async def test_enrich_provider_mappings_searches_non_streaming_provider_when_opt
     assert result.matches == (filesystem_match,)
 
 
+def _local_and_streaming_providers() -> dict[str, MagicMock]:
+    """Build a streaming provider that sorts before a local one by instance id."""
+    deezer_provider = MagicMock(spec=MusicProvider)
+    deezer_provider.name = "Deezer"
+    deezer_provider.instance_id = "deezer_1"
+    deezer_provider.domain = "deezer"
+    deezer_provider.available = True
+    deezer_provider.is_streaming_provider = True
+    plex_provider = MagicMock(spec=MusicProvider)
+    plex_provider.name = "Plex"
+    plex_provider.instance_id = "plex_1"
+    plex_provider.domain = "plex"
+    plex_provider.available = True
+    plex_provider.is_streaming_provider = False
+    return {"deezer_1": deezer_provider, "plex_1": plex_provider}
+
+
+@pytest.mark.parametrize(
+    ("skip_streaming_after_local_match", "searched_instances"),
+    [
+        pytest.param(True, ["plex_1"], id="skip"),
+        pytest.param(False, ["deezer_1", "plex_1"], id="search-all"),
+    ],
+)
+async def test_enrich_provider_mappings_skips_streaming_after_local_match(
+    music: MusicController,
+    skip_streaming_after_local_match: bool,
+    searched_instances: list[str],
+) -> None:
+    """A local match makes the streaming search unnecessary only when asked for."""
+    source = create_track("spotify_1", "source")
+    library_track = create_track("plex_1", "plex-track")
+    library_track.provider = "library"
+    library_track.item_id = "42"
+    plex_match = TrackProviderMatch(
+        track=library_track,
+        mapping=next(iter(library_track.provider_mappings)),
+        confidence=TrackMatchConfidence.LIKELY,
+    )
+    providers = _local_and_streaming_providers()
+    searched: list[str] = []
+
+    async def find_match(
+        _track: Track, provider: MusicProvider, **_kwargs: object
+    ) -> TrackProviderMatchResult:
+        searched.append(provider.instance_id)
+        if provider.instance_id == "plex_1":
+            return TrackProviderMatchResult(match=plex_match)
+        return TrackProviderMatchResult()
+
+    with (
+        patch.object(music.tracks, "get_library_match", AsyncMock(return_value=library_track)),
+        patch.object(music.tracks, "_get_full_track_album", AsyncMock(return_value=None)),
+        patch.object(music.tracks, "find_provider_match", AsyncMock(side_effect=find_match)),
+        patch.object(
+            music.mass,
+            "get_provider",
+            side_effect=lambda instance_id, **_kwargs: providers[instance_id],
+        ),
+    ):
+        result = await music.tracks.enrich_provider_mappings(
+            source,
+            provider_instance_ids=set(providers),
+            skip_streaming_after_local_match=skip_streaming_after_local_match,
+        )
+
+    assert sorted(searched) == searched_instances
+    assert result.matches == (plex_match,)
+
+
+async def test_enrich_provider_mappings_searches_all_streaming_without_local_match(
+    music: MusicController,
+) -> None:
+    """Without a local match, every streaming provider is still searched."""
+    source = create_track("spotify_1", "source")
+    providers = _local_and_streaming_providers()
+    tidal_provider = MagicMock(spec=MusicProvider)
+    tidal_provider.name = "Tidal"
+    tidal_provider.instance_id = "tidal_1"
+    tidal_provider.domain = "tidal"
+    tidal_provider.available = True
+    tidal_provider.is_streaming_provider = True
+    providers["tidal_1"] = tidal_provider
+    searched: list[str] = []
+
+    async def find_match(
+        _track: Track, provider: MusicProvider, **_kwargs: object
+    ) -> TrackProviderMatchResult:
+        searched.append(provider.instance_id)
+        streaming_track = create_track(provider.instance_id, f"{provider.domain}-track")
+        return TrackProviderMatchResult(
+            match=TrackProviderMatch(
+                track=streaming_track,
+                mapping=next(iter(streaming_track.provider_mappings)),
+                confidence=TrackMatchConfidence.LIKELY,
+            )
+        )
+
+    with (
+        patch.object(music.tracks, "get_library_match", AsyncMock(return_value=None)),
+        patch.object(music.tracks, "_get_full_track_album", AsyncMock(return_value=None)),
+        patch.object(music.tracks, "find_provider_match", AsyncMock(side_effect=find_match)),
+        patch.object(
+            music.mass,
+            "get_provider",
+            side_effect=lambda instance_id, **_kwargs: providers[instance_id],
+        ),
+    ):
+        result = await music.tracks.enrich_provider_mappings(
+            source,
+            provider_instance_ids=set(providers),
+            skip_streaming_after_local_match=True,
+        )
+
+    assert sorted(searched) == ["deezer_1", "tidal_1"]
+    assert len(result.matches) == 2
+
+
+async def test_enrich_provider_mappings_skips_streaming_for_mapped_local_copy(
+    music: MusicController,
+) -> None:
+    """A track that already has a local copy is not searched on streaming providers."""
+    source = create_track("plex_1", "source")
+    find_provider_match = AsyncMock()
+    providers = _local_and_streaming_providers()
+
+    with (
+        patch.object(music.tracks, "get_library_match", AsyncMock(return_value=None)),
+        patch.object(music.tracks, "find_provider_match", find_provider_match),
+        patch.object(
+            music.mass,
+            "get_provider",
+            side_effect=lambda instance_id, **_kwargs: providers[instance_id],
+        ),
+    ):
+        result = await music.tracks.enrich_provider_mappings(
+            source,
+            provider_instance_ids=set(providers),
+            skip_streaming_after_local_match=True,
+        )
+
+    find_provider_match.assert_not_awaited()
+    assert result.track.provider_mappings == source.provider_mappings
+
+
 async def test_enrich_provider_mappings_hydrates_evidence_from_wider_allowed_scope(
     music: MusicController,
 ) -> None:

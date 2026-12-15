@@ -22,8 +22,10 @@ Flag it in review, and never write it yourself, when a change would:
 - walk a service's catalogue for one user action or background job: requests per album, track
   or page of an artist's discography or a service listing, so the count grows with the
   catalogue. Never build what a service has no endpoint for that way (an artist's tracks from
-  all of its albums), and cap catalogue listings (an artist's albums stop at 100 releases).
-  Paging through the user's own library, through the throttler, is fine
+  all of its albums), and cap catalogue listings (an artist's albums stop at 100 releases per
+  request; a listing loads the service's next page only when the user scrolls past its end,
+  at most 2 pages per request). Paging through the user's own library, through the throttler,
+  is fine
 - bypass a throttler, or keep sending requests while a service has asked us to wait
 - write decoded audio from a streaming provider to disk
 - bypass a subscription tier, regional availability, or a service's stated concurrent-stream
@@ -33,8 +35,9 @@ Flag it in review, and never write it yourself, when a change would:
 Some guards in the codebase exist only for this reason and read as removable if you do not know
 that — the readrate pacing on the stream endpoints, the filesystem-only restriction on
 background audio analysis, and the artist tracks listing that stays empty for a provider without
-an artist tracks endpoint. Leave them in place. `DEVELOPMENT.md` carries the same rules for
-provider authors.
+an artist tracks endpoint. Leave them in place.
+[Rules for providers that stream](https://contributors.music-assistant.io/providers/streaming-rules/)
+carries the same rules for provider authors.
 
 ## Development Commands
 
@@ -57,6 +60,8 @@ Providers are modular: music (sources), player (speakers), metadata (art/lyrics)
 Each provider has at least `__init__.py` (logic) and `manifest.json` (metadata/config schema).
 
 Check `helpers/` for reusable utilities before writing new ones.
+
+A recommendation row is off by default (`enabled_by_default=False`). Turning a row on for every user needs the core team's agreement, so a new row from a contribution stays off.
 
 ## Code Style
 
@@ -95,6 +100,14 @@ The longer explanation of how a controller or a provider works lives in a `READM
 
 A change that makes such a README wrong or incomplete updates it in the same PR. A new controller, or a provider whose design needs explaining, comes with one.
 
+## Event loop
+
+The server runs on one event loop, which also feeds audio to the players. Code that holds it for a few hundred milliseconds makes playback stutter, and the loop watchdog logs it.
+
+- A loop over a listing that can grow large (podcast episodes, a library, a long playlist) suspends in every round. An `await` that returns without suspending, such as a cache hit, does not count: add `await asyncio.sleep(0)`. This holds both for an async generator that builds the items and for code that reads all items of one.
+- Read a whole async listing with `collect_cooperatively` from `helpers/util.py`, not with `[x async for x in ...]`.
+- Blocking I/O and heavy CPU work run in a thread (`asyncio.to_thread`), never in a coroutine.
+
 ## Data changes need migrations
 
 Config entries and database rows are live user data. A renamed key, a changed type, a value that
@@ -113,6 +126,7 @@ library migration resets the database and costs the user a full rescan.
 
 - All PRs target `dev` (primary development branch). `stable` is for production releases.
 - PRs labeled `bugfix` + `backport-to-stable` are automatically backported to `stable` — use only for bugs also present in `stable`.
+- Tick the `noteworthy-change` box in the PR template for a change users would want to read about in the release blog post. CI applies the label.
 - Backporting a **schema change** permanently diverges `DB_SCHEMA_VERSION` between the branches and needs an extra dev-side guard migration; see `music_assistant/controllers/music/README.md`.
 
 ## Debugging

@@ -1353,12 +1353,11 @@ def test_a_group_plays_the_rates_every_room_plays() -> None:
     bar, sofa = players["Bar"], players["Sofa"]
     _allow(bar, 192000)
     _allow(sofa, 96000)
-    rates = bar.supported_sample_rates
-    assert rates is not None
+    rates = bar.get_supported_sample_rates()
     assert max(rate for rate, _ in rates) == 96000
     assert (96000, 24) in rates
     # a room on its own plays what its own setting allows
-    assert sofa.supported_sample_rates is None
+    assert sofa.declares_supported_sample_rates is False
 
 
 def _allow_16_bit(player: RaumfeldPlayer, max_rate: int) -> None:

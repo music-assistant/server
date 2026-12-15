@@ -603,13 +603,11 @@ class SnapCastProvider(PlayerProvider):
             stream_name += hashlib.md5(media.uri.encode()).hexdigest()[:6]
             name_suffix = MASS_ANNOUNCEMENT_POSTFIX
         elif media.media_type == MediaType.AUDIO_SOURCE and media.source_id:
-            # AudioSource queue items: scope the stream to the queue (media.source_id).
-            # Append a short hash of the queue_item_id so a queue rapidly
-            # re-selecting the same source (AudioSource A → track → AudioSource A
-            # again) cannot collide with a half-torn-down stream of the same
-            # name (destroy_on_stop is async; the create lookup can run before
-            # the delete completes). queue_item_id is fresh per play_media so
-            # this gives us a unique key per selection.
+            # a live source: scope the stream to the player that owns it (media.source_id).
+            # A queue_item_id, which a selected source does not carry, would add a
+            # short hash so a quick re-select cannot collide with a half-torn-down
+            # stream of the same name (destroy_on_stop is async; the create lookup
+            # can run before the delete completes).
             uniq = (
                 hashlib.md5(media.queue_item_id.encode()).hexdigest()[:6]
                 if media.queue_item_id

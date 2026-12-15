@@ -105,7 +105,7 @@ async def test_playback_method_is_offered_and_queued_on_the_player_by_default(
     assert len(playback_method_entries) == 1
     assert playback_method_entries[0].default_value == "player_queue"
     assert [(option.value, option.disabled) for option in playback_method_entries[0].options] == [
-        ("track_by_track", True),
+        ("track_by_track", False),
         ("player_queue", False),
         ("continuous", False),
     ]

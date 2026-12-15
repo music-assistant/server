@@ -9,7 +9,7 @@ from music_assistant.constants import create_sample_rates_config_entry
 
 MASS_APP_ID = "C35B0678"
 APP_MEDIA_RECEIVER = "CC1AD845"
-SENDSPIN_CAST_APP_ID = "DD107DDB"
+SENDSPIN_CAST_APP_ID = "938CBF87"
 SENDSPIN_CAST_NAMESPACE = "urn:x-cast:sendspin"
 CONF_USE_MASS_APP = "use_mass_app"
 CONF_DEFER_IDLE_VOLUME = "defer_idle_volume"
@@ -42,7 +42,8 @@ MULTICHANNEL_RECHECK_INTERVAL = 600
 # default to disabled, so Sendspin over Cast is opt-in per device.
 SENDSPIN_CAST_EXPERIMENTAL_NOTE = "sendspin_cast_experimental"
 
-# Marker on a Cast player whose receiver reported it cannot run the Sendspin client.
+# Marker on a Cast player whose receiver cannot run the Sendspin client: it reported so,
+# or refused or never answered the launch of the Sendspin Cast App.
 # Kept on the Cast player rather than on the bridge, which is removed for good once set.
 CONF_SENDSPIN_UNSUPPORTED = "sendspin_unsupported"
 
@@ -98,15 +99,15 @@ CONF_ENTRY_SAMPLE_RATES_CAST_GROUP = create_sample_rates_config_entry(
     safe_max_bit_depth=16,
 )
 
-# Measured defaults for known Cast models.
+# Defaults for known Cast models.
 CAST_MODEL_STATIC_DELAY: dict[tuple[str, str], int] = {
-    ("Google Inc.", "Google Home Mini"): 330,
-    ("Google Inc.", "Google Nest Mini"): 427,
-    ("Google Inc.", "Chromecast Audio"): 335,
-    ("Google Inc.", "Google Nest Hub"): 188,
-    ("LG Electronics", "LG SPx"): 370,
+    ("Google Inc.", "Google Home Mini"): 90,
+    ("Google Inc.", "Google Nest Mini"): 227,
+    ("Google Inc.", "Chromecast Audio"): 135,
+    ("Google Inc.", "Google Nest Hub"): 0,
+    ("LG Electronics", "LG SPx"): 170,
 }
-CAST_FALLBACK_STATIC_DELAY = 330
+CAST_FALLBACK_STATIC_DELAY = 130
 
 
 def get_cast_model_static_delay(manufacturer: str, model: str) -> int:

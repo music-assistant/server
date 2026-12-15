@@ -153,6 +153,23 @@ def test_version_extract_sequential_passes(test_str: str, expected: tuple[str, s
     assert util.parse_title_and_version(test_str) == expected
 
 
+@pytest.mark.parametrize(
+    ("test_str", "expected"),
+    [
+        (
+            "Puccini: Tosca (1964 - London) - Callas Live Remastered",
+            ("Puccini: Tosca (1964 - London)", "Callas Live Remastered"),
+        ),
+        ("Track [A - B] - Live", ("Track [A - B]", "Live")),
+    ],
+)
+def test_version_extract_ignores_hyphen_inside_brackets(
+    test_str: str, expected: tuple[str, str]
+) -> None:
+    """A " - " inside brackets does not start the version."""
+    assert util.parse_title_and_version(test_str) == expected
+
+
 def test_with_handling_in_titles() -> None:
     """Test 'with' handling - preserved in title, stripped as featuring credit."""
     # 'with you' (preserved as title word)
@@ -451,6 +468,44 @@ def test_get_primary_ip_address_from_zeroconf_no_addresses() -> None:
     mock_info = _mock_service_info([], [])
     assert util.get_primary_ip_address_from_zeroconf(mock_info) is None
     assert util.get_primary_ip_address_from_zeroconf(mock_info, prefer_ipv6=True) is None
+
+
+def test_get_ip_addresses_from_zeroconf_keeps_the_record_order_per_version() -> None:
+    """All usable addresses come back, the preferred version first, each in the record's order."""
+    mock_info = _mock_service_info(
+        ["192.168.1.11", "127.0.0.1", "192.168.1.3", "169.254.1.1", "0.0.0.0"],
+        ["fe80::1", "fd00::2", "::1", "fd00::1", "::"],
+    )
+
+    assert util.get_ip_addresses_from_zeroconf(mock_info) == [
+        "192.168.1.11",
+        "192.168.1.3",
+        "fd00::2",
+        "fd00::1",
+    ]
+    assert util.get_ip_addresses_from_zeroconf(mock_info, prefer_ipv6=True) == [
+        "fd00::2",
+        "fd00::1",
+        "192.168.1.11",
+        "192.168.1.3",
+    ]
+
+
+def test_get_ip_addresses_from_zeroconf_no_addresses() -> None:
+    """A record without usable addresses gives an empty list."""
+    mock_info = _mock_service_info(["127.0.0.1"], ["fe80::1"])
+    assert util.get_ip_addresses_from_zeroconf(mock_info) == []
+
+
+def test_get_primary_ip_address_from_zeroconf_is_the_first_address() -> None:
+    """The primary address is the first of all usable addresses, not the lowest one."""
+    mock_info = _mock_service_info(["192.168.1.11", "192.168.1.3"], ["fd00::2", "fd00::1"])
+
+    for prefer_ipv6 in (False, True):
+        addresses = util.get_ip_addresses_from_zeroconf(mock_info, prefer_ipv6=prefer_ipv6)
+        primary = util.get_primary_ip_address_from_zeroconf(mock_info, prefer_ipv6=prefer_ipv6)
+        assert primary == addresses[0]
+    assert util.get_primary_ip_address_from_zeroconf(mock_info) == "192.168.1.11"
 
 
 def _make_mock_adapter(

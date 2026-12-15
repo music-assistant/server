@@ -285,7 +285,9 @@ async def test_a_member_gets_the_stream_of_a_group_with_a_minted_id(scenario: Sc
 
     assert raw is stream.subscribe_raw.return_value
     assert converted is stream.get_stream.return_value
-    stream.get_stream.assert_called_once_with(output_format=other_format)
+    # the stream knows its subscriber by the name of the member
+    stream.subscribe_raw.assert_called_once_with("Player A")
+    stream.get_stream.assert_called_once_with(output_format=other_format, member="Player A")
 
 
 async def test_the_queue_of_a_group_is_no_stream_it_shares(scenario: Scenario) -> None:

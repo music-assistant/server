@@ -57,7 +57,7 @@ def test_a_renderer_plays_track_by_track_only_when_it_lists_the_next_track_actio
 
     for feature in (PlayerFeature.ENQUEUE, PlayerFeature.GAPLESS_PLAYBACK):
         assert (feature in player.supported_features) is has_next_transport_uri
-    assert player.requires_flow_mode is not has_next_transport_uri
+    assert (PlaybackMethod.PLAYER_QUEUE in player.playback_methods) is has_next_transport_uri
 
 
 async def test_playback_method_follows_the_default_of_every_player() -> None:

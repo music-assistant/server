@@ -9,11 +9,13 @@ from unittest.mock import MagicMock
 import pytest
 from music_assistant_models.enums import EventType, PlayerType
 from music_assistant_models.event import MassEvent
-from music_assistant_models.player import PlayerMedia
+from music_assistant_models.player import PlayerMedia, PlayerSource
 
+from music_assistant.controllers.players import PlayerController
 from music_assistant.helpers.player import (
     PlayerAvailabilityTracker,
     can_start_playback,
+    get_active_queue_or_source,
     get_available_player,
     served_duration,
 )
@@ -265,3 +267,62 @@ def test_the_seconds_left_after_a_seek_are_told_whole(url: str, served: int) -> 
 
     assert served_duration(media, url) == served
     assert type(served_duration(media, url)) is int
+
+
+def _make_players(*players: SimpleNamespace, queues: dict[str, Any] | None = None) -> Any:
+    """
+    Create a mass mock that knows the given players, and the queues they play.
+
+    :param players: The players, by their player_id.
+    :param queues: The active queue of a player, by its player_id.
+    """
+    mass = MagicMock()
+    mass.config.get_raw_core_config_value.return_value = "INFO"
+    mass.players = PlayerController(mass)
+    mass.players._players.update({player.player_id: player for player in players})
+    mass.player_queues.get.side_effect = (queues or {}).get
+    return mass
+
+
+def _player(player_id: str, **attributes: Any) -> Any:
+    """Return a player that plays on its own, with the given attributes set."""
+    values: dict[str, Any] = {
+        "available": True,
+        "enabled": True,
+        "synced_to": None,
+        "active_group": None,
+        "active_source": None,
+        "source_list": [],
+    }
+    return SimpleNamespace(player_id=player_id, **{**values, **attributes})
+
+
+def test_a_group_member_plays_the_source_of_its_group() -> None:
+    """The source a group plays is looked up on the group, not on its member."""
+    source = PlayerSource(id="source://input", name="Input")
+    group = _player("group", active_source=source.id, source_list=[source])
+    member = _player("member", active_group="group", active_source=source.id)
+    mass = _make_players(group, member)
+
+    assert get_active_queue_or_source(mass, member) is source
+
+
+def test_a_sync_child_plays_the_queue_of_its_leader() -> None:
+    """The queue a sync child plays is the active queue of its leader."""
+    queue: Any = SimpleNamespace(queue_id="leader")
+    member = _player("member", synced_to="leader")
+    leader = _player("leader", active_source="leader")
+    mass = _make_players(member, leader, queues={"leader": queue})
+
+    assert get_active_queue_or_source(mass, member) is queue
+
+
+def test_the_own_queue_of_a_registering_player_is_not_known() -> None:
+    """A player that names its own queue before that queue exists plays nothing known."""
+    player = _player(
+        "player",
+        active_source="player",
+        source_list=[PlayerSource(id="player", name="Music Assistant Queue")],
+    )
+
+    assert get_active_queue_or_source(_make_players(player), player) is None

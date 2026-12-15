@@ -13,7 +13,7 @@ from collections.abc import AsyncGenerator, Callable, Coroutine, Iterator
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, PropertyMock, patch
 
 import pytest
 from music_assistant_models.auth import User, UserRole
@@ -135,6 +135,10 @@ async def music(mass_minimal: MusicAssistant) -> AsyncGenerator[MusicController]
     mass_minimal.streams = MagicMock()
     mass_minimal.streams.audio_analysis.get_track_audio_metadata = AsyncMock(return_value=None)
     mass_minimal.metadata = MagicMock()
+    # MusicBrainz as the real controller finds it: on the providers this server loaded
+    type(mass_minimal.metadata).musicbrainz = PropertyMock(
+        side_effect=lambda: mass_minimal.get_provider("musicbrainz")
+    )
     await mass_minimal.cache._setup_database()
     await controller._setup_database()
     mass_minimal._providers = {}
@@ -1145,10 +1149,10 @@ async def test_details_of_a_track_are_fetched_as_the_queue_user(music: MusicCont
     assert cast("Track", item.media_item).uri == f"{MINE}://track/t9"
 
 
-async def test_details_of_a_track_are_fetched_as_before_for_the_queue_user(
+async def test_only_a_track_without_a_cover_is_fetched_for_the_queue_user(
     music: MusicController,
 ) -> None:
-    """For the user the queue plays for, a track is fetched, or left as it is, as ever."""
+    """For the user the queue plays for, a track without a cover is fetched, another kept."""
     without_cover = _provider_track(MINE, "t8", image=False)
     with_cover = _provider_track(MINE, "t9")
     # the cover a queued track keeps is the one of its album
@@ -1350,12 +1354,12 @@ async def test_external_track_stays_a_source_of_a_dynamic_queue(music: MusicCont
     ctrl._set_transitioning = Mock()
     ctrl.update_next_item_on_player = Mock()
     ctrl.is_smart_shuffle_active = Mock(return_value=False)
-    ctrl._managed_pool.fill = AsyncMock(return_value=[first, gone])
+    ctrl._managed_pool.fill = AsyncMock(return_value=[ResolvedItem(first), ResolvedItem(gone)])
     await ctrl._enter_dynamic_mode(QUEUE_ID, QueueOption.ADD)
     assert _media_items(ctrl) == [playing, first]
 
     # and when the mix is topped up
-    ctrl._managed_pool.fill = AsyncMock(return_value=[gone, second])
+    ctrl._managed_pool.fill = AsyncMock(return_value=[ResolvedItem(gone), ResolvedItem(second)])
     await ctrl._fill_dynamic_tracks(QUEUE_ID)
     assert _media_items(ctrl) == [playing, first, second]
 

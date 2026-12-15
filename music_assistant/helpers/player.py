@@ -11,7 +11,8 @@ from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 
 if TYPE_CHECKING:
     from music_assistant_models.event import MassEvent
-    from music_assistant_models.player import PlayerMedia
+    from music_assistant_models.player import PlayerMedia, PlayerSource
+    from music_assistant_models.player_queue import PlayerQueue
 
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.player import Player
@@ -150,6 +151,25 @@ def can_start_playback(mass: MusicAssistant, player_id: str) -> bool:
         for member_id in {*player.group_members, *player.static_group_members}
         if member_id != player.player_id
     )
+
+
+def get_active_queue_or_source(
+    mass: MusicAssistant, player: Player
+) -> PlayerQueue | PlayerSource | None:
+    """
+    Return the queue the playback owner of a player plays, or else the source it plays.
+
+    :param mass: The MusicAssistant instance.
+    :param player: The player, also one that hears its sync leader or group.
+    :return: None when neither is known.
+    """
+    owner = mass.players.get_playback_owner(player)
+    if queue := mass.players.get_active_queue(owner):
+        return queue
+    if owner.active_source == owner.player_id:
+        # the own queue of a player that is still registering
+        return None
+    return next((x for x in owner.source_list if x.id == owner.active_source), None)
 
 
 class PlayerAvailabilityTracker:

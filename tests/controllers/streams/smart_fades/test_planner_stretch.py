@@ -30,7 +30,7 @@ from music_assistant.controllers.streams.smart_fades.planner.policies import (
     default_policies,
 )
 from music_assistant.models.audio_analysis import AudioAnalysisData
-from tests.controllers.streams.smart_fades.conftest import _analysis_with_bands
+from tests.controllers.streams.smart_fades.planner_rig import analysis_with_bands
 
 LOGGER = logging.getLogger(__name__)
 # the outgoing buffer starts here for a 45 s buffer on a 240 s track
@@ -40,7 +40,7 @@ _T = np.arange(1800) * (240.0 / 1800)
 
 def _kicked(bpm: float = 120.0) -> AudioAnalysisData:
     """Build a 240 s track that kicks throughout."""
-    return _analysis_with_bands(0.5, 0.3, 0.3, 0.3, bpm=bpm)
+    return analysis_with_bands(0.5, 0.3, 0.3, 0.3, bpm=bpm)
 
 
 def _plain(bpm: float) -> AudioAnalysisData:
@@ -59,7 +59,7 @@ def _plain(bpm: float) -> AudioAnalysisData:
 
 def _beatless_intro() -> AudioAnalysisData:
     """Build a 122 BPM track without a kick for its first 40 s."""
-    return _analysis_with_bands(np.where(_T < 40.0, 0.02, 0.5), 0.3, 0.3, 0.3, bpm=122.0)
+    return analysis_with_bands(np.where(_T < 40.0, 0.02, 0.5), 0.3, 0.3, 0.3, bpm=122.0)
 
 
 def _plan(fade_out: AudioAnalysisData, fade_in: AudioAnalysisData) -> TransitionPlan:
@@ -155,7 +155,7 @@ class TestStretchScenarios:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A kickless stretch window still ramps when both decks kick in the overlap."""
-        out = _analysis_with_bands(np.where((_T >= 210.0) & (_T < 222.0), 0.02, 0.5), 0.3, 0.3, 0.3)
+        out = analysis_with_bands(np.where((_T >= 210.0) & (_T < 222.0), 0.02, 0.5), 0.3, 0.3, 0.3)
         inc = _kicked(122.0)
 
         plan = _plan(out, inc)
@@ -172,7 +172,7 @@ class TestStretchScenarios:
         breakdown = (_T >= 8.0) & (_T < 30.0)
         # quiet voice bands, so the rolling intro may cut into the breakdown
         quiet = np.where(breakdown, 0.05, 0.3)
-        inc = _analysis_with_bands(np.where(breakdown, 0.02, 0.5), quiet, quiet, 0.3, bpm=122.0)
+        inc = analysis_with_bands(np.where(breakdown, 0.02, 0.5), quiet, quiet, 0.3, bpm=122.0)
 
         plan = _plan(_kicked(), inc)
 
@@ -196,7 +196,7 @@ class TestStretchScenarios:
     def test_a_ragged_outro_past_the_mix_out_does_not_set_the_tempo(self) -> None:
         """Beats wandering through a quiet outro leave the deck on the tempo that plays."""
         outro = _T >= 228.0
-        out = _analysis_with_bands(np.where(outro, 0.02, 0.5), 0.3, 0.3, 0.3, bpm=125.0)
+        out = analysis_with_bands(np.where(outro, 0.02, 0.5), 0.3, 0.3, 0.3, bpm=125.0)
         steady = np.asarray(out.beats)[np.asarray(out.beats) < 228.0]
         wandering = steady[-1] + np.cumsum(0.48 + 0.06 * np.sin(np.arange(1, 26) * 0.9))
         beats = np.concatenate((steady, wandering))

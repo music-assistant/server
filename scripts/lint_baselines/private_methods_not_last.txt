@@ -1,9 +1,3 @@
 # Classes that define a public/dunder method below a private one, predating this check.
 # Private methods must live at the bottom of the class (see AGENTS.md).
 # Regenerate with: uv run -m scripts.check_method_order --update-baseline
-music_assistant/providers/_demo_audio_analysis_provider/__init__.py	3
-music_assistant/providers/bluesound/player.py	3
-music_assistant/providers/smart_playlist/__init__.py	8
-music_assistant/providers/sonic_analysis/vendored_clap/clap_wrapper.py	4
-music_assistant/providers/sonic_analysis/vendored_clap/models/htsat.py	7
-music_assistant/providers/soundcloud/__init__.py	7

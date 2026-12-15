@@ -134,7 +134,7 @@ CONF_ENTRY_RESTART_ON_JOIN = ConfigEntry(
     advanced=True,
 )
 
-# Per-player config entries (MA adds the flow sample-rate entry itself).
+# Per-player config entries.
 PLAYER_CONFIG_ENTRIES = [
     # The player does not set `requires_content_length`. The host's stream relay reconnects
     # and replays the stream from the start whenever the response carries a finite

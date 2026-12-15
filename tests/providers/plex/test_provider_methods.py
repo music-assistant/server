@@ -717,6 +717,8 @@ class TestSupportedFeaturesProperty:
         assert ProviderFeature.LIBRARY_ALBUMS in result
         assert ProviderFeature.LIBRARY_TRACKS in result
         assert ProviderFeature.LIBRARY_PLAYLISTS in result
+        assert ProviderFeature.PLAYLIST_TRACKS_EDIT in result
+        assert ProviderFeature.PLAYLIST_TRACKS_MOVE in result
         assert ProviderFeature.LIBRARY_AUDIOBOOKS not in result
         assert ProviderFeature.LIBRARY_PODCASTS not in result
 
@@ -731,6 +733,8 @@ class TestSupportedFeaturesProperty:
         assert ProviderFeature.LIBRARY_ALBUMS not in result
         assert ProviderFeature.LIBRARY_TRACKS not in result
         assert ProviderFeature.LIBRARY_PLAYLISTS not in result
+        assert ProviderFeature.PLAYLIST_TRACKS_EDIT not in result
+        assert ProviderFeature.PLAYLIST_TRACKS_MOVE not in result
         assert ProviderFeature.LIBRARY_PODCASTS not in result
 
     def test_podcasts_returns_only_podcast_features(self) -> None:
@@ -744,6 +748,8 @@ class TestSupportedFeaturesProperty:
         assert ProviderFeature.LIBRARY_ALBUMS not in result
         assert ProviderFeature.LIBRARY_TRACKS not in result
         assert ProviderFeature.LIBRARY_PLAYLISTS not in result
+        assert ProviderFeature.PLAYLIST_TRACKS_EDIT not in result
+        assert ProviderFeature.PLAYLIST_TRACKS_MOVE not in result
         assert ProviderFeature.LIBRARY_AUDIOBOOKS not in result
 
 

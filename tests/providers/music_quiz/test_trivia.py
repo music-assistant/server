@@ -343,9 +343,7 @@ def _with_musicbrainz(
     provider.get_release_year_by_track_name = AsyncMock(
         side_effect=lambda artist, track: (name_years or {}).get((artist, track))
     )
-    mass.get_provider = MagicMock(
-        side_effect=lambda domain: provider if domain == "musicbrainz" else None
-    )
+    mass.metadata.musicbrainz = provider
     return provider
 
 
@@ -1056,7 +1054,7 @@ async def test_prepare_round_keeps_library_years_without_musicbrainz() -> None:
     """Ground a release year question on library metadata when MusicBrainz is unavailable."""
     track = _with_isrc(_track("library", "Teardrop", release_year=1998), "ISRC-LIBRARY")
     quiz, mass = _quiz([track], providers=[_year_question_provider()])
-    mass.get_provider = MagicMock(return_value=None)
+    mass.metadata.musicbrainz = None
 
     game_round = await quiz.prepare_round(0, [])
 

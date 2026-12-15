@@ -6,7 +6,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from music_assistant_models.enums import ExternalID
 
+from music_assistant.mass import MusicAssistant
 from music_assistant.providers.spotify.provider import SpotifyProvider
+from tests.common import wait_for_cache_writes
 
 
 @pytest.fixture
@@ -27,6 +29,16 @@ def spotify_provider() -> SpotifyProvider:
     prov.mass = mass
 
     return prov
+
+
+@pytest.fixture
+async def cached_spotify_provider(
+    spotify_provider: SpotifyProvider, mass_minimal: MusicAssistant
+) -> SpotifyProvider:
+    """Return the SpotifyProvider, backed by a real cache."""
+    await mass_minimal.cache._setup_database()
+    spotify_provider.mass = mass_minimal
+    return spotify_provider
 
 
 @pytest.mark.asyncio
@@ -98,6 +110,22 @@ async def test_get_track_by_isrc_not_found(
     track = await spotify_provider.get_track_by_external_id("USZZZ9999999", ExternalID.ISRC)
 
     assert track is None
+    get_data_mock.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_get_track_by_isrc_not_found_is_cached(
+    cached_spotify_provider: SpotifyProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test an ISRC Spotify does not have is searched for once, then answered from the cache."""
+    get_data_mock = AsyncMock(return_value={"tracks": {"items": []}})
+    monkeypatch.setattr(cached_spotify_provider, "_get_data", get_data_mock)
+    lookup = cached_spotify_provider.get_track_by_external_id
+
+    assert await lookup("USZZZ9999999", ExternalID.ISRC) is None
+    await wait_for_cache_writes(cached_spotify_provider.mass)
+    assert await lookup("USZZZ9999999", ExternalID.ISRC) is None
+
     get_data_mock.assert_called_once()
 
 
@@ -203,6 +231,22 @@ async def test_get_album_by_upc_not_found(
 
     assert album is None
     get_data_mock.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_get_album_by_upc_not_found_is_cached(
+    cached_spotify_provider: SpotifyProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test a UPC Spotify does not have is searched for once, then answered from the cache."""
+    get_data_mock = AsyncMock(return_value={"albums": {"items": []}})
+    monkeypatch.setattr(cached_spotify_provider, "_get_data", get_data_mock)
+    lookup = cached_spotify_provider.get_album_by_external_id
+
+    assert await lookup("00602547924766", ExternalID.BARCODE) is None
+    await wait_for_cache_writes(cached_spotify_provider.mass)
+    assert await lookup("00602547924766", ExternalID.BARCODE) is None
+
+    get_data_mock.assert_called_once()
 
 
 @pytest.mark.asyncio

@@ -7,10 +7,12 @@ on:
   push:
     branches:
       - stable
+      - rc
       - dev
   pull_request:
     branches:
       - stable
+      - rc
       - dev
   merge_group:
   workflow_dispatch:
@@ -51,7 +53,7 @@ jobs:
       base_image_version: ${{ steps.pytest.outputs.base_image_version }}
     steps:
       - name: Check out code from GitHub
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ inputs.ref || github.ref }}
       # On PRs, run only the tests affected by the changed files: a PR touching a
@@ -79,7 +81,8 @@ jobs:
             "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" \
             --jq '.[] | .filename, (.previous_filename // empty)' | python3 scripts/ci_test_scope.py
       # Tests run in the production base image (Dockerfile.base) pinned in release.yml for
-      # the branch this code ships from: stable's pin for stable, the nightly pin otherwise.
+      # the branch this code ships from: stable's pin for stable, the RC pin for rc, the nightly
+      # pin otherwise.
       - name: Determine test container and shards
         id: pytest
         env:
@@ -89,6 +92,7 @@ jobs:
         run: |
           case "$TARGET_BRANCH" in
             stable | refs/heads/stable) pin=BASE_IMAGE_VERSION_STABLE ;;
+            rc | refs/heads/rc) pin=BASE_IMAGE_VERSION_RC ;;
             *) pin=BASE_IMAGE_VERSION_NIGHTLY ;;
           esac
           version="$INPUT_VERSION"
@@ -115,7 +119,7 @@ jobs:
       pull-requests: read
     steps:
       - name: Check out code from GitHub
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ inputs.ref || github.ref }}
       - name: Warn on out-of-scope provider changes
@@ -136,7 +140,7 @@ jobs:
       pull-requests: read
     steps:
       - name: Check out code from GitHub
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ inputs.ref || github.ref }}
       - name: Set up Python
@@ -160,7 +164,7 @@ jobs:
 
     steps:
       - name: Check out code from GitHub
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ inputs.ref || github.ref }}
       - name: Set up Python
@@ -169,7 +173,7 @@ jobs:
           python-version-file: ".python-version"
           check-latest: true
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: |
@@ -210,11 +214,11 @@ jobs:
       - name: Install build tools
         run: apt-get update && apt-get install -y --no-install-recommends git build-essential curl gpg gpg-agent
       - name: Check out code from GitHub
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ inputs.ref || github.ref }}
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: |

@@ -14,12 +14,17 @@ from music_assistant.constants import (
     CONF_AI_DEFAULT_ENGINES_MIGRATED,
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED,
     CONF_APPLE_MUSIC_SYNC_SCHEDULE_MIGRATED,
+    CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED,
     CONF_EMBY_ALBUM_ARTISTS_HEAL_MIGRATED,
     CONF_EMBY_ALBUM_ARTISTS_HEAL_PENDING,
+    CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
+    CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
+    CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
     CONF_PLAYER_SPLIT_SESSION_ONLY,
     CONF_PLAYER_SPLIT_TREE,
     CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED,
     ENCRYPT_SUFFIX,
+    MIN_CROSSFADE_DURATION,
 )
 from music_assistant.controllers.config.migrations import (
     PROVIDER_SETUP_FLOW_DEFAULTS,
@@ -31,12 +36,21 @@ from music_assistant.controllers.config.migrations import (
     _migrate_artist_catalogue_selection,
     _migrate_bluesound_http_profile,
     _migrate_bose_soundtouch_presets,
+    _migrate_cast_sendspin_static_delays,
+    _migrate_crossfade_duration_minimum,
+    _migrate_drop_click_actions,
     _migrate_drop_derived_protocol_output_channels,
     _migrate_drop_fixed_content_length,
+    _migrate_drop_flow_mode_sample_rate,
     _migrate_drop_http_profile,
+    _migrate_drop_smart_shuffle_optimize_smart_fades,
     _migrate_drop_ugp_output_format,
+    _migrate_dynamic_volume_normalization_to_automatic,
     _migrate_emby_album_artists_heal,
     _migrate_flow_mode_to_playback_method,
+    _migrate_local_files_album_artist,
+    _migrate_local_files_file_names,
+    _migrate_local_files_folder_names,
     _migrate_milkdrop_drop_color_tint,
     _migrate_nicovideo_drop_mail_login,
     _migrate_output_codec_to_playback_quality,
@@ -473,6 +487,136 @@ def test_migrate_drop_ugp_output_format_tolerates_malformed_data(tree: str) -> N
         "b": {"provider": "universal_group"},
         "c": {"provider": "universal_group", "values": None},
     }
+
+
+def test_migrate_drop_flow_mode_sample_rate_drops_every_stored_value() -> None:
+    """The flow mode sample rate is dropped from every player and protocol, in any shape."""
+    data: dict[str, Any] = {
+        "players": {
+            # a player holding a copy of its protocol's value under a prefixed key
+            "pl_sonos": {
+                "provider": "sonos",
+                "values": {
+                    "dlna_a||protocol||flow_mode_sample_rate": "bit_perfect",
+                    "dlna_a||protocol||playback_method": "continuous",
+                    "hide_in_ui": True,
+                },
+            },
+            "pl_ap": {"provider": "airplay", "values": {"hide_in_ui": False}},
+        },
+        "player_protocols": {
+            "dlna_a": {
+                "provider": "dlna",
+                "values": {"flow_mode_sample_rate": "48000", "playback_method": "continuous"},
+            },
+            "spb_a": {"provider": "sendspin", "values": {"flow_mode_sample_rate": "highest"}},
+            # a value no version offered, and one that is no string
+            "cast_a": {"provider": "chromecast", "values": {"flow_mode_sample_rate": "192000"}},
+            "cast_b": {"provider": "chromecast", "values": {"flow_mode_sample_rate": None}},
+            # a protocol that kept the default stores no value
+            "sonos_a": {"provider": "sonos", "values": {"playback_quality": "compressed"}},
+        },
+    }
+
+    assert _migrate_drop_flow_mode_sample_rate(data) is True
+    assert data["players"]["pl_sonos"]["values"] == {
+        "dlna_a||protocol||playback_method": "continuous",
+        "hide_in_ui": True,
+    }
+    assert data["players"]["pl_ap"]["values"] == {"hide_in_ui": False}
+    assert data["player_protocols"]["dlna_a"]["values"] == {"playback_method": "continuous"}
+    assert data["player_protocols"]["spb_a"]["values"] == {}
+    assert data["player_protocols"]["cast_a"]["values"] == {}
+    assert data["player_protocols"]["cast_b"]["values"] == {}
+    assert data["player_protocols"]["sonos_a"]["values"] == {"playback_quality": "compressed"}
+    assert _migrate_drop_flow_mode_sample_rate(data) is False
+
+
+async def test_migrate_drops_the_flow_mode_sample_rate_of_a_config_from_before_the_split() -> None:
+    """A config from before the split keeps the setting in no record the split makes."""
+    data: dict[str, Any] = {
+        "players": {
+            # a player with the copy it held of its protocol player's value
+            "sonos_1": {
+                "provider": "sonos",
+                "player_type": "player",
+                "values": {"dlna_1||protocol||flow_mode_sample_rate": "96000"},
+            },
+            "dlna_1": {
+                "provider": "dlna",
+                "player_type": "protocol",
+                "values": {
+                    "protocol_parent_id": "sonos_1",
+                    "flow_mode_sample_rate": "bit_perfect",
+                },
+            },
+            "spb_1": {
+                "provider": "sendspin",
+                "player_type": "player",
+                "values": {"flow_mode_sample_rate": "48000"},
+            },
+        }
+    }
+
+    assert await migrate(data) is True
+
+    records = [*data["players"].values(), *data["player_protocols"].values()]
+    assert not [
+        key for record in records for key in record["values"] if "flow_mode_sample_rate" in key
+    ]
+    assert data["player_protocols"]["dlna_1"]["values"] == {}
+    assert data["player_protocols"]["spb_1"]["values"] == {}
+    assert await migrate(data) is False
+
+
+async def test_migrate_drops_the_flow_mode_sample_rate_of_a_split_config() -> None:
+    """A split config loses the flow mode sample rate its protocols hold."""
+    data: dict[str, Any] = {
+        CONF_PLAYER_SPLIT_SESSION_ONLY: True,
+        CONF_PLAYER_SPLIT_TREE: True,
+        "players": {
+            "pl_a": {"player_id": "pl_a", "provider": "dlna", "values": {"hide_in_ui": True}}
+        },
+        "player_protocols": {
+            "dlna_a": {
+                "protocol_id": "dlna_a",
+                "provider": "dlna",
+                "player_id": "pl_a",
+                "role": "native",
+                "enabled": True,
+                "values": {"flow_mode_sample_rate": "smart", "playback_method": "continuous"},
+            }
+        },
+    }
+
+    assert await migrate(data) is True
+
+    assert data["player_protocols"]["dlna_a"]["values"] == {"playback_method": "continuous"}
+    assert data["players"]["pl_a"]["values"] == {"hide_in_ui": True}
+    assert await migrate(data) is False
+
+
+@pytest.mark.parametrize("tree", ["players", "player_protocols"])
+def test_migrate_drop_flow_mode_sample_rate_tolerates_malformed_data(tree: str) -> None:
+    """Missing or non-dict records and values are skipped without raising."""
+    assert _migrate_drop_flow_mode_sample_rate({}) is False
+    assert _migrate_drop_flow_mode_sample_rate({tree: "broken"}) is False
+    assert _migrate_drop_flow_mode_sample_rate({tree: None}) is False
+    data: dict[str, Any] = {
+        tree: {
+            "a": "broken",
+            "b": {"provider": "dlna"},
+            "c": {"provider": "dlna", "values": None},
+            "d": {"provider": "dlna", "values": ["flow_mode_sample_rate"]},
+            "e": {"provider": "dlna", "values": {"flow_mode_sample_rate": {"broken": True}}},
+        }
+    }
+    assert _migrate_drop_flow_mode_sample_rate(data) is True
+    assert data[tree]["a"] == "broken"
+    assert "values" not in data[tree]["b"]
+    assert data[tree]["c"]["values"] is None
+    assert data[tree]["d"]["values"] == ["flow_mode_sample_rate"]
+    assert data[tree]["e"]["values"] == {}
 
 
 def test_migrate_output_codec_moves_every_codec_to_its_playback_quality() -> None:
@@ -2179,6 +2323,81 @@ async def test_migrate_negates_the_airplay_sync_adjust_of_a_config_from_before_t
     assert data == stored
 
 
+def _sendspin_output(carrier_id: str, **values: Any) -> dict[str, Any]:
+    """Return a stored Sendspin output that rides on the given protocol."""
+    return {"provider": "sendspin", "values": {"underlying_player_id": carrier_id, **values}}
+
+
+def test_migrate_cast_sendspin_static_delays_lowers_cast_delays_once() -> None:
+    """Every stored delay of a Sendspin output for a Cast protocol drops by 200, not below 0."""
+    data: dict[str, Any] = {
+        "player_protocols": {
+            "cast_a": {"provider": "chromecast--x1", "values": {}},
+            "cast_b": {"provider": "chromecast--x1", "values": {}},
+            "ap_a": {"provider": "airplay--x1", "values": {}},
+            "spb_cast": _sendspin_output(
+                "cast_a", sendspin_static_delay=350, sendspin_bridge_static_delays={"ap_a": 80}
+            ),
+            "spb_low": _sendspin_output("cast_b", sendspin_static_delay=150),
+            "spb_ap": _sendspin_output(
+                "ap_a", sendspin_static_delay=120, sendspin_bridge_static_delays={"cast_a": 330}
+            ),
+            "spb_zero": _sendspin_output("cast_a", sendspin_static_delay=0),
+            "spb_text": _sendspin_output("cast_a", sendspin_static_delay="350"),
+            "spb_gone": _sendspin_output("removed_cast", sendspin_static_delay=350),
+            "web_player": {"provider": "sendspin", "values": {"sendspin_static_delay": 190}},
+        },
+    }
+    expected = deepcopy(data)
+    protocols = expected["player_protocols"]
+    protocols["spb_cast"]["values"]["sendspin_static_delay"] = 150
+    protocols["spb_low"]["values"]["sendspin_static_delay"] = 0
+    protocols["spb_ap"]["values"]["sendspin_bridge_static_delays"]["cast_a"] = 130
+    expected[CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED] = True
+
+    assert _migrate_cast_sendspin_static_delays(data) is True
+    assert data == expected
+
+    # the marker makes a second run a no-op
+    assert _migrate_cast_sendspin_static_delays(data) is False
+    assert data == expected
+
+
+def test_migrate_cast_sendspin_static_delays_claims_the_marker_without_cast() -> None:
+    """A config without Cast is marked too, so a Cast delay stored later is kept."""
+    data: dict[str, Any] = {"players": "broken", "player_protocols": None}
+
+    assert _migrate_cast_sendspin_static_delays(data) is True
+    assert data[CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED] is True
+
+
+async def test_migrate_lowers_the_cast_sendspin_delay_of_a_config_from_before_the_split() -> None:
+    """A config from before the split gets the delay of its Cast bridge lowered once."""
+    cast_id = "4303fe8a-25f5-61cc-44ce-8f8087a26204"
+    data: dict[str, Any] = {
+        "players": {
+            cast_id: {"provider": "chromecast--x1", "player_type": "player", "values": {}},
+            "spb_388b590ab143": {
+                "provider": "sendspin",
+                "player_type": "protocol",
+                "values": {
+                    "protocol_parent_id": cast_id,
+                    "underlying_player_id": cast_id,
+                    "sendspin_static_delay": 335,
+                },
+            },
+        }
+    }
+
+    assert await migrate(data) is True
+
+    output = data["player_protocols"]["spb_388b590ab143"]
+    assert output["values"]["sendspin_static_delay"] == 135
+    stored = deepcopy(data)
+    assert await migrate(data) is False
+    assert data == stored
+
+
 async def test_migrate_artist_catalogue_selection_moves_to_library_album_tracks() -> None:
     """A stored artist selection that listed the whole catalogue plays the library albums."""
     for stored in ("all_tracks", "all_album_tracks"):
@@ -2256,6 +2475,90 @@ def test_migrate_artist_catalogue_selection_leaves_other_data_alone() -> None:
     for data in cases:
         before = deepcopy(data)
         assert _migrate_artist_catalogue_selection(data) is False
+        assert data == before
+
+
+async def test_migrate_drops_the_smart_fades_ordering_switch_of_every_queue_config() -> None:
+    """The removed switch is dropped from the global and every per-queue config, nothing else."""
+    data: dict[str, Any] = {
+        "core": {
+            "player_queues": {
+                "values": {"smart_shuffle_optimize_smart_fades": "enabled", "other": "kept"}
+            }
+        },
+        "player_queues": {
+            "q1": {
+                "queue_id": "q1",
+                "values": {
+                    "smart_shuffle_optimize_smart_fades": "global",
+                    "smart_shuffle_enabled": "enabled",
+                },
+            },
+            "q2": {"queue_id": "q2", "values": {"smart_shuffle_optimize_smart_fades": "disabled"}},
+            "q3": {"queue_id": "q3", "values": {"crossfade_mode": "smart_crossfade"}},
+        },
+    }
+
+    assert await migrate(data) is True
+
+    assert data["core"]["player_queues"]["values"] == {"other": "kept"}
+    assert data["player_queues"]["q1"]["values"] == {"smart_shuffle_enabled": "enabled"}
+    assert data["player_queues"]["q2"]["values"] == {}
+    assert data["player_queues"]["q3"]["values"] == {"crossfade_mode": "smart_crossfade"}
+    assert _migrate_drop_smart_shuffle_optimize_smart_fades(data) is False
+
+
+def test_migrate_drop_smart_fades_ordering_switch_tolerates_malformed_data() -> None:
+    """A missing or malformed queue config is left as it is."""
+    cases: list[dict[str, Any]] = [
+        {},
+        {"core": "broken", "player_queues": "broken"},
+        {"core": {"player_queues": "broken"}, "player_queues": None},
+        {"core": {"player_queues": {"values": None}}},
+        {"core": {"player_queues": {"values": ["smart_shuffle_optimize_smart_fades"]}}},
+        {"player_queues": {"q1": "broken", "q2": {"queue_id": "q2"}, "q3": {"values": "x"}}},
+    ]
+    for data in cases:
+        before = deepcopy(data)
+        assert _migrate_drop_smart_shuffle_optimize_smart_fades(data) is False
+        assert data == before
+
+
+async def test_migrate_drops_the_global_click_actions() -> None:
+    """The removed click actions are dropped from the global queue config, nothing else."""
+    data: dict[str, Any] = {
+        "core": {
+            "player_queues": {
+                "values": {
+                    "default_click_action_album": "play",
+                    "default_click_action_track": "browse",
+                    "default_click_action_podcast_episode": "play",
+                    "default_play_action_album_track": "play_track",
+                }
+            }
+        },
+    }
+
+    assert await migrate(data) is True
+
+    assert data["core"]["player_queues"]["values"] == {
+        "default_play_action_album_track": "play_track"
+    }
+    assert _migrate_drop_click_actions(data) is False
+
+
+def test_migrate_drop_click_actions_tolerates_malformed_data() -> None:
+    """A missing or malformed queue config is left as it is."""
+    cases: list[dict[str, Any]] = [
+        {},
+        {"core": "broken"},
+        {"core": {"player_queues": "broken"}},
+        {"core": {"player_queues": {"values": None}}},
+        {"core": {"player_queues": {"values": ["default_click_action_album"]}}},
+    ]
+    for data in cases:
+        before = deepcopy(data)
+        assert _migrate_drop_click_actions(data) is False
         assert data == before
 
 
@@ -2938,3 +3241,259 @@ def test_migrate_smart_fades_below_recommended_survives_malformed_data(
         "smart_fades": "broken",
         "smart_fades--x": {"domain": "smart_fades", "enabled": False},
     }
+
+
+def test_migrate_dynamic_volume_normalization_to_automatic() -> None:
+    """A stored Dynamic method becomes Automatic, once; other stored values stay."""
+    data: dict[str, Any] = {
+        "core": {
+            "streams": {
+                "values": {
+                    "volume_normalization_tracks": "dynamic",
+                    "volume_normalization_radio": "fixed_gain",
+                    "buffer_size": "dynamic",
+                }
+            }
+        }
+    }
+
+    assert _migrate_dynamic_volume_normalization_to_automatic(data) is True
+    assert data["core"]["streams"]["values"] == {
+        "volume_normalization_tracks": "fallback_dynamic",
+        "volume_normalization_radio": "fixed_gain",
+        "buffer_size": "dynamic",
+    }
+    assert _migrate_dynamic_volume_normalization_to_automatic(data) is False
+
+
+def test_migrate_dynamic_volume_normalization_tolerates_malformed_data() -> None:
+    """A missing or malformed streams config is left as it is."""
+    cases: list[dict[str, Any]] = [
+        {},
+        {"core": "broken"},
+        {"core": {"streams": None}},
+        {"core": {"streams": {"values": ["volume_normalization_tracks"]}}},
+        {"core": {"streams": {"values": {"volume_normalization_tracks": None}}}},
+        {"core": {"streams": {"values": {"volume_normalization_radio": 3}}}},
+        {"core": {"streams": {"values": {"volume_normalization_radio": "fallback_dynamic"}}}},
+    ]
+    for data in cases:
+        before = deepcopy(data)
+        assert _migrate_dynamic_volume_normalization_to_automatic(data) is False
+        assert data == before
+
+
+@pytest.mark.parametrize("stored", [1, 2])
+def test_migrate_crossfade_duration_minimum_raises_a_shorter_duration(stored: int) -> None:
+    """A stored duration below the minimum is raised to it, once; other stored values stay."""
+    data: dict[str, Any] = {
+        "core": {
+            "player_queues": {
+                "values": {
+                    "crossfade_duration": stored,
+                    "crossfade_mode": "standard_crossfade",
+                    "other": 1,
+                }
+            }
+        }
+    }
+
+    assert _migrate_crossfade_duration_minimum(data) is True
+    assert data["core"]["player_queues"]["values"] == {
+        "crossfade_duration": MIN_CROSSFADE_DURATION,
+        "crossfade_mode": "standard_crossfade",
+        "other": 1,
+    }
+    assert _migrate_crossfade_duration_minimum(data) is False
+
+
+@pytest.mark.parametrize("stored", [MIN_CROSSFADE_DURATION, 8])
+def test_migrate_crossfade_duration_minimum_keeps_an_offered_duration(stored: int) -> None:
+    """A stored duration the setting still offers is left as it is."""
+    data: dict[str, Any] = {"core": {"player_queues": {"values": {"crossfade_duration": stored}}}}
+    before = deepcopy(data)
+
+    assert _migrate_crossfade_duration_minimum(data) is False
+    assert data == before
+
+
+def test_migrate_crossfade_duration_minimum_tolerates_malformed_data() -> None:
+    """A missing or malformed queue config is left as it is."""
+    cases: list[dict[str, Any]] = [
+        {},
+        {"core": "broken"},
+        {"core": {"player_queues": None}},
+        {"core": {"player_queues": {"values": ["crossfade_duration"]}}},
+        {"core": {"player_queues": {"values": {"crossfade_duration": None}}}},
+        {"core": {"player_queues": {"values": {"crossfade_duration": "2"}}}},
+        {"core": {"player_queues": {"values": {}}}},
+    ]
+    for data in cases:
+        before = deepcopy(data)
+        assert _migrate_crossfade_duration_minimum(data) is False
+        assert data == before
+
+
+def test_migrate_crossfade_duration_minimum_leaves_per_queue_configs_alone() -> None:
+    """A stale duration in a per-queue config is left as it is: only the global one is read."""
+    data: dict[str, Any] = {
+        "player_queues": {"queue1": {"queue_id": "queue1", "values": {"crossfade_duration": 1}}}
+    }
+    before = deepcopy(data)
+
+    assert _migrate_crossfade_duration_minimum(data) is False
+    assert data == before
+
+
+def test_migrate_local_files_album_artist() -> None:
+    """Every Local files source drops the removed setting and reads its albums again, once."""
+    data: dict[str, Any] = {
+        "providers": {
+            "filesystem_local--default": {
+                "domain": "filesystem_local",
+                "values": {"missing_album_artist_action": "various_artists", "other": 1},
+            },
+            "filesystem_local--tracks": {
+                "domain": "filesystem_local",
+                "values": {"missing_album_artist_action": "track_artist"},
+            },
+            "filesystem_smb--folders": {
+                "domain": "filesystem_smb",
+                "values": {"missing_album_artist_action": "folder_name"},
+            },
+            "webdav--untouched": {"domain": "webdav"},
+            "spotify--music": {
+                "domain": "spotify",
+                "values": {"missing_album_artist_action": "track_artist"},
+            },
+        }
+    }
+
+    assert _migrate_local_files_album_artist(data) is True
+
+    providers = data["providers"]
+    assert providers["filesystem_local--default"]["values"] == {
+        "other": 1,
+        "various_artists_reread_due": True,
+    }
+    for instance_id in ("filesystem_local--tracks", "filesystem_smb--folders"):
+        assert providers[instance_id]["values"] == {
+            "reread_all_files_due": True,
+            "various_artists_reread_due": True,
+        }
+    assert providers["webdav--untouched"]["values"] == {"various_artists_reread_due": True}
+    assert providers["spotify--music"]["values"] == {"missing_album_artist_action": "track_artist"}
+    assert data[CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED] is True
+
+    # done once: a source added or a re-read finished afterwards is left alone
+    providers["filesystem_local--default"]["values"]["various_artists_reread_due"] = False
+    before = deepcopy(data)
+    assert _migrate_local_files_album_artist(data) is False
+    assert data == before
+
+
+def test_migrate_local_files_file_names() -> None:
+    """Every Local files source reads the files named from their file name again, once."""
+    data: dict[str, Any] = {
+        "providers": {
+            "filesystem_local--default": {"domain": "filesystem_local", "values": {"other": 1}},
+            "filesystem_smb--share": {"domain": "filesystem_smb"},
+            "spotify--music": {"domain": "spotify", "values": {}},
+        }
+    }
+
+    assert _migrate_local_files_file_names(data) is True
+
+    providers = data["providers"]
+    assert providers["filesystem_local--default"]["values"] == {
+        "other": 1,
+        "file_names_reread_due": True,
+    }
+    assert providers["filesystem_smb--share"]["values"] == {"file_names_reread_due": True}
+    assert providers["spotify--music"]["values"] == {}
+    assert data[CONF_LOCAL_FILES_FILE_NAMES_MIGRATED] is True
+
+    # done once: a source added or a re-read finished afterwards is left alone
+    providers["filesystem_local--default"]["values"]["file_names_reread_due"] = False
+    before = deepcopy(data)
+    assert _migrate_local_files_file_names(data) is False
+    assert data == before
+
+
+def test_migrate_local_files_file_names_tolerates_malformed_data() -> None:
+    """Missing or malformed provider configs are left as they are, and the marker is claimed."""
+    cases: list[dict[str, Any]] = [
+        {},
+        {"providers": "broken"},
+        {"providers": {"x": None, "y": {"domain": "filesystem_local", "values": ["a"]}}},
+    ]
+    for data in cases:
+        before = deepcopy(data)
+        assert _migrate_local_files_file_names(data) is True
+        assert data.pop(CONF_LOCAL_FILES_FILE_NAMES_MIGRATED) is True
+        assert data == before
+
+
+def test_migrate_local_files_folder_names() -> None:
+    """Every Local files source reads the files that may take their folder's album again, once."""
+    data: dict[str, Any] = {
+        "providers": {
+            "filesystem_local--default": {"domain": "filesystem_local", "values": {"other": 1}},
+            "filesystem_smb--share": {"domain": "filesystem_smb"},
+            "spotify--music": {"domain": "spotify", "values": {}},
+        }
+    }
+
+    assert _migrate_local_files_folder_names(data) is True
+
+    providers = data["providers"]
+    assert providers["filesystem_local--default"]["values"] == {
+        "other": 1,
+        "folder_names_reread_due": True,
+    }
+    assert providers["filesystem_smb--share"]["values"] == {"folder_names_reread_due": True}
+    assert providers["spotify--music"]["values"] == {}
+    assert data[CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED] is True
+
+    # done once: a source added or a re-read finished afterwards is left alone
+    providers["filesystem_local--default"]["values"]["folder_names_reread_due"] = False
+    before = deepcopy(data)
+    assert _migrate_local_files_folder_names(data) is False
+    assert data == before
+
+
+def test_migrate_local_files_folder_names_tolerates_malformed_data() -> None:
+    """Missing or malformed provider configs are left as they are, and the marker is claimed."""
+    cases: list[dict[str, Any]] = [
+        {},
+        {"providers": "broken"},
+        {"providers": {"x": None, "y": {"domain": "filesystem_local", "values": ["a"]}}},
+    ]
+    for data in cases:
+        before = deepcopy(data)
+        assert _migrate_local_files_folder_names(data) is True
+        assert data.pop(CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED) is True
+        assert data == before
+
+
+def test_migrate_local_files_album_artist_tolerates_malformed_data() -> None:
+    """Missing or malformed provider configs are left as they are, and the marker is claimed."""
+    cases: list[dict[str, Any]] = [
+        {},
+        {"providers": "broken"},
+        {"providers": {"x": None, "y": {"domain": "filesystem_local", "values": ["a"]}}},
+        {
+            "providers": {
+                "z": {"domain": "filesystem_local", "values": {"missing_album_artist_action": 5}}
+            }
+        },
+    ]
+    for data in cases:
+        before = deepcopy(data)
+        assert _migrate_local_files_album_artist(data) is True
+        assert data.pop(CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED) is True
+        if "z" in before.get("providers", {}):
+            # an unknown value built albums like the default
+            assert data["providers"]["z"]["values"] == {"various_artists_reread_due": True}
+        else:
+            assert data == before

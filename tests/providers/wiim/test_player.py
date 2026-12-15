@@ -10,7 +10,7 @@ import pytest
 from music_assistant_models.config_entries import PlayerConfig
 from music_assistant_models.enums import PlaybackState, PlayerFeature, PlayerType
 from music_assistant_models.errors import InvalidCommand, PlayerCommandFailed
-from wiim import PlayingStatus
+from wiim import PlayingStatus, WiimDevice
 from wiim.exceptions import (
     WiimDeviceException,
     WiimInvalidDataException,
@@ -24,6 +24,7 @@ from music_assistant.providers.wiim import player as wiim_player
 from music_assistant.providers.wiim.constants import (
     INPUT_MODE_SOURCES,
     PLAYER_ID_PREFIX,
+    SOURCE_EXTERNAL,
     SOURCE_NETWORK,
     SOURCE_UNKNOWN,
 )
@@ -71,6 +72,8 @@ def mock_wiim_device() -> MagicMock:
     device.async_play = AsyncMock()
     device.async_pause = AsyncMock()
     device.async_stop = AsyncMock()
+    device.async_next = AsyncMock()
+    device.async_previous = AsyncMock()
     device.async_set_volume = AsyncMock()
     device.async_set_mute = AsyncMock()
     device.async_set_play_mode = AsyncMock()
@@ -512,6 +515,15 @@ def test_a_wiim_player_fetches_files(mock_provider: MagicMock, mock_wiim_device:
     assert player.fetches_files is True
 
 
+def test_a_wiim_player_seeks_in_a_file_by_itself(
+    mock_provider: MagicMock, mock_wiim_device: MagicMock
+) -> None:
+    """A WiiM player seeks in a track it plays as a file by asking for that part of it."""
+    player = _wiim_player(provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device)
+
+    assert player.can_seek_in_file is True
+
+
 class TestGroupMembers:
     """Group membership is published from the coordinator's resolved topology."""
 
@@ -693,6 +705,13 @@ class TestSourceList:
             "aux_in": True,
             "airplay": False,
             "spotify": False,
+            "tidal": False,
+            "qobuz": False,
+            "amazon": False,
+            "deezer": False,
+            "youtube": False,
+            "soundcloud": False,
+            "external": False,
             "unknown": False,
         }
 
@@ -856,13 +875,54 @@ class TestErrorHandling:
     async def test_pause_error_refreshes_state(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
     ) -> None:
-        """Pause command error should refresh state without marking unavailable."""
+        """Pause command error should raise and refresh state without marking unavailable."""
         mock_wiim_device.async_pause.side_effect = WiimDeviceException("timeout")
         player = _wiim_player(
             provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device
         )
         player.update_state = MagicMock()  # type: ignore[misc,method-assign]
-        await player.pause()
+        with pytest.raises(PlayerCommandFailed):
+            await player.pause()
+        assert player._attr_available is True
+        player.update_state.assert_called()
+
+    def test_stops_on_pause_while_loading(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A device loading our stream should stop on pause, any other state should pause."""
+        player = _wiim_player(
+            provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device
+        )
+        owner = _attach(player)
+        player._attr_active_source = owner.player_id
+        mock_wiim_device.playing_status = PlayingStatus.LOADING
+        loading_ours = player.stops_on_pause
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+        playing_ours = player.stops_on_pause
+        player._attr_active_source = "spotify"
+        mock_wiim_device.playing_status = PlayingStatus.LOADING
+        loading_other = player.stops_on_pause
+        assert (loading_ours, playing_ours, loading_other) == (True, False, False)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("command", "device_command"),
+        [("next_track", "async_next"), ("previous_track", "async_previous")],
+    )
+    async def test_skip_error_refreshes_state(
+        self,
+        mock_provider: MagicMock,
+        mock_wiim_device: MagicMock,
+        command: str,
+        device_command: str,
+    ) -> None:
+        """Skip command error should refresh state without marking unavailable."""
+        getattr(mock_wiim_device, device_command).side_effect = WiimDeviceException("timeout")
+        player = _wiim_player(
+            provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device
+        )
+        player.update_state = MagicMock()  # type: ignore[misc,method-assign]
+        await getattr(player, command)()
         assert player._attr_available is True
         player.update_state.assert_called()
 
@@ -1348,6 +1408,105 @@ class TestPollRefreshesTransportState:
         assert player.poll_interval == 5
 
 
+class TestPauseOfAnAppSession:
+    """A pause an event reports for a session an app runs is checked with a poll at once."""
+
+    def _make_player(
+        self,
+        provider: MagicMock,
+        device: MagicMock,
+        state: PlaybackState,
+        polled_status: PlayingStatus,
+    ) -> WiimPlayer:
+        """
+        Return a player whose device reports an app session as paused in an event.
+
+        :param provider: The mocked WiiM provider.
+        :param device: The mocked SDK device.
+        :param state: The playback state of the player before the event.
+        :param polled_status: The playing status the device answers a poll with.
+        """
+        device.play_mode = SOURCE_NETWORK
+        device.current_media = None
+        device.playing_status = PlayingStatus.PAUSED
+        device.event_data = {"TransportState": "PAUSED_PLAYBACK"}
+        device._player_properties = {"mode": "5", "vendor": "CAST"}
+
+        async def _report_polled_status() -> None:
+            device.playing_status = polled_status
+
+        device.async_update_http_status = AsyncMock(side_effect=_report_polled_status)
+        player = _wiim_player(provider=provider, protocol_id="uuid:test", device=device)
+        player.update_state = MagicMock()  # type: ignore[misc,method-assign]
+        _attach(player)
+        player._attr_playback_state = state
+
+        def _schedule(coro: Any, **_kwargs: Any) -> Any:
+            # only the status poll runs for real, the position sync needs a live device
+            if coro.__name__ == "_refresh_device_status":
+                return asyncio.get_running_loop().create_task(coro)
+            coro.close()
+            return MagicMock()
+
+        provider.mass.create_task = _schedule
+        return player
+
+    @pytest.mark.parametrize("state", [PlaybackState.PLAYING, PlaybackState.IDLE])
+    async def test_a_stopped_session_goes_idle_at_once(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock, state: PlaybackState
+    ) -> None:
+        """A Cast session reported as paused after its stop goes idle: the poll says stopped."""
+        player = self._make_player(mock_provider, mock_wiim_device, state, PlayingStatus.STOPPED)
+
+        player._handle_sdk_av_transport_event(MagicMock(), [])
+        await asyncio.sleep(0)
+
+        assert player._attr_playback_state == PlaybackState.IDLE
+        mock_wiim_device.async_update_http_status.assert_awaited_once()
+
+    async def test_a_pause_the_poll_confirms_stays(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A session its app holds paused stays paused when the poll says so too."""
+        player = self._make_player(
+            mock_provider, mock_wiim_device, PlaybackState.PLAYING, PlayingStatus.PAUSED
+        )
+
+        player._handle_sdk_av_transport_event(MagicMock(), [])
+        await asyncio.sleep(0)
+
+        assert player._attr_playback_state == PlaybackState.PAUSED
+        assert player._attr_active_source == SOURCE_EXTERNAL
+
+    async def test_a_pause_of_a_loaded_stream_needs_no_poll(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A device that pauses the stream it loaded reports that pause truthfully."""
+        player = self._make_player(
+            mock_provider, mock_wiim_device, PlaybackState.PLAYING, PlayingStatus.STOPPED
+        )
+        mock_wiim_device.current_media = MagicMock(uri="http://192.168.1.80:8097/single/x.flac")
+
+        player._handle_sdk_av_transport_event(MagicMock(), [])
+        await asyncio.sleep(0)
+
+        assert player._attr_playback_state == PlaybackState.PAUSED
+        mock_wiim_device.async_update_http_status.assert_not_awaited()
+
+    async def test_a_repeated_pause_report_needs_no_poll(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A paused player is not polled again for every event that repeats the pause."""
+        player = self._make_player(
+            mock_provider, mock_wiim_device, PlaybackState.PAUSED, PlayingStatus.STOPPED
+        )
+
+        player._handle_sdk_av_transport_event(MagicMock(), [])
+        await asyncio.sleep(0)
+
+        mock_wiim_device.async_update_http_status.assert_not_awaited()
+
+
 class TestSetMembersDelegation:
     """The official player delegates grouping to the shared coordinator."""
 
@@ -1376,7 +1535,7 @@ class TestFirstFollowerJoinRestart:
     STREAM_URI = "http://192.168.1.80:8097/single/abc/queue/item/uuid:test.flac"
 
     def _make_playing_leader(
-        self, provider: MagicMock, device: MagicMock, seek: AsyncMock | None = None
+        self, provider: MagicMock, device: MagicMock, play_index: AsyncMock | None = None
     ) -> WiimPlayer:
         device_media = MagicMock()
         device_media.uri = self.STREAM_URI
@@ -1395,7 +1554,7 @@ class TestFirstFollowerJoinRestart:
         player._attr_active_source = owner.player_id
         queue = MagicMock()
         queue.active = True
-        queue.current_item = MagicMock(duration=240)
+        queue.current_item = MagicMock(duration=240, queue_item_id="item1")
         queue.elapsed_time = 100.0
         queue.elapsed_time_last_updated = time.time()
         queue.playback_speed = 1.0
@@ -1411,7 +1570,8 @@ class TestFirstFollowerJoinRestart:
             return MagicMock()
 
         provider.mass.create_task = _schedule
-        provider.mass.player_queues.seek = seek or AsyncMock()
+        provider.mass.player_queues.get = MagicMock(return_value=queue)
+        provider.mass.player_queues.play_index = play_index or AsyncMock()
         return player
 
     async def _join(self, player: WiimPlayer, player_ids: list[str]) -> None:
@@ -1427,23 +1587,25 @@ class TestFirstFollowerJoinRestart:
         cast("AsyncMock", player._native_groups.set_members).side_effect = _join
 
     async def test_restart_on_first_join_seeks_to_pre_join_position(
-        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+        self,
+        mock_provider: MagicMock,
+        mock_wiim_device: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A TRANSITIONING report on the same uri during the join seeks to the anchor."""
         player = self._make_playing_leader(mock_provider, mock_wiim_device)
         self._restart_on_join(player, mock_wiim_device)
-        anchor_at = (
-            mock_provider.mass.players.get_active_queue.return_value.elapsed_time_last_updated
-        )
+        queue = mock_provider.mass.players.get_active_queue.return_value
+        # the stream restarts 7.5 s after the queue reported its position of 100 s
+        restarted_at = queue.elapsed_time_last_updated + 7.5
+        monkeypatch.setattr(time, "time", lambda: restarted_at)
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        seek = mock_provider.mass.player_queues.seek
-        seek.assert_awaited_once()
-        queue_id, position = seek.await_args.args
         assert player.player is not None
-        assert queue_id == player.player.player_id
-        assert abs(position - (100 + time.time() - anchor_at)) <= 1
+        mock_provider.mass.player_queues.play_index.assert_awaited_once_with(
+            player.player.player_id, "item1", seek_position=107
+        )
         assert player._join_restart_watch is None
 
     async def test_join_without_restart_does_not_seek(
@@ -1458,7 +1620,7 @@ class TestFirstFollowerJoinRestart:
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        mock_provider.mass.player_queues.seek.assert_not_awaited()
+        mock_provider.mass.player_queues.play_index.assert_not_awaited()
         assert player._join_restart_watch is None
 
     async def test_join_to_existing_group_is_not_watched(
@@ -1474,7 +1636,7 @@ class TestFirstFollowerJoinRestart:
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        mock_provider.mass.player_queues.seek.assert_not_awaited()
+        mock_provider.mass.player_queues.play_index.assert_not_awaited()
 
     async def test_restart_past_the_track_end_seeks_to_the_last_second(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
@@ -1489,7 +1651,9 @@ class TestFirstFollowerJoinRestart:
         await self._join(player, ["wiim_uuid:follower"])
 
         assert player.player is not None
-        mock_provider.mass.player_queues.seek.assert_awaited_once_with(player.player.player_id, 239)
+        mock_provider.mass.player_queues.play_index.assert_awaited_once_with(
+            player.player.player_id, "item1", seek_position=239
+        )
 
     async def test_restart_past_the_end_of_a_track_with_a_fraction_seeks_to_a_whole_second(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
@@ -1505,8 +1669,11 @@ class TestFirstFollowerJoinRestart:
         await self._join(player, ["wiim_uuid:follower"])
 
         assert player.player is not None
-        mock_provider.mass.player_queues.seek.assert_awaited_once_with(player.player.player_id, 239)
-        assert type(mock_provider.mass.player_queues.seek.await_args.args[1]) is int
+        mock_provider.mass.player_queues.play_index.assert_awaited_once_with(
+            player.player.player_id, "item1", seek_position=239
+        )
+        play_index = mock_provider.mass.player_queues.play_index
+        assert type(play_index.await_args.kwargs["seek_position"]) is int
 
     async def test_restart_before_a_grouping_error_is_still_resumed(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
@@ -1525,7 +1692,7 @@ class TestFirstFollowerJoinRestart:
             await player.set_members(player_ids_to_add=["wiim_uuid:a", "wiim_uuid:b"])
         await asyncio.sleep(0)
 
-        mock_provider.mass.player_queues.seek.assert_awaited_once()
+        mock_provider.mass.player_queues.play_index.assert_awaited_once()
 
     async def test_syncgroup_leader_resumes_the_group_queue(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
@@ -1539,9 +1706,9 @@ class TestFirstFollowerJoinRestart:
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        seek = mock_provider.mass.player_queues.seek
-        seek.assert_awaited_once()
-        assert seek.await_args.args[0] == "syncgroup_abc"
+        play_index = mock_provider.mass.player_queues.play_index
+        play_index.assert_awaited_once()
+        assert play_index.await_args.args[0] == "syncgroup_abc"
 
     async def test_external_source_is_not_watched(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
@@ -1554,7 +1721,7 @@ class TestFirstFollowerJoinRestart:
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        mock_provider.mass.player_queues.seek.assert_not_awaited()
+        mock_provider.mass.player_queues.play_index.assert_not_awaited()
 
     @pytest.mark.parametrize("command", ["pause", "stop"])
     async def test_command_queued_behind_the_join_is_not_undone(
@@ -1568,7 +1735,7 @@ class TestFirstFollowerJoinRestart:
         await getattr(player, command)()
         await asyncio.sleep(0)
 
-        mock_provider.mass.player_queues.seek.assert_not_awaited()
+        mock_provider.mass.player_queues.play_index.assert_not_awaited()
 
     async def test_pause_during_the_join_is_not_undone(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
@@ -1585,7 +1752,7 @@ class TestFirstFollowerJoinRestart:
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        mock_provider.mass.player_queues.seek.assert_not_awaited()
+        mock_provider.mass.player_queues.play_index.assert_not_awaited()
 
     async def test_join_on_item_without_duration_is_not_watched(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
@@ -1597,7 +1764,7 @@ class TestFirstFollowerJoinRestart:
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        mock_provider.mass.player_queues.seek.assert_not_awaited()
+        mock_provider.mass.player_queues.play_index.assert_not_awaited()
 
     async def test_join_while_paused_is_not_watched(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
@@ -1609,19 +1776,19 @@ class TestFirstFollowerJoinRestart:
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        mock_provider.mass.player_queues.seek.assert_not_awaited()
+        mock_provider.mass.player_queues.play_index.assert_not_awaited()
 
     async def test_failed_resume_does_not_fail_the_join(
         self, mock_provider: MagicMock, mock_wiim_device: MagicMock
     ) -> None:
         """A seek error after the restart is logged, the join itself still succeeds."""
-        seek = AsyncMock(side_effect=InvalidCommand("boom"))
-        player = self._make_playing_leader(mock_provider, mock_wiim_device, seek=seek)
+        play_index = AsyncMock(side_effect=InvalidCommand("boom"))
+        player = self._make_playing_leader(mock_provider, mock_wiim_device, play_index=play_index)
         self._restart_on_join(player, mock_wiim_device)
 
         await self._join(player, ["wiim_uuid:follower"])
 
-        seek.assert_awaited_once()
+        play_index.assert_awaited_once()
 
 
 class TestAvailabilityRepublish:
@@ -1962,3 +2129,306 @@ class TestTrackFetchedAsFile:
             await asyncio.sleep(0.05)
 
         mock_provider.mass.create_task.assert_not_called()
+
+
+class TestCommandSourceOverride:
+    """A command knows what it just started; the device state can still report the old source."""
+
+    @staticmethod
+    def _queue_with_item(provider: MagicMock) -> None:
+        """Let the player have a queue that holds an item."""
+        provider.mass.player_queues.get = MagicMock(
+            return_value=MagicMock(current_item=MagicMock())
+        )
+
+    @pytest.mark.asyncio
+    async def test_play_media_reports_the_queue_despite_a_stale_input(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """Switching from HDMI back to the MA queue must not keep reporting hdmi."""
+        stream_url = "http://192.168.1.80:8097/single/abc/queue/item/uuid:test.flac"
+        mock_provider.mass.streams.resolve_stream_url = AsyncMock(return_value=stream_url)
+        self._queue_with_item(mock_provider)
+        # the device has not caught up yet: it still reports the input it played
+        mock_wiim_device.play_mode = "TV"
+        mock_wiim_device.current_media = MagicMock(uri="")
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+        player = _wiim_player(
+            provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device
+        )
+        player.update_state = MagicMock()  # type: ignore[misc,method-assign]
+        owner = _attach(player)
+
+        await player.play_media(PlayerMedia(uri="library://track/1", title="New Track"))
+
+        assert player._attr_active_source == owner.player_id
+
+    @pytest.mark.asyncio
+    async def test_select_source_reports_the_picked_input(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """Picking an input reports that input, not the queue the device still reports."""
+        self._queue_with_item(mock_provider)
+        mock_wiim_device.play_mode = SOURCE_NETWORK
+        mock_wiim_device.current_media = MagicMock(uri="http://192.168.1.80:8097/single/x.flac")
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+        player = _wiim_player(
+            provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device
+        )
+        player.update_state = MagicMock()  # type: ignore[misc,method-assign]
+        _attach(player)
+
+        await player.select_source("optical")
+
+        assert player._attr_active_source == "optical"
+
+
+class TestExternalSessionFromThePolledStatus:
+    """A session another app started is named from the player status the SDK already polls."""
+
+    def _make_player(self, provider: MagicMock, device: MagicMock) -> WiimPlayer:
+        player = _wiim_player(provider=provider, protocol_id="uuid:test", device=device)
+        player.update_state = MagicMock()  # type: ignore[misc,method-assign]
+        _attach(player)
+        return player
+
+    @pytest.mark.asyncio
+    async def test_a_session_without_a_uri_reports_the_service_of_its_vendor(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """Tidal Connect leaves no URI on the device; its vendor is the only thing that names it."""
+        mock_provider.mass.player_queues.get = MagicMock(
+            return_value=MagicMock(current_item=MagicMock())
+        )
+        mock_wiim_device.play_mode = SOURCE_NETWORK
+        mock_wiim_device.current_media = MagicMock(uri="")
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+        mock_wiim_device._player_properties = {"mode": "10", "vendor": "Tidal"}
+        player = self._make_player(mock_provider, mock_wiim_device)
+
+        player._update_ma_state_from_sdk_cache()
+
+        assert player._attr_active_source == "tidal"
+
+    @pytest.mark.asyncio
+    async def test_our_own_stream_stays_the_queue_despite_the_vendor(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """Music Assistant playing Tidal reports vendor Tidal too, but our stream is still ours."""
+        mock_provider.mass.player_queues.get = MagicMock(
+            return_value=MagicMock(current_item=MagicMock())
+        )
+        mock_provider.mass.streams.publish_ip = "192.168.1.80"
+        stream_url = "http://192.168.1.80:8097/single/abc/queue/item/uuid:test.flac"
+        mock_wiim_device.play_mode = SOURCE_NETWORK
+        mock_wiim_device.current_media = MagicMock(uri=stream_url)
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+        mock_wiim_device._player_properties = {"mode": "10", "vendor": "Tidal"}
+        player = self._make_player(mock_provider, mock_wiim_device)
+        owner = _attach(player)
+
+        player._update_ma_state_from_sdk_cache()
+
+        assert player._attr_active_source == owner.player_id
+
+    @pytest.mark.asyncio
+    async def test_a_device_without_a_polled_status_keeps_the_queue(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A device that never reported a status (no HTTP API) must not read as an external session."""
+        mock_provider.mass.player_queues.get = MagicMock(
+            return_value=MagicMock(current_item=MagicMock())
+        )
+        mock_wiim_device.play_mode = SOURCE_NETWORK
+        mock_wiim_device.current_media = None
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+        mock_wiim_device.supports_http_api = False
+        player = self._make_player(mock_provider, mock_wiim_device)
+        owner = _attach(player)
+
+        player._update_ma_state_from_sdk_cache()
+
+        assert player._attr_active_source == owner.player_id
+
+    @pytest.mark.asyncio
+    async def test_the_unknown_uri_placeholder_is_no_external_stream(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """The device reports URI "unknown" as a stream starts on its Squeezelite client."""
+        mock_provider.mass.player_queues.get = MagicMock(
+            return_value=MagicMock(current_item=MagicMock())
+        )
+        mock_wiim_device.play_mode = SOURCE_NETWORK
+        mock_wiim_device.current_media = MagicMock(uri="unknown")
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+        mock_wiim_device._player_properties = {"mode": "34", "vendor": ""}
+        player = self._make_player(mock_provider, mock_wiim_device)
+        owner = _attach(player)
+
+        player._update_ma_state_from_sdk_cache()
+
+        assert player._attr_active_source == owner.player_id
+
+    @pytest.mark.asyncio
+    async def test_a_handover_in_flight_keeps_the_queue_despite_the_leftover_vendor(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A vendor left from a Tidal Connect session must not claim the queue we just started."""
+        mock_provider.mass.player_queues.get = MagicMock(
+            return_value=MagicMock(current_item=MagicMock())
+        )
+        mock_wiim_device.play_mode = SOURCE_NETWORK
+        mock_wiim_device.current_media = MagicMock(uri="")
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+        mock_wiim_device._player_properties = {"mode": "10", "vendor": "Tidal"}
+        player = self._make_player(mock_provider, mock_wiim_device)
+        owner = _attach(player)
+        # the stream was handed over and the device has not reported it yet
+        player._ma_stream_uri = "http://192.168.1.80:8097/single/abc/queue/item/uuid:test.flac"
+
+        player._update_ma_state_from_sdk_cache()
+
+        assert player._attr_active_source == owner.player_id
+
+    @pytest.mark.asyncio
+    async def test_an_unrecognised_vendor_reports_the_external_source(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """An app the provider does not map still plays on its own, not on our queue."""
+        mock_provider.mass.player_queues.get = MagicMock(
+            return_value=MagicMock(current_item=MagicMock())
+        )
+        mock_wiim_device.play_mode = SOURCE_NETWORK
+        mock_wiim_device.current_media = MagicMock(uri="")
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+        mock_wiim_device._player_properties = {"mode": "10", "vendor": "Amazon Music"}
+        player = self._make_player(mock_provider, mock_wiim_device)
+
+        player._update_ma_state_from_sdk_cache()
+
+        assert player._attr_active_source == SOURCE_EXTERNAL
+
+    @pytest.mark.asyncio
+    async def test_a_session_named_by_its_vendor_is_not_a_false_play_ack(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A Tidal Connect session plays in network mode without a URI, so it must pass the guard."""
+        mock_provider.mass.player_queues.get = MagicMock(return_value=None)
+        mock_wiim_device.play_mode = SOURCE_NETWORK
+        mock_wiim_device.current_media = MagicMock(uri="")
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+        mock_wiim_device._player_properties = {"mode": "10", "vendor": "Tidal"}
+        player = self._make_player(mock_provider, mock_wiim_device)
+
+        player._update_ma_state_from_sdk_cache()
+
+        assert player._attr_playback_state == PlaybackState.PLAYING
+
+    @pytest.mark.asyncio
+    async def test_the_false_play_ack_guard_still_holds_while_a_stream_loads(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """Right after a handover the vendor is stale, so a PLAYING report without a URI is an ack."""
+        mock_provider.mass.player_queues.get = MagicMock(
+            return_value=MagicMock(current_item=MagicMock())
+        )
+        mock_wiim_device.play_mode = SOURCE_NETWORK
+        mock_wiim_device.current_media = MagicMock(uri="")
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+        mock_wiim_device._player_properties = {"mode": "10", "vendor": "Tidal"}
+        player = self._make_player(mock_provider, mock_wiim_device)
+        player._ma_stream_uri = "http://192.168.1.80:8097/single/abc/queue/item/uuid:test.flac"
+
+        player._update_ma_state_from_sdk_cache()
+
+        assert player._attr_playback_state == PlaybackState.IDLE
+
+    def _play_our_later_track(
+        self, provider: MagicMock, device: MagicMock, vendor: str
+    ) -> tuple[WiimPlayer, Player]:
+        """Return a player that plays a later track of its queue, past the handover."""
+        provider.mass.player_queues.get = MagicMock(
+            return_value=MagicMock(current_item=MagicMock())
+        )
+        provider.mass.streams.publish_ip = "192.168.1.80"
+        device.play_mode = SOURCE_NETWORK
+        device.current_media = MagicMock(
+            uri="http://192.168.1.80:8097/single/abc/queue/item/uuid:track2.flac"
+        )
+        device.playing_status = PlayingStatus.PLAYING
+        device._player_properties = {"mode": "10", "vendor": vendor}
+        player = self._make_player(provider, device)
+        owner = _attach(player)
+        player._update_ma_state_from_sdk_cache()
+        assert player._attr_active_source == owner.player_id
+        assert player._attr_playback_state == PlaybackState.PLAYING
+        return player, owner
+
+    @pytest.mark.asyncio
+    async def test_a_play_report_without_a_uri_during_our_playback_is_no_takeover(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """The vendor the device names for our own stream does not turn a lost URI into Tidal."""
+        player, owner = self._play_our_later_track(mock_provider, mock_wiim_device, "Tidal")
+
+        mock_wiim_device.current_media = MagicMock(uri="")
+        player._update_ma_state_from_sdk_cache()
+
+        assert player._attr_active_source == owner.player_id
+        assert player._attr_playback_state == PlaybackState.PLAYING
+
+    @pytest.mark.asyncio
+    async def test_a_new_vendor_during_our_playback_is_a_takeover(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """Tidal Connect started in the app on a device that plays our queue is reported."""
+        player, _ = self._play_our_later_track(mock_provider, mock_wiim_device, "")
+
+        mock_wiim_device.current_media = MagicMock(uri="")
+        mock_wiim_device._player_properties = {"mode": "10", "vendor": "Tidal"}
+        player._update_ma_state_from_sdk_cache()
+
+        assert player._attr_active_source == "tidal"
+        assert player._attr_playback_state == PlaybackState.PLAYING
+
+    @pytest.mark.asyncio
+    async def test_a_session_after_ours_stopped_is_a_takeover(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """Once our session stopped, the same vendor names the session that follows it."""
+        player, _ = self._play_our_later_track(mock_provider, mock_wiim_device, "Tidal")
+
+        mock_wiim_device.playing_status = PlayingStatus.STOPPED
+        player._update_ma_state_from_sdk_cache()
+        mock_wiim_device.current_media = MagicMock(uri="")
+        mock_wiim_device.playing_status = PlayingStatus.PLAYING
+        player._update_ma_state_from_sdk_cache()
+
+        assert player._attr_active_source == "tidal"
+        assert player._attr_playback_state == PlaybackState.PLAYING
+
+    @pytest.mark.asyncio
+    async def test_the_missing_player_status_is_logged_once(
+        self, mock_provider: MagicMock, mock_wiim_device: MagicMock
+    ) -> None:
+        """A library bump that drops the polled status must not degrade this quietly."""
+        mock_provider.mass.player_queues.get = MagicMock(return_value=None)
+        mock_wiim_device.play_mode = SOURCE_NETWORK
+        mock_wiim_device.current_media = None
+        mock_wiim_device.playing_status = PlayingStatus.PAUSED
+        del mock_wiim_device._player_properties
+        player = self._make_player(mock_provider, mock_wiim_device)
+        _attach(player)
+        logger = MagicMock()
+        player.logger = logger
+
+        player._update_ma_state_from_sdk_cache()
+        player._update_ma_state_from_sdk_cache()
+
+        assert player._polled_player_status() == {}
+        assert logger.info.call_count == 1
+
+
+def test_the_wiim_library_keeps_the_polled_player_status() -> None:
+    """The provider reads the status the SDK caches, so pin that the library keeps holding it."""
+    assert "_player_properties" in WiimDevice.__annotations__

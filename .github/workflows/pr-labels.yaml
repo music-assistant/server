@@ -9,6 +9,8 @@ name: PR Labels
 # when none is and the PR doesn't already carry a single known label.
 # A PR labelled `new-provider` also gets one comment telling the
 # author what a provider in the server asks of them.
+# Apply also adds `noteworthy-change` when its optional box is ticked,
+# and never removes it.
 #
 # Verify runs on the pull request itself, without write access. The
 # Apply job runs from `dev` after the "PR event" workflow and reads the
@@ -49,7 +51,7 @@ jobs:
       contents: read
     steps:
       - name: ⤵️ Check out the label rules
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: .github/scripts
           persist-credentials: false
@@ -81,7 +83,7 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: ⤵️ Check out the label rules
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: .github/scripts
           persist-credentials: false
@@ -92,7 +94,7 @@ jobs:
           script: |
             const dir = `${process.env.GITHUB_WORKSPACE}/.github/scripts`;
             const { findPullRequest } = require(`${dir}/pr-event.cjs`);
-            const { KNOWN, chooseLabel } = require(`${dir}/pr-labels.cjs`);
+            const { KNOWN, NOTEWORTHY, chooseLabel, isNoteworthy } = require(`${dir}/pr-labels.cjs`);
 
             // A PR merged right after opening still gets its label.
             const pr = await findPullRequest({ github, context, core, base: 'dev' })
@@ -105,6 +107,13 @@ jobs:
             const issue_number = pr.number;
             const current = pr.labels.map(l => l.name);
             const { label, existing } = chooseLabel(pr);
+
+            // Added only, never removed, so a maintainer can also apply it by hand.
+            if (isNoteworthy(pr) && !current.includes(NOTEWORTHY)) {
+              await github.rest.issues.addLabels({
+                owner, repo, issue_number, labels: [NOTEWORTHY],
+              });
+            }
 
             if (existing === 'new-provider') {
               await commentOnNewProvider();
@@ -144,16 +153,17 @@ jobs:
               if (comments.some(c => c.body?.includes(marker))) {
                 return;
               }
-              const guide = 'https://github.com/music-assistant/server/' +
-                'blob/dev/DEVELOPMENT.md#-contributing-a-provider';
+              const guide = 'https://contributors.music-assistant.io/' +
+                'providers/building-a-provider/' +
+                '#in-the-server-repository-a-built-in-provider';
               const rules = 'https://github.com/music-assistant/' +
                 '.github/blob/main/COMMUNITY_CATALOG_RULES.md';
               const template = 'https://github.com/music-assistant/' +
                 'community-provider-template';
               const submit = 'https://github.com/music-assistant/' +
                 'community-catalog/issues/new?template=submit-provider.yml';
-              const building = 'https://developers.music-assistant.io/' +
-                'building-a-provider/';
+              const building = 'https://contributors.music-assistant.io/' +
+                'providers/building-a-provider/';
               const body = [
                 marker,
                 'Thanks for this provider! One thing worth knowing ' +

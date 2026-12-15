@@ -175,6 +175,19 @@ class _FakeProtocol:
         return self._config.defaults.get((self.protocol_id, key), default)
 
 
+class _FakeAudioSources:
+    """Audio source sessions stand-in, keeping its state on the players controller stand-in."""
+
+    def __init__(self, players: _FakePlayers) -> None:
+        self._players = players
+
+    def get(self, player_id: str) -> Any:
+        return self._players.source_sessions.get(player_id)
+
+    def refresh(self, player_id: str, source: Any) -> None:
+        self._players.refreshed.append((player_id, source))
+
+
 class _FakePlayers:
     """Players controller stand-in recording stop commands."""
 
@@ -193,6 +206,7 @@ class _FakePlayers:
         self.updated: list[str] = []
         # the rebuilt sources handed to a session, with the player it plays on
         self.refreshed: list[tuple[str, Any]] = []
+        self.audio_sources = _FakeAudioSources(self)
 
     def get_player(self, player_id: str, *args: Any, **kwargs: Any) -> _FakePlayer | None:
         return self.players.get(player_id)
@@ -206,14 +220,8 @@ class _FakePlayers:
     def get_active_queue(self, player: _FakePlayer) -> _FakeQueue:
         return player.queue
 
-    def get_audio_source_session(self, player_id: str) -> Any:
-        return self.source_sessions.get(player_id)
-
     def trigger_player_update(self, player_id: str, **_: Any) -> None:
         self.updated.append(player_id)
-
-    def refresh_source(self, player_id: str, source: Any) -> None:
-        self.refreshed.append((player_id, source))
 
     async def deselect_source(
         self,

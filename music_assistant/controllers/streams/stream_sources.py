@@ -164,6 +164,18 @@ def below_upgrade_quality(audio_format: AudioFormat, policy: StreamSourcePolicy)
     )
 
 
+def listed_as_unplayable(mappings: Collection[ProviderMapping]) -> bool:
+    """
+    Return whether an item's own sources list it but can play none of its copies.
+
+    Unlike ``MediaItem.available``, a copy whose source is merely not loaded still counts
+    as playable here.
+
+    :param mappings: The item's provider mappings.
+    """
+    return bool(mappings) and not any(mapping.available for mapping in mappings)
+
+
 def rank_stream_sources(
     candidates: Iterable[SourceCandidate],
     *,

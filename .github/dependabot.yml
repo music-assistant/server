@@ -8,6 +8,10 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    ignore:
+      # numpy 2.4+ wheels need the x86-64-v2 CPU baseline and fail to import on older CPUs
+      - dependency-name: "numpy"
+        versions: [">=2.4"]
     groups:
       # Batch bumps of the libraries we maintain ourselves into a single, easy-to-merge
       # PR so they stay visible (these live in provider manifest.json files; the

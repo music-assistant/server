@@ -7,7 +7,13 @@ from unittest.mock import patch
 
 import pytest
 from music_assistant_models.constants import PLAYER_CONTROL_FAKE
-from music_assistant_models.enums import EventType, PlayerFeature, PlayerType, ProtocolRole
+from music_assistant_models.enums import (
+    EventType,
+    PlaybackState,
+    PlayerFeature,
+    PlayerType,
+    ProtocolRole,
+)
 
 from music_assistant.constants import (
     CONF_DYNAMIC_GROUP_MEMBERS,
@@ -89,6 +95,119 @@ async def test_a_new_group_gets_a_player_of_its_own(scenario: Scenario) -> None:
     assert protocol.config.get_value(CONF_DYNAMIC_GROUP_MEMBERS) is False
     assert config.get_player_value(group.player_id, CONF_GROUP_MEMBERS) is None
     assert group.static_group_members == members
+
+
+async def _zone(
+    scenario: Scenario, provider: Any, leader_name: str, *follower_names: str
+) -> list[str]:
+    """
+    Attach a leader and the followers it plays with, and return their player ids.
+
+    :param scenario: The running scenario.
+    :param provider: The fake provider the devices belong to.
+    :param leader_name: Name of the device that leads the zone.
+    :param follower_names: Names of the devices that follow it.
+    :return: The player id of the leader, then those of the followers.
+    """
+    features = {*DEFAULT_FEATURES, PlayerFeature.SET_MEMBERS}
+    protocols = [
+        provider.protocol(name.lower(), name, supported_features=features)
+        for name in (leader_name, *follower_names)
+    ]
+    for protocol in protocols:
+        protocol._attr_can_group_with = {provider.instance_id}
+        await scenario.register(protocol)
+    await scenario.report(
+        protocols[0],
+        playback_state=PlaybackState.PLAYING,
+        group_members=[protocol.protocol_id for protocol in protocols],
+    )
+    player_ids = [scenario.player_of(protocol) for protocol in protocols]
+    assert None not in player_ids
+    return [player_id for player_id in player_ids if player_id]
+
+
+async def test_a_new_group_keeps_a_player_that_leads_a_playing_group(
+    scenario: Scenario,
+) -> None:
+    """A player that leads a playing group is kept, whichever member is picked first."""
+    provider = await scenario.add_provider("sonos")
+    leader_id, follower_id = await _zone(scenario, provider, "Speaker", "Amp")
+    features = {*DEFAULT_FEATURES, PlayerFeature.SET_MEMBERS}
+    lights = provider.protocol("lights", "Lights", supported_features=features)
+    lights._attr_can_group_with = {provider.instance_id}
+    await scenario.register(lights)
+    await scenario.idle()
+    lights_id = scenario.player_of(lights)
+    assert lights_id is not None
+    lights_player = scenario.mass.players.get_player(lights_id)
+    assert lights_player is not None
+    # the other players do not list the leader while its group plays
+    assert leader_id not in lights_player.can_group_with
+
+    for members in (
+        [lights_id, leader_id, follower_id],
+        [leader_id, lights_id, follower_id],
+        [follower_id, leader_id, lights_id],
+    ):
+        group = await _create_group(scenario, members, dynamic=False)
+        assert group.static_group_members == members
+
+
+async def test_a_new_group_keeps_players_that_follow_the_same_leader(
+    scenario: Scenario,
+) -> None:
+    """Two players that follow a leader can be put in a new group without it."""
+    provider = await scenario.add_provider("sonos")
+    _, *followers = await _zone(scenario, provider, "Speaker", "Amp", "Sub")
+    await scenario.idle()
+    for follower_id in followers:
+        follower = scenario.mass.players.get_player(follower_id)
+        assert follower is not None
+        # a player that follows another one lists no players itself
+        assert follower.can_group_with == set()
+
+    group = await _create_group(scenario, followers, dynamic=False)
+
+    assert group.static_group_members == followers
+
+
+async def test_a_new_group_still_leaves_out_a_player_that_can_not_group(
+    scenario: Scenario,
+) -> None:
+    """A player that can not group with the others stays out, also while they play."""
+    provider = await scenario.add_provider("sonos")
+    leader_id, follower_id = await _zone(scenario, provider, "Kitchen", "Den")
+    # a device of another platform, which syncs only with its own kind
+    other_provider = await scenario.add_provider("heos")
+    features = {*DEFAULT_FEATURES, PlayerFeature.SET_MEMBERS}
+    garage = other_provider.protocol("garage", "Garage", supported_features=features)
+    garage._attr_can_group_with = {other_provider.instance_id}
+    await scenario.register(garage)
+    await scenario.idle()
+    garage_id = scenario.player_of(garage)
+    assert garage_id is not None
+
+    for members, kept in (
+        ([leader_id, garage_id, follower_id], [leader_id, follower_id]),
+        ([follower_id, garage_id, leader_id], [follower_id, leader_id]),
+    ):
+        group = await _create_group(scenario, members, dynamic=False)
+        assert group.static_group_members == kept
+
+
+async def test_a_new_group_leaves_out_a_group_player(scenario: Scenario) -> None:
+    """A group player is no member of a new sync group, wherever it is in the list."""
+    members = await _members(scenario)
+    await scenario.mass.config._create_provider_instance("universal_group", {})
+    universal_group = await scenario.mass.players.create_group_player(
+        "universal_group", "Group U", members, True
+    )
+    await scenario.settle()
+
+    for picked in ([*members, universal_group.player_id], [universal_group.player_id, *members]):
+        group = await _create_group(scenario, picked, dynamic=False)
+        assert group.static_group_members == members
 
 
 async def test_a_new_group_leaves_out_a_member_that_still_needs_setup(scenario: Scenario) -> None:

@@ -6,7 +6,7 @@ from typing import Any
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
-from music_assistant_models.media_items import Album, Artist, ProviderMapping, Track, UniqueList
+from music_assistant_models.media_items import Artist, ProviderMapping, UniqueList
 
 from music_assistant.providers.filesystem_local import LocalFileSystemProvider
 from music_assistant.providers.filesystem_local.constants import (
@@ -15,7 +15,6 @@ from music_assistant.providers.filesystem_local.constants import (
     CACHE_CATEGORY_FOLDER_IMAGES,
     CACHE_CATEGORY_METADATA_FILE,
 )
-from music_assistant.providers.filesystem_local.cue import make_cue_track_id
 from music_assistant.providers.filesystem_local.helpers import FileSystemItem
 
 INSTANCE_ID = "filesystem_local--test"
@@ -619,172 +618,6 @@ async def test_drop_stale_album_artist_caches_clears_the_three_categories() -> N
 # --- get_artist registers a representative for manual "Refresh item" ------
 
 
-async def test_resolve_artist_representative_track_uses_own_provider_mapping() -> None:
-    """The artist's own instance-local track path is picked as its representative."""
-    provider = _provider()
-    artist = Artist(
-        item_id="42",
-        provider="library",
-        name="Test Artist",
-        provider_mappings=set(),
-    )
-    other_track = Track(
-        item_id="100",
-        provider="library",
-        name="Other Provider Track",
-        provider_mappings={
-            ProviderMapping(
-                item_id="Other/track.flac", provider_domain="qobuz", provider_instance="qobuz"
-            )
-        },
-    )
-    own_track = Track(
-        item_id="101",
-        provider="library",
-        name="Local Track",
-        provider_mappings={
-            ProviderMapping(
-                item_id="Artist/Album/t1.mp3",
-                provider_domain="filesystem_local",
-                provider_instance=INSTANCE_ID,
-            )
-        },
-    )
-    provider.mass.music.artists.get_library_artist_tracks = AsyncMock(
-        return_value=[other_track, own_track]
-    )
-    provider.mass.music.artists.get_library_artist_albums = AsyncMock(
-        side_effect=AssertionError("must not query albums when a direct track already resolved")
-    )
-
-    result = await provider._resolve_artist_representative_track(artist)
-
-    assert result == "Artist/Album/t1.mp3"
-    provider.mass.music.artists.get_library_artist_tracks.assert_awaited_once_with(
-        "42", provider_filter=INSTANCE_ID
-    )
-
-
-async def test_resolve_artist_representative_track_returns_none_without_tracks() -> None:
-    """An artist with no tracks or albums under this provider yields no representative."""
-    provider = _provider()
-    artist = Artist(item_id="42", provider="library", name="Test Artist", provider_mappings=set())
-    provider.mass.music.artists.get_library_artist_tracks = AsyncMock(return_value=[])
-    provider.mass.music.artists.get_library_artist_albums = AsyncMock(return_value=[])
-
-    assert await provider._resolve_artist_representative_track(artist) is None
-
-
-async def test_resolve_artist_representative_track_falls_back_to_album_only_credit() -> None:
-    """
-    An album-only artist (never a direct track artist) falls back to its own albums.
-
-    E.g. credited only as ALBUMARTIST, never as a track artist - "Refresh item" must still
-    find a representative track to register a freshly read artist.nfo/image against.
-    """
-    provider = _provider()
-    artist = Artist(item_id="42", provider="library", name="Test Artist", provider_mappings=set())
-    album = Album(item_id="7", provider="library", name="Test Album", provider_mappings=set())
-    own_track = Track(
-        item_id="101",
-        provider="library",
-        name="Local Track",
-        provider_mappings={
-            ProviderMapping(
-                item_id="Artist/Album/t1.mp3",
-                provider_domain="filesystem_local",
-                provider_instance=INSTANCE_ID,
-            )
-        },
-    )
-    provider.mass.music.artists.get_library_artist_tracks = AsyncMock(return_value=[])
-    provider.mass.music.artists.get_library_artist_albums = AsyncMock(return_value=[album])
-    provider.mass.music.albums.get_library_album_tracks = AsyncMock(return_value=[own_track])
-
-    result = await provider._resolve_artist_representative_track(artist)
-
-    assert result == "Artist/Album/t1.mp3"
-    provider.mass.music.artists.get_library_artist_albums.assert_awaited_once_with(
-        "42", provider_filter=INSTANCE_ID
-    )
-    provider.mass.music.albums.get_library_album_tracks.assert_awaited_once_with(
-        "7", provider_filter=[INSTANCE_ID]
-    )
-
-
-async def test_resolve_artist_representative_track_converts_cue_track_id_to_cue_path() -> None:
-    """
-    A CUE-derived track's synthetic id must resolve to its (real, resolvable) CUE path.
-
-    A CUE track's own provider mapping id is a synthetic "<cue path>::<track>" marker, not a
-    path on disk; returning it verbatim would make `_queue_changed_metadata_files` try to
-    resolve a nonexistent file and defer this artist's NFO/image changes forever.
-    """
-    provider = _provider()
-    artist = Artist(item_id="42", provider="library", name="Test Artist", provider_mappings=set())
-    cue_track = Track(
-        item_id="102",
-        provider="library",
-        name="CUE Track",
-        provider_mappings={
-            ProviderMapping(
-                item_id=make_cue_track_id("Artist/Album/album.cue", 3),
-                provider_domain="filesystem_local",
-                provider_instance=INSTANCE_ID,
-            )
-        },
-    )
-    provider.mass.music.artists.get_library_artist_tracks = AsyncMock(return_value=[cue_track])
-
-    result = await provider._resolve_artist_representative_track(artist)
-
-    assert result == "Artist/Album/album.cue"
-
-
-async def test_resolve_artist_representative_track_skips_an_unavailable_mapping() -> None:
-    """
-    A track whose own-instance mapping is marked unavailable is not a resolvable candidate.
-
-    An unavailable mapping is a stale library row (e.g. the file has since been removed);
-    using its path anyway would point the next resolution attempt at a folder that no longer
-    exists instead of skipping ahead to another candidate track.
-    """
-    provider = _provider()
-    artist = Artist(item_id="42", provider="library", name="Test Artist", provider_mappings=set())
-    stale_track = Track(
-        item_id="10",
-        provider="library",
-        name="Stale Track",
-        provider_mappings={
-            ProviderMapping(
-                item_id="Artist/Removed/track.flac",
-                provider_domain="filesystem_local",
-                provider_instance=INSTANCE_ID,
-                available=False,
-            )
-        },
-    )
-    live_track = Track(
-        item_id="20",
-        provider="library",
-        name="Live Track",
-        provider_mappings={
-            ProviderMapping(
-                item_id="Artist/Album/track.flac",
-                provider_domain="filesystem_local",
-                provider_instance=INSTANCE_ID,
-            )
-        },
-    )
-    provider.mass.music.artists.get_library_artist_tracks = AsyncMock(
-        return_value=[stale_track, live_track]
-    )
-
-    result = await provider._resolve_artist_representative_track(artist)
-
-    assert result == "Artist/Album/track.flac"
-
-
 async def test_get_artist_passes_representative_track_to_parse_artist() -> None:
     """
     Fetching a library artist threads a representative track into `_parse_artist`.
@@ -809,22 +642,7 @@ async def test_get_artist_passes_representative_track_to_parse_artist() -> None:
         },
     )
     provider.mass.music.artists.get_library_item_by_prov_id = AsyncMock(return_value=db_artist)
-    provider.mass.music.artists.get_library_artist_tracks = AsyncMock(
-        return_value=[
-            Track(
-                item_id="103",
-                provider="library",
-                name="Local Track",
-                provider_mappings={
-                    ProviderMapping(
-                        item_id="Artist/Album/t1.mp3",
-                        provider_domain="filesystem_local",
-                        provider_instance=INSTANCE_ID,
-                    )
-                },
-            )
-        ]
-    )
+    provider._resolve_artist_representative_track = AsyncMock(return_value="Artist/Album/t1.mp3")
     provider.exists = AsyncMock(return_value=True)
     provider._parse_artist = AsyncMock(return_value=db_artist)
 

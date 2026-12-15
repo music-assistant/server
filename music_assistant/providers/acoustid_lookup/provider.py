@@ -32,7 +32,6 @@ from music_assistant.helpers.util import import_module_in_thread, parse_title_an
 from music_assistant.models.audio_analysis import AudioAnalysisData
 from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
 from music_assistant.providers.acoustid_lookup.auth import THROTTLER
-from music_assistant.providers.musicbrainz import MusicbrainzProvider
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ProviderConfig
@@ -145,6 +144,7 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
                 type=ConfigEntryType.FLOAT,
                 default_value=DEFAULT_MIN_SCORE,
                 range=(0, 1),
+                step=0.01,
                 required=False,
                 advanced=True,
             ),
@@ -664,7 +664,7 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
         :param mbid: MusicBrainz recording UUID.
         :param include_artist_mbids: When False, the second tuple element is always [].
         """
-        mb = self.mass.get_provider("musicbrainz", provider_type=MusicbrainzProvider)
+        mb = self.mass.metadata.musicbrainz
         if mb is None:
             return [], []
         try:
@@ -723,7 +723,7 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
                 ),
             )
             return None
-        mb = self.mass.get_provider("musicbrainz", provider_type=MusicbrainzProvider)
+        mb = self.mass.metadata.musicbrainz
         if mb is None:
             self.logger.debug("Skipping MusicBrainz lookup — MusicBrainz provider is not loaded")
             return None

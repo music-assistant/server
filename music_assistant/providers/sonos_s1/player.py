@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
 from music_assistant_models.enums import (
+    ContentType,
     IdentifierType,
     MediaType,
     PlaybackState,
@@ -34,7 +35,7 @@ from music_assistant.constants import (
 )
 from music_assistant.helpers.upnp import create_didl_metadata
 from music_assistant.models.player import DeviceInfo, Player, PlayerMedia, PlayerSource
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 
 from .constants import (
     AVAILABILITY_TIMEOUT,
@@ -46,6 +47,7 @@ from .constants import (
     PLAYER_SOURCE_MAP,
     POLL_INTERVAL,
     POSITION_SECONDS,
+    RADIO_URI_SCHEME,
     RESUB_COOLDOWN_SECONDS,
     SONOS_STATE_TRANSITIONING,
     SOURCE_LINEIN,
@@ -98,8 +100,6 @@ class SonosPlayer(PlayerProtocol):
         # rejects volume commands, so it is left without volume and mute control at all
         if not fixed_volume:
             self._attr_supported_features |= {PlayerFeature.VOLUME_SET, PlayerFeature.VOLUME_MUTE}
-        # S1 hardware is fixed to 16-bit at 44.1/48 kHz
-        self._attr_supported_sample_rates = [(44100, 16), (48000, 16)]
         self._attr_name = soco.player_name
         self._attr_device_info = DeviceInfo(
             model=soco.speaker_info["model_name"],
@@ -156,6 +156,20 @@ class SonosPlayer(PlayerProtocol):
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return WAV, FLAC and MP3 in 16 bit at 44.1 and 48 kHz."""
+        # S1 hardware is fixed to 16-bit at 44.1/48 kHz
+        return [
+            PlayableFormat(codec, (44100, 48000), (16,))
+            for codec in (ContentType.WAV, ContentType.FLAC, ContentType.MP3)
+        ]
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True: the playable formats hold the sample rates the speaker plays."""
+        return True
 
     @property
     def default_live_source_quality(self) -> PlaybackQuality:
@@ -918,7 +932,7 @@ class SonosPlayer(PlayerProtocol):
             return
 
         current_media = PlayerMedia(
-            uri=uri,
+            uri=_stream_url(uri),
             artist=track_info.get("artist"),
             album=track_info.get("album"),
             title=track_info.get("title"),
@@ -1000,6 +1014,15 @@ def _convert_state(sonos_state: str | None) -> PlayerState:
     if sonos_state == "PAUSED_PLAYBACK":
         return PlayerState.PAUSED
     return PlayerState.IDLE
+
+
+def _stream_url(uri: str) -> str:
+    """Return the url the speaker fetches, also for a stream SoCo started as radio."""
+    # play_uri with force_radio swaps the scheme for x-rincon-mp3radio, which the speaker
+    # reports back and which the queue cannot match to its stream url
+    if uri.startswith(f"{RADIO_URI_SCHEME}:"):
+        return f"http{uri.removeprefix(RADIO_URI_SCHEME)}"
+    return uri
 
 
 def _timespan_secs(timespan: str | None) -> int | None:

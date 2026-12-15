@@ -77,7 +77,7 @@ class PlaybackMixin:
         self._updating_from_plex = True
         try:
             if self._ma_player_id:
-                await self.provider.mass.player_queues.next(self._ma_player_id)
+                await self.provider.mass.players.cmd_next_track(self._ma_player_id)
             await self._broadcast_timeline()
             return web.Response(status=200)
         finally:
@@ -88,7 +88,7 @@ class PlaybackMixin:
         self._updating_from_plex = True
         try:
             if self._ma_player_id:
-                await self.provider.mass.player_queues.previous(self._ma_player_id)
+                await self.provider.mass.players.cmd_previous_track(self._ma_player_id)
             await self._broadcast_timeline()
             return web.Response(status=200)
         finally:

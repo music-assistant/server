@@ -27,6 +27,7 @@ from .harness import (
     FakePlayerProvider,
     FakePowerControl,
     FakeProtocol,
+    Role,
     Scenario,
 )
 
@@ -97,12 +98,12 @@ def _active_output(scenario: Scenario, player_id: str) -> str | None:
 
 def _grouping_commands(protocol: FakeProtocol) -> list[tuple[object, ...]]:
     """Return the grouping commands a protocol received, in order."""
-    return [command for command in protocol.commands if command[0] in ("set_members", "ungroup")]
+    return [command for command in protocol.commands if command[0] == "set_members"]
 
 
 def _grouping_timeline(scenario: Scenario) -> list[tuple[str, tuple[object, ...]]]:
     """Return the grouping commands all devices received, in order, with the protocol id."""
-    return [entry for entry in scenario.timeline if entry[1][0] in ("set_members", "ungroup")]
+    return [entry for entry in scenario.timeline if entry[1][0] == "set_members"]
 
 
 async def test_speakers_of_one_make_group_on_their_own_protocol(scenario: Scenario) -> None:
@@ -259,6 +260,59 @@ async def test_a_leader_that_leaves_its_playing_group_hands_it_to_a_member(
     assert _state(scenario, office_id).active_source == office_id
     assert kitchen_queue is not None
     assert kitchen_queue.items == 0
+
+
+async def test_a_member_on_a_sendspin_bridge_follows_the_new_leader(
+    scenario: Scenario,
+) -> None:
+    """
+    A member that plays through a Sendspin bridge regroups under the member that takes over.
+
+    Office, a Home Assistant player, joins Kitchen through its Sendspin protocol. Den, an
+    AirPlay speaker, joins through the Sendspin bridge that rides on it.
+    """
+    sendspin = await scenario.add_provider("sendspin")
+    hass = await scenario.add_provider("hass_players")
+    airplay = await scenario.add_provider("airplay")
+    can_group_with = {sendspin.instance_id}
+    kitchen = sendspin.protocol(
+        "sendspin_kitchen",
+        "Kitchen",
+        supported_features=set(GROUPING),
+        can_group_with=can_group_with,
+    )
+    office = hass.protocol("hass_office", "Office", identifiers=_device(50))
+    office_sendspin = sendspin.protocol(
+        "sendspin_office",
+        "Office",
+        role="audio",
+        identifiers=_device(50),
+        supported_features=set(GROUPING),
+        can_group_with=can_group_with,
+    )
+    den = airplay.protocol("airplay_den", "Den", identifiers=_device(51))
+    den_bridge = sendspin.protocol(
+        "sendspin_bridge_den",
+        "Den",
+        role="audio",
+        underlying_protocol_id="airplay_den",
+        supported_features=set(GROUPING),
+        can_group_with=can_group_with,
+    )
+    for protocol in (kitchen, office, office_sendspin, den, den_bridge):
+        await scenario.register(protocol)
+    await scenario.idle()
+    kitchen_id = _player_id(scenario, kitchen)
+    office_id, den_id = _player_id(scenario, office), _player_id(scenario, den)
+    await scenario.mass.players.cmd_set_members(kitchen_id, player_ids_to_add=[office_id, den_id])
+    await scenario.play(kitchen_id)
+
+    await scenario.mass.players.cmd_ungroup(kitchen_id)
+    await scenario.idle()
+
+    assert _state(scenario, office_id).group_members == [office_id, den_id]
+    assert _state(scenario, den_id).synced_to == office_id
+    assert _active_output(scenario, den_id) == "sendspin_bridge_den"
 
 
 async def _mixed_makes(scenario: Scenario) -> tuple[FakeProtocol, str, str]:
@@ -442,6 +496,52 @@ async def test_a_member_that_goes_offline_is_let_go_by_its_leader(scenario: Scen
 
     assert _grouping_commands(kitchen)[-1] == ("set_members", None, ["sonos_office"])
     assert _state(scenario, kitchen_id).group_members == [kitchen_id, den_id]
+
+
+@pytest.mark.parametrize(("group_role", "follows_group"), [("native", True), ("virtual", False)])
+async def test_a_member_of_a_speaker_group_of_its_own_shows_what_the_group_plays(
+    scenario: Scenario, group_role: Role, follows_group: bool
+) -> None:
+    """
+    A member that only plays through a speaker group of its own shows what that group plays.
+
+    Den has a Cast and a DLNA receiver and no protocol of its own. The Cast group Downstairs
+    plays and pauses on Den's Cast receiver: Den shows the state and position of Downstairs. A
+    group Music Assistant forms of the same member leaves Den with its own state.
+    """
+    chromecast = await scenario.add_provider("chromecast")
+    dlna = await scenario.add_provider("dlna")
+    den_cast = chromecast.protocol("cast_den", "Den", role="audio", identifiers=_device(50))
+    den_dlna = dlna.protocol("dlna_den", "Den", role="audio", identifiers=_device(50))
+    downstairs = chromecast.protocol(
+        "cast_downstairs", "Downstairs", role=group_role, type=PlayerType.GROUP, powered=True
+    )
+    for protocol in (den_cast, den_dlna, downstairs):
+        await scenario.register(protocol)
+    await scenario.idle()
+    den_id = scenario.single_player(den_cast, den_dlna).player_id
+    group_id = _player_id(scenario, downstairs)
+    # a device group names its members by their protocol, a virtual group by their player
+    members = ["cast_den"] if group_role == "native" else [den_id]
+    await scenario.report(downstairs, group_members=members, static_group_members=members)
+
+    for group_state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
+        position_at = scenario.wall_time()
+        await scenario.report(
+            downstairs,
+            playback_state=group_state,
+            elapsed_time=12,
+            elapsed_time_last_updated=position_at,
+        )
+        await scenario.idle()
+
+        den = _state(scenario, den_id)
+        assert den.active_group == group_id
+        if follows_group:
+            assert (den.playback_state, den.elapsed_time) == (group_state, 12)
+            assert den.elapsed_time_last_updated == position_at
+        else:
+            assert (den.playback_state, den.elapsed_time) == (PlaybackState.IDLE, None)
 
 
 async def _sync_group(scenario: Scenario, *member_ids: str) -> str:
@@ -973,6 +1073,54 @@ async def test_a_member_of_a_fixed_group_that_plays_something_of_its_own_is_left
     await _stop(scenario, group_id)
 
 
+async def test_a_fixed_group_leaves_out_a_member_while_its_leader_plays_an_input_of_its_own(
+    scenario: Scenario,
+) -> None:
+    """
+    A member the leader let go when it switched to its own input is not taken back.
+
+    For example, a soundbar that switches to its TV input drops the other speakers. Playing
+    the group again takes the member back.
+    """
+    kitchen, office, group_id = await _fixed_group_without_a_member(scenario)
+    office_id = _player_id(scenario, office)
+    kitchen.supported_features.add(PlayerFeature.SELECT_SOURCE)
+    await scenario.report(
+        kitchen, source_list=[PlayerSource(id="tv", name="TV", is_input=True)], active_source="tv"
+    )
+
+    await scenario.advance(30)
+
+    assert ("set_members", ["sonos_office"], None) not in kitchen.commands
+    assert _state(scenario, office_id).synced_to is None
+    await scenario.play(group_id)
+    await scenario.idle()
+    assert _state(scenario, office_id).synced_to == _player_id(scenario, kitchen)
+    await _stop(scenario, group_id)
+
+
+async def test_a_fixed_group_takes_back_a_member_while_its_leader_reports_a_passive_source(
+    scenario: Scenario,
+) -> None:
+    """
+    A member is taken back while the leader names one of its passive sources.
+
+    For example, a WiiM leader reports an unknown source while it plays the group's stream.
+    """
+    kitchen, office, group_id = await _fixed_group_without_a_member(scenario)
+    kitchen.supported_features.add(PlayerFeature.SELECT_SOURCE)
+    await scenario.report(
+        kitchen,
+        source_list=[PlayerSource(id="unknown", name="Unknown", passive=True)],
+        active_source="unknown",
+    )
+
+    await scenario.advance(30)
+
+    assert _state(scenario, _player_id(scenario, office)).synced_to == _player_id(scenario, kitchen)
+    await _stop(scenario, group_id)
+
+
 async def test_an_offline_member_its_leader_still_lists_is_removed(scenario: Scenario) -> None:
     """
     A member that dropped off and that its leader's device still lists is removed on request.
@@ -1499,6 +1647,7 @@ async def test_a_sync_group_whose_airplay_leader_and_its_member_leave_at_once_le
     kitchen, office, kitchen_airplay, group_id = await _group_behind_an_airplay_leader(scenario)
     _hang_on_a_group_command_after_airplay(scenario, kitchen, kitchen_airplay)
     kitchen_id, office_id = _player_id(scenario, kitchen), _player_id(scenario, office)
+    scenario.timeline.clear()
 
     remove = await scenario.command(
         scenario.mass.players.cmd_set_members(
@@ -1510,6 +1659,10 @@ async def test_a_sync_group_whose_airplay_leader_and_its_member_leave_at_once_le
     await remove
     await scenario.idle()
 
+    assert [(protocol_id, command[0]) for protocol_id, command in scenario.timeline] == [
+        ("sonos_kitchen", "set_members"),
+        ("airplay_kitchen", "stop"),
+    ]
     assert _state(scenario, office_id).synced_to is None
     assert kitchen_airplay.playback_state == PlaybackState.IDLE
     assert _state(scenario, group_id).playback_state == PlaybackState.IDLE

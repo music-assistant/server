@@ -30,14 +30,16 @@ share of the pool target, which the queue mixes into its upcoming items.
 
 from __future__ import annotations
 
+import logging
 import math
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
-from music_assistant_models.errors import MusicAssistantError
+from music_assistant_models.enums import MediaType
+from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
 from music_assistant_models.media_items import Track
 
 from music_assistant.controllers.music.favorites import without_disliked_tracks
@@ -50,9 +52,14 @@ from music_assistant.controllers.player_queues.helpers import (
     can_be_enqueued,
     interleave_groups,
     is_dynamic_source,
+    is_finite_radio,
+    origin_for,
     space_by_artist,
 )
+from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.smart_fade_ordering import order_tracks
+from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
+from music_assistant.helpers.provider_access import exact_provider, hidden_music_sources
 from music_assistant.helpers.track_filter import track_filter
 
 if TYPE_CHECKING:
@@ -135,12 +142,15 @@ class ManagedPool:
         *,
         is_initial: bool,
         preceding_items: list[QueueItem] | None = None,
-    ) -> list[Track]:
+    ) -> list[ResolvedItem]:
         """
         Build (or top up) the managed pool and return the tracks to add.
 
+        Each track comes with the source it was picked from as its origin.
+
         :param queue_id: The queue to fill.
-        :param is_initial: True when seeding a fresh pool, False when topping up an existing one.
+        :param is_initial: True seeds a full batch from the finite sources only, which the server
+            never does; False tops the pool up to its target from all of its sources.
         :param preceding_items: The queue items the tracks will be placed behind, which the batch
             is sized and deduped against. Defaults to all of the queue's items.
         """
@@ -148,8 +158,8 @@ class ManagedPool:
             # the queue was removed while this background refill was starting up
             return []
         queue = queue_data.queue
-        # the initial fill skips dynamic playlists (each seeds its own first batch directly); a
-        # top-up folds them in so all sources are mixed, weighted and recency-gated together
+        # a top-up folds the dynamic playlists in so all sources are mixed, weighted and
+        # recency-gated together; the initial fill, which only the tests run, skips them
         sources, snapshot, windows = await self._gather(
             queue_id, queue_data.userid, include_dynamic=not is_initial
         )
@@ -177,26 +187,29 @@ class ManagedPool:
             windows=windows,
             preceding_artists=preceding,
         )
-        if chosen and self.queues.smart_fade_ordering_enabled(queue):
+        if chosen and queue.smart_fades_active:
             # Dynamic Mode already picked the refill tracks. Reorder only that
             # batch, starting from the queue tail.
-            chosen = await order_tracks(
+            picks = {resolved.item: resolved for resolved in chosen}
+            ordered = await order_tracks(
                 self.mass,
-                chosen,
+                [cast("Track", resolved.item) for resolved in chosen],
                 preceding_track=preceding_track,
             )
+            chosen = [picks[track] for track in ordered]
         # Keep the existing finite-source bookkeeping after ordering: mark dispatched tracks,
         # page more in and retire exhausted sources.
         await self._reconcile_tracks(queue_id, sources, chosen, snapshot, windows)
         return chosen
 
-    async def blend(self, queue_id: str, sources: list[MediaItemType]) -> list[Track]:
+    async def blend(self, queue_id: str, sources: list[MediaItemType]) -> list[ResolvedItem]:
         """
         Pick the tracks that sources just added to a queue bring into its managed pool.
 
         Only the added sources are fetched. They get their share of the pool target by how often
         they were added, against all of the queue's sources, and their tracks are gated and deduped
-        against the queue's current and upcoming items. Each source keeps its own track order.
+        against the queue's current and upcoming items. Each source keeps its own track order, and
+        each track comes with the source it was picked from as its origin.
 
         :param queue_id: The queue the sources were added to.
         :param sources: The source items just added, already stored as the queue's sources.
@@ -283,8 +296,8 @@ class ManagedPool:
         Group the queue's source items into dynamic sources and fetch each one's candidates.
 
         :param queue_id: The queue being filled.
-        :param include_dynamic: Whether to include dynamic sources; skipped on the initial
-            fill, where each dynamic source seeds its own first batch directly.
+        :param include_dynamic: Whether to include dynamic sources; the initial fill, which only
+            the tests run, skips them.
         :param uris: Collect only the sources with these uris; None collects all of them.
         """
         if (queue_data := self.queues.queue_data_or_none(queue_id)) is None:
@@ -315,7 +328,10 @@ class ManagedPool:
                 fill_mode = DynamicFillMode.TRACKS
                 source = materialized.get(uri)
                 if source is None:
-                    source = await self._materialize(media_item, counts[uri])
+                    if (source := await self._materialize(media_item, counts[uri])) is None:
+                        # the fetch failed: the source sits this round out and is fetched again
+                        # on the next refill
+                        continue
                     materialized[uri] = source
                 else:
                     source.multiplicity = counts[uri]
@@ -340,20 +356,40 @@ class ManagedPool:
             return [track for track in tracks if track.available]
         return []
 
-    async def _fetch_tracks(self, media_item: MediaItemType) -> list[Track]:
-        """Fetch a TRACKS source's own (playable) tracks, honoring the user's selection prefs."""
-        with suppress(MusicAssistantError):
+    async def _fetch_tracks(self, media_item: MediaItemType) -> list[Track] | None:
+        """Fetch a TRACKS source's own (playable) tracks per the user's prefs, None if it failed."""
+        try:
             tracks = await self.queues.get_tracks_for_playback(media_item)
-            return [
-                track for track in tracks if isinstance(track, Track) and can_be_enqueued(track)
-            ]
-        return []
+        except MusicAssistantError as err:
+            # "not found" means the source is gone only when a service that serves it is loaded
+            # to say so; any other failure (throttled, unreachable, its service not loaded)
+            # leaves the source in place to be fetched again
+            gone = isinstance(err, MediaNotFoundError) and self._has_loaded_service(media_item)
+            self.logger.log(
+                logging.DEBUG if gone else logging.WARNING,
+                "Unable to fetch the tracks of %s for the managed pool: %s",
+                media_item.name,
+                err,
+            )
+            return [] if gone else None
+        return [track for track in tracks if isinstance(track, Track) and can_be_enqueued(track)]
+
+    def _has_loaded_service(self, media_item: MediaItemType) -> bool:
+        """Return whether a service the user may play the source from is loaded, True if none."""
+        instances = {mapping.provider_instance for mapping in media_item.provider_mappings}
+        if media_item.provider != "library":
+            instances.add(media_item.provider)
+        # the services the library picks from for this user: no user means no restriction
+        if user := get_current_user():
+            instances -= hidden_music_sources(self.mass, user)
+        return not instances or any(exact_provider(self.mass, instance) for instance in instances)
 
     async def _materialize(
         self, media_item: MediaItemType, multiplicity: int
-    ) -> _MaterializedSource:
-        """Fetch a finite source's tracks once into a bounded deque for progressive dequeue."""
-        tracks = await self._fetch_tracks(media_item)
+    ) -> _MaterializedSource | None:
+        """Fetch a finite source's tracks once into a bounded deque, None when the fetch failed."""
+        if (tracks := await self._fetch_tracks(media_item)) is None:
+            return None
         return _MaterializedSource(
             media_item=media_item,
             multiplicity=multiplicity,
@@ -367,7 +403,7 @@ class ManagedPool:
         self,
         queue_id: str,
         sources: list[DynamicSource],
-        chosen: list[Track],
+        chosen: list[ResolvedItem],
         snapshot: RecencySnapshot,
         windows: RecencyWindows,
     ) -> None:
@@ -375,7 +411,7 @@ class ManagedPool:
         materialized = self._materialized.get(queue_id)
         if not materialized:
             return
-        chosen_ids = {track.item_id for track in chosen}
+        chosen_ids = {resolved.item.item_id for resolved in chosen}
         exhausted: list[str] = []
         for source in sources:
             if source.fill_mode != DynamicFillMode.TRACKS:
@@ -403,11 +439,18 @@ class ManagedPool:
             self._materialized.pop(queue_id, None)
         if exhausted:
             self._retire_sources(queue_id, exhausted)
+            # a batch is published by its load, once its songs are on the queue: an update before
+            # that would drop the used-up sources its last songs come from
+            if not chosen:
+                self.queues.signal_update(queue_id)
 
     async def _page_in(self, mat: _MaterializedSource) -> None:
         """Pull the next as-yet-unseen tracks from a larger-than-cap source as its deque drains."""
+        if (tracks := await self._fetch_tracks(mat.media_item)) is None:
+            # paged in again on the next refill
+            return
         have = {track.item_id for track in mat.tracks}
-        for track in await self._fetch_tracks(mat.media_item):
+        for track in tracks:
             if len(mat.tracks) >= MANAGED_POOL_SOURCE_CAP:
                 break
             if track.item_id in mat.dispatched or track.item_id in have:
@@ -419,21 +462,25 @@ class ManagedPool:
             mat.fully_paged = True
 
     def _retire_sources(self, queue_id: str, uris: list[str]) -> None:
-        """Drop fully-played finite sources from the queue so only live sources remain."""
+        """
+        Drop fully-played finite sources from the queue so only live sources remain.
+
+        A dropped source stays listed with the queue's sources while its songs are still to play.
+        """
         queue = self.queues.get(queue_id)
         if queue is None:
             return
+        queue_data = self.queues.queue_data(queue_id)
         retire = set(uris)
-        remaining = [
-            item
-            for item in self.queues.queue_data(queue_id).source_items
-            if _uri(item) not in retire
-        ]
+        remaining = [item for item in queue_data.source_items if _uri(item) not in retire]
+        used_up = {uri: item for item in queue_data.source_items if (uri := _uri(item)) in retire}
+        queue_data.retired_source_items = [
+            item for item in queue_data.retired_source_items if _uri(item) not in used_up
+        ] + list(used_up.values())
         self.queues.store_sources(queue, remaining)
         self.logger.debug(
             "Finite source(s) exhausted on queue %s; %d source(s) remain", queue_id, len(remaining)
         )
-        self.queues.signal_update(queue_id)
 
 
 def allocate_refill(
@@ -447,7 +494,7 @@ def allocate_refill(
     preceding_artists: set[str] | None = None,
     pool_song_keys: set[tuple[str, str]] | None = None,
     space_artists: bool = True,
-) -> list[Track]:
+) -> list[ResolvedItem]:
     """
     Pick the next batch of tracks for the managed pool, weighted per source and recency-gated.
 
@@ -459,6 +506,7 @@ def allocate_refill(
     so it keeps its share. If gating leaves nothing, an ungated least-recently-played fallback is
     returned so playback never stalls. The selected source groups are randomly interleaved while
     retaining each source's candidate order, then spaced so no two adjacent tracks share an artist.
+    Each track comes with the source it was picked from as its origin.
 
     :param sources: The queue's dynamic sources, each with its already-fetched candidate tracks.
     :param slots: How many tracks to add (0 or fewer returns nothing).
@@ -484,7 +532,7 @@ def allocate_refill(
     shares = [slots * (weight or 0) / total_weight for weight in weights]
     taken = [0.0] * len(sources)
     pointers = [0] * len(sources)
-    chosen_by_source: list[list[Track]] = [[] for _ in sources]
+    chosen_by_source: list[list[ResolvedItem]] = [[] for _ in sources]
     chosen_set: set[Track] = set()
     chosen_song_keys: set[tuple[str, str]] = set()
     for _ in range(slots):
@@ -506,7 +554,7 @@ def allocate_refill(
         if best_index == -1:
             break
         track = eligible[best_index][pointers[best_index]]
-        chosen_by_source[best_index].append(track)
+        chosen_by_source[best_index].append(_picked_from(sources[best_index], track))
         chosen_set.add(track)
         chosen_song_keys.update(song_keys(track))
         taken[best_index] += 1
@@ -628,9 +676,10 @@ def _ungated_fallback(
     pool_keys: set[Track],
     pool_song_keys: set[tuple[str, str]],
     snapshot: RecencySnapshot,
-) -> list[Track]:
+) -> list[ResolvedItem]:
     """Return the globally least-recently-played candidates, ignoring the recency gate."""
-    seen: set[Track] = set()
+    # each track with the first source that offers it
+    seen: dict[Track, DynamicSource] = {}
     seen_song_keys = set(pool_song_keys)
     pool: list[Track] = []
     for source in sources:
@@ -641,7 +690,7 @@ def _ungated_fallback(
                 or not seen_song_keys.isdisjoint(track_song_keys := song_keys(track))
             ):
                 continue
-            seen.add(track)
+            seen[track] = source
             seen_song_keys.update(track_song_keys)
             pool.append(track)
     pool.sort(
@@ -650,19 +699,40 @@ def _ungated_fallback(
             snapshot.last_played(track) or 0,
         )
     )
-    return pool[:slots]
+    return [_picked_from(seen[track], track) for track in pool[:slots]]
 
 
-def _space_tracks(tracks: list[Track], preceding: set[str] | None) -> list[Track]:
+def _picked_from(source: DynamicSource, track: Track) -> ResolvedItem:
+    """
+    Return a track the pool picked, with the source it was picked from as its origin.
+
+    The track is pinned to its listed copy as it would be when the source is played on its own.
+    A track added as a source is no container, so it has no origin.
+
+    :param source: The source the track was picked from.
+    :param track: The track as the source listed it.
+    """
+    container = source.media_item
+    if container.media_type == MediaType.TRACK:
+        return ResolvedItem(track)
+    pin = container.media_type not in (MediaType.ARTIST, MediaType.GENRE) and not is_finite_radio(
+        container
+    )
+    return ResolvedItem(track, origin_for(container, track, pin=pin))
+
+
+def _space_tracks(picks: list[ResolvedItem], preceding: set[str] | None) -> list[ResolvedItem]:
     """
     Reorder the batch to best-effort keep directly-adjacent tracks from sharing an artist.
 
-    :param tracks: The assembled batch to space.
+    :param picks: The assembled batch to space.
     :param preceding: Artist names of the track that will sit directly before the batch (the seam
         with the current tail); the first track is kept clear of it too.
     """
-    order = space_by_artist([_track_artist_set(track) for track in tracks], preceding=preceding)
-    return [tracks[index] for index in order]
+    order = space_by_artist(
+        [_track_artist_set(cast("Track", pick.item)) for pick in picks], preceding=preceding
+    )
+    return [picks[index] for index in order]
 
 
 def _queued_keys(

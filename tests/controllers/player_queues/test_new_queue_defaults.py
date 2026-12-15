@@ -9,14 +9,17 @@ for the global-default rollout.
 
 from __future__ import annotations
 
+import copy
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
 from music_assistant_models.player_queue import PlayerQueue
 
 from music_assistant.controllers.player_queues.controller import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.controllers.player_queues.saved_queue_rows import STATE_2_10, STATE_2_10_1
 
 
 def _controller(
@@ -71,6 +74,20 @@ async def test_new_queue_follows_the_global_defaults() -> None:
     assert queue.crossfade_enabled is False
 
 
+async def test_new_queue_without_stored_defaults_has_autoplay_on() -> None:
+    """A queue on an install that never saved the global defaults has Autoplay on, crossfade off."""
+    queues = _controller()
+    queues.mass.config.get_raw_core_config_value.side_effect = lambda _core_module, _key, default: (
+        default
+    )
+
+    await PlayerQueuesController.on_player_register(queues, _player(queues))
+
+    queue = queues._queue_data["p1"].queue
+    assert queue.autoplay_enabled is True
+    assert queue.crossfade_enabled is False
+
+
 async def test_new_queue_follows_a_flipped_global_default() -> None:
     """A new queue reflects whatever the global defaults are currently set to."""
     queues = _controller(global_autoplay=False, global_crossfade=True)
@@ -82,19 +99,23 @@ async def test_new_queue_follows_a_flipped_global_default() -> None:
     assert queue.crossfade_enabled is True
 
 
-async def test_restored_queue_without_override_follows_the_global_default() -> None:
+@pytest.mark.parametrize(
+    "saved_state",
+    [
+        pytest.param(STATE_2_10_1, id="2.10.1 cache without the override keys"),
+        pytest.param(STATE_2_10, id="2.10.2 cache without a pinned override"),
+    ],
+)
+async def test_restored_queue_without_override_follows_the_global_default(
+    saved_state: dict[str, Any],
+) -> None:
     """A legacy cache (no pinned override) resets to follow the current global default."""
-    stored = PlayerQueueData(
-        queue=PlayerQueue(
-            queue_id="p1",
-            active=False,
-            display_name="Player A",
-            available=True,
-            autoplay_enabled=False,
-            items=0,
-        )
+    stored = copy.deepcopy(saved_state)
+    # autoplay was off, and repeat off so it does not mask the autoplay toggle
+    stored["queue"].update(
+        autoplay_enabled=False, dont_stop_the_music_enabled=False, repeat_mode="off"
     )
-    queues = _controller(stored.to_cache(), global_autoplay=True)
+    queues = _controller(stored, global_autoplay=True)
 
     await PlayerQueuesController.on_player_register(queues, _player(queues))
 

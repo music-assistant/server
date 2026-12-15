@@ -1344,6 +1344,42 @@ def test_compare_track_missing_disc_number_assumes_disc_one() -> None:
     assert compare.compare_track(untagged, disc_two) is False
 
 
+def test_compare_track_album_stored_without_artists() -> None:
+    """A track whose album was stored without artists still matches its copy."""
+    stored_album = media_items.Album(
+        item_id="699", provider="library", name="Fly Like An Eagle", provider_mappings=set()
+    )
+    listed = _provider_track("1", "test1", name="Space Intro", artist_names=("Steve Miller Band",))
+    listed.album = stored_album
+    copy = _provider_track(
+        "2",
+        "test2",
+        name="Space Intro",
+        album_name="Fly Like An Eagle",
+        artist_names=("Steve Miller Band",),
+    )
+    assert compare.compare_track(listed, copy, track_albums=[stored_album]) is True
+
+    # a strict album compare, as used to link albums, still needs the album artists
+    assert isinstance(copy.album, media_items.Album)
+    assert compare.compare_album(stored_album, copy.album) is False
+
+    # the album name must still agree
+    other = _provider_track(
+        "3",
+        "test2",
+        name="Space Intro",
+        album_name="Greatest Hits",
+        artist_names=("Steve Miller Band",),
+    )
+    assert compare.compare_track(listed, other, track_albums=[stored_album]) is False
+
+    # a year difference still leaves the albums undecided
+    stored_album.year = 1976
+    copy.album.year = 2017
+    assert compare.compare_track(listed, copy, track_albums=[stored_album]) is False
+
+
 def test_compare_track_evidence_ranks_release_and_recording_matches() -> None:
     """Exact-release evidence outranks the same recording on another album."""
     mb_album_id = {(ExternalID.MB_ALBUM, "11111111-1111-1111-1111-111111111111")}
@@ -2354,3 +2390,54 @@ def test_compare_track_duration_tolerance_counts_the_fraction(
     compare_item = _albumless_track("2", "test2", compare_duration)
 
     assert compare.compare_track(base_item, compare_item, strict=False) is expected
+
+
+def _credit_artists(*names: str) -> list[media_items.Artist]:
+    """Return the separately listed artists of one credit."""
+    return [
+        media_items.Artist(item_id=str(index), provider="test", name=name, provider_mappings=set())
+        for index, name in enumerate(names)
+    ]
+
+
+def test_compare_artist_credit_combined_credit_matches_separate_artists() -> None:
+    """A station credits several artists as one name where a provider lists them apart."""
+    artists = _credit_artists("FISHER", "LAUREL")
+
+    assert compare.compare_artist_credit("FISHER & LAUREL", artists) is True
+    assert compare.compare_artist_credit("LAUREL & FISHER", artists) is True
+    assert compare.compare_artist_credit("FISHER feat. LAUREL", artists) is True
+    assert compare.compare_artist_credit("FISHER FT LAUREL", artists) is True
+    assert compare.compare_artist_credit("FISHER", artists) is True
+    # artists the track does not credit are no match
+    assert compare.compare_artist_credit("FISHER & SOMEONE", artists) is False
+    assert compare.compare_artist_credit("", artists) is False
+    assert compare.compare_artist_credit("FISHER & LAUREL", []) is False
+
+
+def test_compare_artist_credit_never_splits_a_band_name() -> None:
+    """A band name is one artist: part of it is not a credit of that band."""
+    # 'Mumford & Sons' and 'FISHER & LAUREL' are band names, not two artists each
+    assert compare.compare_artist_credit("Mumford", _credit_artists("Mumford & Sons")) is False
+    assert compare.compare_artist_credit("FISHER", _credit_artists("FISHER & LAUREL")) is False
+    # a structured artist list is comma-separated, so those are separate artists
+    assert (
+        compare.compare_artist_credit("FISHER & LAUREL", _credit_artists("FISHER, LAUREL")) is True
+    )
+
+
+def test_compare_artist_credit_primary_artist_covers_an_omitted_feature() -> None:
+    """A provider listing only the primary artist still matches a featured credit."""
+    assert (
+        compare.compare_artist_credit(
+            "Calvin Harris feat. Rihanna", _credit_artists("Calvin Harris")
+        )
+        is True
+    )
+    # a track that credits several artists must name them all
+    assert (
+        compare.compare_artist_credit(
+            "Calvin Harris feat. Rihanna", _credit_artists("Calvin Harris", "Someone Else")
+        )
+        is False
+    )

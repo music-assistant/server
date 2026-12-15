@@ -76,7 +76,10 @@ from .parsers import (
 )
 
 if TYPE_CHECKING:
-    from deezer_python_gql.generated.get_artist import GetArtistArtistAlbumsEdgesNode
+    from deezer_python_gql.generated.get_artist import (
+        GetArtistArtistAlbumsEdges,
+        GetArtistArtistAlbumsEdgesNode,
+    )
     from deezer_python_gql.generated.search import SearchSearchResultsArtistsEdgesNode
 
     from .provider import DeezerProvider
@@ -237,7 +240,7 @@ class DeezerMediaManager:
     async def get_author_audiobooks(self, prov_artist_id: str) -> list[Audiobook]:
         """Get audiobooks by an author."""
         artist_id = prov_artist_id.removeprefix(AUTHOR_ARTIST_PREFIX)
-        releases, audiobook_ids = await self._get_artist_releases(artist_id)
+        releases, audiobook_ids, _ = await self._get_artist_releases(artist_id)
         return [
             parse_audiobook_from_album(self.provider, node)
             for node in releases
@@ -709,16 +712,32 @@ class DeezerMediaManager:
                 ep.resume_position_timestamp = parse_bookmark_time(bookmarked_at)
             yield ep
 
-    @use_cache(3600 * 24 * 7, allow_expired_cache=True, cache_checksum=AUDIOBOOK_METADATA_VERSION)
     async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
-        """Get albums by an artist."""
+        """Get the newest albums by an artist."""
+        albums, _ = await self.get_artist_albums_page(prov_artist_id, None)
+        return albums
+
+    @use_cache(3600 * 24 * 7, allow_expired_cache=True, cache_checksum=AUDIOBOOK_METADATA_VERSION)
+    async def get_artist_albums_page(
+        self, prov_artist_id: str, page_token: str | None
+    ) -> tuple[list[Album], str | None]:
+        """
+        Get a page of the albums by an artist, newest first.
+
+        :param prov_artist_id: The artist's id on Deezer.
+        :param page_token: The token of the page, None for the newest albums.
+        :return: The albums and the token of the next page, None on the last page.
+        """
         if prov_artist_id.startswith((PERSONAL_ARTIST_PREFIX, AUTHOR_ARTIST_PREFIX)):
             # Personal artist has no real Deezer artist page, an author has audiobooks
-            return []
-        releases, audiobook_ids = await self._get_artist_releases(prov_artist_id)
-        return [
+            return [], None
+        releases, audiobook_ids, next_page = await self._get_artist_releases(
+            prov_artist_id, page_token
+        )
+        albums = [
             parse_album(self.provider, node) for node in releases if node.id not in audiobook_ids
         ]
+        return albums, next_page
 
     async def get_artist_topalbums(self, prov_artist_id: str) -> list[Album]:
         """Get top albums of an artist, ranked by popularity."""
@@ -1020,27 +1039,39 @@ class DeezerMediaManager:
         return personal_albums
 
     async def _get_artist_releases(
-        self, artist_id: str
-    ) -> tuple[list[GetArtistArtistAlbumsEdgesNode], set[str]]:
-        """Get the newest releases of an artist and the ids of those that are audiobooks."""
-        result = await self.provider.gql_client.get_artist(artist_id=artist_id)
-        if result is None:
-            return [], set()
-        all_edges = list(result.albums.edges)
-        while result.albums.page_info.has_next_page and len(all_edges) < ARTIST_ALBUMS_LIMIT:
-            result = await self.provider.gql_client.get_artist(
-                artist_id=artist_id,
-                albums_after=result.albums.page_info.end_cursor,
-            )
+        self, artist_id: str, page_token: str | None = None
+    ) -> tuple[list[GetArtistArtistAlbumsEdgesNode], set[str], str | None]:
+        """
+        Get a page of the releases of an artist, newest first, and the ids of its audiobooks.
+
+        :param artist_id: The artist's id on Deezer.
+        :param page_token: The cursor to continue after, None for the newest releases.
+        :return: The releases, the ids of the audiobooks among them and the cursor of the
+            next page, None on the last page.
+        """
+        edges: list[GetArtistArtistAlbumsEdges] = []
+        next_page = page_token
+        while True:
+            if next_page is None:
+                result = await self.provider.gql_client.get_artist(artist_id=artist_id)
+            else:
+                result = await self.provider.gql_client.get_artist(
+                    artist_id=artist_id, albums_after=next_page
+                )
             if result is None:
                 break
-            all_edges.extend(result.albums.edges)
-        releases = [edge.node for edge in all_edges[:ARTIST_ALBUMS_LIMIT] if edge.node is not None]
+            edges.extend(result.albums.edges)
+            page_info = result.albums.page_info
+            next_page = page_info.end_cursor if page_info.has_next_page else None
+            # never cut at the limit: the next page continues after the last release fetched
+            if next_page is None or len(edges) >= ARTIST_ALBUMS_LIMIT:
+                break
+        releases = [edge.node for edge in edges if edge.node is not None]
         # Deezer lists audiobooks among the releases of their author
         audiobook_ids = await self.provider.gql_client.check_audiobook_ids(
             [node.id for node in releases]
         )
-        return releases, audiobook_ids
+        return releases, audiobook_ids, next_page
 
     @use_cache(3600 * 24 * 7, allow_expired_cache=True)
     async def _is_author_only(self, artist_id: str) -> bool:

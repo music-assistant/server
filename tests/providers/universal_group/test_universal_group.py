@@ -64,9 +64,11 @@ from music_assistant.controllers.streams.constants import PacingProfile
 from music_assistant.helpers.audio import get_mime_type
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player
+from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
 from music_assistant.providers.universal_group.constants import UGP_STREAM_CODECS
 from music_assistant.providers.universal_group.player import UniversalGroupPlayer
 from tests.common import (
+    MockProtocol,
     MockProvider,
     attach_mock,
     make_player_state,
@@ -1483,7 +1485,11 @@ class TestMemberCodec:
         _set_playback_quality(member, PlaybackQuality.LOSSLESS_UNCOMPRESSED)
         ugp.stream = MagicMock(done=False, session_id="session-1")
         # the member plays this start through another protocol, set to the compressed level
-        linked_protocol = MagicMock(output_codec=ContentType.MP3)
+        linked_protocol = MagicMock(output_codec=ContentType.MP3, playable_formats=[])
+        linked_protocol.deliveries_for = partial(PlayerProtocol.deliveries_for, linked_protocol)
+        linked_protocol.deliverable_codec = partial(
+            PlayerProtocol.deliverable_codec, linked_protocol
+        )
 
         url = ugp.get_shared_stream_url(ugp._member_media(member), linked_protocol)
 
@@ -1493,6 +1499,29 @@ class TestMemberCodec:
         assert ugp.get_shared_stream_url(ugp._member_media(member), own_protocol) == (
             f"http://test/ugp/{GROUP_PROTOCOL_ID}.wav?player_id=m1"
         )
+
+    def test_a_protocol_that_takes_its_codec_only_as_hls_gets_the_stream_uncompressed(
+        self,
+    ) -> None:
+        """The stream of the group is one response without a length, which HLS is not."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass)
+        member = _make_member(mass, "m1")
+        _set_playback_quality(member, PlaybackQuality.LOSSLESS_COMPRESSED)
+        ugp.stream = MagicMock(done=False, session_id="session-1")
+        protocol = member.resolve_output_protocol()
+        assert protocol is not None
+        playable = [
+            PlayableFormat(ContentType.WAV, (44100,), (16,)),
+            PlayableFormat(ContentType.FLAC, (44100,), (16,), (Delivery.HLS,)),
+        ]
+
+        with patch.object(
+            type(protocol), "playable_formats", new_callable=PropertyMock, return_value=playable
+        ):
+            url = ugp.get_shared_stream_url(ugp._member_media(member), protocol)
+
+        assert url == f"http://test/ugp/{GROUP_PROTOCOL_ID}.wav?player_id=m1"
 
     def test_a_protocol_in_a_codec_the_group_does_not_serve_gets_mp3(self) -> None:
         """A codec without a route of the group, such as ALAC, keeps the url that asks MP3."""
@@ -1715,8 +1744,8 @@ class TestMemberStream:
         ugp = _make_ugp(mass, members=["m1"])
         member = _make_member(mass, "m1")
         protocol = member.resolve_output_protocol()
-        assert protocol is not None
-        protocol._attr_supported_sample_rates = [(48000, 24)]
+        assert isinstance(protocol, MockProtocol)
+        protocol.declared_sample_rates = [(48000, 24)]
 
         output_format, headers = await _serve_member(
             mass, ugp, f"/ugp/{GROUP_PROTOCOL_ID}.{codec.value}?player_id=m1"

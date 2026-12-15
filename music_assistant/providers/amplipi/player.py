@@ -11,6 +11,7 @@ from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.player import DeviceInfo, PlayerMedia, PlayerSource
 from pyamplipi.models import MultiZoneUpdate, SourceUpdate, ZoneUpdate
 
+from music_assistant.constants import PlaybackMethod
 from music_assistant.models.player_protocol import PlayerProtocol
 
 from .constants import (
@@ -48,6 +49,7 @@ def zone_protocol_id(instance_id: str, zone_id: int) -> str:
     return f"{instance_id}_zone_{zone_id}"
 
 
+# no ENQUEUE, so a queue plays in flow mode: AmpliPi plays a single stream URL
 PLAYER_FEATURES = {
     PlayerFeature.PLAY_MEDIA,
     PlayerFeature.PAUSE,
@@ -83,9 +85,9 @@ class AmpliPiZonePlayer(PlayerProtocol):
         return self._zone_id
 
     @property
-    def requires_flow_mode(self) -> bool:
-        """Return if the player requires flow mode (AmpliPi plays a single stream URL)."""
-        return True
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return the playback methods, without track by track: it reports no end of a track."""
+        return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
 
     async def volume_set(self, volume_level: int) -> None:
         """Handle VOLUME_SET command on the player."""

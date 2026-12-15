@@ -266,7 +266,7 @@ def instrumental_claim_confirmed(
     True when no VAD-silent bar in ``[start_s, end_s)`` holds mid-band power at
     or above ``elevated_ratio`` of the track's own mid reference. A bar inside
     ``vocal_mask`` is exempt (it is not VAD-silent, so it carries no evidence
-    against the claim). (MIR cross-check, spec section Generators.)
+    against the claim).
 
     :param profile: The claimed-instrumental deck's band profile.
     :param vocal_mask: That deck's own vocal-activity mask, in the same time

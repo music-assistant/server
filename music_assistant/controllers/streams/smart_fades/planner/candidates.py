@@ -10,9 +10,8 @@ EQ is deliberately absent: scoring never needs it, so the winner-only
 ``PlanAssembler`` applies it after selection.
 
 Every ``build()`` derives its anchored tail fresh from the immutable
-``TransitionContext``, which is what replaces the old planner's
-restore-pristine/re-anchor scratchpad: two builds of the same spec are
-guaranteed to yield identical candidates.
+``TransitionContext``: two builds of the same spec are guaranteed to yield
+identical candidates.
 """
 
 from __future__ import annotations
@@ -212,9 +211,8 @@ class EnergyLadderGenerator(CandidateGenerator):
         for anchor in anchors:
             for bars in ladder:
                 # the default anchor keeps the factory-chosen entry (grid
-                # alignment + rolling intro), exactly like the old energy
-                # candidate; explicit entry options are pin-scoped, like the
-                # old remediation rungs they came from
+                # alignment + rolling intro); explicit entry options are
+                # pin-scoped
                 entries = [None] if anchor is None else _entry_options(ctx, bars)
                 for entry in entries:
                     yield CandidateSpec(
@@ -235,8 +233,8 @@ class CodaAnchorGenerator(CandidateGenerator):
     def generate(self, ctx: TransitionContext) -> Iterable[CandidateSpec]:
         """Emit the zone's fitting rung(s) at the coda anchor, or nothing without a valid zone."""
         # coda shifting is a vocal-collision remediation: without a vocal
-        # timeline the zone was validated against an empty mask and the old
-        # planner never coda-shifted, so stay inactive on the energy-only path
+        # timeline the zone was validated against an empty mask, so stay
+        # inactive on the energy-only path
         if ctx.vocal_out_placement is None:
             return
         if ctx.coda_zone is None or ctx.outgoing_profile is None:
@@ -281,18 +279,18 @@ class ProtectiveAnchorGenerator(CandidateGenerator):
         ideal = ladder[0]
         bar_seconds = ctx.outgoing.beats_per_bar * 60.0 / ctx.outgoing.bpm
         for bars in ladder:
-            # the old protection had two re-anchor triggers: cover the last
-            # vocal phrase, and close a short fade's audible-trim gap; emit
-            # both anchors so each stays reachable as a candidate
+            # two re-anchor triggers: cover the last vocal phrase, and close a
+            # short fade's audible-trim gap; emit both anchors so each stays
+            # reachable as a candidate
             anchors = [anchor]
             trim_target = ctx.audio_end - bars * bar_seconds
             if trim_target > anchor:
                 trim_anchor = _nearest_protective_anchor(ctx, trim_target, prefer_earliest=False)
                 if trim_anchor not in anchors:
                     anchors.append(trim_anchor)
-            # the factory-chosen (beat-aligned) entry leads, as the old
-            # protection rebuild pinned it; explicit groove/natural options
-            # follow so a remediated entry stays reachable too
+            # the factory-chosen (beat-aligned) entry leads; explicit
+            # groove/natural options follow so a remediated entry stays
+            # reachable too
             for rung_anchor in anchors:
                 for entry in [None, *_entry_options(ctx, bars)]:
                     yield CandidateSpec(
@@ -323,8 +321,8 @@ class VocalOnsetEntryGenerator(CandidateGenerator):
             return
         a_pin = _fade_onset_pin(ctx)
         anchors: list[float | None] = [a_pin if a_pin < ctx.default_anchor else None]
-        # the old planner's protection rebuild preserved a remediated entry at
-        # the protective anchor; emitting the combination keeps that reachable
+        # emitting the combination keeps a remediated entry at the protective
+        # anchor reachable
         if ctx.vocal_out_placement is not None and ctx.vocal_out_placement.windows:
             protective = _nearest_protective_anchor(
                 ctx, min(ctx.vocal_out_placement.last_end(), ctx.audio_end)
@@ -413,7 +411,7 @@ class SegueGenerator(CandidateGenerator):
         if ctx.segue is None:
             return
         # both decks read near-continuous vocal, so the vocal guard abstains; a segue
-        # there overlaps both voices, so the pair keeps today's transition
+        # there overlaps both voices, so the pair keeps the transition its tier gives it
         if not ctx.vocal_collision_reliable:
             return
         if ctx.preferred_style is TransitionStyle.BLEND and not self._allow_blend_context:
@@ -553,8 +551,8 @@ class CandidateFactory:
             tier, bars = spec.tier, spec.bars
         else:
             # a re-anchored tail can downgrade the tier (shorter/irregular grid); the
-            # requested bar count still reflects the old tier, so cap it at the new
-            # tier's largest rung or a long overlap ships without its tempo ramp
+            # requested bar count still reflects the tier before re-anchoring, so cap it
+            # at the new tier's largest rung or a long overlap ships without its tempo ramp
             _, tier = choose_tier(
                 self._ctx.outgoing,
                 self._ctx.incoming,
@@ -1118,9 +1116,9 @@ class CandidateFactory:
         ctx = self._ctx
         audible_outgoing_trim = max(0.0, ctx.audio_end - plan.fade_out_window)
         anchor_on_downbeat = self._is_on_downbeat(plan.outgoing_end)
-        # deliberate extension over the old planner (which never scored the
-        # energy-only path): policies need real trim/downbeat facts on every
-        # candidate; each vocal-dependent field needs only its own deck's mask
+        # the energy-only path is scored too: policies need real trim/downbeat
+        # facts on every candidate; each vocal-dependent field needs only its
+        # own deck's mask
         outgoing_vocal_fade_seconds = 0.0
         collision_seconds = weighted_collision = 0.0
         if ctx.vocal_out_scoring is not None:

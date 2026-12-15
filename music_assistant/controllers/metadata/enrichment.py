@@ -76,7 +76,11 @@ if TYPE_CHECKING:
     from music_assistant import MusicAssistant
     from music_assistant.models.media_capabilities import MusicDiscoveryMixin
     from music_assistant.models.metadata_provider import MetadataProvider
-    from music_assistant.providers.musicbrainz.models import MusicBrainzArtist, MusicBrainzRelease
+    from music_assistant.providers.musicbrainz.models import (
+        MusicBrainzArtist,
+        MusicBrainzBarcodeRelease,
+        MusicBrainzRelease,
+    )
     from music_assistant.providers.musicbrainz.provider import IdentifiedArtist
 
 # how many reference albums and tracks an artist is identified on MusicBrainz through
@@ -133,6 +137,11 @@ class MetadataEnrichmentMixin:
         @property
         def link_providers_via_musicbrainz(self) -> bool: ...  # noqa: D102
 
+    @property
+    def musicbrainz(self) -> MusicbrainzProvider | None:
+        """Return the MusicBrainz provider, None when it is not loaded."""
+        return cast("MusicbrainzProvider | None", self.mass.get_provider("musicbrainz"))
+
     async def follow_musicbrainz_relink(self, artist: Artist) -> Artist:
         """
         Move a library artist to another MusicBrainz artist when its own pages now lead there.
@@ -153,10 +162,17 @@ class MetadataEnrichmentMixin:
             mapping.provider_instance in local_provs for mapping in artist.provider_mappings
         ):
             return artist
-        if not (musicbrainz := self._musicbrainz_provider()):
+        if not (musicbrainz := self.musicbrainz):
             return artist
         try:
-            async with self.mass.cache.handle_refresh(True):
+            # the refresh that links the artist right after asks for the same aggregate, so
+            # the proxy fetches the artist from MusicBrainz only once
+            async with (
+                self.mass.cache.handle_refresh(True),
+                musicbrainz.aggregate_answer(
+                    MediaType.ARTIST, musicbrainz.aggregate_evidence(artist)
+                ),
+            ):
                 details = await musicbrainz.get_artist_details(artist.mbid)
             new_mbid = await self._follow_musicbrainz_relink(musicbrainz, artist, details)
         except _TEMPORARY_ERRORS as err:
@@ -928,13 +944,18 @@ class MetadataEnrichmentMixin:
         :return: Whether the lookup failed temporarily, which makes the item due for a refresh
             again soon.
         """
-        if not (musicbrainz := self._musicbrainz_provider()):
+        if not (musicbrainz := self.musicbrainz):
             return False
         # the Various Artists entity is nobody's discography, so it is not linked anywhere
         if artist.mbid and artist.mbid != VARIOUS_ARTISTS_MBID:
             try:
                 # a forced refresh asks MusicBrainz again, rather than reading a cached result
-                async with self.mass.cache.handle_refresh(force_refresh):
+                async with (
+                    self.mass.cache.handle_refresh(force_refresh),
+                    musicbrainz.aggregate_answer(
+                        MediaType.ARTIST, musicbrainz.aggregate_evidence(artist)
+                    ),
+                ):
                     details = await musicbrainz.get_artist_details(artist.mbid)
                 if follow_merged:
                     # MusicBrainz answers a merged artist's old id with the artist it was merged into
@@ -981,25 +1002,40 @@ class MetadataEnrichmentMixin:
         :return: Whether the lookup failed temporarily, which makes the item due for a refresh
             again soon.
         """
-        if not (musicbrainz := self._musicbrainz_provider()):
+        if not (musicbrainz := self.musicbrainz):
             return False
         try:
             db_tracks = await self.mass.music.albums.get_library_album_tracks(album.item_id)
-            # a forced refresh asks MusicBrainz again, rather than reading a cached result
-            async with self.mass.cache.handle_refresh(force_refresh):
-                release = await musicbrainz.resolve_release(
-                    album, library_track_count=len(db_tracks) or None
-                )
+            edition: MusicBrainzBarcodeRelease | None = None
+            async with musicbrainz.aggregate_answer(
+                MediaType.ALBUM, musicbrainz.aggregate_evidence(album)
+            ):
+                # a forced refresh asks MusicBrainz again, rather than reading a cached result
+                async with self.mass.cache.handle_refresh(force_refresh):
+                    release = await musicbrainz.resolve_release(
+                        album, library_track_count=len(db_tracks) or None
+                    )
+                    if release is not None and db_tracks:
+                        edition = await musicbrainz.digital_edition(release, len(db_tracks))
+                if (
+                    release is not None
+                    and album.mbid
+                    and album.mbid.casefold() != release.id.casefold()
+                ):
+                    await self._follow_merged_release(musicbrainz, album, release.id, force_refresh)
             if release is None:
                 self.logger.debug("Album %s was not found on MusicBrainz", album.name)
             else:
-                if album.mbid and album.mbid.casefold() != release.id.casefold():
-                    await self._follow_merged_release(musicbrainz, album, release.id, force_refresh)
                 urls = relation_urls(release.relations)
                 _fill_album_from_release(album, release, urls)
                 link_providers = self.link_providers_via_musicbrainz
                 if link_providers:
                     await self.mass.music.albums.link_musicbrainz_mappings(album, urls)
+                    if edition is not None:
+                        # the release group's single digital edition is the album too
+                        await self.mass.music.albums.link_musicbrainz_mappings(
+                            album, relation_urls(edition.relations)
+                        )
                 await self.mass.music.albums.link_album_tracks(
                     album, db_tracks, release, link_providers=link_providers
                 )
@@ -1032,9 +1068,15 @@ class MetadataEnrichmentMixin:
         :return: Whether the lookup failed temporarily, which makes the item due for a refresh
             again soon.
         """
-        if not (musicbrainz := self._musicbrainz_provider()):
+        if not (musicbrainz := self.musicbrainz):
             return False
         try:
+            if not track.mbid and await self._take_recording_from_album_releases(
+                musicbrainz, track, force_refresh
+            ):
+                # lined up like the album's other tracks, which get no lookup of their own
+                track.metadata.last_musicbrainz_lookup = int(time())
+                return False
             # a forced refresh asks MusicBrainz again, rather than reading a cached result
             async with self.mass.cache.handle_refresh(force_refresh):
                 recording = await musicbrainz.resolve_recording(track)
@@ -1195,10 +1237,6 @@ class MetadataEnrichmentMixin:
             return False
         return True
 
-    def _musicbrainz_provider(self) -> MusicbrainzProvider | None:
-        """Return the MusicBrainz provider, if it is loaded."""
-        return cast("MusicbrainzProvider | None", self.mass.get_provider("musicbrainz"))
-
     async def _get_artist_mbid(
         self, artist: Artist, force_refresh: bool = False
     ) -> tuple[str, bool] | None:
@@ -1208,7 +1246,7 @@ class MetadataEnrichmentMixin:
         if compare_strings(artist.name, VARIOUS_ARTISTS_NAME):
             return VARIOUS_ARTISTS_MBID, True
 
-        if not (musicbrainz := self._musicbrainz_provider()):
+        if not (musicbrainz := self.musicbrainz):
             return None
         # the artist's own streaming service links cost neither a database read nor a
         # provider request, so they are tried on their own first
@@ -1327,6 +1365,46 @@ class MetadataEnrichmentMixin:
             if titles:
                 return titles
         return []
+
+    async def _take_recording_from_album_releases(
+        self, musicbrainz: MusicbrainzProvider, track: Track, force_refresh: bool
+    ) -> bool:
+        """Return whether the release of an identified album gave the track its recording."""
+        albums = await self.mass.music.tracks.get_library_track_albums(
+            track.item_id, in_library_only=False
+        )
+        for album in sorted(albums, key=lambda x: int(x.item_id)):
+            if not album.mbid:
+                continue
+            # the track comes last, so another track of its recording is merged into it
+            db_tracks = sorted(
+                await self.mass.music.albums.get_library_album_tracks(album.item_id),
+                key=lambda x: x.item_id == track.item_id,
+            )
+            linked = db_tracks[-1]
+            # a track of the album looked up before this one has lined them all up already
+            if not linked.mbid:
+                unnamed = [x for x in db_tracks if not x.mbid]
+                # a forced refresh asks MusicBrainz again, rather than reading a cached result
+                async with self.mass.cache.handle_refresh(force_refresh):
+                    release = await musicbrainz.resolve_release(album)
+                if release is not None:
+                    await self.mass.music.albums.link_album_tracks(
+                        album, db_tracks, release, link_providers=False
+                    )
+                if self.link_providers_via_musicbrainz and any(x.mbid for x in unnamed):
+                    # the album's providers are only asked for their tracklist once the release
+                    # names a track; read again, as lining up may have merged tracks
+                    db_tracks = await self.mass.music.albums.get_library_album_tracks(album.item_id)
+                    await self.mass.music.albums.link_album_tracks(album, db_tracks, None)
+                    linked = next(x for x in db_tracks if x.item_id == track.item_id)
+            if linked.mbid:
+                # the caller stores its own copy of the track afterwards
+                track.external_ids.update(linked.external_ids)
+                track.provider_mappings.update(linked.provider_mappings)
+                track.date_added = linked.date_added
+                return True
+        return False
 
 
 def _fill_album_from_release(

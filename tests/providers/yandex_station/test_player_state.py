@@ -159,6 +159,21 @@ def test_invalid_feature_update_preserves_learned_capability() -> None:
     assert vars(player)["_audio_client"] is True
 
 
+def test_glagol_update_accepts_null_player_state() -> None:
+    """Firmware that reports a null playerState keeps the player available."""
+    player = _make_player()
+    player._provider = cast(
+        "PlayerProvider", SimpleNamespace(config=_StubConfig(), linked_music_instance=None)
+    )
+
+    player._on_glagol_update(
+        {"state": {"playing": False, "aliceState": "IDLE", "playerState": None}}
+    )
+
+    assert player._attr_available is True
+    assert player._attr_playback_state == PlaybackState.IDLE
+
+
 async def test_play_media_uses_audio_play_without_preliminary_stop() -> None:
     """Current firmware receives audio_play directly so it can replace the source."""
     player, commands = _make_play_media_player([{"status": "SUCCESS"}])

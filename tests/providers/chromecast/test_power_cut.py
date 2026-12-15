@@ -9,9 +9,10 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import MediaType, PlaybackState
 from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant_models.player import PlayerMedia
+from pychromecast import IDLE_APP_ID
 from pychromecast.const import CAST_TYPE_AUDIO, CAST_TYPE_GROUP
 from pychromecast.error import ChromecastConnectionError
 from pychromecast.models import HostServiceInfo
@@ -28,6 +29,7 @@ from tests.providers.chromecast.test_lifecycle import (
     _mocked_provider,
     _register_cast,
 )
+from tests.providers.chromecast.test_media_status_updates import _media_status
 from tests.scenarios.harness import Scenario
 
 if TYPE_CHECKING:
@@ -155,6 +157,62 @@ async def test_a_device_whose_power_is_back_gets_a_new_client_and_reads_availabl
     # the client of before the cut was stopped once, when the power was cut
     client.disconnect.assert_called_once_with(0)
     new_client.disconnect.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("reported_app", "current_app", "group_member", "expected"),
+    [
+        (None, None, False, PlaybackState.IDLE),
+        (IDLE_APP_ID, IDLE_APP_ID, False, PlaybackState.IDLE),
+        ("radio", "radio", False, PlaybackState.PLAYING),
+        (None, "radio", False, PlaybackState.PLAYING),  # a newer status overtook this one
+        (None, None, True, PlaybackState.PLAYING),  # the group owns the playback
+    ],
+    ids=["no-app", "backdrop", "still-playing", "superseded", "group-member"],
+)
+async def test_receiver_status_after_reconnect_reconciles_external_playback(
+    reported_app: str | None, current_app: str | None, group_member: bool, expected: PlaybackState
+) -> None:
+    """The new client may report receiver status without ever sending idle media status."""
+    protocol, old_client = await _attached()
+    old_client.app_id = "radio"
+    old_client.app_display_name = "Radio"
+    media = _media_status(
+        playing=True, content_id="https://radio.example/one", adjusted_current_time=23
+    )
+    old_listener = old_client.register_status_listener.call_args.args[0]
+    old_listener.new_media_status(media)
+    await asyncio.sleep(0)
+    old_media = protocol.current_media
+    assert old_media is not None
+    assert (protocol.active_source, protocol.playback_state) == ("radio", PlaybackState.PLAYING)
+    old_stamp = protocol.elapsed_time_last_updated
+    assert old_stamp is not None
+
+    await protocol.on_power_cut()
+    new_client, _ = await _restore(protocol)
+    if group_member:
+        protocol.active_cast_group = "group"
+    new_client.app_id = current_app
+    status = MagicMock(app_id=reported_app, volume_level=0.35, volume_muted=True)
+    new_client.register_status_listener.call_args.args[0].new_cast_status(status)
+    old_listener.new_media_status(media)  # a late report from the disconnected client
+    await asyncio.sleep(0)
+
+    assert protocol.playback_state == expected
+    assert protocol.volume_level == 35
+    assert protocol.volume_muted is True
+    if expected == PlaybackState.IDLE:
+        assert protocol.active_source is None
+        assert protocol.current_media is None
+        assert protocol.elapsed_time == 0
+        assert protocol.elapsed_time_last_updated is not None
+        assert protocol.elapsed_time_last_updated > old_stamp
+    else:
+        assert protocol.active_source == "radio"
+        assert protocol.current_media == old_media
+        assert protocol.elapsed_time == 23
+        assert protocol.elapsed_time_last_updated == old_stamp
 
 
 async def test_a_power_that_is_back_without_a_cut_before_it_replaces_the_client() -> None:

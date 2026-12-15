@@ -19,9 +19,11 @@ from music_assistant_models.player import PlayerMedia
 from music_assistant.controllers.players.helpers import AnnounceData
 from music_assistant.controllers.streams.announcements import (
     ANNOUNCEMENT_PCM_FORMAT,
+    AnnouncementRender,
     AnnouncementRenderer,
 )
 from music_assistant.controllers.streams.controller import StreamsController
+from tests.controllers.streams.route_rig import Download
 
 PCM_FORMAT = AudioFormat(
     content_type=ContentType.PCM_S16LE,
@@ -191,6 +193,7 @@ async def test_render_is_cancelled_when_released() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
 async def test_the_chime_alone_does_not_make_the_clip_ready() -> None:
     """Playback waits for announcement audio, not just the pre-announce chime."""
     tts_answered = asyncio.Event()
@@ -226,6 +229,7 @@ async def test_the_chime_alone_does_not_make_the_clip_ready() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_reader_can_start_before_the_render_finished() -> None:
     """A reader that catches up with the render waits for the rest of the clip."""
     released = asyncio.Event()
@@ -257,6 +261,41 @@ async def test_a_reader_can_start_before_the_render_finished() -> None:
         await renderer.release(render)
 
     assert renderer.active_renders == 0
+
+
+@pytest.mark.parametrize(
+    "output_format", [ANNOUNCEMENT_PCM_FORMAT, AudioFormat(content_type=ContentType.MP3)]
+)
+async def test_a_reader_that_leaves_closes_the_stream_it_read_from(
+    output_format: AudioFormat,
+) -> None:
+    """A reader that stops closes the stream behind it at once, not at garbage collection."""
+    closed: list[bool] = []
+
+    def _recording_stream(*_args: Any, **_kwargs: Any) -> AsyncGenerator[bytes]:
+        async def _stream() -> AsyncGenerator[bytes]:
+            try:
+                while True:
+                    yield ONE_SECOND_CHUNK
+            finally:
+                closed.append(True)
+
+        return _stream()
+
+    render = AnnouncementRender("http://test/announcement.mp3", False, "http://test/chime.mp3")
+    with (
+        patch.object(render, "_read", side_effect=_recording_stream),
+        patch(
+            "music_assistant.controllers.streams.announcements.get_ffmpeg_stream",
+            side_effect=_recording_stream,
+        ),
+    ):
+        stream = render.get_stream(output_format)
+        assert await anext(stream) == ONE_SECOND_CHUNK
+        await stream.aclose()
+
+    # PCM is read from the clip itself, any other format through the ffmpeg stream
+    assert closed == [True]
 
 
 def test_announcement_fixed_content_length_prefers_fetching_player() -> None:
@@ -380,6 +419,28 @@ async def test_announcement_served_to_player_without_queue(
     render_mock.assert_called_once()
     # the player is logged by name, not by its playback state
     assert "Player A" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_player_that_hangs_up_ends_the_announcement_stream(render_mock: MagicMock) -> None:
+    """A player that drops the connection ends its stream without an error."""
+    controller, _ = _announcement_controller(False)
+    download = Download()
+    request = make_mocked_request(
+        "GET",
+        "/announcement/player1.mp3",
+        match_info={"player_id": "player1", "fmt": "mp3"},
+        writer=download.writer,
+        protocol=download.protocol,
+        transport=download.transport,
+    )
+    download.hang_up()
+
+    resp = await controller.serve_announcement_stream(request)
+
+    assert resp.status == 200
+    assert download.body == b""
+    render_mock.assert_called_once()
 
 
 @pytest.mark.asyncio

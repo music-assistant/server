@@ -131,6 +131,10 @@ async def test_get_recommendations_returns_static_rows_without_backend_calls(
     result = await provider.get_recommendations()
 
     assert [f.item_id for f in result] == ROW_IDS
+    assert {f.item_id for f in result if f.enabled_by_default} == {
+        MY_WAVE_PLAYLIST_ID,
+        "new_releases",
+    }
     assert _awaited_methods(client) == set()
     assert all(not f.items for f in result)
     # Mood/Activity row titles are static; the rotating tag only shows as subtitle

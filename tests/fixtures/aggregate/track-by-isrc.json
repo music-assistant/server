@@ -1,0 +1,261 @@
+{
+  "_synthetic": true,
+  "_about": "Track from Spotify. MusicBrainz does not know its Spotify URL (404); its ISRC names one recording, whose details are fetched too. MA's own checks in _recording_by_isrc (length, title, credited artist) decide whether that recording is the track.",
+  "request": {
+    "path": "/v1/aggregate/track",
+    "query": "url=https://open.spotify.com/track/3n3Ppam7vgaVa1iaRUc9Lp&isrc=GBAYE1900001&services=spotify,tidal,deezer"
+  },
+  "answer": {
+    "version": 1,
+    "kind": "track",
+    "complete": true,
+    "retry_after": null,
+    "musicbrainz": {
+      "id": "3b5d7f9a-1c3e-4b5d-9f7a-1c3e5b7d9f11",
+      "via": "isrc",
+      "responses": {
+        "url?inc=recording-rels&resource=https://open.spotify.com/track/3n3Ppam7vgaVa1iaRUc9Lp": {
+          "status": 404,
+          "body": null
+        },
+        "isrc/GBAYE1900001?inc=isrcs+artist-credits+url-rels": {
+          "status": 200,
+          "body": {
+            "isrc": "GBAYE1900001",
+            "recordings": [
+              {
+                "id": "3b5d7f9a-1c3e-4b5d-9f7a-1c3e5b7d9f11",
+                "title": "First Synthetic",
+                "length": 215000,
+                "disambiguation": "",
+                "video": false,
+                "artist-credit": [
+                  {
+                    "name": "Synthetic Queen",
+                    "joinphrase": "",
+                    "artist": {
+                      "id": "4f1c9a2e-7b3d-4e8a-9c51-2d6f0b8e3a71",
+                      "name": "Synthetic Queen",
+                      "sort-name": "Synthetic Queen",
+                      "type": "Group",
+                      "type-id": "e431f5f6-b5d2-343d-8b36-72607fffb74b",
+                      "disambiguation": "synthetic test data, not a real MusicBrainz entity",
+                      "aliases": [
+                        {
+                          "name": "The Synthetic Queen",
+                          "sort-name": "Synthetic Queen, The",
+                          "locale": null,
+                          "type": "Search hint",
+                          "type-id": "1937e404-b981-3cb7-8151-4c86ebfc8d8e",
+                          "primary": null,
+                          "begin": null,
+                          "end": null,
+                          "ended": false
+                        }
+                      ],
+                      "genres": []
+                    }
+                  }
+                ],
+                "isrcs": [
+                  "GBAYE1900001"
+                ],
+                "relations": [
+                  {
+                    "type": "free streaming",
+                    "type-id": "769085a1-c2f7-4c24-a532-2375a77693bd",
+                    "direction": "forward",
+                    "ended": false,
+                    "begin": null,
+                    "end": null,
+                    "target-type": "url",
+                    "source-credit": "",
+                    "target-credit": "",
+                    "attributes": [],
+                    "attribute-values": {},
+                    "attribute-ids": {},
+                    "url": {
+                      "id": "5f6a7b8c-9d0e-4f1a-9b2c-4d5e6f7a8b71",
+                      "resource": "https://www.deezer.com/track/880000101"
+                    }
+                  },
+                  {
+                    "type": "streaming",
+                    "type-id": "63cc5d1f-f096-4c94-a43f-ecb32ea94161",
+                    "direction": "forward",
+                    "ended": false,
+                    "begin": null,
+                    "end": null,
+                    "target-type": "url",
+                    "source-credit": "",
+                    "target-credit": "",
+                    "attributes": [],
+                    "attribute-values": {},
+                    "attribute-ids": {},
+                    "url": {
+                      "id": "6a7b8c9d-0e1f-4a2b-8c3d-5e6f7a8b9c72",
+                      "resource": "https://tidal.com/track/770000101"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        "recording/3b5d7f9a-1c3e-4b5d-9f7a-1c3e5b7d9f11?inc=artists+releases+isrcs+url-rels+genres": {
+          "status": 200,
+          "body": {
+            "id": "3b5d7f9a-1c3e-4b5d-9f7a-1c3e5b7d9f11",
+            "title": "First Synthetic",
+            "length": 215000,
+            "disambiguation": "",
+            "video": false,
+            "first-release-date": "2019-03-01",
+            "artist-credit": [
+              {
+                "name": "Synthetic Queen",
+                "joinphrase": "",
+                "artist": {
+                  "id": "4f1c9a2e-7b3d-4e8a-9c51-2d6f0b8e3a71",
+                  "name": "Synthetic Queen",
+                  "sort-name": "Synthetic Queen",
+                  "type": "Group",
+                  "type-id": "e431f5f6-b5d2-343d-8b36-72607fffb74b",
+                  "disambiguation": "synthetic test data, not a real MusicBrainz entity",
+                  "aliases": [
+                    {
+                      "name": "The Synthetic Queen",
+                      "sort-name": "Synthetic Queen, The",
+                      "locale": null,
+                      "type": "Search hint",
+                      "type-id": "1937e404-b981-3cb7-8151-4c86ebfc8d8e",
+                      "primary": null,
+                      "begin": null,
+                      "end": null,
+                      "ended": false
+                    }
+                  ],
+                  "genres": []
+                }
+              }
+            ],
+            "isrcs": [
+              "GBAYE1900001"
+            ],
+            "releases": [
+              {
+                "id": "7a3c5e7f-9b1d-4f3a-8c5e-7f9b1d3f5a04",
+                "title": "Synthetic Songs",
+                "status": "Official",
+                "status-id": "4e304316-386d-3409-af2e-78857eec5cfe",
+                "quality": "normal",
+                "disambiguation": "synthetic test data, not a real MusicBrainz entity",
+                "packaging": null,
+                "packaging-id": null,
+                "date": "2019-03-01",
+                "country": "GB",
+                "barcode": "0602547924094",
+                "text-representation": {
+                  "language": "eng",
+                  "script": "Latn"
+                },
+                "artist-credit": [
+                  {
+                    "name": "Synthetic Queen",
+                    "joinphrase": "",
+                    "artist": {
+                      "id": "4f1c9a2e-7b3d-4e8a-9c51-2d6f0b8e3a71",
+                      "name": "Synthetic Queen",
+                      "sort-name": "Synthetic Queen",
+                      "type": "Group",
+                      "type-id": "e431f5f6-b5d2-343d-8b36-72607fffb74b",
+                      "disambiguation": "synthetic test data, not a real MusicBrainz entity",
+                      "aliases": [
+                        {
+                          "name": "The Synthetic Queen",
+                          "sort-name": "Synthetic Queen, The",
+                          "locale": null,
+                          "type": "Search hint",
+                          "type-id": "1937e404-b981-3cb7-8151-4c86ebfc8d8e",
+                          "primary": null,
+                          "begin": null,
+                          "end": null,
+                          "ended": false
+                        }
+                      ],
+                      "genres": []
+                    }
+                  }
+                ]
+              }
+            ],
+            "relations": [
+              {
+                "type": "free streaming",
+                "type-id": "769085a1-c2f7-4c24-a532-2375a77693bd",
+                "direction": "forward",
+                "ended": false,
+                "begin": null,
+                "end": null,
+                "target-type": "url",
+                "source-credit": "",
+                "target-credit": "",
+                "attributes": [],
+                "attribute-values": {},
+                "attribute-ids": {},
+                "url": {
+                  "id": "5f6a7b8c-9d0e-4f1a-9b2c-4d5e6f7a8b71",
+                  "resource": "https://www.deezer.com/track/880000101"
+                }
+              },
+              {
+                "type": "streaming",
+                "type-id": "63cc5d1f-f096-4c94-a43f-ecb32ea94161",
+                "direction": "forward",
+                "ended": false,
+                "begin": null,
+                "end": null,
+                "target-type": "url",
+                "source-credit": "",
+                "target-credit": "",
+                "attributes": [],
+                "attribute-values": {},
+                "attribute-ids": {},
+                "url": {
+                  "id": "6a7b8c9d-0e1f-4a2b-8c3d-5e6f7a8b9c72",
+                  "resource": "https://tidal.com/track/770000101"
+                }
+              }
+            ],
+            "genres": [
+              {
+                "name": "synth-pop",
+                "count": 1,
+                "id": "a5d9b7c1-0e2f-4a3b-8c5d-7e9f1a3b5c40",
+                "disambiguation": ""
+              }
+            ]
+          }
+        }
+      }
+    },
+    "services": {
+      "spotify": {
+        "status": "evidence",
+        "id": "3n3Ppam7vgaVa1iaRUc9Lp"
+      },
+      "tidal": {
+        "status": "linked",
+        "id": "770000101",
+        "url": "https://tidal.com/track/770000101",
+        "via": "recording"
+      },
+      "deezer": {
+        "status": "linked",
+        "id": "880000101",
+        "url": "https://www.deezer.com/track/880000101",
+        "via": "recording"
+      }
+    }
+  }
+}

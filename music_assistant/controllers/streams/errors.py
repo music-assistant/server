@@ -1,4 +1,4 @@
-"""Errors raised by the streams controller."""
+"""Errors raised by the streams controller, and the cause of an error for its log lines."""
 
 from __future__ import annotations
 
@@ -21,3 +21,18 @@ class RadioStreamRefusedError(AudioError):
             f"Radio station refused the connection ({reason}): {url}",
             translation_args=[reason],
         )
+
+
+class AudioSourceSupersededError(AudioError):
+    """Raised when the session of a live source no longer plays by the time a stream claims it."""
+
+
+def root_cause(err: BaseException) -> BaseException:
+    """Return the deepest error in a chain of re-raises that still says something."""
+    # a bare TimeoutError() ends plenty of chains: taking it would report nothing
+    deepest = err
+    while (cause := err.__cause__) is not None:
+        err = cause
+        if str(err):
+            deepest = err
+    return deepest

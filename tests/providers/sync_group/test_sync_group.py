@@ -11,7 +11,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 from functools import partial
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 from music_assistant_models.config_entries import PlayerConfig
@@ -854,6 +854,12 @@ class TestDynamicLeaderSwitch:
         _protocol(member, domain).set_members = AsyncMock()  # type: ignore[method-assign]
         return sgp, leader, calls
 
+    @staticmethod
+    async def _switch(sgp: SyncGroupPlayer, old_leader_id: str) -> None:
+        """Switch the leader and let the members it released join, as set_members does."""
+        if released := await sgp._dynamic_leader_switch(old_leader_id):
+            await sgp._join_released_members(*released)
+
     @pytest.mark.parametrize("domain", HANDOVER_DOMAINS)
     async def test_dynamic_leader_switch_releases_native_followers_first(self, domain: str) -> None:
         """The members the leader holds outside the session leave it before its stream ends."""
@@ -862,8 +868,11 @@ class TestDynamicLeaderSwitch:
         _make_member(mass, "f1")
         _make_member(mass, "f2", audio=[domain], offline=[domain])
 
-        with patch.object(sgp, "update_state"):
-            await sgp._dynamic_leader_switch("leader")
+        with (
+            patch.object(sgp, "update_state"),
+            patch("music_assistant.providers.sync_group.player.RELEASED_MEMBER_RETURN_TIMEOUT", 0),
+        ):
+            await self._switch(sgp, "leader")
 
         mass.players._handle_set_members.assert_awaited_once_with(
             leader, player_ids_to_remove=["f1", "f2"]
@@ -883,7 +892,7 @@ class TestDynamicLeaderSwitch:
         member = mass.players.get_player("member")
 
         with patch.object(sgp, "update_state"):
-            await sgp._dynamic_leader_switch("leader")
+            await self._switch(sgp, "leader")
 
         assert calls == ["release under leader", "step out under member"]
         mass.players._activate_output_protocol.assert_awaited_with(follower, f"{domain}_f1")
@@ -914,7 +923,7 @@ class TestDynamicLeaderSwitch:
         member = mass.players.get_player("member")
 
         with patch.object(sgp, "update_state"):
-            await sgp._dynamic_leader_switch("leader")
+            await self._switch(sgp, "leader")
 
         _member_changes(_protocol(member, "airplay")).assert_not_awaited()
         assert sgp._attr_group_members == ["member", "f1"]
@@ -930,7 +939,7 @@ class TestDynamicLeaderSwitch:
         _member_changes(_protocol(member, "airplay")).side_effect = PlayerCommandFailed("no")
 
         with patch.object(sgp, "update_state"):
-            await sgp._dynamic_leader_switch("leader")
+            await self._switch(sgp, "leader")
 
         assert "Could not add f1 to group" in caplog.text
         assert sgp.sync_leader is member
@@ -946,7 +955,7 @@ class TestDynamicLeaderSwitch:
         mass.players._handle_set_members.side_effect = TimeoutError
 
         with patch.object(sgp, "update_state"):
-            await sgp._dynamic_leader_switch("leader")
+            await self._switch(sgp, "leader")
 
         assert calls == ["step out under member"]
         assert "Could not release" in caplog.text
@@ -960,7 +969,7 @@ class TestDynamicLeaderSwitch:
         member = mass.players.get_player("member")
 
         with patch.object(sgp, "update_state"):
-            await sgp._dynamic_leader_switch("leader")
+            await self._switch(sgp, "leader")
 
         assert calls == ["step out under member"]
         _member_changes(_protocol(member, "airplay")).assert_awaited_once_with(
@@ -1059,6 +1068,34 @@ class TestDynamicLeaderSwitch:
         _member_changes(_protocol(bathroom, "sendspin")).assert_any_await(
             player_ids_to_add=["sendspin_living_room"]
         )
+
+    async def test_dynamic_leader_switch_leaves_a_member_that_left_by_itself_out(self) -> None:
+        """A member that left the group by itself is not grouped again under the new leader."""
+        mass = _make_mock_mass()
+        sgp = _make_sync_group(mass)
+        old_leader = _make_member(mass, "old_leader", "sendspin")
+        bathroom = _make_member(mass, "bathroom", "sendspin")
+        den = _make_member(mass, "den", "sendspin")
+        session = _protocol(old_leader, "sendspin")
+        session._attr_group_members = ["sendspin_old_leader", "sendspin_bathroom"]
+        old_leader.state.group_members = UniqueList(["old_leader", "bathroom"])
+        for player in (old_leader, bathroom, den):
+            _protocol(player, "sendspin").set_members = AsyncMock()  # type: ignore[method-assign]
+        sgp.sync_leader = old_leader
+        sgp._attr_group_members = ["old_leader", "bathroom", "den"]
+
+        with (
+            patch.object(sgp, "update_state"),
+            patch.object(
+                _SessionProtocol,
+                "left_group_by_itself",
+                property(lambda protocol: protocol.protocol_id == "sendspin_den"),
+            ),
+        ):
+            await sgp._dynamic_leader_switch("old_leader")
+
+        assert sgp.sync_leader is bathroom
+        _member_changes(_protocol(bathroom, "sendspin")).assert_not_awaited()
 
     async def test_dynamic_leader_switch_follows_the_member_that_took_the_session_over(
         self,
@@ -2281,12 +2318,12 @@ class TestTheLineInOfTheLeaderOnItsGroup:
         """
         The group names the leader for its line-in, not the group.
 
-        The source menu of the group shows the name of the leader after it; the list of live
-        sources gives the plain name, with the leader as the player it belongs to.
+        The source menu of the group and the list of live sources both give the plain name,
+        with the leader as the player it belongs to.
         """
         players, group, _leader = _group_with_the_line_in_of_its_leader(monkeypatch)
 
-        assert _source_menu(group) == [("line_in", "Line-in (L)", "L")]
+        assert _source_menu(group) == [("line_in", "Line-in", "L")]
         assert await _live_sources(players, group) == [("line_in", "Line-in", "L")]
 
     async def test_the_line_ins_of_a_sonos_household_keep_their_speakers(
@@ -2309,8 +2346,8 @@ class TestTheLineInOfTheLeaderOnItsGroup:
         )
 
         assert _source_menu(group) == [
-            ("line_in@sonos_L", "Line-in (L)", "L"),
-            ("line_in@sonos_B", "Line-in (B)", "B"),
+            ("line_in@sonos_L", "Line-in", "L"),
+            ("line_in@sonos_B", "Line-in", "B"),
         ]
         assert await _live_sources(players, group) == [
             ("line_in@sonos_L", "Line-in", "L"),
@@ -5347,7 +5384,9 @@ class TestReformResumeGate:
 
         with (
             patch.object(sgp, "_dissolve_and_reform", new=AsyncMock()) as reform,
-            patch.object(sgp, "_dynamic_leader_switch", new=AsyncMock()) as dyn_switch,
+            patch.object(
+                sgp, "_dynamic_leader_switch", new=AsyncMock(return_value=None)
+            ) as dyn_switch,
         ):
             await sgp.set_members(player_ids_to_remove=["leader"])
 
@@ -5505,6 +5544,18 @@ class TestStaticMemberRejoin:
 
         mass.call_later.assert_not_called()
         rejoins.assert_called_with(_group_id(sgp))
+
+    def test_a_member_that_left_by_itself_is_not_rejoined(self) -> None:
+        """A member whose protocol left the group by itself stays out until grouped again."""
+        mass = _make_mock_mass()
+        sgp, leader, _display = _static_group_with_a_member_away(mass)
+
+        with patch.object(
+            _SessionProtocol, "left_group_by_itself", PropertyMock(return_value=True)
+        ):
+            sgp.on_group_member_updated(leader, {"volume_level": (10, 20)})
+
+        mass.call_later.assert_not_called()
 
     def test_a_member_this_group_holds_is_rejoined(self) -> None:
         """A member that names this group as its active group is still recovered."""

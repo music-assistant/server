@@ -18,12 +18,14 @@ from music_assistant.helpers.compare import compare_strings
 from music_assistant.helpers.external_ids import is_valid_isrc
 from music_assistant.helpers.json import make_utf8_safe
 from music_assistant.helpers.security import is_safe_path, real_path_of_fd
-from music_assistant.helpers.util import has_disc_marker
+from music_assistant.helpers.util import has_disc_marker, try_parse_int
 
 from .constants import IMAGE_EXTENSIONS, METADATA_IMAGE_STEMS, NFO_FILENAMES
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+
+    from music_assistant.helpers.tags import AudioTags
 
 logger = logging.getLogger(__name__)
 
@@ -288,6 +290,21 @@ def get_folder_signature(items: list[FileSystemItem]) -> str:
     return hashlib.sha256("\0\0".join(parts).encode()).hexdigest()
 
 
+def is_later_chapter_file(tags: AudioTags) -> bool:
+    """
+    Return whether the own tags of an audiobook file mark it as a later chapter of its book.
+
+    :param tags: The tags of the audiobook file.
+    """
+    # a file carrying its own embedded chapter markers can be a standalone audiobook,
+    # so its track number alone does not make it a chapter file of another book
+    track_tag = tags.tags.get("track")
+    if not track_tag or tags.chapters:
+        return False
+    track_num = try_parse_int(str(track_tag).split("/")[0], None)
+    return track_num is not None and track_num > 1
+
+
 def get_valid_isrcs(isrcs: Iterable[str], path: str, log: logging.Logger) -> list[str]:
     """
     Return the valid ISRCs, logging a warning for each invalid one that is discarded.
@@ -397,6 +414,10 @@ _DATE_PREFIX_RE = re.compile(
 )
 
 
+# a trailing year marker: " (1994)", " [1994]" or " - 1994"
+_YEAR_SUFFIX_RE = re.compile(r"(?:\s*[(\[]\d{4}[)\]]|\s+-\s+\d{4})$")
+
+
 def _strip_date_prefix(name: str) -> str:
     """Strip one recognized leading release-date/year marker from a folder name, if present."""
     return _DATE_PREFIX_RE.sub("", name, count=1)
@@ -497,6 +518,24 @@ def get_album_dir(
                 return parentdir
             parentdir = os.path.dirname(parentdir)
     return None
+
+
+def album_from_folder_name(dirname: str) -> tuple[str, str | None]:
+    """
+    Return the album name and the artist name, if any, a folder name gives.
+
+    Reads the folder names `get_album_dir` matches to an album: a year in front or behind
+    ("1978 - Jazz", "Jazz (1978)") is left out, and "Artist - Album" gives the artist as well.
+
+    :param dirname: The name of the folder.
+    """
+    name = _YEAR_SUFFIX_RE.sub("", _strip_date_prefix(dirname.strip()))
+    artist: str | None = None
+    if " - " in name:
+        artist, name = (part.strip() for part in name.split(" - ", 1))
+    album = _YEAR_SUFFIX_RE.sub("", _strip_date_prefix(name)).strip()
+    # a folder named after a year alone keeps its whole name
+    return (album, artist or None) if album else (dirname.strip(), None)
 
 
 def get_relative_path(base_path: str, path: str) -> str:

@@ -6,7 +6,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp import client_exceptions
-from music_assistant_models.enums import ContentType, ExternalID, ImageType, MediaType
+from music_assistant_models.enums import (
+    ContentType,
+    ExternalID,
+    ImageType,
+    MediaType,
+    ProviderType,
+)
 from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.media_items import (
     Album,
@@ -426,6 +432,28 @@ def test_generate_m3u_no_extinf_without_title() -> None:
     assert "spotify://track/abc123\n" in result
 
 
+@pytest.mark.parametrize(
+    ("album_year", "year"),
+    [("2000", 2000), (None, None), ("", None), ("unknown", None)],
+)
+def test_construct_track_album_year(album_year: str | None, year: int | None) -> None:
+    """The album year is read from the album_year #EXTMA key; anything but digits is ignored."""
+    mass = MagicMock()
+    mass.get_provider.return_value = None
+    extma = "#EXTMA:media_type=track||name=Song"
+    if album_year is not None:
+        extma += f"||album_year={album_year}"
+    album_line = "#EXTALBUM:Kid A||spotify||alb1||spotify--1||"
+    parsed = parse_m3u(f"#EXTM3U\n{extma}\n{album_line}\nspotify://track/abc123\n")
+
+    track = construct_media_item_from_playlist_item(parsed[0], mass)
+
+    assert isinstance(track, Track)
+    assert track.album is not None
+    assert track.album.name == "Kid A"
+    assert track.album.year == year
+
+
 # --------------------------------------------------------------------------- #
 #  Round-trip: generate -> parse                                               #
 # --------------------------------------------------------------------------- #
@@ -796,6 +824,46 @@ def test_media_item_to_playlist_item_track_round_trip_preserves_album_instance()
     assert reconstructed.album is not None
     # The album stays pinned to the captured sibling instance.
     assert reconstructed.album.provider == "spotify--2"
+
+
+@pytest.mark.parametrize("year", [2000, None])
+def test_media_item_to_playlist_item_track_round_trip_preserves_album_year(
+    year: int | None,
+) -> None:
+    """A round-tripped track keeps the year of its album; the album line stays 5 fields."""
+    mass = MagicMock()
+    mass.get_provider.return_value = None
+    album = Album(
+        item_id="alb1",
+        provider="spotify--1",
+        name="Kid A",
+        year=year,
+        provider_mappings={
+            ProviderMapping(
+                item_id="alb1", provider_domain="spotify", provider_instance="spotify--1"
+            )
+        },
+    )
+    track = Track(
+        item_id="abc123",
+        provider="spotify--1",
+        name="Everything In Its Right Place",
+        provider_mappings={
+            ProviderMapping(
+                item_id="abc123", provider_domain="spotify", provider_instance="spotify--1"
+            ),
+        },
+        album=album,
+    )
+
+    m3u = generate_m3u("Kid A", [media_item_to_playlist_item(track)])
+    reconstructed = construct_media_item_from_playlist_item(parse_m3u(m3u)[0], mass)
+
+    assert ("album_year=2000" in m3u) is (year is not None)
+    assert "#EXTALBUM:Kid A||spotify||alb1||spotify--1||\n" in m3u
+    assert isinstance(reconstructed, Track)
+    assert reconstructed.album is not None
+    assert reconstructed.album.year == year
 
 
 def test_media_item_to_playlist_item_track_round_trip_falls_back_to_album_domain() -> None:
@@ -1707,6 +1775,43 @@ def test_construct_unloaded_instance_does_not_borrow_a_mapped_instance() -> None
     assert {
         (m.provider_instance, m.item_id, m.available) for m in media_item.provider_mappings
     } == {("opensubsonic--userA", "20", True), ("opensubsonic--userB", "10", False)}
+
+
+@pytest.mark.parametrize(
+    ("domain", "streaming", "configured", "expected"),
+    [
+        ("filesystem_local", False, 2, ("filesystem_local--share", False)),
+        ("filesystem_local", False, 1, ("filesystem_local--local", True)),
+        ("spotify", True, 2, ("spotify--local", True)),
+    ],
+    ids=["two-file-sources", "single-file-source", "streaming"],
+)
+def test_construct_unloaded_instance_falls_back_to_another_instance_of_the_domain(
+    domain: str, streaming: bool, configured: int, expected: tuple[str, bool]
+) -> None:
+    """A file source's path moves to another instance only when that is the single one."""
+    loaded_id, unloaded_id = f"{domain}--local", f"{domain}--share"
+    loaded = MagicMock(
+        domain=domain,
+        instance_id=loaded_id,
+        type=ProviderType.MUSIC,
+        is_streaming_provider=streaming,
+    )
+    mass = MagicMock()
+    mass.get_provider.side_effect = lambda ref: loaded if ref in (domain, loaded_id) else None
+    configured_ids = [loaded_id, unloaded_id][:configured]
+    mass.config.get.return_value = {i: {"domain": domain} for i in configured_ids}
+    item = PlaylistItem(
+        path=f"{domain}://track/Artist/Album/01.flac",
+        metadata={"media_type": MediaType.TRACK.value, "name": "Song"},
+        providers=[ProviderMappingInfo(domain, "Artist/Album/01.flac", unloaded_id)],
+    )
+
+    media_item = construct_media_item_from_playlist_item(item, cast("Any", mass))
+
+    assert media_item is not None
+    [mapping] = media_item.provider_mappings
+    assert (mapping.provider_instance, mapping.available) == expected
 
 
 # --------------------------------------------------------------------------- #

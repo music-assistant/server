@@ -35,7 +35,7 @@ from music_assistant_models.errors import (
 from music_assistant_models.media_items import Track
 from music_assistant_models.player import PlayerOptionValueType  # noqa: TC002
 
-from music_assistant.constants import CONF_PLAY_MEDIA_OVERRIDES_GROUP
+from music_assistant.constants import CONF_PLAY_MEDIA_OVERRIDES_GROUP, OUTPUT_PROTOCOL_NATIVE
 from music_assistant.controllers.player_queues.constants import SKIP_END_MARGIN
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
@@ -76,17 +76,17 @@ class PlaybackMixin(_PlayerControllerBase):
         """
         Send STOP command to given player.
 
-        - player_id: player_id of the player to handle the command.
+        :param player_id: player_id of the player to handle the command.
         """
         async with self._playback_owner_locks(player_id, hold_player=False):
             player = self._get_player_with_redirect(player_id)
             # the player can have joined a group while waiting for the lock
-            self.check_player_access(self._resolve_playback_owner(player).player_id)
-            # Redirect to queue controller if it is active (skip if already in queue command context)
+            self.check_player_access(self.get_playback_owner(player).player_id)
+            # Redirect to queue controller if it is active
             if active_queue := self.get_active_queue(player):
                 await self.mass.player_queues.stop(active_queue.queue_id)
                 return
-            session = self._source_sessions.get(player.player_id)
+            session = self.audio_sources.get(player.player_id)
             # Delegate to internal handler for actual implementation
             await self._handle_cmd_stop(player.player_id)
             if session is not None and session.paused:
@@ -96,18 +96,21 @@ class PlaybackMixin(_PlayerControllerBase):
 
     @api_command("players/cmd/play", required_scope=Scope.PLAYERS_CONTROL)
     @handle_player_command(
-        switched_off=SwitchedOffAction.POWER_ON, to_playback_owner=True, ignored_while_playing=True
+        switched_off=SwitchedOffAction.POWER_ON,
+        to_playback_owner=True,
+        ignored_while_playing=True,
+        ignored_while_announcing=True,
     )
     async def cmd_play(self, player_id: str) -> None:
         """
         Send PLAY (unpause) command to given player.
 
-        - player_id: player_id of the player to handle the command.
+        :param player_id: player_id of the player to handle the command.
         """
         async with self._playback_owner_locks(player_id, hold_player=False):
             player = self._get_player_with_redirect(player_id)
             # the player can have joined a group while waiting for the lock
-            self.check_player_access(self._resolve_playback_owner(player).player_id)
+            self.check_player_access(self.get_playback_owner(player).player_id)
             if player.playback_state == PlaybackState.PLAYING:
                 self.logger.info(
                     "Ignore PLAY request to player %s: player is already playing",
@@ -131,15 +134,19 @@ class PlaybackMixin(_PlayerControllerBase):
                 self.mass.player_queues.on_player_unpaused(active_queue.queue_id)
 
     @api_command("players/cmd/pause", required_scope=Scope.PLAYERS_CONTROL)
-    @handle_player_command(switched_off=SwitchedOffAction.CANCEL_POWER_ON, to_playback_owner=True)
+    @handle_player_command(
+        switched_off=SwitchedOffAction.CANCEL_POWER_ON,
+        to_playback_owner=True,
+        ignored_while_announcing=True,
+    )
     async def cmd_pause(self, player_id: str) -> None:
         """
         Send PAUSE command to given player.
 
-        - player_id: player_id of the player to handle the command.
+        :param player_id: player_id of the player to handle the command.
         """
         player = self._get_player_with_redirect(player_id)
-        # Redirect to queue controller if it is active (skip if already in queue command context)
+        # Redirect to queue controller if it is active
         if active_queue := self.get_active_queue(player):
             await self.mass.player_queues.pause(active_queue.queue_id)
             return
@@ -147,12 +154,16 @@ class PlaybackMixin(_PlayerControllerBase):
         await self._handle_cmd_pause(player.player_id)
 
     @api_command("players/cmd/play_pause", required_scope=Scope.PLAYERS_CONTROL)
-    @handle_player_command(switched_off=SwitchedOffAction.RUN, to_playback_owner=True)
+    @handle_player_command(
+        switched_off=SwitchedOffAction.RUN,
+        to_playback_owner=True,
+        ignored_while_announcing=True,
+    )
     async def cmd_play_pause(self, player_id: str) -> None:
         """
         Toggle play/pause on given player.
 
-        - player_id: player_id of the player to handle the command.
+        :param player_id: player_id of the player to handle the command.
         """
         player = self._get_player_with_redirect(player_id)
         if player.playback_state == PlaybackState.PLAYING:
@@ -177,7 +188,7 @@ class PlaybackMixin(_PlayerControllerBase):
         async with self._playback_owner_locks(player_id, hold_player=False):
             player = self._get_player_with_redirect(player_id)
             # the player can have joined a group while waiting for the lock
-            self.check_player_access(self._resolve_playback_owner(player).player_id)
+            self.check_player_access(self.get_playback_owner(player).player_id)
             await self._handle_cmd_resume(player.player_id, source, media)
 
     @api_command("players/cmd/seek", required_scope=Scope.PLAYERS_CONTROL)
@@ -186,8 +197,8 @@ class PlaybackMixin(_PlayerControllerBase):
         """
         Handle SEEK command for given player.
 
-        - player_id: player_id of the player to handle the command.
-        - position: position in seconds to seek to in the current playing item.
+        :param player_id: player_id of the player to handle the command.
+        :param position: position in seconds to seek to in the current playing item.
         """
         player = self._get_player_with_redirect(player_id)
         if await self._forward_to_external_source(player, SourceControl.SEEK, position):
@@ -199,8 +210,9 @@ class PlaybackMixin(_PlayerControllerBase):
         # handle command on player/source directly
         active_source = next((x for x in player.source_list if x.id == player.active_source), None)
         if active_source and not active_source.can_seek:
+            source_name = self.get_audio_source_name(active_source, player.player_id)
             msg = (
-                f"The active source ({active_source.name}) on player "
+                f"The active source ({source_name}) on player "
                 f"{player.name} does not support seeking"
             )
             raise PlayerCommandFailed(
@@ -346,7 +358,7 @@ class PlaybackMixin(_PlayerControllerBase):
         )
 
     @api_command("players/cmd/next", required_scope=Scope.PLAYERS_CONTROL)
-    @handle_player_command(to_playback_owner=True)
+    @handle_player_command(to_playback_owner=True, ignored_while_announcing=True)
     async def cmd_next_track(self, player_id: str) -> None:
         """Handle NEXT TRACK command for given player."""
         player = self._get_player_with_redirect(player_id)
@@ -380,7 +392,7 @@ class PlaybackMixin(_PlayerControllerBase):
         )
 
     @api_command("players/cmd/previous", required_scope=Scope.PLAYERS_CONTROL)
-    @handle_player_command(to_playback_owner=True)
+    @handle_player_command(to_playback_owner=True, ignored_while_announcing=True)
     async def cmd_previous_track(self, player_id: str) -> None:
         """Handle PREVIOUS TRACK command for given player."""
         player = self._get_player_with_redirect(player_id)
@@ -424,8 +436,8 @@ class PlaybackMixin(_PlayerControllerBase):
         # An explicit play_media on a captured player honors the player's
         # CONF_PLAY_MEDIA_OVERRIDES_GROUP preference (default: True) — the
         # player is released from its group/sync first, then plays the media
-        # standalone. With the preference off, behavior falls back to the
-        # legacy "redirect to group leader" path below.
+        # standalone. With the preference off, the command goes to the group
+        # player or sync leader that owns the player's playback, below.
         # With the override the command works on the player: the release acts on the
         # group, so the group's lock is taken before this player's own and both are held
         # across the release and the play (see get_group_and_player_lock). Without it the
@@ -442,7 +454,7 @@ class PlaybackMixin(_PlayerControllerBase):
             return
         player = self.get_player(player_id, True)
         assert player is not None  # for type checking
-        owner = self._resolve_playback_owner(player)
+        owner = self.get_playback_owner(player)
         if (
             owner is not player
             and owner.type == PlayerType.GROUP
@@ -462,8 +474,8 @@ class PlaybackMixin(_PlayerControllerBase):
         """
         Handle SELECT SOUND MODE command on given player.
 
-        - player_id: player_id of the player to handle the command
-        - sound_mode: The ID of the sound mode that needs to be activated/selected.
+        :param player_id: player_id of the player to handle the command
+        :param sound_mode: The ID of the sound mode that needs to be activated/selected.
         """
         player = self.get_player(player_id, True)
         assert player is not None  # for type checking
@@ -501,9 +513,9 @@ class PlaybackMixin(_PlayerControllerBase):
         """
         Handle SET_OPTION command on given player.
 
-        - player_id: player_id of the player to handle the command
-        - option_key: The key of the player option that needs to be activated/selected.
-        - option_value: The new value of the player option.
+        :param player_id: player_id of the player to handle the command
+        :param option_key: The key of the player option that needs to be activated/selected.
+        :param option_value: The new value of the player option.
         """
         player = self.get_player(player_id, True)
         assert player is not None  # for type checking
@@ -594,6 +606,7 @@ class PlaybackMixin(_PlayerControllerBase):
         player is not currently playing anything or if the currently playing media
         can not be resolved to a media item.
         """
+        self.check_player_access(player_id)
         player = self._get_player_with_redirect(player_id)
         mass_queue = self.get_active_queue(player)
         # a favorite set from a player belongs to the user the current item plays for; a
@@ -644,7 +657,7 @@ class PlaybackMixin(_PlayerControllerBase):
         """
         if self._play_media_overrides_group(player.player_id):
             return player
-        return self._resolve_playback_owner(player)
+        return self.get_playback_owner(player)
 
     async def _release_player_for_play_media(self, player: Player) -> None:
         """
@@ -752,18 +765,19 @@ class PlaybackMixin(_PlayerControllerBase):
         """
         Handle resume playback command.
 
-        Skips permission checks and locking (internal use only).
+        Checks no permissions and takes no lock itself (internal use only); a source it
+        selects goes through select_source, which does both.
         """
         player = self._get_player_with_redirect(player_id)
         source = source or player.active_source
         media = media or player.current_media
-        await self._power_on_for_playback(player)
+        # skip auto-play since we're about to start playback
+        await self._power_on_for_playback(player, skip_auto_play=True)
         # Redirect to queue controller if it is active
         if active_queue := self.mass.player_queues.get(source or player_id):
             await self.mass.player_queues.resume(active_queue.queue_id)
             return
         # try to handle command on player directly
-        # TODO: check if player has an active source with native resume support
         active_source = next((x for x in player.source_list if x.id == source), None)
         if (
             player.playback_state in (PlaybackState.IDLE, PlaybackState.PAUSED)
@@ -825,7 +839,7 @@ class PlaybackMixin(_PlayerControllerBase):
         if (
             not is_fresh_start
             and player.active_output_protocol
-            and player.active_output_protocol != "native"
+            and player.active_output_protocol != OUTPUT_PROTOCOL_NATIVE
             and (protocol_player := player.attached_protocols.get(player.active_output_protocol))
         ):
             # Use the already-set protocol directly
@@ -863,7 +877,7 @@ class PlaybackMixin(_PlayerControllerBase):
                 player.name,
                 player.group_members,
             )
-            await self._activate_output_protocol(player, "native")
+            await self._activate_output_protocol(player, OUTPUT_PROTOCOL_NATIVE)
         if is_fresh_start:
             # members that kept their output in this group while it played nothing took
             # their level and mute on their own protocol, so that output starts at them too
@@ -880,10 +894,6 @@ class PlaybackMixin(_PlayerControllerBase):
             # skip auto-play since we're about to start playback
             await self._power_on_for_playback(player, skip_auto_play=True)
             await target_player.play_media(media)
-            if own is not None and target_player is not own:
-                # notify the native protocol that protocol playback started
-                assert output_protocol is not None
-                await own.on_protocol_playback(output_protocol=output_protocol)
 
     async def _handle_enqueue_next_media(self, player_id: str, media: PlayerMedia) -> None:
         """
@@ -920,50 +930,57 @@ class PlaybackMixin(_PlayerControllerBase):
 
         :param player_id: player_id of the player to handle the command.
         """
-        player = self._get_reachable_player(player_id)
-        player.set_fake_paused(False)
-        self.mass.cancel_timer(f"fake_pause_{player_id}")
-        protocol_player = player.foreign_protocol
-        if player.active_output_protocol and player.active_output_protocol != "native":
-            protocol_player = player.attached_protocols.get(player.active_output_protocol)
-        if player.playback_state == PlaybackState.IDLE:
-            # The player already reports idle but an output protocol is still marked
-            # active: the protocol may never have received a stop at all
-            # (e.g. the source stream ended on its own before this stop command
-            # arrived). Forward an (idempotent) stop and schedule the protocol clear
-            # so no stale session lingers on the device and the next playback
-            # (re)selects the output protocol.
-            if protocol_player is not None:
-                await protocol_player.stop()
-                if len(protocol_player.group_members) <= 1:
-                    self.schedule_active_output_protocol_clear(player)
-            elif (own := player.own_protocol) is not None and own.is_active_session:
-                # a group that plays nothing can still hold its members, and can be about to
-                # play on by itself with another leader: the stop ends that as well
-                await own.stop()
-            return
-        player.mark_stop_called()
-        # Delegate to the active audio protocol if one is active
-        target_player = protocol_player or player.own_protocol
-        if target_player is None:
-            return
-        if (
-            protocol_player is not None
-            and PlayerFeature.POWER in protocol_player.supported_features
-        ):
-            # if the audio protocol supports/requires power,
-            # we power it off instead of just stopping (which also stops playback)
-            # this is rare as most protocols do not support power control (except for cast)
-            await protocol_player.power(False)
-            return
+        try:
+            player = self._get_reachable_player(player_id)
+            player.set_fake_paused(False)
+            self.mass.cancel_timer(self._fake_pause_task_id(player_id))
+            protocol_player = player.foreign_protocol
+            if (
+                player.active_output_protocol
+                and player.active_output_protocol != OUTPUT_PROTOCOL_NATIVE
+            ):
+                protocol_player = player.attached_protocols.get(player.active_output_protocol)
+            if player.playback_state == PlaybackState.IDLE:
+                # The player already reports idle but an output protocol is still marked
+                # active: the protocol may never have received a stop at all
+                # (e.g. the source stream ended on its own before this stop command
+                # arrived). Forward an (idempotent) stop and schedule the protocol clear
+                # so no stale session lingers on the device and the next playback
+                # (re)selects the output protocol.
+                if protocol_player is not None:
+                    await protocol_player.stop()
+                    if len(protocol_player.group_members) <= 1:
+                        self.schedule_active_output_protocol_clear(player)
+                elif (own := player.own_protocol) is not None and own.is_active_session:
+                    # a group that plays nothing can still hold its members, and can be about to
+                    # play on by itself with another leader: the stop ends that as well
+                    await own.stop()
+                return
+            player.mark_stop_called()
+            # Delegate to the active audio protocol if one is active
+            target_player = protocol_player or player.own_protocol
+            if target_player is None:
+                return
+            if (
+                protocol_player is not None
+                and PlayerFeature.POWER in protocol_player.supported_features
+            ):
+                # if the audio protocol supports/requires power,
+                # we power it off instead of just stopping (which also stops playback)
+                # this is rare as most protocols do not support power control (except for cast)
+                await protocol_player.power(False)
+                return
 
-        # handle command on the protocol directly
-        await target_player.stop()
-        # Only clear active protocol if the audio protocol has no remaining group members.
-        # If there are still protocol group members, keep the protocol active so that
-        # when playback resumes it continues on the same protocol.
-        if protocol_player is None or len(protocol_player.group_members) <= 1:
-            self.schedule_active_output_protocol_clear(player)
+            # handle command on the protocol directly
+            await target_player.stop()
+            # Only clear active protocol if the audio protocol has no remaining group members.
+            # If there are still protocol group members, keep the protocol active so that
+            # when playback resumes it continues on the same protocol.
+            if protocol_player is None or len(protocol_player.group_members) <= 1:
+                self.schedule_active_output_protocol_clear(player)
+        finally:
+            # a live source that goes out as live HLS has no connection that a stop would end
+            self.mass.streams.release_live_source_streams(player_id)
 
     async def _handle_cmd_play(self, player_id: str) -> None:
         """
@@ -979,7 +996,7 @@ class PlaybackMixin(_PlayerControllerBase):
                 "Ignore PLAY request to player %s: player is already playing", player.name
             )
             return
-        # If an AudioSource is the active queue item, proxy play to the plugin
+        # If a live AudioSource plays on the player, proxy play to the plugin
         if active := self._get_active_audio_source(player):
             audio_source, plugin_prov = active
             if audio_source.can_play_pause:
@@ -992,8 +1009,9 @@ class PlaybackMixin(_PlayerControllerBase):
             )
             # raise if active source does not support play/pause
             if active_source and not active_source.can_play_pause:
+                source_name = self.get_audio_source_name(active_source, player.player_id)
                 msg = (
-                    f"The active source ({active_source.name}) on player "
+                    f"The active source ({source_name}) on player "
                     f"{player.name} does not support play/pause"
                 )
                 raise PlayerCommandFailed(
@@ -1050,7 +1068,7 @@ class PlaybackMixin(_PlayerControllerBase):
         if player.fake_paused and not player.fake_pause_ending:
             # paused already: its pause timeout runs from the first pause
             return
-        # If an AudioSource is the active queue item, proxy pause to the plugin
+        # If a live AudioSource plays on the player, proxy pause to the plugin
         if active := self._get_active_audio_source(player):
             audio_source, plugin_prov = active
             if audio_source.can_play_pause:
@@ -1060,8 +1078,9 @@ class PlaybackMixin(_PlayerControllerBase):
         active_source = next((x for x in player.source_list if x.id == player.active_source), None)
         if active_source and not active_source.can_play_pause:
             # raise if active source does not support play/pause
+            source_name = self.get_audio_source_name(active_source, player.player_id)
             msg = (
-                f"The active source ({active_source.name}) on player "
+                f"The active source ({source_name}) on player "
                 f"{player.name} does not support play/pause"
             )
             raise PlayerCommandFailed(
@@ -1131,8 +1150,13 @@ class PlaybackMixin(_PlayerControllerBase):
             self.mass.player_queues.pause_timeout,
             self._end_fake_pause,
             player_id,
-            task_id=f"fake_pause_{player_id}",
+            task_id=self._fake_pause_task_id(player_id),
         )
+
+    @staticmethod
+    def _fake_pause_task_id(player_id: str) -> str:
+        """Return the scheduled task ID for the end of a player's fake pause."""
+        return f"fake_pause_{player_id}"
 
     async def _end_fake_pause(self, player_id: str) -> None:
         """
@@ -1154,7 +1178,7 @@ class PlaybackMixin(_PlayerControllerBase):
                 player.playback_state == PlaybackState.PAUSED
                 and not player.fake_pause_ending
                 # a player that joined a group since plays what that plays
-                and self._resolve_playback_owner(player) is player
+                and self.get_playback_owner(player) is player
             )
             player.set_fake_paused(False)
             if still_paused:

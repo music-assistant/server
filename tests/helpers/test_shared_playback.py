@@ -8,13 +8,29 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from music_assistant_models.auth import UserRole
 from music_assistant_models.enums import PlayerFeature
-from music_assistant_models.errors import SetupFailedError, UnsupportedFeaturedException
+from music_assistant_models.errors import (
+    InsufficientPermissions,
+    SetupFailedError,
+    UnsupportedFeaturedException,
+)
 
-from music_assistant.helpers.shared_playback import SharedPlaybackMode, SharedPlaybackSession
-from tests.common import collect_loop_errors
+from music_assistant.helpers.shared_playback import (
+    SharedPlaybackMode,
+    SharedPlaybackSession,
+    check_listen_in_access,
+)
+from tests.common import (
+    MockProvider,
+    as_user,
+    attach_mock,
+    collect_loop_errors,
+    grouping_player_controller,
+)
 
 if TYPE_CHECKING:
+    from music_assistant.controllers.players import PlayerController
     from music_assistant.mass import MusicAssistant
     from music_assistant.providers.sendspin.provider import SendspinProvider
 
@@ -252,6 +268,49 @@ async def test_venue_close_without_listeners() -> None:
     await session.close()
 
     mass.players.cmd_set_members.assert_not_awaited()
+
+
+# ==================== Listen-in access ====================
+
+
+@pytest.fixture
+def players_with_client_player() -> PlayerController:
+    """Return a players controller with regular player "a" and private client player "pl_w"."""
+    controller = grouping_player_controller("a")
+    provider = cast("MockProvider", controller._protocols["proto_a"].provider)
+    _, web_protocol = attach_mock(provider, "w", "Player W")
+    web_protocol._attr_private = True
+    for player in controller._players.values():
+        player.refresh_state(signal_event=False)
+    return controller
+
+
+def test_listen_in_access_refuses_another_player_without_player_control(
+    players_with_client_player: PlayerController,
+) -> None:
+    """A guest, who can not control players, can not use a player other than their own device."""
+    mass = players_with_client_player.mass
+    with (
+        as_user([], role=UserRole.GUEST, client_player_id="w"),
+        pytest.raises(InsufficientPermissions),
+    ):
+        check_listen_in_access(mass, "a")
+
+
+def test_listen_in_access_accepts_the_own_client_player(
+    players_with_client_player: PlayerController,
+) -> None:
+    """A guest may use the client player they connected on."""
+    mass = players_with_client_player.mass
+    with as_user([], role=UserRole.GUEST, client_player_id="w"):
+        check_listen_in_access(mass, "pl_w")
+
+
+def test_listen_in_access_passes_without_a_current_user(
+    players_with_client_player: PlayerController,
+) -> None:
+    """A server-internal call, without a current user, may use any player."""
+    check_listen_in_access(players_with_client_player.mass, "a")
 
 
 # ==================== REMOTE mode ====================

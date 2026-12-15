@@ -11,6 +11,7 @@ from aiosendspin.models.types import ArtworkSource
 from music_assistant_models.enums import PlaybackState
 from music_assistant_models.player import PlayerMedia
 
+from music_assistant.constants import PlaybackMethod
 from music_assistant.providers.sendspin.player import SendspinPlayer
 
 _NOW_US = 50_000_000
@@ -90,6 +91,33 @@ async def test_the_next_item_takes_over_the_metadata_and_artwork_when_it_starts(
     player._artwork_role.set_album_artwork.assert_awaited_once()
 
 
+async def test_the_next_item_without_loadable_artwork_clears_it_when_it_starts() -> None:
+    """The art of the item before does not stay on when the next item's art fails to load."""
+    player = _player()
+    player._fetch_album_artwork = AsyncMock(return_value=None)
+
+    await player._schedule_upcoming_metadata()
+
+    player._artwork_role.set_album_artwork.assert_awaited_once_with(
+        None, timestamp_us=_NEXT_START_US
+    )
+
+
+async def test_the_next_item_loads_its_artwork_again_when_it_failed_before_it_started() -> None:
+    """A cover that failed to load when it was scheduled is loaded again once its item plays."""
+    player = _player()
+    player._fetch_album_artwork = AsyncMock(return_value=None)
+    await player._schedule_upcoming_metadata()
+
+    player.provider.server_api.clock.now_us.return_value = _NEXT_START_US + 20_000
+    player._fetch_album_artwork = AsyncMock(return_value="image-2")
+    await player._send_album_artwork(_media("item-2", image_url="art-2"))
+
+    player._publish_artwork.assert_awaited_once_with(
+        "image-2", "art-2", player._metadata_generation
+    )
+
+
 async def test_the_next_item_takes_over_from_where_a_crossfade_starts_its_audio() -> None:
     """An item that starts mixed into the one before it shows its position past its start."""
     player = _player()
@@ -103,18 +131,22 @@ async def test_the_next_item_takes_over_from_where_a_crossfade_starts_its_audio(
     assert scheduled == {"timestamp_us": _NEXT_START_US}
 
 
-@pytest.mark.parametrize("requires_flow_mode", [True, False])
+@pytest.mark.parametrize("takes_items", [True, False])
 def test_only_a_player_that_takes_items_one_by_one_schedules_the_next_item(
-    requires_flow_mode: bool,
+    takes_items: bool,
 ) -> None:
     """Legacy clients, which keep the flow stream, never get the next item's metadata ahead."""
     player = MagicMock()
     player.synced_to = None
-    player.requires_flow_mode = requires_flow_mode
+    player.playback_methods = (
+        {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS}
+        if takes_items
+        else {PlaybackMethod.CONTINUOUS}
+    )
 
     SendspinPlayer.on_upcoming_item_changed(player)
 
-    assert player.mass.create_task.called is not requires_flow_mode
+    assert player.mass.create_task.called is takes_items
 
 
 async def test_the_next_item_waits_until_the_playing_item_is_published() -> None:
@@ -143,7 +175,7 @@ async def test_the_scheduled_artwork_is_withdrawn_when_the_next_item_will_not_pl
     """Once the session no longer plays the next item, its artwork does not take over."""
     player = _player()
     player._scheduled_item = ("item-2", _NEXT_START_US, 0)
-    player._scheduled_artwork = ("art-2", _NEXT_START_US)
+    player._scheduled_artwork = ("art-2", _NEXT_START_US, True)
     player.playback_session.upcoming_item.return_value = None
 
     await player._schedule_upcoming_metadata()
@@ -155,7 +187,7 @@ async def test_the_scheduled_artwork_is_withdrawn_when_the_next_item_will_not_pl
 async def test_the_scheduled_artwork_is_not_sent_again_once_its_item_plays() -> None:
     """Publishing the item that just started leaves its already scheduled artwork alone."""
     player = _player()
-    player._scheduled_artwork = ("art-2", _NEXT_START_US)
+    player._scheduled_artwork = ("art-2", _NEXT_START_US, True)
     player.provider.server_api.clock.now_us.return_value = _NEXT_START_US + 20_000
 
     await player._send_album_artwork(_media("item-2", image_url="art-2"))

@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from music_assistant.models import ProviderInstanceType
 
 
+API_URL = "https://opml.radiotime.com"
 CACHE_CATEGORY_STREAMS = 1
 CACHE_CATEGORY_BROWSE_MAP = 2
 
@@ -174,7 +175,9 @@ class TuneInProvider(MusicProvider):
 
     async def get_library_radios(self) -> AsyncGenerator[Radio]:
         """Retrieve library/subscribed radio stations from the provider."""
-        data = await self.__get_data("Browse.ashx", c="presets")
+        data = await self.__get_data(
+            "Browse.ashx", c="presets", username=self.get_setup_value(CONF_USERNAME)
+        )
         if data is None or not isinstance(data.get("body"), list):
             raise InvalidDataError("TuneIn preset response contains no item list")
         async for item in self._parse_library_radio_items(data["body"]):
@@ -208,6 +211,7 @@ class TuneInProvider(MusicProvider):
                 provider=self.instance_id,
                 name="Trending",
                 translation_key="trending_stations",
+                enabled_by_default=False,
             )
         ]
 
@@ -556,9 +560,8 @@ class TuneInProvider(MusicProvider):
         if endpoint.startswith("http"):
             url = endpoint
         else:
-            url = f"https://opml.radiotime.com/{endpoint}"
+            url = f"{API_URL}/{endpoint}"
             kwargs["formats"] = "ogg,aac,wma,mp3,hls"
-            kwargs["username"] = self.get_setup_value(CONF_USERNAME)
             kwargs["partnerId"] = "1"
             kwargs["render"] = "json"
         locale = self.mass.metadata.locale.replace("_", "-")
@@ -566,7 +569,7 @@ class TuneInProvider(MusicProvider):
         headers = {"Accept-Language": f"{locale}, {language};q=0.9, *;q=0.5"}
         async with (
             self._throttler,
-            self.mass.http_session.get(url, params=kwargs, headers=headers, ssl=False) as response,
+            self.mass.http_session.get(url, params=kwargs, headers=headers) as response,
         ):
             result: Any = await response.json()
             if not result or "error" in result:

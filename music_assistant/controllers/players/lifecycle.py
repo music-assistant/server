@@ -41,6 +41,7 @@ from music_assistant.constants import (
     CONF_REPORTED_MAC,
     CONF_SESSION_ONLY,
 )
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.util import enrich_device_mac_address, is_valid_mac_address
 from music_assistant.models.player import Player
@@ -104,9 +105,13 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         if self._teardown_in_progress(protocol):
             return
         protocol_id = protocol.protocol_id
+        token = self._registration_tokens.setdefault(protocol_id, object())
         # the lock ensures a replacement is never swapped in while an attach of the
         # same protocol is still setting it up
         async with self._register_lock:
+            if self._registration_tokens.get(protocol_id) is not token:
+                # an unregister of the protocol called it off while it waited for the lock
+                return
             # a teardown may have started while this waited for the lock
             if self._teardown_in_progress(protocol):
                 return
@@ -136,6 +141,8 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         """
         # an attach that is still setting this protocol up stops at its next step
         self._attaching.pop(protocol_id, None)
+        # and a registration of it that waits for the register lock does not start one
+        self._registration_tokens.pop(protocol_id, None)
         if (protocol := self._protocols.get(protocol_id)) is None:
             return
         if (
@@ -481,11 +488,13 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         player.add_protocol(protocol, role)
         protocol.set_player(player)
         protocol.set_config(await self._get_protocol_config(protocol))
-        # call hooks after the protocol is bound and its config is set
-        if not self._attach_aborted(protocol, attach):
-            await protocol.on_config_updated()
-        if not self._attach_aborted(protocol, attach):
-            await protocol.on_attach(player)
+        # call hooks after the protocol is bound and its config is set, as the server: what a
+        # provider starts in them outlives the call that attaches the protocol
+        with system_auth_context():
+            if not self._attach_aborted(protocol, attach):
+                await protocol.on_config_updated()
+            if not self._attach_aborted(protocol, attach):
+                await protocol.on_attach(player)
         if self._attach_aborted(protocol, attach):
             # a hook may have finished after the detach that stopped this attach, which
             # also left a player nobody saw yet to it
@@ -860,6 +869,7 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         self._clear_sleep_timer(player)
         self._drop_power_state(player)
         self.mass.cancel_timer(f"player_update_state_{player_id}")
+        self.mass.cancel_timer(f"player_grouping_update_{player_id}")
         # once the player is gone its id can be a legacy id of another player, whose queue
         # this update must not reach
         self.mass.cancel_timer(f"queue_on_player_update_{player_id}")
@@ -1060,7 +1070,7 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         :param player: The player that is removed.
         """
         try:
-            if self._resolve_playback_owner(player) is player:
+            if self.get_playback_owner(player) is player:
                 if player.available_for_playback and player.playback_state != PlaybackState.IDLE:
                     await self._handle_cmd_stop(player.player_id)
                 return

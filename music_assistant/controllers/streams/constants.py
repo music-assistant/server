@@ -3,32 +3,56 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Final
+from typing import TYPE_CHECKING, Final, cast
 
 from music_assistant_models.enums import ContentType, MediaType, VolumeNormalizationMode
 
 from music_assistant.constants import (
+    CONF_CROSSFADE_DURATION,
+    CONF_ENTRY_CROSSFADE_DURATION,
+    CONF_PLAYER_QUEUES,
     DB_TABLE_AUDIO_ANALYSIS,
     DB_TABLE_AUDIO_ANALYSIS_FAILURES,
     DB_TABLE_SETTINGS,
 )
 from music_assistant.helpers.util import get_total_system_memory, meets_memory_target
 
-# What the volume normalization preference falls back to.
+if TYPE_CHECKING:
+    from music_assistant.mass import MusicAssistant
+
+# What the volume normalization preference falls back to: Automatic.
 DEFAULT_VOLUME_NORMALIZATION_MODE: Final = VolumeNormalizationMode.FALLBACK_DYNAMIC
 
-# Modes that are only ever an outcome, never something to ask for: SOURCE is set by a
-# source that levels its own audio and UNKNOWN is what an unrecognised value
-# deserializes to. Neither is offered as a preference, and one that reaches the config
-# anyway is not honoured as one - it would otherwise be handed straight back as the
-# mode to apply, which for SOURCE also means claiming a source levelled the audio.
+# Modes that are only ever an outcome, never something to ask for: DYNAMIC is Automatic
+# playing an item at a gain from an estimate, SOURCE is set by a source that levels its
+# own audio and UNKNOWN is what an unrecognised value deserializes to. None is offered as
+# a preference, and one that reaches the config anyway is not honoured as one - it would
+# otherwise be handed straight back as the mode to apply, which for SOURCE also means
+# claiming a source levelled the audio.
 OUTCOME_ONLY_NORMALIZATION_MODES: Final = (
+    VolumeNormalizationMode.DYNAMIC,
     VolumeNormalizationMode.SOURCE,
     VolumeNormalizationMode.UNKNOWN,
 )
 
 # Ceiling of the limiter that catches peaks a positive normalization gain pushes past full scale.
 NORMALIZATION_LIMITER_CEILING_DB: Final = -2.0
+
+# Seconds the first audio of an item waits at most for its loudness estimate once its buffer is
+# ready. Without the estimate by then, the item starts at the fixed gain.
+LOUDNESS_ESTIMATE_WAIT_SECONDS: Final = 0.25
+
+# The one correction Automatic volume normalization may make to the gain of an item while it
+# plays: how fast it moves the gain, in dB per second of audio.
+NORMALIZATION_CORRECTION_RATE_DB: Final = 0.2
+# How far the running loudness measurement must be off the estimate before it corrects the gain.
+NORMALIZATION_CORRECTION_MIN_DB: Final = 1.5
+# Seconds of music measured before the running measurement may turn the gain down. It reads
+# too low in the first minute, so it never turns music up.
+NORMALIZATION_CORRECTION_MUSIC_SECONDS: Final = 60
+# Seconds of a station, an episode or an audiobook measured before the running measurement may
+# correct the gain, either way.
+NORMALIZATION_CORRECTION_SPOKEN_SECONDS: Final = 45
 
 
 class BufferMode(StrEnum):
@@ -74,6 +98,10 @@ DSD_BUFFER_MAX_BYTES: Final[dict[str, int]] = {
 # Buffer size for radio streams (short rolling buffer)
 RADIO_BUFFER_SIZE: Final[int] = 15
 
+# Seconds of audio a live source may be read ahead of playback speed, so jitter on the way to
+# the player does not underrun it at once.
+LIVE_SOURCE_INPUT_BURST: Final[float] = 0.5
+
 # Seconds an HLS radio input may read ahead of playback, so a slow playlist reload and
 # segment fetch at each boundary does not starve the player. A CDN can stall a segment for
 # about 9 seconds before it answers with an error. Must stay below RADIO_BUFFER_SIZE.
@@ -99,10 +127,9 @@ ICY_PLACEHOLDER_IMAGE_URLS: Final[frozenset[str]] = frozenset(
 )
 
 
-# Ceiling on how fast stream output is handed to a player, once it has had its opening
-# burst. Music Assistant serves audio for listening, not for collecting: barely above
-# playback speed the player's buffer still grows, while pulling a whole catalogue takes
-# about as long as listening to it would.
+# Ceiling on how fast stream output is handed to a player: a head start, then playback
+# speed. Music Assistant serves audio for listening, not for collecting: pulling a whole
+# catalogue takes as long as listening to it would.
 # Do not remove this pacing to "fix" slow buffering. See the usage policy.
 class PacingProfile(StrEnum):
     """The kind of source a stream to a player carries, which sets its head start."""
@@ -119,8 +146,9 @@ class PacingProfile(StrEnum):
 
 
 # Seconds of audio a stream hands to a player at once before it settles on playback speed,
-# by the kind of its source: as a stream without a length, and as a file (a track with its
-# length, see file_stream.py), which a radio station or a live source never is.
+# by the kind of its source: as a stream without a length, and as a file or an HLS stream
+# with its length (see file_stream.py and hls_stream.py), which a radio station or a live
+# source never is.
 # The head start is the cushion a player holds: at a session start, at a track boundary for
 # a player that fetches each track only once the previous download completes (Sonos), and
 # through a stall of the server or of its network, which the catch-up refills. It also has to
@@ -133,10 +161,10 @@ class PacingProfile(StrEnum):
 #   reading (the flow stream) must not run ever further ahead, which some receivers do not
 #   survive, and a source that hands its audio over just-in-time keeps the rest of what it
 #   banks ahead on the server, for its end-of-track crossfade.
-# - A file holds more, as only audio it never sent before counts against it: a player gets
-#   what it had again at once when it seeks back, resumes or takes over a group (see
-#   file_stream.py). A just-in-time source pays the head start of a file out of what it
-#   banks for its crossfade, so it gets little more than a stream.
+# - A file or an HLS stream with its length holds more, as only audio it never sent before
+#   counts against it: a player gets what it had again at once when it seeks back, resumes
+#   or takes over a group (see file_stream.py). A just-in-time source pays the head start of
+#   a file out of what it banks for its crossfade, so it gets little more than a stream.
 STREAM_HEAD_START: Final[dict[PacingProfile, int]] = {
     PacingProfile.LOW_LATENCY: 1,
     PacingProfile.RADIO: 5,
@@ -147,6 +175,28 @@ FILE_HEAD_START: Final[dict[PacingProfile, int]] = {
     PacingProfile.REALTIME: 12,
     PacingProfile.BUFFERED: 60,
 }
+
+# How fast the allowance of a file grows, in seconds of audio per second since its first
+# request. A file sends audio it never sent before no further ahead than its allowance, its
+# head start plus this rate times those seconds, and audio it sent before as fast as the
+# player takes it. An encode goes out at playback speed after its burst, so a tenth of a
+# second of credit builds per second of listening, for the next request that needs audio
+# the file never sent: a seek forward after a minute finds six seconds. However a player
+# asks for its parts, a file can never be pulled faster than (its length - its head start)
+# / 1.1. An HLS stream with its length has the same allowance, from its first request for a
+# segment (see hls_stream.py). See the usage policy.
+ALLOWANCE_RATE: Final[float] = 1.1
+
+# Seconds an encode starts before the part it is asked for. Filters in the chain (DSP, a
+# resampler) need that audio to settle, so the part comes out as it would in one pass. An
+# MP3 encoder needs its first three frames for the same.
+RUN_IN_SECONDS: Final[int] = 1
+
+# Seconds a segment may start ahead of where the player is estimated to play: the end of
+# the segment its run of requests started at (a player that starts, resumes or seeks plays
+# somewhere in it), plus the time since. A player that reads every listed segment at once
+# keeps the allowance of the stream for a seek. See the usage policy.
+LEAD_CAP_SECONDS: Final[int] = 30
 
 # Every stream goes out at playback speed once it has handed over its head start.
 _PACE: Final[str] = "1.0"
@@ -206,12 +256,17 @@ def output_pacing_args(
     ]
 
 
-# Longest time to keep the flow stream response open after the last audio byte of a queue.
+# Seconds of audio a stream of unknown size declares as its length to a player that requires
+# one: a length it never reaches, so the player keeps playing until the stream ends.
+DECLARED_STREAM_LENGTH_SECONDS: Final[int] = 12 * 3600
+
+# Longest time to keep a stream response open after its last audio byte: the flow stream
+# at the end of a queue, and a single item stream to a player that requires a length.
 # Players buffer ahead of what they actually render; some of them drop that buffer the
-# moment the connection is closed, cutting off the end of the queue. Holding the (idle)
-# connection open until they played it out avoids that. The flow stream is paced slightly
-# faster than playback, so that buffer grows with the length of the session (about 2% of it).
-FLOW_STREAM_MAX_LEAD_OUT_SECONDS: Final[int] = 300
+# moment the connection is closed, cutting off the end of the audio. Holding the (idle)
+# connection open until they played it out avoids that. What a player holds is about its
+# head start, as the stream goes out at playback speed after it.
+STREAM_MAX_LEAD_OUT_SECONDS: Final[int] = 300
 
 # Write size for ICY-framed flow streams. Writes are sized independently of the
 # metadata interval, so the player buffer grows with the encoder's output instead
@@ -239,6 +294,22 @@ def get_available_buffer_sizes() -> list[BufferSize]:
     if meets_memory_target(TOTAL_SYSTEM_MEMORY_GB, MAXIMUM_MIN_RAM_GB):
         sizes.append(BufferSize.MAXIMUM)
     return sizes
+
+
+def get_standard_crossfade_duration(mass: MusicAssistant) -> int:
+    """
+    Return the configured duration of a standard crossfade, in seconds.
+
+    :param mass: The Music Assistant instance to read the setting from.
+    """
+    return cast(
+        "int",
+        mass.config.get_raw_core_config_value(
+            CONF_PLAYER_QUEUES,
+            CONF_CROSSFADE_DURATION,
+            CONF_ENTRY_CROSSFADE_DURATION.default_value,
+        ),
+    )
 
 
 def _get_default_buffer_size() -> str:
@@ -270,6 +341,9 @@ VOICE_OVER_RAMP: Final[float] = 0.4
 # Maximum wait for a provider source-stream slot before a speculative attempt gives up.
 STREAM_SLOT_WAIT_TIMEOUT: Final[float] = 5.0
 
+# Seconds before the end of a queue item at which the item after it is prepared.
+NEXT_ITEM_LEAD_SECONDS: Final[int] = 60
+
 # Seconds an AudioBuffer may go unread before it releases its audio. The queue's pause timeout
 # is capped below this, as a paused player could not continue on a released buffer.
 BUFFER_INACTIVITY_TIMEOUT: Final[int] = 300
@@ -277,12 +351,17 @@ BUFFER_INACTIVITY_TIMEOUT: Final[int] = 300
 # Total capacity budget when an actual playback start retries/reselects provider mappings.
 STREAM_SLOT_PLAYBACK_WAIT_TIMEOUT: Final[float] = 15.0
 
-# Maximum time spent searching other streaming providers for an alternative mapping
-# when every known candidate is capacity-saturated.
+# Maximum time spent searching other streaming providers for a copy of a track: when every
+# known candidate is at its stream limit, and for a better copy (search_better_copy).
 STREAM_SLOT_MATCH_TIMEOUT: Final[float] = 5.0
 
-# Maximum seconds we wait for the buffer to catch up on a forward seek.
-# Beyond this, the stream is re-fetched at the seek position.
+# Maximum time spent searching other streaming providers for a track its own sources list
+# as unplayable, as nothing plays without a match.
+UNPLAYABLE_TRACK_MATCH_TIMEOUT: Final[float] = 10.0
+
+# Seconds of audio a forward seek may lie beyond what the producer has made and still wait
+# on the same buffer (not for a realtime source). Beyond this, the stream is re-fetched at
+# the seek position.
 SEEK_WAIT_THRESHOLD: Final[int] = 20
 
 # Seconds of already-played audio a seekable buffer keeps within its window, so a skip
@@ -303,14 +382,14 @@ DEFAULT_PORT: Final[int] = 8097
 # Cache constants for resolved radio URLs
 CACHE_CATEGORY_RESOLVED_RADIO_URL: Final[int] = 100
 CACHE_PROVIDER: Final[str] = "audio"
-# A provider that found no match for a library track is not searched for it again until
+# A provider that found no match for a track is not searched for it again until
 # its cache entry expires.
 CACHE_CATEGORY_NO_TRACK_MATCH: Final[int] = 101
-NO_TRACK_MATCH_EXPIRATION: Final[int] = 24 * 3600
+NO_TRACK_MATCH_EXPIRATION: Final[int] = 7 * 24 * 3600
 
-# The codecs a radio station is known to send lossy audio in. A container that can also
-# hold lossless audio (Ogg, MP4) is none of them.
-LOSSY_RADIO_CODECS: Final[frozenset[ContentType]] = frozenset(
+# The codecs a radio station, podcast episode or audiobook is known to hold lossy audio
+# in. A container that can also hold lossless audio (Ogg, MP4) is none of them.
+LOSSY_SOURCE_CODECS: Final[frozenset[ContentType]] = frozenset(
     {
         ContentType.MP3,
         ContentType.MPEG,
@@ -323,10 +402,18 @@ LOSSY_RADIO_CODECS: Final[frozenset[ContentType]] = frozenset(
 
 # StreamDetails.data key providers set to opt into the in-band title handoff.
 STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY: Final[str] = "inband_title_handoff"
-# StreamDetails.data key where the streams controller records the in-band (ICY)
-# stream title after an opted-in provider takes ownership of stream_metadata
-# (StreamDetails.stream_title is a derived view whose setter would overwrite it).
+# StreamDetails.data key with the in-band title (ICY or chained Ogg) the listener hears now,
+# for a provider that opted in to show what plays itself (StreamDetails.stream_title is a
+# derived view whose setter would overwrite it).
 STREAMDETAILS_INBAND_TITLE_KEY: Final[str] = "inband_stream_title"
+# StreamDetails.data key where the streams controller records the cleaned title a radio
+# station sent last; the stream metadata shows a tidied form of it, which cannot tell a
+# repeated title from a new one.
+STREAMDETAILS_STATION_TITLE_KEY: Final[str] = "station_stream_title"
+# StreamDetails.data key where the streams controller records how many seconds behind the
+# live edge an HLS radio stream started (None when its playlist gave no segment durations),
+# so the title shown follows what the listener hears.
+STREAMDETAILS_HLS_START_SECONDS_KEY: Final[str] = "hls_start_seconds"
 
 # The analysis tables live in their own SQLite file, on a connection of their own.
 AA_DB_FILENAME: Final[str] = "audio_analysis.db"
@@ -334,3 +421,5 @@ AA_DB_SCHEMA_VERSION: Final[int] = 1
 AA_TABLE_ANALYSIS: Final[str] = DB_TABLE_AUDIO_ANALYSIS
 AA_TABLE_FAILURES: Final[str] = DB_TABLE_AUDIO_ANALYSIS_FAILURES
 AA_TABLE_SETTINGS: Final[str] = DB_TABLE_SETTINGS
+# which album, artists or podcast a played item belongs to, for its loudness estimate
+AA_TABLE_RELATIONS: Final[str] = "audio_analysis_relations"

@@ -40,7 +40,6 @@ from music_assistant.constants import (
     CONF_ENTRY_AUTO_PLAY,
     CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
     CONF_ENTRY_ENABLE_ICY_METADATA,
-    CONF_ENTRY_FLOW_MODE_SAMPLE_RATE,
     CONF_ENTRY_IDLE_POWER_OFF,
     CONF_ENTRY_MAX_VOLUME,
     CONF_ENTRY_MIN_VOLUME,
@@ -76,7 +75,7 @@ from music_assistant.constants import (
     CONF_VOLUME_CONTROL,
     FOLLOW_THE_STATION,
     NATIVE_PRIORITY,
-    NON_HTTP_PROVIDERS,
+    OUTPUT_PROTOCOL_NATIVE,
     PLAYER_CONTROL_PROTOCOL,
     SAME_AS_PLAYBACK_QUALITY,
     PlaybackMethod,
@@ -1290,12 +1289,12 @@ class PlayerConfigMixin:
         :param player: the protocol object
         """
         default_entries: list[ConfigEntry]
-        is_dedicated_group_player = (
-            player.type == PlayerType.GROUP
-            and not player.protocol_id.startswith((UGP_PREFIX, SGP_PREFIX))
+        # a universal or sync group plays through its members, which carry the audio settings
+        plays_through_members = player.type == PlayerType.GROUP and player.protocol_id.startswith(
+            (UGP_PREFIX, SGP_PREFIX)
         )
-        is_http_based_player_protocol = player.provider.domain not in NON_HTTP_PROVIDERS
-        if player.type == PlayerType.GROUP and not is_dedicated_group_player:
+        is_http_based_player_protocol = player.uses_http_streaming
+        if plays_through_members:
             # no audio related entries for universal group players or sync group players
             default_entries = []
         elif PlayerFeature.PLAY_MEDIA not in player.supported_features:
@@ -1326,8 +1325,10 @@ class PlayerConfigMixin:
                 # only inject the sample-rates config when the player can't declare its rates itself
                 if not player.declares_supported_sample_rates:
                     default_entries.append(CONF_ENTRY_SAMPLE_RATES)
-                default_entries.append(CONF_ENTRY_FLOW_MODE_SAMPLE_RATE)
-        if PlayerFeature.GAPLESS_PLAYBACK in player.supported_features:
+        if (
+            PlayerFeature.GAPLESS_PLAYBACK in player.supported_features
+            and not plays_through_members
+        ):
             default_entries.append(CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES)
         # request player specific entries
         player_entries = await player.get_config_entries()
@@ -1360,8 +1361,32 @@ class PlayerConfigMixin:
         )
         icon_entry.default_value = player.default_icon
         icon_entry.value = self.get_player_value(player.player_id, CONF_ICON)
+        # add entry to hide player in UI
+        hide_in_ui_entry = ConfigEntry(
+            key=CONF_HIDE_IN_UI,
+            type=ConfigEntryType.BOOLEAN,
+            default_value=player.hidden_by_default,
+            category="generic",
+            advanced=False,
+        )
+        # add entry to expose player to HA
+        expose_to_ha_entry = ConfigEntry(
+            key=CONF_EXPOSE_PLAYER_TO_HA,
+            type=ConfigEntryType.BOOLEAN,
+            category="generic",
+            advanced=False,
+            default_value=player.expose_to_ha_by_default,
+        )
+        if player.type == PlayerType.SOURCE:
+            # an audio input is always hidden and never exposed; its entries are kept with
+            # these values, as Home Assistant reads a missing expose value as True
+            hide_in_ui_entry = _fixed_value_entry(hide_in_ui_entry, True)
+            expose_to_ha_entry = _fixed_value_entry(expose_to_ha_entry, False)
+        # announcements and player controls do not apply to a player that renders no audio
+        if player.type not in PLAYBACK_TARGET_TYPES:
+            return [hide_in_ui_entry, expose_to_ha_entry, icon_entry]
 
-        # some base entries for all player types
+        # some base entries for all player types that render audio
         # note that these may NOT be playback/audio related
         entries += [
             CONF_ENTRY_TTS_PRE_ANNOUNCE,
@@ -1377,22 +1402,8 @@ class PlayerConfigMixin:
             ),
             # add player control entries
             *self._create_player_control_config_entries(player),
-            # add entry to hide player in UI
-            ConfigEntry(
-                key=CONF_HIDE_IN_UI,
-                type=ConfigEntryType.BOOLEAN,
-                default_value=player.hidden_by_default,
-                category="generic",
-                advanced=False,
-            ),
-            # add entry to expose player to HA
-            ConfigEntry(
-                key=CONF_EXPOSE_PLAYER_TO_HA,
-                type=ConfigEntryType.BOOLEAN,
-                category="generic",
-                advanced=False,
-                default_value=player.expose_to_ha_by_default,
-            ),
+            hide_in_ui_entry,
+            expose_to_ha_entry,
         ]
         # group-player config entries
         if player.type == PlayerType.GROUP:
@@ -1605,7 +1616,7 @@ class PlayerConfigMixin:
                 )
             else:
                 title = protocol_name
-            value = "native" if protocol.is_native else protocol.output_protocol_id
+            value = OUTPUT_PROTOCOL_NATIVE if protocol.is_native else protocol.output_protocol_id
             options.append(
                 ConfigValueOption(
                     value,
@@ -1623,7 +1634,7 @@ class PlayerConfigMixin:
             has_native = has_native or (protocol.is_native and protocol.available)
 
         if has_native:
-            default_value = "native"
+            default_value = OUTPUT_PROTOCOL_NATIVE
         else:
             # Without a native output the entry default stays "auto": runtime selection
             # honours the player's default_output_protocol_domain (e.g. DLNA-first for a
@@ -2074,3 +2085,15 @@ def _create_playback_method_config_entry(player: PlayerProtocol) -> ConfigEntry:
         category="protocol_generic",
         requires_reload=True,
     )
+
+
+def _fixed_value_entry(entry: ConfigEntry, value: bool) -> ConfigEntry:
+    """
+    Return a hidden copy of a boolean entry that always holds the given value.
+
+    A stored value falls back to it, and a save of another value is refused.
+
+    :param entry: The entry to copy.
+    :param value: The value the entry holds.
+    """
+    return replace(entry, hidden=True, default_value=value, validate=lambda val: val is value)

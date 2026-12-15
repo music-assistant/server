@@ -145,3 +145,30 @@ def test_a_stream_clear_reaches_the_bridge_that_takes_it() -> None:
     role.on_stream_clear()
 
     on_stream_clear.assert_called_once_with()
+
+
+def test_a_bridge_takes_a_timed_clear_only_when_it_asked_for_them() -> None:
+    """A bridge that does not take such clears has its group clear all of its audio instead."""
+    role, _, _, _ = _make_role()
+    assert not role.supports_timestamped_clear()
+    assert role.get_replace_lead_us() == 0
+
+    on_stream_clear_from = MagicMock()
+    role.take_timed_clears(on_stream_clear_from, lambda: 2550)
+
+    assert role.supports_timestamped_clear()
+    role.on_stream_clear_from(1_000_500, 1_000_000)
+    # the audio comes again from the start of the chunk that holds the cut
+    on_stream_clear_from.assert_called_once_with(1_000_000)
+
+
+def test_the_replace_lead_is_read_from_the_bridge_when_it_is_asked_for() -> None:
+    """The lead a timed clear needs follows the player of the bridge, in microseconds."""
+    role, _, _, _ = _make_role()
+    lead_ms = [2550]
+    role.take_timed_clears(MagicMock(), lambda: lead_ms[0])
+    assert role.get_replace_lead_us() == 2_550_000
+
+    lead_ms[0] = 3300
+
+    assert role.get_replace_lead_us() == 3_300_000

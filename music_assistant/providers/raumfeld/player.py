@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, cast
 from async_upnp_client.exceptions import UpnpActionError, UpnpError
 from music_assistant_models.config_entries import MULTI_VALUE_SPLITTER
 from music_assistant_models.enums import (
+    ContentType,
     IdentifierType,
     MediaType,
     PlaybackState,
@@ -31,9 +32,14 @@ from music_assistant.constants import (
     CONF_SAMPLE_RATES,
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
     PlaybackMethod,
+    PlaybackQuality,
 )
 from music_assistant.helpers.upnp import create_didl_metadata
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import (
+    PlayableFormat,
+    PlayerProtocol,
+    playable_formats_for,
+)
 
 from .constants import (
     CONF_RESTART_ON_JOIN,
@@ -100,7 +106,7 @@ FLOW_QUEUE_LAG = 12
 # divergence (a seek, a stall) is still corrected promptly.
 POSITION_DRIFT_THRESHOLD = 1.0
 # The settings below only matter with flow mode switched off, where each queue item is
-# played as its own stream and the provider starts the next one itself.
+# played as its own stream. Queued on the player, the provider starts the next one itself.
 # How close (seconds) to the track's end counts as "near the end": both switches to the
 # fast poll and gates auto-advance, so a mid-track buffer stall can't pass for a finish.
 NEAR_END_WINDOW = 10
@@ -391,6 +397,21 @@ class RaumfeldPlayer(PlayerProtocol):
         # track's own elapsed time and duration.
         return PlaybackMethod.CONTINUOUS
 
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality level to use when the user picked none."""
+        # The base default is the highest level the player offers, which is uncompressed
+        # audio. Raumfeld plays the queue as one continuous flow stream by default (see
+        # default_playback_method), so a WAV stream carries its format only in the single
+        # header at the very start of the whole queue. A room joining a running zone hooks
+        # into the host's relay mid-stream, never sees that header, and plays the headerless
+        # PCM as noise - and does not recover until the flow restarts. With flow mode off the
+        # damage is limited (each track is its own file with its own header, so a joiner
+        # recovers at the next track), but flow is the default. FLAC frames are
+        # self-describing, so a joiner locks on cleanly regardless - hence lossless
+        # compressed, not uncompressed.
+        return PlaybackQuality.LOSSLESS_COMPRESSED
+
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return the player-specific config entries (sample-rate / bit-depth options)."""
         return [*PLAYER_CONFIG_ENTRIES]
@@ -561,10 +582,10 @@ class RaumfeldPlayer(PlayerProtocol):
         return self._queue_is_source() and self._attr_playback_state == PlaybackState.PLAYING
 
     @property
-    def supported_sample_rates(self) -> list[tuple[int, int]] | None:
-        """Return the rates a group this room leads plays, or ``None`` for its own setting."""
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the formats of a group this room leads, or those its own setting narrows."""
         if not self.leads_group:
-            return None
+            return super().playable_formats
         # The host relays the leader's stream to every room of the zone as it is, without
         # converting it for a room that cannot play it (measured), so a group plays only
         # the rates each of its rooms plays.
@@ -572,7 +593,14 @@ class RaumfeldPlayer(PlayerProtocol):
         for pid in self._attr_group_members[1:]:
             if isinstance(member := self.provider.get_protocol(pid), RaumfeldPlayer):
                 rates &= set(member._configured_sample_rates())
-        return sorted(rates) or [(44100, 16)]
+        return playable_formats_for(
+            (ContentType.WAV, ContentType.FLAC, ContentType.MP3), sorted(rates) or [(44100, 16)]
+        )
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True for a room that leads a group, which plays the rates of all its rooms."""
+        return self.leads_group
 
     async def power(self, powered: bool) -> None:
         """Send POWER command: wake the room, or switch it off (manual standby)."""
@@ -725,8 +753,9 @@ class RaumfeldPlayer(PlayerProtocol):
 
         In flow mode (the default) this is the whole queue as one continuous stream and MA
         advances the queue inside it, so this runs on the first play and again whenever MA
-        restarts the flow (a seek, or a sample-rate change). With flow mode off it is one
-        queue item, and the provider starts the next one itself when this one finishes.
+        restarts the flow (a seek, for example). With flow mode off it is one
+        queue item. Queued on the player, the provider starts the next one itself when this
+        one finishes; track by track, the queue does.
         """
         self._drop_ended_external()
         if media.uri.startswith(EXTERNAL_URI_SCHEME):
@@ -748,7 +777,8 @@ class RaumfeldPlayer(PlayerProtocol):
             self.update_state()
             return
         self._mark_play_started()
-        # a new item supersedes the queued next one; MA enqueues the next after it again
+        # a new item supersedes the queued next one; queued on the player, MA enqueues the
+        # next after it again
         self._clear_next()
         self._clear_external()
         self._advance_armed = not self.flow_mode
@@ -1226,9 +1256,11 @@ class RaumfeldPlayer(PlayerProtocol):
                 self._near_end = _near_track_end(position)
 
         # With flow mode off each item is its own stream and nothing advances the queue on
-        # the device, so start the next item here - from the end watch, which catches the
-        # stop within a fraction of a second, or this poll as the fallback. (With flow mode
-        # on, MA advances the queue inside the flow and none of this is armed.)
+        # the device. Queued on the player, start the next item here - from the end watch,
+        # which catches the stop within a fraction of a second, or this poll as the
+        # fallback. Track by track nothing is queued: the queue starts the next item once
+        # the room reports the stop. (With flow mode on, MA advances the queue inside the
+        # flow and none of this is armed.)
         if self._advance_armed:
             if playing:
                 self._schedule_end_watch(position)
@@ -1236,8 +1268,8 @@ class RaumfeldPlayer(PlayerProtocol):
                 self._maybe_advance(playing, ended)
 
         # poll fast right after a play command so MA sees playback actually start, and in
-        # the final seconds of a track when this room advances the queue itself; a relaxed
-        # rate while it plays on, the slow rate when idle
+        # the final seconds of a track played as its own stream, so its end is seen at once;
+        # a relaxed rate while it plays on, the slow rate when idle
         recently_started = (time.time() - self._play_started_at) < STARTUP_POLL_WINDOW
         evented = (
             self._rendering_events

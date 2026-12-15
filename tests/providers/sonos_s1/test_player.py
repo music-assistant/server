@@ -384,6 +384,19 @@ async def test_avtransport_event_queries_the_speaker_off_the_event_loop(
     assert query_threads[0] != threading.get_ident()
 
 
+def test_a_stream_started_as_radio_reports_the_url_it_was_started_with(
+    sonos_player: SonosPlayer,
+) -> None:
+    """The queue can follow a radio stream, which the speaker reports as x-rincon-mp3radio."""
+    stream_url = "http://192.168.1.2:8097/single/sessionabc/queue1/item1/player1.mp3"
+    _set_track_info(sonos_player, stream_url.replace("http", "x-rincon-mp3radio", 1), "0:00:42")
+
+    sonos_player._set_basic_track_info()
+
+    assert sonos_player._attr_current_media is not None
+    assert sonos_player._attr_current_media.uri == stream_url
+
+
 def test_line_in_is_reported_as_the_active_source(sonos_player: SonosPlayer) -> None:
     """A speaker playing line-in reports it as its source and offers it in the source list."""
     _set_track_info(sonos_player, "x-rincon-stream:RINCON_000E58AAAAAA01400")

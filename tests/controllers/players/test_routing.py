@@ -1091,11 +1091,11 @@ async def test_output_channels_of_the_player_apply_to_the_output_that_renders(
     await scenario.configure_player(player_id, output_channels="left")
 
     assert scenario.mass.config.get_protocol_value("RINCON_KITCHEN", CONF_OUTPUT_CHANNELS) == "left"
-    assert streams._get_output_channels(audio, player_id) == "left"
+    assert streams.get_output_channels(audio, player_id) == "left"
 
     scenario.mass.config.set_protocol_value("ap_kitchen", CONF_OUTPUT_CHANNELS, "right")
 
-    assert streams._get_output_channels(audio, player_id) == "right"
+    assert streams.get_output_channels(audio, player_id) == "right"
 
 
 async def test_a_bridge_takes_the_output_channels_of_the_output_it_rides_on(
@@ -1105,11 +1105,11 @@ async def test_a_bridge_takes_the_output_channels_of_the_output_it_rides_on(
     bridge = await _bridge_on_airplay(scenario, with_native=False)
     streams = scenario.mass.streams.audio
 
-    assert streams._get_output_channels(bridge, "spb_kitchen") == "stereo"
+    assert streams.get_output_channels(bridge, "spb_kitchen") == "stereo"
 
     scenario.mass.config.set_protocol_value("ap_kitchen", CONF_OUTPUT_CHANNELS, "left")
 
-    assert streams._get_output_channels(bridge, "spb_kitchen") == "left"
+    assert streams.get_output_channels(bridge, "spb_kitchen") == "left"
     plan = streams.get_player_output_plan("spb_kitchen", PCM_STEREO, PCM_STEREO)
     assert plan.output_details.source_channel == AudioChannel.FL
     assert "pan=stereo|c0=FL|c1=FL" in plan.filter_params
@@ -1117,7 +1117,7 @@ async def test_a_bridge_takes_the_output_channels_of_the_output_it_rides_on(
     # a value an older version stored on the bridge itself
     scenario.mass.config.set_protocol_value("spb_kitchen", CONF_OUTPUT_CHANNELS, "right")
 
-    assert streams._get_output_channels(bridge, "spb_kitchen") == "left"
+    assert streams.get_output_channels(bridge, "spb_kitchen") == "left"
 
 
 async def test_a_bridge_offers_no_output_channels_of_its_own(scenario: Scenario) -> None:
@@ -1142,12 +1142,12 @@ async def test_the_output_a_bridge_rides_on_ranks_above_the_own_protocol(
     scenario.mass.config.set_protocol_value("RINCON_KITCHEN", CONF_OUTPUT_CHANNELS, "right")
     scenario.mass.config.set_protocol_value("ap_kitchen", CONF_OUTPUT_CHANNELS, "left")
 
-    assert streams._get_output_channels(bridge, "spb_kitchen") == "left"
+    assert streams.get_output_channels(bridge, "spb_kitchen") == "left"
 
     scenario.mass.config.set_protocol_value("ap_kitchen", CONF_OUTPUT_CHANNELS, None)
 
     # what the output it rides on would play
-    assert streams._get_output_channels(bridge, "spb_kitchen") == "right"
+    assert streams.get_output_channels(bridge, "spb_kitchen") == "right"
 
 
 async def test_a_bridge_keeps_the_output_channels_of_an_output_that_is_gone(
@@ -1162,7 +1162,7 @@ async def test_a_bridge_keeps_the_output_channels_of_an_output_that_is_gone(
     await scenario.idle()
 
     assert scenario.mass.players.get_protocol("ap_kitchen") is None
-    assert streams._get_output_channels(bridge, "spb_kitchen") == "left"
+    assert streams.get_output_channels(bridge, "spb_kitchen") == "left"
 
 
 async def test_sync_the_protocols_report_in_their_own_ids_is_one_of_players() -> None:

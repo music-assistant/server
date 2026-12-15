@@ -493,7 +493,7 @@ def test_sample_rates_follow_heos_generation(
 
     player.set_device_info()
 
-    assert player._attr_supported_sample_rates == expected_rates
+    assert player.get_supported_sample_rates() == expected_rates
 
 
 async def test_inputs_of_the_device_are_marked_as_inputs() -> None:

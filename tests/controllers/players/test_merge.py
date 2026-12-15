@@ -701,6 +701,30 @@ async def test_unused_duplicate_merges_into_the_older_player_by_itself(
     assert kept.legacy_ids == [tv.younger_id]
 
 
+async def test_duplicate_with_only_values_its_provider_stored_merges_by_itself(
+    scenario: Scenario,
+) -> None:
+    """The volume, power and mute a provider stores of a receiver do not make it used."""
+    tv = await _duplicates(scenario)
+    _store_receiver_state(scenario)
+
+    await _seen_again_with_its_address(scenario, tv.airplay)
+
+    assert [player.player_id for player in scenario.players_carrying(tv.airplay, tv.cast)] == [
+        tv.older_id
+    ]
+
+
+def _store_receiver_state(scenario: Scenario) -> None:
+    """Store the volume, power and mute of the Cast receiver, as a provider does by itself."""
+    stored = {"stored_volume": 30, "stored_power": True, "stored_muted": False}
+    for key, value in stored.items():
+        scenario.mass.config.set_protocol_value("cast_tv", key, value)
+    if not stored.items() <= (scenario.protocol_config("cast_tv") or {}).items():
+        msg = "the state of the Cast receiver was not stored"
+        raise ScenarioError(msg)
+
+
 async def _renamed(scenario: Scenario, tv: _TwoPlayers) -> None:
     await scenario.configure_player(tv.younger_id, name="Kitchen TV")
 
@@ -715,6 +739,11 @@ async def _protocol_setting(scenario: Scenario, tv: _TwoPlayers) -> None:
     if (scenario.protocol_config("cast_tv") or {}).get(FAKE_SETTING) != "on the cast receiver":
         msg = "the setting of the Cast receiver was not stored"
         raise ScenarioError(msg)
+
+
+async def _protocol_setting_next_to_stored_state(scenario: Scenario, tv: _TwoPlayers) -> None:
+    _store_receiver_state(scenario)
+    await _protocol_setting(scenario, tv)
 
 
 async def _dsp(scenario: Scenario, tv: _TwoPlayers) -> None:
@@ -763,6 +792,7 @@ async def _in_active_group(scenario: Scenario, tv: _TwoPlayers) -> None:
         _renamed,
         _player_setting,
         _protocol_setting,
+        _protocol_setting_next_to_stored_state,
         _dsp,
         _queue_settings,
         _played,
@@ -773,6 +803,7 @@ async def _in_active_group(scenario: Scenario, tv: _TwoPlayers) -> None:
         "renamed",
         "player_setting",
         "protocol_setting",
+        "protocol_setting_next_to_stored_state",
         "dsp",
         "queue_settings",
         "queue_items",
