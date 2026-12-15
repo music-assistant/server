@@ -9,9 +9,9 @@ name: Upload Lokalise source strings
 # Triggers on changes to the generated source file on dev (immediate sync) plus a weekly
 # safety-net run and manual dispatch.
 #
-# On dev, keys that are no longer in en.json are removed from Lokalise, with their translations,
-# unless that would remove more than MAX_REMOVED_PERCENT of the keys: that points at an incomplete
-# en.json, so the upload then keeps every key and warns instead.
+# A run for the latest dev commit removes the keys that are no longer in en.json from Lokalise,
+# with their translations, unless that would remove more than MAX_REMOVED_PERCENT of the keys:
+# that points at an incomplete en.json, so the upload then keeps every key and warns instead.
 #
 # Uses the org/repo secrets LOKALISE_RW_API_TOKEN (read-write token for upload) and
 # LOKALISE_SERVER_PROJECT_ID (the Lokalise server project id).
@@ -28,6 +28,10 @@ on:
 # Only checks out the repo and pushes to Lokalise (via the Lokalise token), so read-only.
 permissions:
   contents: read
+
+# one upload at a time, so an older en.json never removes the keys a newer one added
+concurrency:
+  group: lokalise-upload
 
 jobs:
   upload:
@@ -63,10 +67,15 @@ jobs:
           total=$(sort -u "${lokalise_keys}" | wc -l)
           removed=$(comm -23 <(sort -u "${lokalise_keys}") \
             <(jq -r 'keys[]' music_assistant/translations/en.json | sort -u) | wc -l)
+          dev_tip=$(git ls-remote origin refs/heads/dev | cut -f1)
           if [ "${GITHUB_REF}" != "refs/heads/dev" ]; then
             # an older branch lacks the keys added on dev since, so only dev removes keys
             echo "cleanup=false" >> "${GITHUB_OUTPUT}"
             echo "::warning::Not removing the ${removed} keys that are not in en.json: only a run on dev removes keys"
+          elif [ "${GITHUB_SHA}" != "${dev_tip}" ]; then
+            # same for a re-run of an older dev run
+            echo "cleanup=false" >> "${GITHUB_OUTPUT}"
+            echo "::warning::Not removing the ${removed} keys that are not in en.json: this run is not for the latest dev commit"
           elif [ "${total}" -gt 0 ] && [ $((removed * 100)) -le $((total * MAX_REMOVED_PERCENT)) ]; then
             echo "cleanup=true" >> "${GITHUB_OUTPUT}"
             echo "Removing ${removed} of ${total} keys from Lokalise"
