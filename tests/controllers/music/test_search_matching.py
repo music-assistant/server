@@ -285,34 +285,29 @@ async def test_compound_search_resolves_artist_before_fuzzy_title_matching(
     controller.library_items.assert_not_awaited()
 
 
-async def test_artist_search_adds_related_albums_when_title_search_misses() -> None:
-    """An artist match still contributes its albums when generic title matching misses."""
-    artist = Artist(
-        item_id="42", provider="library", name="Twenty One Pilots", provider_mappings=set()
-    )
-    album = Album(
-        item_id="related", provider="library", name="Related album", provider_mappings=set()
-    )
+async def test_title_search_does_not_expand_fuzzy_artist_catalogue() -> None:
+    """A partial artist-name match does not append that artist's albums to title results."""
     controller = cast("Any", AlbumsController.__new__(AlbumsController))
     controller.media_type = MediaType.ALBUM
     controller.db_table = "albums"
     controller.library_items = AsyncMock(return_value=[])
     controller.get_library_items_by_query = AsyncMock(return_value=[])
     controller._ensure_provider_filter = Mock(return_value=None)
+    controller._provider_filter_clause = Mock(return_value="provider_scope")
     controller.listing_filter = Mock(return_value=[])
+    controller._get_library_items_by_ids = AsyncMock(return_value=[])
     controller.mass = Mock()
-    controller.mass.music.artists.search_library_items = AsyncMock(return_value=[artist])
-    controller._search_library_items_by_artists = AsyncMock(return_value=[album])
+    controller.mass.music.artists.search_library_items = AsyncMock()
+    controller._search_library_items_by_artists = AsyncMock()
 
     with patch(
         "music_assistant.controllers.music.media.base.fuzzy_search_clause", return_value=None
     ):
-        assert await controller.search_library_items("21 Pilots", 5) == [album]
+        results = await controller.search_library_items("Yellow", 5)
 
-    controller.mass.music.artists.search_library_items.assert_awaited_once_with(
-        "21 Pilots", 5, None
-    )
-    controller._search_library_items_by_artists.assert_awaited_once_with(None, [artist], 5, None)
+    assert results == []
+    controller.mass.music.artists.search_library_items.assert_not_awaited()
+    controller._search_library_items_by_artists.assert_not_awaited()
 
 
 async def test_related_title_fuzzy_search_is_scoped_to_artist_id_and_name() -> None:

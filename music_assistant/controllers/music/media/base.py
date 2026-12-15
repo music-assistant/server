@@ -1053,18 +1053,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 [item.item_id for item in fuzzy_matches], provider_filter
             ),
         ]
-        if self.media_type not in (MediaType.ALBUM, MediaType.TRACK) or limit <= len(results):
-            return results
-        artist_results = await self.mass.music.artists.search_library_items(
-            search_query, limit, provider_filter
-        )
-        artists = [artist for artist in artist_results if isinstance(artist, Artist)]
-        related_items = await self._search_library_items_by_artists(
-            None, artists, limit, provider_filter
-        )
-        merged_items: dict[str, ItemCls] = {item.item_id: item for item in results}
-        merged_items.update((item.item_id, item) for item in related_items)
-        return list(merged_items.values())[:limit]
+        return results
 
     async def get_collection(
         self,
