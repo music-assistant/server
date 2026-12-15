@@ -343,6 +343,29 @@ async def test_favorite_update_reaches_its_own_user_only(
     assert anonymous._to_write.empty()
 
 
+async def test_user_update_reaches_its_own_user_only(
+    mass_minimal: MusicAssistant,
+    webserver: WebserverController,
+) -> None:
+    """A change to a user is announced to that user's connections only."""
+    session1 = create_ws_client(webserver, "user1")
+    session2 = create_ws_client(webserver, "user1")
+    other = create_ws_client(webserver, "user2")
+    anonymous = WebsocketClientHandler(
+        webserver, make_mocked_request("GET", "/ws", app=web.Application())
+    )
+    anonymous._subscribe_to_events()
+
+    mass_minimal.signal_event(EventType.USER_UPDATED, "user1")
+    await drain_event_callbacks()
+
+    for session in (session1, session2):
+        sent = json.loads(get_written_message(session))
+        assert (sent["event"], sent["object_id"]) == (EventType.USER_UPDATED, "user1")
+    assert other._to_write.empty()
+    assert anonymous._to_write.empty()
+
+
 async def test_media_item_events_carry_no_favorite_state(
     mass_minimal: MusicAssistant,
     webserver: WebserverController,

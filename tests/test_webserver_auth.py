@@ -19,7 +19,7 @@ from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.api import SuccessResultMessage
 from music_assistant_models.auth import AuthProviderType, Scope, User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
-from music_assistant_models.enums import ProviderSharing
+from music_assistant_models.enums import EventType, ProviderSharing
 from music_assistant_models.errors import (
     AuthenticationFailed,
     InsufficientPermissions,
@@ -770,6 +770,25 @@ async def test_user_preferences(auth_manager: AuthenticationManager) -> None:
 
     assert updated_user is not None
     assert updated_user.preferences == preferences
+
+
+async def test_user_preferences_update_is_announced(
+    auth_manager: AuthenticationManager, mass_minimal: MusicAssistant
+) -> None:
+    """
+    Test that a preferences update tells the clients of that user that the user changed.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param mass_minimal: Minimal MusicAssistant instance.
+    """
+    user = await auth_manager.create_user(username="prefuser", role=UserRole.USER)
+    announced: list[str | None] = []
+    mass_minimal.subscribe(lambda event: announced.append(event.object_id), EventType.USER_UPDATED)
+
+    await auth_manager.update_user_preferences(user, {"theme": "dark"})
+    await asyncio.sleep(0)
+
+    assert announced == [user.user_id]
 
 
 async def test_link_user_to_provider(auth_manager: AuthenticationManager) -> None:
