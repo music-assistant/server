@@ -2534,7 +2534,7 @@ def _news_minute_gaps(items: list[FakeQueueItem]) -> list[float]:
 @pytest.mark.parametrize("seed", range(20))
 async def test_hourly_news_spacing_survives_mixed_in_adds(tmp_path: Path, seed: int) -> None:
     """News clips stay 60 minutes of music apart after adds are mixed into the queue."""
-    rng = random.Random(seed)
+    rng = random.Random(seed)  # noqa: S311
     counter = iter(range(1000))
 
     def track() -> FakeQueueItem:
@@ -2558,7 +2558,7 @@ async def test_hourly_news_spacing_survives_mixed_in_adds(tmp_path: Path, seed: 
 @pytest.mark.parametrize("seed", range(20))
 async def test_hourly_news_spacing_survives_a_shuffle(tmp_path: Path, seed: int) -> None:
     """News clips stay 60 minutes of music apart after the upcoming items are shuffled."""
-    rng = random.Random(seed)
+    rng = random.Random(seed)  # noqa: S311
     tracks = [FakeQueueItem(f"Song {index}", duration=240) for index in range(40)]
     dummy = _news_dj(tmp_path, tracks)
     await dummy._replan_queue("queue-1")
