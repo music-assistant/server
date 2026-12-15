@@ -1703,61 +1703,17 @@ class SendspinPlayer(SendspinBasePlayer):
     async def stop(self) -> None:
         """Stop command."""
         self.logger.debug("Received STOP command on player %s", self.display_name)
-        # A new item scheduled for its first audio is not shown yet: the group stop below
-        # freezes what is in effect (the previous item) and drops the scheduled one.
-        update_pending = self._metadata_update_pending()
-        if self.player is not None:
-            self.player.mark_stop_called()
-        self._abort_pending_cast_start()
-        self._attr_current_media = None
-        self._attr_playback_state = PlaybackState.IDLE
-        self._attr_elapsed_time = 0
-        self._attr_elapsed_time_last_updated = time.time()
-        self.update_state()
-        async with self._metadata_lock:
-            self._metadata_generation += 1
-            self._content_takeover_pending = False
-            # A queue parked on its item keeps showing it, frozen where playback stopped.
-            if self._player_media is None:
-                await self._clear_current_media_metadata(generation=self._metadata_generation)
-            else:
-                self._cancel_beat_retry()
-                self._last_beat_queue_item_id = None
-                self._last_beat_anchor_us = None
-                if (visualizer_role := self._visualizer_role) is not None:
-                    visualizer_role.clear_beat_schedule()
-        # group.stop() snapshots the live position, which it can only do while the push
-        # stream is up - cancelling first leaves it re-emitting a stale anchor. Teardown
-        # goes in finally so a failing group stop can't strand the session, and nothing
-        # may await between the two: the STOPPED event cancels this session inline, and a
-        # suspension in between would let that cancel cut pipeline teardown short.
-        try:
-            await self.api.group.stop(keep_progress=True)
-        finally:
-            # Bridge members buffer seconds of audio on their downstream protocol
-            # and keep that transport warm across stream ends; a user stop must
-            # reach them so the device is silenced now instead of playing out its
-            # buffer. Synchronous, so nothing suspends before the cancel below.
-            self._notify_bridges_explicit_stop(self.api.group.clients)
-            await self.playback_session.cancel("stop command")
-            # A group stop that raised before ending the stream left the notify
-            # above without effect (the bridges still saw themselves streaming).
-            # The cancel is what ends the stream on that path, so deliver the
-            # notify again; bridges already torn down ignore it.
-            self._notify_bridges_explicit_stop(self.api.group.clients)
-        # The stop cancelled any push still loading, or a scheduled update, either of which
-        # may have left the previous item.
-        if (
-            self.synced_to is None
-            and self._published_item is not None
-            and (media := self._player_media) is not None
-            and ((media.uri, media.queue_item_id) != self._published_item or update_pending)
-        ):
-            self.mass.create_task(
-                self.send_current_media_metadata(),
-                task_id=f"sendspin_metadata_{self.protocol_id}",
-                abort_existing=True,
-            )
+        await self._stop_playback(hold=False)
+
+    async def hold(self) -> None:
+        """
+        Silence the player while what it plays is paused, ready for a play_media to play on.
+
+        The group stream ends as on a stop, while bridged players keep the connection to
+        their device for the resume.
+        """
+        self.logger.debug("Received HOLD command on player %s", self.display_name)
+        await self._stop_playback(hold=True)
 
     async def play_media(self, media: PlayerMedia) -> None:
         """Play media command."""
@@ -2611,18 +2567,86 @@ class SendspinPlayer(SendspinBasePlayer):
         )
         await self.playback_session.sync_members(set(desired_session_members))
 
-    def _notify_bridges_explicit_stop(self, clients: Iterable[SendspinClient]) -> None:
+    async def _stop_playback(self, *, hold: bool) -> None:
+        """
+        End the group stream and the playback session.
+
+        :param hold: The stop stands in for a pause: bridges are told to hold instead of stop.
+        """
+        # A new item scheduled for its first audio is not shown yet: the group stop below
+        # freezes what is in effect (the previous item) and drops the scheduled one.
+        update_pending = self._metadata_update_pending()
+        if self.player is not None:
+            self.player.mark_stop_called()
+        self._abort_pending_cast_start()
+        self._attr_current_media = None
+        self._attr_playback_state = PlaybackState.IDLE
+        self._attr_elapsed_time = 0
+        self._attr_elapsed_time_last_updated = time.time()
+        self.update_state()
+        async with self._metadata_lock:
+            self._metadata_generation += 1
+            self._content_takeover_pending = False
+            # A queue parked on its item keeps showing it, frozen where playback stopped.
+            if self._player_media is None:
+                await self._clear_current_media_metadata(generation=self._metadata_generation)
+            else:
+                self._cancel_beat_retry()
+                self._last_beat_queue_item_id = None
+                self._last_beat_anchor_us = None
+                if (visualizer_role := self._visualizer_role) is not None:
+                    visualizer_role.clear_beat_schedule()
+        # group.stop() snapshots the live position, which it can only do while the push
+        # stream is up - cancelling first leaves it re-emitting a stale anchor. Teardown
+        # goes in finally so a failing group stop can't strand the session, and nothing
+        # may await between the two: the STOPPED event cancels this session inline, and a
+        # suspension in between would let that cancel cut pipeline teardown short.
+        try:
+            await self.api.group.stop(keep_progress=True)
+        finally:
+            # Bridge members buffer seconds of audio on their downstream protocol
+            # and keep that transport warm across stream ends; a user stop must
+            # reach them so the device is silenced now instead of playing out its
+            # buffer. Synchronous, so nothing suspends before the cancel below.
+            self._notify_bridges_explicit_stop(self.api.group.clients, hold=hold)
+            await self.playback_session.cancel("stop command")
+            # A group stop that raised before ending the stream left the notify
+            # above without effect (the bridges still saw themselves streaming).
+            # The cancel is what ends the stream on that path, so deliver the
+            # notify again; bridges already torn down ignore it.
+            self._notify_bridges_explicit_stop(self.api.group.clients, hold=hold)
+        # The stop cancelled any push still loading, or a scheduled update, either of which
+        # may have left the previous item.
+        if (
+            self.synced_to is None
+            and self._published_item is not None
+            and (media := self._player_media) is not None
+            and ((media.uri, media.queue_item_id) != self._published_item or update_pending)
+        ):
+            self.mass.create_task(
+                self.send_current_media_metadata(),
+                task_id=f"sendspin_metadata_{self.protocol_id}",
+                abort_existing=True,
+            )
+
+    def _notify_bridges_explicit_stop(
+        self, clients: Iterable[SendspinClient], *, hold: bool = False
+    ) -> None:
         """
         Tell bridge roles among the given clients that playback was explicitly stopped.
 
         :param clients: The Sendspin clients whose bridge roles to notify.
+        :param hold: The stop stands in for a pause: notify a hold instead.
         """
         for client in list(clients):
             for role in client.roles_by_family("player"):
                 if not isinstance(role, BridgePlayerRole):
                     continue
                 try:
-                    role.notify_explicit_stop()
+                    if hold:
+                        role.notify_hold()
+                    else:
+                        role.notify_explicit_stop()
                 except Exception:
                     # Best effort: one bridge failing must not keep the stop
                     # from reaching the other members or the session teardown.

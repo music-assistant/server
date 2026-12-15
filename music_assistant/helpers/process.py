@@ -159,6 +159,7 @@ class AsyncProcess:
         name: str | None = None,
         env: dict[str, str] | None = None,
         pass_fds: tuple[int, ...] = (),
+        buffer_stdin: bool = True,
     ) -> None:
         """
         Initialize AsyncProcess.
@@ -171,6 +172,9 @@ class AsyncProcess:
         :param env: Environment variables for the subprocess (None inherits parent env).
         :param pass_fds: Extra file descriptors kept open in the child (e.g. an
             input pipe the command reads as ``pipe:<fd>``); the caller owns them.
+        :param buffer_stdin: Let :meth:`write` return while part of what it wrote still
+            waits in a buffer of ours (up to 64 KiB); False returns only once all of it
+            is in the pipe to the process.
         """
         self.proc: asyncio.subprocess.Process | None = None
         if name is None:
@@ -183,6 +187,7 @@ class AsyncProcess:
         self._stderr = asyncio.subprocess.DEVNULL if stderr is False else stderr
         self._env = get_subprocess_env(env)
         self._pass_fds = pass_fds
+        self._buffer_stdin = buffer_stdin
         self._stderr_lock = asyncio.Lock()
         self._stdout_lock = asyncio.Lock()
         self._stdin_lock = asyncio.Lock()
@@ -254,6 +259,10 @@ class AsyncProcess:
             bufsize=0,
             pass_fds=self._pass_fds,
         )
+        if not self._buffer_stdin and self.proc.stdin is not None:
+            # a zero high-water mark pauses the transport whenever anything is buffered,
+            # so the drain in write() waits until all of it reached the pipe
+            self.proc.stdin.transport.set_write_buffer_limits(high=0)
         self.logger.log(
             VERBOSE_LOG_LEVEL, "Process %s started with PID %s", self.name, self.proc.pid
         )

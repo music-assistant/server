@@ -237,6 +237,23 @@ async def test_stdin_quiesced_keeps_writes_out_of_the_block(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("buffer_stdin", [True, False])
+async def test_buffer_stdin_decides_whether_a_write_can_return_before_the_pipe_took_it(
+    buffer_stdin: bool,
+) -> None:
+    """Without a stdin buffer of ours, the drain of a write waits until all of it is in the pipe."""
+    proc = AsyncProcess(["cat"], stdin=True, stdout=True, buffer_stdin=buffer_stdin)
+    await proc.start()
+    try:
+        assert proc.proc is not None
+        assert proc.proc.stdin is not None
+        _, high = proc.proc.stdin.transport.get_write_buffer_limits()
+        assert (high == 0) is not buffer_stdin
+    finally:
+        await proc.close()
+
+
+@pytest.mark.asyncio
 async def test_stdin_quiesced_restores_normal_writing(
     piped_process: tuple[AsyncProcess, int],
 ) -> None:
