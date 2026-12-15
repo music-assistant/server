@@ -597,7 +597,7 @@ class VolumeMixin(_PlayerControllerBase):
         # its group goes on without it, and no unmute reaches it to clear the lock, so
         # the lock would hold it silent in whatever group it joins once it is back
         if changed_values.get(ATTR_AVAILABLE, (None, None))[1] is False:
-            player.extra_data.pop(ATTR_MUTE_LOCK, None)
+            player.extra_data.pop(ATTR_MUTE_LOCK)
 
     def _stays_silent_on_volume_change(self, player: Player) -> bool:
         """Check if a volume command for the given player lands at 0 to keep it silent."""
