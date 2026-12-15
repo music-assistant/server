@@ -345,7 +345,7 @@ class QobuzProvider(MusicProvider):
             fetch_item=self.get_track,
         )
 
-    @use_cache(3600 * 24 * 7, allow_expired_cache=True)  # Cache for 7 days
+    @use_cache(3600 * 24 * 7, cache_checksum="ean13", allow_expired_cache=True)  # Cache for 7 days
     async def get_album_by_external_id(
         self, external_id: str, external_id_type: ExternalID
     ) -> Album | None:
@@ -354,7 +354,8 @@ class QobuzProvider(MusicProvider):
             return None
         barcode = normalize_external_id(ExternalID.BARCODE, external_id)
         return await self._get_item_by_external_id(
-            query=barcode_to_upc(barcode),
+            # Qobuz search only finds an album by the 13-digit EAN form of its barcode
+            query=barcode_to_upc(barcode).zfill(13),
             canonical=barcode,
             external_id_type=ExternalID.BARCODE,
             search_type="albums",

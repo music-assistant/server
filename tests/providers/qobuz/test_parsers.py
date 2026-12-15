@@ -678,21 +678,29 @@ class TestExternalIDLookup:
 
         search.assert_awaited_once()
 
-    async def test_album_by_barcode(self, mock_provider: QobuzProvider) -> None:
-        """A matching album search result is hydrated into a full album."""
-        barcode = "0886445085471"
-        search = AsyncMock(return_value={"albums": {"items": [{"id": 789012, "upc": barcode}]}})
-        album = await mock_provider._parse_album({**deepcopy(ALBUM_OBJ), "upc": barcode})
+    @pytest.mark.parametrize(
+        ("external_id", "ean13"),
+        [
+            ("00-88644-50854-71", "0886445085471"),
+            ("886445085471", "0886445085471"),
+            ("5056564293643", "5056564293643"),
+        ],
+        ids=["formatted-gtin14", "upc-a", "ean-13"],
+    )
+    async def test_album_by_barcode(
+        self, mock_provider: QobuzProvider, external_id: str, ean13: str
+    ) -> None:
+        """An album is searched by its 13-digit EAN and the match is hydrated into a full album."""
+        search = AsyncMock(return_value={"albums": {"items": [{"id": 789012, "upc": ean13}]}})
+        album = await mock_provider._parse_album({**deepcopy(ALBUM_OBJ), "upc": ean13})
         mock_provider._get_data = search  # type: ignore[method-assign]
         mock_provider.get_album = AsyncMock(return_value=album)  # type: ignore[method-assign]
 
         lookup: Any = QobuzProvider.get_album_by_external_id.__wrapped__  # type: ignore[attr-defined]
-        result = await lookup(mock_provider, "00-88644-50854-71", ExternalID.BARCODE)
+        result = await lookup(mock_provider, external_id, ExternalID.BARCODE)
 
         assert result is album
-        search.assert_awaited_once_with(
-            "catalog/search", query="886445085471", type="albums", limit=25
-        )
+        search.assert_awaited_once_with("catalog/search", query=ean13, type="albums", limit=25)
         mock_provider.get_album.assert_awaited_once_with("789012")
 
     async def test_album_by_barcode_skips_stale_candidate(
