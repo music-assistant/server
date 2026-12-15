@@ -1457,8 +1457,8 @@ class SendspinPlayer(SendspinBasePlayer):
     # set once the format a client asks for could not be read from its player role
     _requested_format_unreadable: ClassVar[bool] = False
     static_delay_default_ms: int = DEFAULT_SENDSPIN_STATIC_DELAY
-    # output delay the device reported before its config was loaded, stored once it is
-    _reported_static_delay: int | None = None
+    # set while the config is loaded again for a static delay entry the player had none of
+    _loading_static_delay_entry: bool = False
     # Volume/mute features fixed by a hello command list instead of following client/state
     control_features_pinned: bool = False
     # stops taking the volume reports of the client before the protocol follows it itself
@@ -1633,7 +1633,11 @@ class SendspinPlayer(SendspinBasePlayer):
             or CONF_SENDSPIN_STATIC_DELAY in self.config.values
         ):
             return False
-        await self.mass.players.on_protocol_config_change(self.protocol_id, set())
+        self._loading_static_delay_entry = True
+        try:
+            await self.mass.players.on_protocol_config_change(self.protocol_id, set())
+        finally:
+            self._loading_static_delay_entry = False
         return True
 
     def event_cb(self, client: SendspinClient, event: ClientEvent) -> None:
@@ -1646,22 +1650,15 @@ class SendspinPlayer(SendspinBasePlayer):
                 self._schedule_static_delay_entry()
             case OutputDelayChangedEvent(output_delay_ms=delay_ms):
                 self.logger.debug("Output delay changed to %d ms", delay_ms)
-                current = self.config.get_value(
-                    CONF_SENDSPIN_STATIC_DELAY, self.static_delay_default_ms
-                )
                 if CONF_SENDSPIN_STATIC_DELAY not in self.config.values:
-                    # registration loads the config and then pushes the configured delay to
-                    # the device; a value stored before that load could miss the loaded copy,
-                    # so keep it until then and the device's own delay is pushed back
-                    self._reported_static_delay = delay_ms
+                    # the entry is loaded with the delay the device reports
                     self._schedule_static_delay_entry()
-                else:
-                    # an older report kept from before the config was loaded is outdated now
-                    self._reported_static_delay = None
-                    if current != delay_ms:
-                        self.mass.config.set_protocol_value(
-                            self.protocol_id, CONF_SENDSPIN_STATIC_DELAY, delay_ms
-                        )
+                elif delay_ms != self.config.get_value(
+                    CONF_SENDSPIN_STATIC_DELAY, self.static_delay_default_ms
+                ):
+                    self.mass.config.set_protocol_value(
+                        self.protocol_id, CONF_SENDSPIN_STATIC_DELAY, delay_ms
+                    )
             case _:
                 super().event_cb(client, event)
 
@@ -1860,17 +1857,21 @@ class SendspinPlayer(SendspinBasePlayer):
     async def on_config_updated(self) -> None:
         """Handle logic when the PlayerConfig is first loaded or updated."""
         await super().on_config_updated()
-        if (reported_delay := self._reported_static_delay) is not None:
-            self._reported_static_delay = None
+        await self._apply_preferred_format()
+        if (self.unsub_event_cb is None or self._loading_static_delay_entry) and (
+            reported_delay := self._own_static_delay()
+        ) is not None:
+            # A native client keeps its own delay, also one another server set, and brings it
+            # along. Music Assistant only sends a delay the user changes.
             if reported_delay != self.config.get_value(
                 CONF_SENDSPIN_STATIC_DELAY, self.static_delay_default_ms
             ):
-                # also updates the in-place config entry that _apply_static_delay reads
+                # also updates the in-place config entry the player reads
                 self.mass.config.set_protocol_value(
                     self.protocol_id, CONF_SENDSPIN_STATIC_DELAY, reported_delay
                 )
-        await self._apply_preferred_format()
-        await self._apply_static_delay()
+        else:
+            await self._apply_static_delay()
         if (
             # only for a config change: at attach the Cast app got its config at launch
             self.unsub_event_cb is not None
@@ -2946,6 +2947,19 @@ class SendspinPlayer(SendspinBasePlayer):
             self.load_static_delay_entry(),
             task_id=f"sendspin_static_delay_entry_{self.protocol_id}",
         )
+
+    def _own_static_delay(self) -> int | None:
+        """
+        Return the static delay a native client keeps itself, in milliseconds.
+
+        None for a bridge, whose delay Music Assistant keeps, and for a client that accepts none.
+        """
+        if self.underlying_protocol_id is not None:
+            return None
+        player_role = self._player_role
+        if player_role is None or not self.supports_static_delay:
+            return None
+        return player_role.get_output_delay_ms()
 
     async def _apply_static_delay(self) -> None:
         """Read config and send the output delay command if supported."""

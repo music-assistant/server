@@ -458,7 +458,8 @@ def _accept_a_delay_late(mass: MusicAssistant, role: Mock) -> tuple[SendspinPlay
     sendspin = _get_sendspin_provider(mass)
     player = cast("SendspinPlayer", mass.players._protocols[PROTOCOL_ID])
     player._player = Mock()
-    player.unsub_event_cb = None
+    # a registered player follows its client
+    player.unsub_event_cb = Mock()
     role.state_supported_commands = [PlayerCommand.SET_STATIC_DELAY]
     reloaded = cast(
         "PlayerConfig",
@@ -491,13 +492,13 @@ async def test_a_player_that_accepts_a_delay_late_reads_what_its_device_reported
     """
     A client that is paired, or reports its commands, late has no entry for the delay.
 
-    Its config was loaded while its player role did not accept one, so the delay its
-    device reported is kept aside and a read only sees the default. A calibration would
-    then skip taking that delay off and correct against the wrong value.
+    Its config was loaded while its player role did not accept one, so until the entry is
+    loaded with the delay its device reports, a read only sees the default. A calibration
+    would then skip taking that delay off and correct against the wrong value.
     """
     sendspin, role = _register_player(mass, supported=False, stored=stored)
     player, reload = _accept_a_delay_late(mass, role)
-    player._reported_static_delay = 180
+    role.get_output_delay_ms.return_value = 180
 
     with (
         patch.object(mass.players, "on_protocol_config_change", reload),
@@ -506,7 +507,7 @@ async def test_a_player_that_accepts_a_delay_late_reads_what_its_device_reported
         assert await player.load_static_delay_entry() is True
 
     assert sendspin.get_player_static_delay(PROTOCOL_ID) == 180
-    assert _pushed_delays(role) == [180]
+    assert _pushed_delays(role) == []
 
 
 async def test_a_delay_reaches_a_player_that_accepted_one_only_after_it_registered(
