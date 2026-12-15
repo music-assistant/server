@@ -22,6 +22,7 @@ def _controller() -> Any:
     ctrl._queue_data = {}
     ctrl.mass.players.resolve_player_id = lambda player_id: player_id
     ctrl.mass.players.get_player.return_value.offline_by_power_control = True
+    ctrl.mass.players.get_player.return_value.type = PlayerType.PLAYER
     ctrl.mass.players.get_playback_owner = lambda player: player  # plays on its own
     ctrl.mass.players._power_on_switched_off_player = AsyncMock()
     ctrl._check_player_permission = MagicMock()
@@ -83,7 +84,9 @@ async def test_pausing_a_switched_off_player_does_nothing() -> None:
 async def test_a_reachable_player_is_not_powered_on() -> None:
     """A player that is not switched off plays as before."""
     ctrl = _controller()
-    ctrl.mass.players.get_player.return_value = Mock(offline_by_power_control=False)
+    ctrl.mass.players.get_player.return_value = Mock(
+        offline_by_power_control=False, type=PlayerType.PLAYER
+    )
 
     await ctrl.play_media("q1", "library://track/1")
 

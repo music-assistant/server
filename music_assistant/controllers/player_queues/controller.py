@@ -906,6 +906,8 @@ class PlayerQueuesController(
         :raises InvalidDataError: When the sort key is unknown, an album or playlist does
             not offer the sort field, or a start position does not fit a single audiobook,
             podcast or episode, or comes with a chapter of an audiobook.
+        :raises PlayerCommandFailed: When the player the media would play on plays no audio,
+            such as a light or a screen.
         """
         self._check_player_permission(queue_id)
         if not self.get(queue_id):
@@ -927,6 +929,17 @@ class PlayerQueuesController(
             await self.mass.players.select_source(queue_id, source_uri)
             return
         queue_id, option = await self._get_play_media_target(queue_id, media, option, radio_mode)
+        # a player that plays no audio is refused before its queue is loaded or it is taken
+        # out of its group
+        if (
+            target_player := self.mass.players.get_player(queue_id)
+        ) is not None and target_player.type not in PLAYBACK_TARGET_TYPES:
+            raise PlayerCommandFailed(
+                f"Player {target_player.name} is not capable of playback",
+                translation_key="player_cannot_play_audio",
+                translation_owner=self.translation_owner,
+                translation_args=[target_player.name],
+            )
         # a queue that does not play shows the play from the start of the power on
         with ExitStack() as showing:
             if (

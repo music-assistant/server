@@ -24,6 +24,7 @@ from music_assistant_models.enums import (
     ExternalID,
     ImageType,
     MediaType,
+    PlayerType,
     ProviderFeature,
     ProviderSharing,
     ProviderType,
@@ -326,7 +327,7 @@ def _controller(music: MusicController, userid: str | None = None) -> Any:
     ctrl.mass.webserver.auth.get_user = AsyncMock(side_effect=USERS.get)
     ctrl.mass.streams.audio.get_stream_details = AsyncMock(return_value=MagicMock(duration=None))
     ctrl.mass.players.get_player = Mock(
-        return_value=Mock(extra_data={}, offline_by_power_control=False)
+        return_value=Mock(extra_data={}, offline_by_power_control=False, type=PlayerType.PLAYER)
     )
     lock_cm = MagicMock()
     lock_cm.__aenter__ = AsyncMock(return_value=None)

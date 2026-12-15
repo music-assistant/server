@@ -10,7 +10,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from music_assistant_models.enums import QueueOption
+from music_assistant_models.enums import PlayerType, QueueOption
 from music_assistant_models.errors import InvalidCommand
 from music_assistant_models.media_items import AudioSource, Track
 from music_assistant_models.media_items.provider_mapping import ProviderMapping
@@ -57,6 +57,7 @@ def _controller(*items: QueueItem) -> Any:
     ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player.return_value.offline_by_power_control = False
+    ctrl.mass.players.get_player.return_value.type = PlayerType.PLAYER
     ctrl.logger = MagicMock()
     ctrl.mass.players.select_source = AsyncMock()
     queue = PlayerQueue(
