@@ -81,10 +81,10 @@ SESSION_ONLY_DEFAULTS: dict[str, dict[str, bool]] = {
         "expose_to_ha_by_default": False,
         "private": True,
     },
-    # a display, visualizer or light (SendspinVisualizerPlayer) and a source
+    # a display, visualizer or light (SendspinVisualizerPlayer)
     **{
         player_type.value: {
-            "hidden_by_default": True,
+            "hidden_by_default": False,
             "expose_to_ha_by_default": False,
             "private": False,
         }
@@ -92,8 +92,13 @@ SESSION_ONLY_DEFAULTS: dict[str, dict[str, bool]] = {
             PlayerType.DISPLAY,
             PlayerType.VISUALIZER,
             PlayerType.LIGHT,
-            PlayerType.SOURCE,
         )
+    },
+    # a source (SendspinSourcePlayer)
+    PlayerType.SOURCE.value: {
+        "hidden_by_default": True,
+        "expose_to_ha_by_default": False,
+        "private": False,
     },
 }
 

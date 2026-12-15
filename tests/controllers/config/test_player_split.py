@@ -783,7 +783,7 @@ def _without_values(record: dict[str, Any]) -> dict[str, Any]:
             {
                 "session_only": True,
                 "protocol_defaults": {
-                    "hidden_by_default": True,
+                    "hidden_by_default": False,
                     "expose_to_ha_by_default": False,
                     "private": False,
                 },
@@ -805,7 +805,7 @@ def _without_values(record: dict[str, Any]) -> dict[str, Any]:
             {
                 "session_only": True,
                 "protocol_defaults": {
-                    "hidden_by_default": True,
+                    "hidden_by_default": False,
                     "expose_to_ha_by_default": False,
                     "private": False,
                 },
@@ -816,7 +816,7 @@ def _without_values(record: dict[str, Any]) -> dict[str, Any]:
             {
                 "session_only": True,
                 "protocol_defaults": {
-                    "hidden_by_default": True,
+                    "hidden_by_default": False,
                     "expose_to_ha_by_default": False,
                     "private": False,
                 },

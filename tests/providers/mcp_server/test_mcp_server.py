@@ -10,7 +10,7 @@ import pytest
 from aiohttp import StreamReader, web
 from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.auth import AuthProviderType, UserRole
-from music_assistant_models.enums import PlaybackState, QueueOption, RepeatMode
+from music_assistant_models.enums import PlaybackState, PlayerType, QueueOption, RepeatMode
 from music_assistant_models.media_items import Playlist, SearchResults, Track
 
 from music_assistant.constants import HASSIO_SUPERVISOR_IP, INGRESS_SERVER_PORT
@@ -184,6 +184,50 @@ async def test_play(
         search.assert_not_awaited()
     else:
         by_uri.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "player_type",
+    [PlayerType.LIGHT, PlayerType.DISPLAY, PlayerType.VISUALIZER, PlayerType.CONTROLLER],
+)
+async def test_a_player_without_audio_only_joins_a_group(
+    mass: MusicAssistant, admin_token: str, player_type: PlayerType
+) -> None:
+    """A light or screen is not listed or played on, but joins and leaves a group."""
+    players = [_fake_player("k_id", "Kitchen"), _fake_player("l_id", "Strip", type=player_type)]
+    with (
+        patch.object(mass.players, "all_players", return_value=players),
+        patch.object(mass.players, "check_grouping_access"),
+        patch.object(mass.players, "cmd_set_members", AsyncMock()) as cmd_set_members,
+        patch.object(mass.players, "cmd_ungroup", AsyncMock()) as cmd_ungroup,
+        patch.object(mass.player_queues, "play_media", AsyncMock()) as play_media,
+    ):
+        response = await _post(mass, _call("get_players", {}), admin_token)
+        listed = json_loads(_body(response)["result"]["content"][0]["text"])["players"]
+        assert [player["name"] for player in listed] == ["Kitchen"]
+
+        response = await _post(
+            mass, _call("play", {"player": "Strip", "media": "library://track/2"}), admin_token
+        )
+        result = _body(response)["result"]
+        assert result["isError"]
+        assert "Available players: Kitchen" in result["content"][0]["text"]
+        play_media.assert_not_awaited()
+
+        response = await _post(
+            mass, _call("group_players", {"player": "Strip", "members": ["Kitchen"]}), admin_token
+        )
+        assert _body(response)["result"]["isError"]
+
+        response = await _post(
+            mass, _call("group_players", {"player": "Kitchen", "members": ["Strip"]}), admin_token
+        )
+        assert not _body(response)["result"]["isError"]
+        cmd_set_members.assert_awaited_once_with("k_id", player_ids_to_add=["l_id"])
+
+        response = await _post(mass, _call("ungroup_player", {"player": "Strip"}), admin_token)
+        assert not _body(response)["result"]["isError"]
+        cmd_ungroup.assert_awaited_once_with("l_id")
 
 
 async def test_add_to_playlist(mass: MusicAssistant, admin_token: str) -> None:
@@ -696,7 +740,7 @@ def _track(item_id: str, name: str) -> Track:
     return Track(item_id=item_id, provider="library", name=name, provider_mappings=set())
 
 
-def _fake_player(player_id: str, name: str) -> MagicMock:
+def _fake_player(player_id: str, name: str, **values: Any) -> MagicMock:
     """Return a stand-in for a player with the state the tools read."""
     player = mock_player(
         player_id,
@@ -705,6 +749,7 @@ def _fake_player(player_id: str, name: str) -> MagicMock:
         powered=True,
         volume_level=30,
         volume_muted=False,
+        **values,
     )
     # no client protocol, so no caller counts as connected on it
     player.attached_protocols = {}
