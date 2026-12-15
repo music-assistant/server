@@ -3725,5 +3725,7 @@
   "core.streams.config_entries.volume_normalization_tracks.option_descriptions.fallback_fixed_gain": "Použiť nameranú hlasitosť položky a nižšie uvedené fixné zosilnenie aj pre položku, ktorá ešte nebola nameraná.",
   "core.streams.config_entries.volume_normalization_tracks.option_descriptions.fixed_gain": "Použiť fixné zosilnenie uvedené nižšie na všetko, bez ohľadu na hlasitosť.",
   "core.player_queues.config_entries.default_click_action_podcast_episode.options.browse": "Otvoriť",
-  "core.player_queues.config_entries.default_click_action_podcast_episode.options.play": "Prehrať"
+  "core.player_queues.config_entries.default_click_action_podcast_episode.options.play": "Prehrať",
+  "core.player_queues.config_entries.default_enqueue_option_track.options.auto": "Automaticky",
+  "common.errors.home_assistant_link_refused": "Tento účet Home Assistant nie je možné prepojiť s účtom Music Assistant, pretože má rovnaké používateľské meno. Obráťte sa, prosím, na správcu."
 }
