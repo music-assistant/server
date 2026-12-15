@@ -5,19 +5,24 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 import aiofiles
-from music_assistant_models.enums import EventType
+from music_assistant_models.enums import EventType, PlaybackState
 from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.helpers.json import async_json_loads
 
 from .constants import (
+    ATTR_AIRED_AT,
     ATTR_GAP_NEXT_ID,
     ATTR_QUEUE_DJ,
+    ATTR_SECTION_IDS,
     ATTR_SESSION_ID,
+    ATTR_SLOT_WHEN,
+    DJ_PLAN_AHEAD_TRACKS,
     EVENT_QUEUE_DJ_UPDATED,
     FALLBACK_TRACK_SECONDS,
     RENDER_COOLDOWN_SECONDS,
@@ -36,9 +41,6 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
 
 QUEUE_PAGE_SIZE = 500
-
-# per section history cap, generous for the widest guard window (60 minutes)
-HISTORY_EVENTS_PER_SECTION = 50
 
 # result of one splice attempt. only "gap_gone" leaves its gap unserved: a gap that already
 # holds a clip is served, and one that slipped behind the player can never be served again
@@ -334,6 +336,7 @@ class AIRadioQueueDJMixin:
                     await self._write_queue_dj()
                 self.logger.debug("Dropped queue DJ for removed player %s", queue_id)
             else:
+                self._stamp_airing_dj_clip(queue_id)
                 self._schedule_replan(queue_id)
                 await self._maybe_detach_show_dj(queue_id)
                 # an unready state is still clearing the previous host's clips
@@ -373,9 +376,7 @@ class AIRadioQueueDJMixin:
                     live_state.replan_pending = False
                 return
 
-    async def _replan_queue(  # noqa: PLR0915
-        self, queue_id: str, start_index: int | None = None
-    ) -> None:
+    async def _replan_queue(self, queue_id: str, start_index: int | None = None) -> None:
         """Run one planning, injection and repair pass over a queue, or plan its opening."""
         state = self._dj_queues.get(queue_id)
         if state is None:
@@ -402,35 +403,6 @@ class AIRadioQueueDJMixin:
                 # load); state is kept, QUEUE_ADDED resumes it, PLAYER_REMOVED is what drops it
                 self.logger.debug("Queue %s is not registered (yet), skipping replan", queue_id)
                 return
-            # the opening runs before playback starts, so nothing from start_index on is handed
-            # to the player yet
-            guard_index = self._dj_guard_index(queue) if start_index is None else start_index - 1
-            items = self._dj_queue_items(queue_id)
-            if self._repair_dj_clips(queue_id, state, items, guard_index):
-                items = self._dj_queue_items(queue_id)
-            # tracks that left the queue keep no decision, so the set cannot grow unbounded
-            decided_before = state.decided_gap_ids
-            state.decided_gap_ids = decided_before & {item.queue_item_id for item in items}
-            if decided_before and not state.decided_gap_ids:
-                # nothing this history was recorded against is left, so its queue is gone
-                self._drop_unaired_dj_history(state, items, guard_index)
-
-            window = self._dj_window(items, guard_index)
-            # a between-songs gap needs two window tracks, but a show's outro is still due
-            # once only its last song is left in the window
-            if not window or (len(window) < 2 and not state.station_id):
-                self.logger.debug(
-                    "Queue %s has no plannable gap ahead of the player, skipping replan", queue_id
-                )
-                return
-            # measured from the same point the planner counts from, or OPTIONAL guard
-            # positions drift between passes. recomputed every pass so state self-corrects
-            offsets = self._dj_window_offsets(items, window[0].queue_item_id)
-            # a lower song count means the queue rewound under the history, e.g. a clear or a
-            # jump back to the top; minutes dip on their own when a probed duration lands
-            if offsets[0] < state.songs_before_window:
-                self._rebase_dj_history(state, *offsets)
-            state.songs_before_window, state.minutes_before_window = offsets
             host = self._hosts.get(state.host_id)
             if host is None:
                 self.logger.warning(
@@ -440,10 +412,6 @@ class AIRadioQueueDJMixin:
                     self._dj_queues.pop(queue_id, None)
                     await self._write_queue_dj()
                 return
-
-            window_tracks = [
-                self._queue_item_to_track(index, item) for index, item in enumerate(window)
-            ]
             program = self._build_program({"id": "", "name": f"AI DJ {host['name']}"}, host)
             runtime_tokens = await self._prepare_runtime_tokens(program)
             if self._dj_queues.get(queue_id) is not state or state.render_health.cooling_down(
@@ -454,101 +422,147 @@ class AIRadioQueueDJMixin:
                 # engines failed once too often meanwhile and _pause_queue_dj took the
                 # pending clips out, so this pass must not put new ones in
                 return
-            # every gap the planner is about to evaluate, so gaps where chance or a guard
-            # picks nothing count as decided too instead of being rolled again next pass
-            evaluated_gap_ids = {
-                str(track["item_id"])
-                for track in window_tracks[1:]
-                if track["item_id"] not in state.decided_gap_ids
-            }
-            allowed_slot_when = ["between_songs"]
-            if start_index is not None:
-                allowed_slot_when.append("start_of_playlist")
-            outro_target: dict[str, Any] | None = None
-            if state.station_id:
-                # the whole show is enqueued up front, so the outro belongs after the
-                # queue's last song; it is only offered once that item is in the window
-                outro_target = self._show_outro_target(items, window, window_tracks)
-                if outro_target is not None:
-                    allowed_slot_when.append("end_of_playlist")
-            planned, history = self._plan_sections(
-                session_id=state.dj_session_id,
-                tracks=window_tracks,
-                program=program,
-                track_index_offset=state.songs_before_window,
-                minute_offset=state.minutes_before_window,
-                history_state=state.history,
-                allowed_slot_when=allowed_slot_when,
-                runtime_tokens=runtime_tokens,
-                decided_next_item_ids=state.decided_gap_ids,
-            )
-            # spliced into a working copy and applied as one update; a call per clip would
-            # flood every client with queue events
-            working = self._dj_queue_items(queue_id)
-            # re-read: the planning awaits above can take seconds, letting the player buffer
-            # further ahead. the opening lifts the one slot margin, so its intro can go in at
-            # start_index itself
-            guard_index = self._dj_guard_index(queue) if start_index is None else start_index - 2
-            # insert order is not load bearing: every clip resolves its own target position
-            # in the working copy. descending walks back from the queue tail
-            injected = 0
-            skipped: dict[str, int] = {}
-            rejected: list[PlannedSection] = []
-            for section in sorted(planned, key=lambda item: item.insert_at_index, reverse=True):
-                # an end_of_playlist section targets a slot past the last window track;
-                # _plan_sections numbers it len(window_tracks), one past the last valid index
-                after_target = section.insert_at_index == len(window_tracks)
-                if after_target:
-                    # the outro belongs after the show's true final track, which is not
-                    # necessarily the queue tail (a user may have appended tracks behind it)
-                    target = outro_target if outro_target is not None else window_tracks[-1]
-                else:
-                    target = window_tracks[section.insert_at_index]
-                outcome = self._splice_dj_clip(
-                    queue_id=queue_id,
-                    items=working,
-                    guard_index=guard_index,
-                    state=state,
-                    program=program,
-                    target=target,
-                    section=section,
-                    after_target=after_target,
-                )
-                if outcome == "injected":
-                    injected += 1
-                else:
-                    rejected.append(section)
-                    skipped[outcome] = skipped.get(outcome, 0) + 1
-                    if outcome == "gap_gone":
-                        # the target moved or left the queue, so nothing was decided about
-                        # its gap and a later pass has to look at it again
-                        evaluated_gap_ids.discard(str(target["item_id"]))
-            if injected:
-                self.mass.player_queues.update_items(queue_id, working)
-            # a rejected clip never airs, so its guard event must be removed: left in, it
-            # would block its own successor for a full guard window and double-count later
-            for section in rejected:
-                for section_id, event in section.history_events:
-                    if (events := history.get(section_id)) and event in events:
-                        events.remove(event)
-            # only the newest events matter to the guards (the last one for min_gap_songs,
-            # a 60 minute window for max_per_60min), so the tail is dropped
-            state.history = {
-                section_id: events[-HISTORY_EVENTS_PER_SECTION:]
-                for section_id, events in history.items()
-            }
-            state.decided_gap_ids |= evaluated_gap_ids
+            # from here on the pass is await-free, so it reads, plans and writes one snapshot
+            self._plan_queue_snapshot(queue_id, queue, state, program, runtime_tokens, start_index)
+
+    def _plan_queue_snapshot(  # noqa: PLR0915
+        self,
+        queue_id: str,
+        queue: PlayerQueue,
+        state: DJQueueState,
+        program: dict[str, Any],
+        runtime_tokens: dict[str, str],
+        start_index: int | None,
+    ) -> None:
+        """Plan every gap of the queue and bring its pending clips in line with that plan."""
+        now = time.time()
+        # the opening runs before playback starts, so nothing from start_index on is handed
+        # to the player yet
+        guard_index = self._dj_guard_index(queue) if start_index is None else start_index - 1
+        items = self._dj_queue_items(queue_id)
+        if self._repair_dj_clips(queue_id, items, guard_index):
+            items = self._dj_queue_items(queue_id)
+        window = self._dj_window(items, guard_index)[:DJ_PLAN_AHEAD_TRACKS]
+        # a between-songs gap needs two window tracks, but a show's outro is still due
+        # once only its last song is left in the window
+        if not window or (len(window) < 2 and not state.station_id):
             self.logger.debug(
-                "Replanned queue %s: window %s tracks, %s open gaps, planned %s, injected %s, "
-                "skipped %s, decided %s",
-                queue_id,
-                len(window_tracks),
-                len(evaluated_gap_ids),
-                len(planned),
-                injected,
-                skipped,
-                len(state.decided_gap_ids),
+                "Queue %s has no plannable gap ahead of the player, skipping replan", queue_id
             )
+            return
+        window_start = next(
+            index for index in range(guard_index + 1, len(items)) if items[index] is window[0]
+        )
+        # nothing plays yet before the opening, so its breaks are timed from now
+        play_head = queue.current_index if start_index is None else start_index
+        timing_head = queue.current_index if start_index is None else None
+        elapsed = queue.corrected_elapsed_time
+        seed, songs_before_window = self._dj_guard_seed(
+            items, window_start, play_head, timing_head, elapsed, now
+        )
+        window_seconds = self._dj_seconds_until(items, window_start, timing_head, elapsed)
+        window_tracks = [
+            self._queue_item_to_track(index, item) for index, item in enumerate(window)
+        ]
+        allowed_slot_when = ["between_songs"]
+        if start_index is not None:
+            allowed_slot_when.append("start_of_playlist")
+        outro_target: dict[str, Any] | None = None
+        if state.station_id:
+            # the whole show is enqueued up front, so the outro belongs after the
+            # queue's last song; it is only offered once that item is in the window
+            outro_target = self._show_outro_target(items, window, window_tracks)
+            if outro_target is not None:
+                allowed_slot_when.append("end_of_playlist")
+        planned, _history = self._plan_sections(
+            session_id=state.dj_session_id,
+            tracks=window_tracks,
+            program=program,
+            track_index_offset=songs_before_window,
+            minute_offset=(now + window_seconds) / 60.0,
+            history_state=seed,
+            allowed_slot_when=allowed_slot_when,
+            runtime_tokens=runtime_tokens,
+        )
+        # the first planned between-songs section of a gap is the clip it wants
+        wanted: dict[str, PlannedSection] = {}
+        to_insert: list[PlannedSection] = []
+        for section in planned:
+            if section.when != "between_songs":
+                to_insert.append(section)
+                continue
+            wanted.setdefault(str(window_tracks[section.insert_at_index]["item_id"]), section)
+        wanted_count = len(wanted) + len(to_insert)
+        # the opening lifts the one slot margin, so its intro can go in at start_index itself
+        splice_guard_index = guard_index if start_index is None else start_index - 2
+        replannable_gap_ids = {item.queue_item_id for item in window[1:]}
+        # spliced into a working copy and applied as one update; a call per clip would
+        # flood every client with queue events
+        working: list[QueueItem] = []
+        served_gap_ids: set[str] = set()
+        removed = 0
+        for index, item in enumerate(items):
+            attributes = item.extra_attributes
+            gap_id = attributes.get(ATTR_GAP_NEXT_ID)
+            if (
+                attributes.get(ATTR_QUEUE_DJ)
+                # a clip without a slot kind was planned by an older version and is replaced
+                and attributes.get(ATTR_SLOT_WHEN, "between_songs") == "between_songs"
+                and index > splice_guard_index + 1
+                and gap_id in replannable_gap_ids
+            ):
+                section_ids = set(str(attributes.get(ATTR_SECTION_IDS) or "").split(","))
+                if (wanted_section := wanted.get(gap_id)) is None or section_ids != set(
+                    wanted_section.section_ids
+                ):
+                    removed += 1
+                    continue
+                served_gap_ids.add(gap_id)
+            working.append(item)
+        to_insert.extend(
+            section for gap_id, section in wanted.items() if gap_id not in served_gap_ids
+        )
+        # insert order is not load bearing: every clip resolves its own target position
+        # in the working copy. descending walks back from the queue tail
+        injected = 0
+        skipped: dict[str, int] = {}
+        for section in sorted(to_insert, key=lambda item: item.insert_at_index, reverse=True):
+            # an end_of_playlist section targets a slot past the last window track;
+            # _plan_sections numbers it len(window_tracks), one past the last valid index
+            after_target = section.insert_at_index == len(window_tracks)
+            if after_target:
+                # the outro belongs after the show's true final track, which is not
+                # necessarily the queue tail (a user may have appended tracks behind it)
+                target = outro_target if outro_target is not None else window_tracks[-1]
+            else:
+                target = window_tracks[section.insert_at_index]
+            outcome = self._splice_dj_clip(
+                queue_id=queue_id,
+                items=working,
+                guard_index=splice_guard_index,
+                state=state,
+                program=program,
+                target=target,
+                section=section,
+                after_target=after_target,
+            )
+            if outcome == "injected":
+                injected += 1
+            else:
+                skipped[outcome] = skipped.get(outcome, 0) + 1
+        if injected or removed:
+            self.mass.player_queues.update_items(queue_id, working)
+        self.logger.debug(
+            "Replanned queue %s: window %s tracks, wanted %s, kept %s, injected %s, "
+            "removed %s, skipped %s",
+            queue_id,
+            len(window_tracks),
+            wanted_count,
+            len(served_gap_ids),
+            injected,
+            removed,
+            skipped,
+        )
 
     def _splice_dj_clip(
         self,
@@ -648,7 +662,7 @@ class AIRadioQueueDJMixin:
         :param queue_id: The queue whose DJ pauses.
         :param failed_item_id: The queue item id of the clip whose render failed last.
         """
-        if (state := self._dj_queues.get(queue_id)) is None:
+        if queue_id not in self._dj_queues:
             return
         if (queue := self.mass.player_queues.get(queue_id)) is not None:
             guard_index = self._dj_guard_index(queue)
@@ -670,18 +684,9 @@ class AIRadioQueueDJMixin:
             kept = [item for item in items if item.queue_item_id not in removed_ids]
             if removed:
                 self.mass.player_queues.update_items(queue_id, kept)
-                # the gaps of the breaks taken out are open again
-                for item in removed:
-                    if (gap_next_id := item.extra_attributes.get(ATTR_GAP_NEXT_ID)) is not None:
-                        state.decided_gap_ids.discard(str(gap_next_id))
                 self.logger.debug(
                     "Removed %s pending DJ clip(s) from paused queue %s", len(removed), queue_id
                 )
-            # neither the failed break nor the ones taken out ever aired, so their guard history
-            # must not hold the planner back once it resumes. the window start it measures from
-            # is the last full pass's, so a break that aired since may be forgotten with them,
-            # which costs at most one early break after the pause
-            self._drop_unaired_dj_history(state, kept, guard_index)
         # a queue that only plays music raises no items event, so the end of the cool-down has
         # to request the replan itself
         self.mass.call_later(
@@ -699,9 +704,7 @@ class AIRadioQueueDJMixin:
         boundary_index = self.mass.player_queues.committed_index(queue.queue_id)
         return boundary_index if boundary_index is not None else -1
 
-    def _repair_dj_clips(
-        self, queue_id: str, state: DJQueueState, items: list[QueueItem], guard_index: int
-    ) -> bool:
+    def _repair_dj_clips(self, queue_id: str, items: list[QueueItem], guard_index: int) -> bool:
         """Delete DJ clips that no longer sit in front of the track they announce."""
         stale_ids: set[str] = set()
         for index in range(guard_index + 2, len(items)):
@@ -716,8 +719,6 @@ class AIRadioQueueDJMixin:
             if successor is not None and successor.queue_item_id == gap_next_id:
                 continue
             stale_ids.add(item.queue_item_id)
-            # the gap this clip was serving is open again, so let a later pass decide it anew
-            state.decided_gap_ids.discard(str(gap_next_id))
         if not stale_ids:
             return False
         # one update for all of them, so the clients see a single queue change
@@ -762,59 +763,78 @@ class AIRadioQueueDJMixin:
 
     def _dj_window(self, items: list[QueueItem], guard_index: int) -> list[QueueItem]:
         """Return the upcoming music items that this pass may plan against."""
-        # every upcoming track, decided or not: the planner counts songs and minutes over a
-        # contiguous run, and per gap decisions are what keeps the work from being redone
+        # every upcoming track: the planner counts songs and minutes over a contiguous run
         return [
             item
             for item in items[guard_index + 1 :]
             if not item.extra_attributes.get(ATTR_QUEUE_DJ)
         ]
 
-    def _dj_window_offsets(self, items: list[QueueItem], window_start_id: str) -> tuple[int, float]:
-        """Return the songs and minutes of music playing before the first window track."""
-        behind = []
-        for item in items:
-            if item.queue_item_id == window_start_id:
-                break
-            if not item.extra_attributes.get(ATTR_QUEUE_DJ):
-                behind.append(item)
-        minutes = sum(item.duration or FALLBACK_TRACK_SECONDS for item in behind) / 60.0
-        return len(behind), minutes
+    def _dj_guard_seed(
+        self,
+        items: list[QueueItem],
+        window_start: int,
+        play_head: int | None,
+        timing_head: int | None,
+        elapsed: float,
+        now: float,
+    ) -> tuple[dict[str, list[tuple[int, float]]], int]:
+        """Return the guard history of the breaks before the window and its song count."""
+        history: dict[str, list[tuple[int, float]]] = {}
+        songs = 0
+        for index, item in enumerate(items[:window_start]):
+            attributes = item.extra_attributes
+            if not attributes.get(ATTR_QUEUE_DJ):
+                songs += 1
+                continue
+            if not (section_ids := attributes.get(ATTR_SECTION_IDS)):
+                continue
+            aired_at = attributes.get(ATTR_AIRED_AT)
+            if play_head is not None and index <= play_head and aired_at is not None:
+                minute = float(aired_at) / 60.0
+            elif play_head is not None and index < play_head:
+                # behind the play head without a stamp, so it never aired
+                continue
+            else:
+                # the player holds it or may be handed it next, so it counts from when it airs;
+                # a stamp it carries there is from an earlier play
+                seconds = self._dj_seconds_until(items, index, timing_head, elapsed)
+                minute = (now + seconds) / 60.0
+            for section_id in str(section_ids).split(","):
+                history.setdefault(section_id, []).append((songs, minute))
+        return history, songs
 
-    def _drop_unaired_dj_history(
-        self, state: DJQueueState, items: list[QueueItem], guard_index: int
-    ) -> None:
-        """Forget the guard history of breaks that were planned but never reached the player."""
-        # events strictly behind the window start have aired; one exactly on it is ambiguous,
-        # since its clip may be owned by the player (airing or buffered) or still one slot
-        # beyond the guard. a clip surviving in the owned head is what tells the two apart
-        owns_clip = any(
-            item.extra_attributes.get(ATTR_QUEUE_DJ) for item in items[: guard_index + 1]
-        )
-        boundary = state.songs_before_window if owns_clip else state.songs_before_window - 1
-        state.history = {
-            section_id: [(song, minute) for song, minute in events if song <= boundary]
-            for section_id, events in state.history.items()
-        }
+    def _dj_seconds_until(
+        self, items: list[QueueItem], index: int, play_head: int | None, elapsed: float
+    ) -> float:
+        """Return the seconds until the queue item at the given index starts playing."""
+        if play_head is None or index <= play_head:
+            return 0.0
+        seconds = max((items[play_head].duration or 0) - elapsed, 0.0)
+        for item in items[play_head + 1 : index]:
+            if item.extra_attributes.get(ATTR_QUEUE_DJ):
+                seconds += item.duration or 0
+            else:
+                seconds += item.duration or FALLBACK_TRACK_SECONDS
+        return seconds
 
-    def _rebase_dj_history(
-        self, state: DJQueueState, songs_before_window: int, minutes_before_window: float
-    ) -> None:
-        """Re-anchor the guard history onto the given start of the planning window."""
-        # events behind the window move with it so they keep their distance, while the ones
-        # ahead are capped at the window start: their old position no longer means anything
-        song_delta = min(songs_before_window - state.songs_before_window, 0)
-        minute_delta = min(minutes_before_window - state.minutes_before_window, 0.0)
-        state.history = {
-            section_id: [
-                (
-                    min(song + song_delta, songs_before_window),
-                    min(minute + minute_delta, minutes_before_window),
-                )
-                for song, minute in events
-            ]
-            for section_id, events in state.history.items()
-        }
+    def _stamp_airing_dj_clip(self, queue_id: str) -> None:
+        """Stamp the DJ clip the queue is playing with the moment it started airing."""
+        state = self._dj_queues[queue_id]
+        queue = self.mass.player_queues.get(queue_id)
+        playing = queue is not None and queue.state == PlaybackState.PLAYING
+        current = queue.current_item if queue is not None and playing else None
+        if current is None or not current.extra_attributes.get(ATTR_QUEUE_DJ):
+            state.airing_clip_id = ""
+            return
+        # the signal below fires the events this runs on, and a clip that plays again (a step
+        # back, a repeated queue, a resume) airs anew, so the stamp is set once per play
+        if state.airing_clip_id == current.queue_item_id:
+            return
+        state.airing_clip_id = current.queue_item_id
+        current.extra_attributes[ATTR_AIRED_AT] = time.time()
+        # the signal is what marks the items cache dirty and schedules the persist
+        self.mass.player_queues.signal_update(queue_id, items_changed=True)
 
     def _dj_queue_items(self, queue_id: str) -> list[QueueItem]:
         """Return all items of a queue."""

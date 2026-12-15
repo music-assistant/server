@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 from collections.abc import Callable, Coroutine
 from itertools import pairwise
 from pathlib import Path
@@ -12,7 +13,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
-from music_assistant_models.enums import EventType, MediaType
+from music_assistant_models.enums import EventType, MediaType, PlaybackState
 from music_assistant_models.errors import (
     InsufficientPermissions,
     InvalidCommand,
@@ -23,11 +24,15 @@ from music_assistant_models.event import MassEvent
 
 from music_assistant.constants import PlaybackMethod
 from music_assistant.controllers.player_queues.helpers import committed_index
+from music_assistant.providers.ai_radio import queue_dj
 from music_assistant.providers.ai_radio.constants import (
+    ATTR_AIRED_AT,
     ATTR_GAP_NEXT_ID,
     ATTR_HOST_ID,
     ATTR_QUEUE_DJ,
+    ATTR_SECTION_IDS,
     ATTR_SESSION_ID,
+    ATTR_SLOT_WHEN,
     EVENT_QUEUE_DJ_UPDATED,
     RENDER_COOLDOWN_SECONDS,
 )
@@ -65,6 +70,9 @@ class FakeQueue:
         self.index_in_buffer = index_in_buffer
         self.sources = sources or []
         self.ended = ended
+        self.state = PlaybackState.IDLE
+        self.current_item: FakeQueueItem | None = None
+        self.corrected_elapsed_time = 0.0
 
 
 class FakeQueueItem:
@@ -102,6 +110,8 @@ class FakePlayerQueues:
         self.on_items_updated: Callable[[], None] | None = None
         # the playback method check, which refuses nothing unless a test judges by a protocol
         self.check_playback_method: Callable[..., None] = lambda *_args: None
+        # (queue_id, items_changed) per signal_update call
+        self.signals: list[tuple[str, bool]] = []
 
     def committed_index(self, queue_id: str) -> int | None:
         """Return the highest queue index the player holds."""
@@ -114,6 +124,10 @@ class FakePlayerQueues:
     def items(self, queue_id: str, limit: int = 500, offset: int = 0) -> list[Any]:
         """Return one page of queue items."""
         return self._items[offset : offset + limit]
+
+    def signal_update(self, queue_id: str, items_changed: bool = False) -> None:
+        """Record the update signal."""
+        self.signals.append((queue_id, items_changed))
 
     def update_items(self, queue_id: str, queue_items: list[Any]) -> None:
         """Replace the queue items with the given list."""
@@ -397,6 +411,8 @@ def _dj_clip(gap_next_id: str, session_id: str) -> FakeQueueItem:
             ATTR_QUEUE_DJ: True,
             ATTR_GAP_NEXT_ID: gap_next_id,
             ATTR_SESSION_ID: session_id,
+            ATTR_SECTION_IDS: "Song_Transition",
+            ATTR_SLOT_WHEN: "between_songs",
         },
     )
 
@@ -1012,7 +1028,7 @@ async def test_repair_never_treats_a_trailing_outro_as_stale(tmp_path: Path) -> 
     )
     dummy.player_queues._items = [*tracks, outro]
 
-    repaired = dummy._repair_dj_clips("queue-1", state, dummy.player_queues.items("queue-1"), -1)
+    repaired = dummy._repair_dj_clips("queue-1", dummy.player_queues.items("queue-1"), -1)
 
     assert repaired is False
     assert dummy.player_queues.deleted == []
@@ -1196,8 +1212,9 @@ async def test_replan_inserts_clip_between_upcoming_tracks(tmp_path: Path) -> No
             assert successor.queue_item_id == item.extra_attributes[ATTR_GAP_NEXT_ID]
     state = dummy._dj_queues["queue-1"]
     assert state.clip_counter == 2
-    assert state.decided_gap_ids == {tracks[2].queue_item_id, tracks[3].queue_item_id}
-    assert state.songs_before_window == 1
+    # both gaps are served, so a pass over the same queue changes nothing
+    await dummy._replan_queue("queue-1")
+    assert queues.update_calls == 1
 
 
 async def test_replan_skips_gaps_that_already_have_a_clip(tmp_path: Path) -> None:
@@ -1372,37 +1389,38 @@ async def test_planning_axis_stays_anchored_to_real_queue_positions(tmp_path: Pa
     dummy = _make_replan_dj(tmp_path, list(tracks))
 
     await dummy._replan_queue("queue-1")
-    state = dummy._dj_queues["queue-1"]
-    # the window opened on track 1, so track 0 is the only song behind it
-    assert state.songs_before_window == 1
-    assert [song for song, _minute in state.history["Song_Transition"]] == [2, 3]
+    queues = dummy.player_queues
 
-    dummy.player_queues._items.extend([_track(4), _track(5)])
+    extra = [_track(4), _track(5)]
+    queues._items.extend(extra)
     await dummy._replan_queue("queue-1")
 
-    # the window still opens on track 1, so the appended tracks keep their absolute positions
-    assert state.songs_before_window == 1
-    assert [song for song, _minute in state.history["Song_Transition"]] == [2, 3, 4, 5]
+    # the clips of the first pass stay where they are and the appended tracks get their own
+    assert queues.deleted == []
+    assert [
+        item.extra_attributes[ATTR_GAP_NEXT_ID]
+        for item in queues._items
+        if item.extra_attributes.get(ATTR_QUEUE_DJ)
+    ] == [track.queue_item_id for track in (tracks[2], tracks[3], *extra)]
 
 
 async def test_forward_axis_progress_leaves_history_untouched(tmp_path: Path) -> None:
     """A pass whose planning axis only moves forward must not touch the guard history."""
-    tracks = [_track(index) for index in range(6)]
-    dummy = _make_replan_dj(tmp_path, list(tracks), host=_optional_host(1))
+    tracks = [_track(index) for index in range(10)]
+    dummy = _make_replan_dj(tmp_path, list(tracks), host=_optional_host(3))
 
     await dummy._replan_queue("queue-1")
-    state = dummy._dj_queues["queue-1"]
-    assert state.songs_before_window == 1
-    history_before = {section_id: list(events) for section_id, events in state.history.items()}
-    assert history_before  # sanity: something is actually there to protect
+    queues = dummy.player_queues
+    layout_before = list(queues._items)
+    assert len(queues.loads) == 3  # sanity: something is actually there to protect
 
-    dummy.player_queues._queue.current_index = 1
-    dummy.player_queues._queue.index_in_buffer = 1
+    queues._queue.current_index = 1
+    queues._queue.index_in_buffer = 1
     await dummy._replan_queue("queue-1")
 
-    # more songs sit behind the window now, yet no event shifted with it
-    assert state.songs_before_window == 2
-    assert state.history == history_before
+    # more songs sit behind the window now, yet no break moved with it
+    assert queues._items == layout_before
+    assert queues.update_calls == 1
 
 
 async def test_queue_clear_and_refill_speaks_again(tmp_path: Path) -> None:
@@ -1463,8 +1481,8 @@ async def test_clear_and_refill_at_the_same_position_speaks_again(tmp_path: Path
     assert new_loads[0][0][0].extra_attributes[ATTR_GAP_NEXT_ID] == fresh[2].queue_item_id
 
 
-async def test_a_break_that_aired_still_holds_the_dj_back_after_a_clear(tmp_path: Path) -> None:
-    """A break the listener actually heard keeps its distance across a clear and refill."""
+async def test_a_break_that_aired_holds_nothing_after_a_clear(tmp_path: Path) -> None:
+    """A clear and refill starts the guards fresh, even after a break the listener heard."""
     tracks = [_track(index) for index in range(10)]
     dummy = _make_replan_dj(tmp_path, list(tracks), host=_optional_host(3))
 
@@ -1477,6 +1495,7 @@ async def test_a_break_that_aired_still_holds_the_dj_back_after_a_clear(tmp_path
         for index, item in enumerate(queues._items)
         if item.queue_item_id == clip.extra_attributes[ATTR_GAP_NEXT_ID]
     )
+    clip.extra_attributes[ATTR_AIRED_AT] = 1000.0
     queues._queue.current_index = aired_index
     queues._queue.index_in_buffer = aired_index
     await dummy._replan_queue("queue-1")
@@ -1495,9 +1514,8 @@ async def test_a_break_that_aired_still_holds_the_dj_back_after_a_clear(tmp_path
 
     new_loads = queues.loads[loaded_before_clear:]
     assert new_loads
-    # the aired break moved with the queue, so its guard still applies from the new start:
-    # it sat one song behind the window and keeps that distance on the fresh queue
-    assert new_loads[0][0][0].extra_attributes[ATTR_GAP_NEXT_ID] == fresh[3].queue_item_id
+    # the aired break left with the old queue, so nothing but the buffer guard holds the DJ back
+    assert new_loads[0][0][0].extra_attributes[ATTR_GAP_NEXT_ID] == fresh[2].queue_item_id
 
 
 async def test_a_pending_break_at_the_buffer_edge_holds_nothing_after_a_clear(
@@ -1514,8 +1532,7 @@ async def test_a_pending_break_at_the_buffer_edge_holds_nothing_after_a_clear(
     queues._queue.current_index = 1
     queues._queue.index_in_buffer = 1
     await dummy._replan_queue("queue-1")
-    state = dummy._dj_queues["queue-1"]
-    assert state.songs_before_window == 2
+    assert queues._items[2].extra_attributes.get(ATTR_QUEUE_DJ)
     loaded_before_clear = len(queues.loads)
 
     queues._items = []
@@ -1553,8 +1570,6 @@ async def test_an_airing_break_still_holds_the_dj_back_when_the_tail_is_swapped(
     queues._queue.current_index = clip_index
     queues._queue.index_in_buffer = clip_index
     await dummy._replan_queue("queue-1")
-    state = dummy._dj_queues["queue-1"]
-    assert state.songs_before_window == 2
     loaded_before_swap = len(queues.loads)
 
     # everything behind the airing clip is swapped out, so no decided track is left
@@ -1569,10 +1584,8 @@ async def test_an_airing_break_still_holds_the_dj_back_when_the_tail_is_swapped(
     assert new_loads[0][0][0].extra_attributes[ATTR_GAP_NEXT_ID] == fresh[3].queue_item_id
 
 
-async def test_jump_to_top_speaks_in_head_gaps_without_redeciding_the_tail(
-    tmp_path: Path,
-) -> None:
-    """Jumping playback back to the top opens the head gaps without re-deciding the tail."""
+async def test_jump_to_top_plans_the_breaks_again_from_the_play_head(tmp_path: Path) -> None:
+    """Jumping playback back to the top spaces the breaks from the new position on."""
     tracks = [_track(index) for index in range(10)]
     dummy = _make_replan_dj(
         tmp_path, list(tracks), current_index=5, index_in_buffer=5, host=_optional_host(3)
@@ -1581,23 +1594,18 @@ async def test_jump_to_top_speaks_in_head_gaps_without_redeciding_the_tail(
     await dummy._replan_queue("queue-1")
     queues = dummy.player_queues
     assert queues.loads
-    loaded_before_jump = len(queues.loads)
-    tail_gap_ids = {
-        item.extra_attributes[ATTR_GAP_NEXT_ID]
-        for item in queues._items
-        if item.extra_attributes.get(ATTR_QUEUE_DJ)
-    }
 
     queues._queue.current_index = 0
     queues._queue.index_in_buffer = 0
     await dummy._replan_queue("queue-1")
 
-    new_loads = queues.loads[loaded_before_jump:]
-    assert new_loads
-    new_gap_ids = {load[0][0].extra_attributes[ATTR_GAP_NEXT_ID] for load in new_loads}
-    # the history is capped at the head's first gap, so the guard clears three songs later
-    assert new_gap_ids == {tracks[4].queue_item_id}
-    assert new_gap_ids.isdisjoint(tail_gap_ids)
+    # the first gap clear of the buffer gets a break and the rest follow three songs apart,
+    # which moves the pending break of the first pass
+    assert [
+        item.extra_attributes[ATTR_GAP_NEXT_ID]
+        for item in queues._items
+        if item.extra_attributes.get(ATTR_QUEUE_DJ)
+    ] == [tracks[index].queue_item_id for index in (2, 5, 8)]
 
 
 async def test_stepping_back_a_track_keeps_staged_breaks_apart(tmp_path: Path) -> None:
@@ -1629,24 +1637,27 @@ async def test_stepping_back_a_track_keeps_staged_breaks_apart(tmp_path: Path) -
         assert tracks_between >= 3
 
 
-async def test_a_probed_duration_alone_does_not_move_the_history(tmp_path: Path) -> None:
-    """A track duration correcting downwards is not a queue that rewound."""
-    tracks = [_track(index) for index in range(10)]
-    dummy = _make_replan_dj(tmp_path, list(tracks), current_index=4, index_in_buffer=4)
+async def test_a_probed_duration_behind_the_play_head_moves_no_break(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A played track whose duration is corrected leaves the hourly spacing where it is."""
+    now = 10_000_000.0
+    monkeypatch.setattr(queue_dj, "time", SimpleNamespace(time=lambda: now))
+    tracks = [FakeQueueItem(f"Song {index}", duration=240) for index in range(14)]
+    aired = _aired_news_clip(tracks[1].queue_item_id, aired_at=now - 30 * 60)
+    dummy = _news_dj(tmp_path, [tracks[0], aired, *tracks[1:]], current_index=2, index_in_buffer=2)
 
     await dummy._replan_queue("queue-1")
-    state = dummy._dj_queues["queue-1"]
-    history_before = {section_id: list(events) for section_id, events in state.history.items()}
-    minutes_before = state.minutes_before_window
-    assert history_before
+    queues = dummy.player_queues
+    layout_before = list(queues._items)
+    assert queues.loads
 
-    # a shorter probed duration replaces the estimate, so only the minute count drops
+    # a shorter probed duration replaces the estimate of a track that already played
     tracks[0].duration = 30
     await dummy._replan_queue("queue-1")
 
-    assert state.minutes_before_window < minutes_before
-    assert state.songs_before_window == 5
-    assert state.history == history_before
+    assert queues._items == layout_before
+    assert queues.update_calls == 1
 
 
 async def test_hourly_host_speaks_again_after_a_clear_and_refill(tmp_path: Path) -> None:
@@ -1829,7 +1840,6 @@ async def test_stale_pass_inserts_nothing_after_a_mid_pass_dj_switch(tmp_path: P
     assert dummy.player_queues.loads == []
     new_state = dummy._dj_queues["queue-1"]
     assert new_state is not old_state
-    assert new_state.decided_gap_ids == set()
 
 
 async def test_replan_holds_off_until_the_switch_cleanup_ran(tmp_path: Path) -> None:
@@ -1843,7 +1853,6 @@ async def test_replan_holds_off_until_the_switch_cleanup_ran(tmp_path: Path) -> 
     await dummy._replan_queue("queue-1")
 
     assert dummy.player_queues.loads == []
-    assert state.decided_gap_ids == set()
     # the request is dropped, not kept, or the drain loop would spin on the bail
     assert state.replan_pending is False
 
@@ -1910,31 +1919,24 @@ async def test_a_rejected_clip_keeps_no_guard_history(tmp_path: Path) -> None:
     dummy = _make_replan_dj(tmp_path, list(tracks), host=_hourly_host())
     for section in _hourly_sections():
         dummy._sections[section["id"]] = section
-    prepare_runtime_tokens = dummy._prepare_runtime_tokens
-
-    async def _slow_prepare(program: dict[str, Any]) -> dict[str, str]:
-        # the player buffers ahead while the pass awaits, so the planned gap is spoken for
-        dummy.player_queues._queue.index_in_buffer = 1
-        return await prepare_runtime_tokens(program)
-
-    dummy._prepare_runtime_tokens = _slow_prepare  # type: ignore[method-assign]
+    state = dummy._dj_queues["queue-1"]
+    # an intro is never replaced by a between-songs break, so the gap it holds is occupied
+    occupant = _dj_clip(tracks[2].queue_item_id, state.dj_session_id)
+    occupant.extra_attributes[ATTR_SLOT_WHEN] = "start_of_playlist"
+    dummy.player_queues._items = [tracks[0], tracks[1], occupant, tracks[2], tracks[3]]
     await dummy._replan_queue("queue-1")
 
-    state = dummy._dj_queues["queue-1"]
     assert dummy.player_queues.loads == []
-    assert state.history["Weather"] == []
-    assert state.history["News"] == []
 
-    # the queue grows, so both sections get a fresh gap to air in
-    dummy._prepare_runtime_tokens = prepare_runtime_tokens  # type: ignore[method-assign]
-    extra = [_track(4), _track(5)]
-    dummy.player_queues._items.extend(extra)
+    # the player moves on, so both sections get a fresh gap to air in
+    dummy.player_queues._queue.current_index = 1
+    dummy.player_queues._queue.index_in_buffer = 1
     await dummy._replan_queue("queue-1")
 
     assert len(dummy.player_queues.loads) == 1
     clip = dummy.player_queues.loads[0][0][0]
     assert clip.name == "Weather + News"
-    assert clip.extra_attributes[ATTR_GAP_NEXT_ID] == extra[0].queue_item_id
+    assert clip.extra_attributes[ATTR_GAP_NEXT_ID] == tracks[3].queue_item_id
 
 
 async def test_a_pass_applies_all_its_clips_in_one_queue_update(tmp_path: Path) -> None:
@@ -2005,8 +2007,6 @@ async def test_a_vanished_target_leaves_its_gap_open(tmp_path: Path) -> None:
         tracks[4].queue_item_id,
         tracks[5].queue_item_id,
     }
-    state = dummy._dj_queues["queue-1"]
-    assert state.decided_gap_ids == announced
 
     # the track returns, as a reorder that rebuilds the queue does
     dummy._prepare_runtime_tokens = prepare_runtime_tokens  # type: ignore[method-assign]
@@ -2014,7 +2014,6 @@ async def test_a_vanished_target_leaves_its_gap_open(tmp_path: Path) -> None:
     await dummy._replan_queue("queue-1")
 
     assert queues.loads[-1][0][0].extra_attributes[ATTR_GAP_NEXT_ID] == tracks[3].queue_item_id
-    assert tracks[3].queue_item_id in state.decided_gap_ids
 
 
 async def test_reordering_the_queue_keeps_the_moved_gaps_plannable(tmp_path: Path) -> None:
@@ -2056,7 +2055,6 @@ async def test_appending_a_batch_plans_only_the_new_gaps(tmp_path: Path) -> None
     dummy = _make_replan_dj(tmp_path, list(tracks))
     await dummy._replan_queue("queue-1")
     queues = dummy.player_queues
-    state = dummy._dj_queues["queue-1"]
 
     extra = [_track(4), _track(5)]
     queues._items.extend(extra)
@@ -2065,8 +2063,8 @@ async def test_appending_a_batch_plans_only_the_new_gaps(tmp_path: Path) -> None
     assert len(queues.loads) == 4
     announced = {items[0].extra_attributes[ATTR_GAP_NEXT_ID] for items, _ in queues.loads[2:]}
     assert announced == {extra[0].queue_item_id, extra[1].queue_item_id}
-    # the settled gaps never reached the planner, so their events are registered once
-    assert [song for song, _minute in state.history["Song_Transition"]] == [2, 3, 4, 5]
+    # the settled gaps keep their clips
+    assert queues.deleted == []
 
 
 async def test_a_repaired_clip_reopens_its_gap(tmp_path: Path) -> None:
@@ -2117,15 +2115,11 @@ async def test_pausing_the_dj_drops_its_pending_clips_and_books_a_replan(tmp_pat
     queues._queue.current_index = 1
     queues._queue.index_in_buffer = 1
     await dummy._replan_queue("queue-1")
-    state = dummy._dj_queues["queue-1"]
 
     dummy._pause_queue_dj("queue-1", loading.queue_item_id)
 
     assert queues.deleted == [clip.queue_item_id for clip in pending]
     assert queues._items[2] is loading
-    assert state.decided_gap_ids == {loading.extra_attributes[ATTR_GAP_NEXT_ID]}
-    # none of the breaks aired, so none keeps its guard weight
-    assert state.history["Song_Transition"] == []
     assert dummy.mass.timers == [
         (
             RENDER_COOLDOWN_SECONDS,
@@ -2134,6 +2128,11 @@ async def test_pausing_the_dj_drops_its_pending_clips_and_books_a_replan(tmp_pat
             "ai_radio_dj_cooldown_queue-1",
         )
     ]
+    # the gaps of the breaks taken out are open again for the pass that ends the pause
+    await dummy._replan_queue("queue-1")
+    assert {items[0].extra_attributes[ATTR_GAP_NEXT_ID] for items, _ in queues.loads[-3:]} == {
+        clip.extra_attributes[ATTR_GAP_NEXT_ID] for clip in pending
+    }
 
 
 async def test_pausing_keeps_a_failed_clip_that_sits_past_the_guard_slot(tmp_path: Path) -> None:
@@ -2150,29 +2149,24 @@ async def test_pausing_keeps_a_failed_clip_that_sits_past_the_guard_slot(tmp_pat
     queues._queue.current_index = queues._items.index(airing)
     queues._queue.index_in_buffer = queues._queue.current_index
     await dummy._replan_queue("queue-1")
-    state = dummy._dj_queues["queue-1"]
 
     dummy._pause_queue_dj("queue-1", failed.queue_item_id)
 
     assert queues.deleted == [clip.queue_item_id for clip in pending]
+    assert airing in queues._items
     assert failed in queues._items
-    assert state.decided_gap_ids == {
-        airing.extra_attributes[ATTR_GAP_NEXT_ID],
-        failed.extra_attributes[ATTR_GAP_NEXT_ID],
-    }
 
 
 async def test_pausing_forgets_the_failed_breaks_history_without_later_clips(
     tmp_path: Path,
 ) -> None:
     """A failed break with nothing pending behind it still loses its guard weight."""
-    tracks = [_track(index) for index in range(5)]
-    dummy = _make_replan_dj(tmp_path, list(tracks))
+    tracks = [_track(index) for index in range(9)]
+    dummy = _make_replan_dj(tmp_path, list(tracks), host=_optional_host(3))
     await dummy._replan_queue("queue-1")
     queues = dummy.player_queues
     *_aired, failed = [item for item in queues._items if item.extra_attributes.get(ATTR_QUEUE_DJ)]
-    state = dummy._dj_queues["queue-1"]
-    failed_song = max(song for song, _minute in state.history["Song_Transition"])
+    assert failed.extra_attributes[ATTR_GAP_NEXT_ID] == tracks[8].queue_item_id
     # the player is on the track right before the last break, which is the one that fails
     queues._queue.current_index = queues._items.index(failed) - 1
     queues._queue.index_in_buffer = queues._queue.current_index
@@ -2180,7 +2174,15 @@ async def test_pausing_forgets_the_failed_breaks_history_without_later_clips(
     dummy._pause_queue_dj("queue-1", failed.queue_item_id)
 
     assert queues.deleted == []
-    assert failed_song not in [song for song, _minute in state.history["Song_Transition"]]
+    # the queue skips the failed break and more tracks arrive once the pause is over
+    queues._queue.current_index = queues._items.index(tracks[8])
+    queues._queue.index_in_buffer = queues._queue.current_index
+    extra = [_track(9 + index) for index in range(4)]
+    queues._items.extend(extra)
+    await dummy._replan_queue("queue-1")
+
+    # the failed break never aired, so the first gap clear of the buffer guard gets a break
+    assert queues.loads[-1][0][0].extra_attributes[ATTR_GAP_NEXT_ID] == extra[1].queue_item_id
 
 
 async def test_a_pass_in_flight_when_the_pause_starts_injects_nothing(tmp_path: Path) -> None:
@@ -2487,3 +2489,193 @@ async def test_a_regular_pass_after_the_opening_changes_nothing(tmp_path: Path) 
 
     assert _layout(dj) == _show_layout(tracks)
     assert dj.player_queues.update_calls == update_calls
+
+
+def _news_dj(tmp_path: Path, items: list[FakeQueueItem], **kwargs: Any) -> ReplanQueueDJ:
+    """Build a replan harness whose host airs the news at every gap, at most once an hour."""
+    host = _hourly_host()
+    host["section_ids"] = ["News", "Smoother"]
+    host["section_order"][0]["flow"] = [
+        {"OPTIONAL": {"section": "News", "chance": 1.0, "guards": {"max_per_60min": 1}}}
+    ]
+    dummy = _make_replan_dj(tmp_path, items, host=host, **kwargs)
+    for section in _hourly_sections():
+        dummy._sections[section["id"]] = section
+    return dummy
+
+
+def _aired_news_clip(gap_next_id: str, aired_at: float) -> FakeQueueItem:
+    """Return a news clip that aired at the given wall-clock time."""
+    return FakeQueueItem(
+        "News",
+        duration=30,
+        extra={
+            ATTR_QUEUE_DJ: True,
+            ATTR_GAP_NEXT_ID: gap_next_id,
+            ATTR_SECTION_IDS: "News",
+            ATTR_SLOT_WHEN: "between_songs",
+            ATTR_AIRED_AT: aired_at,
+        },
+    )
+
+
+def _news_minute_gaps(items: list[FakeQueueItem]) -> list[float]:
+    """Return the minutes of music between consecutive DJ clips in the queue."""
+    minute = 0.0
+    clip_minutes: list[float] = []
+    for item in items:
+        if item.extra_attributes.get(ATTR_QUEUE_DJ):
+            clip_minutes.append(minute)
+        else:
+            minute += (item.duration or 0) / 60
+    return [after - before for before, after in pairwise(clip_minutes)]
+
+
+@pytest.mark.parametrize("seed", range(20))
+async def test_hourly_news_spacing_survives_mixed_in_adds(tmp_path: Path, seed: int) -> None:
+    """News clips stay 60 minutes of music apart after adds are mixed into the queue."""
+    rng = random.Random(seed)
+    counter = iter(range(1000))
+
+    def track() -> FakeQueueItem:
+        return FakeQueueItem(f"Song {next(counter)}", duration=240)
+
+    dummy = _news_dj(tmp_path, [track() for _ in range(25)])
+    await dummy._replan_queue("queue-1")
+    queues = dummy.player_queues
+
+    # the queue sizes of the reported case: 25, then 38, 47 and 64 tracks
+    for batch in (13, 9, 17):
+        items = list(queues._items)
+        for _ in range(batch):
+            items.insert(rng.randint(2, len(items)), track())
+        queues._items = items
+        await dummy._replan_queue("queue-1")
+
+    assert all(round(gap) >= 60 for gap in _news_minute_gaps(queues._items))
+
+
+@pytest.mark.parametrize("seed", range(20))
+async def test_hourly_news_spacing_survives_a_shuffle(tmp_path: Path, seed: int) -> None:
+    """News clips stay 60 minutes of music apart after the upcoming items are shuffled."""
+    rng = random.Random(seed)
+    tracks = [FakeQueueItem(f"Song {index}", duration=240) for index in range(40)]
+    dummy = _news_dj(tmp_path, tracks)
+    await dummy._replan_queue("queue-1")
+    queues = dummy.player_queues
+
+    for _ in range(3):
+        upcoming = queues._items[2:]
+        rng.shuffle(upcoming)
+        queues._items = [*queues._items[:2], *upcoming]
+        await dummy._replan_queue("queue-1")
+
+    assert _news_minute_gaps(queues._items)
+    assert all(round(gap) >= 60 for gap in _news_minute_gaps(queues._items))
+
+
+async def test_a_dj_clip_is_stamped_once_per_play(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The clip a playing queue is on gets its aired stamp and persist signal once per play."""
+    monkeypatch.setattr(queue_dj, "time", SimpleNamespace(time=lambda: 1000.0))
+    tracks = [_track(index) for index in range(3)]
+    dummy = _make_replan_dj(tmp_path, [])
+    clip = _dj_clip(tracks[1].queue_item_id, dummy._dj_queues["queue-1"].dj_session_id)
+    dummy.player_queues._items = [tracks[0], clip, *tracks[1:]]
+    queue = dummy.player_queues._queue
+    queue.current_index = 1
+    queue.current_item = clip
+    queue.state = PlaybackState.PLAYING
+    event = MassEvent(EventType.QUEUE_UPDATED, "queue-1")
+
+    await dummy._on_dj_queue_event(event)
+
+    assert clip.extra_attributes[ATTR_AIRED_AT] == 1000.0
+    assert dummy.player_queues.signals == [("queue-1", True)]
+
+    monkeypatch.setattr(queue_dj, "time", SimpleNamespace(time=lambda: 2000.0))
+    await dummy._on_dj_queue_event(event)
+    await asyncio.gather(*dummy.mass.tasks)
+
+    assert clip.extra_attributes[ATTR_AIRED_AT] == 1000.0
+    assert dummy.player_queues.signals == [("queue-1", True)]
+
+    # the queue moves on and later comes back to the clip, which airs it a second time
+    queue.current_index = 2
+    queue.current_item = tracks[1]
+    await dummy._on_dj_queue_event(event)
+    queue.current_index = 1
+    queue.current_item = clip
+    await dummy._on_dj_queue_event(event)
+    await asyncio.gather(*dummy.mass.tasks)
+
+    assert clip.extra_attributes[ATTR_AIRED_AT] == 2000.0
+
+
+@pytest.mark.parametrize(
+    ("aired_minutes_ago", "expected_track"),
+    # track k starts 4 * (k - 1) minutes from now, the playing track 1 ends in 4 minutes
+    [(30, 9), (61, 3)],
+    ids=["32 minutes from now is the first gap past the hour", "the first plannable gap"],
+)
+async def test_the_hourly_guard_counts_wall_clock_minutes_since_the_aired_break(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, aired_minutes_ago: int, expected_track: int
+) -> None:
+    """The next news lands at the first gap more than 60 minutes after the last one aired."""
+    now = 10_000_000.0
+    monkeypatch.setattr(queue_dj, "time", SimpleNamespace(time=lambda: now))
+    tracks = [FakeQueueItem(f"Song {index}", duration=240) for index in range(14)]
+    aired = _aired_news_clip(tracks[1].queue_item_id, aired_at=now - aired_minutes_ago * 60)
+    dummy = _news_dj(tmp_path, [tracks[0], aired, *tracks[1:]], current_index=2, index_in_buffer=2)
+
+    await dummy._replan_queue("queue-1")
+
+    first_news = dummy.player_queues.loads[0][0][0]
+    assert first_news.extra_attributes[ATTR_GAP_NEXT_ID] == tracks[expected_track].queue_item_id
+
+
+async def test_a_repaired_hourly_clip_frees_its_region(tmp_path: Path) -> None:
+    """A stale hourly clip the repair deletes leaves no guard weight behind."""
+    tracks = [_track(index) for index in range(6)]
+    dummy = _make_replan_dj(tmp_path, list(tracks), host=_hourly_host())
+    for section in _hourly_sections():
+        dummy._sections[section["id"]] = section
+    await dummy._replan_queue("queue-1")
+    queues = dummy.player_queues
+    stale = next(item for item in queues._items if item.extra_attributes.get(ATTR_QUEUE_DJ))
+    assert stale.extra_attributes[ATTR_GAP_NEXT_ID] == tracks[2].queue_item_id
+
+    # a queue edit moved the clip away from the track it announces
+    queues._items = [item for item in queues._items if item is not stale] + [stale]
+    await dummy._replan_queue("queue-1")
+
+    assert stale.queue_item_id in queues.deleted
+    clip = queues.loads[-1][0][0]
+    assert clip.name == "Weather + News"
+    assert clip.extra_attributes[ATTR_GAP_NEXT_ID] == tracks[2].queue_item_id
+
+
+async def test_a_pass_plans_no_further_ahead_than_its_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A long queue gets its breaks as the play head comes within reach of them."""
+    monkeypatch.setattr(queue_dj, "DJ_PLAN_AHEAD_TRACKS", 4)
+    tracks = [_track(index) for index in range(10)]
+    dummy = _make_replan_dj(tmp_path, list(tracks))
+    queues = dummy.player_queues
+
+    def announced() -> list[str]:
+        return [
+            item.extra_attributes[ATTR_GAP_NEXT_ID]
+            for item in queues._items
+            if item.extra_attributes.get(ATTR_QUEUE_DJ)
+        ]
+
+    await dummy._replan_queue("queue-1")
+    assert announced() == [tracks[index].queue_item_id for index in (2, 3, 4)]
+
+    queues._queue.current_index = queues._items.index(tracks[2])
+    queues._queue.index_in_buffer = queues._queue.current_index
+    await dummy._replan_queue("queue-1")
+    assert announced() == [tracks[index].queue_item_id for index in (2, 3, 4, 5, 6)]
