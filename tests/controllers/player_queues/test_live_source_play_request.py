@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.enums import PlayerType, QueueOption
-from music_assistant_models.errors import InvalidCommand
+from music_assistant_models.errors import InvalidCommand, PlayerCommandFailed
 from music_assistant_models.media_items import AudioSource, Track
 from music_assistant_models.media_items.provider_mapping import ProviderMapping
 from music_assistant_models.player_queue import PlayerQueue
@@ -99,6 +99,18 @@ async def test_a_source_media_item_is_selected_too() -> None:
 
     ctrl.mass.players.select_source.assert_awaited_once_with(QUEUE_ID, SOURCE_URI)
     ctrl._handle_play_media.assert_not_awaited()
+
+
+async def test_a_source_is_not_selected_on_a_player_that_plays_no_audio() -> None:
+    """A light is refused, so selecting the source does not take it out of its group."""
+    ctrl = _controller()
+    ctrl.mass.players.get_player.return_value.type = PlayerType.LIGHT
+    ctrl.mass.players.get_player.return_value.name = "Lamp"
+
+    with pytest.raises(PlayerCommandFailed, match="Player Lamp is not capable of playback"):
+        await ctrl.play_media(QUEUE_ID, SOURCE_URI, QueueOption.PLAY)
+
+    ctrl.mass.players.select_source.assert_not_awaited()
 
 
 async def test_ordinary_media_goes_to_the_queue() -> None:
