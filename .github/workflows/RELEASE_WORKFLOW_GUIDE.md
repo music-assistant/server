@@ -44,7 +44,8 @@ RC window: it carries the release candidates and only ever moves by a fast-forwa
    from `rc` and releases exactly the commit of the newest `X.Y.0rcN` tag, then moves
    `stable` to that commit once the release is published. It fails without an `X.Y.0rcN`
    tag, and while `stable` holds commits after its latest stable tag that no release
-   shipped, because moving `stable` would drop them.
+   shipped, because moving `stable` would drop them. Commits that only move
+   `ARG BASE_IMAGE_VERSION` in the `Dockerfile` do not count: `X.Y.0` brings its own pin.
 4. **After `X.Y.0`:** once `stable` has moved, delete `rc` (`git push origin --delete rc`).
    The next RC1 creates it again.
 
