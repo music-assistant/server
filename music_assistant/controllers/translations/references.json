@@ -85,6 +85,8 @@
   "provider.soundcloud.config_entries.client_id.label": "common.config_entries.client_id.label",
   "provider.spotify_connect.config_entries.connected_players.label": "common.config_entries.connected_players.label",
   "provider.spotify_connect.config_entries.publish_name_template.label": "common.config_entries.publish_name_template.label",
+  "provider.teddycloud.config_entries.password.label": "common.config_entries.password.label",
+  "provider.teddycloud.config_entries.username.label": "common.config_entries.username.label",
   "provider.vban_receiver.config_entries.allow_audio_analysis.description": "common.config_entries.allow_audio_analysis.description",
   "provider.vban_receiver.config_entries.allow_audio_analysis.label": "common.config_entries.allow_audio_analysis.label",
   "provider.webdav.config_entries.content_type.options.audiobooks": "common.config_entries.content_type.options.audiobooks",
