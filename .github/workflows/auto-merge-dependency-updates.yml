@@ -43,6 +43,7 @@ jobs:
       )
 
     permissions:
+      checks: read
       contents: write
       pull-requests: write
 
@@ -399,6 +400,31 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # stable has no required checks or merge queue, so this waits for the tests itself
+      - name: Wait for the tests on stable
+        if: github.event.pull_request.base.ref == 'stable'
+        timeout-minutes: 120
+        env:
+          # not the merge token: an App token expires after an hour
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          for CHECK in lint test; do
+            while true; do
+              RESULT=$(gh api "repos/$REPOSITORY/commits/$HEAD_SHA/check-runs?check_name=$CHECK" \
+                --jq '.check_runs | sort_by(.started_at) | last | "\(.status) \(.conclusion)"')
+              case "$RESULT" in
+                "completed success") break ;;
+                completed*)
+                  echo "❌ $CHECK ended as $RESULT"
+                  exit 1
+                  ;;
+              esac
+              sleep 60
+            done
+          done
+
       # Enqueue with the App token: GitHub never triggers workflows for events caused by
       # GITHUB_TOKEN, so neither the queue's checks nor the discover-stale job below would run.
       - name: Create merge token
@@ -431,30 +457,14 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.merge_token.outputs.token }}
 
-      # stable has no required checks or merge queue, so this waits for the tests itself
-      - name: Merge into stable once the tests pass
+      - name: Merge into stable
         if: github.event.pull_request.base.ref == 'stable'
-        timeout-minutes: 120
         env:
           GH_TOKEN: ${{ steps.merge_token.outputs.token }}
           REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ steps.pr.outputs.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          for CHECK in lint test; do
-            while true; do
-              RESULT=$(gh api "repos/$REPOSITORY/commits/$HEAD_SHA/check-runs?check_name=$CHECK" \
-                --jq '.check_runs | sort_by(.started_at) | last | "\(.status) \(.conclusion)"')
-              case "$RESULT" in
-                "completed success") break ;;
-                completed*)
-                  echo "❌ $CHECK ended as $RESULT"
-                  exit 1
-                  ;;
-              esac
-              sleep 60
-            done
-          done
           gh pr merge "$PR_NUMBER" -R "$REPOSITORY" --squash --match-head-commit "$HEAD_SHA"
 
       - name: Comment on success

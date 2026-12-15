@@ -315,9 +315,27 @@ def test_auto_merge_skips_the_package_checks_for_a_base_image_bump() -> None:
         assert steps[name]["if"] == f"${{{{ !{base_image_bump} }}}}"
     assert steps["Verify base image bump"]["if"] == base_image_bump
     assert steps["Add to merge queue"]["if"] == "github.event.pull_request.base.ref == 'dev'"
-    stable_merge = steps["Merge into stable once the tests pass"]
+    stable_merge = steps["Merge into stable"]
     assert stable_merge["if"] == "github.event.pull_request.base.ref == 'stable'"
     assert '--match-head-commit "$HEAD_SHA"' in stable_merge["run"]
+
+
+def test_auto_merge_waits_for_the_stable_tests_before_the_merge_token_exists() -> None:
+    """The wait for the stable tests can outlast an App token, so it polls with the job's token."""
+    job = yaml.safe_load(AUTO_MERGE_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["auto-merge"]
+    names = [step["name"] for step in job["steps"]]
+    wait = job["steps"][names.index("Wait for the tests on stable")]
+
+    assert (
+        names.index("Wait for the tests on stable")
+        < names.index("Create merge token")
+        < names.index("Merge into stable")
+    )
+    assert wait["if"] == "github.event.pull_request.base.ref == 'stable'"
+    assert wait["timeout-minutes"] == 120
+    assert wait["env"]["GH_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
+    assert "merge_token" not in str(wait)
+    assert job["permissions"]["checks"] == "read"
 
 
 def _commit_branch(repository: Path, branch: str, version: str) -> str:
