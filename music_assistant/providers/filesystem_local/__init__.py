@@ -143,6 +143,7 @@ from .constants import (
     CONF_ENTRY_LIBRARY_SYNC_TRACKS,
     CONF_ENTRY_PROPAGATE_GENRES,
     CONF_ENTRY_REREAD_ALL_FILES,
+    CONF_FILE_NAME_ORDER_REPARSE_DONE,
     CONF_FILE_NAMES_REREAD_DUE,
     CONF_FOLDER_NAMES_REREAD_DUE,
     CONF_MULTI_BOOK_FOLDER_REPARSE_DONE,
@@ -187,6 +188,7 @@ from .helpers import (
     is_image_file,
     is_later_chapter_file,
     is_metadata_file,
+    natural_sort_key,
     open_real_path,
     recursive_iter,
     sorted_scandir,
@@ -288,6 +290,9 @@ class LocalFileSystemProvider(MusicProvider):
     # set for the single sync that has to remove the extra books an earlier version stored
     # for the files of one multi-file audiobook
     _reparse_multi_book_folders: bool = False
+    # set for the single sync that has to reorder the chapters of the books an earlier
+    # version ordered by the plain names of their files (Part 10 before Part 2)
+    _reparse_file_name_order_folders: bool = False
 
     def __init__(
         self,
@@ -657,6 +662,11 @@ class LocalFileSystemProvider(MusicProvider):
             self._reparse_multi_book_folders = not self.mass.config.get_raw_provider_config_value(
                 self.instance_id, CONF_MULTI_BOOK_FOLDER_REPARSE_DONE, False
             )
+            self._reparse_file_name_order_folders = (
+                not self.mass.config.get_raw_provider_config_value(
+                    self.instance_id, CONF_FILE_NAME_ORDER_REPARSE_DONE, False
+                )
+            )
 
         elif self.media_content_type == "podcasts":
             if not self.config.get_value(CONF_ENTRY_LIBRARY_SYNC_PODCASTS.key):
@@ -930,6 +940,9 @@ class LocalFileSystemProvider(MusicProvider):
         if self._reparse_multi_book_folders and not scan_errors.incomplete:
             self._reparse_multi_book_folders = False
             self._update_config_value(CONF_MULTI_BOOK_FOLDER_REPARSE_DONE, True, immediate=True)
+        if self._reparse_file_name_order_folders and not scan_errors.incomplete:
+            self._reparse_file_name_order_folders = False
+            self._update_config_value(CONF_FILE_NAME_ORDER_REPARSE_DONE, True, immediate=True)
         # also after an incomplete scan: a folder that can never be read must not make every
         # next sync read all files again
         if self._reread_all_files:
@@ -1855,6 +1868,7 @@ class LocalFileSystemProvider(MusicProvider):
             # a book stored with this signature saw the folder as it is now, so the files
             # that are no book of their own (its chapters) are unchanged too
             folder_unchanged = signature in prev_checksums.values()
+            file_names = [item.filename for item in folder_files]
             # a multi-file book stored before folder signatures existed only carries the
             # checksum of its own file, so a folder with chapter files is read once more
             reparse = (
@@ -1870,6 +1884,14 @@ class LocalFileSystemProvider(MusicProvider):
                 or (
                     self._reparse_multi_book_folders
                     and sum(checksum is not None for checksum in prev_checksums.values()) > 1
+                )
+                # an earlier version ordered the chapter files of a book by their plain names,
+                # so a folder of chapter files whose names sort differently now is read once more
+                or (
+                    self._reparse_file_name_order_folders
+                    and folder_unchanged
+                    and sorted(file_names, key=str.lower)
+                    != sorted(file_names, key=natural_sort_key)
                 )
             )
             for item in folder_files:
@@ -3869,10 +3891,9 @@ class LocalFileSystemProvider(MusicProvider):
             raise IsChapterFile
         if not tags.tags.get("track") and not tags.chapters:
             # No track tag and no embedded chapters -
-            # assume part of a multi-file audiobook, only process the first file alphabetically
+            # assume part of a multi-file audiobook, only process the first file by name
             items = await self._scandir(file_item.relative_parent_path)
-            # Sort by filename for alphabetical ordering
-            items.sort(key=lambda x: x.filename.lower())
+            items.sort(key=lambda x: natural_sort_key(x.filename))
             for item in items:
                 if item.is_dir or item.ext not in AUDIOBOOK_EXTENSIONS:
                     continue
@@ -4692,10 +4713,12 @@ class LocalFileSystemProvider(MusicProvider):
         Return the duration and chapters of an audiobook, and whether its own file holds them.
 
         Chapter sources in order of preference:
-        1. Multiple files with track tags - sorted by disc and track number, or alphabetically
+        1. Multiple files with track tags - sorted by disc and track number, or by file name
            when those numbers repeat
         2. Single file with embedded chapters - use embedded chapter markers
-        3. Multiple files without track tags - sorted alphabetically (fallback)
+        3. Multiple files without track tags - sorted by file name (fallback)
+
+        File names sort with their numbers in numeric order (Part 2 before Part 10).
 
         :raises IsChapterFile: The file is a chapter of a book held by another file.
         """
@@ -4708,8 +4731,8 @@ class LocalFileSystemProvider(MusicProvider):
         untagged_file_items: list[tuple[FileSystemItem, AudioTags]] = []
 
         items = await self._scandir(audiobook_file_item.relative_parent_path)
-        # Sort by filename for consistent alphabetical ordering
-        items.sort(key=lambda x: x.filename.lower())
+        # not every source lists its files in this order
+        items.sort(key=lambda x: natural_sort_key(x.filename))
 
         for item in items:
             if "." not in item.relative_path or item.is_dir:
@@ -4733,7 +4756,7 @@ class LocalFileSystemProvider(MusicProvider):
                 (item_tags.disc or 0, item_tags.track or 0) for _, item_tags in chapter_file_items
             }
             # numbers that repeat (e.g. tracks restarting per part without disc tags) cannot
-            # order the book, so the files keep their alphabetical order then
+            # order the book, so the files keep their file name order then
             if len(disc_track_numbers) == len(chapter_file_items):
                 chapter_file_items.sort(key=lambda x: (x[1].disc or 0, x[1].track or 0))
             # the first file that its own tags do not mark as a later chapter holds the book

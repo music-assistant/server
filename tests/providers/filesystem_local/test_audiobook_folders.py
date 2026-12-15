@@ -19,15 +19,17 @@ PARSE_TAGS_TARGET = "music_assistant.providers.filesystem_local.async_parse_tags
 BOOK_FOLDER = "Author/Book"
 
 
-def _make_tags(file_name: str, track: int, disc: int | None = None) -> AudioTags:
+def _make_tags(file_name: str, track: int | None, disc: int | None = None) -> AudioTags:
     """
     Build the tags of a chapter file of the book, titled after the file.
 
     :param file_name: The name of the file.
-    :param track: The track number of the file.
+    :param track: The track number of the file, None when the file has no track tag.
     :param disc: The disc number of the file, None when the file has no disc tag.
     """
-    tags = {"album": "Book", "title": Path(file_name).stem, "track": str(track)}
+    tags = {"album": "Book", "title": Path(file_name).stem}
+    if track is not None:
+        tags["track"] = str(track)
     if disc is not None:
         tags["disc"] = str(disc)
     return AudioTags(
@@ -126,3 +128,31 @@ async def test_unique_track_numbers_order_the_chapters(
 
     assert [book.item_id for book in books] == [f"{BOOK_FOLDER}/b.mp3"]
     assert _chapter_names(books[0]) == ["b", "c", "a"]
+
+
+async def test_files_without_track_tags_follow_the_numbers_in_their_names(
+    mass_minimal: MusicAssistant, tmp_path: Path
+) -> None:
+    """Files without track tags give the chapters in the order of the numbers in their names."""
+    files = {f"Part {index}.mp3": _make_tags(f"Part {index}.mp3", None) for index in range(1, 13)}
+
+    books = await _parse_folder(mass_minimal, tmp_path, files)
+
+    assert [book.item_id for book in books] == [f"{BOOK_FOLDER}/Part 1.mp3"]
+    assert _chapter_names(books[0]) == [Path(name).stem for name in files]
+
+
+async def test_restarting_track_numbers_follow_the_numbers_in_the_file_names(
+    mass_minimal: MusicAssistant, tmp_path: Path
+) -> None:
+    """Track numbers that restart per part give the chapters in the numeric order of the names."""
+    files = {
+        f"Part {part} - {track}.mp3": _make_tags(f"Part {part} - {track}.mp3", track)
+        for part in (1, 2, 10)
+        for track in (1, 2)
+    }
+
+    books = await _parse_folder(mass_minimal, tmp_path, files)
+
+    assert [book.item_id for book in books] == [f"{BOOK_FOLDER}/Part 1 - 1.mp3"]
+    assert _chapter_names(books[0]) == [Path(name).stem for name in files]
