@@ -25,7 +25,7 @@ audible==0.13.1
 auntie-sounds==3.4.0
 av==19.0.2
 awesomeversion>=24.6.0
-bandcamp-async-api==0.3.0
+bandcamp-async-api==0.4.0
 beat-this==1.1.0
 bidict==0.24.1
 certifi==2026.10.19
