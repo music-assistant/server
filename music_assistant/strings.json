@@ -345,7 +345,7 @@
     },
     "hide_in_ui": {
       "label": "Hide this player in the user interface",
-      "description": "Hide this player from the main players list and dashboard selection menus. The player remains fully controllable and still appears in any sync group it currently belongs to and in the settings. Disable the player to exclude it everywhere."
+      "description": "Hide this player from the main players list, the dashboard selection menus and the list of players to add to a group. The player remains fully controllable and still appears in any sync group it currently belongs to and in the settings. Disable the player to exclude it everywhere."
     },
     "expose_player_to_ha": {
       "label": "Expose this player to Home Assistant",

@@ -3794,7 +3794,7 @@ class SendspinVisualizerPlayer(SendspinBasePlayer):
 
     _attr_type = PlayerType.VISUALIZER
     # keep in line with SESSION_ONLY_DEFAULTS in controllers/config/player_split.py
-    _attr_hidden_by_default = True
+    _attr_hidden_by_default = False
     _attr_expose_to_ha_by_default = False
     _attr_session_only = True
 
