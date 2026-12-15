@@ -1222,8 +1222,20 @@ class AnnouncementsMixin(_PlayerControllerBase):
         """Wait for the audio of an announcement, failing the announcement when it has none."""
         if await render.wait_ready():
             return
-        failure = render.failure or f"{render.announcement_url}: no audio received"
-        raise PlayerCommandFailed(f"Could not load the announcement from {failure}")
+        if render.failure is None:
+            raise PlayerCommandFailed(
+                f"No audio was received from {render.announcement_url} for the announcement",
+                translation_key="announcement_no_audio",
+                translation_owner=self.translation_owner,
+                translation_args=[render.announcement_url],
+            )
+        url, error = render.failure
+        raise PlayerCommandFailed(
+            f"Could not load the announcement from {url}: {error}",
+            translation_key="announcement_source_failed",
+            translation_owner=self.translation_owner,
+            translation_args=[url, error],
+        )
 
     def _members_announcing_in_step(
         self, group_player: Player, volume_level: int | None

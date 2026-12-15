@@ -75,7 +75,7 @@ class AnnouncementRender:
         self._chunks: list[bytes] = []
         self._total_bytes = 0
         self._chime_bytes = 0
-        self._failure: str | None = None
+        self._failure: tuple[str, str] | None = None
         self._closed = False
         self._task: asyncio.Task[None] | None = None
         self._audio_added = asyncio.Condition()
@@ -93,7 +93,7 @@ class AnnouncementRender:
         return _render_key(self.announcement_url, self.pre_announce, self.pre_announce_url)
 
     @property
-    def failure(self) -> str | None:
+    def failure(self) -> tuple[str, str] | None:
         """
         Return why the render stopped early, as the url of the failing source and its error.
 
@@ -191,11 +191,11 @@ class AnnouncementRender:
             # a failed source ends the clip instead of propagating to every reader:
             # they receive whatever was rendered so far (possibly nothing) and stop
             LOGGER.warning("Failed to fetch announcement audio from %s: %s", url, err)
-            self._failure = _describe_failure(url, err)
+            self._failure = (url, _describe_error(err))
         except Exception as err:
             # same reasoning, for anything the ffmpeg helper did not wrap in an AudioError
             LOGGER.exception("Error rendering announcement audio from %s", url)
-            self._failure = _describe_failure(url, err)
+            self._failure = (url, _describe_error(err))
         finally:
             async with self._audio_added:
                 self._ready.set()
@@ -362,8 +362,8 @@ def _announce_data_key(announce_data: AnnounceData) -> str:
     )
 
 
-def _describe_failure(url: str, err: Exception) -> str:
-    """Return the url of a source that failed, with the last line of its error."""
+def _describe_error(err: Exception) -> str:
+    """Return the last line of the error a source failed with."""
     # the error of ffmpeg holds the tail of its log, which ends with why it gave up
     lines = str(err).strip().splitlines()
-    return f"{url}: {lines[-1].strip()}" if lines else url
+    return lines[-1].strip() if lines else err.__class__.__name__

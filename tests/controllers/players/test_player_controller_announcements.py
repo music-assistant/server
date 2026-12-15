@@ -457,7 +457,7 @@ NOT_FOUND = "Error opening input files: Server returned 404 Not Found"
 def _without_audio(render: MagicMock, url: str, error: str | None = NOT_FOUND) -> None:
     """Let a mocked render report no announcement audio, with the error (if any) of its source."""
     render.announcement_url = url
-    render.failure = f"{url}: {error}" if error else None
+    render.failure = (url, error) if error else None
     render.wait_ready = AsyncMock(return_value=False)
 
 
@@ -3047,12 +3047,30 @@ class TestAnnouncementInPlace:
         assert "its playback ended, skipping it" in caplog.text
 
     @pytest.mark.parametrize(
-        ("error", "reason"),
-        [(NOT_FOUND, NOT_FOUND), (None, "no audio received")],
+        ("error", "message", "translation_key", "translation_args"),
+        [
+            (
+                NOT_FOUND,
+                f"Could not load the announcement from http://test/clip.mp3: {NOT_FOUND}",
+                "announcement_source_failed",
+                ["http://test/clip.mp3", NOT_FOUND],
+            ),
+            (
+                None,
+                "No audio was received from http://test/clip.mp3 for the announcement",
+                "announcement_no_audio",
+                ["http://test/clip.mp3"],
+            ),
+        ],
         ids=["source failed", "source too slow"],
     )
     async def test_announcement_in_place_without_audio_fails(
-        self, mock_mass: MagicMock, error: str | None, reason: str
+        self,
+        mock_mass: MagicMock,
+        error: str | None,
+        message: str,
+        translation_key: str,
+        translation_args: list[str],
     ) -> None:
         """An announcement whose source delivered no audio fails instead of playing in place."""
         controller, _group, m1, _m2 = self._setup(mock_mass)
@@ -3067,9 +3085,9 @@ class TestAnnouncementInPlace:
         with pytest.raises(PlayerCommandFailed) as err:
             await controller.play_announcement("m1", "http://test/clip.mp3")
 
-        assert str(err.value) == (
-            f"Could not load the announcement from http://test/clip.mp3: {reason}"
-        )
+        assert str(err.value) == message
+        assert err.value.translation_key == translation_key
+        assert err.value.translation_args == translation_args
         native.assert_not_awaited()
         default_path.assert_not_awaited()
         renderer.unregister.assert_awaited_once_with("m1", render)

@@ -269,7 +269,8 @@ async def test_an_announcement_source_that_fails_leaves_no_audio_to_play(
         # the chime was rendered all the same
         assert render.duration == (1.0 if pre_announce else 0.0)
         assert render.failure == (
-            "http://test/announcement.mp3: Error opening input files: Server returned 404 Not Found"
+            "http://test/announcement.mp3",
+            "Error opening input files: Server returned 404 Not Found",
         )
         await renderer.release(render)
 
@@ -283,7 +284,8 @@ async def test_a_chime_that_fails_is_named_as_the_failing_source() -> None:
         render = renderer.acquire(_announce_data(pre_announce=True))
         assert await render.wait_ready() is False
         assert render.failure == (
-            "http://test/chime.mp3: Error opening input files: Server returned 404 Not Found"
+            "http://test/chime.mp3",
+            "Error opening input files: Server returned 404 Not Found",
         )
         await renderer.release(render)
 
