@@ -41,6 +41,11 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
 
 QUEUE_PAGE_SIZE = 500
+# how far back the per hour guard of a section looks
+GUARD_WINDOW_SECONDS = 3600
+# song position of a break that aired outside the queue as it stands, far enough back that
+# the songs guard never holds on it
+AIRED_ELSEWHERE_SONG = -1_000_000
 
 # result of one splice attempt. only "gap_gone" leaves its gap unserved: a gap that already
 # holds a clip is served, and one that slipped behind the player can never be served again
@@ -458,7 +463,7 @@ class AIRadioQueueDJMixin:
         timing_head = queue.current_index if start_index is None else None
         elapsed = queue.corrected_elapsed_time
         seed, songs_before_window = self._dj_guard_seed(
-            items, window_start, play_head, timing_head, elapsed, now
+            items, window_start, play_head, timing_head, elapsed, now, state.aired_sections
         )
         window_seconds = self._dj_seconds_until(items, window_start, timing_head, elapsed)
         window_tracks = [
@@ -778,9 +783,11 @@ class AIRadioQueueDJMixin:
         timing_head: int | None,
         elapsed: float,
         now: float,
+        aired_sections: dict[str, list[float]],
     ) -> tuple[dict[str, list[tuple[int, float]]], int]:
         """Return the guard history of the breaks before the window and its song count."""
         history: dict[str, list[tuple[int, float]]] = {}
+        aired_in_queue: set[float] = set()
         songs = 0
         for index, item in enumerate(items[:window_start]):
             attributes = item.extra_attributes
@@ -792,6 +799,7 @@ class AIRadioQueueDJMixin:
             aired_at = attributes.get(ATTR_AIRED_AT)
             if play_head is not None and index <= play_head and aired_at is not None:
                 minute = float(aired_at) / 60.0
+                aired_in_queue.add(float(aired_at))
             elif play_head is not None and index < play_head:
                 # behind the play head without a stamp, so it never aired
                 continue
@@ -802,6 +810,16 @@ class AIRadioQueueDJMixin:
                 minute = (now + seconds) / 60.0
             for section_id in str(section_ids).split(","):
                 history.setdefault(section_id, []).append((songs, minute))
+        # a break whose clip left the queue, or plays again, still aired: it counts for the
+        # per hour guard and goes in front, so the songs guard keeps reading the queue's own
+        for section_id, aired_times in aired_sections.items():
+            earlier = [
+                (AIRED_ELSEWHERE_SONG, aired_at / 60.0)
+                for aired_at in aired_times
+                if aired_at not in aired_in_queue
+            ]
+            if earlier:
+                history[section_id] = earlier + history.get(section_id, [])
         return history, songs
 
     def _dj_seconds_until(
@@ -832,7 +850,16 @@ class AIRadioQueueDJMixin:
         if state.airing_clip_id == current.queue_item_id:
             return
         state.airing_clip_id = current.queue_item_id
-        current.extra_attributes[ATTR_AIRED_AT] = time.time()
+        aired_at = time.time()
+        current.extra_attributes[ATTR_AIRED_AT] = aired_at
+        section_ids = str(current.extra_attributes.get(ATTR_SECTION_IDS) or "")
+        for section_id in filter(None, section_ids.split(",")):
+            last_hour = [
+                earlier
+                for earlier in state.aired_sections.get(section_id, [])
+                if aired_at - earlier < GUARD_WINDOW_SECONDS
+            ]
+            state.aired_sections[section_id] = [*last_hour, aired_at]
         # the signal is what marks the items cache dirty and schedules the persist
         self.mass.player_queues.signal_update(queue_id, items_changed=True)
 

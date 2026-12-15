@@ -2635,6 +2635,40 @@ async def test_the_hourly_guard_counts_wall_clock_minutes_since_the_aired_break(
     assert first_news.extra_attributes[ATTR_GAP_NEXT_ID] == tracks[expected_track].queue_item_id
 
 
+async def test_the_hourly_guard_holds_across_a_queue_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """News that aired keeps its hour when a new queue replaces the one it aired in."""
+    now = 10_000_000.0
+    monkeypatch.setattr(queue_dj, "time", SimpleNamespace(time=lambda: now))
+    old = [FakeQueueItem(f"Old {index}", duration=240) for index in range(3)]
+    clip = _aired_news_clip(old[1].queue_item_id, aired_at=0.0)
+    dummy = _news_dj(tmp_path, [old[0], clip, *old[1:]], current_index=1, index_in_buffer=1)
+    queues = dummy.player_queues
+    queues._queue.current_item = clip
+    queues._queue.state = PlaybackState.PLAYING
+    await dummy._on_dj_queue_event(MassEvent(EventType.QUEUE_UPDATED, "queue-1"))
+    await asyncio.gather(*dummy.mass.tasks)
+    assert clip.extra_attributes[ATTR_AIRED_AT] == now
+
+    # ten minutes later a new queue replaces the old one: track k starts 4 * k minutes on
+    monkeypatch.setattr(queue_dj, "time", SimpleNamespace(time=lambda: now + 600))
+    fresh = [FakeQueueItem(f"Song {index}", duration=240) for index in range(16)]
+    queues._items = list(fresh)
+    queues._queue.current_index = 0
+    queues._queue.index_in_buffer = 0
+    queues._queue.current_item = fresh[0]
+    await dummy._replan_queue("queue-1")
+
+    announced = [
+        item.extra_attributes[ATTR_GAP_NEXT_ID]
+        for item in queues._items
+        if item.extra_attributes.get(ATTR_QUEUE_DJ)
+    ]
+    # 52 minutes from now is the first gap more than an hour after the news aired
+    assert announced == [fresh[13].queue_item_id]
+
+
 async def test_a_repaired_hourly_clip_frees_its_region(tmp_path: Path) -> None:
     """A stale hourly clip the repair deletes leaves no guard weight behind."""
     tracks = [_track(index) for index in range(6)]
