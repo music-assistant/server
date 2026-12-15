@@ -774,6 +774,22 @@ async def test_a_take_back_that_fails_after_a_newer_start_leaves_that_start_alon
     restart_mid_stream.assert_not_called()
 
 
+async def test_a_take_back_that_fails_during_a_pause_leaves_the_parked_stream_alone() -> None:
+    """The resume flushes a parked stream, so the audio that was not taken back never plays."""
+    bridge = _make_bridge(clock_now_us=SENDSPIN_EPOCH_US)
+    transport = _transport(bridge)
+    _anchor_with_audio(transport, written_s=4.0, queued_s=2.0, late_bytes=None)
+    tasks = _capture_tasks(bridge)
+    bridge._on_bridge_stream_clear_from(SENDSPIN_EPOCH_US + 3_000_000)
+    # paused while the take-back waits for its answer
+    bridge._parked = True
+
+    with patch.object(transport, "restart_mid_stream") as restart_mid_stream:
+        await tasks[0]
+
+    restart_mid_stream.assert_not_called()
+
+
 async def test_a_take_back_from_a_cli_that_is_gone_is_left_to_the_recovery_of_its_transport() -> (
     None
 ):

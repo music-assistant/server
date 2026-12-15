@@ -2447,8 +2447,13 @@ class _BridgeTransport:
         :param take_back: Has the stream take that audio back (see replace_written_audio).
         """
         late_bytes = await take_back
-        if self._airplay_stream is not stream or self._airplay_stream_start_task is not start_task:
-            # a newer start anchors the stream on the audio as it is now
+        if (
+            self._airplay_stream is not stream
+            or self._airplay_stream_start_task is not start_task
+            or self._bridge._parked
+        ):
+            # a newer start anchors the stream on the audio as it is now, and the resume
+            # flushes a parked stream before it plays again
             return
         bytes_per_second = BRIDGE_SAMPLE_RATE * BRIDGE_CHANNELS * BRIDGE_BYTES_PER_SAMPLE
         if late_bytes is None:
