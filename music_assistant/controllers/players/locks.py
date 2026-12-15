@@ -111,6 +111,18 @@ class PlayerLocksMixin(_PlayerControllerBase):
         """
         return self.holds_player_lock(self._playback_owner_id(player_id))
 
+    def is_player_locked(
+        self, player_id: str, purpose: PlayerLockPurpose = PlayerLockPurpose.PLAYBACK
+    ) -> bool:
+        """
+        Return whether a command holds a player's lock.
+
+        :param player_id: The player whose lock to check.
+        :param purpose: The lock's category.
+        """
+        lock = self._player_command_locks.get(f"{purpose.value}_{player_id}")
+        return lock is not None and lock.locked()
+
     @contextlib.asynccontextmanager
     async def get_group_and_player_lock(self, player_id: str) -> AsyncIterator[None]:
         """

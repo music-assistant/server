@@ -1378,13 +1378,14 @@ async def test_a_formed_sync_group_keeps_its_leader_when_it_can_not_take_a_membe
     """
     _, (kitchen, office, den) = await _speakers(scenario, "Kitchen", "Office", "Den")
     kitchen_id, office_id, den_id = (_player_id(scenario, x) for x in (kitchen, office, den))
-    group_id = await _sync_group(scenario, kitchen_id, office_id, den_id)
+    group_id = await _sync_group(scenario, kitchen_id, den_id)
     await scenario.play(group_id)
     await scenario.idle()
-    # the leader's device drops a member
-    await scenario.report(kitchen, group_members=["sonos_kitchen", "sonos_den"])
-    await scenario.idle()
     _refuse_members(kitchen)
+    # the group keeps a member the user adds, also when its leader refuses it
+    with pytest.raises(PlayerCommandFailed, match="Cannot add a member to Kitchen"):
+        await scenario.mass.players.cmd_set_members(group_id, player_ids_to_add=[office_id])
+    await scenario.idle()
 
     play = await scenario.command(scenario.mass.player_queues.play_media(group_id, TEST_TRACK_URI))
     await scenario.advance(1)
