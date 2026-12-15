@@ -98,6 +98,7 @@ class DLNAPlayerProvider(PlayerProvider):
                 "available": player.available,
                 "eventing": not player.force_poll,
                 "last_seen_age_sec": round(now - player.last_seen),
+                "listed_formats": player.listed_formats,
             }
             for player in self.protocols
             if isinstance(player, DLNAPlayer)

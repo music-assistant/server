@@ -179,7 +179,9 @@ def _controller(**queue_kwargs: Any) -> Any:
     ctrl.get_config_value = Mock(return_value=QueueOption.REPLACE.value)  # type: ignore[method-assign]
     ctrl._managed_pool = Mock()
     ctrl._managed_pool.fill = AsyncMock(
-        side_effect=lambda *_args, **_kwargs: [_track(item_id) for item_id in ALBUM_TRACKS]
+        side_effect=lambda *_args, **_kwargs: [
+            ResolvedItem(_track(item_id)) for item_id in ALBUM_TRACKS
+        ]
     )
     ctrl._managed_pool.blend = AsyncMock(return_value=[])
     ctrl._smart_shuffle = Mock()

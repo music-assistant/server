@@ -65,6 +65,9 @@ class PlayerQueueData:
     # the full media items behind the queue's dynamic `sources`; mutated as finite sources are
     # added and retired, projected onto the lighter `queue.sources` for the wire
     source_items: list[MediaItemType] = field(default_factory=list)
+    # the finite sources the managed pool used up, listed behind `source_items` on the wire while
+    # the current or an upcoming item still comes from them. Persisted.
+    retired_source_items: list[MediaItemType] = field(default_factory=list)
     # the parent media items the user enqueued; the seed for autoplay's "similar" mode.
     # Persisted so autoplay survives a restart.
     enqueued_media_items: list[MediaItemType] = field(default_factory=list)
@@ -192,6 +195,7 @@ class PlayerQueueData:
             "enqueued_media_items": [item.to_dict() for item in self.enqueued_media_items],
             "credited_albums": sorted(self.credited_albums),
             "source_items": [item.to_dict() for item in self.source_items],
+            "retired_source_items": [item.to_dict() for item in self.retired_source_items],
             "userid": self.userid,
             "autoplay_override": self.autoplay_override,
             "crossfade_override": self.crossfade_override,
@@ -263,6 +267,13 @@ class PlayerQueueData:
             if not isinstance(item, ItemMapping)
         ]
         source_items = cls._source_items_from_cache(state_data, queue, enqueued_media_items)
+        retired_source_items = [
+            item
+            for item in cls._deserialize_media(
+                state_data.get("retired_source_items"), queue.queue_id, "retired source item"
+            )
+            if not isinstance(item, ItemMapping)
+        ]
         queue.is_dynamic = has_dynamic_source(source_items)
         items: list[QueueItem] = []
         for item_data in items_data:
@@ -288,6 +299,7 @@ class PlayerQueueData:
             queue=queue,
             items=items,
             source_items=source_items,
+            retired_source_items=retired_source_items,
             enqueued_media_items=enqueued_media_items,
             credited_albums=set(state_data.get("credited_albums") or []),
             userid=state_data.get("userid"),

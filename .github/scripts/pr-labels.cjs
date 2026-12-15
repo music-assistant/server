@@ -7,12 +7,13 @@ const KNOWN = [
   'maintenance', 'ci', 'dependencies', 'documentation',
 ];
 
+// Optional label nominating a PR for the release blog post, on top of the type label.
+const NOTEWORTHY = 'noteworthy-change';
+
 // Returns { label } for a ticked box, { existing } for a known label already on the PR, else { error }.
 function chooseLabel(pr) {
-  const re = /^\s*-\s*\[x\][^`\n]*`([^`]+)`/gim;
   const ticked = [];
-  for (const m of (pr.body || '').matchAll(re)) {
-    const name = m[1].trim();
+  for (const name of tickedNames(pr)) {
     if (KNOWN.includes(name) && !ticked.includes(name)) {
       ticked.push(name);
     }
@@ -44,4 +45,14 @@ function chooseLabel(pr) {
   };
 }
 
-module.exports = { KNOWN, chooseLabel };
+function isNoteworthy(pr) {
+  return tickedNames(pr).includes(NOTEWORTHY);
+}
+
+// The backticked name of each ticked checkbox bullet in the PR description.
+function tickedNames(pr) {
+  const re = /^\s*-\s*\[x\][^`\n]*`([^`]+)`/gim;
+  return [...(pr.body || '').matchAll(re)].map(m => m[1].trim());
+}
+
+module.exports = { KNOWN, NOTEWORTHY, chooseLabel, isNoteworthy };
