@@ -106,8 +106,11 @@ jobs:
         env:
           IMAGE: ghcr.io/${{ github.repository_owner }}/base:${{ inputs.version }}
         run: |
-          if docker buildx imagetools inspect "$IMAGE" > /dev/null 2>&1; then
+          if OUTPUT=$(docker buildx imagetools inspect "$IMAGE" 2>&1); then
             echo "::error::$IMAGE already exists, pick the next version"
+            exit 1
+          elif [[ "$OUTPUT" != *"$IMAGE: not found"* ]]; then
+            echo "::error::Could not check whether $IMAGE exists: $OUTPUT"
             exit 1
           fi
 
