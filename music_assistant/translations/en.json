@@ -2571,7 +2571,6 @@
   "provider.plex_connect.config_entries.player_name.label": "Player Name in Plex",
   "provider.plex_connect.config_entries.plex_provider_id.description": "Select the Plex music source to use for this connection.",
   "provider.plex_connect.config_entries.plex_provider_id.label": "Plex music source",
-  "provider.plex_connect.config_entries.plextv_divider.label": "",
   "provider.plex_connect.config_entries.plextv_link_code.label": "Open https://plex.tv/link (signed in to your Plex account) and enter code: {0}",
   "provider.plex_connect.config_entries.plextv_link_intro.label": "If this player does not show up in the Plexamp mobile apps (iOS/Android), link it with your Plex account to register it on plex.tv. On some networks the mobile apps only list players registered on plex.tv, while desktop and web apps discover this player on the local network without linking.",
   "provider.plex_connect.config_entries.plextv_link_status.label": "plex.tv link status",
