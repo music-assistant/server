@@ -20,7 +20,7 @@ from music_assistant_models.media_items import (
 )
 from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 
-from music_assistant.constants import EXTERNAL_ID_PROVIDER
+from music_assistant.constants import ATTR_MIXED_IN, EXTERNAL_ID_PROVIDER
 from music_assistant.controllers.player_queues.constants import (
     PLAY_REQUEST_RESOLVE_TIMEOUT,
     RUNNING_LOW_ITEMS,
@@ -385,6 +385,20 @@ def played_from_album(queue_item: QueueItem) -> ItemMapping | None:
     if container is None or container.media_type != MediaType.ALBUM:
         return None
     return container
+
+
+def played_as_part_of_album(queue_item: QueueItem) -> ItemMapping | None:
+    """
+    Return the album a queue item plays as part of, if it plays as part of one.
+
+    That is the album it was played from, unless a mix (a dynamic queue) picked it from that
+    album: the mix spreads the songs it picks among its other songs, so those play on their own.
+
+    :param queue_item: The queue item to check.
+    """
+    if queue_item.extra_attributes.get(ATTR_MIXED_IN):
+        return None
+    return played_from_album(queue_item)
 
 
 def album_release_order(album: Album) -> tuple[bool, int, str, str]:

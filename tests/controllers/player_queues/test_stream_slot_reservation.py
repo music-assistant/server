@@ -27,6 +27,7 @@ from music_assistant_models.media_items import ProviderMapping
 from music_assistant_models.streamdetails import StreamDetails
 
 import music_assistant.models.music_provider as music_provider_mod
+from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.streams.item_claims import ItemClaim
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.models.music_provider import (
@@ -504,7 +505,7 @@ async def test_a_paused_queue_that_replaces_its_tracks_keeps_the_stream(
     if dynamic:
         assert new_track.media_item is not None
         rig.queues._managed_pool = SimpleNamespace(  # type: ignore[assignment]
-            fill=AsyncMock(return_value=[new_track.media_item])
+            fill=AsyncMock(return_value=[ResolvedItem(new_track.media_item)])
         )
         rig.queues.is_smart_shuffle_active = MagicMock(return_value=False)  # type: ignore[method-assign]
         rig.queues.update_next_item_on_player = MagicMock()  # type: ignore[method-assign]
@@ -553,7 +554,7 @@ async def test_a_paused_queue_that_plays_now_keeps_the_stream_its_next_track_hel
     if dynamic:
         assert new_track.media_item is not None
         rig.queues._managed_pool = SimpleNamespace(  # type: ignore[assignment]
-            fill=AsyncMock(return_value=[new_track.media_item])
+            fill=AsyncMock(return_value=[ResolvedItem(new_track.media_item)])
         )
         rig.queues.is_smart_shuffle_active = MagicMock(return_value=False)  # type: ignore[method-assign]
         rig.queues.update_next_item_on_player = MagicMock()  # type: ignore[method-assign]

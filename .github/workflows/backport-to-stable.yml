@@ -35,7 +35,7 @@ jobs:
     steps:
       - name: Check out the PR lookup
         if: github.event_name == 'workflow_run'
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           sparse-checkout: .github/scripts
           persist-credentials: false
@@ -120,7 +120,7 @@ jobs:
         include: ${{ fromJSON(needs.find.outputs.prs) }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0  # Needed for full git history
 
