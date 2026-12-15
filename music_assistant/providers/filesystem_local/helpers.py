@@ -305,6 +305,26 @@ def is_later_chapter_file(tags: AudioTags) -> bool:
     return track_num is not None and track_num > 1
 
 
+# a disc folder of an audiobook (Disc 1, CD 2, Disk 3, Disc004); unlike a music album, a volume
+# of an audiobook is a book of its own
+_AUDIOBOOK_DISC_FOLDER_RE = re.compile(r"^(?:disc|disk|cd)[\s._-]*\d+\b", re.IGNORECASE)
+
+
+def get_audiobook_folder(folder: str) -> str:
+    """
+    Return the folder of the book that the audiobook files in the given folder belong to.
+
+    A disc folder (Disc 1, CD 2, Disk 3) inside another folder belongs to the book of that
+    folder, any other folder holds a book of its own.
+
+    :param folder: The folder that holds the files, relative to the source.
+    """
+    parent, name = os.path.split(folder)
+    if parent and _AUDIOBOOK_DISC_FOLDER_RE.match(name.strip()):
+        return parent
+    return folder
+
+
 def get_valid_isrcs(isrcs: Iterable[str], path: str, log: logging.Logger) -> list[str]:
     """
     Return the valid ISRCs, logging a warning for each invalid one that is discarded.

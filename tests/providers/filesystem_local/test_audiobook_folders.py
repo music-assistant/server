@@ -19,15 +19,20 @@ PARSE_TAGS_TARGET = "music_assistant.providers.filesystem_local.async_parse_tags
 BOOK_FOLDER = "Author/Book"
 
 
-def _make_tags(file_name: str, track: int | None, disc: int | None = None) -> AudioTags:
+def _make_tags(
+    file_name: str, track: int | None, disc: int | None = None, album: str | None = "Book"
+) -> AudioTags:
     """
-    Build the tags of a chapter file of the book, titled after the file.
+    Build the tags of a chapter file of the book, titled after its path without extension.
 
-    :param file_name: The name of the file.
+    :param file_name: The path of the file in the book folder.
     :param track: The track number of the file, None when the file has no track tag.
     :param disc: The disc number of the file, None when the file has no disc tag.
+    :param album: The album tag of the file, None when the file has no album tag.
     """
-    tags = {"album": "Book", "title": Path(file_name).stem}
+    tags = {"title": str(Path(file_name).with_suffix(""))}
+    if album is not None:
+        tags["album"] = album
     if track is not None:
         tags["track"] = str(track)
     if disc is not None:
@@ -47,28 +52,29 @@ def _make_tags(file_name: str, track: int | None, disc: int | None = None) -> Au
 
 
 async def _parse_folder(
-    mass: MusicAssistant, folder: Path, files: dict[str, AudioTags]
+    mass: MusicAssistant, folder: Path, files: dict[str, AudioTags], book_folder: str = BOOK_FOLDER
 ) -> list[Audiobook]:
     """
     Parse every file of a book folder as an audiobook and return the books they give.
 
     :param mass: The server the source belongs to.
     :param folder: The folder of the source.
-    :param files: The tags of each file in the book folder, by file name.
+    :param files: The tags of each file in the book folder, by its path in the book folder.
+    :param book_folder: The book folder, relative to the folder of the source.
     """
     for name in files:
-        (folder / BOOK_FOLDER / name).parent.mkdir(parents=True, exist_ok=True)
-        (folder / BOOK_FOLDER / name).write_bytes(b"dummy audio")
+        (folder / book_folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / book_folder / name).write_bytes(b"dummy audio")
     provider = make_provider(mass, folder)
     provider.cache = MagicMock(get=AsyncMock(return_value=None), set=AsyncMock())
 
     async def _parse(path: str, _size: int | None = None, **_kwargs: Any) -> AudioTags:
-        return files[Path(path).name]
+        return files[Path(path).relative_to(folder / book_folder).as_posix()]
 
     books: list[Audiobook] = []
     with patch(PARSE_TAGS_TARGET, AsyncMock(side_effect=_parse)):
         for name, tags in files.items():
-            file_item = await provider.resolve(f"{BOOK_FOLDER}/{name}")
+            file_item = await provider.resolve(str(Path(book_folder, name)))
             try:
                 books.append(await provider._parse_audiobook(file_item, tags))
             except IsChapterFile:
@@ -156,3 +162,89 @@ async def test_restarting_track_numbers_follow_the_numbers_in_the_file_names(
 
     assert [book.item_id for book in books] == [f"{BOOK_FOLDER}/Part 1 - 1.mp3"]
     assert _chapter_names(books[0]) == [Path(name).stem for name in files]
+
+
+async def test_disc_folders_give_one_book_in_disc_order(
+    mass_minimal: MusicAssistant, tmp_path: Path
+) -> None:
+    """The disc folders of a book with disc tags give one book in disc and track order."""
+    files = {
+        f"Disc {disc}/{track:02d}.mp3": _make_tags(f"Disc {disc}/{track:02d}.mp3", track, disc)
+        for disc in (1, 2)
+        for track in (1, 2, 3)
+    }
+
+    books = await _parse_folder(mass_minimal, tmp_path, files)
+
+    assert [book.item_id for book in books] == [f"{BOOK_FOLDER}/Disc 1/01.mp3"]
+    assert _chapter_names(books[0]) == [str(Path(name).with_suffix("")) for name in files]
+
+
+async def test_disc_folders_without_disc_tags_give_one_book_in_folder_order(
+    mass_minimal: MusicAssistant, tmp_path: Path
+) -> None:
+    """Disc folders whose track numbers restart without disc tags give one book in their order."""
+    files = {
+        f"CD{disc}/{track:02d}.mp3": _make_tags(f"CD{disc}/{track:02d}.mp3", track)
+        for disc in (1, 2, 10)
+        for track in (1, 2)
+    }
+
+    books = await _parse_folder(mass_minimal, tmp_path, files)
+
+    assert [book.item_id for book in books] == [f"{BOOK_FOLDER}/CD1/01.mp3"]
+    assert _chapter_names(books[0]) == [str(Path(name).with_suffix("")) for name in files]
+
+
+async def test_volume_folders_are_books_of_their_own(
+    mass_minimal: MusicAssistant, tmp_path: Path
+) -> None:
+    """The volume folders of a series give a book each, also when their album tags match."""
+    files = {
+        f"Volume {volume}/{track:02d}.mp3": _make_tags(f"Volume {volume}/{track:02d}.mp3", track)
+        for volume in (1, 2)
+        for track in (1, 2)
+    }
+
+    books = await _parse_folder(mass_minimal, tmp_path, files)
+
+    assert [book.item_id for book in books] == [
+        f"{BOOK_FOLDER}/Volume 1/01.mp3",
+        f"{BOOK_FOLDER}/Volume 2/01.mp3",
+    ]
+    assert [_chapter_names(book) for book in books] == [
+        ["Volume 1/01", "Volume 1/02"],
+        ["Volume 2/01", "Volume 2/02"],
+    ]
+
+
+async def test_a_book_in_disc_folders_without_album_tag_is_named_after_its_folder(
+    mass_minimal: MusicAssistant, tmp_path: Path
+) -> None:
+    """A book in disc folders without album tag takes the name of the folder above its discs."""
+    files = {
+        f"CD{disc}/{track:02d}.mp3": _make_tags(f"CD{disc}/{track:02d}.mp3", track, album=None)
+        for disc in (1, 2)
+        for track in (1, 2)
+    }
+
+    books = await _parse_folder(mass_minimal, tmp_path, files)
+
+    assert [(book.item_id, book.name) for book in books] == [(f"{BOOK_FOLDER}/CD1/01.mp3", "Book")]
+    assert len(_chapter_names(books[0])) == 4
+
+
+async def test_disc_folders_at_the_root_of_the_source_are_books_of_their_own(
+    mass_minimal: MusicAssistant, tmp_path: Path
+) -> None:
+    """A disc folder at the root of the source has no folder above it to join, so holds a book."""
+    files = {
+        f"CD{disc}/{track:02d}.mp3": _make_tags(f"CD{disc}/{track:02d}.mp3", track, disc)
+        for disc in (1, 2)
+        for track in (1, 2)
+    }
+
+    books = await _parse_folder(mass_minimal, tmp_path, files, book_folder="")
+
+    assert [book.item_id for book in books] == ["CD1/01.mp3", "CD2/01.mp3"]
+    assert [_chapter_names(book) for book in books] == [["CD1/01", "CD1/02"], ["CD2/01", "CD2/02"]]

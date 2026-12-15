@@ -182,6 +182,7 @@ from .helpers import (
     get_absolute_path,
     get_album_dir,
     get_artist_dir,
+    get_audiobook_folder,
     get_folder_signature,
     get_relative_path,
     get_valid_isrcs,
@@ -1887,22 +1888,26 @@ class LocalFileSystemProvider(MusicProvider):
         Return the audiobook files that need to be read again, each with its stored checksum.
 
         A book that takes its chapters from its own file is stored with the checksum of that
-        file. Any other book takes them from the audio files in its folder, so it is stored
-        with the signature of that folder, which covers the folder's artwork too.
+        file. Any other book takes them from the audio files in its audiobook folder and its
+        disc folders, so it is stored with the signature of those folders, which covers their
+        artwork too.
 
         :param files: The audiobook files found by the scan.
         :param metadata_files: The local metadata files (NFO/images) found by the scan.
         :param file_checksums: Previously stored checksum per provider item id.
         :param cur_filenames: Receives the unchanged files.
-        :param folder_signatures: Receives the signature of every folder holding one of the files.
+        :param folder_signatures: Receives the signature of every audiobook folder holding one
+            of the files.
         """
         files_by_folder: dict[str, list[FileSystemItem]] = {}
         for item in files:
-            files_by_folder.setdefault(item.relative_parent_path, []).append(item)
+            book_folder = get_audiobook_folder(item.relative_parent_path)
+            files_by_folder.setdefault(book_folder, []).append(item)
         artwork_by_folder: dict[str, list[FileSystemItem]] = {}
         for item in metadata_files:
-            if is_image_file(item) and item.relative_parent_path in files_by_folder:
-                artwork_by_folder.setdefault(item.relative_parent_path, []).append(item)
+            book_folder = get_audiobook_folder(item.relative_parent_path)
+            if is_image_file(item) and book_folder in files_by_folder:
+                artwork_by_folder.setdefault(book_folder, []).append(item)
         changed: list[tuple[FileSystemItem, str | None]] = []
         for folder, folder_files in files_by_folder.items():
             signature = get_folder_signature([*folder_files, *artwork_by_folder.get(folder, [])])
@@ -1913,7 +1918,7 @@ class LocalFileSystemProvider(MusicProvider):
             # a book stored with this signature saw the folder as it is now, so the files
             # that are no book of their own (its chapters) are unchanged too
             folder_unchanged = signature in prev_checksums.values()
-            file_names = [item.filename for item in folder_files]
+            file_paths = [get_relative_path(folder, item.relative_path) for item in folder_files]
             # a multi-file book stored before folder signatures existed only carries the
             # checksum of its own file, so a folder with chapter files is read once more
             reparse = (
@@ -1931,12 +1936,12 @@ class LocalFileSystemProvider(MusicProvider):
                     and sum(checksum is not None for checksum in prev_checksums.values()) > 1
                 )
                 # an earlier version ordered the chapter files of a book by their plain names,
-                # so a folder of chapter files whose names sort differently now is read once more
+                # so a folder of chapter files whose paths sort differently now is read once more
                 or (
                     self._reparse_file_name_order_folders
                     and folder_unchanged
-                    and sorted(file_names, key=str.lower)
-                    != sorted(file_names, key=natural_sort_key)
+                    and sorted(file_paths, key=str.lower)
+                    != sorted(file_paths, key=natural_sort_key)
                 )
             )
             for item in folder_files:
@@ -2932,7 +2937,9 @@ class LocalFileSystemProvider(MusicProvider):
             if item.ext in AUDIOBOOK_EXTENSIONS and self.media_content_type == "audiobooks":
                 tags = await self._parse_tags(item)
                 folder_signature = (
-                    folder_signatures.get(item.relative_parent_path) if folder_signatures else None
+                    folder_signatures.get(get_audiobook_folder(item.relative_parent_path))
+                    if folder_signatures
+                    else None
                 )
                 try:
                     audiobook = await self._parse_audiobook(item, tags, folder_signature)
@@ -3981,28 +3988,25 @@ class LocalFileSystemProvider(MusicProvider):
         Parse Audiobook details from file tags.
 
         Audiobooks can be single files with embedded chapters or multiple files per folder.
-        A folder of chapter files is one audiobook, held by the first file of its chapters.
+        A folder of chapter files, together with its disc folders (CD1, Disc 2), is one
+        audiobook, held by the first file of its chapters.
 
         :param file_item: The audio file to parse.
         :param tags: The tags of the audio file.
-        :param folder_signature: Signature of the file's folder, stored as change marker of a
-            book that takes its chapters from the files in its folder.
+        :param folder_signature: Signature of the file's audiobook folder, stored as change
+            marker of a book that takes its chapters from the files in that folder.
         :raises IsChapterFile: The file is a chapter of a book held by another file.
         """
         # Skip files that aren't the first chapter.
         if is_later_chapter_file(tags):
             raise IsChapterFile
+        book_folder = get_audiobook_folder(file_item.relative_parent_path)
         if not tags.tags.get("track") and not tags.chapters:
             # No track tag and no embedded chapters -
             # assume part of a multi-file audiobook, only process the first file by name
-            items = await self._scandir(file_item.relative_parent_path)
-            items.sort(key=lambda x: natural_sort_key(x.filename))
-            for item in items:
-                if item.is_dir or item.ext not in AUDIOBOOK_EXTENSIONS:
-                    continue
-                if item.absolute_path != file_item.absolute_path:
-                    raise IsChapterFile
-                break
+            book_files = await self._list_audiobook_files(book_folder)
+            if book_files and book_files[0].absolute_path != file_item.absolute_path:
+                raise IsChapterFile
 
         # For multi-file audiobooks, album tag is the book name, title is the chapter name
         if tags.album:
@@ -4013,7 +4017,7 @@ class LocalFileSystemProvider(MusicProvider):
             sort_name = tags.title_sort
         else:
             # file(s) without tags, use foldername
-            book_name = file_item.parent_name
+            book_name = Path(book_folder).name
             sort_name = None
 
         # collect all chapters
@@ -4091,10 +4095,12 @@ class LocalFileSystemProvider(MusicProvider):
         if recording_mbid := clean_mbid(tags.musicbrainz_recordingid, tags.filename):
             audio_book.mbid = recording_mbid
 
-        # try to fetch additional metadata from the folder
-        if not audio_book.image or not audio_book.metadata.description:
-            # try to get an image by traversing files in the same folder
-            for _item in await self._scandir(file_item.relative_parent_path):
+        # try to fetch additional metadata from the folder, then from the audiobook folder
+        for folder in dict.fromkeys((file_item.relative_parent_path, book_folder)):
+            if audio_book.image and audio_book.metadata.description:
+                break
+            # try to get an image by traversing files in this folder
+            for _item in await self._scandir(folder):
                 if "." not in _item.relative_path or _item.is_dir:
                     continue
                 if _item.ext in IMAGE_EXTENSIONS and not audio_book.image:
@@ -4816,12 +4822,14 @@ class LocalFileSystemProvider(MusicProvider):
         Return the duration and chapters of an audiobook, and whether its own file holds them.
 
         Chapter sources in order of preference:
-        1. Multiple files with track tags - sorted by disc and track number, or by file name
+        1. Multiple files with track tags - sorted by disc and track number, or by file path
            when those numbers repeat
         2. Single file with embedded chapters - use embedded chapter markers
-        3. Multiple files without track tags - sorted by file name (fallback)
+        3. Multiple files without track tags - sorted by file path (fallback)
 
-        File names sort with their numbers in numeric order (Part 2 before Part 10).
+        The files of a book are the audio files in its audiobook folder and in its disc folders.
+        Their paths sort with their numbers in numeric order (Part 2 before Part 10, CD2 before
+        CD10).
 
         :raises IsChapterFile: The file is a chapter of a book held by another file.
         """
@@ -4833,15 +4841,8 @@ class LocalFileSystemProvider(MusicProvider):
         chapter_file_items: list[tuple[FileSystemItem, AudioTags]] = []
         untagged_file_items: list[tuple[FileSystemItem, AudioTags]] = []
 
-        items = await self._scandir(audiobook_file_item.relative_parent_path)
-        # not every source lists its files in this order
-        items.sort(key=lambda x: natural_sort_key(x.filename))
-
-        for item in items:
-            if "." not in item.relative_path or item.is_dir:
-                continue
-            if item.ext not in AUDIOBOOK_EXTENSIONS:
-                continue
+        book_folder = get_audiobook_folder(audiobook_file_item.relative_parent_path)
+        for item in await self._list_audiobook_files(book_folder):
             item_tags = await self._parse_tags(item)
             if not (tags.album == item_tags.album or (item_tags.tags.get("title") is None)):
                 continue
@@ -4859,7 +4860,7 @@ class LocalFileSystemProvider(MusicProvider):
                 (item_tags.disc or 0, item_tags.track or 0) for _, item_tags in chapter_file_items
             }
             # numbers that repeat (e.g. tracks restarting per part without disc tags) cannot
-            # order the book, so the files keep their file name order then
+            # order the book, so the files keep their file path order then
             if len(disc_track_numbers) == len(chapter_file_items):
                 chapter_file_items.sort(key=lambda x: (x[1].disc or 0, x[1].track or 0))
             # the first file that its own tags do not mark as a later chapter holds the book
@@ -4945,6 +4946,22 @@ class LocalFileSystemProvider(MusicProvider):
             category=CACHE_CATEGORY_AUDIOBOOK_CHAPTERS,
         )
         return total_duration, chapters, use_embedded
+
+    async def _list_audiobook_files(self, book_folder: str) -> list[FileSystemItem]:
+        """
+        Return the audio files of the book in an audiobook folder, ordered by their path.
+
+        These are the audio files in the folder and in its disc folders (CD1, Disc 2).
+        """
+        items: list[FileSystemItem] = []
+        for item in await self._scandir(book_folder):
+            items.append(item)
+            if item.is_dir and get_audiobook_folder(item.relative_path) == book_folder:
+                items.extend(await self._scandir(item.relative_path))
+        files = [x for x in items if not x.is_dir and x.ext in AUDIOBOOK_EXTENSIONS]
+        # not every source lists its files in this order
+        files.sort(key=lambda x: natural_sort_key(get_relative_path(book_folder, x.relative_path)))
+        return files
 
     async def _get_podcast_metadata(self, podcast_folder: str) -> dict[str, Any]:
         """Return metadata for a podcast."""
