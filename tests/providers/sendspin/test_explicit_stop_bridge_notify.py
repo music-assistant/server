@@ -6,11 +6,13 @@ that transport warm across stream ends, so seeks and track changes can reuse
 it. At the Sendspin server level a user stop is indistinguishable from those:
 the truthful signal lives in the player commands, so SendspinPlayer.stop() and
 set_members() notify the bridge roles, which is what lets a bridge silence its
-device at once instead of playing out its buffer.
+device at once instead of playing out its buffer. SendspinPlayer.hold() notifies
+a hold instead, which a bridge can ride out with its connection kept.
 """
 
 from __future__ import annotations
 
+from functools import partial
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -27,11 +29,14 @@ def _player_mock() -> MagicMock:
     mock.api.group.stop = AsyncMock()
     mock.api.group.remove_client = AsyncMock()
     mock.provider.get_protocol = lambda pid, **_: mock.mass.players.get_player(pid)
+    mock._stop_playback = partial(SendspinPlayer._stop_playback, mock)
     return mock
 
 
-def _bridge_role(on_explicit_stop: MagicMock | None) -> BridgePlayerRole:
-    """Build a bridge role with only the explicit-stop callback of interest."""
+def _bridge_role(
+    on_explicit_stop: MagicMock | None, on_hold: MagicMock | None = None
+) -> BridgePlayerRole:
+    """Build a bridge role with only the explicit-stop and hold callbacks of interest."""
     role = BridgePlayerRole(client=MagicMock())
     role.set_callbacks(
         on_audio_chunk=MagicMock(),
@@ -40,6 +45,7 @@ def _bridge_role(on_explicit_stop: MagicMock | None) -> BridgePlayerRole:
         on_stream_start=MagicMock(),
         on_stream_end=MagicMock(),
         on_explicit_stop=on_explicit_stop,
+        on_hold=on_hold,
     )
     return role
 
@@ -55,14 +61,32 @@ async def test_stop_notifies_bridges_between_group_stop_and_session_cancel() -> 
     mock = _player_mock()
     order: list[str] = []
     mock.api.group.stop.side_effect = lambda **_kwargs: order.append("group_stop")
-    mock._notify_bridges_explicit_stop = MagicMock(side_effect=lambda _: order.append("notify"))
+    mock._notify_bridges_explicit_stop = MagicMock(
+        side_effect=lambda *_args, **_kwargs: order.append("notify")
+    )
     mock.playback_session.cancel.side_effect = lambda _reason: order.append("cancel")
 
     await SendspinPlayer.stop(mock)
 
     # the trailing notify only exists for the failed-stop path; here it is a no-op
     assert order == ["group_stop", "notify", "cancel", "notify"]
-    mock._notify_bridges_explicit_stop.assert_called_with(mock.api.group.clients)
+    mock._notify_bridges_explicit_stop.assert_called_with(mock.api.group.clients, hold=False)
+
+
+async def test_hold_notifies_bridges_of_a_hold_where_stop_notifies_a_stop() -> None:
+    """A pause ends the stream as a stop does, and tells the bridges to hold instead."""
+    mock = _player_mock()
+    order: list[str] = []
+    mock.api.group.stop.side_effect = lambda **_kwargs: order.append("group_stop")
+    mock._notify_bridges_explicit_stop = MagicMock(
+        side_effect=lambda _clients, hold: order.append(f"notify hold={hold}")
+    )
+    mock.playback_session.cancel.side_effect = lambda _reason: order.append("cancel")
+
+    await SendspinPlayer.hold(mock)
+
+    assert order == ["group_stop", "notify hold=True", "cancel", "notify hold=True"]
+    mock._notify_bridges_explicit_stop.assert_called_with(mock.api.group.clients, hold=True)
 
 
 async def test_stop_notifies_bridges_even_when_the_group_stop_fails() -> None:
@@ -77,7 +101,9 @@ async def test_stop_notifies_bridges_even_when_the_group_stop_fails() -> None:
     mock = _player_mock()
     order: list[str] = []
     mock.api.group.stop = AsyncMock(side_effect=RuntimeError("transport gone"))
-    mock._notify_bridges_explicit_stop = MagicMock(side_effect=lambda _: order.append("notify"))
+    mock._notify_bridges_explicit_stop = MagicMock(
+        side_effect=lambda *_args, **_kwargs: order.append("notify")
+    )
     mock.playback_session.cancel.side_effect = lambda _reason: order.append("cancel")
 
     with pytest.raises(RuntimeError):
@@ -142,3 +168,27 @@ def test_a_role_without_the_callback_ignores_the_notify() -> None:
     role = _bridge_role(None)
 
     role.notify_explicit_stop()
+
+
+def test_a_hold_reaches_the_hold_callback_of_a_bridge() -> None:
+    """A bridge that can hold gets the hold, not the explicit stop."""
+    mock = _player_mock()
+    on_explicit_stop = MagicMock()
+    on_hold = MagicMock()
+    client = MagicMock()
+    client.roles_by_family.return_value = [_bridge_role(on_explicit_stop, on_hold)]
+
+    SendspinPlayer._notify_bridges_explicit_stop(mock, [client], hold=True)
+
+    on_hold.assert_called_once_with()
+    on_explicit_stop.assert_not_called()
+
+
+def test_a_bridge_without_a_hold_callback_gets_the_explicit_stop() -> None:
+    """A bridge that cannot hold (the Squeezelite bridge) is stopped as before."""
+    on_explicit_stop = MagicMock()
+    role = _bridge_role(on_explicit_stop)
+
+    role.notify_hold()
+
+    on_explicit_stop.assert_called_once_with()

@@ -54,6 +54,7 @@ from .constants import (
     AIRPLAY_SILENT_MEMBER_REJOIN_DELAY,
     AIRPLAY_SILENT_MEMBER_RESET_WINDOW,
     AIRPLAY_SPLICE_LEAD_MARGIN_MS,
+    AIRPLAY_STANDBY_TIMEOUT_MARGIN,
     StreamingProtocol,
 )
 from .helpers import cli_clock_time, player_id_to_mac_address
@@ -322,6 +323,10 @@ class SendspinAirPlayBridge:
         # teardown across that gap lets the next stream reuse the connected
         # binary via flush-refill instead of a cold reconnect.
         self._teardown_timer_id = f"bridge_teardown_{airplay_player.protocol_id}"
+        # Whether the transports are parked for a pause, and the task that parks them,
+        # which a start waits for before it resumes a kept stream.
+        self._parked = False
+        self._park_task: asyncio.Task[None] | None = None
         # Guards the bridge's own registration teardown. Held across the stream
         # teardown, which takes the player's stream_spawn_lock, so a start path
         # must never be wrapped in this one: that would invert the two.
@@ -433,6 +438,7 @@ class SendspinAirPlayBridge:
                 on_stream_end=self._on_bridge_stream_end,
                 on_stream_clear=self._on_bridge_stream_clear,
                 on_explicit_stop=self._on_bridge_explicit_stop,
+                on_hold=self._on_bridge_hold,
                 initial_volume=self.airplay_player.volume_level or 25,
                 initial_muted=bool(self.airplay_player.volume_muted),
             )
@@ -607,6 +613,7 @@ class SendspinAirPlayBridge:
         for transport in self._transports.values():
             transport.reset_for_stream()
         self._is_streaming = True
+        self._parked = False
 
     def _on_bridge_stream_start(self) -> None:
         """
@@ -695,12 +702,16 @@ class SendspinAirPlayBridge:
         the next stream can reuse it via flush-refill. If no new stream arrives
         within the window, the deferred cleanup kills the CLI so AirPlay stops
         instead of draining its buffer. A stop the user asked for skips the
-        window through _on_bridge_explicit_stop.
+        window through _on_bridge_explicit_stop, and a pause parks the devices
+        for the pause timeout through _on_bridge_hold.
         """
         self._is_streaming = False
         self._unplayed.clear()
         for transport in self._transports.values():
             transport.end_stream()
+        if self._parked:
+            # the paused stream ending once more: the park keeps its own window
+            return
         if self._transport_state_empty():
             # A stream end with no transport behind it (an explicit stop already
             # tore it down, or no chunk ever started one): nothing to keep warm
@@ -731,6 +742,7 @@ class SendspinAirPlayBridge:
         this speaker again.
         """
         self.mass.cancel_timer(self._teardown_timer_id)
+        self._parked = False
         if self._is_streaming:
             # A new stream already took the bridge over; the transport belongs to it now.
             return
@@ -741,6 +753,72 @@ class SendspinAirPlayBridge:
             self.airplay_player.display_name,
         )
         self._schedule_cleanup()
+
+    def _on_bridge_hold(self) -> None:
+        """
+        Park the transport for a pause, keeping its connections for the resume.
+
+        The devices stop playing at once, and the next stream resumes on the kept
+        connections as a seek does. Without a next stream, the transport is torn down
+        once the pause timed out. A speaker that cannot be parked has the transport
+        torn down at once, as for an explicit stop.
+        """
+        if self._is_streaming or self._parked or self._transport_state_empty():
+            return
+        if not self._can_reuse_stream_warm():
+            self._on_bridge_explicit_stop()
+            return
+        self.logger.debug("Hold for %s: parking the transport", self.airplay_player.display_name)
+        self._parked = True
+        streams: dict[_BridgeTransport, AirPlayStream] = {}
+        for transport in self._transports.values():
+            if (stream := transport.stream) is None or not transport.warm_eligible:
+                # only the device of a set gets here: it joins again with the next stream
+                transport.release()
+                continue
+            transport.park()
+            streams[transport] = stream
+        self._park_task = self.mass.create_task(self._park(streams))
+        # The stop that ends a pause does not always reach the bridge, so it lets go once
+        # the pause timed out. This replaces the grace window of the stream end.
+        self.mass.call_later(
+            self.mass.player_queues.pause_timeout,
+            self._deferred_cleanup,
+            task_id=self._teardown_timer_id,
+        )
+
+    async def _park(self, streams: dict[_BridgeTransport, AirPlayStream]) -> None:
+        """
+        Send the standby command to the streams of the parked transports.
+
+        :param streams: The stream of each parked transport.
+        """
+        # bounded as a native park is: past the pause timeout the binary ends by itself
+        standby_timeout_ms = (
+            self.mass.player_queues.pause_timeout + AIRPLAY_STANDBY_TIMEOUT_MARGIN
+        ) * 1000
+        command = f"STANDBY_TIMEOUT_MS={standby_timeout_ms}\nACTION=STANDBY"
+        results = await asyncio.gather(
+            *(stream.send_cli_command(command) for stream in streams.values()),
+            return_exceptions=True,
+        )
+        if not self._parked:
+            # a new stream or an explicit stop took the bridge over meanwhile
+            return
+        missed = [
+            transport
+            for transport, delivered in zip(streams, results, strict=True)
+            if delivered is not True
+        ]
+        if any(not transport.silent for transport in missed):
+            self.logger.warning(
+                "Could not park %s for the pause, stopping it instead",
+                self.airplay_player.display_name,
+            )
+            self._on_bridge_explicit_stop()
+            return
+        for transport in missed:
+            transport.release()
 
     def _transport_state_empty(self) -> bool:
         """Return whether no transport of the bridge holds a stream, writer or pending start."""
@@ -761,6 +839,7 @@ class SendspinAirPlayBridge:
 
     def _schedule_cleanup(self) -> None:
         """Detach the current stream resources and tear them down in the background."""
+        self._parked = False
         for transport in self._transports.values():
             transport.schedule_cleanup()
 
@@ -1639,6 +1718,14 @@ class _BridgeTransport:
         # unblock a writer still waiting for a stream that will never be ready
         self._airplay_stream_ready.set()
 
+    def park(self) -> None:
+        """Stop feeding the device and drop the audio queued for it, keeping its stream."""
+        if (writer_task := self._writer_task) is not None:
+            self._writer_task = None
+            writer_task.cancel()
+        while not self._write_queue.empty():
+            self._write_queue.get_nowait()
+
     async def stop(self) -> None:
         """Stop feeding the device and tear its stream down."""
         stream, writer_task, start_task = self._detach_stream_state()
@@ -1677,6 +1764,10 @@ class _BridgeTransport:
             cleanup = self._cleanup_task
             if cleanup and not cleanup.done():
                 await cleanup
+            # the standby of a parked stream lands before the flush that resumes it
+            park = self._bridge._park_task
+            if park and not park.done():
+                await asyncio.shield(park)
 
             if asyncio.current_task() is not self._airplay_stream_start_task:
                 # A newer stream start owns the transport and everything it holds:
