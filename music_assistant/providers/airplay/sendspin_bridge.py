@@ -797,7 +797,7 @@ class SendspinAirPlayBridge:
 
     async def _park(self, streams: dict[_BridgeTransport, AirPlayStream]) -> None:
         """
-        Send the standby command to the streams of the parked transports.
+        Put the streams of the parked transports in standby.
 
         :param streams: The stream of each parked transport.
         """
@@ -805,9 +805,8 @@ class SendspinAirPlayBridge:
         standby_timeout_ms = (
             self.mass.player_queues.pause_timeout + AIRPLAY_STANDBY_TIMEOUT_MARGIN
         ) * 1000
-        command = f"STANDBY_TIMEOUT_MS={standby_timeout_ms}\nACTION=STANDBY"
         results = await asyncio.gather(
-            *(stream.send_cli_command(command) for stream in streams.values()),
+            *(stream.standby(standby_timeout_ms) for stream in streams.values()),
             return_exceptions=True,
         )
         if not self._parked:

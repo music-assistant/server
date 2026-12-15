@@ -4250,16 +4250,14 @@ def test_a_stream_end_with_no_transport_arms_no_grace_timer() -> None:
 # --- A pause parks the transport, the resume rides it warm ---------------------
 
 PAUSE_TIMEOUT = 30
-STANDBY_COMMAND = (
-    f"STANDBY_TIMEOUT_MS={(PAUSE_TIMEOUT + AIRPLAY_STANDBY_TIMEOUT_MARGIN) * 1000}\nACTION=STANDBY"
-)
+STANDBY_TIMEOUT_MS = (PAUSE_TIMEOUT + AIRPLAY_STANDBY_TIMEOUT_MARGIN) * 1000
 
 
 def _make_parkable_stream(*, delivered: bool = True, connected: bool = True) -> MagicMock:
     """
     Build a running stream that a park can be sent to and a resume can anchor.
 
-    :param delivered: What the stream answers the standby command.
+    :param delivered: What the standby of the stream answers.
     :param connected: Whether the device connection has been established.
     """
     stream = _make_anchor_stream(ack=UNIX_NOW_MS + WARM_LEAD_MS)
@@ -4267,7 +4265,7 @@ def _make_parkable_stream(*, delivered: bool = True, connected: bool = True) -> 
     stream.connected = connected
     stream.ended_cleanly = False
     stream.receiver_closed = False
-    stream.send_cli_command = AsyncMock(return_value=delivered)
+    stream.standby = AsyncMock(return_value=delivered)
     return stream
 
 
@@ -4277,7 +4275,7 @@ def _make_paused_bridge(
     """
     Return a bridge whose stream just ended for a pause, plus its stream and its tasks.
 
-    :param delivered: What the stream answers the standby command.
+    :param delivered: What the standby of the stream answers.
     :param connected: Whether the device connection has been established.
     """
     bridge = _make_bridge(clock_now_us=SENDSPIN_EPOCH_US)
@@ -4312,7 +4310,7 @@ async def test_a_hold_parks_the_transport_instead_of_tearing_it_down() -> None:
     bridge._on_bridge_hold()
     await _settle(tasks)
 
-    stream.send_cli_command.assert_awaited_once_with(STANDBY_COMMAND)
+    stream.standby.assert_awaited_once_with(STANDBY_TIMEOUT_MS)
     writer_task.cancel.assert_called_once_with()
     assert transport._write_queue.empty()
     # the release at the pause timeout replaces the grace teardown, nothing is torn down now
@@ -4361,7 +4359,7 @@ async def test_a_standby_that_does_not_arrive_tears_the_transport_down(
 ) -> None:
     """A speaker that cannot be parked is stopped instead, as on an explicit stop."""
     bridge, stream, tasks = _make_paused_bridge()
-    stream.send_cli_command = AsyncMock(side_effect=[answer])
+    stream.standby = AsyncMock(side_effect=[answer])
 
     bridge._on_bridge_hold()
     await _settle(tasks)
@@ -4377,7 +4375,7 @@ async def test_a_hold_tears_down_a_transport_it_cannot_resume_warm() -> None:
     bridge._on_bridge_hold()
     await _settle(tasks)
 
-    stream.send_cli_command.assert_not_awaited()
+    stream.standby.assert_not_awaited()
     assert _transport(bridge).stream is None
     stream.stop.assert_awaited_with(force=True)
 
@@ -4428,7 +4426,7 @@ async def test_a_second_hold_leaves_the_parked_transport_alone() -> None:
     bridge._on_bridge_stream_end()
     await _settle(tasks)
 
-    stream.send_cli_command.assert_awaited_once_with(STANDBY_COMMAND)
+    stream.standby.assert_awaited_once_with(STANDBY_TIMEOUT_MS)
     stream.stop.assert_not_awaited()
     assert _transport(bridge).stream is stream
     timer_calls = [name for name, *_ in mass.mock_calls if name in ("call_later", "cancel_timer")]
@@ -4449,7 +4447,7 @@ async def test_a_resume_racing_the_park_waits_for_it_and_keeps_the_stream() -> N
     order: list[str] = []
     standby_sent = asyncio.Event()
 
-    async def _standby(_command: str) -> bool:
+    async def _standby(_timeout_ms: int) -> bool:
         order.append("standby")
         await standby_sent.wait()
         return False
@@ -4458,7 +4456,7 @@ async def test_a_resume_racing_the_park_waits_for_it_and_keeps_the_stream() -> N
         order.append("flush")
         return True
 
-    stream.send_cli_command = AsyncMock(side_effect=_standby)
+    stream.standby = AsyncMock(side_effect=_standby)
     stream.flush = AsyncMock(side_effect=_flush)
     bridge._on_bridge_hold()
     bridge._on_stream_start(MagicMock())
@@ -4523,7 +4521,7 @@ async def test_a_pause_while_the_resume_still_starts_tears_the_transport_down() 
             await start
 
     stream.start.assert_not_awaited()
-    stream.send_cli_command.assert_awaited_once_with(STANDBY_COMMAND)
+    stream.standby.assert_awaited_once_with(STANDBY_TIMEOUT_MS)
     stream.stop.assert_awaited_with(force=True)
     assert transport.stream is None
     assert not bridge._parked
@@ -4556,7 +4554,7 @@ async def test_a_set_parks_its_speakers_without_the_device_of_the_set(
     bridge._on_bridge_hold()
     await _settle(tasks)
 
-    speaker_stream.send_cli_command.assert_awaited_once_with(STANDBY_COMMAND)
+    speaker_stream.standby.assert_awaited_once_with(STANDBY_TIMEOUT_MS)
     assert speaker.stream is speaker_stream
     speaker_stream.stop.assert_not_awaited()
     assert silent.stream is None

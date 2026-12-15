@@ -608,6 +608,10 @@ and verify it against that release's `SHA256SUMS`. For local source development,
   sample audible at the start instant. A seek/next flushes the ring in place and
   refills it — the stdin connection is never closed between tracks (only the
   per-seek ffmpeg feeding it is restarted).
+- What MA writes itself (the Sendspin bridge) is not held in a write buffer of
+  ours: a write returns once its audio is in the pipe. A binary parked in standby
+  reads no stdin and a flush can only clear what reached the binary, so a standby
+  or flush first sees all written audio through, which then takes one write at most.
 
 **Commands** (named pipe):
 - Interactive commands sent via `AsyncNamedPipeWriter`
@@ -911,7 +915,7 @@ Sendspin schedules the first chunk of a stream as far ahead of now as the lead t
 
 A bridge that plays on several devices reports what its most demanding speaker needs; the device of a set joins after its speakers and never holds them up. Sendspin also cuts no closer than this lead, so it follows the CLIs while a stream plays: the cold lead again whenever one of them starts over.
 
-A pause on a Sendspin player that ends its stream for it (`SendspinPlayer.hold()`) parks the CLIs with a standby, as a native pause does, so the resume is a warm restart: the audio still queued for the CLI is dropped, and a speaker that is not connected, is still starting or misses the standby is stopped instead. The stop that ends a pause does not always reach the bridge, so without a resume the bridge tears the parked CLIs down by itself once the pause timeout has passed.
+A pause on a Sendspin player that ends its stream for it (`SendspinPlayer.hold()`) parks the CLIs with a standby, as a native pause does, so the resume is a warm restart: the audio still queued for the CLI is dropped, what was already written is seen through to the binary before the standby (`AirPlayStream.standby`), and a speaker that is not connected, is still starting or misses the standby is stopped instead. The stop that ends a pause does not always reach the bridge, so without a resume the bridge tears the parked CLIs down by itself once the pause timeout has passed.
 
 ### Replacing audio sent ahead
 
