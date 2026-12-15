@@ -46,6 +46,7 @@ from music_assistant.models.plugin import AIEngine, PluginProvider
 from music_assistant.providers.music_quiz import (
     ASSUMED_AUDIO_START_LATENCY,
     CONF_AI_ENGINE,
+    MAX_PLAYBACK_ATTEMPTS,
     MIN_REVEAL_SECONDS,
     MUSIC_QUIZ_GUEST_USER,
     PLAYBACK_PREFERENCE_CACHE_EXPIRATION,
@@ -57,6 +58,7 @@ from music_assistant.providers.music_quiz import (
 from music_assistant.providers.music_quiz.answer_types import get_answer_type
 from music_assistant.providers.music_quiz.answer_types.base import QuizAnswerSubmissionPayload
 from music_assistant.providers.music_quiz.errors import (
+    TRANSLATION_OWNER,
     MusicQuizGameActiveError,
     MusicQuizInvalidAnswerError,
     MusicQuizNoGameError,
@@ -1700,6 +1702,52 @@ async def test_unplayable_prefetch_is_replaced_before_round_start(
         "spotify://track/unplayable",
         playback_error,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("attempts", "first_error_key", "expected_key", "expected_owner"),
+    [
+        (
+            MAX_PLAYBACK_ATTEMPTS,
+            "media_not_available_for_user",
+            "music_quiz_source_not_shared",
+            TRANSLATION_OWNER,
+        ),
+        (1, "media_not_available_for_user", "music_quiz_source_not_shared", TRANSLATION_OWNER),
+        (MAX_PLAYBACK_ATTEMPTS, "media_not_found", "media_not_found", None),
+    ],
+    ids=["all-unshared", "source-exhausted", "mixed-failures"],
+)
+async def test_start_game_reports_unshared_source_only_when_all_tracks_are_unshared(
+    attempts: int,
+    first_error_key: str,
+    expected_key: str,
+    expected_owner: str | None,
+) -> None:
+    """Use the source-sharing error only when all playback attempts fail on access."""
+    plugin = _create_plugin()
+    play_track = cast("AsyncMock", plugin._play_track)
+    errors = []
+    rounds: list[MusicQuizRound | InvalidDataError] = []
+    for attempt in range(attempts):
+        key = first_error_key if attempt == 0 else "media_not_available_for_user"
+        errors.append(MediaNotFoundError(translation_key=key))
+        candidate = _make_round(0)
+        candidate.track_uri = f"library://track/{attempt}"
+        rounds.append(candidate)
+    rounds.append(InvalidDataError(translation_key="music_quiz_no_unused_source_tracks"))
+    play_track.side_effect = errors
+    prepare_round = AsyncMock(side_effect=rounds)
+
+    with patch.object(GuessTheSongQuizType, "prepare_round", new=prepare_round):
+        await plugin.create_game(round_count=1, source_uris=["library://playlist/1"])
+        with pytest.raises(MediaNotFoundError) as error:
+            await plugin.start_game()
+
+    assert play_track.await_count == attempts
+    assert error.value.translation_key == expected_key
+    assert error.value.translation_owner == expected_owner
 
 
 @pytest.mark.asyncio

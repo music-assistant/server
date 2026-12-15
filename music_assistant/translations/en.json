@@ -2107,6 +2107,7 @@
   "provider.music_quiz.errors.music_quiz_round_count_max": "Music Quiz supports at most {0} rounds.",
   "provider.music_quiz.errors.music_quiz_round_count_min": "Music Quiz requires at least 1 round.",
   "provider.music_quiz.errors.music_quiz_source_count_max": "Music Quiz supports at most {0} sources.",
+  "provider.music_quiz.errors.music_quiz_source_not_shared": "Music Quiz needs a music source shared with guests. In the provider settings, set Sharing to \"Everyone, including guests\" or choose another source.",
   "provider.music_quiz.errors.music_quiz_source_required": "At least one source is required.",
   "provider.music_quiz.errors.music_quiz_sources_unavailable": "None of the configured sources could be loaded.",
   "provider.music_quiz.errors.music_quiz_suggestion_count_max": "The suggestion count must be at most {0}.",

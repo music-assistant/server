@@ -1042,8 +1042,18 @@ class MusicQuizPlugin(PluginProvider):
             return await self._get_prepared_round(round_index)
         rejected_uris: set[str] = set()
         last_error: AudioError | MediaNotFoundError | None = None
+        only_access_errors = True
         for _attempt in range(MAX_PLAYBACK_ATTEMPTS):
-            next_round = await self._get_prepared_round(round_index)
+            try:
+                next_round = await self._get_prepared_round(round_index)
+            except InvalidDataError as err:
+                if not (
+                    last_error
+                    and only_access_errors
+                    and err.translation_key == "music_quiz_no_unused_source_tracks"
+                ):
+                    raise
+                break
             track_uri = next_round.track_uri
             if track_uri is None:
                 raise InvalidDataError("Prepared audio round is missing a track URI")
@@ -1060,6 +1070,8 @@ class MusicQuizPlugin(PluginProvider):
             except (AudioError, MediaNotFoundError) as err:
                 rejected_uris.add(track_uri)
                 last_error = err
+                if err.translation_key != "media_not_available_for_user":
+                    only_access_errors = False
                 quiz_type.reject_track(track_uri)
                 self.logger.warning(
                     "Could not play Music Quiz track %s; preparing a replacement: %s",
@@ -1068,6 +1080,13 @@ class MusicQuizPlugin(PluginProvider):
                 )
                 continue
             return next_round
+        if only_access_errors:
+            raise MediaNotFoundError(
+                "Music Quiz needs a music source shared with guests. In the provider settings, "
+                'set Sharing to "Everyone, including guests" or choose another source.',
+                translation_key="music_quiz_source_not_shared",
+                translation_owner=TRANSLATION_OWNER,
+            ) from last_error
         raise MediaNotFoundError(
             f"No playable Music Quiz track found after {MAX_PLAYBACK_ATTEMPTS} attempts"
         ) from last_error
