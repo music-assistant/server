@@ -1794,15 +1794,18 @@ joins the playing group once it is back.
 ### GROUP-81 · A play of a sync group leaves a soundbar on its TV
 
 Downstairs, a dynamic sync group or one with a fixed member list, has Kitchen, Office and Den, a
-soundbar that plays its TV. The user plays Downstairs: Kitchen and Office play, Den keeps playing
-its TV and is not taken in when its TV turns off. The next play of Downstairs takes Den in. When
-Kitchen, which leads Downstairs, is the soundbar on its TV, Office leads instead and Kitchen keeps
-playing its TV. When all of them play their TV, Kitchen leads after all.
+soundbar that plays its TV. The user plays Downstairs: Kitchen and Office play, and Den keeps
+playing its TV. A dynamic Downstairs drops Den as a member, so neither a change of leader nor its
+next play takes Den in. With a fixed member list Den stays a member and is not taken in when its TV
+turns off; playing Downstairs again after a stop takes it in. When Kitchen, which leads Downstairs,
+is the soundbar on its TV, Office leads instead and Kitchen keeps playing its TV. When all of them
+play their TV, Kitchen leads after all.
 
 - End-to-end: **possible with** a soundbar with a TV input.
 - Proven by:
   - `test_member_left_by_itself.py::test_a_soundbar_on_its_tv_is_left_to_it_when_the_group_plays`
   - `test_member_left_by_itself.py::test_a_soundbar_on_its_tv_does_not_lead_the_group_when_it_plays`
+  - `test_member_left_by_itself.py::test_a_dynamic_group_that_changes_its_leader_leaves_a_soundbar_on_its_tv`
   - `test_member_left_by_itself.py::test_a_group_whose_members_all_play_their_tv_takes_the_first_one_to_lead`
 
 ### GROUP-17 · A member of a fixed group can not leave it alone
@@ -1841,20 +1844,20 @@ announcement plays on it, Downstairs plays on, and takes it back once it is back
 
 ### GROUP-72 · A member of a fixed group that plays something of its own is left alone
 
-Downstairs is a sync group with a fixed member list, Kitchen, Office and Den, and plays. Office is
-taken out at the device and plays something of its own: Downstairs plays on without it and leaves it
-alone until that ends.
+Downstairs is a sync group with a fixed member list, Kitchen, Office and Den, and plays. Office drops
+off for a moment. Before Downstairs takes it back, it plays something of its own: Downstairs plays on
+without it, leaves it alone until that ends and then takes it back.
 
 - End-to-end: **possible with** a device that plays by itself, such as one with a vendor's own app.
 - Proven by: `test_grouping.py::test_a_member_of_a_fixed_group_that_plays_something_of_its_own_is_left_alone`
 
 ### GROUP-75 · A fixed group does not take back a member while its leader plays an input of its own
 
-Downstairs is a sync group with a fixed member list, Kitchen, Office and Den, and plays. Kitchen, a
-soundbar, switches to its TV input, and its device lets Office go: Downstairs leaves Office out
-while Kitchen plays that input. When the user plays Downstairs again, Office joins it. A leader that
-names one of its passive sources while it plays the group's stream, as a WiiM does, still plays
-Downstairs, so Office is taken back.
+Downstairs is a sync group with a fixed member list, Kitchen, Office and Den, and plays. Office drops
+off for a moment. Before Downstairs takes it back, Kitchen, a soundbar, switches to its TV input:
+Downstairs leaves Office out while Kitchen plays that input. When the user plays Downstairs again,
+Office joins it. A leader that names one of its passive sources while it plays the group's stream,
+as a WiiM does, still plays Downstairs, so Office is taken back.
 
 - End-to-end: **possible with** a Sonos soundbar that leads the group and switches to its TV input.
 - Proven by:

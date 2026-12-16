@@ -1148,7 +1148,8 @@ class SyncGroupPlayer(PlayerProtocol):
             # the leader may still list the players another group just took out of its session
             already_synced = set(leader.group_members) - handed_over
             # a member that plays an input of its own, such as a soundbar its TV, is left to
-            # it; a group with fixed members leaves it out until it plays again
+            # it: a dynamic group drops it as a member, a group with fixed members leaves it
+            # out until it plays again
             on_input = {
                 x
                 for x in self._attr_group_members
@@ -1156,14 +1157,21 @@ class SyncGroupPlayer(PlayerProtocol):
                 and (member := self.mass.players.get_player(x))
                 and _plays_own_input(member)
             }
-            if not self.is_dynamic:
+            if self.is_dynamic:
+                for member_id in on_input:
+                    self.logger.info(
+                        "Removing %s from group %s: it plays an input of its own",
+                        member_id,
+                        self.display_name,
+                    )
+                    self._attr_group_members.remove(member_id)
+            else:
                 self._left_member_ids |= on_input
             members_to_sync = [
                 x
                 for x in self._attr_group_members
                 if x != leader.player_id
                 and x not in already_synced
-                and x not in on_input
                 and x not in self._left_member_ids
             ]
             if members_to_sync:

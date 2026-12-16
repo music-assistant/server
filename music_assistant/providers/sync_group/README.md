@@ -226,8 +226,9 @@ This mirrors how a typical AVR or stereo system behaves: turn it on, it's an act
 ```
 
 A member that plays an input of its own, such as a soundbar its TV, is left to it when the
-group forms. A static group leaves it out until the group starts playing again, also once it
-stopped playing that input.
+group forms. A dynamic group drops it as a member, as one that left by itself (see A Member That
+Leaves Outside Music Assistant). A static group leaves it out until the group starts playing
+again, also once it stopped playing that input.
 
 A group that forms with the leader of another group's session as a member (or as its own
 leader) takes those players from the other group. A dynamic group that still has players left

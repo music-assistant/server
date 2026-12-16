@@ -1057,7 +1057,7 @@ async def test_a_member_of_a_fixed_group_that_plays_something_of_its_own_is_left
     scenario: Scenario,
 ) -> None:
     """
-    A member that is taken out at the device and plays is left alone until that ends.
+    A member that dropped off and plays something of its own once back is left alone until it ends.
 
     The others play on.
     """
@@ -1082,10 +1082,10 @@ async def test_a_fixed_group_leaves_out_a_member_while_its_leader_plays_an_input
     scenario: Scenario,
 ) -> None:
     """
-    A member the leader let go when it switched to its own input is not taken back.
+    A member that dropped off is not taken back while the leader plays an input of its own.
 
-    For example, a soundbar that switches to its TV input drops the other speakers. Playing
-    the group again takes the member back.
+    For example, a soundbar that switches to its TV input. Playing the group again takes the
+    member back.
     """
     kitchen, office, group_id = await _fixed_group_without_a_member(scenario)
     office_id = _player_id(scenario, office)

@@ -468,7 +468,8 @@ async def test_a_soundbar_on_its_tv_is_left_to_it_when_the_group_plays(
     """
     A play of the group leaves a member that plays its TV on it, for the whole playback.
 
-    The next play after its TV turned off takes it back.
+    A dynamic group drops it as a member. A group with fixed members takes it back at the next
+    play after its TV turned off.
 
     :param dynamic: Whether the members of the group can change.
     """
@@ -499,7 +500,8 @@ async def test_a_soundbar_on_its_tv_is_left_to_it_when_the_group_plays(
     await _stop(scenario, group_id)
     await scenario.play(group_id)
     await scenario.idle()
-    assert _state(scenario, den_id).synced_to == _player_id(scenario, kitchen)
+    expected_leader = None if dynamic else _player_id(scenario, kitchen)
+    assert _state(scenario, den_id).synced_to == expected_leader
     await _stop(scenario, group_id)
 
 
@@ -578,7 +580,8 @@ async def test_a_soundbar_on_its_tv_does_not_lead_the_group_when_it_plays(
     """
     A play of the group leaves the member that would lead it on its TV, and another one leads.
 
-    The next play after its TV turned off takes it in again.
+    A dynamic group drops it as a member. A group with fixed members takes it in again at the
+    next play after its TV turned off.
 
     :param dynamic: Whether the members of the group can change.
     """
@@ -604,11 +607,49 @@ async def test_a_soundbar_on_its_tv_does_not_lead_the_group_when_it_plays(
     await _stop(scenario, group_id)
     await scenario.play(group_id)
     await scenario.idle()
-    assert set(_state(scenario, group_id).group_members) == {
-        kitchen_id,
-        office_id,
-        _player_id(scenario, den),
-    }
+    expected_members = {office_id, _player_id(scenario, den)}
+    if not dynamic:
+        expected_members.add(kitchen_id)
+    assert set(_state(scenario, group_id).group_members) == expected_members
+    await _stop(scenario, group_id)
+
+
+async def test_a_dynamic_group_that_changes_its_leader_leaves_a_soundbar_on_its_tv(
+    scenario: Scenario,
+) -> None:
+    """
+    A dynamic group whose leader leaves it by itself does not take in a soundbar on its TV.
+
+    Kitchen is taken out in the vendor's app, and Office holds the session.
+    """
+    kitchen, office, den, group_id = await _playing_group(scenario)
+    await _stop(scenario, group_id)
+    await _put_on_its_tv(scenario, den)
+    await scenario.play(group_id)
+    await scenario.idle()
+    group = scenario.mass.players.get_player(group_id)
+    assert group is not None
+    assert (sync_group := group.own_protocol) is not None
+    office.commands.clear()
+
+    await scenario.report(
+        office,
+        group_members=["sonos_office"],
+        playback_state=PlaybackState.PLAYING,
+        current_media=kitchen.current_media,
+    )
+    async with scenario.mass.players.get_player_lock(group_id):
+        assert await sync_group.on_session_moved(kitchen, office)
+    await scenario.report(
+        kitchen, group_members=[], playback_state=PlaybackState.IDLE, current_media=None
+    )
+    await scenario.report(office, volume_level=30)
+    await scenario.advance(30)
+    await scenario.idle()
+
+    assert ("set_members", ["sonos_den"], None) not in office.commands
+    assert _state(scenario, _player_id(scenario, den)).synced_to is None
+    assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
     await _stop(scenario, group_id)
 
 
