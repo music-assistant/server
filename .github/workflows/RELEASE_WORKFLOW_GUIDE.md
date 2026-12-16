@@ -31,12 +31,13 @@ Nightlies require at least two commits after the previous nightly tag.
 ## Branches and the RC window
 
 `dev` carries the next minor version. `stable` carries only the released stable line: its
-`X.Y.Z` patch releases, fed by the backport-to-stable workflow. `rc` carries the release
-candidates and only ever moves by a fast-forward to a `dev` commit. Between RC windows it
-stays at the last RC, which `dev` contains, so the next RC1 is a fast-forward again.
+`X.Y.Z` patch releases, fed by the backport-to-stable workflow. `rc` only exists during an
+RC window: it carries the release candidates and only ever moves by a fast-forward to a
+`dev` commit.
 
-1. **RC1 and every later RC:** fast-forward `rc` to `dev`, then run **Auto Release** with
-   channel `rc`.
+1. **RC1:** create `rc` at the `dev` commit to release
+   (`git push origin <dev sha>:refs/heads/rc`), then run **Auto Release** with channel `rc`.
+   Every later RC fast-forwards `rc` the same way before its Auto Release run.
 2. **Stable patches** of the current line come from `stable` as usual, also during the RC
    window.
 3. **`X.Y.0`:** run **Create Release** with channel `stable` and version `X.Y.0`. It builds
@@ -44,6 +45,8 @@ stays at the last RC, which `dev` contains, so the next RC1 is a fast-forward ag
    `stable` to that commit once the release is published. It fails without an `X.Y.0rcN`
    tag, and while `stable` holds commits after its latest stable tag that no release
    shipped, because moving `stable` would drop them.
+4. **After `X.Y.0`:** once `stable` has moved, delete `rc` (`git push origin --delete rc`).
+   The next RC1 creates it again.
 
 ## Publishing sequence
 
