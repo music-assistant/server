@@ -110,7 +110,8 @@ class FakeCloud:
         """Append a chapter that is still being converted, as the cloud does."""
         self.calls.append(("add", title))
         self._next_id += 1
-        chapters = [*self.raw["chapters"], _chapter(f"c{self._next_id}", title, 0, True)]
+        chapter = {**_chapter(f"c{self._next_id}", title, 0, True), "file": file_id}
+        chapters = [*self.raw["chapters"], chapter]
         self.raw = _tonie_raw(chapters, self.max_seconds)
 
 
@@ -630,6 +631,47 @@ async def test_a_failed_append_keeps_the_appended_tracks_as_chapters(tmp_path: P
         ("chapter", "one"),
         ("new", "two"),
     ]
+
+
+async def test_an_append_whose_reload_failed_is_found_by_its_file(tmp_path: Path) -> None:
+    """A track appended right before a failed reload is a chapter of the draft afterwards."""
+    cloud = FakeCloud([_chapter("c1", "Lullaby", 100)])
+    tracks = [_track("one", 180, "filesystem_local"), _track("two", 180, "filesystem_local")]
+    prov = await _provider(cloud, tracks, tmp_path)
+    await prov.add_to_draft(["library://album/both"], KEY)
+    await prov.save_draft(KEY)
+    get_tonie = cloud.get_creative_tonie
+
+    async def down_after_the_first_append(key: str) -> CreativeTonie:
+        if ("add", "one") in cloud.calls and ("add", "two") not in cloud.calls:
+            cloud.get_creative_tonie = get_tonie  # type: ignore[method-assign]
+            raise TonieCloudError("down")
+        return await get_tonie(key)
+
+    cloud.get_creative_tonie = down_after_the_first_append  # type: ignore[method-assign]
+    with patch.object(prov, "_export_track", _fake_export()):
+        job = await _work(prov)
+
+    assert job.state == "failed"
+    assert [c["title"] for c in cloud.raw["chapters"]] == ["Lullaby", "one"]
+    draft = await prov.get_draft(KEY)
+    assert [(e["type"], e["title"]) for e in draft["entries"]] == [
+        ("chapter", "Lullaby"),
+        ("chapter", "one"),
+        ("new", "two"),
+    ]
+    assert draft["entries"][1]["seconds"] == 180
+
+    cloud.calls.clear()
+    await prov.save_draft(KEY)
+    with patch.object(prov, "_export_track", _fake_export()):
+        job = await _work(prov)
+    assert job.state == "done"
+    assert [c for c in cloud.calls if c[0] in ("upload", "add")] == [
+        ("upload", "000.mp3"),
+        ("add", "two"),
+    ]
+    assert [c["title"] for c in cloud.raw["chapters"]] == ["Lullaby", "one", "two"]
 
 
 async def test_chapters_reloaded_while_appending_are_not_doubled(tmp_path: Path) -> None:

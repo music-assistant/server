@@ -77,6 +77,8 @@ class SaveJob:
     entries: list[dict[str, Any]]
     known_ids: frozenset[str] = frozenset()
     added_by: dict[str, str | None] = field(default_factory=dict)
+    # the uploaded file of each new entry, which its chapter will have (by entry key)
+    files: dict[str, str] = field(default_factory=dict)
     # the new entries already appended to the tonie, with their chapter (by entry key)
     appended: dict[str, Chapter] = field(default_factory=dict)
     tempo: float = 1.0
@@ -571,7 +573,6 @@ class CreativeTonieProvider(PluginProvider):
             except Exception as err:
                 self.logger.exception("Saving %s failed", job.tonie_key)
                 job.state, job.error = "failed", str(err) or type(err).__name__
-                self._take_in_appended(job)
             else:
                 job.state = "done"
                 # the draft is on the tonie now: it is rebuilt from the saved chapters (the
@@ -595,6 +596,8 @@ class CreativeTonieProvider(PluginProvider):
                 await self._refresh_tonies()
             except MusicAssistantError as err:
                 self.logger.warning("Could not reload the tonies: %s", err)
+            if job.state == "failed":
+                self._take_in_appended(job)
             if later and (draft := self._drafts.get(job.tonie_key)) is not None:
                 draft.entries = [*draft.entries, *later]
                 draft.dirty = True
@@ -606,10 +609,19 @@ class CreativeTonieProvider(PluginProvider):
         """
         Turn the tracks a failed save did append into chapters of the draft.
 
-        Saving again then keeps them instead of uploading them a second time.
+        Saving again then keeps them instead of uploading them a second time. A track whose
+        append went through without being noted (the reload after it failed) is found by its
+        uploaded file in the tonies reloaded after the save.
 
         :param job: The failed save.
         """
+        if (tonie := self._tonies.get(job.tonie_key)) is not None:
+            by_file = {c.file: c for c in tonie.chapters if c.file}
+            seconds = {e["key"]: e["seconds"] for e in job.entries if e["type"] == "new"}
+            for key, file_id in job.files.items():
+                if key not in job.appended and (chapter := by_file.get(file_id)) is not None:
+                    job.appended[key] = chapter
+                    self._expected_seconds[chapter.id] = seconds[key] / job.tempo
         if not job.appended or (draft := self._drafts.get(job.tonie_key)) is None:
             return
         ids = {chapter.id for chapter in job.appended.values()}
@@ -662,7 +674,6 @@ class CreativeTonieProvider(PluginProvider):
         await self._current_tonie(job)
         tmp = Path(await asyncio.to_thread(tempfile.mkdtemp, dir=self.mass.cache_path))
         try:
-            file_ids: dict[str, str] = {}
             for index, entry in enumerate(new_entries):
                 job.step = entry["title"]
                 self._signal(job.tonie_key)
@@ -673,7 +684,7 @@ class CreativeTonieProvider(PluginProvider):
                     raise MusicAssistantError(msg)
                 allowed = await self._usable_sources(job.added_by.get(entry["key"]))
                 await self._export_track(track, path, job.tempo, allowed)
-                file_ids[entry["key"]] = await self.cloud.upload_file(path, "audio/mpeg")
+                job.files[entry["key"]] = await self.cloud.upload_file(path, "audio/mpeg")
                 await asyncio.to_thread(path.unlink)
                 job.done = index + 1
         finally:
@@ -694,7 +705,7 @@ class CreativeTonieProvider(PluginProvider):
             return replace(tonie, chapters=[Chapter.from_dict(c) for c in kept])
         present = {c["id"] for c in kept}
         for entry in new_entries:
-            await self.cloud.add_chapter(tonie, file_ids[entry["key"]], entry["title"])
+            await self.cloud.add_chapter(tonie, job.files[entry["key"]], entry["title"])
             tonie = await self.cloud.get_creative_tonie(job.tonie_key)
             self._record_appended(job, entry, tonie, present)
         # the new chapters were appended: put them where the draft has them
@@ -721,8 +732,10 @@ class CreativeTonieProvider(PluginProvider):
         :param present: The ids of the chapters the tonie had before; the new one is added.
         """
         added = [c for c in tonie.chapters if c.id not in present]
-        # with a chapter from elsewhere, the title tells which one is ours
-        mine = [c for c in added if c.title == entry["title"]] if len(added) > 1 else added
+        # ours has the uploaded file; failing that, the title tells it from one from elsewhere
+        mine = [c for c in added if c.file == job.files[entry["key"]]]
+        if not mine:
+            mine = [c for c in added if c.title == entry["title"]] if len(added) > 1 else added
         if len(mine) == 1:
             job.appended[entry["key"]] = mine[0]
             present.add(mine[0].id)
