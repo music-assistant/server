@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from contextlib import asynccontextmanager
 from functools import partial
@@ -18,7 +19,7 @@ from music_assistant_models.translations import TRANSLATION_RESOLVER
 
 import music_assistant
 from music_assistant import providers as providers_package
-from music_assistant.constants import CONF_PROVIDERS
+from music_assistant.constants import CONF_PROVIDERS, MASS_LOGGER_NAME
 from music_assistant.controllers.community_catalog import CommunityCatalogController, dependencies
 from music_assistant.controllers.community_catalog.constants import CONF_ENABLED
 from music_assistant.controllers.community_catalog.controller import _ERRORS
@@ -353,6 +354,22 @@ async def test_install_refused(
         assert mass.get_provider_manifest("builtin").tier == ProviderTier.CORE
 
 
+@pytest.mark.usefixtures("catalog")
+async def test_list_leaves_out_a_provider_the_server_has(
+    tmp_path: Path, registry: Registry, github: GitHub
+) -> None:
+    """An offered provider whose domain the server already has is not listed."""
+    registry.document = _index(
+        {DOMAIN: _publish(github, DOMAIN), "builtin": _publish(github, "builtin")}
+    )
+    async with _server(tmp_path) as mass:
+        await _switch(mass, enabled=True)
+
+        assert _states(await mass.community_catalog.get_providers()) == {
+            DOMAIN: CommunityProviderState.AVAILABLE
+        }
+
+
 @pytest.mark.parametrize(
     ("requirement", "error", "message"),
     [
@@ -605,10 +622,15 @@ async def test_settings_entry_while_the_catalog_starts(
         _forget_imports(tmp_path)
 
 
-async def test_remove_leaves_a_provider_of_the_server_alone(
-    tmp_path: Path, catalog: Path, registry: Registry, github: GitHub
+async def test_start_removes_a_provider_the_server_ships(
+    tmp_path: Path,
+    catalog: Path,
+    registry: Registry,
+    github: GitHub,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Removing an installed provider whose domain the server ships by now leaves that one running."""
+    """An installed provider whose domain the server ships by now is removed; its entry stays."""
+    caplog.set_level(logging.INFO, logger=MASS_LOGGER_NAME)
     await _install(tmp_path, registry, github)
     # a new process has only the server's own providers on the package path
     providers_package.__path__.remove(str(catalog))
@@ -629,13 +651,21 @@ async def test_remove_leaves_a_provider_of_the_server_alone(
         async with _server(tmp_path) as mass:
             module = sys.modules[f"{providers_package.__name__}.{DOMAIN}"]
             assert module.__file__ == str(shipped / "__init__.py")
-
-            await mass.community_catalog.remove_provider(DOMAIN)
-
             assert not (catalog / DOMAIN).exists()
+            assert _state(catalog)["installed"] == {}
+            assert f"Removing community provider {DOMAIN}" in caplog.text
+            assert "Not loading community provider" not in caplog.text
+
+            # the server's own provider runs the settings entry of the removed one
             provider = mass.get_provider(DOMAIN)
             assert provider is not None
             assert provider.available
+            assert provider.instance_id == DOMAIN
+            assert mass.get_provider_manifest(DOMAIN).tier == ProviderTier.CORE
+            # the index still offers it, but the server has it already
+            assert DOMAIN not in _states(await mass.community_catalog.get_providers())
+            with pytest.raises(ActionUnavailable, match="not installed"):
+                await mass.community_catalog.remove_provider(DOMAIN)
             assert sys.modules[f"{providers_package.__name__}.{DOMAIN}"] is module
 
 
