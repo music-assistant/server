@@ -345,6 +345,19 @@ async def test_iter_stdout_drains_lines_buffered_after_exit() -> None:
 
 
 @pytest.mark.asyncio
+async def test_iter_stderr_drains_lines_buffered_after_exit() -> None:
+    """Log lines written just before the process exits are still delivered."""
+    proc = AsyncProcess(["sh", "-c", "for i in $(seq 1 50); do echo line$i >&2; done"], stderr=True)
+    await proc.start()
+    await proc.wait()
+
+    lines = [line async for line in proc.iter_stderr()]
+
+    assert lines == [f"line{index}" for index in range(1, 51)]
+    await proc.close()
+
+
+@pytest.mark.asyncio
 async def test_write_eof_marks_stdin_closed_while_the_process_lives() -> None:
     """
     A process that was sent EOF keeps running but can no longer be fed.
@@ -376,6 +389,16 @@ async def test_read_stdout_stops_once_the_process_is_closed() -> None:
     await proc.close()
 
     assert await proc.read_stdout() == b""
+
+
+@pytest.mark.asyncio
+async def test_read_stderr_stops_once_the_process_is_closed() -> None:
+    """A closed process reports EOF on stderr instead of waiting on the lock close() holds."""
+    proc = AsyncProcess(["sh", "-c", "sleep 30"], stderr=True)
+    await proc.start()
+    await proc.close()
+
+    assert await asyncio.wait_for(proc.read_stderr(), 1) == b""
 
 
 @pytest.mark.asyncio
