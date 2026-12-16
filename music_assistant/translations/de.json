@@ -104,7 +104,7 @@
   "common.config_entries.flow_mode_sample_rate.options.bit_perfect": "Bitgenau",
   "common.config_entries.flow_mode_sample_rate.options.highest": "Höchste durch das Wiedergabegerät unterstützte",
   "common.config_entries.flow_mode_sample_rate.options.smart": "Smart",
-  "common.config_entries.hide_in_ui.description": "Dieses Wiedergabegerät aus der Hauptwiedergabegeräteliste und den Auswahlmenüs des Dashboards ausblenden. Das Wiedergabegerät bleibt weiterhin vollständig steuerbar und wird nach wie vor in allen Synchronisierungsgruppen, denen er derzeit angehört, sowie in den Einstellungen angezeigt. Deaktiviere das Wiedergabegerät, um es überall auszuschließen.",
+  "common.config_entries.hide_in_ui.description": "Blende dieses Wiedergabegerät aus der Hauptgeräteliste, den Auswahlmenüs des Dashboards und der Liste der Wiedergabegeräte, die einer Gruppe hinzugefügt werden können, aus. Das Wiedergabegerät bleibt weiterhin vollständig steuerbar und erscheint nach wie vor in allen Synchronisierungsgruppen, denen er derzeit angehört, sowie in den Einstellungen. Deaktiviere das Wiedergabegerät, um es überall auszuschließen.",
   "common.config_entries.hide_in_ui.label": "Wiedergabegerät in der Benutzeroberfläche ausblenden",
   "common.config_entries.http_profile.description": "Dies gilt als sehr fortgeschrittene Einstellung. Ändere diese nur bei Bedarf, beispielsweise wenn dein Wiedergabegerät die Wiedergabe von Streams nach der Hälfte unterbricht oder wenn andere Probleme bei der Wiedergabe auftreten. In den meisten Fällen ist die Standardeinstellung ausreichend.",
   "common.config_entries.http_profile.label": "HTTP-Profil zum Senden von Audio",
@@ -1737,7 +1737,7 @@
   "core.player_queues.config_entries.default_enqueue_option_track.label": "Auf Play eines Titels drücken",
   "core.player_queues.config_entries.default_enqueue_option_track.options.play": "Die Warteschlange beibehalten",
   "core.player_queues.config_entries.default_enqueue_option_track.options.replace": "Die Warteschlange ersetzen",
-  "core.player_queues.config_entries.default_enqueue_select_album.label": "Titel, die auf einem Album enthalten sein sollen",
+  "core.player_queues.config_entries.default_enqueue_select_album.label": "Titel, die für ein Album in der Bibliothek abgespielt werden können",
   "core.player_queues.config_entries.default_enqueue_select_album.options.all_tracks": "Alle Titel des Albums",
   "core.player_queues.config_entries.default_enqueue_select_album.options.library_tracks": "Nur Titel in deiner Bibliothek",
   "core.player_queues.config_entries.default_enqueue_select_artist.label": "Titel, die man von einem Interpreten abspielen sollte",
@@ -4583,5 +4583,7 @@
   "provider.snapcast.config_entries.snapcast_stream_idle_threshold.description": "Wie lange der Stream still sein darf, bevor Snapcast ihn als inaktiv markiert. Der Standardwert ist 60000, was einer Minute entspricht.",
   "provider.yandex_music.media.folder.catalog.name": "Musikkatalog",
   "provider.yandex_music.media.folder.my_waves_hub.name": "Meine Wellen",
-  "core.player_queues.errors.no_library_tracks_in_album": "Keiner der Titel dieses Albums befindet sich in deiner Bibliothek. Bitte überprüfe deine Einstellungen."
+  "core.player_queues.errors.no_library_tracks_in_album": "Keiner der Titel dieses Albums befindet sich in deiner Bibliothek. Bitte überprüfe deine Einstellungen.",
+  "core.players.errors.announcement_no_audio": "Von {0} ging kein Ton für die Ankündigung ein.",
+  "core.players.errors.announcement_source_failed": "Die Ankündigung von {0} konnte nicht geladen werden: {1}"
 }
