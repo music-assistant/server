@@ -13,6 +13,7 @@ import pytest
 from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.media_items import Track
 
+from music_assistant.helpers.provider_access import PlaybackSources
 from music_assistant.providers.creative_tonie import provider as provider_module
 from music_assistant.providers.creative_tonie.provider import (
     CreativeTonieProvider,
@@ -22,6 +23,26 @@ from music_assistant.providers.creative_tonie.provider import (
 from music_assistant.providers.creative_tonie.tonie_cloud import CreativeTonie, TonieCloudError
 
 KEY = "h1/t1"
+
+
+@pytest.fixture(autouse=True)
+def usable_sources(monkeypatch: pytest.MonkeyPatch) -> dict[str | None, list[str] | None]:
+    """Return the music sources each user id may use (missing: all), and patch them in."""
+    usable: dict[str | None, list[str] | None] = {}
+
+    def sources_for(_mass: Any, user: Any) -> PlaybackSources:
+        return PlaybackSources(usable.get(user.user_id if user else None), [])
+
+    monkeypatch.setattr(provider_module, "playback_sources_for", sources_for)
+    monkeypatch.setattr(provider_module, "get_current_user", lambda: None)
+    return usable
+
+
+def _act_as(monkeypatch: pytest.MonkeyPatch, user_id: str) -> None:
+    """Make the commands run as the given user."""
+    monkeypatch.setattr(
+        provider_module, "get_current_user", lambda: SimpleNamespace(user_id=user_id)
+    )
 
 
 def _chapter(
@@ -94,7 +115,7 @@ class FakeCloud:
 
 
 def _mapping(domain: str) -> SimpleNamespace:
-    return SimpleNamespace(available=True, provider_domain=domain)
+    return SimpleNamespace(available=True, provider_domain=domain, provider_instance=domain)
 
 
 def _track(name: str, seconds: float, *domains: str) -> SimpleNamespace:
@@ -126,6 +147,9 @@ async def _provider(
     prov.mass.cache_path = str(cache)
     prov.mass.music.get_item_by_uri = AsyncMock(side_effect=_item)
     prov.mass.player_queues.get_tracks_for_playback = AsyncMock(return_value=tracks or [])
+    prov.mass.webserver.auth.get_user = AsyncMock(
+        side_effect=lambda uid: SimpleNamespace(user_id=uid)
+    )
     prov.logger = MagicMock()
     prov.get_setup_value = MagicMock(return_value="x")  # type: ignore[method-assign]
     prov.signal_provider_event = MagicMock()  # type: ignore[method-assign, misc]
@@ -136,7 +160,7 @@ async def _provider(
 
 def _fake_export() -> AsyncMock:
     """Stand in for the ffmpeg export: write a small file where the MP3 should go."""
-    return AsyncMock(side_effect=lambda _track, path, _tempo: path.write_bytes(b"mp3"))
+    return AsyncMock(side_effect=lambda _track, path, _tempo, _allowed: path.write_bytes(b"mp3"))
 
 
 async def _save(prov: Any) -> SaveJob:
@@ -150,17 +174,14 @@ async def _save(prov: Any) -> SaveJob:
 async def _work(prov: Any) -> SaveJob:
     """Let the worker run the queued save, and return it once the worker is done with it."""
     job: SaveJob = prov._jobs[KEY]
-    worker = asyncio.create_task(prov._run_jobs())
-    try:
-        for _ in range(200):
-            if job.state in ("done", "failed") and prov._queue.empty():
-                break
-            await asyncio.sleep(0)
-        # the reload and the signal after the save
-        for _ in range(20):
-            await asyncio.sleep(0)
-    finally:
-        worker.cancel()
+    # the worker starts the conversion watch as the last step of each save
+    finished = asyncio.Event()
+    with patch.object(prov, "_watch_converting", side_effect=finished.set):
+        worker = asyncio.create_task(prov._run_jobs())
+        try:
+            await asyncio.wait_for(finished.wait(), 10)
+        finally:
+            worker.cancel()
     return job
 
 
@@ -383,7 +404,7 @@ async def test_worker_keeps_tracks_added_while_saving(tmp_path: Path) -> None:
     await prov.add_to_draft(["library://track/own"], KEY)
     await prov.save_draft(KEY)
 
-    async def export_and_add(_track: Any, path: Path, _tempo: float) -> None:
+    async def export_and_add(_track: Any, path: Path, _tempo: float, _allowed: Any) -> None:
         path.write_bytes(b"mp3")
         await prov.add_to_draft(["library://track/own"], KEY)
 
@@ -434,6 +455,14 @@ async def test_worker_finishes_a_save_when_the_reload_fails(tmp_path: Path) -> N
     assert job.state == "done"
     assert ("add", "own") in cloud.calls
     prov.logger.warning.assert_called_once()
+    # the draft is the tonie as saved, so the next save neither uploads nor deletes anything
+    draft = await prov.get_draft(KEY)
+    assert [(e["type"], e["title"]) for e in draft["entries"]] == [
+        ("chapter", "Lullaby"),
+        ("chapter", "own"),
+    ]
+    assert draft["dirty"] is False
+    assert prov._drafts[KEY].known_ids == {c["id"] for c in cloud.raw["chapters"]}
 
 
 async def test_unloading_cancels_a_save_without_work_after_it(tmp_path: Path) -> None:
@@ -444,7 +473,7 @@ async def test_unloading_cancels_a_save_without_work_after_it(tmp_path: Path) ->
     await prov.save_draft(KEY)
     exporting = asyncio.Event()
 
-    async def export_forever(_track: Any, _path: Path, _tempo: float) -> None:
+    async def export_forever(_track: Any, _path: Path, _tempo: float, _allowed: Any) -> None:
         exporting.set()
         await asyncio.Event().wait()
 
@@ -463,3 +492,61 @@ async def test_unloading_cancels_a_save_without_work_after_it(tmp_path: Path) ->
     reload.assert_not_awaited()
     prov.mass.create_task.assert_not_called()
     assert cloud.calls == []
+
+
+async def test_tracks_only_on_sources_the_user_may_not_use_are_left_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    usable_sources: dict[str | None, list[str] | None],
+) -> None:
+    """A track on another user's private source is left out; saving uses the adder's sources."""
+    usable_sources["anna"] = ["filesystem_local"]
+    _act_as(monkeypatch, "anna")
+    cloud = FakeCloud([])
+    tracks = [
+        _track("shared", 180, "filesystem_local", "filesystem_smb"),
+        _track("private", 180, "filesystem_smb"),
+    ]
+    prov = await _provider(cloud, tracks, tmp_path)
+
+    draft = await prov.add_to_draft(["library://playlist/mixed"], KEY)
+    assert [e["title"] for e in draft["entries"]] == ["shared"]
+    assert draft["skipped"] == 1
+
+    with patch.object(prov, "_export_track", _fake_export()) as export:
+        await _save(prov)
+    export.assert_awaited_once()
+    assert export.await_args_list[0].args[3] == ["filesystem_local"]
+
+
+async def test_an_item_only_on_another_users_source_is_refused(
+    monkeypatch: pytest.MonkeyPatch, usable_sources: dict[str | None, list[str] | None]
+) -> None:
+    """An item whose own-file tracks are all on sources the user may not use is refused."""
+    usable_sources["anna"] = ["filesystem_local"]
+    _act_as(monkeypatch, "anna")
+    prov = await _provider(FakeCloud([]), [_track("private", 180, "filesystem_smb")])
+
+    with pytest.raises(InvalidDataError) as raised:
+        await prov.add_to_draft(["library://track/private"], KEY)
+
+    assert raised.value.translation_key == "no_own_files"
+
+
+async def test_the_draft_can_only_grow_while_saving(tmp_path: Path) -> None:
+    """Edits and discarding wait for the save, as it saves a copy; adding tracks works."""
+    cloud = FakeCloud([_chapter("c1", "Lullaby", 100)])
+    prov = await _provider(cloud, [_track("own", 180, "filesystem_local")], tmp_path)
+    draft = await prov.add_to_draft(["library://track/own"], KEY)
+    await prov.save_draft(KEY)
+
+    for refused in (
+        prov.update_draft(KEY, draft["version"], draft["entries"][::-1]),
+        prov.discard_draft(KEY),
+        prov.save_draft(KEY),
+    ):
+        with pytest.raises(InvalidDataError) as raised:
+            await refused
+        assert raised.value.translation_key == "saving"
+    draft = await prov.add_to_draft(["library://track/own"], KEY)
+    assert draft["added"] == 1

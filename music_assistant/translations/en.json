@@ -1618,6 +1618,7 @@
   "provider.creative_tonie.errors.no_own_files": "{0} is not in your own music files. Only tracks of your own files can be put on a Creative Tonie.",
   "provider.creative_tonie.errors.no_tonies": "This account has no Creative Tonie.",
   "provider.creative_tonie.errors.no_tracks": "{0} has no playable tracks.",
+  "provider.creative_tonie.errors.saving": "{0} is being saved. Wait until saving is done.",
   "provider.creative_tonie.errors.too_long": "{0} would be {1} minutes long, but holds only {2} minutes.",
   "provider.creative_tonie.errors.too_many_chapters": "{0} would have {1} chapters, but holds only {2}.",
   "provider.creative_tonie.manifest.description": "Put tracks of your own music files on official Creative Tonies (Toniebox) through your mytonies account and the Tonie Cloud; not meant for TeddyCloud. Manage the chapters in two lists side by side: add, rename, remove and reorder them, then save. New tracks can play up to 15 % faster without changing the pitch, so a little more fits on a tonie. Open Creative Tonies from the main menu.",

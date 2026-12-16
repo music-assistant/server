@@ -17,7 +17,7 @@ import shutil
 import tempfile
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -34,8 +34,10 @@ from music_assistant_models.errors import (
 from music_assistant_models.media_items import AudioFormat, BrowseFolder, MediaItemImage, Track
 
 from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME, FILESYSTEM_PROVIDER_DOMAINS
+from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.audio import pcm_container_bit_depth
 from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
+from music_assistant.helpers.provider_access import playback_sources_for
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.plugin import PluginProvider
 
@@ -63,6 +65,8 @@ class Draft:
     tempo: float = 1.0
     # the chapters of the cloud the draft has seen; saving refuses a tonie with others
     known_ids: set[str] = field(default_factory=set)
+    # who added each new entry (by entry key): it is exported from that user's music sources
+    added_by: dict[str, str | None] = field(default_factory=dict)
 
 
 @dataclass
@@ -72,6 +76,7 @@ class SaveJob:
     tonie_key: str
     entries: list[dict[str, Any]]
     known_ids: frozenset[str] = frozenset()
+    added_by: dict[str, str | None] = field(default_factory=dict)
     tempo: float = 1.0
     state: str = "queued"  # queued, running, done, failed
     step: str = ""
@@ -196,6 +201,7 @@ class CreativeTonieProvider(PluginProvider):
             when left out. The pitch stays the same.
         """
         tonie = self._tonie(tonie_key)
+        self._refuse_while_saving(tonie)
         draft = self._sync_draft(tonie)
         if version != draft.version:
             raise DraftConflictError("The draft changed in the meantime")
@@ -224,8 +230,9 @@ class CreativeTonieProvider(PluginProvider):
         """
         Add the tracks of albums, playlists, artists or tracks to the draft of a tonie.
 
-        Only tracks of the user's own files are added; the result counts the tracks that were
-        left out because they only come from a streaming service.
+        Only tracks of the user's own files are added, from the music sources the calling user
+        may use; the result counts the tracks that were left out because they only come from a
+        streaming service.
 
         :param uris: The media items whose tracks are added.
         :param tonie_key: The tonie, the last used one when left out.
@@ -241,12 +248,19 @@ class CreativeTonieProvider(PluginProvider):
                 )
             tonie_key = self._active
         draft = self._sync_draft(self._tonie(tonie_key))
+        user = get_current_user()
+        allowed = playback_sources_for(self.mass, user).usable
         new_entries = []
         skipped = 0
         for uri in uris:
             item = await self.mass.music.get_item_by_uri(uri)
             tracks = await self._resolve_tracks(item)
-            own = [t for t in tracks if self._own_file_mappings(t)]
+            own = []
+            for track in tracks:
+                # a playlist or an artist can have many tracks
+                await asyncio.sleep(0)
+                if self._own_file_mappings(track, allowed):
+                    own.append(self._new_entry(track))
             skipped += len(tracks) - len(own)
             if tracks and not own:
                 raise InvalidDataError(
@@ -262,8 +276,9 @@ class CreativeTonieProvider(PluginProvider):
                     translation_args=[item.name],
                     translation_owner=OWNER,
                 )
-            new_entries += [self._new_entry(t) for t in own]
+            new_entries += own
         draft.entries += new_entries
+        draft.added_by.update({e["key"]: user.user_id if user else None for e in new_entries})
         draft.dirty = True
         draft.version += 1
         self._active = tonie_key
@@ -276,7 +291,7 @@ class CreativeTonieProvider(PluginProvider):
 
         :param tonie_key: The key of the tonie.
         """
-        self._tonie(tonie_key)
+        self._refuse_while_saving(self._tonie(tonie_key))
         self._drafts.pop(tonie_key, None)
         await self._refresh_tonies()
         self._signal(tonie_key)
@@ -289,8 +304,7 @@ class CreativeTonieProvider(PluginProvider):
         :param tonie_key: The key of the tonie.
         """
         tonie = self._tonie(tonie_key)
-        if (job := self._jobs.get(tonie_key)) and job.state in ("queued", "running"):
-            raise InvalidDataError("This tonie is being saved already")
+        self._refuse_while_saving(tonie)
         draft = self._sync_draft(tonie)
         seconds = self._draft_seconds(draft)
         capacity = self._capacity_seconds(tonie)
@@ -314,6 +328,7 @@ class CreativeTonieProvider(PluginProvider):
             tonie_key=tonie_key,
             entries=[dict(e) for e in draft.entries],
             known_ids=frozenset(draft.known_ids),
+            added_by={e["key"]: draft.added_by.get(e["key"]) for e in draft.entries},
             tempo=draft.tempo,
         )
         job.total = sum(1 for e in job.entries if e["type"] == "new")
@@ -387,6 +402,16 @@ class CreativeTonieProvider(PluginProvider):
             msg = f"Unknown Creative Tonie {key}"
             raise MediaNotFoundError(msg)
         return tonie
+
+    def _refuse_while_saving(self, tonie: CreativeTonie) -> None:
+        """Raise while a save of the tonie is queued or running: it saves a copy of the draft."""
+        if (job := self._jobs.get(tonie.key)) and job.state in ("queued", "running"):
+            raise InvalidDataError(
+                f"{tonie.name} is being saved",
+                translation_key="saving",
+                translation_args=[tonie.name],
+                translation_owner=OWNER,
+            )
 
     def _tonie_dict(self, tonie: CreativeTonie) -> dict[str, Any]:
         job = self._jobs.get(tonie.key)
@@ -497,13 +522,29 @@ class CreativeTonieProvider(PluginProvider):
         tracks = await self.mass.player_queues.get_tracks_for_playback(item)
         return [t for t in tracks if t.available]
 
-    def _own_file_mappings(self, track: Track) -> list[ProviderMapping]:
-        """Return the mappings of a track on the user's own files."""
+    def _own_file_mappings(self, track: Track, allowed: list[str] | None) -> list[ProviderMapping]:
+        """
+        Return the mappings of a track on the user's own files.
+
+        :param track: The track.
+        :param allowed: The music sources the user may use, None for all of them.
+        """
         return [
             m
             for m in track.provider_mappings
-            if m.available and m.provider_domain in FILESYSTEM_PROVIDER_DOMAINS
+            if m.available
+            and m.provider_domain in FILESYSTEM_PROVIDER_DOMAINS
+            and (allowed is None or m.provider_instance in allowed)
         ]
+
+    async def _usable_sources(self, user_id: str | None) -> list[str] | None:
+        """Return the music sources a user may use (None for all), the home's for no user."""
+        if user_id is None:
+            return playback_sources_for(self.mass, None).usable
+        if (user := await self.mass.webserver.auth.get_user(user_id)) is None:
+            # removed or disabled since adding the track
+            return []
+        return playback_sources_for(self.mass, user).usable
 
     def _signal(self, tonie_key: str) -> None:
         """Tell the open views that a draft or a save of a tonie changed."""
@@ -519,7 +560,7 @@ class CreativeTonieProvider(PluginProvider):
             self._signal(job.tonie_key)
             later: list[dict[str, Any]] = []
             try:
-                await self._save(job)
+                saved = await self._save(job)
             except asyncio.CancelledError:
                 # the plugin unloads: no reload and no conversion watch after this
                 job.state, job.error = "failed", "cancelled"
@@ -530,15 +571,18 @@ class CreativeTonieProvider(PluginProvider):
                 job.state, job.error = "failed", str(err) or type(err).__name__
             else:
                 job.state = "done"
-                # the draft is on the tonie now: it is rebuilt from the cloud below, keeping
-                # only what was added while saving
+                # the draft is on the tonie now: it is rebuilt from the saved chapters (the
+                # reload below may fail), keeping only what was added while saving
+                self._tonies[job.tonie_key] = saved
                 if (draft := self._drafts.get(job.tonie_key)) is not None:
-                    saved = {e["key"] for e in job.entries}
-                    later = [e for e in draft.entries if e["key"] not in saved]
+                    job_keys = {e["key"] for e in job.entries}
+                    later = [e for e in draft.entries if e["key"] not in job_keys]
                     draft.entries, draft.dirty = [], False
+                    draft.added_by = {e["key"]: draft.added_by.get(e["key"]) for e in later}
                     draft.version += 1
                     if not later:
                         draft.tempo = 1.0
+                    self._sync_draft(saved)
             job.finished = time.time()
             job.step = ""
             try:
@@ -574,9 +618,9 @@ class CreativeTonieProvider(PluginProvider):
             for key in self._tonies:
                 self._signal(key)
 
-    async def _save(self, job: SaveJob) -> None:
+    async def _save(self, job: SaveJob) -> CreativeTonie:
         """
-        Make the chapters of the tonie match the saved draft.
+        Make the chapters of the tonie match the saved draft, and return the tonie as saved.
 
         1. convert and upload the new tracks (the tonie does not change yet)
         2. set the kept chapters (deletes, renames, order) - this frees the space
@@ -597,7 +641,8 @@ class CreativeTonieProvider(PluginProvider):
                 if not isinstance(track, Track):
                     msg = f"{entry['title']} is no track"
                     raise MusicAssistantError(msg)
-                await self._export_track(track, path, job.tempo)
+                allowed = await self._usable_sources(job.added_by.get(entry["key"]))
+                await self._export_track(track, path, job.tempo, allowed)
                 file_ids[entry["key"]] = await self.cloud.upload_file(path, "audio/mpeg")
                 await asyncio.to_thread(path.unlink)
                 job.done = index + 1
@@ -618,7 +663,7 @@ class CreativeTonieProvider(PluginProvider):
         for entry in new_entries:
             await self.cloud.add_chapter(tonie, file_ids[entry["key"]], entry["title"])
         if not new_entries:
-            return
+            return replace(tonie, chapters=[Chapter.from_dict(c) for c in kept])
         # the new chapters were appended: put them where the draft has them
         tonie = await self.cloud.get_creative_tonie(job.tonie_key)
         appended = tonie.chapters[-len(new_entries) :]
@@ -629,6 +674,7 @@ class CreativeTonieProvider(PluginProvider):
         wanted = [by_id[e["id"]] if e["type"] == "chapter" else by_key[e["key"]] for e in entries]
         if [c.id for c in wanted] != [c.id for c in tonie.chapters]:
             await self.cloud.set_chapters(tonie, [c.raw for c in wanted])
+        return replace(tonie, chapters=wanted)
 
     async def _current_tonie(self, job: SaveJob) -> CreativeTonie:
         """
@@ -651,10 +697,19 @@ class CreativeTonieProvider(PluginProvider):
             raise MusicAssistantError(msg)
         return tonie
 
-    async def _export_track(self, track: Track, target: Path, tempo: float = 1.0) -> None:
-        """Write a track of the user's own files as MP3 file, played `tempo` times as fast."""
+    async def _export_track(
+        self, track: Track, target: Path, tempo: float, allowed: list[str] | None
+    ) -> None:
+        """
+        Write a track of the user's own files as MP3 file, played `tempo` times as fast.
+
+        :param track: The track.
+        :param target: The MP3 file to write.
+        :param tempo: How much faster the track is played.
+        :param allowed: The music sources the user who added the track may use, None for all.
+        """
         candidates = self.mass.streams.audio.get_stream_candidates(
-            self._own_file_mappings(track), None
+            self._own_file_mappings(track, allowed), allowed
         )
         if not candidates:
             msg = f"{track.name} is not in your own files"

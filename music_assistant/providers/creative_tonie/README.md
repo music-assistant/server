@@ -10,7 +10,10 @@ selected tonie on the right.
 Only tracks with a mapping on `FILESYSTEM_PROVIDER_DOMAINS` are added and exported: the same
 rule audio analysis follows. Audio of a streaming service is never written to disk or uploaded
 (see the Usage Policy). `add_to_draft` leaves other tracks out and reports how many it skipped;
-an item without any own-file track is refused with `no_own_files`.
+an item without any own-file track is refused with `no_own_files`. Of those, it only takes
+mappings on the music sources the calling user may use (`playback_sources_for`), so nobody puts a
+track of another user's private source on a tonie. The draft remembers who added each new track,
+and the save exports it from that user's sources.
 
 ## Drafts
 
@@ -39,8 +42,11 @@ it has seen, and a save stops (before the upload and again before step 2) when t
 chapter the draft has not seen or lost one it keeps. The draft stays as it is; the next reload
 takes in the change and the user saves again.
 
-Tracks added while a save runs stay in the draft afterwards. When the plugin unloads during a
-save, the save is cancelled and nothing runs after it.
+A save works on a copy of the draft. While it is queued or running, the draft can not be
+changed or discarded (`saving`); only tracks can be added, and they stay in the draft
+afterwards. After a save the draft is rebuilt from the chapters as saved, so it holds no track
+twice and keeps every chapter even when the reload of the tonies fails. When the plugin unloads
+during a save, the save is cancelled and nothing runs after it.
 
 After a save the cloud converts the new chapters for a while and reports them, and the tonie,
 as empty. Until it knows their length, the plugin counts them with the length they were
