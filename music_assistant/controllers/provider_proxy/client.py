@@ -137,7 +137,7 @@ class ProxyClient:
         if monotonic() < self._token_wait_until:
             raise ProxyUnavailableError("unauthorized")
         status, answer, retry_after = await self._post_token(identity.key)
-        if status == 401 and "not registered" in str(answer.get("error_description")):
+        if status == 401 and answer.get("reason") == "not_registered":
             identity.registered_with = None
             self._save_identity(identity)
             if not await self._register(identity):
@@ -149,7 +149,7 @@ class ProxyClient:
             self._token_expires_at = monotonic() + expires_in
             self._token_refusal_logged = False
             return token
-        if status == 401 and "not allowed" in str(answer.get("error_description")):
+        if status == 401 and answer.get("reason") == "revoked":
             identity.revoked_by = self._base_url
             self._save_identity(identity)
             self._logger.warning(
