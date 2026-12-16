@@ -558,7 +558,7 @@ async def test_the_config_is_only_loaded_again_for_a_missing_entry(
 
 
 async def test_a_delay_is_stored_for_an_output_whose_client_is_away(mass: MusicAssistant) -> None:
-    """A speaker that dropped off gets its delay once it registers again."""
+    """A speaker that dropped off keeps its delay in what is stored of it, without a push."""
     sendspin, role = _register_player(mass)
     del mass.players._protocols[PROTOCOL_ID]
 

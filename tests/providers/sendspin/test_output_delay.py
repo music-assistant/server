@@ -128,25 +128,32 @@ def test_device_reported_delay_is_stored() -> None:
     )
 
 
-@pytest.mark.parametrize("saved_delay", [None, 120])
+@pytest.mark.parametrize(
+    ("saved_delay", "reported_delay"),
+    [(None, 180), (120, 180), (180, 0)],
+    ids=["nothing_saved", "older_delay_saved", "calibration_restore_saved"],
+)
 async def test_a_client_registers_with_the_delay_it_keeps(
-    mass_minimal: MusicAssistant, saved_delay: int | None
+    mass_minimal: MusicAssistant, saved_delay: int | None, reported_delay: int
 ) -> None:
     """
     A native client keeps its delay, also one another server set, and gets no delay sent.
 
-    Music Assistant takes the delay it reports in place of the default or what it saved.
+    Music Assistant takes the delay it reports in place of the default or what it saved,
+    also a zero over the delay a calibration stored while the client was away.
     """
     player = _unregistered_player(mass_minimal)
     _create_record(mass_minimal)
     if saved_delay is not None:
         mass_minimal.config.set_protocol_value("p1", CONF_SENDSPIN_STATIC_DELAY, saved_delay)
     player._config = _load_config(mass_minimal, player)
-    player_role = _delay_role(180)
+    player_role = _delay_role(reported_delay)
 
     await _run_config_hook(player, player_role)
 
-    assert mass_minimal.config.get_protocol_value("p1", CONF_SENDSPIN_STATIC_DELAY) == 180
+    assert (
+        mass_minimal.config.get_protocol_value("p1", CONF_SENDSPIN_STATIC_DELAY) == reported_delay
+    )
     player_role.set_output_delay.assert_not_called()
 
 

@@ -725,11 +725,10 @@ async def test_a_member_is_measured_over_the_carrier_it_started_on() -> None:
 
 async def test_a_member_that_vanished_gets_its_delay_back_in_what_is_stored_of_it() -> None:
     """
-    A speaker that went away mid-session does not come back measuring from zero.
+    A speaker that went away mid-session gets its delay in what is stored of it.
 
-    The zero is persisted in its config, so it would stay advanced by nothing until
-    something set it again - and the user has no reason to suspect it. Its client is
-    not there to take the delay, so it goes into what is stored of the speaker.
+    Its client is not there to take the delay, so it goes into what is stored of the
+    speaker, which a bridge is given when it registers again.
     """
     mass = _make_mass(
         _make_player("a"),

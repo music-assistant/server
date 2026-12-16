@@ -715,7 +715,9 @@ async def put_static_delay_back(sendspin: SendspinProvider, owed: StaticDelaySna
     """
     Give a Sendspin output back a static delay a calibration session took off it.
 
-    An output that is not there to take it gets the delay in what is stored of it.
+    An output that is not there to take it gets the delay in what is stored of it, which a
+    bridge is given when it registers again. A Sendspin client of its own registers with the
+    delay it kept, so one that was away comes back at the zero.
 
     :param sendspin: The Sendspin provider the delay is written through.
     :param owed: The delay to put back, and where.
