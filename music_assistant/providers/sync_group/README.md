@@ -99,9 +99,9 @@ The sync leader is the **source of truth** for the group's playback state:
 
 - **Fixed membership**: Members defined at creation, cannot be changed during playback
 - **Use case**: Permanent whole-home audio setup
-- **Behavior**: All static members rejoin automatically when playback starts
+- **Behavior**: All static members rejoin automatically when playback starts, except one that plays an input of its own (see Starting Playback)
 - **All or nothing**: Taking a member out (playing on it, selecting a source on it, switching it off, ungrouping it) ends the session of the whole group. So does another sender that takes over the AirPlay receiver of a member
-- **A failure does not end it**: The other members play on without a member that dropped out of playback. It still belongs to the group, which adds it again once it is back, unless it plays something of its own by then. While the leader plays an input of its own, such as a soundbar its TV input, the group adds no member back. Neither does it add back a member that left the group by itself (`left_group_by_itself`), such as a Sendspin speaker that sent `client/leave` or reported itself unavailable: it is back at the next playback of the group
+- **A failure does not end it**: The other members play on without a member that dropped out of playback. It still belongs to the group, which adds it again once it is back, unless it plays something of its own by then. While the leader plays an input of its own, such as a soundbar its TV input, the group adds no member back. Neither does it add back a member that left the group by itself, such as one its leader let go outside Music Assistant (see A Member That Leaves Outside Music Assistant) or a Sendspin speaker that sent `client/leave` or reported itself unavailable (`left_group_by_itself`): it is back at the next playback of the group
 - **Neither does an announcement on a member**: An announcement played as media on a member that follows the leader takes it off the leader for the clip (`lets_out_for_announcement`). The other members play on, and the member is added back to the leader afterwards, also when the clip failed. It still belongs to the group meanwhile, as a member that dropped out. An announcement on the leader still stops the group for the clip
 
 ### Dynamic Groups
@@ -223,6 +223,10 @@ This mirrors how a typical AVR or stereo system behaves: turn it on, it's an act
 3. Leader starts playback, synced members follow
 ```
 
+A member that plays an input of its own, such as a soundbar its TV, is left to it when the
+group forms. A static group leaves it out until the group starts playing again, also once it
+stopped playing that input.
+
 A group that forms with the leader of another group's session as a member (or as its own
 leader) takes those players from the other group. A dynamic group that still has players left
 removes the taken ones and plays on with a new leader, as when a user removes them. Any other
@@ -300,7 +304,7 @@ A member can leave the sync leader outside Music Assistant: a Sonos speaker that
 
 1. A dynamic group drops the member once its leader has not held it for the debounce. It stays out as a member taken out in Music Assistant does: the next playback and a change of leader leave it out
 2. A loss the leader reports while a command works on the group (forming, dissolving, a hand-over) is the group's own doing and does not count. Neither does a member whose protocol brings itself back to the group (`rejoins_group`, an AirPlay speaker that lost its stream), nor one that dropped off the network: it stays until it is back
-3. A static group keeps its configured members (see Static Groups)
+3. A static group keeps it as a member, but leaves it out of its playback until the group starts playing again. Neither the re-add of members that dropped out nor a change of leader takes it back, and neither does a next item the group plays meanwhile
 
 ### Removing Members
 

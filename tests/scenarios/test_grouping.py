@@ -978,8 +978,13 @@ async def _fixed_group_without_a_member(
     )
     await scenario.play(group.player_id)
     await scenario.idle()
-    # the leader's device drops the member, which its group takes back two seconds later
+    # the member drops off the network, which its leader's device reports first; once the
+    # member is back its group takes it back two seconds later
     await scenario.report(kitchen, group_members=["sonos_kitchen", "sonos_den"])
+    await scenario.advance(0.5)
+    await scenario.report(office, available=False)
+    await scenario.advance(5)
+    await scenario.report(office, available=True)
     await scenario.advance(1)
     assert _player_id(scenario, office) not in _state(scenario, group.player_id).group_members
     assert _state(scenario, _player_id(scenario, office)).active_group == group.player_id
