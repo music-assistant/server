@@ -77,6 +77,8 @@ class SaveJob:
     entries: list[dict[str, Any]]
     known_ids: frozenset[str] = frozenset()
     added_by: dict[str, str | None] = field(default_factory=dict)
+    # the new entries already appended to the tonie, with their chapter (by entry key)
+    appended: dict[str, Chapter] = field(default_factory=dict)
     tempo: float = 1.0
     state: str = "queued"  # queued, running, done, failed
     step: str = ""
@@ -569,6 +571,7 @@ class CreativeTonieProvider(PluginProvider):
             except Exception as err:
                 self.logger.exception("Saving %s failed", job.tonie_key)
                 job.state, job.error = "failed", str(err) or type(err).__name__
+                self._take_in_appended(job)
             else:
                 job.state = "done"
                 # the draft is on the tonie now: it is rebuilt from the saved chapters (the
@@ -576,7 +579,10 @@ class CreativeTonieProvider(PluginProvider):
                 self._tonies[job.tonie_key] = saved
                 if (draft := self._drafts.get(job.tonie_key)) is not None:
                     job_keys = {e["key"] for e in job.entries}
-                    later = [e for e in draft.entries if e["key"] not in job_keys]
+                    # only tracks: chapters a reload brought in meanwhile come with the reload
+                    later = [
+                        e for e in draft.entries if e["type"] == "new" and e["key"] not in job_keys
+                    ]
                     draft.entries, draft.dirty = [], False
                     draft.added_by = {e["key"]: draft.added_by.get(e["key"]) for e in later}
                     draft.version += 1
@@ -595,6 +601,30 @@ class CreativeTonieProvider(PluginProvider):
                 draft.version += 1
             self._signal(job.tonie_key)
             self._watch_converting()
+
+    def _take_in_appended(self, job: SaveJob) -> None:
+        """
+        Turn the tracks a failed save did append into chapters of the draft.
+
+        Saving again then keeps them instead of uploading them a second time.
+
+        :param job: The failed save.
+        """
+        if not job.appended or (draft := self._drafts.get(job.tonie_key)) is None:
+            return
+        ids = {chapter.id for chapter in job.appended.values()}
+        entries = []
+        for entry in draft.entries:
+            if entry["type"] == "chapter" and entry["id"] in ids:
+                # brought in by a reload while saving; the track's entry takes its place
+                continue
+            if (chapter := job.appended.get(entry["key"])) is not None:
+                entries.append({**self._chapter_entry(chapter), "title": entry["title"]})
+            else:
+                entries.append(entry)
+        draft.entries = entries
+        draft.known_ids |= ids
+        draft.version += 1
 
     def _watch_converting(self) -> None:
         """Follow the cloud while it converts new chapters, unless that runs already."""
@@ -624,7 +654,7 @@ class CreativeTonieProvider(PluginProvider):
 
         1. convert and upload the new tracks (the tonie does not change yet)
         2. set the kept chapters (deletes, renames, order) - this frees the space
-        3. append the new chapters
+        3. append the new chapters, finding each by its id
         4. put everything in the order of the draft
         """
         entries = job.entries
@@ -660,21 +690,46 @@ class CreativeTonieProvider(PluginProvider):
         ]
         if kept != [c.raw for c in tonie.chapters]:
             await self.cloud.set_chapters(tonie, kept)
-        for entry in new_entries:
-            await self.cloud.add_chapter(tonie, file_ids[entry["key"]], entry["title"])
         if not new_entries:
             return replace(tonie, chapters=[Chapter.from_dict(c) for c in kept])
-        # the new chapters were appended: put them where the draft has them
-        tonie = await self.cloud.get_creative_tonie(job.tonie_key)
-        appended = tonie.chapters[-len(new_entries) :]
-        by_key = {e["key"]: c for e, c in zip(new_entries, appended, strict=True)}
+        present = {c["id"] for c in kept}
         for entry in new_entries:
-            self._expected_seconds[by_key[entry["key"]].id] = entry["seconds"] / job.tempo
+            await self.cloud.add_chapter(tonie, file_ids[entry["key"]], entry["title"])
+            tonie = await self.cloud.get_creative_tonie(job.tonie_key)
+            self._record_appended(job, entry, tonie, present)
+        # the new chapters were appended: put them where the draft has them
         by_id = {c.id: c for c in tonie.chapters}
-        wanted = [by_id[e["id"]] if e["type"] == "chapter" else by_key[e["key"]] for e in entries]
+        wanted = [
+            by_id[e["id"]] if e["type"] == "chapter" else job.appended[e["key"]] for e in entries
+        ]
         if [c.id for c in wanted] != [c.id for c in tonie.chapters]:
             await self.cloud.set_chapters(tonie, [c.raw for c in wanted])
         return replace(tonie, chapters=wanted)
+
+    def _record_appended(
+        self, job: SaveJob, entry: dict[str, Any], tonie: CreativeTonie, present: set[str]
+    ) -> None:
+        """
+        Note the chapter a new entry became, and stop when another chapter came with it.
+
+        Setting the chapters afterwards would delete a chapter added elsewhere (the mytonies
+        app) in the meantime.
+
+        :param job: The save.
+        :param entry: The new entry just appended.
+        :param tonie: The tonie right after the append.
+        :param present: The ids of the chapters the tonie had before; the new one is added.
+        """
+        added = [c for c in tonie.chapters if c.id not in present]
+        # with a chapter from elsewhere, the title tells which one is ours
+        mine = [c for c in added if c.title == entry["title"]] if len(added) > 1 else added
+        if len(mine) == 1:
+            job.appended[entry["key"]] = mine[0]
+            present.add(mine[0].id)
+            self._expected_seconds[mine[0].id] = entry["seconds"] / job.tempo
+        if len(added) != 1:
+            msg = f"Changed elsewhere in the meantime (while adding {entry['title']}), save again"
+            raise MusicAssistantError(msg)
 
     async def _current_tonie(self, job: SaveJob) -> CreativeTonie:
         """

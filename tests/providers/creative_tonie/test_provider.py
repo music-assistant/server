@@ -550,3 +550,108 @@ async def test_the_draft_can_only_grow_while_saving(tmp_path: Path) -> None:
         assert raised.value.translation_key == "saving"
     draft = await prov.add_to_draft(["library://track/own"], KEY)
     assert draft["added"] == 1
+
+
+def _append_hook(cloud: FakeCloud, after: Any) -> None:
+    """Run `after(count)` behind each append of the fake cloud (count starts at 1)."""
+    add = cloud.add_chapter
+    count = 0
+
+    async def add_and_more(tonie: CreativeTonie, file_id: str, title: str) -> None:
+        nonlocal count
+        count += 1
+        await add(tonie, file_id, title)
+        await after(count)
+
+    cloud.add_chapter = add_and_more  # type: ignore[method-assign]
+
+
+async def test_a_chapter_added_elsewhere_while_appending_stops_the_save(tmp_path: Path) -> None:
+    """The save stops instead of deleting it, and a second save uploads only what is left."""
+    cloud = FakeCloud([_chapter("c1", "Lullaby", 100)])
+    tracks = [_track("one", 180, "filesystem_local"), _track("two", 180, "filesystem_local")]
+    prov = await _provider(cloud, tracks, tmp_path)
+    await prov.add_to_draft(["library://album/both"], KEY)
+    await prov.save_draft(KEY)
+
+    async def from_the_app(count: int) -> None:
+        if count == 1:
+            _add_chapter_elsewhere(cloud, "c9", "From the app")
+
+    _append_hook(cloud, from_the_app)
+    with patch.object(prov, "_export_track", _fake_export()):
+        job = await _work(prov)
+
+    assert job.state == "failed"
+    assert [c["title"] for c in cloud.raw["chapters"]] == ["Lullaby", "one", "From the app"]
+    draft = await prov.get_draft(KEY)
+    assert [(e["type"], e["title"]) for e in draft["entries"]] == [
+        ("chapter", "Lullaby"),
+        ("chapter", "one"),
+        ("new", "two"),
+        ("chapter", "From the app"),
+    ]
+
+    cloud.calls.clear()
+    await prov.save_draft(KEY)
+    with patch.object(prov, "_export_track", _fake_export()):
+        job = await _work(prov)
+    assert job.state == "done"
+    assert [c for c in cloud.calls if c[0] == "upload"] == [("upload", "000.mp3")]
+    assert [c["title"] for c in cloud.raw["chapters"]] == [
+        "Lullaby",
+        "one",
+        "two",
+        "From the app",
+    ]
+
+
+async def test_a_failed_append_keeps_the_appended_tracks_as_chapters(tmp_path: Path) -> None:
+    """Tracks appended before the failure are chapters of the draft, not uploaded again."""
+    cloud = FakeCloud([])
+    tracks = [_track("one", 180, "filesystem_local"), _track("two", 180, "filesystem_local")]
+    prov = await _provider(cloud, tracks, tmp_path)
+    await prov.add_to_draft(["library://album/both"], KEY)
+    await prov.save_draft(KEY)
+    add = cloud.add_chapter
+
+    async def fail_second(tonie: CreativeTonie, file_id: str, title: str) -> None:
+        if title == "two":
+            raise TonieCloudError("down")
+        await add(tonie, file_id, title)
+
+    cloud.add_chapter = fail_second  # type: ignore[method-assign]
+    with patch.object(prov, "_export_track", _fake_export()):
+        job = await _work(prov)
+
+    assert job.state == "failed"
+    draft = await prov.get_draft(KEY)
+    assert [(e["type"], e["title"]) for e in draft["entries"]] == [
+        ("chapter", "one"),
+        ("new", "two"),
+    ]
+
+
+async def test_chapters_reloaded_while_appending_are_not_doubled(tmp_path: Path) -> None:
+    """A reload during the appends (the conversion watch) leaves no chapter twice."""
+    cloud = FakeCloud([_chapter("c1", "Lullaby", 100)])
+    tracks = [_track("one", 180, "filesystem_local"), _track("two", 180, "filesystem_local")]
+    prov = await _provider(cloud, tracks, tmp_path)
+    await prov.add_to_draft(["library://album/both"], KEY)
+    await prov.save_draft(KEY)
+
+    async def reload(_count: int) -> None:
+        await prov._refresh_tonies()
+
+    _append_hook(cloud, reload)
+    with patch.object(prov, "_export_track", _fake_export()):
+        job = await _work(prov)
+
+    assert job.state == "done"
+    draft = await prov.get_draft(KEY)
+    assert [(e["type"], e["title"]) for e in draft["entries"]] == [
+        ("chapter", "Lullaby"),
+        ("chapter", "one"),
+        ("chapter", "two"),
+    ]
+    assert draft["dirty"] is False

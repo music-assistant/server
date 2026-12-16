@@ -34,7 +34,8 @@ Saves run one at a time in a worker task:
 1. export each new track as MP3 (192 kbit/s) through the stream pipeline and upload it to the
    Tonie Cloud; the tonie does not change yet
 2. set the kept chapters (removals, titles, order), which frees the space
-3. append the new chapters
+3. append the new chapters, one at a time, each followed by a reload that finds the chapter it
+   became by its id
 4. put everything in the order of the draft
 
 Setting the chapters replaces all of them. So the draft remembers the chapter ids of the cloud
@@ -45,7 +46,9 @@ takes in the change and the user saves again.
 A save works on a copy of the draft. While it is queued or running, the draft can not be
 changed or discarded (`saving`); only tracks can be added, and they stay in the draft
 afterwards. After a save the draft is rebuilt from the chapters as saved, so it holds no track
-twice and keeps every chapter even when the reload of the tonies fails. When the plugin unloads
+twice and keeps every chapter even when the reload of the tonies fails. When a save stops after
+some tracks were appended, those tracks become chapters of the draft, so saving again does not
+upload them twice. A chapter that turns up elsewhere while appending stops the save as well. When the plugin unloads
 during a save, the save is cancelled and nothing runs after it.
 
 After a save the cloud converts the new chapters for a while and reports them, and the tonie,
