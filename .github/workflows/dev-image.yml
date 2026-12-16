@@ -144,8 +144,10 @@ jobs:
           tags: ${{ env.IMAGE }}
           load: true
           push: false
+          # BUILDKIT_SYNTAX overrides the Dockerfile's syntax line, so its frontend comes from the mirror too
           build-args: |
             BASE_IMAGE=${{ env.IMAGE_REPOSITORY }}@${{ needs.resolve.outputs.digest }}
+            BUILDKIT_SYNTAX=mirror.gcr.io/docker/dockerfile:1
 
       # Refused before anything is installed, so it stops within seconds and needs no network.
       - name: Refuse an invalid provider repository
@@ -295,6 +297,7 @@ jobs:
           provenance: true
           build-args: |
             BASE_IMAGE=${{ env.IMAGE_REPOSITORY }}@${{ needs.resolve.outputs.digest }}
+            BUILDKIT_SYNTAX=mirror.gcr.io/docker/dockerfile:1
           labels: |
             org.opencontainers.image.version=${{ needs.resolve.outputs.version }}
             org.opencontainers.image.revision=${{ needs.resolve.outputs.revision }}

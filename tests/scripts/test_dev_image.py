@@ -303,7 +303,8 @@ def test_dev_image_check_starts_the_image_on_the_resolved_nightly() -> None:
     assert build["platforms"] == "linux/amd64"
     assert build["push"] is False
     assert build["build-args"].splitlines() == [
-        "BASE_IMAGE=${{ env.IMAGE_REPOSITORY }}@${{ needs.resolve.outputs.digest }}"
+        "BASE_IMAGE=${{ env.IMAGE_REPOSITORY }}@${{ needs.resolve.outputs.digest }}",
+        "BUILDKIT_SYNTAX=mirror.gcr.io/docker/dockerfile:1",
     ]
     assert jobs["resolve"]["outputs"]["build"] == "${{ steps.nightly.outputs.build }}"
     assert jobs["resolve"]["outputs"]["digest"] == "${{ steps.nightly.outputs.digest }}"
@@ -356,7 +357,8 @@ def test_dev_image_publication_builds_on_the_checked_nightly() -> None:
     assert build["with"]["tags"] == "${{ env.IMAGE_REPOSITORY }}:dev"
     assert build["with"]["push"] is True
     assert build["with"]["build-args"].splitlines() == [
-        "BASE_IMAGE=${{ env.IMAGE_REPOSITORY }}@${{ needs.resolve.outputs.digest }}"
+        "BASE_IMAGE=${{ env.IMAGE_REPOSITORY }}@${{ needs.resolve.outputs.digest }}",
+        "BUILDKIT_SYNTAX=mirror.gcr.io/docker/dockerfile:1",
     ]
     assert build["with"]["labels"].splitlines() == [
         "org.opencontainers.image.version=${{ needs.resolve.outputs.version }}",

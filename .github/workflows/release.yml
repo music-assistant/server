@@ -967,11 +967,13 @@ jobs:
           tags: ghcr.io/${{ github.repository_owner }}/server:${{ inputs.version }}
           push: true
           provenance: true
+          # BUILDKIT_SYNTAX overrides the Dockerfile's syntax line, so its frontend comes from the mirror too
           build-args: |
             MASS_VERSION=${{ inputs.version }}
             MASS_REVISION=${{ needs.resolve.outputs.source_sha }}
             MASS_WHEEL_SHA256=${{ needs.prepare_draft.outputs.wheel_sha256 }}
             BASE_IMAGE_VERSION=${{ needs.resolve.outputs.base_image_version }}
+            BUILDKIT_SYNTAX=mirror.gcr.io/docker/dockerfile:1
           labels: |
             org.opencontainers.image.version=${{ inputs.version }}
             org.opencontainers.image.revision=${{ needs.resolve.outputs.source_sha }}
