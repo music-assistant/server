@@ -825,8 +825,9 @@ def test_release_image_build_args_reach_the_build_info_file() -> None:
     passed = set(re.findall(r"^(\w+)=", build_step["with"]["build-args"], re.MULTILINE))
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
 
-    # a build arg the Dockerfile does not declare is silently ignored
-    assert passed <= set(re.findall(r"^ARG (\w+)", dockerfile, re.MULTILINE))
+    # a build arg the Dockerfile does not declare is silently ignored; BuildKit reads BUILDKIT_* itself
+    dockerfile_args = {name for name in passed if not name.startswith("BUILDKIT_")}
+    assert dockerfile_args <= set(re.findall(r"^ARG (\w+)", dockerfile, re.MULTILINE))
     assert {"MASS_VERSION", "MASS_REVISION", "MASS_WHEEL_SHA256"} <= passed
     assert f"> {BUILD_INFO_FILE}" in dockerfile
 
