@@ -318,6 +318,9 @@ def build_concat_filelist(paths: list[str], verify_ssl: bool = True) -> str:
         # path must be written as '\'' to prevent the path being truncated at the quote.
         escaped_path = path.replace("'", "'\\''")
         lines.append(f"file '{escaped_path}'\n")
+        # the stream never uses embedded chapters; the MP4 demuxer otherwise seeks to every
+        # chapter title (a range request each for a remote part), other demuxers ignore it
+        lines.append("option ignore_chapters 1\n")
         if not verify_ssl and path.startswith("http"):
             # unlike the cli flag, the demuxer ignores this for a part that never uses TLS
             # and honours it when a part redirects from http to https
