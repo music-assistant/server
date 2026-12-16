@@ -15,6 +15,10 @@ CONF_WEATHER_CITY = "weather_city"
 CONF_WEATHER_COUNTRY = "weather_country"
 CONF_WEATHER_PROVIDER = "weather_provider"
 CONF_WEATHER_TIMEOUT = "weather_timeout_seconds"
+CONF_SEARCH_PROVIDER = "search_provider"
+CONF_SEARCH_URL = "search_url"
+CONF_SEARCH_MAX_RESULTS = "search_max_results"
+CONF_SEARCH_TIMEOUT = "search_timeout_seconds"
 
 # providers load concurrently, so the plugin supplying the engines may still be
 # loading when AI Radio initializes: wait this long for it before giving up
@@ -86,6 +90,12 @@ MERGE_SECTION_PROMPT = (
 )
 DEFAULT_WEATHER_PROVIDER = "open_meteo"
 DEFAULT_WEATHER_TIMEOUT_SECONDS = 20
+
+# web search stays off until an operator points it at their own SearXNG instance;
+# these defaults mirror websearch.DEFAULT_MAX_RESULTS / DEFAULT_TIMEOUT_SECONDS
+DEFAULT_SEARCH_PROVIDER = "disabled"
+DEFAULT_SEARCH_MAX_RESULTS = 5
+DEFAULT_SEARCH_TIMEOUT_SECONDS = 6
 
 # countries and US territories that use Fahrenheit for everyday temperatures
 FAHRENHEIT_COUNTRY_CODES = frozenset(

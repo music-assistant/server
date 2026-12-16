@@ -13,12 +13,19 @@ from music_assistant.helpers.countries import get_country_codes
 from music_assistant.helpers.datetime import host_timezone_name
 
 from .constants import (
+    CONF_SEARCH_MAX_RESULTS,
+    CONF_SEARCH_PROVIDER,
+    CONF_SEARCH_TIMEOUT,
+    CONF_SEARCH_URL,
     CONF_TIMEZONE,
     CONF_TTS_LOUDNESS_BOOST,
     CONF_WEATHER_CITY,
     CONF_WEATHER_COUNTRY,
     CONF_WEATHER_PROVIDER,
     CONF_WEATHER_TIMEOUT,
+    DEFAULT_SEARCH_MAX_RESULTS,
+    DEFAULT_SEARCH_PROVIDER,
+    DEFAULT_SEARCH_TIMEOUT_SECONDS,
     DEFAULT_TTS_LOUDNESS_BOOST,
     DEFAULT_WEATHER_PROVIDER,
     DEFAULT_WEATHER_TIMEOUT_SECONDS,
@@ -59,6 +66,36 @@ async def get_config_entries(
             key=CONF_WEATHER_TIMEOUT,
             type=ConfigEntryType.INTEGER,
             default_value=DEFAULT_WEATHER_TIMEOUT_SECONDS,
+            advanced=True,
+        ),
+        ConfigEntry(
+            key=CONF_SEARCH_PROVIDER,
+            type=ConfigEntryType.STRING,
+            options=[
+                ConfigValueOption(value="searxng"),
+                ConfigValueOption(value="disabled"),
+            ],
+            default_value=DEFAULT_SEARCH_PROVIDER,
+            advanced=True,
+        ),
+        ConfigEntry(
+            key=CONF_SEARCH_URL,
+            type=ConfigEntryType.STRING,
+            default_value="",
+            advanced=True,
+        ),
+        ConfigEntry(
+            key=CONF_SEARCH_MAX_RESULTS,
+            type=ConfigEntryType.INTEGER,
+            default_value=DEFAULT_SEARCH_MAX_RESULTS,
+            range=(1, 10),
+            advanced=True,
+        ),
+        ConfigEntry(
+            key=CONF_SEARCH_TIMEOUT,
+            type=ConfigEntryType.INTEGER,
+            default_value=DEFAULT_SEARCH_TIMEOUT_SECONDS,
+            range=(2, 30),
             advanced=True,
         ),
         ConfigEntry(
