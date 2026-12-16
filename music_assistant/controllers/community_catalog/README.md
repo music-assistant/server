@@ -39,7 +39,7 @@ The state and the kept copy are read when the controller is set up, also in safe
 
 At start (a background task after the server's own providers, never in safe mode):
 
-1. An installed provider that the server now ships itself, such as one promoted into the server, is removed as below. Its settings entries stay, and the server's own provider loads them.
+1. An installed provider that the server now ships itself, such as one promoted into the server, is removed as below. Its settings entries stay, and the server's own provider loads them; one that cannot be removed does not load.
 2. While the switch is on, anything is installed or a moved provider waits, the index is fetched; the daily check is scheduled.
 3. Each moved provider that waits is installed (see Moved Providers).
 4. A pending version becomes live when its staged folder still has the content hash the index lists for it; otherwise it is dropped and the installed version stays.

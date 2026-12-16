@@ -407,6 +407,14 @@ class CommunityCatalogController(CoreController):
         """Return the domains that already have a registered provider, such as the server's own."""
         return {manifest.domain for manifest in self.mass.get_provider_manifests()}
 
+    def _builtin_domains(self) -> set[str]:
+        """Return the domains of the providers the server ships itself."""
+        return {
+            manifest.domain
+            for manifest in self.mass.get_provider_manifests()
+            if manifest.tier != ProviderTier.COMMUNITY
+        }
+
     async def _check_index(self) -> None:
         """Fetch the index and apply it, then schedule the next daily check."""
         try:
@@ -442,15 +450,16 @@ class CommunityCatalogController(CoreController):
 
     async def _remove_shipped(self) -> None:
         """Remove each installed provider that the server now ships itself; its settings entries stay."""
-        # at start only the server's own providers are registered
-        for domain in sorted(self._store.state.installed.keys() & self._taken_domains()):
+        for domain in sorted(self._store.state.installed.keys() & self._builtin_domains()):
             self.logger.info(
                 "Removing community provider %s: Music Assistant now ships it itself", domain
             )
             try:
                 await self._remove(domain)
-            except InstallError as err:
-                self.logger.warning("%s; it does not load all the same", err)
+            except (InstallError, OSError) as err:
+                self.logger.warning(
+                    "Could not remove community provider %s, it does not load: %s", domain, err
+                )
 
     async def _remove(self, domain: str) -> None:
         """
@@ -480,6 +489,7 @@ class CommunityCatalogController(CoreController):
 
         Returns the manifest of each provider that may load, by provider folder.
         """
+        builtin = self._builtin_domains()
         providers: dict[str, ProviderManifest] = {}
         for domain, installed in self._store.state.installed.items():
             folder = self._installer.live_folder(domain)
@@ -487,6 +497,9 @@ class CommunityCatalogController(CoreController):
             decision = self._gate.evaluate(domain, installed, folder_hash)
             if decision.verdict == Verdict.REINSTALL:
                 decision, folder_hash = await self._reinstall(domain, installed, folder_hash)
+            if decision.verdict in (Verdict.LOAD, Verdict.SWITCH) and domain in builtin:
+                # the server has a provider of its own by this name, and removing this one failed
+                decision = Decision(Verdict.NOT_FOR_THIS_VERSION)
             self._decisions[domain] = decision
             self._folder_hashes[domain] = folder_hash
             if decision.verdict == Verdict.LOAD:

@@ -26,6 +26,7 @@ from music_assistant.controllers.community_catalog.controller import _ERRORS
 from music_assistant.controllers.community_catalog.dependencies import DependencyConflict
 from music_assistant.controllers.community_catalog.gate import _REASONS, Verdict
 from music_assistant.controllers.community_catalog.models import CommunityProviderState
+from music_assistant.controllers.community_catalog.store import CatalogStore
 from music_assistant.helpers.util import purge_provider_modules
 from music_assistant.mass import _PROVIDER_FOLDERS
 from music_assistant.testing import full_mass_context
@@ -40,7 +41,7 @@ from tests.controllers.community_catalog.test_installer import _hash
 from tests.controllers.community_catalog.test_settings import _switch, _wait_for_start
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Iterator, Sequence
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Sequence
 
     from music_assistant.mass import MusicAssistant
     from tests.controllers.community_catalog.conftest import GitHub, Registry
@@ -632,20 +633,7 @@ async def test_start_removes_a_provider_the_server_ships(
     """An installed provider whose domain the server ships by now is removed; its entry stays."""
     caplog.set_level(logging.INFO, logger=MASS_LOGGER_NAME)
     await _install(tmp_path, registry, github)
-    # a new process has only the server's own providers on the package path
-    providers_package.__path__.remove(str(catalog))
-    shipped = tmp_path / "shipped" / DOMAIN
-    shipped.mkdir(parents=True)
-    for name, content in _provider_files(DOMAIN).items():
-        (shipped / name).write_bytes(content)
-    original_start = CommunityCatalogController.start
-
-    async def start(self: CommunityCatalogController) -> None:
-        # the server has a provider of its own by this name before the catalog starts
-        self.mass.add_provider_location(str(shipped.parent))
-        await self.mass.register_provider_manifest(str(shipped), ProviderTier.CORE)
-        await self.mass.load_provider(DOMAIN)
-        await original_start(self)
+    shipped, start = _start_shipping_it(tmp_path, catalog)
 
     with patch.object(CommunityCatalogController, "start", start):
         async with _server(tmp_path) as mass:
@@ -667,6 +655,33 @@ async def test_start_removes_a_provider_the_server_ships(
             with pytest.raises(ActionUnavailable, match="not installed"):
                 await mass.community_catalog.remove_provider(DOMAIN)
             assert sys.modules[f"{providers_package.__name__}.{DOMAIN}"] is module
+
+
+async def test_start_keeps_a_provider_the_server_ships_out_when_it_cannot_remove_it(
+    tmp_path: Path,
+    catalog: Path,
+    registry: Registry,
+    github: GitHub,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A copy that cannot be dropped from the state does not load; the server's own one runs."""
+    caplog.set_level(logging.INFO, logger=MASS_LOGGER_NAME)
+    await _install(tmp_path, registry, github)
+    shipped, start = _start_shipping_it(tmp_path, catalog, state_writable=False)
+
+    with patch.object(CommunityCatalogController, "start", start):
+        async with _server(tmp_path) as mass:
+            assert (catalog / DOMAIN).exists()
+            assert DOMAIN in _state(catalog)["installed"]
+            assert f"Could not remove community provider {DOMAIN}" in caplog.text
+            assert _states(await mass.community_catalog.get_providers()) == {
+                DOMAIN: CommunityProviderState.UNAVAILABLE
+            }
+            module = sys.modules[f"{providers_package.__name__}.{DOMAIN}"]
+            assert module.__file__ == str(shipped / "__init__.py")
+            provider = mass.get_provider(DOMAIN)
+            assert provider is not None
+            assert provider.available
 
 
 async def test_broken_menu_actions_at_start(
@@ -742,6 +757,38 @@ async def test_client_reads_why_a_command_is_refused(
     assert mass.translations.get_translation(
         "common.errors.action_unavailable", locale="nl"
     ) != mass.translations.get_translation("common.errors.action_unavailable", locale="en")
+
+
+def _start_shipping_it(
+    tmp_path: Path, catalog: Path, *, state_writable: bool = True
+) -> tuple[Path, Callable[[CommunityCatalogController], Awaitable[None]]]:
+    """
+    Return the folder of a provider of the server itself named DOMAIN, and a start that has it.
+
+    :param tmp_path: The folder of the test.
+    :param catalog: The folder of the community catalog.
+    :param state_writable: Whether the state of the community catalog can be written at start.
+    """
+    # a new process has only the server's own providers on the package path
+    providers_package.__path__.remove(str(catalog))
+    shipped = tmp_path / "shipped" / DOMAIN
+    shipped.mkdir(parents=True)
+    for name, content in _provider_files(DOMAIN).items():
+        (shipped / name).write_bytes(content)
+    original_start = CommunityCatalogController.start
+
+    async def start(self: CommunityCatalogController) -> None:
+        # the server has a provider of its own by this name before the catalog starts
+        self.mass.add_provider_location(str(shipped.parent))
+        await self.mass.register_provider_manifest(str(shipped), ProviderTier.CORE)
+        await self.mass.load_provider(DOMAIN)
+        if state_writable:
+            await original_start(self)
+            return
+        with patch.object(CatalogStore, "save_state", side_effect=OSError("No space left")):
+            await original_start(self)
+
+    return shipped, start
 
 
 async def _install(
