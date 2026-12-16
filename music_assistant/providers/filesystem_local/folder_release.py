@@ -112,7 +112,7 @@ class FolderRelease(DataClassDictMixin):
     release_id: str | None
     release_date: str | None
     first_release_date: str | None
-    # the release track of each file, by file name
+    # the release track of each file, by its path in the album folder (`CD1/01.flac`)
     files: dict[str, ReleaseFile]
 
     @classmethod
@@ -121,7 +121,8 @@ class FolderRelease(DataClassDictMixin):
         Return what the files of an album take from the release MusicBrainz matched them to.
 
         :param match: The release and the release track of each file.
-        :param filenames: The names of the files, in the order of the tracks of the match.
+        :param filenames: The paths of the files in their album folder, in the order of the
+            tracks of the match.
         """
         release = match.release
         group = release.release_group
@@ -171,7 +172,8 @@ class FolderRelease(DataClassDictMixin):
         The track artists of a file without MusicBrainz artist ids become the credited artists
         with their ids, unless its artist tag names other artists than the credit.
 
-        :param filename: The name of the file.
+        :param filename: The path of the file in its album folder, its name for a file directly
+            in it.
         :param tags: The tags of the file.
         :param fields: The title, artists, disc and track of the file, from its tags and name.
         :param album_from_folder: Whether the file takes its album from another file of its
