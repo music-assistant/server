@@ -918,6 +918,9 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+        with:
+          # BuildKit from Google's Docker Hub mirror, so a Docker Hub rate limit cannot stop a build
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
 
       - name: Inspect exact image
         id: existing
@@ -964,11 +967,13 @@ jobs:
           tags: ghcr.io/${{ github.repository_owner }}/server:${{ inputs.version }}
           push: true
           provenance: true
+          # BUILDKIT_SYNTAX overrides the Dockerfile's syntax line, so its frontend comes from the mirror too
           build-args: |
             MASS_VERSION=${{ inputs.version }}
             MASS_REVISION=${{ needs.resolve.outputs.source_sha }}
             MASS_WHEEL_SHA256=${{ needs.prepare_draft.outputs.wheel_sha256 }}
             BASE_IMAGE_VERSION=${{ needs.resolve.outputs.base_image_version }}
+            BUILDKIT_SYNTAX=mirror.gcr.io/docker/dockerfile:1
           labels: |
             org.opencontainers.image.version=${{ inputs.version }}
             org.opencontainers.image.revision=${{ needs.resolve.outputs.source_sha }}
@@ -1296,6 +1301,8 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
 
       - name: Verify published exact image
         env:
@@ -1399,6 +1406,8 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
 
       - name: Promote exact digest to rolling aliases
         env:

@@ -51,6 +51,9 @@ jobs:
     steps:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+        with:
+          # BuildKit from Google's Docker Hub mirror, so a Docker Hub rate limit cannot stop a build
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
 
       # Most release runs bring no new nightly: after one, an image that already sits on the
       # current nightly is left as it is. Started by hand or by a push, it is always built.
@@ -129,6 +132,8 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
 
       - name: Build development image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -139,8 +144,10 @@ jobs:
           tags: ${{ env.IMAGE }}
           load: true
           push: false
+          # BUILDKIT_SYNTAX overrides the Dockerfile's syntax line, so its frontend comes from the mirror too
           build-args: |
             BASE_IMAGE=${{ env.IMAGE_REPOSITORY }}@${{ needs.resolve.outputs.digest }}
+            BUILDKIT_SYNTAX=mirror.gcr.io/docker/dockerfile:1
 
       # Refused before anything is installed, so it stops within seconds and needs no network.
       - name: Refuse an invalid provider repository
@@ -255,6 +262,8 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
 
       # the commit the check built, which the step above holds to dev
       - name: Check out dev
@@ -288,6 +297,7 @@ jobs:
           provenance: true
           build-args: |
             BASE_IMAGE=${{ env.IMAGE_REPOSITORY }}@${{ needs.resolve.outputs.digest }}
+            BUILDKIT_SYNTAX=mirror.gcr.io/docker/dockerfile:1
           labels: |
             org.opencontainers.image.version=${{ needs.resolve.outputs.version }}
             org.opencontainers.image.revision=${{ needs.resolve.outputs.revision }}
