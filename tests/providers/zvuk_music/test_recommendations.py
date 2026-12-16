@@ -22,6 +22,7 @@ def _make_provider() -> Any:
     """Create a ZvukMusicProvider mock with helpers stubbed and the real methods bound."""
     provider = Mock(spec=ZvukMusicProvider)
     provider.instance_id = "zvuk_music"
+    provider.logger = Mock()
     provider._get_for_you_playlists = AsyncMock(return_value=[_make_playlist("3")])
     provider._get_editorial_playlists = AsyncMock(return_value=[_make_playlist("99")])
     provider.get_recommendations = ZvukMusicProvider.get_recommendations.__get__(

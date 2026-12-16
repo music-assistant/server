@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, ParamSpec, TypeVar, cast
 
@@ -47,6 +48,17 @@ _NOT_FOUND_SENTINEL: Any = object()
 _RATE_LIMIT_COOLDOWN = 60
 
 
+def _describe_result(value: Any) -> str:
+    """Return a short, log-safe description of an API result."""
+    if isinstance(value, (list, tuple, set)):
+        return f"{len(value)} item(s)"
+    if isinstance(value, dict):
+        return f"dict with {len(value)} key(s)"
+    if value is None:
+        return "none"
+    return type(value).__name__
+
+
 def handle_zvuk_errors(
     not_found_return: Any = _NOT_FOUND_SENTINEL,
 ) -> Callable[[Callable[_P, Awaitable[_R]]], Callable[_P, Awaitable[_R]]]:
@@ -59,29 +71,46 @@ def handle_zvuk_errors(
 
     def decorator(func: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
         async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+            method_name = func.__name__
+            started = time.monotonic()
             try:
-                return await func(*args, **kwargs)
+                result = await func(*args, **kwargs)
             except UnauthorizedError as err:
+                LOGGER.warning("Zvuk API %s: token rejected", method_name)
                 raise LoginFailed("Invalid Zvuk Music token") from err
             except NetworkError as err:
                 # the decorated functions are client methods, so args[0] is the client
                 client = cast("ZvukMusicClient", args[0])
                 if (wait := client._cool_down_if_rate_limited(err)) is not None:
                     raise RateLimited("Zvuk Music rate limit", backoff_time=wait) from err
-                LOGGER.error("Zvuk API error: %s", err)
+                LOGGER.error("Zvuk API error in %s: %s", method_name, err)
                 raise ResourceTemporarilyUnavailable("Zvuk Music request failed") from err
             except TimedOutError as err:
-                LOGGER.error("Zvuk API error: %s", err)
+                LOGGER.error("Zvuk API error in %s: %s", method_name, err)
                 raise ResourceTemporarilyUnavailable("Zvuk Music request failed") from err
             except (BadRequestError, GraphQLError) as err:
-                LOGGER.error("Zvuk API error: %s", err)
+                LOGGER.error("Zvuk API error in %s: %s", method_name, err)
                 raise ResourceTemporarilyUnavailable("Zvuk Music request failed") from err
             except BotDetectedError as err:
+                LOGGER.error(
+                    "Zvuk API %s: bot protection blocked the request: %s",
+                    method_name,
+                    err,
+                )
                 raise ProviderUnavailableError("Bot detected by Zvuk") from err
             except NotFoundError:
                 if not_found_return is _NOT_FOUND_SENTINEL:
+                    LOGGER.debug("Zvuk API %s: not found", method_name)
                     raise
+                LOGGER.debug("Zvuk API %s: not found, using fallback", method_name)
                 return cast("_R", not_found_return)
+            LOGGER.debug(
+                "Zvuk API %s completed in %.0f ms (%s)",
+                method_name,
+                (time.monotonic() - started) * 1000,
+                _describe_result(result),
+            )
+            return result
 
         return wrapper
 
@@ -115,6 +144,7 @@ class ZvukMusicClient:
         :raises ResourceTemporarilyUnavailable: If there is a network error.
         :raises ProviderUnavailableError: If Zvuk's anti-bot protection blocks requests.
         """
+        LOGGER.debug("Connecting to Zvuk Music client")
         try:
             self._client = await ClientAsync(token=self._token).init()
             if not await self._client.is_authorized():
@@ -126,11 +156,14 @@ class ZvukMusicClient:
                 LOGGER.warning("Zvuk profile is unavailable, user ID unknown")
             LOGGER.debug("Connected to Zvuk Music as user %s", self._user_id)
         except UnauthorizedError as err:
+            LOGGER.warning("Zvuk Music connect: token rejected")
             raise LoginFailed("Invalid Zvuk Music token") from err
         except (NetworkError, TimedOutError) as err:
+            LOGGER.error("Zvuk Music connect failed: %s", err)
             msg = "Network error connecting to Zvuk Music"
             raise ResourceTemporarilyUnavailable(msg) from err
         except BotDetectedError as err:
+            LOGGER.error("Zvuk Music connect blocked by anti-bot protection: %s", err)
             raise ProviderUnavailableError("Bot detected by Zvuk") from err
 
     async def disconnect(self) -> None:
@@ -397,11 +430,13 @@ class ZvukMusicClient:
         """
         client = await self._get_client()
         try:
-            return await client.like_track(track_id)
+            result = await client.like_track(track_id)
         except (BadRequestError, NetworkError, GraphQLError) as err:
             self._cool_down_if_rate_limited(err)
             LOGGER.error("Error liking track %s: %s", track_id, err)
             return False
+        LOGGER.debug("Zvuk API like_track(%s) -> %s", track_id, result)
+        return result
 
     async def unlike_track(self, track_id: str) -> bool:
         """
@@ -412,11 +447,13 @@ class ZvukMusicClient:
         """
         client = await self._get_client()
         try:
-            return await client.unlike_track(track_id)
+            result = await client.unlike_track(track_id)
         except (BadRequestError, NetworkError, GraphQLError) as err:
             self._cool_down_if_rate_limited(err)
             LOGGER.error("Error unliking track %s: %s", track_id, err)
             return False
+        LOGGER.debug("Zvuk API unlike_track(%s) -> %s", track_id, result)
+        return result
 
     async def like_release(self, release_id: str) -> bool:
         """
@@ -427,11 +464,13 @@ class ZvukMusicClient:
         """
         client = await self._get_client()
         try:
-            return await client.like_release(release_id)
+            result = await client.like_release(release_id)
         except (BadRequestError, NetworkError, GraphQLError) as err:
             self._cool_down_if_rate_limited(err)
             LOGGER.error("Error liking release %s: %s", release_id, err)
             return False
+        LOGGER.debug("Zvuk API like_release(%s) -> %s", release_id, result)
+        return result
 
     async def unlike_release(self, release_id: str) -> bool:
         """
@@ -442,11 +481,13 @@ class ZvukMusicClient:
         """
         client = await self._get_client()
         try:
-            return await client.unlike_release(release_id)
+            result = await client.unlike_release(release_id)
         except (BadRequestError, NetworkError, GraphQLError) as err:
             self._cool_down_if_rate_limited(err)
             LOGGER.error("Error unliking release %s: %s", release_id, err)
             return False
+        LOGGER.debug("Zvuk API unlike_release(%s) -> %s", release_id, result)
+        return result
 
     async def like_artist(self, artist_id: str) -> bool:
         """
@@ -457,11 +498,13 @@ class ZvukMusicClient:
         """
         client = await self._get_client()
         try:
-            return await client.like_artist(artist_id)
+            result = await client.like_artist(artist_id)
         except (BadRequestError, NetworkError, GraphQLError) as err:
             self._cool_down_if_rate_limited(err)
             LOGGER.error("Error liking artist %s: %s", artist_id, err)
             return False
+        LOGGER.debug("Zvuk API like_artist(%s) -> %s", artist_id, result)
+        return result
 
     async def unlike_artist(self, artist_id: str) -> bool:
         """
@@ -472,11 +515,13 @@ class ZvukMusicClient:
         """
         client = await self._get_client()
         try:
-            return await client.unlike_artist(artist_id)
+            result = await client.unlike_artist(artist_id)
         except (BadRequestError, NetworkError, GraphQLError) as err:
             self._cool_down_if_rate_limited(err)
             LOGGER.error("Error unliking artist %s: %s", artist_id, err)
             return False
+        LOGGER.debug("Zvuk API unlike_artist(%s) -> %s", artist_id, result)
+        return result
 
     async def like_playlist(self, playlist_id: str) -> bool:
         """
@@ -487,11 +532,13 @@ class ZvukMusicClient:
         """
         client = await self._get_client()
         try:
-            return await client.like_playlist(playlist_id)
+            result = await client.like_playlist(playlist_id)
         except (BadRequestError, NetworkError, GraphQLError) as err:
             self._cool_down_if_rate_limited(err)
             LOGGER.error("Error liking playlist %s: %s", playlist_id, err)
             return False
+        LOGGER.debug("Zvuk API like_playlist(%s) -> %s", playlist_id, result)
+        return result
 
     async def unlike_playlist(self, playlist_id: str) -> bool:
         """
@@ -502,11 +549,13 @@ class ZvukMusicClient:
         """
         client = await self._get_client()
         try:
-            return await client.unlike_playlist(playlist_id)
+            result = await client.unlike_playlist(playlist_id)
         except (BadRequestError, NetworkError, GraphQLError) as err:
             self._cool_down_if_rate_limited(err)
             LOGGER.error("Error unliking playlist %s: %s", playlist_id, err)
             return False
+        LOGGER.debug("Zvuk API unlike_playlist(%s) -> %s", playlist_id, result)
+        return result
 
     @handle_zvuk_errors()
     async def create_playlist(self, name: str, track_ids: list[str] | None = None) -> str:
@@ -529,11 +578,13 @@ class ZvukMusicClient:
         """
         client = await self._get_client()
         try:
-            return await client.delete_playlist(playlist_id)
+            result = await client.delete_playlist(playlist_id)
         except (BadRequestError, NetworkError, GraphQLError) as err:
             self._cool_down_if_rate_limited(err)
             LOGGER.error("Error deleting playlist %s: %s", playlist_id, err)
             return False
+        LOGGER.debug("Zvuk API delete_playlist(%s) -> %s", playlist_id, result)
+        return result
 
     async def add_tracks_to_playlist(self, playlist_id: str, track_ids: list[str]) -> bool:
         """
@@ -545,11 +596,18 @@ class ZvukMusicClient:
         """
         client = await self._get_client()
         try:
-            return await client.add_tracks_to_playlist(playlist_id, track_ids)
+            result = await client.add_tracks_to_playlist(playlist_id, track_ids)
         except (BadRequestError, NetworkError, GraphQLError) as err:
             self._cool_down_if_rate_limited(err)
             LOGGER.error("Error adding tracks to playlist %s: %s", playlist_id, err)
             return False
+        LOGGER.debug(
+            "Zvuk API add_tracks_to_playlist(%s, %d track(s)) -> %s",
+            playlist_id,
+            len(track_ids),
+            result,
+        )
+        return result
 
     async def update_playlist(self, playlist_id: str, track_ids: list[str]) -> bool:
         """
@@ -561,11 +619,18 @@ class ZvukMusicClient:
         """
         client = await self._get_client()
         try:
-            return await client.update_playlist(playlist_id, track_ids)
+            result = await client.update_playlist(playlist_id, track_ids)
         except (BadRequestError, NetworkError, GraphQLError) as err:
             self._cool_down_if_rate_limited(err)
             LOGGER.error("Error updating playlist %s: %s", playlist_id, err)
             return False
+        LOGGER.debug(
+            "Zvuk API update_playlist(%s, %d track(s)) -> %s",
+            playlist_id,
+            len(track_ids),
+            result,
+        )
+        return result
 
     def _ensure_connected(self) -> ClientAsync:
         """Ensure the client is connected and return it."""
@@ -589,4 +654,9 @@ class ZvukMusicClient:
             return None
         wait = min(err.retry_after or _RATE_LIMIT_COOLDOWN, MAX_RETRY_AFTER)
         self._throttler.set_cooldown(wait)
+        LOGGER.warning(
+            "Zvuk API rate limited; cooling down for %s s (retry_after=%s)",
+            wait,
+            err.retry_after,
+        )
         return wait
