@@ -39,6 +39,10 @@ TOKEN_REFUSED_WAIT: Final = 900
 # the wait when the proxy asks to wait without saying how long
 DEFAULT_RETRY_AFTER: Final = 60
 
+# one refused aggregate query is an item with a value the proxy does not take; this many in a
+# row are a bug on one side
+AGGREGATE_REFUSALS_TO_STOP: Final = 10
+
 # the first registration waits a random part of this, so a release does not register every
 # install at once
 REGISTRATION_SPREAD: Final = 600
