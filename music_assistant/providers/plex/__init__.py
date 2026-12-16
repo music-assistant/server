@@ -1516,7 +1516,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         for start in range(0, len(items), METADATA_BATCH_SIZE):
             chunk = items[start : start + METADATA_BATCH_SIZE]
             # an item without a rating key (a hub entry that is no library item) is kept as is
-            chunk_keys = [getattr(item, "ratingKey", None) for item in chunk]
+            chunk_keys = [_rating_key(item) for item in chunk]
             rating_keys = [key for key in dict.fromkeys(chunk_keys) if key]
             full_items = []
             if rating_keys:
@@ -1528,38 +1528,25 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                         container_size=METADATA_BATCH_SIZE,
                     )
                 except plexapi.exceptions.NotFound:
-                    # Plex answers a request in which no key is known with a 404; the
-                    # parsers load such items one by one
+                    # Plex answers a request in which no key is known with a 404
                     full_items = []
             by_key = {item.ratingKey: item for item in full_items}
+            # an item the batch did not return is loaded on its own; one thread call (and
+            # one plex.tv token check) covers them all
+            if unreturned := [
+                item
+                for item, rating_key in zip(chunk, chunk_keys, strict=True)
+                if rating_key not in by_key and _can_reload(item)
+            ]:
+                await self._run_async(_reload_each, unreturned, self.logger)
             for item, rating_key in zip(chunk, chunk_keys, strict=True):
                 if (full_item := by_key.get(rating_key)) is None:
-                    yield item
+                    yield _without_reload(item)
                     continue
                 # plexapi does not treat a multi-key result as a full object, so without
                 # this it would still reload each item on the first attribute it lacks
                 full_item._autoReload = False
                 yield full_item
-
-    async def _ensure_loaded(self, plex_object: PlexObjectT) -> PlexObjectT:
-        """
-        Return the plex object with its full metadata, loaded off the event loop.
-
-        :param plex_object: A plex object, as a listing or a lookup returned it.
-        """
-        # plexapi reloads a partial object from the server on the first attribute it lacks,
-        # which on the event loop holds it for a whole request: seconds through a remote
-        # connection or Plex Relay. The parsers read such attributes, so load it here, in a
-        # thread, and never reload it on the loop afterwards.
-        if (
-            isinstance(plex_object, PlexPartialObject)
-            and plex_object._autoReload is not False
-            and plex_object.isPartialObject()
-        ):
-            await self._run_async(plex_object.reload)
-        if isinstance(plex_object, PlexPartialObject):
-            plex_object._autoReload = False
-        return plex_object
 
     async def _get_editable_playlist(self, prov_playlist_id: str) -> PlexPlaylist:
         """
@@ -1781,7 +1768,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
 
     async def _parse_album(self, plex_album: PlexAlbum) -> Album:
         """Parse a Plex Album response to an Album model object."""
-        plex_album = await self._ensure_loaded(plex_album)
+        plex_album = _without_reload(plex_album)
         album_id = plex_album.key
         album = Album(
             item_id=album_id,
@@ -1838,7 +1825,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
 
     async def _parse_artist(self, plex_artist: PlexArtist) -> Artist:
         """Parse a Plex Artist response to Artist model object."""
-        plex_artist = await self._ensure_loaded(plex_artist)
+        plex_artist = _without_reload(plex_artist)
         artist_id = plex_artist.key
         if not artist_id:
             raise InvalidDataError(ERR_ARTIST_INVALID_ID)
@@ -1875,7 +1862,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
 
     async def _parse_playlist(self, plex_playlist: PlexPlaylist) -> Playlist:
         """Parse a Plex Playlist response to a Playlist object."""
-        plex_playlist = await self._ensure_loaded(plex_playlist)
+        plex_playlist = _without_reload(plex_playlist)
         playlist = Playlist(
             item_id=plex_playlist.key,
             provider=self.instance_id,
@@ -1908,7 +1895,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
 
     async def _parse_collection(self, plex_collection: PlexCollection) -> Playlist:
         """Parse a Plex Collection response to a Playlist object."""
-        plex_collection = await self._ensure_loaded(plex_collection)
+        plex_collection = _without_reload(plex_collection)
         # Get the configured collection prefix
         collection_prefix = str(self.config.get_value(CONF_COLLECTION_PREFIX) or "")
 
@@ -2021,7 +2008,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
 
     async def _parse_track(self, plex_track: PlexTrack) -> Track:
         """Parse a Plex Track response to a Track model object."""
-        plex_track = await self._ensure_loaded(plex_track)
+        plex_track = _without_reload(plex_track)
         content = plex_track.media[0].container if plex_track.media else None
         track = Track(
             item_id=plex_track.key,
@@ -2131,7 +2118,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         self, plex_album: PlexAlbum, *, include_chapters: bool = False
     ) -> Audiobook:
         """Parse a Plex Album from the audiobook library into an Audiobook model."""
-        plex_album = await self._ensure_loaded(plex_album)
+        plex_album = _without_reload(plex_album)
         audiobook_id = f"{AUDIOBOOK_PREFIX}{plex_album.key}"
         audiobook = Audiobook(
             item_id=audiobook_id,
@@ -2196,7 +2183,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         self, plex_album: PlexAlbum, *, include_episodes: bool = False
     ) -> Podcast:
         """Parse a Plex Album from the podcast library into a Podcast model."""
-        plex_album = await self._ensure_loaded(plex_album)
+        plex_album = _without_reload(plex_album)
         podcast_id = f"{PODCAST_PREFIX}{plex_album.key}"
         podcast = Podcast(
             item_id=podcast_id,
@@ -2280,7 +2267,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
 
     async def _parse_podcast_episode(self, plex_track: PlexTrack) -> PodcastEpisode:
         """Parse a Plex Track from the podcast library into a PodcastEpisode model."""
-        plex_track = await self._ensure_loaded(plex_track)
+        plex_track = _without_reload(plex_track)
         duration_s = (plex_track.duration or 0) / 1000.0
         content_type = ContentType.UNKNOWN
         if plex_track.media and plex_track.media[0].container:
@@ -2709,3 +2696,50 @@ def _get_plex_loudness(audio_stream: PlexAudioStream) -> tuple[float, float | No
             if not isfinite(album_loudness) or album_loudness <= LOUDNESS_MEASUREMENT_MIN_LUFS:
                 album_loudness = None
     return round(loudness, 2), round(album_loudness, 2) if album_loudness is not None else None
+
+
+def _without_reload(plex_object: PlexObjectT) -> PlexObjectT:
+    """
+    Return the plex object with plexapi's reload on a missing attribute turned off.
+
+    The parsers run on the event loop, where such a reload would hold it for a request to
+    the server, so they read only what their caller loaded (a lookup, or a listing loaded
+    in full by _load_full_metadata).
+
+    :param plex_object: A plex object about to be parsed.
+    """
+    if isinstance(plex_object, PlexPartialObject):
+        plex_object._autoReload = False
+    return plex_object
+
+
+def _rating_key(plex_object: Any) -> Any:
+    """Return the object's rating key without letting plexapi reload it for a missing one."""
+    return vars(plex_object).get("ratingKey")
+
+
+def _can_reload(plex_object: Any) -> bool:
+    """Return whether plex_object is a partial library item plexapi can load in full."""
+    return (
+        isinstance(plex_object, PlexPartialObject)
+        and plex_object._autoReload is not False
+        and bool(_rating_key(plex_object))
+        and plex_object.isPartialObject()
+    )
+
+
+def _reload_each(plex_objects: list[Any], logger: logging.Logger) -> None:
+    """
+    Load the full metadata of each partial plex object, one request each.
+
+    Blocking IO: run in an executor thread.
+
+    :param plex_objects: Objects a batched metadata request did not return.
+    :param logger: The provider's logger.
+    """
+    for plex_object in plex_objects:
+        try:
+            plex_object.reload()
+        except plexapi.exceptions.PlexApiException as err:
+            # parsed from the listing's own data instead
+            logger.debug("Could not load Plex item %s: %s", plex_object.key, type(err).__name__)

@@ -8,6 +8,7 @@ from xml.etree import ElementTree as ET
 
 import plexapi.exceptions
 from plexapi.audio import Artist as PlexArtist
+from plexapi.playlist import Playlist as PlexPlaylist
 
 from music_assistant.providers.plex import PlexProvider
 from tests.providers.plex.test_full_metadata import _FakePlexItem, _make_provider
@@ -22,33 +23,76 @@ def _partial_artist(server: MagicMock) -> PlexArtist:
     return PlexArtist(server, data, initpath="/library/sections/1/all")
 
 
-async def test_partial_object_is_loaded_off_the_loop() -> None:
-    """A partial object is reloaded in a thread, and reading it afterwards sends nothing."""
+def _partial_playlist(server: MagicMock, rating_key: int) -> PlexPlaylist:
+    """Build a playlist as the playlists listing returns it."""
+    data = ET.Element(
+        "Playlist",
+        {
+            "ratingKey": str(rating_key),
+            "key": f"/playlists/{rating_key}/items",
+            "type": "playlist",
+            "title": f"Playlist {rating_key}",
+            "summary": "",
+            "smart": "0",
+        },
+    )
+    return PlexPlaylist(server, data, initpath="/playlists")
+
+
+async def test_parser_sends_no_request_for_a_partial_object() -> None:
+    """A parser reads only what it was given: an attribute a listing lacked sends nothing."""
     server = MagicMock()
     artist = _partial_artist(server)
     assert artist.isPartialObject()
     provider: Any = MagicMock()
+    provider.instance_id = "plex_instance_1"
+    provider._baseurl = "http://plex.local:32400"
     provider._run_async = AsyncMock()
 
-    loaded = await PlexProvider._ensure_loaded(provider, artist)
+    parsed = await PlexProvider._parse_artist(provider, artist)
 
-    provider._run_async.assert_awaited_once_with(artist.reload)
+    assert parsed.name == "A"
+    assert parsed.metadata.description is None
     server.query.assert_not_called()
-    # an attribute the listing lacked no longer makes plexapi reload the item
-    assert loaded.summary is None
-    server.query.assert_not_called()
-
-
-async def test_loaded_object_is_not_reloaded() -> None:
-    """An object already loaded in full (as library sync does) is not fetched again."""
-    artist = _partial_artist(MagicMock())
-    artist._autoReload = False
-    provider: Any = MagicMock()
-    provider._run_async = AsyncMock()
-
-    await PlexProvider._ensure_loaded(provider, artist)
-
     provider._run_async.assert_not_awaited()
+
+
+async def test_library_playlists_send_no_request_per_playlist() -> None:
+    """Playlists are parsed from the listing, with no request (or token check) per playlist."""
+    server = MagicMock()
+    playlists = [_partial_playlist(server, key) for key in (1, 2, 3)]
+    provider = _make_provider([])
+    provider._baseurl = "http://plex.local:32400"
+    provider._plex_library.playlists = MagicMock(return_value=playlists)
+    provider.get_myplex_account_and_refresh_token = AsyncMock()
+
+    parsed = [playlist async for playlist in provider.get_library_playlists()]
+
+    assert [playlist.name for playlist in parsed] == ["Playlist 1", "Playlist 2", "Playlist 3"]
+    server.query.assert_not_called()
+    # the listing itself is the only call
+    assert provider.get_myplex_account_and_refresh_token.await_count == 1
+
+
+async def test_items_the_batch_did_not_return_are_loaded_together() -> None:
+    """Items the batched request left out are loaded in the caller, in one thread call."""
+    server = MagicMock()
+    artists = [_partial_artist(server), _partial_artist(server)]
+    for artist in artists:
+        artist.reload = MagicMock()
+    provider = _make_provider([])
+    provider._plex_library.fetchItems = MagicMock(side_effect=plexapi.exceptions.NotFound("404"))
+    provider._run_async = AsyncMock(side_effect=lambda call, *args, **kwargs: call(*args, **kwargs))
+
+    items = [item async for item in provider._load_full_metadata(artists)]
+
+    assert items == artists
+    # one call for the batch, one for every item it left out
+    assert provider._run_async.await_count == 2
+    for artist in artists:
+        artist.reload.assert_called_once_with()
+        # and the parsers can not reload it on the event loop afterwards
+        assert artist._autoReload is False
 
 
 async def test_album_tracks_are_loaded_in_one_request() -> None:
@@ -81,7 +125,7 @@ async def test_search_results_are_loaded_in_one_request() -> None:
 
 
 async def test_items_plex_does_not_know_are_kept() -> None:
-    """When Plex knows none of the keys (a 404), the items are kept for the parsers to load."""
+    """When Plex knows none of the keys (a 404), the items are kept as they are."""
     listing = [_FakePlexItem(1), _FakePlexItem(2)]
     provider = _make_provider(listing)
     provider._plex_library.fetchItems = MagicMock(side_effect=plexapi.exceptions.NotFound("404"))
