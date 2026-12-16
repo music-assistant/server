@@ -438,6 +438,32 @@ async def test_a_member_taken_out_of_a_fixed_group_stays_out_when_it_plays_anoth
     await _stop(scenario, group_id)
 
 
+async def test_a_member_taken_out_of_a_fixed_group_stays_out_once_it_is_back_on_the_network(
+    scenario: Scenario,
+) -> None:
+    """
+    A member of a fixed group taken out in the vendor's app stays out after a network drop.
+
+    Den is taken out as well while Office is gone.
+    """
+    kitchen, office, den, group_id = await _playing_group(scenario, dynamic=False)
+    await _leave_at_the_device(scenario, kitchen, office)
+    await scenario.report(office, available=False)
+    await scenario.advance(5)
+    await _leave_at_the_device(scenario, kitchen, den)
+    kitchen.commands.clear()
+
+    await scenario.report(office, available=True)
+    await scenario.report(kitchen, volume_level=30)
+    await scenario.advance(30)
+    await scenario.idle()
+
+    assert ("set_members", ["sonos_office"], None) not in kitchen.commands
+    assert _state(scenario, _player_id(scenario, office)).synced_to is None
+    assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    await _stop(scenario, group_id)
+
+
 async def test_a_soundbar_of_a_fixed_group_whose_tv_turns_off_stays_out_while_the_group_plays(
     scenario: Scenario,
 ) -> None:

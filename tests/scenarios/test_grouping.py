@@ -1959,16 +1959,16 @@ async def test_a_member_that_leads_players_of_its_own_does_not_replace_the_first
     await _stop(scenario, kitchen_id)
 
 
-async def test_a_first_member_that_plays_an_input_of_its_own_keeps_leading_the_sync_group(
+async def test_a_first_member_that_plays_a_source_of_its_own_keeps_leading_the_sync_group(
     scenario: Scenario,
 ) -> None:
     """
-    A first member whose own input narrows what it can group with keeps leading the sync group.
+    A first member whose own source narrows what it can group with keeps leading the sync group.
 
     Garden, Kitchen, Office and Den all have AirPlay, and Kitchen and Office also group on their
-    own make. Garden and Kitchen each play an input of their own, which leaves them only that
-    make to group with. Downstairs plays: Garden, its first member, leads, and Office and Den
-    follow it over AirPlay.
+    own make. Garden and Kitchen each play a source of their own that they do not list as an
+    input, which leaves them only that make to group with. Downstairs plays: Garden, its first
+    member, leads, and Office and Den follow it over AirPlay.
     """
     _, (kitchen, office) = await _speakers(scenario, "Kitchen", "Office")
     garden, garden_id = await _garden(scenario)

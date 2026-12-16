@@ -1774,7 +1774,8 @@ once it is back.
 Downstairs is a sync group with a fixed member list of Kitchen, Office and Den, and plays with
 Kitchen leading. Office is taken out of Kitchen's group in the vendor's app, or leaves it by itself
 as a Sendspin speaker does. It stays a member, but Downstairs plays on without it: neither the
-leader's next reports, nor a next item, nor Den taking over the session from Kitchen take it back.
+leader's next reports, nor a next item, nor its return after it dropped off the network, nor Den
+taking over the session from Kitchen take it back.
 Den, a soundbar, switches to its TV input and leaves Kitchen; once its TV turns off, Downstairs
 still plays on without it. The same holds for Kitchen when it is taken out of its own group in the
 vendor's app and Den holds the session: Downstairs plays on led by Den, without Kitchen. Playing
@@ -1786,6 +1787,7 @@ joins the playing group once it is back.
 - Proven by:
   - `test_member_left_by_itself.py::test_a_member_taken_out_of_a_fixed_group_at_the_device_stays_out_until_it_plays_again`
   - `test_member_left_by_itself.py::test_a_member_taken_out_of_a_fixed_group_stays_out_when_it_plays_another_item`
+  - `test_member_left_by_itself.py::test_a_member_taken_out_of_a_fixed_group_stays_out_once_it_is_back_on_the_network`
   - `test_member_left_by_itself.py::test_a_soundbar_of_a_fixed_group_whose_tv_turns_off_stays_out_while_the_group_plays`
   - `test_member_left_by_itself.py::test_a_member_taken_out_of_a_fixed_group_stays_out_when_another_member_leads`
   - `test_member_left_by_itself.py::test_a_member_of_a_fixed_group_that_drops_off_the_network_is_taken_back_once_back`
@@ -1915,15 +1917,16 @@ leader outside the group when Downstairs plays are released and play in it, with
 member leading as it would have. A member that plays as the leader of a group of its own does
 not take Downstairs over: the first member leads, and that member is left out and keeps playing
 with its own group. That also holds when the first member can group with none of the others: it
-plays Downstairs alone then. A first member that plays an input of its own, which narrows what
-it can group with for as long as that plays, keeps leading as well.
+plays Downstairs alone then. A first member that plays something of its own that it does not
+list as an input, which narrows what it can group with for as long as that plays, keeps leading as
+well. One that plays an input of its own, such as a soundbar its TV, is left to it (GROUP-81).
 
 - End-to-end: **possible with** three Squeezelite players and a fourth player outside the group.
 - Proven by:
   - `test_grouping.py::test_members_that_follow_a_leader_outside_a_sync_group_are_not_passed_over`
   - `test_grouping.py::test_a_member_that_leads_another_playing_group_does_not_take_a_sync_group`
   - `test_grouping.py::test_a_member_that_leads_players_of_its_own_does_not_replace_the_first_member`
-  - `test_grouping.py::test_a_first_member_that_plays_an_input_of_its_own_keeps_leading_the_sync_group`
+  - `test_grouping.py::test_a_first_member_that_plays_a_source_of_its_own_keeps_leading_the_sync_group`
 ### GROUP-66 · A sync group plays on once its silent old leader lets a member go
 
 Downstairs plays with Kitchen leading over AirPlay, and Office following Kitchen on their own

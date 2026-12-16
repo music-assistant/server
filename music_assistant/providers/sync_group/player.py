@@ -122,9 +122,10 @@ class SyncGroupPlayer(PlayerProtocol):
         self._playback_start_at: float = float("-inf")
         # set while the live session goes from its leader to one of its members
         self._session_changes_hands = False
-        # members that left the sync leader outside this group: a dynamic group drops them
-        # once they stay out, a fixed one leaves them out until it plays again
+        # members that left the sync leader outside this group, judged once they stay out
         self._left_member_ids: set[str] = set()
+        # members a group with fixed members leaves out of its playback until it plays again
+        self._kept_out_member_ids: set[str] = set()
         self._update_attributes()
 
     @cached_property
@@ -544,6 +545,7 @@ class SyncGroupPlayer(PlayerProtocol):
         if self.playback_state not in (PlaybackState.PLAYING, PlaybackState.PAUSED):
             # a play that starts the group takes back the members that left it by themselves
             self._left_member_ids.clear()
+            self._kept_out_member_ids.clear()
         previous_media = self._attr_current_media
         new_content = previous_media is None or (
             previous_media.uri,
@@ -974,7 +976,7 @@ class SyncGroupPlayer(PlayerProtocol):
             new_leader.name,
         )
         if not self.is_dynamic:
-            self._left_member_ids.add(old_leader.player_id)
+            self._kept_out_member_ids.add(old_leader.player_id)
         elif old_leader.player_id in self._attr_group_members:
             self._attr_group_members.remove(old_leader.player_id)
         domain = leader.provider.domain
@@ -1166,13 +1168,14 @@ class SyncGroupPlayer(PlayerProtocol):
                     )
                     self._attr_group_members.remove(member_id)
             else:
-                self._left_member_ids |= on_input
+                self._kept_out_member_ids |= on_input
             members_to_sync = [
                 x
                 for x in self._attr_group_members
                 if x != leader.player_id
                 and x not in already_synced
                 and x not in self._left_member_ids
+                and x not in self._kept_out_member_ids
             ]
             if members_to_sync:
                 # If the sync leader is playing something independently, stop it first
@@ -2330,7 +2333,7 @@ class SyncGroupPlayer(PlayerProtocol):
                     member_id,
                     self.display_name,
                 )
-                self._left_member_ids.add(member_id)
+                self._kept_out_member_ids.add(member_id)
                 continue
             self.logger.info(
                 "%s left the leader of group %s outside Music Assistant, dropping it as a member",
@@ -2484,7 +2487,11 @@ class SyncGroupPlayer(PlayerProtocol):
 
     def _left_by_itself(self, member_id: str, target: PlayerProtocol | None) -> bool:
         """Return whether a member left the group by itself, to stay out until it plays again."""
-        return member_id in self._left_member_ids or bool(target and target.left_group_by_itself)
+        return (
+            member_id in self._left_member_ids
+            or member_id in self._kept_out_member_ids
+            or bool(target and target.left_group_by_itself)
+        )
 
     async def _rejoin_members(self) -> None:
         """
