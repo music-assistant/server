@@ -431,8 +431,9 @@ async def test_library_track_of_another_name_is_not_taken_for_its_isrc(
     music: MusicController,
 ) -> None:
     """A library track that carries the ISRC but is another song gives way to the providers."""
-    await music.tracks.add_item_to_library(
-        create_track("spotify_1", "t1", name="Another Song", duration=320)
+    # the same ISRC and the same length, which the library alone takes for the same song
+    other_song = await music.tracks.add_item_to_library(
+        create_track("spotify_1", "t1", name="Another Song")
     )
     spotify, tidal = _track_provider("spotify_1"), _track_provider("tidal_1")
     tidal.get_track_by_external_id = _has(create_track("tidal_1", "t9"))
@@ -441,6 +442,11 @@ async def test_library_track_of_another_name_is_not_taken_for_its_isrc(
     found = await _resolve_recording(music)
 
     assert _found_on(found) == ("tidal_1", "t9")
+    assert found is not None
+    assert found.item_id != other_song.item_id
+    other_song = await music.tracks.get_library_item(other_song.item_id)
+    assert other_song.get_external_id(ExternalID.MB_RECORDING) is None
+    assert {mapping.provider_instance for mapping in other_song.provider_mappings} == {"spotify_1"}
 
 
 async def test_recording_is_fetched_through_its_link(music: MusicController) -> None:
