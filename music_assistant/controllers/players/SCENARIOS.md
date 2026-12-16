@@ -1776,8 +1776,10 @@ Kitchen leading. Office is taken out of Kitchen's group in the vendor's app, or 
 as a Sendspin speaker does. It stays a member, but Downstairs plays on without it: neither the
 leader's next reports, nor a next item, nor Den taking over the session from Kitchen take it back.
 Den, a soundbar, switches to its TV input and leaves Kitchen; once its TV turns off, Downstairs
-still plays on without it. Playing Downstairs again after a stop takes the member back. A member
-that drops off the network instead joins the playing group once it is back.
+still plays on without it. The same holds for Kitchen when it is taken out of its own group in the
+vendor's app and Den holds the session: Downstairs plays on led by Den, without Kitchen. Playing
+Downstairs again after a stop takes the member back. A member that drops off the network instead
+joins the playing group once it is back.
 
 - End-to-end: **possible with** a speaker the lab can take out of its group outside Music
   Assistant.
@@ -1787,15 +1789,21 @@ that drops off the network instead joins the playing group once it is back.
   - `test_member_left_by_itself.py::test_a_soundbar_of_a_fixed_group_whose_tv_turns_off_stays_out_while_the_group_plays`
   - `test_member_left_by_itself.py::test_a_member_taken_out_of_a_fixed_group_stays_out_when_another_member_leads`
   - `test_member_left_by_itself.py::test_a_member_of_a_fixed_group_that_drops_off_the_network_is_taken_back_once_back`
+  - `test_member_left_by_itself.py::test_the_leader_that_leaves_a_fixed_group_by_itself_stays_out_until_it_plays_again`
 
 ### GROUP-81 · A play of a sync group leaves a soundbar on its TV
 
 Downstairs, a dynamic sync group or one with a fixed member list, has Kitchen, Office and Den, a
 soundbar that plays its TV. The user plays Downstairs: Kitchen and Office play, Den keeps playing
-its TV and is not taken in when its TV turns off. The next play of Downstairs takes Den in.
+its TV and is not taken in when its TV turns off. The next play of Downstairs takes Den in. When
+Kitchen, which leads Downstairs, is the soundbar on its TV, Office leads instead and Kitchen keeps
+playing its TV. When all of them play their TV, Kitchen leads after all.
 
 - End-to-end: **possible with** a soundbar with a TV input.
-- Proven by: `test_member_left_by_itself.py::test_a_soundbar_on_its_tv_is_left_to_it_when_the_group_plays`
+- Proven by:
+  - `test_member_left_by_itself.py::test_a_soundbar_on_its_tv_is_left_to_it_when_the_group_plays`
+  - `test_member_left_by_itself.py::test_a_soundbar_on_its_tv_does_not_lead_the_group_when_it_plays`
+  - `test_member_left_by_itself.py::test_a_group_whose_members_all_play_their_tv_takes_the_first_one_to_lead`
 
 ### GROUP-17 · A member of a fixed group can not leave it alone
 

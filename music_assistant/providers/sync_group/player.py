@@ -946,7 +946,8 @@ class SyncGroupPlayer(PlayerProtocol):
 
         A dynamic group loses the player of that leader, and takes the player that holds
         the session as a member when it was none yet. A group with fixed members keeps the
-        leader as a member, and only follows one of its members.
+        leader as a member, out of its playback until the group plays again, and only follows
+        one of its members.
 
         :param leader: The protocol that led the session.
         :param holder: The protocol of the player that holds the session now.
@@ -972,7 +973,9 @@ class SyncGroupPlayer(PlayerProtocol):
             self.display_name,
             new_leader.name,
         )
-        if self.is_dynamic and old_leader.player_id in self._attr_group_members:
+        if not self.is_dynamic:
+            self._left_member_ids.add(old_leader.player_id)
+        elif old_leader.player_id in self._attr_group_members:
             self._attr_group_members.remove(old_leader.player_id)
         domain = leader.provider.domain
         target = await self._lead_session(new_leader, domain)
@@ -1396,6 +1399,10 @@ class SyncGroupPlayer(PlayerProtocol):
             and _is_online(member_player)
             and member_player.type in PLAYBACK_TARGET_TYPES
         ]
+        # a member that plays an input of its own, such as a soundbar its TV, is left to it
+        # while another one can lead
+        if any(not _plays_own_input(x) for x in candidates):
+            candidates = [x for x in candidates if not _plays_own_input(x)]
         preferred_ids = set(preferred_member_ids or ())
         member_ids = {*group_members, *(new_members or ())}
 

@@ -83,6 +83,8 @@ The sync leader is selected when the group is powered on (which forms the group)
 
 Within steps 2 to 5 the first member leads, unless it can group with none of the other members while a later member can: that member leads then. This only happens on what is certain. The first member gives way only while it is at rest: what it can group with is unknown while it follows another player, and can be narrowed by what it plays itself. A member that leads players of its own does not take its place. Members that can not group with the chosen leader are left out of the group.
 
+In steps 2 to 5 a member that plays an input of its own, such as a soundbar its TV, does not lead while another member can: it is left to its input as any other member (see Starting Playback). When every member plays an input of its own, the first one leads and its input is stopped.
+
 ### Leader Responsibilities
 
 The sync leader is the **source of truth** for the group's playback state:
@@ -334,7 +336,7 @@ A leader can leave the live session outside Music Assistant while the session pl
 
 1. The group follows that player: it becomes the sync leader and takes over the members that remain. The leader that left is not asked to step out, and it reports for itself again only once the group follows the player
 2. A dynamic group drops the leader that left. It follows any player it allows as a member, and takes one that joined its leader outside Music Assistant as a member
-3. A static group only follows one of its configured members. It keeps the leader that left as a member and plays on without it. It is added again as any configured member the leader is not holding, after the debounce
+3. A static group only follows one of its configured members. It keeps the leader that left as a member and plays on without it, as without any member that left by itself: it is back once the group starts playing again (see A Member That Leaves Outside Music Assistant)
 
 ### Removing Last Member
 
