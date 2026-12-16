@@ -10,6 +10,9 @@ CONF_ACTION_GDM = "gdm"
 
 CONF_AUTH_TOKEN = "token"  # noqa: S105 - config key
 CONF_LIBRARY_ID = "library_id"
+# machine identifier of a server picked from the Plex account's server list; empty when the
+# server address was entered by hand
+CONF_SERVER_ID = "server_id"
 CONF_LOCAL_SERVER_IP = "local_server_ip"
 CONF_LOCAL_SERVER_PORT = "local_server_port"
 CONF_LOCAL_SERVER_SSL = "local_server_ssl"
@@ -40,6 +43,14 @@ METADATA_BATCH_SIZE = 500
 
 # sentinel token value for local (unauthenticated) connections, not via plex.tv
 AUTH_TOKEN_UNAUTH = "local_auth"  # noqa: S105 - placeholder value
+
+# server choice in the setup flow for entering the server address by hand
+SERVER_CHOICE_MANUAL = "manual"
+
+# seconds to wait for each of a server's plex.tv connections (local, remote, relay)
+SERVER_CONNECT_TIMEOUT = 10
+# seconds to keep waiting for a more preferred connection once one has answered
+SERVER_PREFERRED_CONNECTION_GRACE = 2
 
 # item_id prefix used for Plex collections imported as playlists
 COLLECTION_ID_PREFIX = "collection:"
@@ -72,6 +83,7 @@ RECOMMENDATIONS_HUB_PARAMS = (
 ERR_INVALID_CREDENTIALS = "Invalid login credentials"
 ERR_AUTH_FAILED = "Authentication failed"
 ERR_SERVER_ACCESS_DENIED = "No verified access to the Plex server for this Plex account: {reason}"
+ERR_SERVER_UNREACHABLE = "None of the connections plex.tv lists for this Plex server answered"
 ERR_MYPLEX_AUTH_FAILED = "Authentication to MyPlex failed"
 ERR_MYPLEX_TOKEN_NOT_RECEIVED = "Authentication to MyPlex failed: token not received"  # noqa: S105 - error message
 ERR_NO_LIBRARIES = "Unable to retrieve Servers and/or Music Libraries"

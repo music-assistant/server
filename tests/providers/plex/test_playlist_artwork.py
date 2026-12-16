@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 from xml.etree import ElementTree as ET
 
 import pytest
@@ -42,6 +42,7 @@ async def test_playlist_artwork_prefers_custom_poster(attrs: dict[str, str], exp
     provider: Any = MagicMock()
     provider.instance_id = "plex--test"
     provider._baseurl = "http://plex.local:32400"
+    provider._ensure_loaded = AsyncMock(side_effect=lambda plex_object: plex_object)
 
     playlist = await PlexProvider._parse_playlist(provider, _plex_playlist(**attrs))
 

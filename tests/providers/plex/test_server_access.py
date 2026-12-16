@@ -239,7 +239,7 @@ def _make_provider() -> PlexProvider:
     mock_config = MagicMock()
     mock_config.instance_id = "plex_instance_1"
     config_values = {"library_type": "music", "log_level": "INFO"}
-    mock_config.get_value = lambda key: config_values.get(key)
+    mock_config.get_value = lambda key, default=None: config_values.get(key, default)
     setup_data = {
         CONF_AUTH_TOKEN: SHARED_ACCOUNT_TOKEN,
         CONF_LOCAL_SERVER_IP: "192.168.1.77",
@@ -340,6 +340,7 @@ async def test_setup_flow_reports_server_access_denied() -> None:
             "music_assistant.providers.plex.setup_flow.discover_local_servers",
             AsyncMock(return_value=(None, None)),
         ),
+        patch("music_assistant.providers.plex.setup_flow.list_account_servers", return_value=[]),
         patch(
             "music_assistant.providers.plex.setup_flow._authenticate",
             AsyncMock(return_value=SHARED_ACCOUNT_TOKEN),
