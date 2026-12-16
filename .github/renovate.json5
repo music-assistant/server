@@ -14,7 +14,7 @@
   // a bump only ships through a new base image, so the PR stays a draft until that exists
   draftPR: true,
   prBodyNotes: [
-    "**This only changes `Dockerfile.base`, which ships through a new base image:**\n\n1. Run the **Build base image** workflow on this branch with the next base image version (about 2.5 hours).\n2. Set `BASE_IMAGE_VERSION_BETA` and `BASE_IMAGE_VERSION_NIGHTLY` in `.github/workflows/release.yml` to that version, so the tests run in the new image. Renovate stops updating this branch once you push to it.\n3. Test the affected providers (AirPlay Receiver for shairport-sync, Snapcast, Spotify Connect for go-librespot, all playback for FFmpeg), then mark this PR ready for review.",
+    "**This only changes `Dockerfile.base`, which ships through a new base image:**\n\n1. Run the **Build base image** workflow on this branch with the next base image version (about 2.5 hours).\n2. Set `BASE_IMAGE_VERSION` in `Dockerfile` to that version, so the tests run in the new image. Renovate stops updating this branch once you push to it.\n3. Test the affected providers (AirPlay Receiver for shairport-sync, Snapcast, Spotify Connect for go-librespot, all playback for FFmpeg), then mark this PR ready for review.",
   ],
 
   customManagers: [
