@@ -484,7 +484,8 @@ their channels in order.
   group also while the set is alone in it. The switch of a speaker in its set moves the whole
   set, and in the group of another player the set follows that player as a member.
 - One volume: a level set on the set goes to every speaker, and a level a speaker reports itself
-  goes to the others. A speaker that reports back a level the set sent changes nothing.
+  goes to the others. A speaker that reports back a level the set sent changes nothing. A speaker
+  reports its volume and mute together, so the one it repeats unchanged changes nothing either.
 - A speaker can be added to a set (`players/add_multi_channel_speaker`) and removed from it
   (`players/remove_multi_channel_speaker`, by its number), as long as the speakers make up a
   layout: a subwoofer goes into a stereo pair and out again. Adding takes the speaker as combining
