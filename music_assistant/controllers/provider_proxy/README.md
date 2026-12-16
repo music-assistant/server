@@ -131,7 +131,7 @@ A missing or unreadable block counts as no identity, so a new key is made. That 
 
 - Registration happens once per key and proxy, a random part of ten minutes after the key is made, so a release does not register every install at once. Until then routed requests go directly. A failed registration is tried again after an hour (or the proxy's longer `Retry-After`) plus a random part of half an hour. There is never more than one registration scheduled or running, as the proxy allows only five an hour per address.
 - The token lives in memory only and is renewed a minute before it expires; concurrent requests share one token request.
-- `/token` answering "not registered" registers the same key again at once. "Not allowed" means the proxy revoked the key: that is stored, and requests go directly from then on, also after a restart, until another proxy address is used. Any other refusal pauses token requests for the proxy's `Retry-After`; without one for a minute after a 429 or 5xx, and for 15 minutes after anything else.
+- A `/token` refusal is read by its `reason` field, not by its text. `not_registered` registers the same key again at once. `revoked` means the proxy revoked the key: that is stored, and requests go directly from then on, also after a restart, until another proxy address is used. Any other refusal pauses token requests for the proxy's `Retry-After`; without one for a minute after a 429 or 5xx, and for 15 minutes after anything else.
 
 The controller logs neither the key, the token nor the proxy's address, and the diagnostics report holds none of them.
 
