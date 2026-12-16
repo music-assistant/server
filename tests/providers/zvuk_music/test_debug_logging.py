@@ -87,6 +87,40 @@ async def test_connect_logs_without_token(caplog: pytest.LogCaptureFixture) -> N
 
 
 @pytest.mark.asyncio
+async def test_client_and_decorator_log_through_provider_logger(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Client methods and the decorator log through the injected provider API logger."""
+    provider_logger = logging.getLogger("music_assistant.test_provider")
+    child_logger = provider_logger.getChild("api")
+    caplog.set_level(logging.DEBUG, logger="music_assistant.test_provider")
+    inner = MagicMock()
+    inner.init = AsyncMock(return_value=inner)
+    inner.is_authorized = AsyncMock(return_value=True)
+    inner.profile = None
+    client = ZvukMusicClient(token="super-secret-token", logger=child_logger)
+
+    with patch(
+        "music_assistant.providers.zvuk_music.api_client.ClientAsync",
+        return_value=inner,
+    ):
+        await client.connect()
+
+    @handle_zvuk_errors()
+    async def sample(_self: object) -> list[int]:
+        return [1]
+
+    assert await sample(client) == [1]
+    child_records = [
+        record for record in caplog.records if record.name == "music_assistant.test_provider.api"
+    ]
+    messages = [record.getMessage() for record in child_records]
+    assert any("Connecting to Zvuk Music client" in message for message in messages)
+    assert any("sample completed in" in message for message in messages)
+    assert all("super-secret-token" not in message for message in messages)
+
+
+@pytest.mark.asyncio
 async def test_iter_batched_logs_progress_and_missing_counts(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

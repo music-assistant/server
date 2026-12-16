@@ -92,7 +92,7 @@ class ZvukMusicProvider(MusicProvider):
             raise LoginFailed("No Zvuk Music token provided")
 
         self.logger.debug("Initializing Zvuk Music provider client")
-        self._client = ZvukMusicClient(str(token))
+        self._client = ZvukMusicClient(str(token), logger=self.logger.getChild("api"))
         await self._client.connect()
         self.logger.info("Successfully connected to Zvuk Music")
 
