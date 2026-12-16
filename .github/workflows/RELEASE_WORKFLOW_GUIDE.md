@@ -64,7 +64,7 @@ The base image (`Dockerfile.base`) brings Python and the Debian packages of ever
    auto-merge workflow merges it, into `dev` through the merge queue. On `stable` that
    workflow runs from `stable`'s own copy.
 
-`rc` gets no pull request: its next fast-forward brings the pin of `dev`.
+`rc` gets no pull request: it takes the pin of `dev` when an RC creates or fast-forwards it.
 
 A base image version is never overwritten: **Build base image** refuses one that exists,
 and only its manual runs move `latest`. To roll back, revert the bump pull request or set
