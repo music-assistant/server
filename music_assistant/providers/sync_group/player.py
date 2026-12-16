@@ -115,6 +115,8 @@ class SyncGroupPlayer(PlayerProtocol):
         self._playback_start_at: float = float("-inf")
         # set while the live session goes from its leader to one of its members
         self._session_changes_hands = False
+        # members that left the sync leader outside this group, dropped once they stay out
+        self._left_member_ids: set[str] = set()
         self._update_attributes()
 
     @cached_property
@@ -900,6 +902,7 @@ class SyncGroupPlayer(PlayerProtocol):
         """Handle callback when a group member of the group player is updated."""
         if member_player is self.sync_leader and ATTR_GROUP_MEMBERS in changed_values:
             self._take_joined_members(*changed_values[ATTR_GROUP_MEMBERS])
+            self._note_left_members(*changed_values[ATTR_GROUP_MEMBERS])
         self._update_attributes()
         super().on_group_member_updated(member_player, changed_values)
         if not self.is_dynamic and self.sync_leader is not None:
@@ -2221,6 +2224,67 @@ class SyncGroupPlayer(PlayerProtocol):
                     self.display_name,
                 )
                 self._attr_group_members.append(player_id)
+
+    def _note_left_members(self, previous: list[str] | None, current: list[str] | None) -> None:
+        """Note the members a dynamic group's leader let go of outside the group, to drop later."""
+        if not self.is_dynamic or (leader := self.sync_leader) is None:
+            return
+        # a command on the group changes what its leader holds itself
+        if self.mass.players.is_player_locked(self._group_player.player_id):
+            return
+        left = {
+            player_id
+            for player_id in previous or []
+            if player_id not in (current or [])
+            and player_id != leader.player_id
+            and player_id in self._attr_group_members
+        }
+        if left:
+            self._left_member_ids |= left
+            self._schedule_drop_left_members(leader)
+
+    def _schedule_drop_left_members(self, leader: Player) -> None:
+        """Debounce dropping the members that left the sync leader."""
+        self.mass.call_later(
+            REFORM_DEBOUNCE_SECONDS,
+            self._drop_left_members,
+            leader,
+            task_id=f"sync_group_drop_left_{self.protocol_id}",
+        )
+
+    def _drop_left_members(self, leader: Player) -> None:
+        """Drop the noted members that are still out of the leader's group and do not rejoin it."""
+        if self.sync_leader is not leader:
+            self._left_member_ids.clear()
+            return
+        group_id = self._group_player.player_id
+        if self.mass.players.is_player_locked(group_id):
+            # a command works on the group: judge them once it is done
+            self._schedule_drop_left_members(leader)
+            return
+        session = self._active_session_protocol()
+        domain = session.provider.domain if session else None
+        left, self._left_member_ids = self._left_member_ids, set()
+        dropped = False
+        for member_id in left:
+            if member_id not in self._attr_group_members or member_id in leader.group_members:
+                continue
+            member = self.mass.players.get_player(member_id)
+            if member is None or not _is_online(member):
+                # a member that dropped off the network stays in the group until it is back
+                continue
+            target = self._resolve_session_target(member, domain)
+            if target and target.rejoins_group(group_id):
+                continue
+            self.logger.info(
+                "%s left the leader of group %s outside Music Assistant, dropping it as a member",
+                member_id,
+                self.display_name,
+            )
+            self._attr_group_members.remove(member_id)
+            dropped = True
+        if dropped:
+            self.update_state()
 
     def _session_holder(self, picked: Player, domain: str | None) -> Player:
         """

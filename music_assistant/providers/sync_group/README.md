@@ -294,6 +294,14 @@ A player can join the sync leader outside Music Assistant: a Sonos speaker that 
 1. A dynamic group takes the player as a member once its leader reports to hold it, unless the allow-list leaves it out. From then on it is a member as any other: a change of leader can hand the session over to it, and the group includes it the next time it forms
 2. A static group does not take a player that is none of its configured members. It plays along for as long as the leader holds it
 
+### A Member That Leaves Outside Music Assistant
+
+A member can leave the sync leader outside Music Assistant: a Sonos speaker that is taken out of the group in the Sonos app or switches to its TV input, a Sendspin speaker that sends `client/leave`, a Cast device that another app takes over.
+
+1. A dynamic group drops the member once its leader has not held it for the debounce. It stays out as a member taken out in Music Assistant does: the next playback and a change of leader leave it out
+2. A loss the leader reports while a command works on the group (forming, dissolving, a hand-over) is the group's own doing and does not count. Neither does a member whose protocol brings itself back to the group (`rejoins_group`, an AirPlay speaker that lost its stream), nor one that dropped off the network: it stays until it is back
+3. A static group keeps its configured members (see Static Groups)
+
 ### Removing Members
 
 1. Remove from the internal member list (static members cannot be removed)
