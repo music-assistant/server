@@ -616,7 +616,9 @@ music sources the queue's stream may use. A list of such tracks then costs a loo
 track that is reached, never one per track of the list for a single play request. Until it is
 looked up it is on no music source: it still counts as enqueueable
 (`helpers.can_be_enqueued`) and seeds no similar-tracks refill; saving the queue as a playlist
-looks it up then.
+looks it up then. A track found by its recording id is stored outside the library under that id
+(see the music controller README), so the queue plays that database row, and a later play of the
+same recording loads it without a lookup.
 
 A playlist entry its own service lists but can not play (every copy flagged unavailable, as a
 region-blocked track or every catalogue track on a free iHeartRadio account) goes onto the queue

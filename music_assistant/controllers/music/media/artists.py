@@ -2372,14 +2372,12 @@ class ArtistsController(MediaControllerBase[Artist]):
         # an album found on a music provider before is stored outside the library under its
         # release group id, and not necessarily credited to this library artist; once its
         # copies are gone, the release is listed (and looked up) as an external album again
-        stored_albums = await self.mass.music.albums.get_library_items_by_external_id_batch(
-            ExternalID.MB_RELEASEGROUP,
-            [group.id for group in release_groups if group.id not in albums_by_release_group],
-        )
         albums_by_release_group.update(
-            (group_id, album)
-            for group_id, album in stored_albums.items()
-            if self._in_library_or_available(album)
+            await self.mass.music.albums.get_library_items_by_external_id_batch(
+                ExternalID.MB_RELEASEGROUP,
+                [group.id for group in release_groups if group.id not in albums_by_release_group],
+                in_library_or_available=True,
+            )
         )
         artist_mapping = ItemMapping.from_item(artist)
         # the Cover Art Archive provider, if loaded, fetches a cover once its image is shown,
@@ -2563,10 +2561,12 @@ class ArtistsController(MediaControllerBase[Artist]):
         """
         Return the recordings of an artist that are listened to most on ListenBrainz, as tracks.
 
-        A recording the user has in the library is listed as that library track. Any other is
-        listed as a track known only by its recording id, which is looked up when it is opened
-        or played, but only when one of the user's music providers can be asked for it.
-        Empty for an artist without a MusicBrainz id, or one ListenBrainz has no list for.
+        A recording the user has in the library is listed as that library track, and one found
+        on a music provider before as the track stored then, while a copy of it is available.
+        Any other is listed as a track known only by its recording id, which is looked up when
+        it is opened or played, but only when one of the user's music providers can be asked
+        for it. Empty for an artist without a MusicBrainz id, or one ListenBrainz has no list
+        for.
 
         :param artist: The in-library artist.
         :raises RetriesExhausted: ListenBrainz rate limited the request.
@@ -2598,17 +2598,30 @@ class ArtistsController(MediaControllerBase[Artist]):
                     for track in external_tracks.values()
                 )
             )
-        library_tracks = await self._library_tracks_of_recordings(artist, top.recordings)
+        found_tracks = await self._library_tracks_of_recordings(artist, top.recordings)
+        # a track found on a music provider before is stored outside the library under its
+        # recording id; once its copies are gone, the recording is listed (and looked up) as
+        # an external track again
+        found_tracks.update(
+            await self.mass.music.tracks.get_library_items_by_external_id_batch(
+                ExternalID.MB_RECORDING,
+                [
+                    recording.recording_mbid
+                    for recording in top.recordings
+                    if recording.recording_mbid not in found_tracks
+                ],
+                in_library_or_available=True,
+            )
+        )
         if not self.mass.music.tracks.can_look_up_recordings():
             # a track the user does not have could never be found for them
             return [
-                library_tracks[recording.recording_mbid]
+                found_tracks[recording.recording_mbid]
                 for recording in top.recordings
-                if recording.recording_mbid in library_tracks
+                if recording.recording_mbid in found_tracks
             ]
         return [
-            library_tracks.get(recording.recording_mbid)
-            or external_tracks[recording.recording_mbid]
+            found_tracks.get(recording.recording_mbid) or external_tracks[recording.recording_mbid]
             for recording in top.recordings
         ]
 

@@ -251,6 +251,8 @@ class TracksController(MediaControllerBase[Track]):
     item_cls = Track
     summary_item_cls = TrackSummary
     not_available_translation_key = "track_not_available_on_music_services"
+    # a track found by its recording id is kept under it, for later lookups and top tracks
+    stored_external_id_types = frozenset({ExternalID.MB_RECORDING})
 
     def __init__(self, mass: MusicAssistant) -> None:
         """Initialize class."""
@@ -2078,13 +2080,16 @@ class TracksController(MediaControllerBase[Track]):
             }
         )
         # an ISRC is occasionally reused, so whatever carries one only counts when it is
-        # the recording, in the library as much as on a provider
+        # the recording, in the library as much as on a provider; a row outside the library
+        # whose copies are all gone is looked up anew, as a stored find is
         for isrc in isrcs:
             for library_track in await self.get_library_items_by_external_id(
                 isrc, ExternalID.ISRC, limit=None
             ):
-                if self._has_visible_source(library_track) and recording_matches_track(
-                    recording, library_track
+                if (
+                    self._has_visible_source(library_track)
+                    and self._in_library_or_available(library_track)
+                    and recording_matches_track(recording, library_track)
                 ):
                     return library_track
         could_not_answer: MusicAssistantError | None = None
