@@ -1458,8 +1458,8 @@ class SendspinPlayer(SendspinBasePlayer):
     # set once the format a client asks for could not be read from its player role
     _requested_format_unreadable: ClassVar[bool] = False
     static_delay_default_ms: int = DEFAULT_SENDSPIN_STATIC_DELAY
-    # output delay the device reported before its config was loaded, stored once it is
-    _reported_static_delay: int | None = None
+    # the static delay a native client and its config last agreed on, None until it reported one
+    _agreed_static_delay: int | None = None
     # Volume/mute features fixed by a hello command list instead of following client/state
     control_features_pinned: bool = False
     # stops taking the volume reports of the client before the protocol follows it itself
@@ -1647,22 +1647,17 @@ class SendspinPlayer(SendspinBasePlayer):
                 self._schedule_static_delay_entry()
             case OutputDelayChangedEvent(output_delay_ms=delay_ms):
                 self.logger.debug("Output delay changed to %d ms", delay_ms)
-                current = self.config.get_value(
-                    CONF_SENDSPIN_STATIC_DELAY, self.static_delay_default_ms
-                )
                 if CONF_SENDSPIN_STATIC_DELAY not in self.config.values:
-                    # registration loads the config and then pushes the configured delay to
-                    # the device; a value stored before that load could miss the loaded copy,
-                    # so keep it until then and the device's own delay is pushed back
-                    self._reported_static_delay = delay_ms
+                    # the entry is loaded with the delay the device reports
                     self._schedule_static_delay_entry()
-                else:
-                    # an older report kept from before the config was loaded is outdated now
-                    self._reported_static_delay = None
-                    if current != delay_ms:
-                        self.mass.config.set_protocol_value(
-                            self.protocol_id, CONF_SENDSPIN_STATIC_DELAY, delay_ms
-                        )
+                    return
+                self._agreed_static_delay = delay_ms
+                if delay_ms != self.config.get_value(
+                    CONF_SENDSPIN_STATIC_DELAY, self.static_delay_default_ms
+                ):
+                    self.mass.config.set_protocol_value(
+                        self.protocol_id, CONF_SENDSPIN_STATIC_DELAY, delay_ms
+                    )
             case _:
                 super().event_cb(client, event)
 
@@ -1820,17 +1815,23 @@ class SendspinPlayer(SendspinBasePlayer):
     async def on_config_updated(self) -> None:
         """Handle logic when the PlayerConfig is first loaded or updated."""
         await super().on_config_updated()
-        if (reported_delay := self._reported_static_delay) is not None:
-            self._reported_static_delay = None
-            if reported_delay != self.config.get_value(
-                CONF_SENDSPIN_STATIC_DELAY, self.static_delay_default_ms
-            ):
-                # also updates the in-place config entry that _apply_static_delay reads
+        await self._apply_preferred_format()
+        if (reported_delay := self._own_static_delay()) is None:
+            # a bridge, whose delay Music Assistant keeps, or a client that takes none
+            await self._apply_static_delay()
+        elif self._agreed_static_delay not in (None, self._configured_static_delay):
+            # the user changed the delay
+            await self._apply_static_delay()
+        else:
+            # A native client keeps its own delay, also one another server set, and brings it
+            # along: at registration, and when a pairing or a save that left the delay alone
+            # loads the config again. Music Assistant only sends a delay the user changes.
+            self._agreed_static_delay = reported_delay
+            if reported_delay != self._configured_static_delay:
+                # also updates the in-place config entry the player reads
                 self.mass.config.set_protocol_value(
                     self.protocol_id, CONF_SENDSPIN_STATIC_DELAY, reported_delay
                 )
-        await self._apply_preferred_format()
-        await self._apply_static_delay()
         if (
             # only for a config change: at attach the Cast app got its config at launch
             self.unsub_event_cb is not None
@@ -2975,17 +2976,37 @@ class SendspinPlayer(SendspinBasePlayer):
             task_id=f"sendspin_static_delay_entry_{self.protocol_id}",
         )
 
+    def _own_static_delay(self) -> int | None:
+        """
+        Return the static delay a native client keeps itself, in milliseconds.
+
+        None for a bridge, whose delay Music Assistant keeps, and for a client that accepts none.
+        """
+        if self.underlying_protocol_id is not None:
+            return None
+        player_role = self._player_role
+        if player_role is None or not self.supports_static_delay:
+            return None
+        return player_role.get_output_delay_ms()
+
+    @property
+    def _configured_static_delay(self) -> int:
+        """Return the static delay of the config, in milliseconds."""
+        return cast(
+            "int",
+            self.config.get_value(CONF_SENDSPIN_STATIC_DELAY, self.static_delay_default_ms),
+        )
+
     async def _apply_static_delay(self) -> None:
         """Read config and send the output delay command if supported."""
         player_role = self._player_role
         if player_role is None:
             return
 
-        config_value = cast(
-            "int",
-            self.config.get_value(CONF_SENDSPIN_STATIC_DELAY, self.static_delay_default_ms),
-        )
+        config_value = self._configured_static_delay
         player_role.set_output_delay(config_value)
+        if self.supports_static_delay:
+            self._agreed_static_delay = config_value
 
     async def _can_be_measured(self) -> bool:
         """Return whether Sendspin Sync can measure this player against another speaker."""
