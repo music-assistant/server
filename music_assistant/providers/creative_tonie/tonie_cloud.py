@@ -9,6 +9,7 @@ and therefore does not fit into Music Assistant.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -156,7 +157,8 @@ class TonieCloud:
         form = FormData()
         for name, value in request["fields"].items():
             form.add_field(name, value)
-        with path.open("rb") as file:
+        file = await asyncio.to_thread(path.open, "rb")
+        try:
             # S3 wants the file as the last field of the form
             form.add_field(
                 "file",
@@ -171,6 +173,8 @@ class TonieCloud:
                     text = await resp.text()
                     msg = f"Upload to the Tonie Cloud storage failed: {err.status} {text[:300]}"
                     raise TonieCloudError(msg) from err
+        finally:
+            await asyncio.to_thread(file.close)
         return str(upload["fileId"])
 
     async def add_chapter(self, tonie: CreativeTonie, file_id: str, title: str) -> None:

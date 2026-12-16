@@ -18,7 +18,8 @@ Every tonie has a draft in memory: the chapters it should have. Adding, removing
 reordering only change the draft. An entry is either a chapter already on the tonie (`"c"` +
 chapter id) or a track to upload (`"n"` + random hex, with its uri). A clean draft follows the
 cloud; a changed (dirty) one keeps its order and only takes the duration and transcoding state
-of its chapters, and drops chapters deleted elsewhere. Every change raises its version; an
+of its chapters, drops chapters deleted elsewhere and appends chapters added elsewhere (the
+mytonies app). Every change raises its version; an
 update based on an older version is refused, so two open views can not overwrite each other.
 
 Drafts are not stored: a restart discards unsaved changes.
@@ -33,7 +34,13 @@ Saves run one at a time in a worker task:
 3. append the new chapters
 4. put everything in the order of the draft
 
-Tracks added while a save runs stay in the draft afterwards.
+Setting the chapters replaces all of them. So the draft remembers the chapter ids of the cloud
+it has seen, and a save stops (before the upload and again before step 2) when the tonie has a
+chapter the draft has not seen or lost one it keeps. The draft stays as it is; the next reload
+takes in the change and the user saves again.
+
+Tracks added while a save runs stay in the draft afterwards. When the plugin unloads during a
+save, the save is cancelled and nothing runs after it.
 
 After a save the cloud converts the new chapters for a while and reports them, and the tonie,
 as empty. Until it knows their length, the plugin counts them with the length they were

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,7 +19,7 @@ from music_assistant.providers.creative_tonie.provider import (
     DraftConflictError,
     SaveJob,
 )
-from music_assistant.providers.creative_tonie.tonie_cloud import CreativeTonie
+from music_assistant.providers.creative_tonie.tonie_cloud import CreativeTonie, TonieCloudError
 
 KEY = "h1/t1"
 
@@ -144,6 +145,29 @@ async def _save(prov: Any) -> SaveJob:
     job: SaveJob = prov._queue.get_nowait()
     await prov._save(job)
     return job
+
+
+async def _work(prov: Any) -> SaveJob:
+    """Let the worker run the queued save, and return it once the worker is done with it."""
+    job: SaveJob = prov._jobs[KEY]
+    worker = asyncio.create_task(prov._run_jobs())
+    try:
+        for _ in range(200):
+            if job.state in ("done", "failed") and prov._queue.empty():
+                break
+            await asyncio.sleep(0)
+        # the reload and the signal after the save
+        for _ in range(20):
+            await asyncio.sleep(0)
+    finally:
+        worker.cancel()
+    return job
+
+
+def _add_chapter_elsewhere(cloud: FakeCloud, chapter_id: str, title: str) -> None:
+    """Add a chapter to the tonie the way the mytonies app would."""
+    chapters = [*cloud.raw["chapters"], _chapter(chapter_id, title, 50)]
+    cloud.raw = _tonie_raw(chapters, cloud.max_seconds)
 
 
 async def test_draft_follows_the_chapters_of_the_tonie() -> None:
@@ -309,3 +333,133 @@ async def test_a_changed_draft_drops_chapters_deleted_elsewhere() -> None:
 
     assert [e["title"] for e in draft["entries"]] == ["Story", "own"]
     assert draft["dirty"] is True
+
+
+async def test_a_chapter_added_elsewhere_joins_a_changed_draft() -> None:
+    """A chapter added in the mytonies app comes at the end of a draft with changes."""
+    cloud = FakeCloud([_chapter("c1", "Lullaby", 100)])
+    prov = await _provider(cloud)
+    draft = await prov.get_draft(KEY)
+    await prov.update_draft(KEY, draft["version"], [{**draft["entries"][0], "title": "Sleep"}])
+
+    _add_chapter_elsewhere(cloud, "c9", "From the app")
+    await prov.get_tonies(refresh=True)
+    draft = await prov.get_draft(KEY)
+
+    assert [e["title"] for e in draft["entries"]] == ["Sleep", "From the app"]
+    assert draft["dirty"] is True
+
+
+async def test_save_stops_when_the_tonie_has_a_chapter_the_draft_never_saw(
+    tmp_path: Path,
+) -> None:
+    """Saving would delete a chapter added after the draft was saved, so it stops instead."""
+    cloud = FakeCloud([_chapter("c1", "Lullaby", 100)])
+    prov = await _provider(cloud, [_track("own", 180, "filesystem_local")], tmp_path)
+    await prov.add_to_draft(["library://track/own"], KEY)
+    await prov.save_draft(KEY)
+    _add_chapter_elsewhere(cloud, "c9", "From the app")
+
+    with patch.object(prov, "_export_track", _fake_export()) as export:
+        job = await _work(prov)
+
+    assert job.state == "failed"
+    assert job.error is not None
+    assert "From the app" in job.error
+    export.assert_not_awaited()
+    assert cloud.calls == []
+    draft = await prov.get_draft(KEY)
+    assert [(e["type"], e["title"]) for e in draft["entries"]] == [
+        ("chapter", "Lullaby"),
+        ("new", "own"),
+        ("chapter", "From the app"),
+    ]
+
+
+async def test_worker_keeps_tracks_added_while_saving(tmp_path: Path) -> None:
+    """After a save the draft is the tonie again, plus what was added in the meantime."""
+    cloud = FakeCloud([_chapter("c1", "Lullaby", 100)])
+    prov = await _provider(cloud, [_track("own", 180, "filesystem_local")], tmp_path)
+    await prov.add_to_draft(["library://track/own"], KEY)
+    await prov.save_draft(KEY)
+
+    async def export_and_add(_track: Any, path: Path, _tempo: float) -> None:
+        path.write_bytes(b"mp3")
+        await prov.add_to_draft(["library://track/own"], KEY)
+
+    with patch.object(prov, "_export_track", AsyncMock(side_effect=export_and_add)):
+        job = await _work(prov)
+
+    assert job.state == "done"
+    draft = await prov.get_draft(KEY)
+    assert [(e["type"], e["title"]) for e in draft["entries"]] == [
+        ("chapter", "Lullaby"),
+        ("chapter", "own"),
+        ("new", "own"),
+    ]
+    assert draft["dirty"] is True
+
+
+async def test_worker_keeps_the_draft_when_saving_fails(tmp_path: Path) -> None:
+    """A failed save leaves the tonie and the draft as they were."""
+    cloud = FakeCloud([_chapter("c1", "Lullaby", 100)])
+    prov = await _provider(cloud, [_track("own", 180, "filesystem_local")], tmp_path)
+    await prov.add_to_draft(["library://track/own"], KEY)
+    await prov.save_draft(KEY)
+
+    failing = AsyncMock(side_effect=RuntimeError("ffmpeg failed"))
+    with patch.object(prov, "_export_track", failing):
+        job = await _work(prov)
+
+    assert (job.state, job.error) == ("failed", "ffmpeg failed")
+    assert cloud.calls == []
+    draft = await prov.get_draft(KEY)
+    assert [e["type"] for e in draft["entries"]] == ["chapter", "new"]
+    assert draft["dirty"] is True
+
+
+async def test_worker_finishes_a_save_when_the_reload_fails(tmp_path: Path) -> None:
+    """A save that went through stays done when the tonies can not be reloaded after it."""
+    cloud = FakeCloud([_chapter("c1", "Lullaby", 100)])
+    prov = await _provider(cloud, [_track("own", 180, "filesystem_local")], tmp_path)
+    await prov.add_to_draft(["library://track/own"], KEY)
+    await prov.save_draft(KEY)
+    cloud.get_creative_tonies = AsyncMock(  # type: ignore[method-assign]
+        side_effect=TonieCloudError("down")
+    )
+
+    with patch.object(prov, "_export_track", _fake_export()):
+        job = await _work(prov)
+
+    assert job.state == "done"
+    assert ("add", "own") in cloud.calls
+    prov.logger.warning.assert_called_once()
+
+
+async def test_unloading_cancels_a_save_without_work_after_it(tmp_path: Path) -> None:
+    """A save cancelled by unloading neither reloads the tonies nor starts a watch."""
+    cloud = FakeCloud([_chapter("c1", "Lullaby", 100)])
+    prov = await _provider(cloud, [_track("own", 180, "filesystem_local")], tmp_path)
+    await prov.add_to_draft(["library://track/own"], KEY)
+    await prov.save_draft(KEY)
+    exporting = asyncio.Event()
+
+    async def export_forever(_track: Any, _path: Path, _tempo: float) -> None:
+        exporting.set()
+        await asyncio.Event().wait()
+
+    reload = AsyncMock(wraps=cloud.get_creative_tonies)
+    cloud.get_creative_tonies = reload  # type: ignore[method-assign]
+    with patch.object(prov, "_export_track", AsyncMock(side_effect=export_forever)):
+        worker = asyncio.create_task(prov._run_jobs())
+        await asyncio.wait_for(exporting.wait(), 1)
+        prov.mass.create_task.reset_mock()
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+
+    job = prov._jobs[KEY]
+    assert (job.state, job.error) == ("failed", "cancelled")
+    reload.assert_not_awaited()
+    prov.mass.create_task.assert_not_called()
+    assert cloud.calls == []

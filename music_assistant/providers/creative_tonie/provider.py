@@ -61,6 +61,8 @@ class Draft:
     dirty: bool = False
     # how much faster the new tracks are played, to fit them on the tonie
     tempo: float = 1.0
+    # the chapters of the cloud the draft has seen; saving refuses a tonie with others
+    known_ids: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -69,6 +71,7 @@ class SaveJob:
 
     tonie_key: str
     entries: list[dict[str, Any]]
+    known_ids: frozenset[str] = frozenset()
     tempo: float = 1.0
     state: str = "queued"  # queued, running, done, failed
     step: str = ""
@@ -308,7 +311,10 @@ class CreativeTonieProvider(PluginProvider):
                 translation_owner=OWNER,
             )
         job = SaveJob(
-            tonie_key=tonie_key, entries=[dict(e) for e in draft.entries], tempo=draft.tempo
+            tonie_key=tonie_key,
+            entries=[dict(e) for e in draft.entries],
+            known_ids=frozenset(draft.known_ids),
+            tempo=draft.tempo,
         )
         job.total = sum(1 for e in job.entries if e["type"] == "new")
         self._jobs[tonie_key] = job
@@ -341,11 +347,13 @@ class CreativeTonieProvider(PluginProvider):
         chapters = {c.id: c for c in tonie.chapters}
         if not draft.dirty:
             new_entries = [self._chapter_entry(c) for c in tonie.chapters]
+            draft.known_ids = set(chapters)
             if new_entries != draft.entries:
                 draft.entries = new_entries
                 draft.version += 1
             return draft
-        # a changed draft keeps its order; only the facts of the cloud are updated
+        # a changed draft keeps its order; only the facts of the cloud are updated, and
+        # chapters added elsewhere (mytonies app) come at the end
         changed = False
         kept = []
         for entry in draft.entries:
@@ -364,6 +372,11 @@ class CreativeTonieProvider(PluginProvider):
                     changed = True
                     continue
             kept.append(entry)
+        for chapter in tonie.chapters:
+            if chapter.id not in draft.known_ids:
+                kept.append(self._chapter_entry(chapter))
+                draft.known_ids.add(chapter.id)
+                changed = True
         if changed:
             draft.entries = kept
             draft.version += 1
@@ -508,7 +521,9 @@ class CreativeTonieProvider(PluginProvider):
             try:
                 await self._save(job)
             except asyncio.CancelledError:
+                # the plugin unloads: no reload and no conversion watch after this
                 job.state, job.error = "failed", "cancelled"
+                job.finished = time.time()
                 raise
             except Exception as err:
                 self.logger.exception("Saving %s failed", job.tonie_key)
@@ -524,19 +539,18 @@ class CreativeTonieProvider(PluginProvider):
                     draft.version += 1
                     if not later:
                         draft.tempo = 1.0
-            finally:
-                job.finished = time.time()
-                job.step = ""
-                try:
-                    await self._refresh_tonies()
-                except MusicAssistantError as err:
-                    self.logger.warning("Could not reload the tonies: %s", err)
-                if later and (draft := self._drafts.get(job.tonie_key)) is not None:
-                    draft.entries = [*draft.entries, *later]
-                    draft.dirty = True
-                    draft.version += 1
-                self._signal(job.tonie_key)
-                self._watch_converting()
+            job.finished = time.time()
+            job.step = ""
+            try:
+                await self._refresh_tonies()
+            except MusicAssistantError as err:
+                self.logger.warning("Could not reload the tonies: %s", err)
+            if later and (draft := self._drafts.get(job.tonie_key)) is not None:
+                draft.entries = [*draft.entries, *later]
+                draft.dirty = True
+                draft.version += 1
+            self._signal(job.tonie_key)
+            self._watch_converting()
 
     def _watch_converting(self) -> None:
         """Follow the cloud while it converts new chapters, unless that runs already."""
@@ -571,6 +585,7 @@ class CreativeTonieProvider(PluginProvider):
         """
         entries = job.entries
         new_entries = [e for e in entries if e["type"] == "new"]
+        await self._current_tonie(job)
         tmp = Path(await asyncio.to_thread(tempfile.mkdtemp, dir=self.mass.cache_path))
         try:
             file_ids: dict[str, str] = {}
@@ -591,14 +606,8 @@ class CreativeTonieProvider(PluginProvider):
 
         job.step = "chapters"
         self._signal(job.tonie_key)
-        tonie = await self.cloud.get_creative_tonie(job.tonie_key)
+        tonie = await self._current_tonie(job)
         chapters = {c.id: c for c in tonie.chapters}
-        missing = [
-            e["title"] for e in entries if e["type"] == "chapter" and e["id"] not in chapters
-        ]
-        if missing:
-            msg = f"Changed elsewhere in the meantime, missing: {', '.join(missing)}"
-            raise MusicAssistantError(msg)
         kept = [
             {**chapters[e["id"]].raw, "title": e["title"]}
             for e in entries
@@ -620,6 +629,27 @@ class CreativeTonieProvider(PluginProvider):
         wanted = [by_id[e["id"]] if e["type"] == "chapter" else by_key[e["key"]] for e in entries]
         if [c.id for c in wanted] != [c.id for c in tonie.chapters]:
             await self.cloud.set_chapters(tonie, [c.raw for c in wanted])
+
+    async def _current_tonie(self, job: SaveJob) -> CreativeTonie:
+        """
+        Return the tonie as the cloud has it now, if it still fits the saved draft.
+
+        Setting the chapters replaces all of them, so a chapter the draft has not seen (added
+        in the mytonies app in the meantime) would be deleted, and one deleted there can not
+        be kept: the save stops instead.
+
+        :param job: The save.
+        """
+        tonie = await self.cloud.get_creative_tonie(job.tonie_key)
+        ids = {c.id for c in tonie.chapters}
+        missing = [e["title"] for e in job.entries if e["type"] == "chapter" and e["id"] not in ids]
+        unseen = [c.title for c in tonie.chapters if c.id not in job.known_ids]
+        if missing or unseen:
+            changes = [f"missing: {', '.join(missing)}"] if missing else []
+            changes += [f"new: {', '.join(unseen)}"] if unseen else []
+            msg = f"Changed elsewhere in the meantime ({'; '.join(changes)}), save again"
+            raise MusicAssistantError(msg)
+        return tonie
 
     async def _export_track(self, track: Track, target: Path, tempo: float = 1.0) -> None:
         """Write a track of the user's own files as MP3 file, played `tempo` times as fast."""
