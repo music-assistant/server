@@ -1697,7 +1697,8 @@ class PlayerProtocol(ABC):
         """
         Return whether this protocol left its group by itself.
 
-        A group player does not add it back on its own: the next playback of the group does.
+        A group player with fixed members does not add it back on its own: the next playback
+        of the group does. A dynamic group drops a member that left its leader by itself.
         """
         return False
 

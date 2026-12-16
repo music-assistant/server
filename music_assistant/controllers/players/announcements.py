@@ -345,7 +345,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
             if player.type == PlayerType.GROUP:
                 # the output that announces for a member is resolved once the audio is
                 # there, so the decision below is taken on the state the members act on
-                await render.wait_ready()
+                await self._wait_for_announcement_audio(render)
                 # a group announcement is only handed to the individual members when the output
                 # that would announce for each member can line up its start with the others.
                 # Members that cannot would be heard out of step, so such a group plays the clip
@@ -375,7 +375,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 None
                 if skip_native
                 else await self._resolve_ready_announce_player(
-                    player, render, url, volume_level, announce_through
+                    player, render, volume_level, announce_through
                 )
             )
             if native_only and (
@@ -602,7 +602,6 @@ class AnnouncementsMixin(_PlayerControllerBase):
         self,
         player: Player,
         render: AnnouncementRender,
-        url: str,
         volume_level: int | None,
         announce_player: PlayerProtocol | None = None,
     ) -> PlayerProtocol | None:
@@ -614,10 +613,10 @@ class AnnouncementsMixin(_PlayerControllerBase):
 
         :param player: The player the announcement is played on.
         :param render: The announcement audio being rendered.
-        :param url: URL of the announcement, for logging.
         :param volume_level: Optional volume level override for the announcement.
         :param announce_player: The protocol the group of the player picked to play the
             announcement of the group, None for the one the player picks itself.
+        :raises PlayerCommandFailed: When the announcement has no audio to play.
         """
         if announce_player is None:
             announce_player = self._resolve_announce_player(player)
@@ -625,12 +624,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
             return None
         # hand the url to the player as soon as there is audio to serve from;
         # its exact length is resolved further downstream, while it plays
-        if not await render.wait_ready():
-            self.logger.warning(
-                "Announcement to player %s - no audio available for %s",
-                player.name,
-                url,
-            )
+        await self._wait_for_announcement_audio(render)
         if PlayerFeature.PLAY_ANNOUNCEMENT not in announce_player.supported_features:
             # Rendering the audio can take a while. An output that announces by mixing
             # the clip into what it is already playing stops offering the feature once
@@ -832,14 +826,10 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 if announcement.custom_data
                 else None
             )
-            if render is not None and not await render.wait_ready():
-                # the render has been filling while the player was prepared above; play on
-                # regardless when it came up empty, so the restore still runs
-                self.logger.warning(
-                    "Announcement to player %s - no audio available for %s",
-                    player.name,
-                    announcement.uri,
-                )
+            if render is not None:
+                # the render has been filling while the player was prepared above; an
+                # announcement without audio fails here, and the restore below still runs
+                await self._wait_for_announcement_audio(render)
             await self._handle_play_media(player.player_id, announcement)
             # wait for the player(s) to play
             await self._wait_for_playback_state(player, PlaybackState.PLAYING, 10, minimal_time=0.1)
@@ -1227,6 +1217,25 @@ class AnnouncementsMixin(_PlayerControllerBase):
             # deliberately broad: a failing publish or release must not replace the error of
             # the announcement itself or skip the cleanup that follows
             self.logger.exception("Failed to release queue %s after announcement", queue_id)
+
+    async def _wait_for_announcement_audio(self, render: AnnouncementRender) -> None:
+        """Wait for the audio of an announcement, failing the announcement when it has none."""
+        if await render.wait_ready():
+            return
+        if render.failure is None:
+            raise PlayerCommandFailed(
+                f"No audio was received from {render.announcement_url} for the announcement",
+                translation_key="announcement_no_audio",
+                translation_owner=self.translation_owner,
+                translation_args=[render.announcement_url],
+            )
+        url, error = render.failure
+        raise PlayerCommandFailed(
+            f"Could not load the announcement from {url}: {error}",
+            translation_key="announcement_source_failed",
+            translation_owner=self.translation_owner,
+            translation_args=[url, error],
+        )
 
     def _members_announcing_in_step(
         self, group_player: Player, volume_level: int | None
