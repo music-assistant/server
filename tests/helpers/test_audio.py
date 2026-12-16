@@ -78,7 +78,12 @@ def test_uncompressed_length_of_a_duration_with_a_fraction_ends_on_a_frame() -> 
 def test_build_concat_filelist_plain_paths() -> None:
     """Paths without special characters are wrapped verbatim, one per line."""
     result = build_concat_filelist(["/music/a.mp3", "/music/b.mp3"])
-    assert result == "file '/music/a.mp3'\nfile '/music/b.mp3'\n"
+    assert result == (
+        "file '/music/a.mp3'\n"
+        "option ignore_chapters 1\n"
+        "file '/music/b.mp3'\n"
+        "option ignore_chapters 1\n"
+    )
 
 
 def test_build_concat_filelist_escapes_apostrophes() -> None:
@@ -90,9 +95,9 @@ def test_build_concat_filelist_escapes_apostrophes() -> None:
     """
     path = "/audiobooks/Herman Parish - Young Amelia Bedelia's Audio Collection/01.mp3"
     result = build_concat_filelist([path])
-    assert (
-        result
-        == "file '/audiobooks/Herman Parish - Young Amelia Bedelia'\\''s Audio Collection/01.mp3'\n"
+    assert result == (
+        "file '/audiobooks/Herman Parish - Young Amelia Bedelia'\\''s Audio Collection/01.mp3'\n"
+        "option ignore_chapters 1\n"
     )
     # The original apostrophe must survive once the escaping is unwrapped.
     assert path in result.replace("'\\''", "'")
@@ -101,7 +106,7 @@ def test_build_concat_filelist_escapes_apostrophes() -> None:
 def test_build_concat_filelist_escapes_multiple_apostrophes() -> None:
     """Every apostrophe in a path is escaped, not just the first."""
     result = build_concat_filelist(["/x/it's a, b's & c's.mp3"])
-    assert result == "file '/x/it'\\''s a, b'\\''s & c'\\''s.mp3'\n"
+    assert result == "file '/x/it'\\''s a, b'\\''s & c'\\''s.mp3'\noption ignore_chapters 1\n"
 
 
 @pytest.mark.parametrize(
@@ -127,11 +132,26 @@ def test_build_concat_filelist_skips_tls_verify_on_request() -> None:
     )
     assert result == (
         "file 'https://192.168.1.10/a.mp3'\n"
+        "option ignore_chapters 1\n"
         "option tls_verify 0\n"
         "file 'http://example.com/b.mp3'\n"
+        "option ignore_chapters 1\n"
         "option tls_verify 0\n"
         "file '/music/c.mp3'\n"
+        "option ignore_chapters 1\n"
     )
+
+
+def test_build_concat_filelist_skips_embedded_chapters() -> None:
+    """Every part skips its embedded chapters, which the stream never uses."""
+    paths = ["/audiobooks/book/part-1.m4b", "https://example.com/part-2.m4b"]
+    lines = build_concat_filelist(paths).splitlines()
+    assert lines == [
+        "file '/audiobooks/book/part-1.m4b'",
+        "option ignore_chapters 1",
+        "file 'https://example.com/part-2.m4b'",
+        "option ignore_chapters 1",
+    ]
 
 
 def test_no_code_builds_a_loudnorm_filter() -> None:
