@@ -92,7 +92,7 @@ def handle_zvuk_errors(
                 LOGGER.error("Zvuk API error in %s: %s", method_name, err)
                 raise ResourceTemporarilyUnavailable("Zvuk Music request failed") from err
             except BotDetectedError as err:
-                LOGGER.error(
+                LOGGER.debug(
                     "Zvuk API %s: bot protection blocked the request: %s",
                     method_name,
                     err,

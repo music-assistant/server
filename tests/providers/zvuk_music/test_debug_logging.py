@@ -32,11 +32,11 @@ async def test_decorator_logs_completed_call(caplog: pytest.LogCaptureFixture) -
 
 
 @pytest.mark.asyncio
-async def test_decorator_logs_bot_detection_with_method_name(
+async def test_decorator_logs_bot_detection_at_debug_level(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Bot-detection errors log the failing API method and error message."""
-    caplog.set_level(logging.ERROR)
+    """Bot-detection errors are logged at debug level, not as ERROR noise."""
+    caplog.set_level(logging.DEBUG)
 
     @handle_zvuk_errors()
     async def blocked_call(_self: object) -> None:
@@ -48,6 +48,7 @@ async def test_decorator_logs_bot_detection_with_method_name(
     assert "blocked_call" in caplog.text
     assert "bot protection" in caplog.text
     assert "HTTP 418" in caplog.text
+    assert all(record.levelno < logging.ERROR for record in caplog.records)
 
 
 def test_rate_limit_logs_cooldown_without_token(caplog: pytest.LogCaptureFixture) -> None:
