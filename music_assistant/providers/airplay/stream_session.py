@@ -2176,13 +2176,11 @@ class AirPlayStreamSession:
             output_format=handoff_format,
             filter_params=filter_params,
             audio_output=audio_output,
+            # without a write buffer a write waits until its slice reached the pipe, so a
+            # feed round holds the session lock for about one slice
+            buffer_stdin=False,
         )
         await ffmpeg.start()
-        assert ffmpeg.proc
-        assert ffmpeg.proc.stdin
-        # without a write buffer a write waits until its slice reached the pipe, so a feed
-        # round holds the session lock for about one slice
-        ffmpeg.proc.stdin.transport.set_write_buffer_limits(high=0)
         self._player_ffmpeg[player.protocol_id] = ffmpeg
 
 
