@@ -657,6 +657,31 @@ async def test_start_removes_a_provider_the_server_ships(
             assert sys.modules[f"{providers_package.__name__}.{DOMAIN}"] is module
 
 
+async def test_install_before_the_catalog_starts(
+    tmp_path: Path, catalog: Path, registry: Registry, github: GitHub
+) -> None:
+    """A provider installed before the start of the catalog is done keeps running and installed."""
+    registry.document = _index({DOMAIN: _publish(github, DOMAIN)})
+    _seed_instance(tmp_path, DOMAIN)
+    async with _server(tmp_path) as mass:
+        await _switch(mass, enabled=True)
+    original_start = CommunityCatalogController.start
+
+    async def start(self: CommunityCatalogController) -> None:
+        # the admin installs it while the server's own providers still load
+        await self.install_provider(DOMAIN)
+        await original_start(self)
+
+    with patch.object(CommunityCatalogController, "start", start):
+        async with _server(tmp_path) as mass:
+            provider = mass.get_provider(DOMAIN)
+            assert provider is not None
+            assert provider.available
+            module = sys.modules[f"{providers_package.__name__}.{DOMAIN}"]
+            assert module.__file__ == str(catalog / DOMAIN / "__init__.py")
+            assert DOMAIN in _state(catalog)["installed"]
+
+
 async def test_start_keeps_a_provider_the_server_ships_out_when_it_cannot_remove_it(
     tmp_path: Path,
     catalog: Path,

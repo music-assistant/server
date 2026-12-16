@@ -489,7 +489,7 @@ class CommunityCatalogController(CoreController):
 
         Returns the manifest of each provider that may load, by provider folder.
         """
-        builtin = self._builtin_domains()
+        taken = self._taken_domains()
         providers: dict[str, ProviderManifest] = {}
         for domain, installed in self._store.state.installed.items():
             folder = self._installer.live_folder(domain)
@@ -497,8 +497,9 @@ class CommunityCatalogController(CoreController):
             decision = self._gate.evaluate(domain, installed, folder_hash)
             if decision.verdict == Verdict.REINSTALL:
                 decision, folder_hash = await self._reinstall(domain, installed, folder_hash)
-            if decision.verdict in (Verdict.LOAD, Verdict.SWITCH) and domain in builtin:
-                # the server has a provider of its own by this name, and removing this one failed
+            if decision.verdict in (Verdict.LOAD, Verdict.SWITCH) and domain in taken:
+                # a provider by this name is registered already, such as the server's own one
+                # whose copy could not be removed
                 decision = Decision(Verdict.NOT_FOR_THIS_VERSION)
             self._decisions[domain] = decision
             self._folder_hashes[domain] = folder_hash
