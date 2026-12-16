@@ -728,14 +728,16 @@ async def test_a_member_that_vanished_gets_its_delay_back_in_what_is_stored_of_i
     A speaker that went away mid-session gets its delay in what is stored of it.
 
     Its client is not there to take the delay, so it goes into what is stored of the
-    speaker, which a bridge is given when it registers again.
+    speaker, which a bridge is given when it registers again. A Sendspin client of its
+    own comes back with the delay it kept, so the delay is named for the user.
     """
+    logger = MagicMock()
     mass = _make_mass(
         _make_player("a"),
         _make_player("b"),
         static_delays_ms={"a": 250, "b": 20},
     )
-    session = await _start(mass, ["a", "b"])
+    session = await _start(mass, ["a", "b"], logger=logger)
     _vanish(mass, "a")
     _sendspin(mass).away.add("a")
 
@@ -743,6 +745,27 @@ async def test_a_member_that_vanished_gets_its_delay_back_in_what_is_stored_of_i
 
     assert _static_delays(mass) == {"a": 250, "b": 20}
     _sendspin(mass).store_player_static_delay.assert_called_once_with("a", 250, carrier_id=None)
+    delay_warnings = [
+        call.args[1:] for call in logger.warning.call_args_list if "static delay" in call.args[0]
+    ]
+    assert delay_warnings == [("a", 250)], logger.warning.call_args_list
+
+
+async def test_a_vanished_bridge_gets_its_delay_without_a_warning() -> None:
+    """A bridge is given what is stored of it when it registers again, so nothing is named."""
+    logger = MagicMock()
+    mass = _make_mass(_make_speaker("a", client_id="a_client"), static_delays_ms={"a_client": 250})
+    _sendspin(mass).get_player_static_delay_carrier.return_value = "a_airplay"
+    session = await _start(mass, ["a"], logger=logger)
+    _vanish(mass, "a")
+    _sendspin(mass).away.add("a_client")
+
+    await session.stop()
+
+    _sendspin(mass).store_player_static_delay.assert_called_once_with(
+        "a_client", 250, carrier_id="a_airplay"
+    )
+    assert not any("static delay" in call.args[0] for call in logger.warning.call_args_list)
 
 
 async def test_a_delay_that_could_not_go_back_at_all_is_named() -> None:

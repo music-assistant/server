@@ -171,8 +171,8 @@ Two things can keep a delay from going back to a speaker:
   accepts a delay. The delay goes into what is stored of its Sendspin output
   (`store_player_static_delay`), which a bridge is given when it registers again.
   A Sendspin client of its own keeps its own delay, and Music Assistant takes the one
-  it reports when it registers, so a speaker that was away comes back at the zero:
-  the user calibrates it again or sets its delay by hand. Nothing is stored of a
+  it reports when it registers, so a speaker that was away comes back at the zero.
+  Its delay is logged by value for the user to set by hand. Nothing is stored of a
   browser tab or an app that has gone, and that one lost the zero along with
   everything else.
 - **The server went down.** The zero is stored with the speaker, and the delay it
