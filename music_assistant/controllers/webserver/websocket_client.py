@@ -682,6 +682,13 @@ class WebsocketClientHandler:
                 # as are bookmarks; the data is the id of the user they belong to
                 return
 
+            if event.event == EventType.USER_UPDATED and (
+                self._authenticated_user is None
+                or event.object_id != self._authenticated_user.user_id
+            ):
+                # as is a change to the user itself; the object id is the id of that user
+                return
+
             if isinstance(event.data, MediaItem) and event.data.favorite is not None:
                 # a library item carries the favorite state of the user that touched it; every
                 # client keeps its own and learns of changes through the favorite event

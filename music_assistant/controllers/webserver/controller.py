@@ -647,7 +647,8 @@ class WebserverController(CoreController):
         Apply the stored profile, preferences and player filter of a user to its live sessions.
 
         Call this after the user was changed in the database, so the change takes effect
-        right away instead of only on the next connection. A changed role, or a disabled
+        right away instead of only on the next connection. The user's own clients are sent
+        a `USER_UPDATED` event, so they can reload the user. A changed role, or a disabled
         user, instead needs `disconnect_websockets_for_user`.
 
         :param user: The user as just read back from the database.
@@ -663,6 +664,7 @@ class WebserverController(CoreController):
             live_user.preferences = dict(user.preferences)
             live_user.player_filter[:] = user.player_filter
             self.logger.debug("Updated a live session of %s", live_user.username)
+        self.mass.signal_event(EventType.USER_UPDATED, object_id=user.user_id)
 
     @contextmanager
     def forwarded_sendspin_connection(
