@@ -654,6 +654,27 @@ async def test_close_reaps_a_child_while_its_attached_stderr_reader_is_blocked(
 
 
 @pytest.mark.asyncio
+async def test_close_lets_its_attached_stderr_reader_read_through_the_stdout_drain() -> None:
+    """Log lines the child writes while close() drains stdout still reach the attached reader."""
+    child = (
+        "import sys, time; sys.stdin.read()\n"
+        "for i in range(20):\n"
+        "    sys.stderr.write(f'line{i}\\n'); sys.stderr.flush(); time.sleep(0.01)"
+    )
+    proc = AsyncProcess([sys.executable, "-c", child], stdin=True, stdout=True, stderr=True)
+    await proc.start()
+    lines: list[str] = []
+    reader = asyncio.create_task(_collect_lines(proc.iter_stderr(), lines, asyncio.Event()))
+    proc.attach_stderr_reader(reader)
+    await asyncio.sleep(0)  # let the reader block on the (silent) stderr
+
+    async with asyncio.timeout(10):
+        await proc.close()
+
+    assert lines == [f"line{index}" for index in range(20)]
+
+
+@pytest.mark.asyncio
 async def test_close_cancelled_mid_drain_does_not_wait_out_its_stderr_reader() -> None:
     """
     Cancellation landing on the stdout drain does not leave close() waiting on stderr.

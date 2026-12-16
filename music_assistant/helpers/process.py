@@ -455,6 +455,9 @@ class AsyncProcess:
         # so only the first call may leave stdout to a reader
         first_close = not self._close_called
         self._close_called = True
+        if first_close and self._stderr_reader_task:
+            # set before the first await, so the attached reader reads on until it is waited for
+            self._stderr_left_to_reader = True
         if not self.proc:
             return
 
@@ -486,8 +489,6 @@ class AsyncProcess:
         stderr_left_to_reader = False
         # if we have a stderr task active, allow it to finish
         if self._stderr_reader_task:
-            if first_close:
-                self._stderr_left_to_reader = True
             # a cancellation that cut the stdout drain short can leave the process blocked
             # on its output, where this reader would wait in vain for it to exit: the
             # reader is then stopped right away, and the reap below reads both pipes
