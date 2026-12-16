@@ -4583,5 +4583,7 @@
   "provider.snapcast.config_entries.snapcast_stream_idle_threshold.description": "Hoe lang de stream stil mag zijn voordat Snapcast deze als inactief markeert. De standaardwaarde is 60000, wat neerkomt op één minuut.",
   "provider.yandex_music.media.folder.catalog.name": "Muziekcatalogus",
   "provider.yandex_music.media.folder.my_waves_hub.name": "Mijn Waves",
-  "core.player_queues.errors.no_library_tracks_in_album": "Geen van de nummers van dit album staat in je bibliotheek; controleer je instellingen."
+  "core.player_queues.errors.no_library_tracks_in_album": "Geen van de nummers van dit album staat in je bibliotheek; controleer je instellingen.",
+  "core.players.errors.announcement_no_audio": "Er werd geen geluid ontvangen van {0} voor het omroepbericht.",
+  "core.players.errors.announcement_source_failed": "Kon het omroepbericht niet laden vanaf {0}: {1}"
 }

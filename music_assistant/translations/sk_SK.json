@@ -2988,7 +2988,6 @@
   "provider.plex_connect.config_entries.complete_link.action_label": "Kód som zadal",
   "provider.plex_connect.config_entries.complete_link.description": "Kliknite po zadaní kódu na plex.tv\/link, aby sa registrácia tohto prehrávača dokončila.",
   "provider.plex_connect.config_entries.complete_link.label": "Dokončiť prepojenie",
-  "provider.plex_connect.config_entries.plextv_divider.label": "Prázdne",
   "provider.plex_connect.config_entries.plextv_link_code.label": "Otvorte https:\/\/plex.tv\/link (prihlásení do svojho účtu Plex) a zadajte kód: {0}",
   "provider.plex_connect.config_entries.plextv_link_intro.label": "Ak sa tento prehrávač nezobrazuje v mobilných aplikáciách Plexamp (iOS\/Android), prepojte ho so svojím účtom Plex, aby sa zaregistroval na plex.tv. V niektorých sieťach mobilné aplikácie zobrazujú len prehrávače registrované na plex.tv, kým desktopové a webové aplikácie nájdu tento prehrávač v lokálnej sieti aj bez prepojenia.",
   "provider.plex_connect.config_entries.plextv_link_status.label": "Stav prepojenia s plex.tv",

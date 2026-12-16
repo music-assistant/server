@@ -104,7 +104,7 @@
   "common.config_entries.flow_mode_sample_rate.options.bit_perfect": "Bit-perfect",
   "common.config_entries.flow_mode_sample_rate.options.highest": "Najviša koju plejer podržava",
   "common.config_entries.flow_mode_sample_rate.options.smart": "Pametno",
-  "common.config_entries.hide_in_ui.description": "Sakrijte ovaj plejer sa glavne liste plejera i iz menija za izbor na kontrolnoj tabli. Plejer ostaje potpuno upravljiv i i dalje se pojavljuje u svakoj sinhronizovanoj grupi kojoj trenutno pripada, kao i u podešavanjima. Onemogućite plejer da biste ga svuda isključili.",
+  "common.config_entries.hide_in_ui.description": "Sakrijte ovaj plejer sa glavne liste plejera, iz menija za izbor na kontrolnoj tabli i sa liste plejera za dodavanje u grupu. Plejer ostaje potpuno upravljiv i dalje se prikazuje u svakoj grupi za sinhronizaciju kojoj trenutno pripada, kao i u podešavanjima. Onemogućite plejer da biste ga isključili svuda.",
   "common.config_entries.hide_in_ui.label": "Sakrij plejer u korisničkom interfejsu.",
   "common.config_entries.http_profile.description": "Ovo se smatra veoma naprednim podešavanjem; menjajte ga samo ako je potrebno, na primer ako vaš plejer prestane da reprodukuje tokove na pola ili ako imate drugih problema vezanih za reprodukciju. U većini slučajeva podrazumevano podešavanje je sasvim u redu.",
   "common.config_entries.http_profile.label": "HTTP profil koji se koristi za slanje zvuka",
@@ -3540,7 +3540,6 @@
   "provider.plex_connect.config_entries.complete_link.action_label": "Kod je unet",
   "provider.plex_connect.config_entries.complete_link.description": "Kliknite ovde nakon što unesete kod na plex.tv\/link da biste završili registraciju ovog plejera.",
   "provider.plex_connect.config_entries.complete_link.label": "Završi povezivanje",
-  "provider.plex_connect.config_entries.plextv_divider.label": "Prazno",
   "provider.plex_connect.config_entries.plextv_link_code.label": "Otvorite https:\/\/plex.tv\/link (prijavljeni na svoj Plex nalog) i unesite kod: {0}",
   "provider.plex_connect.config_entries.plextv_link_intro.label": "Ako se ovaj plejer ne prikazuje u mobilnim aplikacijama Plexamp (iOS\/Android), povežite ga sa svojim Plex nalogom da biste ga registrovali na plex.tv. Na nekim mrežama mobilne aplikacije prikazuju samo plejere registrovane na plex.tv, dok stoni (desktop) i veb programi pronalaze ovaj plejer na lokalnoj mreži bez povezivanja.",
   "provider.plex_connect.config_entries.plextv_link_status.label": "Status veze sa plex.tv",
@@ -4584,5 +4583,7 @@
   "provider.snapcast.config_entries.snapcast_stream_idle_threshold.description": "Koliko dugo strim može biti tih pre nego što ga Snapcast označi kao neaktivan. Podrazumevano je 60000, što je jedan minut.",
   "provider.yandex_music.media.folder.catalog.name": "Muzički katalog",
   "provider.yandex_music.media.folder.my_waves_hub.name": "Moji talasi",
-  "core.player_queues.errors.no_library_tracks_in_album": "Nijedna numera ovog albuma nije u vašoj biblioteci, proverite svoja podešavanja."
+  "core.player_queues.errors.no_library_tracks_in_album": "Nijedna numera ovog albuma nije u vašoj biblioteci, proverite svoja podešavanja.",
+  "core.players.errors.announcement_no_audio": "Nije primljen zvuk sa {0} za obaveštenje.",
+  "core.players.errors.announcement_source_failed": "Nije moguće učitati obaveštenje sa {0}: {1}"
 }

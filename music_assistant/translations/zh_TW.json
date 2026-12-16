@@ -104,7 +104,7 @@
   "common.config_entries.flow_mode_sample_rate.options.bit_perfect": "位元完美",
   "common.config_entries.flow_mode_sample_rate.options.highest": "播放器支援的最高品質",
   "common.config_entries.flow_mode_sample_rate.options.smart": "智能",
-  "common.config_entries.hide_in_ui.description": "從主播放器列表和儀表板選擇選單中隱藏此播放器。該播放器仍可完全控制，並且仍會出現在其目前所屬的任何同步群組及設定中。停用播放器可將其從所有位置排除。",
+  "common.config_entries.hide_in_ui.description": "將此播放器從主播放器列表、控制面板選擇選單以及可新增至群組的播放器列表中隱藏。它仍可完全控制，並會顯示在目前加入的同步群組和設定中。若要在所有位置排除它，請停用該播放器。",
   "common.config_entries.hide_in_ui.label": "在使用者介面中隱藏此播放器",
   "common.config_entries.http_profile.description": "這是一個非常進階的設定，僅在必要時才進行調整，例如當播放器在串流播放途中停止，或遇到其他播放相關問題時。在大多數情況下，預設設定即可正常運作。",
   "common.config_entries.http_profile.label": "用於傳送音訊的 HTTP 設定檔",
@@ -1737,7 +1737,7 @@
   "core.player_queues.config_entries.default_enqueue_option_track.label": "按下播放曲目",
   "core.player_queues.config_entries.default_enqueue_option_track.options.play": "保留佇列",
   "core.player_queues.config_entries.default_enqueue_option_track.options.replace": "取代佇列",
-  "core.player_queues.config_entries.default_enqueue_select_album.label": "專輯的播放曲目",
+  "core.player_queues.config_entries.default_enqueue_select_album.label": "資料庫專輯中可播放的曲目",
   "core.player_queues.config_entries.default_enqueue_select_album.options.all_tracks": "專輯的所有曲目",
   "core.player_queues.config_entries.default_enqueue_select_album.options.library_tracks": "僅限資料庫中的曲目",
   "core.player_queues.config_entries.default_enqueue_select_artist.label": "為藝人播放的曲目",
@@ -4582,5 +4582,8 @@
   "common.errors.home_assistant_link_refused": "此 Home Assistant 帳號無法連結至同名的 Music Assistant 帳號。請洽詢管理員。",
   "provider.snapcast.config_entries.snapcast_stream_idle_threshold.description": "串流在 Snapcast 將其標記為閒置之前可以靜音的時間。預設值為 60000，即一分鐘。",
   "provider.yandex_music.media.folder.catalog.name": "音樂目錄",
-  "provider.yandex_music.media.folder.my_waves_hub.name": "My Wave"
+  "provider.yandex_music.media.folder.my_waves_hub.name": "My Wave",
+  "core.player_queues.errors.no_library_tracks_in_album": "這張專輯的曲目都不在您的資料庫中，請檢查設定。",
+  "core.players.errors.announcement_no_audio": "未收到來自 {0} 的公告音訊。",
+  "core.players.errors.announcement_source_failed": "無法從 {0} 載入公告：{1}"
 }
