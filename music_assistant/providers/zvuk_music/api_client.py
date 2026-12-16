@@ -113,6 +113,7 @@ class ZvukMusicClient:
 
         :raises LoginFailed: If the token is invalid.
         :raises ResourceTemporarilyUnavailable: If there is a network error.
+        :raises ProviderUnavailableError: If Zvuk's anti-bot protection blocks requests.
         """
         try:
             self._client = await ClientAsync(token=self._token).init()
@@ -129,6 +130,8 @@ class ZvukMusicClient:
         except (NetworkError, TimedOutError) as err:
             msg = "Network error connecting to Zvuk Music"
             raise ResourceTemporarilyUnavailable(msg) from err
+        except BotDetectedError as err:
+            raise ProviderUnavailableError("Bot detected by Zvuk") from err
 
     async def disconnect(self) -> None:
         """Disconnect the client."""
