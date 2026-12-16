@@ -458,8 +458,7 @@ def _accept_a_delay_late(mass: MusicAssistant, role: Mock) -> tuple[SendspinPlay
     sendspin = _get_sendspin_provider(mass)
     player = cast("SendspinPlayer", mass.players._protocols[PROTOCOL_ID])
     player._player = Mock()
-    # a registered player follows its client
-    player.unsub_event_cb = Mock()
+    player.unsub_event_cb = None
     role.state_supported_commands = [PlayerCommand.SET_STATIC_DELAY]
     reloaded = cast(
         "PlayerConfig",

@@ -199,8 +199,7 @@ async def test_a_bridge_gets_its_delay_when_the_entry_is_loaded_late(
     _create_record(mass_minimal)
     mass_minimal.config.set_protocol_value("p1", CONF_SENDSPIN_STATIC_DELAY, 120)
     player._config = _load_config(mass_minimal, player)
-    player.unsub_event_cb = MagicMock()
-    player._loading_static_delay_entry = True
+    player._agreed_static_delay = 120
     player_role = _delay_role(0)
 
     await _run_config_hook(player, player_role)
@@ -215,12 +214,37 @@ async def test_a_delay_the_user_sets_reaches_the_client(mass_minimal: MusicAssis
     _create_record(mass_minimal)
     mass_minimal.config.set_protocol_value("p1", CONF_SENDSPIN_STATIC_DELAY, 0)
     player._config = _load_config(mass_minimal, player)
-    player.unsub_event_cb = MagicMock()
+    # registration took the 180 ms the client reported
+    player._agreed_static_delay = 180
     player_role = _delay_role(180)
 
     await _run_config_hook(player, player_role)
 
     player_role.set_output_delay.assert_called_once_with(0)
+    assert player._agreed_static_delay == 0
+
+
+async def test_a_config_load_that_leaves_the_delay_alone_takes_the_clients(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """
+    A pairing, or a save of another setting, loads the config again and sends no delay.
+
+    The client keeps a delay it moved to while Music Assistant did not follow it, such as
+    one another server set before a pairing recreated its roles.
+    """
+    player = _unregistered_player(mass_minimal)
+    _create_record(mass_minimal)
+    mass_minimal.config.set_protocol_value("p1", CONF_SENDSPIN_STATIC_DELAY, 180)
+    player._config = _load_config(mass_minimal, player)
+    player.unsub_event_cb = MagicMock()
+    player._agreed_static_delay = 180
+    player_role = _delay_role(240)
+
+    await _run_config_hook(player, player_role)
+
+    assert mass_minimal.config.get_protocol_value("p1", CONF_SENDSPIN_STATIC_DELAY) == 240
+    player_role.set_output_delay.assert_not_called()
 
 
 def test_unchanged_delay_is_not_stored_again() -> None:
