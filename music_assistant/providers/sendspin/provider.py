@@ -986,7 +986,8 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         """
         Store the static delay of a Sendspin output without pushing it to a device.
 
-        The client of the output is given it when it registers again.
+        A bridge is given it when it registers again. A Sendspin client of its own keeps
+        its own delay, which replaces this one when it registers again.
 
         :param protocol_id: Id of the Sendspin protocol the delay belongs to.
         :param delay_ms: Delay to keep, in whole milliseconds, within 0-5000 inclusive.

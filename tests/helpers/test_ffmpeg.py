@@ -1054,6 +1054,25 @@ async def test_cancelled_stdin_feeder_does_not_hang_on_a_full_pipe() -> None:
         await ffmpeg.close()
 
 
+@pytest.mark.parametrize("buffer_stdin", [True, False])
+async def test_ffmpeg_passes_buffer_stdin_on_to_its_process(buffer_stdin: bool) -> None:
+    """The stdin of ffmpeg keeps a write buffer of ours unless it is started without one."""
+    ffmpeg = FFMpeg(
+        audio_input="-",
+        input_format=_PCM_FORMAT,
+        output_format=_PCM_FORMAT,
+        buffer_stdin=buffer_stdin,
+    )
+    await ffmpeg.start()
+    try:
+        assert ffmpeg.proc is not None
+        assert ffmpeg.proc.stdin is not None
+        _, high = ffmpeg.proc.stdin.transport.get_write_buffer_limits()
+        assert (high == 0) is not buffer_stdin
+    finally:
+        await ffmpeg.close()
+
+
 async def test_ffmpeg_stream_ignores_early_stdin_close() -> None:
     """FFmpeg ending its input early does not report a source failure."""
     chunks = await _collect_chunks(

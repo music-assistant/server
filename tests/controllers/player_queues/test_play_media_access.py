@@ -16,6 +16,7 @@ from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
 from music_assistant_models.enums import (
     MediaType,
+    PlayerType,
     ProviderSharing,
     ProviderType,
     QueueOption,
@@ -75,7 +76,7 @@ def _controller() -> Any:
     ctrl.logger = Mock()
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player = Mock(
-        return_value=Mock(extra_data={}, offline_by_power_control=False)
+        return_value=Mock(extra_data={}, offline_by_power_control=False, type=PlayerType.PLAYER)
     )
     lock_cm = MagicMock()
     lock_cm.__aenter__ = AsyncMock(return_value=None)

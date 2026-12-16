@@ -1433,9 +1433,10 @@ class SendspinPlayer(SendspinBasePlayer):
     _beat_retry_queue_item_id: str | None = None
     _metadata_generation: int = 0
     # Bumped by every play_media, stop command and group change, so a start still waiting
-    # for the Cast app can tell it was stopped, replaced or regrouped meanwhile. A group
-    # stop counts only while the app is waited for: during the status refresh before it,
-    # the outgoing session's natural end stops the group too and must not drop the start.
+    # for the Cast app or for the outgoing playback to end can tell it was stopped, replaced
+    # or regrouped meanwhile. A group stop counts only while the app is waited for: during
+    # the status refresh before it, the outgoing session's natural end stops the group
+    # too and must not drop the start.
     _play_generation: int = 0
     _pending_cast_app_ready: asyncio.Future[Any] | None = None
     _content_takeover_pending: bool = False
@@ -1457,8 +1458,8 @@ class SendspinPlayer(SendspinBasePlayer):
     # set once the format a client asks for could not be read from its player role
     _requested_format_unreadable: ClassVar[bool] = False
     static_delay_default_ms: int = DEFAULT_SENDSPIN_STATIC_DELAY
-    # output delay the device reported before its config was loaded, stored once it is
-    _reported_static_delay: int | None = None
+    # the static delay a native client and its config last agreed on, None until it reported one
+    _agreed_static_delay: int | None = None
     # Volume/mute features fixed by a hello command list instead of following client/state
     control_features_pinned: bool = False
     # stops taking the volume reports of the client before the protocol follows it itself
@@ -1646,22 +1647,17 @@ class SendspinPlayer(SendspinBasePlayer):
                 self._schedule_static_delay_entry()
             case OutputDelayChangedEvent(output_delay_ms=delay_ms):
                 self.logger.debug("Output delay changed to %d ms", delay_ms)
-                current = self.config.get_value(
-                    CONF_SENDSPIN_STATIC_DELAY, self.static_delay_default_ms
-                )
                 if CONF_SENDSPIN_STATIC_DELAY not in self.config.values:
-                    # registration loads the config and then pushes the configured delay to
-                    # the device; a value stored before that load could miss the loaded copy,
-                    # so keep it until then and the device's own delay is pushed back
-                    self._reported_static_delay = delay_ms
+                    # the entry is loaded with the delay the device reports
                     self._schedule_static_delay_entry()
-                else:
-                    # an older report kept from before the config was loaded is outdated now
-                    self._reported_static_delay = None
-                    if current != delay_ms:
-                        self.mass.config.set_protocol_value(
-                            self.protocol_id, CONF_SENDSPIN_STATIC_DELAY, delay_ms
-                        )
+                    return
+                self._agreed_static_delay = delay_ms
+                if delay_ms != self.config.get_value(
+                    CONF_SENDSPIN_STATIC_DELAY, self.static_delay_default_ms
+                ):
+                    self.mass.config.set_protocol_value(
+                        self.protocol_id, CONF_SENDSPIN_STATIC_DELAY, delay_ms
+                    )
             case _:
                 super().event_cb(client, event)
 
@@ -1703,61 +1699,17 @@ class SendspinPlayer(SendspinBasePlayer):
     async def stop(self) -> None:
         """Stop command."""
         self.logger.debug("Received STOP command on player %s", self.display_name)
-        # A new item scheduled for its first audio is not shown yet: the group stop below
-        # freezes what is in effect (the previous item) and drops the scheduled one.
-        update_pending = self._metadata_update_pending()
-        if self.player is not None:
-            self.player.mark_stop_called()
-        self._abort_pending_cast_start()
-        self._attr_current_media = None
-        self._attr_playback_state = PlaybackState.IDLE
-        self._attr_elapsed_time = 0
-        self._attr_elapsed_time_last_updated = time.time()
-        self.update_state()
-        async with self._metadata_lock:
-            self._metadata_generation += 1
-            self._content_takeover_pending = False
-            # A queue parked on its item keeps showing it, frozen where playback stopped.
-            if self._player_media is None:
-                await self._clear_current_media_metadata(generation=self._metadata_generation)
-            else:
-                self._cancel_beat_retry()
-                self._last_beat_queue_item_id = None
-                self._last_beat_anchor_us = None
-                if (visualizer_role := self._visualizer_role) is not None:
-                    visualizer_role.clear_beat_schedule()
-        # group.stop() snapshots the live position, which it can only do while the push
-        # stream is up - cancelling first leaves it re-emitting a stale anchor. Teardown
-        # goes in finally so a failing group stop can't strand the session, and nothing
-        # may await between the two: the STOPPED event cancels this session inline, and a
-        # suspension in between would let that cancel cut pipeline teardown short.
-        try:
-            await self.api.group.stop(keep_progress=True)
-        finally:
-            # Bridge members buffer seconds of audio on their downstream protocol
-            # and keep that transport warm across stream ends; a user stop must
-            # reach them so the device is silenced now instead of playing out its
-            # buffer. Synchronous, so nothing suspends before the cancel below.
-            self._notify_bridges_explicit_stop(self.api.group.clients)
-            await self.playback_session.cancel("stop command")
-            # A group stop that raised before ending the stream left the notify
-            # above without effect (the bridges still saw themselves streaming).
-            # The cancel is what ends the stream on that path, so deliver the
-            # notify again; bridges already torn down ignore it.
-            self._notify_bridges_explicit_stop(self.api.group.clients)
-        # The stop cancelled any push still loading, or a scheduled update, either of which
-        # may have left the previous item.
-        if (
-            self.synced_to is None
-            and self._published_item is not None
-            and (media := self._player_media) is not None
-            and ((media.uri, media.queue_item_id) != self._published_item or update_pending)
-        ):
-            self.mass.create_task(
-                self.send_current_media_metadata(),
-                task_id=f"sendspin_metadata_{self.protocol_id}",
-                abort_existing=True,
-            )
+        await self._stop_playback(hold=False)
+
+    async def hold(self) -> None:
+        """
+        Silence the player while what it plays is paused, ready for a play_media to play on.
+
+        The group stream ends as on a stop, while bridged players keep the connection to
+        their device for the resume.
+        """
+        self.logger.debug("Received HOLD command on player %s", self.display_name)
+        await self._stop_playback(hold=True)
 
     async def play_media(self, media: PlayerMedia) -> None:
         """Play media command."""
@@ -1818,6 +1770,9 @@ class SendspinPlayer(SendspinBasePlayer):
 
         # The spec reserves stream/end for queue-empty, not track changes.
         await self.playback_session.cancel("new media requested", keep_stream=True)
+        if generation != self._play_generation:
+            # stopped, replaced or regrouped during the cancel: don't start it
+            return
         await self.playback_session.start(media)
         self.update_state()
         if (
@@ -1860,17 +1815,23 @@ class SendspinPlayer(SendspinBasePlayer):
     async def on_config_updated(self) -> None:
         """Handle logic when the PlayerConfig is first loaded or updated."""
         await super().on_config_updated()
-        if (reported_delay := self._reported_static_delay) is not None:
-            self._reported_static_delay = None
-            if reported_delay != self.config.get_value(
-                CONF_SENDSPIN_STATIC_DELAY, self.static_delay_default_ms
-            ):
-                # also updates the in-place config entry that _apply_static_delay reads
+        await self._apply_preferred_format()
+        if (reported_delay := self._own_static_delay()) is None:
+            # a bridge, whose delay Music Assistant keeps, or a client that takes none
+            await self._apply_static_delay()
+        elif self._agreed_static_delay not in (None, self._configured_static_delay):
+            # the user changed the delay
+            await self._apply_static_delay()
+        else:
+            # A native client keeps its own delay, also one another server set, and brings it
+            # along: at registration, and when a pairing or a save that left the delay alone
+            # loads the config again. Music Assistant only sends a delay the user changes.
+            self._agreed_static_delay = reported_delay
+            if reported_delay != self._configured_static_delay:
+                # also updates the in-place config entry the player reads
                 self.mass.config.set_protocol_value(
                     self.protocol_id, CONF_SENDSPIN_STATIC_DELAY, reported_delay
                 )
-        await self._apply_preferred_format()
-        await self._apply_static_delay()
         if (
             # only for a config change: at attach the Cast app got its config at launch
             self.unsub_event_cb is not None
@@ -2497,7 +2458,7 @@ class SendspinPlayer(SendspinBasePlayer):
 
     def _on_group_changed(self, new_group: SendspinGroup) -> None:
         """Handle group change with controller commands and playback session cancellation."""
-        # a start still waiting for the Cast app was meant for the old group
+        # a start waiting for the Cast app or the outgoing playback was meant for the old group
         self._abort_pending_cast_start()
         self._publish_source_controls()
         # Cancel active playback - push stream belongs to the old group
@@ -2611,18 +2572,86 @@ class SendspinPlayer(SendspinBasePlayer):
         )
         await self.playback_session.sync_members(set(desired_session_members))
 
-    def _notify_bridges_explicit_stop(self, clients: Iterable[SendspinClient]) -> None:
+    async def _stop_playback(self, *, hold: bool) -> None:
+        """
+        End the group stream and the playback session.
+
+        :param hold: The stop stands in for a pause: bridges are told to hold instead of stop.
+        """
+        # A new item scheduled for its first audio is not shown yet: the group stop below
+        # freezes what is in effect (the previous item) and drops the scheduled one.
+        update_pending = self._metadata_update_pending()
+        if self.player is not None:
+            self.player.mark_stop_called()
+        self._abort_pending_cast_start()
+        self._attr_current_media = None
+        self._attr_playback_state = PlaybackState.IDLE
+        self._attr_elapsed_time = 0
+        self._attr_elapsed_time_last_updated = time.time()
+        self.update_state()
+        async with self._metadata_lock:
+            self._metadata_generation += 1
+            self._content_takeover_pending = False
+            # A queue parked on its item keeps showing it, frozen where playback stopped.
+            if self._player_media is None:
+                await self._clear_current_media_metadata(generation=self._metadata_generation)
+            else:
+                self._cancel_beat_retry()
+                self._last_beat_queue_item_id = None
+                self._last_beat_anchor_us = None
+                if (visualizer_role := self._visualizer_role) is not None:
+                    visualizer_role.clear_beat_schedule()
+        # group.stop() snapshots the live position, which it can only do while the push
+        # stream is up - cancelling first leaves it re-emitting a stale anchor. Teardown
+        # goes in finally so a failing group stop can't strand the session, and nothing
+        # may await between the two: the STOPPED event cancels this session inline, and a
+        # suspension in between would let that cancel cut pipeline teardown short.
+        try:
+            await self.api.group.stop(keep_progress=True)
+        finally:
+            # Bridge members buffer seconds of audio on their downstream protocol
+            # and keep that transport warm across stream ends; a user stop must
+            # reach them so the device is silenced now instead of playing out its
+            # buffer. Synchronous, so nothing suspends before the cancel below.
+            self._notify_bridges_explicit_stop(self.api.group.clients, hold=hold)
+            await self.playback_session.cancel("stop command")
+            # A group stop that raised before ending the stream left the notify
+            # above without effect (the bridges still saw themselves streaming).
+            # The cancel is what ends the stream on that path, so deliver the
+            # notify again; bridges already torn down ignore it.
+            self._notify_bridges_explicit_stop(self.api.group.clients, hold=hold)
+        # The stop cancelled any push still loading, or a scheduled update, either of which
+        # may have left the previous item.
+        if (
+            self.synced_to is None
+            and self._published_item is not None
+            and (media := self._player_media) is not None
+            and ((media.uri, media.queue_item_id) != self._published_item or update_pending)
+        ):
+            self.mass.create_task(
+                self.send_current_media_metadata(),
+                task_id=f"sendspin_metadata_{self.protocol_id}",
+                abort_existing=True,
+            )
+
+    def _notify_bridges_explicit_stop(
+        self, clients: Iterable[SendspinClient], *, hold: bool = False
+    ) -> None:
         """
         Tell bridge roles among the given clients that playback was explicitly stopped.
 
         :param clients: The Sendspin clients whose bridge roles to notify.
+        :param hold: The stop stands in for a pause: notify a hold instead.
         """
         for client in list(clients):
             for role in client.roles_by_family("player"):
                 if not isinstance(role, BridgePlayerRole):
                     continue
                 try:
-                    role.notify_explicit_stop()
+                    if hold:
+                        role.notify_hold()
+                    else:
+                        role.notify_explicit_stop()
                 except Exception:
                     # Best effort: one bridge failing must not keep the stop
                     # from reaching the other members or the session teardown.
@@ -2794,7 +2823,7 @@ class SendspinPlayer(SendspinBasePlayer):
         return True
 
     def _abort_pending_cast_start(self) -> None:
-        """Drop a playback start that is still waiting for a Sendspin Cast app."""
+        """Drop a playback start that waits for a Cast app or for the outgoing playback to end."""
         self._play_generation += 1
         if (pending := self._pending_cast_app_ready) is not None and not pending.done():
             pending.cancel()
@@ -2947,17 +2976,37 @@ class SendspinPlayer(SendspinBasePlayer):
             task_id=f"sendspin_static_delay_entry_{self.protocol_id}",
         )
 
+    def _own_static_delay(self) -> int | None:
+        """
+        Return the static delay a native client keeps itself, in milliseconds.
+
+        None for a bridge, whose delay Music Assistant keeps, and for a client that accepts none.
+        """
+        if self.underlying_protocol_id is not None:
+            return None
+        player_role = self._player_role
+        if player_role is None or not self.supports_static_delay:
+            return None
+        return player_role.get_output_delay_ms()
+
+    @property
+    def _configured_static_delay(self) -> int:
+        """Return the static delay of the config, in milliseconds."""
+        return cast(
+            "int",
+            self.config.get_value(CONF_SENDSPIN_STATIC_DELAY, self.static_delay_default_ms),
+        )
+
     async def _apply_static_delay(self) -> None:
         """Read config and send the output delay command if supported."""
         player_role = self._player_role
         if player_role is None:
             return
 
-        config_value = cast(
-            "int",
-            self.config.get_value(CONF_SENDSPIN_STATIC_DELAY, self.static_delay_default_ms),
-        )
+        config_value = self._configured_static_delay
         player_role.set_output_delay(config_value)
+        if self.supports_static_delay:
+            self._agreed_static_delay = config_value
 
     async def _can_be_measured(self) -> bool:
         """Return whether Sendspin Sync can measure this player against another speaker."""
@@ -3794,7 +3843,7 @@ class SendspinVisualizerPlayer(SendspinBasePlayer):
 
     _attr_type = PlayerType.VISUALIZER
     # keep in line with SESSION_ONLY_DEFAULTS in controllers/config/player_split.py
-    _attr_hidden_by_default = True
+    _attr_hidden_by_default = False
     _attr_expose_to_ha_by_default = False
     _attr_session_only = True
 

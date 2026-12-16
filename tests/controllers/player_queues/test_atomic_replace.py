@@ -13,7 +13,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
-from music_assistant_models.enums import MediaType, PlaybackState, QueueOption
+from music_assistant_models.enums import MediaType, PlaybackState, PlayerType, QueueOption
 from music_assistant_models.media_items import (
     ItemMapping,
     Playlist,
@@ -69,7 +69,7 @@ def _controller(**queue_kwargs: Any) -> Any:
     ctrl.logger = Mock()
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player = Mock(
-        return_value=Mock(extra_data={}, offline_by_power_control=False)
+        return_value=Mock(extra_data={}, offline_by_power_control=False, type=PlayerType.PLAYER)
     )
     lock_cm = MagicMock()
     lock_cm.__aenter__ = AsyncMock(return_value=None)

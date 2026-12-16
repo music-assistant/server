@@ -978,8 +978,13 @@ async def _fixed_group_without_a_member(
     )
     await scenario.play(group.player_id)
     await scenario.idle()
-    # the leader's device drops the member, which its group takes back two seconds later
+    # the member drops off the network, which its leader's device reports first; once the
+    # member is back its group takes it back two seconds later
     await scenario.report(kitchen, group_members=["sonos_kitchen", "sonos_den"])
+    await scenario.advance(0.5)
+    await scenario.report(office, available=False)
+    await scenario.advance(5)
+    await scenario.report(office, available=True)
     await scenario.advance(1)
     assert _player_id(scenario, office) not in _state(scenario, group.player_id).group_members
     assert _state(scenario, _player_id(scenario, office)).active_group == group.player_id
@@ -1052,7 +1057,7 @@ async def test_a_member_of_a_fixed_group_that_plays_something_of_its_own_is_left
     scenario: Scenario,
 ) -> None:
     """
-    A member that is taken out at the device and plays is left alone until that ends.
+    A member that dropped off and plays something of its own once back is left alone until it ends.
 
     The others play on.
     """
@@ -1077,10 +1082,10 @@ async def test_a_fixed_group_leaves_out_a_member_while_its_leader_plays_an_input
     scenario: Scenario,
 ) -> None:
     """
-    A member the leader let go when it switched to its own input is not taken back.
+    A member that dropped off is not taken back while the leader plays an input of its own.
 
-    For example, a soundbar that switches to its TV input drops the other speakers. Playing
-    the group again takes the member back.
+    For example, a soundbar that switches to its TV input. Playing the group again takes the
+    member back.
     """
     kitchen, office, group_id = await _fixed_group_without_a_member(scenario)
     office_id = _player_id(scenario, office)
@@ -1378,13 +1383,14 @@ async def test_a_formed_sync_group_keeps_its_leader_when_it_can_not_take_a_membe
     """
     _, (kitchen, office, den) = await _speakers(scenario, "Kitchen", "Office", "Den")
     kitchen_id, office_id, den_id = (_player_id(scenario, x) for x in (kitchen, office, den))
-    group_id = await _sync_group(scenario, kitchen_id, office_id, den_id)
+    group_id = await _sync_group(scenario, kitchen_id, den_id)
     await scenario.play(group_id)
     await scenario.idle()
-    # the leader's device drops a member
-    await scenario.report(kitchen, group_members=["sonos_kitchen", "sonos_den"])
-    await scenario.idle()
     _refuse_members(kitchen)
+    # the group keeps a member the user adds, also when its leader refuses it
+    with pytest.raises(PlayerCommandFailed, match="Cannot add a member to Kitchen"):
+        await scenario.mass.players.cmd_set_members(group_id, player_ids_to_add=[office_id])
+    await scenario.idle()
 
     play = await scenario.command(scenario.mass.player_queues.play_media(group_id, TEST_TRACK_URI))
     await scenario.advance(1)
@@ -1953,16 +1959,16 @@ async def test_a_member_that_leads_players_of_its_own_does_not_replace_the_first
     await _stop(scenario, kitchen_id)
 
 
-async def test_a_first_member_that_plays_an_input_of_its_own_keeps_leading_the_sync_group(
+async def test_a_first_member_that_plays_a_source_of_its_own_keeps_leading_the_sync_group(
     scenario: Scenario,
 ) -> None:
     """
-    A first member whose own input narrows what it can group with keeps leading the sync group.
+    A first member whose own source narrows what it can group with keeps leading the sync group.
 
     Garden, Kitchen, Office and Den all have AirPlay, and Kitchen and Office also group on their
-    own make. Garden and Kitchen each play an input of their own, which leaves them only that
-    make to group with. Downstairs plays: Garden, its first member, leads, and Office and Den
-    follow it over AirPlay.
+    own make. Garden and Kitchen each play a source of their own that they do not list as an
+    input, which leaves them only that make to group with. Downstairs plays: Garden, its first
+    member, leads, and Office and Den follow it over AirPlay.
     """
     _, (kitchen, office) = await _speakers(scenario, "Kitchen", "Office")
     garden, garden_id = await _garden(scenario)

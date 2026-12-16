@@ -906,6 +906,8 @@ class PlayerQueuesController(
         :raises InvalidDataError: When the sort key is unknown, an album or playlist does
             not offer the sort field, or a start position does not fit a single audiobook,
             podcast or episode, or comes with a chapter of an audiobook.
+        :raises PlayerCommandFailed: When the player the media would play on plays no audio,
+            such as a light or a screen.
         """
         self._check_player_permission(queue_id)
         if not self.get(queue_id):
@@ -924,9 +926,15 @@ class PlayerQueuesController(
         if (
             source_uri := await _resolve_audio_source_request(media, self.translation_owner)
         ) is not None:
+            # selecting a source takes the player out of its group, so a player that plays no
+            # audio is refused first
+            self._check_plays_audio(queue_id)
             await self.mass.players.select_source(queue_id, source_uri)
             return
         queue_id, option = await self._get_play_media_target(queue_id, media, option, radio_mode)
+        # a player that plays no audio is refused before its queue is loaded or it is taken
+        # out of its group
+        self._check_plays_audio(queue_id)
         # a queue that does not play shows the play from the start of the power on
         with ExitStack() as showing:
             if (
@@ -2564,6 +2572,23 @@ class PlayerQueuesController(
         if (current_user := get_current_user()) and not self._has_player_permission(queue_id):
             msg = f"{current_user.username} does not have access to player {queue_id}"
             raise InsufficientPermissions(msg)
+
+    def _check_plays_audio(self, player_id: str) -> None:
+        """
+        Check that the player can render audio, which a light, screen or controller can not.
+
+        :param player_id: The player to check.
+        :raises PlayerCommandFailed: If the player is of a type that plays no audio.
+        """
+        player = self.mass.players.get_player(player_id)
+        if player is None or player.type in PLAYBACK_TARGET_TYPES:
+            return
+        raise PlayerCommandFailed(
+            f"Player {player.name} is not capable of playback",
+            translation_key="player_cannot_play_audio",
+            translation_owner=self.translation_owner,
+            translation_args=[player.name],
+        )
 
     def _check_queue_read_permission(self, queue_id: str) -> None:
         """

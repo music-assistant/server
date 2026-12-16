@@ -1855,25 +1855,21 @@ class TestLeaderLeftByItself:
         assert reported == [PlaybackState.PLAYING, PlaybackState.PLAYING]
         assert sgp._idle_grace_task is None
 
-    async def test_a_group_with_fixed_members_brings_the_leader_back_after_the_debounce(
+    async def test_a_group_with_fixed_members_leaves_the_leader_out_until_it_plays_again(
         self,
     ) -> None:
-        """The leader that left is a member that is missing, as one that does not lead."""
+        """The leader that left stays a member, out of the playback as one that left by itself."""
         mass, sgp, members = self._playing_group(dynamic=False)
 
         assert await sgp.on_session_moved(
             _protocol(members["a"], "sonos"), _protocol(members["c"], "sonos")
         )
-        mass.call_later.assert_not_called()
         members["a"]._state = replace(members["a"]._state, playback_state=PlaybackState.IDLE)
         sgp.on_group_member_updated(members["a"], {})
 
-        assert sgp._missing_members(members["c"]) == ["a"]
-        mass.call_later.assert_called_once_with(
-            REFORM_DEBOUNCE_SECONDS,
-            sgp._rejoin_members,
-            task_id="sync_group_rejoin_syncgroup_test",
-        )
+        assert "a" in sgp._attr_group_members
+        assert sgp._missing_members(members["c"]) == []
+        mass.call_later.assert_not_called()
 
     async def test_a_dynamic_group_does_not_bring_the_leader_back(self) -> None:
         """The leader that left is no member of the group anymore."""

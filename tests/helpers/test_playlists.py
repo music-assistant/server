@@ -187,6 +187,19 @@ def test_m3u_extprov_minimal() -> None:
     assert result[0].providers[0].sample_rate == 0
 
 
+def test_m3u_extprov_float_sample_rate() -> None:
+    """Test an EXTPROV line with a float sample rate keeps its provider mapping."""
+    m3u_data = (
+        "#EXTM3U\n"
+        "#EXTPROV:qobuz||12345||qobuz_1||flac||44100.0||16||0\n"
+        "#EXTINF:240,Test\n"
+        "qobuz://track/12345\n"
+    )
+    result = parse_m3u(m3u_data)
+    assert len(result[0].providers) == 1
+    assert result[0].providers[0].sample_rate == 44100
+
+
 def test_m3u_extprov_invalid_skipped() -> None:
     """Test that malformed EXTPROV lines are skipped."""
     m3u_data = "#EXTM3U\n#EXTPROV:onlyonefield\n#EXTINF:120,Test\nhttp://example.com/song.mp3\n"

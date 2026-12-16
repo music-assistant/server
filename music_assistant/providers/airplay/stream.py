@@ -415,7 +415,12 @@ class AirPlayStream:
         self._native_start_volume = self.player.native_start_volume
         args = await self._build_cli_args(use_shared_ptp)
         self.player.logger.debug("Starting cliairplay for player %s", self.player.protocol_id)
-        self._cli_proc = AsyncProcess(args, stdin=True, stdout=True, stderr=True, name="cliairplay")
+        # Without a write buffer of ours a write returns once its audio is in the pipe.
+        # A parked binary reads no stdin, so a standby or flush first sees all written
+        # audio through, and a stopped feed then holds that up by one write at most.
+        self._cli_proc = AsyncProcess(
+            args, stdin=True, stdout=True, stderr=True, name="cliairplay", buffer_stdin=False
+        )
         try:
             await self.commands_pipe.create()
             await self._cli_proc.start()
@@ -639,6 +644,33 @@ class AirPlayStream:
             )
             return False
         return True
+
+    async def standby(self, timeout_ms: int) -> bool:
+        """
+        Park the stream: its content stops, its connection stays for a resume.
+
+        A :meth:`flush` and a :meth:`start` resume it. The caller must have stopped
+        feeding audio; what it already wrote is seen through to the binary first: a
+        parked binary reads no stdin, and the flush of the resume can only clear what
+        reached it.
+
+        :param timeout_ms: How long the binary keeps the parked connection before it
+            ends the session by itself.
+        :return: True once the standby is delivered; False when audio we already wrote
+            cannot be seen through or the command is not delivered, so the caller can
+            stop the stream instead.
+        """
+        if (cli_proc := self._cli_proc) is None:
+            return False
+        async with cli_proc.stdin_quiesced(_STDIN_DRAIN_TIMEOUT) as quiesced:
+            if not quiesced:
+                self.player.logger.warning(
+                    "Queued audio for %s did not clear within %.1fs, so it cannot be parked",
+                    self.player.display_name,
+                    _STDIN_DRAIN_TIMEOUT,
+                )
+                return False
+            return await self.send_cli_command(f"STANDBY_TIMEOUT_MS={timeout_ms}\nACTION=STANDBY")
 
     async def announce(self, file_path: str, at_unix_ms: int, duck_db: float) -> bool:
         """

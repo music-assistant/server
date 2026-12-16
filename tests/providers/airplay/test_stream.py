@@ -2605,6 +2605,83 @@ async def test_flush_clears_the_pending_stdin_depth() -> None:
     assert stream.audio_pending_ms == 0
 
 
+@pytest.mark.asyncio
+async def test_standby_sees_written_audio_through_before_parking() -> None:
+    """
+    Audio already written reaches the binary before the standby parks it.
+
+    A parked binary reads no stdin, so audio still on its way would wait in front
+    of the flush of the resume, which can then not clear it.
+    """
+    calls: list[str] = []
+    stream = AirPlayStream(_make_player())
+    stream._cli_proc = _make_cli_proc(calls=calls)
+    stream._connected.set()
+
+    async def _record_command(command: str) -> bool:
+        calls.append(command)
+        return True
+
+    with patch.object(stream, "_write_cli_command", side_effect=_record_command):
+        assert await stream.standby(120_000) is True
+
+    assert calls == ["quiesce", "STANDBY_TIMEOUT_MS=120000\nACTION=STANDBY"]
+
+
+@pytest.mark.asyncio
+async def test_standby_fails_when_written_audio_cannot_be_seen_through() -> None:
+    """A binary that takes none of the written audio is not parked, so the caller can stop it."""
+    stream = AirPlayStream(_make_player())
+    stream._cli_proc = _make_cli_proc(quiesced=False)
+    stream._connected.set()
+
+    with patch.object(stream, "_write_cli_command", new_callable=AsyncMock) as write_command:
+        assert await stream.standby(120_000) is False
+
+    write_command.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_standby_returns_false_when_command_not_delivered() -> None:
+    """A standby that does not reach the binary is reported, so the caller can stop the stream."""
+    stream = AirPlayStream(_make_player())
+    stream._cli_proc = _make_cli_proc()
+    stream._connected.set()
+
+    with patch.object(stream, "_write_cli_command", new_callable=AsyncMock, return_value=False):
+        assert await stream.standby(120_000) is False
+
+
+@pytest.mark.asyncio
+async def test_written_audio_waits_in_the_pipe_not_in_a_buffer_of_ours() -> None:
+    """
+    The stdin of the binary has no write buffer of ours.
+
+    A write then returns once its audio is in the pipe, so a feed that stops for a
+    standby or a flush leaves at most that one write to be seen through.
+    """
+    player = _make_player()
+    stream = AirPlayStream(player)
+    process = MagicMock(closed=False)
+    process.start = AsyncMock(return_value=None)
+
+    def consume_task(awaitable: Any) -> MagicMock:
+        awaitable.close()
+        return MagicMock()
+
+    player.provider.mass.create_task.side_effect = consume_task
+    with (
+        patch.object(stream, "_build_cli_args", new_callable=AsyncMock, return_value=["binary"]),
+        patch(
+            "music_assistant.providers.airplay.stream.AsyncProcess", return_value=process
+        ) as process_class,
+        patch.object(stream.commands_pipe, "create", new_callable=AsyncMock),
+    ):
+        await stream.connect()
+
+    assert process_class.call_args.kwargs["buffer_stdin"] is False
+
+
 def test_announce_started_status_records_instant_and_duration() -> None:
     """The started report carries the ACTUAL audible instant and the clip duration."""
     stream = AirPlayStream(_make_player())

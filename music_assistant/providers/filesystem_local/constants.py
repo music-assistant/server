@@ -20,6 +20,10 @@ CONF_CHAPTER_FOLDER_REPARSE_DONE = "chapter_folder_reparse_done"
 # Hidden conf: Do we still need to remove the extra books stored for the files of one audiobook?
 CONF_MULTI_BOOK_FOLDER_REPARSE_DONE = "multi_book_folder_reparse_done"
 
+# Hidden conf: Do we still need to reorder the chapters of the books that take their order from
+# the names of their files?
+CONF_FILE_NAME_ORDER_REPARSE_DONE = "file_name_order_reparse_done"
+
 # Hidden conf: Do we still need to prune dead mappings/ images of albums and artists?
 CONF_STALE_REFS_PRUNE_DONE = "stale_refs_prune_done"
 

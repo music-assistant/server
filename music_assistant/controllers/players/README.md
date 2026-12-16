@@ -801,6 +801,11 @@ announcement as media instead, and restores what the player did before:
   `NativeAnnouncementUnavailable` before anything of it is heard, and the announcement is played as
   media from the audio that is rendered already, by the group when none of its members played it.
 
+A player is handed an announcement only once its source delivered audio; the pre-announce chime
+alone does not count. When the source (or the chime before it) fails or delivers nothing in time,
+the command fails with the url and the error of that source, and a player that was already
+prepared to play the announcement as media is restored.
+
 A protocol that plays its own clip, such as Sonos, applies the announcement volume itself when it
 handles the volume of the player, and the volume control of the player is not changed for it: that
 control (a receiver behind a Home Assistant entity, say) may serve other sources as well. On a
