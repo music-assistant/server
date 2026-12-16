@@ -520,6 +520,27 @@ async def test_tracks_only_on_sources_the_user_may_not_use_are_left_out(
     assert export.await_args_list[0].args[3] == ["filesystem_local"]
 
 
+async def test_the_tonies_come_with_the_own_file_sources_of_the_user(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    usable_sources: dict[str | None, list[str] | None],
+) -> None:
+    """The library of the view lists only the sources whose tracks the user can add."""
+    prov = await _provider(FakeCloud([]), cache=tmp_path)
+    prov.mass.get_providers = MagicMock(
+        return_value=[
+            SimpleNamespace(instance_id="mine", domain="filesystem_local"),
+            SimpleNamespace(instance_id="theirs", domain="filesystem_local"),
+            SimpleNamespace(instance_id="spotify", domain="spotify"),
+        ]
+    )
+    assert (await prov.get_tonies())["sources"] == ["mine", "theirs"]
+
+    usable_sources["user"] = ["mine", "spotify"]
+    _act_as(monkeypatch, "user")
+    assert (await prov.get_tonies())["sources"] == ["mine"]
+
+
 async def test_an_item_only_on_another_users_source_is_refused(
     monkeypatch: pytest.MonkeyPatch, usable_sources: dict[str | None, list[str] | None]
 ) -> None:

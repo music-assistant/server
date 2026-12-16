@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 from aiohttp import ClientError
 from music_assistant_models.auth import Scope
-from music_assistant_models.enums import ContentType, ImageType, MediaType
+from music_assistant_models.enums import ContentType, ImageType, MediaType, ProviderType
 from music_assistant_models.errors import (
     InvalidDataError,
     LoginFailed,
@@ -169,13 +169,24 @@ class CreativeTonieProvider(PluginProvider):
         """
         Return the Creative Tonies of the account and the last used one.
 
+        With them come the music sources whose tracks the calling user can add: their own
+        files.
+
         :param refresh: Load them from the Tonie Cloud again.
         """
         if refresh or not self._tonies:
             await self._refresh_tonies()
+        allowed = playback_sources_for(self.mass, get_current_user()).usable
+        sources = [
+            provider.instance_id
+            for provider in self.mass.get_providers(ProviderType.MUSIC)
+            if provider.domain in FILESYSTEM_PROVIDER_DOMAINS
+            and (allowed is None or provider.instance_id in allowed)
+        ]
         return {
             "active": self._active,
             "tonies": [self._tonie_dict(t) for t in self._tonies.values()],
+            "sources": sources,
         }
 
     async def get_draft(self, tonie_key: str) -> dict[str, Any]:
