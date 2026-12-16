@@ -1774,8 +1774,9 @@ once it is back.
 Downstairs is a sync group with a fixed member list of Kitchen, Office and Den, and plays with
 Kitchen leading. Office is taken out of Kitchen's group in the vendor's app, or leaves it by itself
 as a Sendspin speaker does. It stays a member, but Downstairs plays on without it: neither the
-leader's next reports, nor a next item, nor its return after it dropped off the network, nor Den
-taking over the session from Kitchen take it back.
+leader's next reports, nor a next item (also one its queue starts once Kitchen went idle for a
+moment), nor its return after it dropped off the network, nor Den taking over the session from
+Kitchen take it back.
 Den, a soundbar, switches to its TV input and leaves Kitchen; once its TV turns off, Downstairs
 still plays on without it. The same holds for Kitchen when it is taken out of its own group in the
 vendor's app and Den holds the session: Downstairs plays on led by Den, without Kitchen. Playing
@@ -1787,6 +1788,7 @@ joins the playing group once it is back.
 - Proven by:
   - `test_member_left_by_itself.py::test_a_member_taken_out_of_a_fixed_group_at_the_device_stays_out_until_it_plays_again`
   - `test_member_left_by_itself.py::test_a_member_taken_out_of_a_fixed_group_stays_out_when_it_plays_another_item`
+  - `test_member_left_by_itself.py::test_a_member_taken_out_of_a_fixed_group_stays_out_when_its_queue_plays_on_after_idle`
   - `test_member_left_by_itself.py::test_a_member_taken_out_of_a_fixed_group_stays_out_once_it_is_back_on_the_network`
   - `test_member_left_by_itself.py::test_a_soundbar_of_a_fixed_group_whose_tv_turns_off_stays_out_while_the_group_plays`
   - `test_member_left_by_itself.py::test_a_member_taken_out_of_a_fixed_group_stays_out_when_another_member_leads`

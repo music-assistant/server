@@ -124,7 +124,7 @@ class SyncGroupPlayer(PlayerProtocol):
         self._session_changes_hands = False
         # members that left the sync leader outside this group, judged once they stay out
         self._left_member_ids: set[str] = set()
-        # members a group with fixed members leaves out of its playback until it plays again
+        # members a group with fixed members leaves out of its playback until it forms again
         self._kept_out_member_ids: set[str] = set()
         self._update_attributes()
 
@@ -542,10 +542,6 @@ class SyncGroupPlayer(PlayerProtocol):
 
     async def play_media(self, media: PlayerMedia) -> None:
         """Handle PLAY MEDIA on given player."""
-        if self.playback_state not in (PlaybackState.PLAYING, PlaybackState.PAUSED):
-            # a play that starts the group takes back the members that left it by themselves
-            self._left_member_ids.clear()
-            self._kept_out_member_ids.clear()
         previous_media = self._attr_current_media
         new_content = previous_media is None or (
             previous_media.uri,
@@ -948,7 +944,7 @@ class SyncGroupPlayer(PlayerProtocol):
 
         A dynamic group loses the player of that leader, and takes the player that holds
         the session as a member when it was none yet. A group with fixed members keeps the
-        leader as a member, out of its playback until the group plays again, and only follows
+        leader as a member, out of its playback until the group forms again, and only follows
         one of its members.
 
         :param leader: The protocol that led the session.
@@ -1088,6 +1084,10 @@ class SyncGroupPlayer(PlayerProtocol):
                 leader.name,
             )
             leader_recorded = self.sync_leader is None
+            if leader_recorded:
+                # a new session takes back the members that left the last one by themselves
+                self._left_member_ids.clear()
+                self._kept_out_member_ids.clear()
             previous_members = list(self._attr_group_members)
             self.sync_leader = leader
 
@@ -1151,7 +1151,7 @@ class SyncGroupPlayer(PlayerProtocol):
             already_synced = set(leader.group_members) - handed_over
             # a member that plays an input of its own, such as a soundbar its TV, is left to
             # it: a dynamic group drops it as a member, a group with fixed members leaves it
-            # out until it plays again
+            # out until it forms again
             on_input = {
                 x
                 for x in self._attr_group_members
@@ -2486,7 +2486,7 @@ class SyncGroupPlayer(PlayerProtocol):
         ]
 
     def _left_by_itself(self, member_id: str, target: PlayerProtocol | None) -> bool:
-        """Return whether a member left the group by itself, to stay out until it plays again."""
+        """Return whether a member left the group by itself, to stay out until it forms again."""
         return (
             member_id in self._left_member_ids
             or member_id in self._kept_out_member_ids
