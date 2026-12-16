@@ -490,10 +490,12 @@ Two refill paths share the same "running low" trigger:
   best-effort spaced so adjacent tracks avoid sharing an artist (seam-aware against the current
   tail). A finite item added once offers its tracks heard within the song window after its fresh
   ones (never one played within the duplicate gap), so a small playlist keeps its share next to an
-  endless source. A finite item leaves the sources once all of its tracks are on the queue, or
-  once a loaded service the queue's user may play it from no longer finds it (or that user may
-  play it from none); when its fetch fails (its service throttled, unreachable or not loaded) it
-  stays and is fetched again on the next top-up. A used-up item stays listed in `sources`, behind
+  endless source. Once all of its tracks are on the queue, a finite item added once leaves the
+  sources, while one added more than once starts over, its songs returning after the duplicate
+  gap. A finite item also leaves the sources when it has no tracks (an emptied playlist), or once
+  a loaded service the queue's user may play it from no longer finds it (or that user may play it
+  from none); when its fetch fails (its service throttled, unreachable or not loaded) it stays and
+  is fetched again on the next top-up. A used-up item stays listed in `sources`, behind
   the others, while the current or an upcoming item comes from it; the queue persists these items
   (`retired_source_items`) and a snapshot or transfer takes them along with its sources.
 - **Autoplay** is the single "keep going" switch; what it appends is dispatched on the media type of
@@ -748,7 +750,8 @@ player_queues/
 ├── smart_shuffle.py # SmartShuffle: recency-aware, well-spaced ordering of the upcoming items
 ├── smart_fade_ordering.py # stored-analysis-only local transition ordering shared by queue modes
 ├── managed_pool.py # ManagedPool: bounded dynamic-source pool, topped up + recency-gated, with
-│                   #   finite sources materialized to play through once
+│                   #   finite sources materialized to play through once (or over again when
+│                   #   added more than once)
 ├── media_resolver.py # MediaResolver: resolves source media items (artist/album/genre/playlist/
 │                   #   audiobook/podcast/browse folder) into the concrete tracks to enqueue, chooses
 │                   #   the source of an album, plus the successor (next episode/book) of an item that

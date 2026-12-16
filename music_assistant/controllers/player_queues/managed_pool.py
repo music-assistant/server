@@ -7,13 +7,14 @@ that is topped up as it plays down. Each source has a *fill mode*:
 - ``DYNAMIC`` — a dynamic playlist's own self-managing batch (a radio playlist, a station): a fresh
   batch is pulled every refill, so it never runs dry;
 - ``TRACKS`` — a finite source (a playlist/album/artist mixed into the pool): its tracks are
-  materialized once into a per-source deque and dequeued progressively, so the source plays through
-  once and then drops out rather than recycling the same tracks as they age out of the recency
-  window. A recency-denied track rotates to the back of its deque (a fair second chance) instead of
-  being dropped, and the deque is bounded (paging in more as it drains) so a huge source can't
-  balloon internal state. A source added once offers its tracks heard within the song window after
-  its fresh ones (never one played within the duplicate gap), so a small playlist keeps its share
-  next to an endless source.
+  materialized into a per-source deque and dequeued progressively, so the source plays through
+  rather than recycling the same tracks as they age out of the recency window. Once played through,
+  a source added once drops out, while a source added more than once starts over (its songs return
+  after the duplicate gap). A recency-denied track rotates to the back of its deque (a fair second
+  chance) instead of being dropped, and the deque is bounded (paging in more as it drains) so a
+  huge source can't balloon internal state. A source added once offers its tracks heard within the
+  song window after its fresh ones (never one played within the duplicate gap), so a small playlist
+  keeps its share next to an endless source.
 
 Each top-up apportions slots across the sources by weight (per-base quota by default, so adding a
 source more than once weights it up) and gates every candidate against the shared ``RecencyEngine``
@@ -106,10 +107,10 @@ class DynamicSource:
 @dataclass(slots=True)
 class _MaterializedSource:
     """
-    A finite (TRACKS) source materialized once and dequeued progressively across refills.
+    A pass through a finite (TRACKS) source, materialized once and dequeued across refills.
 
     ``tracks`` holds the not-yet-dispatched tracks (bounded by ``MANAGED_POOL_SOURCE_CAP``);
-    ``dispatched`` records the item ids already handed to the queue so they are never re-offered and
+    ``dispatched`` records the item ids this pass handed to the queue so they are not re-offered and
     so a larger-than-cap source can page the rest in without repeats; ``fully_paged`` is True once
     the source has no further tracks to page in (it is exhausted when ``tracks`` is then empty).
     """
@@ -407,12 +408,13 @@ class ManagedPool:
         snapshot: RecencySnapshot,
         windows: RecencyWindows,
     ) -> None:
-        """Advance each finite source's deque for what this refill took, then page/retire it."""
+        """Advance each finite source's deque by what this refill took; page/restart/retire it."""
         materialized = self._materialized.get(queue_id)
         if not materialized:
             return
         chosen_ids = {resolved.item.item_id for resolved in chosen}
         exhausted: list[str] = []
+        restarted: list[str] = []
         for source in sources:
             if source.fill_mode != DynamicFillMode.TRACKS:
                 continue
@@ -432,11 +434,21 @@ class ManagedPool:
             if len(mat.tracks) < MANAGED_POOL_TARGET and not mat.fully_paged:
                 await self._page_in(mat)
             if not mat.tracks and mat.fully_paged:
-                exhausted.append(uri)
-        for uri in exhausted:
+                # played through: a source added more than once starts over (the next refill
+                # fetches it afresh) unless its fetch brought no tracks (emptied or gone); the
+                # others retire
+                if mat.multiplicity > 1 and mat.dispatched:
+                    restarted.append(uri)
+                else:
+                    exhausted.append(uri)
+        for uri in exhausted + restarted:
             materialized.pop(uri, None)
         if not materialized:
             self._materialized.pop(queue_id, None)
+        if restarted:
+            self.logger.debug(
+                "Finite source(s) start over on queue %s: %s", queue_id, ", ".join(restarted)
+            )
         if exhausted:
             self._retire_sources(queue_id, exhausted)
             # a batch is published by its load, once its songs are on the queue: an update before
