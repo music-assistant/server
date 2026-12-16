@@ -855,7 +855,7 @@ async def test_get_multi_file_stream_starts_in_the_part_that_holds_the_position(
 
     # 2000 s into a book of two parts of 1800 s is 200 s into the second part
     [(parts, input_args)] = concat_inputs
-    assert parts == "file 'http://test.invalid/part-2.mp3'\n"
+    assert parts == "file 'http://test.invalid/part-2.mp3'\noption ignore_chapters 1\n"
     assert input_args[-2:] == ["-ss", "200"]
 
 
