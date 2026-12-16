@@ -139,16 +139,24 @@ class TonieCloud:
     async def get_creative_tonies(self) -> list[CreativeTonie]:
         """Return the Creative Tonies of all households of the account."""
         tonies: list[CreativeTonie] = []
-        for household in await self._request("GET", "households"):
-            raw = await self._request("GET", f"households/{household['id']}/creativetonies")
-            tonies.extend(CreativeTonie.from_dict(x) for x in raw)
+        try:
+            for household in await self._request("GET", "households"):
+                raw = await self._request("GET", f"households/{household['id']}/creativetonies")
+                tonies.extend(CreativeTonie.from_dict(x) for x in raw)
+        except (KeyError, TypeError, ValueError) as err:
+            msg = f"Unexpected answer of the Tonie Cloud: {err!r}"
+            raise TonieCloudError(msg) from err
         return tonies
 
     async def get_creative_tonie(self, key: str) -> CreativeTonie:
         """Return a single Creative Tonie by its key (household_id/tonie_id)."""
         household_id, tonie_id = key.split("/", 1)
         raw = await self._request("GET", f"households/{household_id}/creativetonies/{tonie_id}")
-        return CreativeTonie.from_dict(raw)
+        try:
+            return CreativeTonie.from_dict(raw)
+        except (KeyError, TypeError, ValueError) as err:
+            msg = f"Unexpected answer of the Tonie Cloud: {err!r}"
+            raise TonieCloudError(msg) from err
 
     async def upload_file(self, path: Path, content_type: str) -> str:
         """Upload an audio file to the Tonie Cloud storage and return its file id."""
@@ -207,15 +215,23 @@ class TonieCloud:
             async with self._http.request(
                 method, f"{API_URL}/{path}", json=json, headers=headers, timeout=_TIMEOUT
             ) as resp:
-                if resp.status == 401 and attempt == 0:
-                    self._token = None
-                    continue
+                if resp.status == 401:
+                    if attempt == 0:
+                        self._token = None
+                        continue
+                    msg = f"{method} {path}: not authorized"
+                    raise TonieAuthError(msg)
                 if resp.status >= 400:
                     text = await resp.text()
                     msg = f"{method} {path} answered with HTTP {resp.status}: {text[:300]}"
                     raise TonieCloudError(msg)
                 if resp.status == 204:
                     return None
-                return await resp.json(content_type=None)
+                try:
+                    return await resp.json(content_type=None)
+                except ValueError as err:
+                    # a maintenance page instead of the API, for example
+                    msg = f"{method} {path} answered no JSON"
+                    raise TonieCloudError(msg) from err
         msg = f"{method} {path}: not authorized"
         raise TonieAuthError(msg)

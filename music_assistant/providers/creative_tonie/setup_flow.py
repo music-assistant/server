@@ -23,10 +23,6 @@ if TYPE_CHECKING:
     from music_assistant.models.setup_flow import SetupSession
 
 
-def _error(key: str, message: str) -> dict[str, str | SetupFlowError]:
-    return {"base": SetupFlowError(message, translation_key=key, translation_owner=OWNER)}
-
-
 async def run_setup(session: SetupSession) -> None:
     """Run the setup flow: log in, check the account, save."""
     setup_data = dict(session.context.setup_data)
@@ -69,3 +65,7 @@ async def run_setup(session: SetupSession) -> None:
 
     # the Creative Tonies are chosen in the view of the app
     await session.finish(setup_data)
+
+
+def _error(key: str, message: str) -> dict[str, str | SetupFlowError]:
+    return {"base": SetupFlowError(message, translation_key=key, translation_owner=OWNER)}

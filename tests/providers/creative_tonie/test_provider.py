@@ -695,6 +695,132 @@ async def test_an_append_whose_reload_failed_is_found_by_its_file(tmp_path: Path
     assert [c["title"] for c in cloud.raw["chapters"]] == ["Lullaby", "one", "two"]
 
 
+async def test_an_entry_sent_twice_is_taken_once() -> None:
+    """A key twice in an edit of the app does not put the track twice in the draft."""
+    cloud = FakeCloud([_chapter("c1", "Lullaby", 100)])
+    prov = await _provider(cloud, [_track("own", 180, "filesystem_local")])
+    draft = await prov.add_to_draft(["library://track/own"], KEY)
+    new = draft["entries"][1]["key"]
+
+    draft = await prov.update_draft(
+        KEY, draft["version"], [{"key": new}, {"key": "cc1"}, {"key": new}]
+    )
+
+    assert [e["key"] for e in draft["entries"]] == [new, "cc1"]
+
+
+async def test_the_conversion_of_a_chapter_refuses_no_edit() -> None:
+    """Only a change of the chapters themselves changes the version, not their facts."""
+    cloud = FakeCloud([_chapter("c1", "Lullaby", 0, True), _chapter("c2", "Story", 200)])
+    prov = await _provider(cloud)
+    draft = await prov.get_draft(KEY)
+
+    cloud.raw["chapters"][0].update(seconds=100, transcoding=False)
+    await prov._refresh_tonies()
+    draft = await prov.update_draft(KEY, draft["version"], draft["entries"][::-1])
+
+    assert [e["key"] for e in draft["entries"]] == ["cc2", "cc1"]
+    # and in a changed draft
+    cloud.raw["chapters"][1].update(seconds=210)
+    await prov._refresh_tonies()
+    draft = await prov.update_draft(KEY, draft["version"], draft["entries"][::-1])
+    assert [e["key"] for e in draft["entries"]] == ["cc1", "cc2"]
+    assert draft["entries"][1]["seconds"] == 210
+
+
+async def test_a_reload_that_overlaps_a_save_is_not_taken_in() -> None:
+    """An answer of the cloud from before a change of a save does not undo it."""
+    cloud = FakeCloud([_chapter("c1", "Lullaby", 100)])
+    prov = await _provider(cloud)
+    stale = cloud.tonie()
+    load = cloud.get_creative_tonies
+
+    async def load_while_saving() -> list[CreativeTonie]:
+        await prov._write(cloud.add_chapter(stale, "file-n", "New"))
+        return [stale]
+
+    cloud.get_creative_tonies = load_while_saving  # type: ignore[method-assign]
+    await prov._refresh_tonies()
+    cloud.get_creative_tonies = load  # type: ignore[method-assign]
+
+    assert prov._tonies[KEY].chapters == stale.chapters  # unchanged from before
+    await prov._refresh_tonies()
+    assert [c.title for c in prov._tonies[KEY].chapters] == ["Lullaby", "New"]
+
+
+async def test_tracks_added_while_the_draft_is_discarded_are_kept(tmp_path: Path) -> None:
+    """Tracks looked up while the draft is discarded land in the new draft."""
+    cloud = FakeCloud([_chapter("c1", "Lullaby", 100)])
+    prov = await _provider(cloud, [_track("own", 180, "filesystem_local")], tmp_path)
+    lookup = prov.mass.player_queues.get_tracks_for_playback
+
+    async def discard_meanwhile(*args: Any, **kwargs: Any) -> Any:
+        await prov.discard_draft(KEY)
+        return await lookup(*args, **kwargs)
+
+    prov.mass.player_queues.get_tracks_for_playback = discard_meanwhile
+    draft = await prov.add_to_draft(["library://album/own"], KEY)
+
+    assert draft["added"] == 1
+    assert [e["type"] for e in (await prov.get_draft(KEY))["entries"]] == ["chapter", "new"]
+
+
+async def test_the_saved_chapters_are_the_ones_of_the_last_reload(tmp_path: Path) -> None:
+    """The order is set with each chapter as the cloud has it last, not right after its append."""
+    cloud = FakeCloud([_chapter("c1", "Lullaby", 100)])
+    tracks = [_track("one", 180, "filesystem_local"), _track("two", 180, "filesystem_local")]
+    prov = await _provider(cloud, tracks, tmp_path)
+    draft = await prov.add_to_draft(["library://album/both"], KEY)
+    # the new tracks before the chapter: the order is set after the appends
+    await prov.update_draft(KEY, draft["version"], [*draft["entries"][1:], draft["entries"][0]])
+    await prov.save_draft(KEY)
+
+    async def converted(_count: int) -> None:
+        # the cloud converts each appended chapter by the next reload
+        for chapter in cloud.raw["chapters"][:-1]:
+            chapter["transcoding"] = False
+
+    _append_hook(cloud, converted)
+    with patch.object(prov, "_export_track", _fake_export()):
+        job = await _work(prov)
+
+    assert job.state == "done"
+    assert [c["title"] for c in cloud.raw["chapters"]] == ["one", "two", "Lullaby"]
+    assert cloud.raw["chapters"][0]["transcoding"] is False
+
+
+async def test_the_worker_keeps_running_after_an_unexpected_reload_error(tmp_path: Path) -> None:
+    """Whatever the reload after a save runs into, the next save still runs."""
+    cloud = FakeCloud([_chapter("c1", "Lullaby", 100)])
+    prov = await _provider(cloud, [_track("own", 180, "filesystem_local")], tmp_path)
+    await prov.add_to_draft(["library://track/own"], KEY)
+    await prov.save_draft(KEY)
+    cloud.get_creative_tonies = AsyncMock(  # type: ignore[method-assign]
+        side_effect=RuntimeError("odd answer")
+    )
+    done = [asyncio.Event(), asyncio.Event()]
+
+    def watched() -> None:
+        # the worker starts the conversion watch as the last step of each save
+        next(event for event in done if not event.is_set()).set()
+
+    with (
+        patch.object(prov, "_export_track", _fake_export()),
+        patch.object(prov, "_watch_converting", side_effect=watched),
+    ):
+        worker = asyncio.create_task(prov._run_jobs())
+        try:
+            await asyncio.wait_for(done[0].wait(), 10)
+            await prov.add_to_draft(["library://track/own"], KEY)
+            await prov.save_draft(KEY)
+            await asyncio.wait_for(done[1].wait(), 10)
+        finally:
+            worker.cancel()
+
+    assert prov._jobs[KEY].state == "done"
+    prov.logger.exception.assert_called()
+
+
 async def test_chapters_reloaded_while_appending_are_not_doubled(tmp_path: Path) -> None:
     """A reload during the appends (the conversion watch) leaves no chapter twice."""
     cloud = FakeCloud([_chapter("c1", "Lullaby", 100)])

@@ -13,7 +13,8 @@ rule audio analysis follows. Audio of a streaming service is never written to di
 an item without any own-file track is refused with `no_own_files`. Of those, it only takes
 mappings on the music sources the calling user may use (`playback_sources_for`), so nobody puts a
 track of another user's private source on a tonie. The draft remembers who added each new track,
-and the save exports it from that user's sources.
+and the save exports it from that user's sources. `creative_tonie/tonies` also returns these
+sources (`sources`), so the library of the view lists only what can be added.
 
 ## Drafts
 
@@ -22,8 +23,10 @@ reordering only change the draft. An entry is either a chapter already on the to
 chapter id) or a track to upload (`"n"` + random hex, with its uri). A clean draft follows the
 cloud; a changed (dirty) one keeps its order and only takes the duration and transcoding state
 of its chapters, drops chapters deleted elsewhere and appends chapters added elsewhere (the
-mytonies app). Every change raises its version; an
-update based on an older version is refused, so two open views can not overwrite each other.
+mytonies app). Every change of its entries (order, titles, chapters added or deleted) raises
+its version; an update based on an older version is refused, so two open views can not
+overwrite each other. The duration and transcoding state of a chapter do not change the
+version, so a chapter the cloud finishes converting refuses no edit.
 
 Drafts are not stored: a restart discards unsaved changes.
 
@@ -56,7 +59,8 @@ after it.
 After a save the cloud converts the new chapters for a while and reports them, and the tonie,
 as empty. Until it knows their length, the plugin counts them with the length they were
 uploaded with, keeps the largest capacity it has seen, and reloads the tonies every 15 seconds
-until nothing is converting any more.
+until nothing is converting any more. A reload that overlaps a change of a save is not taken
+in, so it can not bring back the tonie as it was before.
 
 ## Tempo
 

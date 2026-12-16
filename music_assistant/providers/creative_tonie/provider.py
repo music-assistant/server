@@ -16,7 +16,7 @@ import secrets
 import shutil
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -52,6 +52,8 @@ THUMB_SIZE = 160
 CONVERTING_CHECK_INTERVAL = 15
 CONVERTING_CHECKS = 120
 TONIE_IMAGE_SIZE = 256
+# the exported MP3 is written in blocks of this size, not chunk by chunk
+WRITE_BLOCK_SIZE = 1024 * 1024
 
 
 @dataclass
@@ -130,6 +132,8 @@ class CreativeTonieProvider(PluginProvider):
         # while the cloud converts a new chapter it reports it (and the tonie) as empty: the
         # length it will have, by chapter id, until the cloud knows it
         self._expected_seconds: dict[str, float] = {}
+        # counts the changes of a save to the cloud, so a reload from before is not taken
+        self._cloud_writes = 0
         # the largest capacity seen per tonie, as present + remaining dips while converting
         self._capacity: dict[str, float] = {}
         self._unregister: list[Callable[[], None]] = []
@@ -221,13 +225,10 @@ class CreativeTonieProvider(PluginProvider):
         if version != draft.version:
             raise DraftConflictError("The draft changed in the meantime")
         current = {e["key"]: e for e in draft.entries}
-        chapters = {c.id for c in tonie.chapters}
         result = []
         for raw in entries:
-            # only known entries are taken; of those only the title can be changed here
-            if not isinstance(raw, dict) or (entry := current.get(raw.get("key"))) is None:
-                continue
-            if entry["type"] == "chapter" and entry["id"] not in chapters:
+            # only known entries are taken, each once; of those only the title can be changed
+            if not isinstance(raw, dict) or (entry := current.pop(raw.get("key"), None)) is None:
                 continue
             title = str(raw.get("title") or entry["title"]).strip()[:MAX_TITLE_LENGTH]
             result.append({**entry, "title": title or entry["title"]})
@@ -292,6 +293,8 @@ class CreativeTonieProvider(PluginProvider):
                     translation_owner=OWNER,
                 )
             new_entries += own
+        # the draft may have been discarded (a new one made) while the tracks were looked up
+        draft = self._sync_draft(self._tonie(tonie_key))
         draft.entries += new_entries
         draft.added_by.update({e["key"]: user.user_id if user else None for e in new_entries})
         draft.dirty = True
@@ -356,6 +359,7 @@ class CreativeTonieProvider(PluginProvider):
 
     async def _refresh_tonies(self) -> list[CreativeTonie]:
         """Load the Creative Tonies from the cloud and bring clean drafts up to date."""
+        writes = self._cloud_writes
         try:
             tonies = await self.cloud.get_creative_tonies()
         except TonieAuthError as err:
@@ -364,6 +368,10 @@ class CreativeTonieProvider(PluginProvider):
             raise ProviderUnavailableError(
                 str(err), translation_key="cloud_unreachable", translation_owner=OWNER
             ) from err
+        if writes != self._cloud_writes:
+            # a save changed a tonie while loading: the answer may be from before; the
+            # save reloads afterwards
+            return list(self._tonies.values())
         self._tonies = {t.key: t for t in tonies}
         for tonie in tonies:
             self._sync_draft(tonie)
@@ -378,12 +386,13 @@ class CreativeTonieProvider(PluginProvider):
         if not draft.dirty:
             new_entries = [self._chapter_entry(c) for c in tonie.chapters]
             draft.known_ids = set(chapters)
-            if new_entries != draft.entries:
-                draft.entries = new_entries
+            if _layout(new_entries) != _layout(draft.entries):
                 draft.version += 1
+            draft.entries = new_entries
             return draft
         # a changed draft keeps its order; only the facts of the cloud are updated, and
-        # chapters added elsewhere (mytonies app) come at the end
+        # chapters added elsewhere (mytonies app) come at the end. Only that changes the
+        # version: the length or conversion of a chapter does not refuse an edit of the app.
         changed = False
         kept = []
         for entry in draft.entries:
@@ -399,7 +408,6 @@ class CreativeTonieProvider(PluginProvider):
                 }
                 if (entry["seconds"], entry["transcoding"]) != tuple(facts.values()):
                     kept.append({**entry, **facts})
-                    changed = True
                     continue
             kept.append(entry)
         for chapter in tonie.chapters:
@@ -408,8 +416,8 @@ class CreativeTonieProvider(PluginProvider):
                 draft.known_ids.add(chapter.id)
                 changed = True
         if changed:
-            draft.entries = kept
             draft.version += 1
+        draft.entries = kept
         return draft
 
     def _tonie(self, key: str) -> CreativeTonie:
@@ -607,6 +615,9 @@ class CreativeTonieProvider(PluginProvider):
                 await self._refresh_tonies()
             except MusicAssistantError as err:
                 self.logger.warning("Could not reload the tonies: %s", err)
+            except Exception:
+                # the worker keeps running whatever the reload ran into
+                self.logger.exception("Could not reload the tonies")
             if job.state == "failed":
                 self._take_in_appended(job)
             if later and (draft := self._drafts.get(job.tonie_key)) is not None:
@@ -668,6 +679,9 @@ class CreativeTonieProvider(PluginProvider):
             except MusicAssistantError as err:
                 self.logger.debug("Could not reload the tonies: %s", err)
                 continue
+            except Exception:
+                self.logger.exception("Could not reload the tonies")
+                continue
             for key in self._tonies:
                 self._signal(key)
 
@@ -711,21 +725,24 @@ class CreativeTonieProvider(PluginProvider):
             if e["type"] == "chapter"
         ]
         if kept != [c.raw for c in tonie.chapters]:
-            await self.cloud.set_chapters(tonie, kept)
+            await self._write(self.cloud.set_chapters(tonie, kept))
         if not new_entries:
             return replace(tonie, chapters=[Chapter.from_dict(c) for c in kept])
         present = {c["id"] for c in kept}
         for entry in new_entries:
-            await self.cloud.add_chapter(tonie, job.files[entry["key"]], entry["title"])
+            await self._write(
+                self.cloud.add_chapter(tonie, job.files[entry["key"]], entry["title"])
+            )
             tonie = await self.cloud.get_creative_tonie(job.tonie_key)
             self._record_appended(job, entry, tonie, present)
         # the new chapters were appended: put them where the draft has them
+        # each chapter as the last reload has it, not as it was right after its append
         by_id = {c.id: c for c in tonie.chapters}
         wanted = [
-            by_id[e["id"]] if e["type"] == "chapter" else job.appended[e["key"]] for e in entries
+            by_id[e["id"] if e["type"] == "chapter" else job.appended[e["key"]].id] for e in entries
         ]
         if [c.id for c in wanted] != [c.id for c in tonie.chapters]:
-            await self.cloud.set_chapters(tonie, [c.raw for c in wanted])
+            await self._write(self.cloud.set_chapters(tonie, [c.raw for c in wanted]))
         return replace(tonie, chapters=wanted)
 
     def _record_appended(
@@ -754,6 +771,14 @@ class CreativeTonieProvider(PluginProvider):
         if len(added) != 1:
             msg = f"Changed elsewhere in the meantime (while adding {entry['title']}), save again"
             raise MusicAssistantError(msg)
+
+    async def _write(self, change: Awaitable[None]) -> None:
+        """Change a tonie in the cloud; a reload that overlaps it is not taken in."""
+        self._cloud_writes += 1
+        try:
+            await change
+        finally:
+            self._cloud_writes += 1
 
     async def _current_tonie(self, job: SaveJob) -> CreativeTonie:
         """
@@ -810,6 +835,7 @@ class CreativeTonieProvider(PluginProvider):
                 channels=src.channels,
             )
             file = await asyncio.to_thread(target.open, "wb")
+            buffer = bytearray()
             try:
                 async for chunk in get_ffmpeg_stream(
                     audio_input=self.mass.streams.audio.get_media_stream(
@@ -820,7 +846,12 @@ class CreativeTonieProvider(PluginProvider):
                     filter_params=[f"atempo={tempo}"] if tempo != 1.0 else None,
                     extra_output_args=["-b:a", UPLOAD_BIT_RATE, "-ar", "44100"],
                 ):
-                    await asyncio.to_thread(file.write, chunk)
+                    buffer += chunk
+                    if len(buffer) >= WRITE_BLOCK_SIZE:
+                        await asyncio.to_thread(file.write, bytes(buffer))
+                        buffer.clear()
+                if buffer:
+                    await asyncio.to_thread(file.write, bytes(buffer))
             finally:
                 await asyncio.to_thread(file.close)
             if (await asyncio.to_thread(target.stat)).st_size == 0:
@@ -829,3 +860,8 @@ class CreativeTonieProvider(PluginProvider):
             return
         msg = f"Could not read {track.name}: {last_error}"
         raise MusicAssistantError(msg)
+
+
+def _layout(entries: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    """Return what the user edits of the entries of a draft: their order and titles."""
+    return [(e["key"], e["title"]) for e in entries]

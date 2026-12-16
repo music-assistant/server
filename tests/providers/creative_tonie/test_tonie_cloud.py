@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from aiohttp import BodyPartReader, ClientSession, web
@@ -48,6 +49,10 @@ class FakeCloud:
     requests: list[tuple[str, str, Any]] = field(default_factory=list)
     upload_fields: list[str] = field(default_factory=list)
     uploaded: bytes = b""
+    # every token is refused, as for a locked account
+    refuse_all: bool = False
+    # a page instead of the API, as during maintenance
+    maintenance: bool = False
 
 
 def _app(cloud: FakeCloud) -> web.Application:
@@ -61,8 +66,11 @@ def _app(cloud: FakeCloud) -> web.Application:
 
     async def api(request: web.Request) -> web.Response:
         auth = request.headers.get("Authorization", "")
-        if not auth.startswith("Bearer ") or auth.removeprefix("Bearer ") in cloud.revoked:
+        token = auth.removeprefix("Bearer ")
+        if not auth.startswith("Bearer ") or token in cloud.revoked or cloud.refuse_all:
             return web.json_response({"error": "unauthorized"}, status=401)
+        if cloud.maintenance:
+            return web.Response(text="<html>Maintenance</html>", content_type="text/html")
         body = await request.json() if request.can_read_body else None
         path = request.match_info["path"]
         cloud.requests.append((request.method, path, body))
@@ -171,6 +179,35 @@ async def test_error_of_the_api_raises_cloud_error(http: ClientSession) -> None:
     cloud = TonieCloud(http, USERNAME, PASSWORD)
     with pytest.raises(TonieCloudError, match="404"):
         await cloud.get_creative_tonie("h1/unknown")
+
+
+async def test_a_token_refused_again_raises_auth_error(
+    http: ClientSession, fake_cloud: FakeCloud
+) -> None:
+    """When the new token is refused as well, the login is the problem, not the cloud."""
+    fake_cloud.refuse_all = True
+    with pytest.raises(TonieAuthError):
+        await TonieCloud(http, USERNAME, PASSWORD).get_creative_tonies()
+    assert fake_cloud.tokens_issued == 2
+
+
+async def test_a_page_instead_of_the_api_raises_cloud_error(
+    http: ClientSession, fake_cloud: FakeCloud
+) -> None:
+    """An answer that is no JSON is an error of the cloud, which the plugin handles."""
+    fake_cloud.maintenance = True
+    with pytest.raises(TonieCloudError, match="no JSON"):
+        await TonieCloud(http, USERNAME, PASSWORD).get_creative_tonies()
+
+
+async def test_an_unexpected_answer_raises_cloud_error(http: ClientSession) -> None:
+    """A tonie without the fields the plugin needs is an error of the cloud."""
+    cloud = TonieCloud(http, USERNAME, PASSWORD)
+    with (
+        patch.object(cloud, "_request", return_value={"name": "no id"}),
+        pytest.raises(TonieCloudError, match="Unexpected answer"),
+    ):
+        await cloud.get_creative_tonie("h1/t1")
 
 
 async def test_upload_sends_the_form_fields_and_the_file_last(
