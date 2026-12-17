@@ -65,6 +65,7 @@ from .constants import (
     AIRPLAY_HIRES_FORMATS,
     AIRPLAY_HIRES_SAMPLE_RATES,
     AIRPLAY_NATIVE_START_VOLUME_PROVIDERS,
+    AIRPLAY_NATIVE_VOLUME_REFRESH_TIMEOUT_S,
     AIRPLAY_PCM_FORMAT,
     AIRPLAY_REJOIN_ATTEMPT_DELAYS,
     AIRPLAY_VOLUME_DB_PER_POINT,
@@ -132,6 +133,20 @@ if TYPE_CHECKING:
 
 # Docker bridge subnet, sometimes wrongly advertised via mDNS by containerized devices.
 _DOCKER_SUBNET = ipaddress.ip_network("172.17.0.0/16")
+
+
+def _native_start_volume_db(domain: str, level: int) -> float:
+    """
+    Return the AirPlay volume (dB) a session starts at for a native level.
+
+    :param domain: Domain of the provider of the native start protocol, a key of
+        AIRPLAY_NATIVE_START_VOLUME_PROVIDERS.
+    :param level: The native level, 0 to 100.
+    """
+    if level <= 0:
+        return AIRPLAY_VOLUME_MUTE
+    points_below = AIRPLAY_NATIVE_START_VOLUME_PROVIDERS[domain]
+    return (level - points_below - 100) * AIRPLAY_VOLUME_DB_PER_POINT
 
 
 class AirPlayPlayer(PlayerProtocol):
@@ -1337,26 +1352,80 @@ class AirPlayPlayer(PlayerProtocol):
         return player.output_owns_volume(self.protocol_id)
 
     @property
-    def native_start_volume(self) -> float | None:
+    def native_start_protocol(self) -> PlayerProtocol | None:
         """
-        Return the AirPlay volume (dB) of the native level a session starts at.
+        Return the protocol whose level a session to this device starts at.
 
-        None when the native protocol does not own the volume of this output, the player
-        is muted, or its device keeps its own level when a session starts without one.
+        That is the device's own protocol, whether it is native or only controls the device
+        (a generic LinkPlay speaker). None when that protocol does not own the volume of this
+        output, or its device keeps its own level when a session starts without one.
         """
-        if (player := self.player) is None or player.volume_muted:
+        if (player := self.player) is None:
             return None
         if player.volume_control_for_output(self.protocol_id) != PLAYER_CONTROL_NATIVE:
             return None
         native = player.get_control_protocol(PLAYER_CONTROL_NATIVE)
-        if native is None or native.role != ProtocolRole.NATIVE:
+        if native is None or native.provider.domain not in AIRPLAY_NATIVE_START_VOLUME_PROVIDERS:
             return None
-        points_below = AIRPLAY_NATIVE_START_VOLUME_PROVIDERS.get(native.provider.domain)
-        if points_below is None or (level := native.volume_level) is None:
+        return native
+
+    @property
+    def native_start_volume(self) -> float | None:
+        """
+        Return the AirPlay volume (dB) of the native level a session starts at.
+
+        The native level is the one of the native start protocol (see native_start_protocol).
+        None when there is none, or the player is muted.
+        """
+        if (player := self.player) is None or player.volume_muted:
             return None
-        if level <= 0:
-            return AIRPLAY_VOLUME_MUTE
-        return (level - points_below - 100) * AIRPLAY_VOLUME_DB_PER_POINT
+        if (native := self.native_start_protocol) is None:
+            return None
+        if (level := native.volume_level) is None:
+            return None
+        return _native_start_volume_db(native.provider.domain, level)
+
+    def commanded_start_volume(self, since: float) -> tuple[float, float] | None:
+        """
+        Return the AirPlay volume (dB) of a level commanded since then, and when it was.
+
+        A volume command given through Music Assistant after a session read its native start
+        level wins over that level, which the native protocol may not report yet. None when
+        no volume command went to the player since, or the session has no native start level.
+        The command holds the logical level, which the device plays within the volume limits
+        of the player.
+
+        :param since: A time.monotonic() timestamp.
+        """
+        if (player := self.player) is None or (native := self.native_start_protocol) is None:
+            return None
+        target = player.extra_data.get(ATTR_VOLUME_TARGET)
+        if target is None or target[1] <= since:
+            return None
+        level, commanded_at = target
+        if level > 0:
+            level = self.mass.players.scale_volume_to_device(player.player_id, level)
+        return _native_start_volume_db(native.provider.domain, level), commanded_at
+
+    async def refresh_native_start_volume(self) -> None:
+        """
+        Read the level a session would start at afresh, from the native start protocol.
+
+        A protocol that only polls its device (a generic LinkPlay speaker, every 30 seconds)
+        can still hold a level from before a change made on the device itself, with its remote
+        or its app, and a session must not start louder than the device was turned down to.
+        A device that does not answer in time starts at the level already known.
+        """
+        if (native := self.native_start_protocol) is None:
+            return
+        try:
+            async with asyncio.timeout(AIRPLAY_NATIVE_VOLUME_REFRESH_TIMEOUT_S):
+                await native.refresh_volume()
+        except TimeoutError:
+            self.logger.debug(
+                "%s did not report its level in time, its session starts at the known level",
+                self.display_name,
+            )
 
     def volume_commanded_since(self, since: float) -> bool:
         """

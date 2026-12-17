@@ -29,6 +29,7 @@ from music_assistant.helpers.timeline_clock import TimelineClock
 from music_assistant.providers.airplay.constants import (
     AIRPLAY_ARTWORK_SIZE,
     AIRPLAY_JOIN_START_ACK_TIMEOUT_MS,
+    AIRPLAY_QUEUED_VOLUME_COMMAND_S,
     AIRPLAY_START_ACK_TIMEOUT_MS,
     CONF_AIRPLAY_CREDENTIALS,
     CONF_BUFFER_DEPTH,
@@ -77,6 +78,8 @@ def _make_player() -> MagicMock:
     player.protocol_override = None
     player.volume_level = 40
     player.native_start_volume = None
+    player.refresh_native_start_volume = AsyncMock()
+    player.commanded_start_volume = MagicMock(return_value=None)
     player.device_info.mac_address = "AA:BB:CC:DD:EE:FF"
     player.device_info.ip_address = "192.168.1.50"
     player.device_info.manufacturer = "Acme, Inc."
@@ -3990,13 +3993,21 @@ async def test_wait_for_connection_sends_the_native_level_read_before_connecting
     """
     A device that sets a level of its own when a session starts gets its native level.
 
-    The level is the one read before the device was reached, not the one it jumped to while
-    the session was set up, and it goes out again 2 seconds later.
+    The level is the one read afresh before the device was reached, not an older one the
+    native protocol held nor the one the device jumped to while the session was set up, and
+    it goes out again 2 seconds later.
     """
     player = _make_player()
     player.owns_volume = False
     player.volume_muted = False
-    player.native_start_volume = -27.975
+    # a level from before the device was turned down on the device itself
+    player.native_start_volume = -15.0
+
+    async def refresh_native_start_volume() -> None:
+        # the native protocol reads the level of the device afresh before the session starts
+        player.native_start_volume = -27.975
+
+    player.refresh_native_start_volume = AsyncMock(side_effect=refresh_native_start_volume)
     stream = AirPlayStream(player)
     process = MagicMock(closed=False)
 
@@ -4027,6 +4038,94 @@ async def test_wait_for_connection_sends_the_native_level_read_before_connecting
     send_command.assert_awaited_once_with("VOLUME_DB=-27.975000")
     player.provider.mass.call_later.assert_called_once_with(
         2, stream._resend_native_start_volume, -27.975, ANY
+    )
+
+
+@pytest.mark.asyncio
+async def test_wait_for_connection_sends_no_native_level_once_the_player_was_muted() -> None:
+    """A mute given through the native control while the session connects holds the level back."""
+    player = _make_player()
+    player.owns_volume = False
+    player.volume_muted = False
+    player.native_start_volume = -27.975
+    stream = AirPlayStream(player)
+    process = MagicMock(closed=False)
+
+    async def start_process() -> None:
+        # the player is muted through its native control as the session is set up
+        player.native_start_volume = None
+
+    def consume_task(awaitable: Any) -> MagicMock:
+        awaitable.close()
+        return MagicMock()
+
+    process.start = AsyncMock(side_effect=start_process)
+    player.provider.mass.create_task.side_effect = consume_task
+    player.provider.mass.call_later = MagicMock()
+    with (
+        patch.object(stream, "_build_cli_args", new_callable=AsyncMock, return_value=["binary"]),
+        patch("music_assistant.providers.airplay.stream.AsyncProcess", return_value=process),
+        patch.object(stream.commands_pipe, "create", new_callable=AsyncMock),
+        patch.object(stream.commands_pipe, "wait_for_reader", new=AsyncMock(return_value=True)),
+        patch.object(stream, "_send_current_metadata", new_callable=AsyncMock),
+        patch.object(stream, "send_remote_controls", new_callable=AsyncMock),
+        patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send_command,
+    ):
+        await stream.connect()
+        stream._connected.set()
+        await stream.wait_for_connection()
+
+    send_command.assert_not_awaited()
+    player.provider.mass.call_later.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_connection_sends_a_level_commanded_since_the_native_level_was_read() -> (
+    None
+):
+    """
+    A volume command given through Music Assistant while the session connects wins.
+
+    The native level read before connecting is older than the command, which the native
+    protocol may not report yet, so the commanded level goes out, and its repeat is only
+    overruled by a command given after it.
+    """
+    player = _make_player()
+    player.owns_volume = False
+    player.volume_muted = False
+    # level 75, read before connecting
+    player.native_start_volume = -7.575
+    stream = AirPlayStream(player)
+    process = MagicMock(closed=False)
+    process.start = AsyncMock()
+
+    def consume_task(awaitable: Any) -> MagicMock:
+        awaitable.close()
+        return MagicMock()
+
+    player.provider.mass.create_task.side_effect = consume_task
+    player.provider.mass.call_later = MagicMock()
+    with (
+        patch.object(stream, "_build_cli_args", new_callable=AsyncMock, return_value=["binary"]),
+        patch("music_assistant.providers.airplay.stream.AsyncProcess", return_value=process),
+        patch.object(stream.commands_pipe, "create", new_callable=AsyncMock),
+        patch.object(stream.commands_pipe, "wait_for_reader", new=AsyncMock(return_value=True)),
+        patch.object(stream, "_send_current_metadata", new_callable=AsyncMock),
+        patch.object(stream, "send_remote_controls", new_callable=AsyncMock),
+        patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send_command,
+    ):
+        await stream.connect()
+        read_at = stream._native_start_volume_read_at
+        # level 1, commanded while the session connected
+        player.commanded_start_volume.return_value = (-29.775, read_at + 1.0)
+        stream._connected.set()
+        await stream.wait_for_connection()
+
+    # a command given shortly before the read may still have been queued behind another
+    player.commanded_start_volume.assert_called_once_with(read_at - AIRPLAY_QUEUED_VOLUME_COMMAND_S)
+    send_command.assert_awaited_once_with("VOLUME_DB=-29.775000")
+    player.provider.mass.call_later.assert_called_once_with(
+        2, stream._resend_native_start_volume, -29.775, read_at + 1.0
     )
 
 
