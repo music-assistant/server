@@ -86,7 +86,7 @@ from .constants import (
     api_error,
 )
 from .models import StoredCalibration, StoredRoom
-from .profiles import ProfileStore, equalizer_apo, write_json
+from .profiles import PROFILE_ID_RE, ProfileStore, equalizer_apo, write_json
 
 if TYPE_CHECKING:
     from collections.abc import Buffer, Callable, Collection, Coroutine
@@ -158,15 +158,18 @@ class RoomCorrectionController(CoreController):
 
     async def setup(self, config: CoreConfig) -> None:
         """Load the stored profiles and register the capture, download and test signal routes."""
-        for entry, reason in (await self.profiles.load()).items():
+        skipped = await self.profiles.load()
+        for entry, reason in skipped.items():
             self.logger.warning("Skipping %s in the room correction profiles: %s", entry, reason)
         await asyncio.to_thread(shutil.rmtree, self._edits_dir(), ignore_errors=True)
         await asyncio.to_thread(shutil.rmtree, self._sessions_dir(kept=False), ignore_errors=True)
-        await asyncio.to_thread(
-            _delete_folders_without_profile,
-            self._sessions_dir(kept=True),
-            self.profiles.session_ids(),
-        )
+        # a profile this server cannot read, such as one a newer version wrote, may own a folder
+        if not any(PROFILE_ID_RE.fullmatch(entry) for entry in skipped):
+            await asyncio.to_thread(
+                _delete_folders_without_profile,
+                self._sessions_dir(kept=True),
+                self.profiles.session_ids(),
+            )
         self._kept_sessions = await asyncio.to_thread(_folder_names, self._sessions_dir(kept=True))
         self._unregister = [
             self.mass.webserver.register_dynamic_route(CAPTURE_ROUTE, self._handle_capture, "GET"),
