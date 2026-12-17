@@ -5,21 +5,30 @@ from __future__ import annotations
 import inspect
 import sys
 from types import ModuleType
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
 from music_assistant_models.enums import MediaType, StreamType
 from music_assistant_models.errors import (
+    InvalidDataError,
     LoginFailed,
     UnsupportedSystemError,
 )
 
-from music_assistant.constants import CONF_LOG_LEVEL
+from music_assistant.constants import CONF_LOG_LEVEL, DB_TABLE_PROVIDER_MAPPINGS
+from music_assistant.controllers.streams.audio_analysis import AudioAnalysisController
+from music_assistant.controllers.streams.constants import AA_TABLE_ANALYSIS
+from music_assistant.helpers.database import DatabaseConnection
 from music_assistant.helpers.datetime import utc_timestamp
-from music_assistant.models.audio_analysis import AudioAnalysisData
+from music_assistant.models.audio_analysis import (
+    AudioAnalysisData,
+    IdentifiedArtist,
+    TrackIdentification,
+)
 from music_assistant.models.audio_analysis_provider import AnalysisSessionData
+from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.acoustid_lookup.provider import (
     CONF_ANALYSE_STREAMING,
     CONF_MIN_SCORE,
@@ -28,10 +37,15 @@ from music_assistant.providers.acoustid_lookup.provider import (
     CONF_WRITE_TAGS_BACK,
     NO_MATCH_ANALYSIS_VERSION,
     NO_MATCH_RETRY_DAYS,
+    NO_MATCH_TRIED_BY_SOUND_KEY,
     AcoustidLookupProvider,
     _AcoustidSessionData,
     _parse_response,
+    _pick_recording_by_sound,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 # ---------------------------------------------------------------------------
 # Fixtures / helpers
@@ -1275,7 +1289,7 @@ def test_parse_response_aggregates_release_groups() -> None:
             },
         ],
     }
-    _score, _acoustid, _mbid, _candidates, _matched, release_groups = _parse_response(
+    _score, _acoustid, _recording, _candidates, _matched, release_groups = _parse_response(
         payload, min_score=0.5
     )
     assert {rg["id"] for rg in release_groups} == {"rg-shared", "rg-a-only", "rg-b-only"}
@@ -1567,12 +1581,12 @@ def test_parse_response_track_name_behaviour(
     expected_acoustid: str | None,
 ) -> None:
     """expected_track_title is a hard filter; expected_album_title disambiguates ties."""
-    _score, acoustid, mbid, _candidates, _matched, _rgs = _parse_response(
+    _score, acoustid, recording, _candidates, _matched, _rgs = _parse_response(
         payload,
         expected_track_title=expected_track_title,
         expected_album_title=expected_album_title,
     )
-    assert mbid == expected_mbid
+    assert (recording["id"] if recording else None) == expected_mbid
     assert acoustid == expected_acoustid
 
 
@@ -1762,3 +1776,493 @@ async def test_user_key_note_shows_only_without_a_user_key(
     entries = {entry.key: entry for entry in await provider.get_config_entries()}
 
     assert entries[CONF_USER_KEY_NOTE].hidden is expected_hidden
+
+
+# ---------------------------------------------------------------------------
+# Tracks without title and artist, named by their sound
+# ---------------------------------------------------------------------------
+
+
+def _recording(
+    rec_id: str,
+    title: str = "Bohemian Rhapsody",
+    *,
+    artists: list[dict[str, str]] | None = None,
+    duration: float | None = 355.0,
+    sources: int = 12,
+    releases: int = 1,
+) -> dict[str, Any]:
+    """Build a recording of an AcoustID result; leave ``duration`` None for a missing length."""
+    recording: dict[str, Any] = {
+        "id": rec_id,
+        "title": title,
+        "artists": [{"id": "artist-queen", "name": "Queen"}] if artists is None else artists,
+        "sources": sources,
+        "releases": [{"id": f"{rec_id}-rel-{index}"} for index in range(releases)],
+        "releasegroups": [{"id": f"{rec_id}-rg", "title": "A Night at the Opera", "type": "Album"}],
+    }
+    if duration is not None:
+        recording["duration"] = duration
+    return recording
+
+
+def _response(*results: tuple[float, list[dict[str, Any]]]) -> dict[str, Any]:
+    """Build an AcoustID lookup answer of results given as (score, recordings)."""
+    return {
+        "status": "ok",
+        "results": [
+            {"id": f"acoustid-{index}", "score": score, "recordings": recordings}
+            for index, (score, recordings) in enumerate(results)
+        ],
+    }
+
+
+def _install_unnamed_track(provider: AcoustidLookupProvider, title: str = "track 0042") -> None:
+    """Make the library lookup return a track named by its file only: no artist but [unknown]."""
+    track = MagicMock(mbid=None)
+    track.name = title
+    track.album = None
+    track.artists = [MagicMock()]
+    track.artists[0].name = "[unknown]"
+    track.get_external_id.return_value = None
+    cast("MagicMock", provider.mass.music.tracks).get_library_item_by_prov_id = AsyncMock(
+        return_value=track
+    )
+
+
+def _install_file_tags(monkeypatch: pytest.MonkeyPatch, **tags: str) -> AsyncMock:
+    """Make the tag reader return a file holding the given tags; return the reader."""
+    reader = AsyncMock(return_value=MagicMock(tags=tags))
+    monkeypatch.setattr(
+        "music_assistant.providers.acoustid_lookup.provider.async_parse_tags", reader
+    )
+    return reader
+
+
+@pytest.mark.parametrize(
+    ("response", "expected_mbid"),
+    [
+        pytest.param(
+            _response((0.95, [_recording("rec-a", sources=3), _recording("rec-b", sources=9)])),
+            "rec-b",
+            id="agreeing_recordings_pick_the_best_backed",
+        ),
+        pytest.param(
+            _response(
+                (0.95, [_recording("rec-a", sources=3)]),
+                (0.92, [_recording("rec-b", "Bohemian Rhapsody (Remastered 2011)", sources=4)]),
+            ),
+            "rec-b",
+            id="a_version_is_the_same_title",
+        ),
+        pytest.param(
+            _response(
+                (
+                    0.95,
+                    [
+                        _recording("rec-a", sources=3, releases=1),
+                        _recording("rec-b", sources=3, releases=8),
+                    ],
+                )
+            ),
+            "rec-b",
+            id="richness_breaks_a_tie_of_sources",
+        ),
+        pytest.param(
+            _response((0.95, [_recording("rec-a", sources=1)])),
+            None,
+            id="a_single_submission_does_not_count",
+        ),
+        pytest.param(
+            # the wrong link is the one most submissions back, but it has no length to confirm
+            _response(
+                (
+                    0.95,
+                    [
+                        _recording(
+                            "rec-wrong", "Another One Bites the Dust", duration=None, sources=40
+                        ),
+                        _recording("rec-right", sources=2),
+                    ],
+                )
+            ),
+            "rec-right",
+            id="a_recording_without_length_does_not_count",
+        ),
+        pytest.param(
+            _response(
+                (
+                    0.95,
+                    [
+                        _recording(
+                            "rec-wrong", "Another One Bites the Dust", duration=215.0, sources=40
+                        ),
+                        _recording("rec-right", sources=2),
+                    ],
+                )
+            ),
+            "rec-right",
+            id="a_recording_of_another_length_does_not_count",
+        ),
+        pytest.param(
+            _response((0.95, [_recording("rec-a", duration=363.0)])),
+            "rec-a",
+            id="eight_seconds_off_still_fits",
+        ),
+        pytest.param(
+            _response(
+                (0.95, [_recording("rec-a", sources=12)]),
+                (0.90, [_recording("rec-b", "Another One Bites the Dust", sources=3)]),
+            ),
+            None,
+            id="titles_disagree",
+        ),
+        pytest.param(
+            _response(
+                (
+                    0.95,
+                    [
+                        _recording("rec-a", sources=12),
+                        _recording(
+                            "rec-b", artists=[{"id": "artist-cover", "name": "A Cover Band"}]
+                        ),
+                    ],
+                )
+            ),
+            None,
+            id="artist_credits_disagree",
+        ),
+        pytest.param(
+            _response(
+                (0.95, [_recording("rec-a", sources=12)]),
+                (0.50, [_recording("rec-b", "Another One Bites the Dust", sources=30)]),
+            ),
+            "rec-a",
+            id="a_result_below_the_minimum_score_does_not_count",
+        ),
+        pytest.param(
+            _response((0.50, [_recording("rec-a", sources=30)])),
+            None,
+            id="only_results_below_the_minimum_score",
+        ),
+        pytest.param(
+            _response((0.95, [_recording("rec-a", artists=[])])),
+            None,
+            id="a_recording_without_artists_does_not_count",
+        ),
+        pytest.param(
+            _response((0.95, [_recording("rec-a", "")])),
+            None,
+            id="a_recording_without_title_does_not_count",
+        ),
+    ],
+)
+def test_pick_recording_by_sound(response: dict[str, Any], expected_mbid: str | None) -> None:
+    """A track without title and artist is only named when the counted recordings agree."""
+    picked = _pick_recording_by_sound(response, track_duration=355, min_score=0.85)
+
+    assert (picked[2]["id"] if picked else None) == expected_mbid
+
+
+def test_pick_recording_by_sound_needs_a_track_duration() -> None:
+    """Without the duration of the track no recording length can confirm it."""
+    assert _pick_recording_by_sound(_response((0.95, [_recording("rec-a")])), 0, 0.85) is None
+
+
+async def _finalize_with(
+    monkeypatch: pytest.MonkeyPatch, provider: AcoustidLookupProvider, response: dict[str, Any]
+) -> AudioAnalysisData | None:
+    """Run a session for the provider's library track with the given lookup answer."""
+    _install_fake_chromaprint(monkeypatch, _FakeFingerprinter())
+    streamdetails = _make_streamdetails(duration=355)
+    assert await provider._start_analysis("session", streamdetails, _make_audio_format())
+    provider._sessions["session"] = AnalysisSessionData(
+        streamdetails=streamdetails, audio_format=_make_audio_format()
+    )
+    provider._data["session"].pcm_seconds_fed = 30.0
+    _install_lookup_response(monkeypatch, response)
+    return await provider._finalize("session")
+
+
+# today's title filter refuses this answer: no recording is titled like the file
+UNNAMED_RESPONSE = _response(
+    (
+        0.95,
+        [
+            _recording(
+                "rec-queen",
+                artists=[
+                    {"id": "artist-queen", "name": "Queen"},
+                    {"id": "artist-bowie", "name": "David Bowie"},
+                ],
+            )
+        ],
+    )
+)
+
+
+@pytest.mark.asyncio
+async def test_finalize_names_an_unnamed_track_by_its_sound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A track without title and artist is matched by its sound, with the recording's names."""
+    provider = _make_provider()
+    _install_unnamed_track(provider)
+    _install_file_tags(monkeypatch)
+
+    result = await _finalize_with(monkeypatch, provider, UNNAMED_RESPONSE)
+
+    assert result is not None
+    assert result.extra_data is not None
+    assert result.extra_data["mbid"] == "rec-queen"
+    assert result.extra_data["acoustid"] == "acoustid-0"
+    assert result.extra_data["title"] == "Bohemian Rhapsody"
+    assert result.extra_data["artists"] == [
+        {"name": "Queen", "mbid": "artist-queen"},
+        {"name": "David Bowie", "mbid": "artist-bowie"},
+    ]
+    assert [rg["id"] for rg in result.extra_data["release_groups"]] == ["rec-queen-rg"]
+
+
+@pytest.mark.asyncio
+async def test_finalize_keeps_the_title_filter_for_a_named_track(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A track with an artist of its own keeps the title filter; its no-match is not marked."""
+    provider = _make_provider()
+    _install_unidentified_track(provider)
+    cast(
+        "MagicMock", provider.mass.music.tracks
+    ).get_library_item_by_prov_id.return_value.name = "Some Other Song"
+
+    assert await _finalize_with(monkeypatch, provider, UNNAMED_RESPONSE) is None
+
+    set_aa = cast("AsyncMock", provider.mass.streams.audio_analysis.set_audio_analysis)
+    assert set_aa.await_args is not None
+    assert set_aa.await_args.kwargs["analysis_version"] == NO_MATCH_ANALYSIS_VERSION
+    assert NO_MATCH_TRIED_BY_SOUND_KEY not in set_aa.await_args.kwargs["analysis"].extra_data
+
+
+@pytest.mark.asyncio
+async def test_finalize_keeps_the_title_filter_for_a_title_tag_without_artist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A track without artist whose file holds a title tag is not named by its sound."""
+    provider = _make_provider()
+    _install_unnamed_track(provider, title="Intro")
+    _install_file_tags(monkeypatch, title="Intro")
+
+    assert await _finalize_with(monkeypatch, provider, UNNAMED_RESPONSE) is None
+
+    set_aa = cast("AsyncMock", provider.mass.streams.audio_analysis.set_audio_analysis)
+    assert set_aa.await_args is not None
+    assert NO_MATCH_TRIED_BY_SOUND_KEY not in set_aa.await_args.kwargs["analysis"].extra_data
+
+
+@pytest.mark.asyncio
+async def test_finalize_marks_the_no_match_of_an_unnamed_track(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unnamed track no recording can name is a no-match marked as tried by its sound."""
+    provider = _make_provider()
+    _install_unnamed_track(provider)
+    _install_file_tags(monkeypatch)
+    response = _response((0.95, [_recording("rec-queen", sources=1)]))
+
+    assert await _finalize_with(monkeypatch, provider, response) is None
+
+    set_aa = cast("AsyncMock", provider.mass.streams.audio_analysis.set_audio_analysis)
+    assert set_aa.await_args is not None
+    assert set_aa.await_args.kwargs["analysis_version"] == NO_MATCH_ANALYSIS_VERSION
+    assert set_aa.await_args.kwargs["analysis"].extra_data[NO_MATCH_TRIED_BY_SOUND_KEY] is True
+
+
+@pytest.mark.asyncio
+async def test_finalize_keeps_the_title_match_of_an_unnamed_track(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unnamed track whose title matches a recording takes that one, as any other track."""
+    provider = _make_provider()
+    _install_unnamed_track(provider, title="Bohemian Rhapsody")
+    _install_file_tags(monkeypatch)
+    response = _response(
+        (
+            0.95,
+            [
+                _recording("rec-title", sources=1),
+                _recording("rec-other", "Another One Bites the Dust", sources=30),
+            ],
+        )
+    )
+
+    result = await _finalize_with(monkeypatch, provider, response)
+
+    assert result is not None
+    assert result.extra_data is not None
+    assert result.extra_data["mbid"] == "rec-title"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("artist", "title_tag", "marked", "expected", "tags_read"),
+    [
+        pytest.param(
+            False, False, False, True, True, id="unnamed_tried_again_after_an_earlier_no_match"
+        ),
+        pytest.param(
+            False, False, True, False, False, id="unnamed_waits_after_its_marked_no_match"
+        ),
+        pytest.param(
+            False, True, False, False, True, id="title_tag_waits_after_an_earlier_no_match"
+        ),
+        pytest.param(True, False, False, False, False, id="named_waits_after_an_earlier_no_match"),
+    ],
+)
+async def test_no_match_cooldown_of_an_unnamed_track(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    artist: bool,
+    title_tag: bool,
+    marked: bool,
+    expected: bool,
+    tags_read: bool,
+) -> None:
+    """
+    An unnamed track with a no-match from before it could be named by sound is tried again.
+
+    The tags of the file are only read when they decide.
+    """
+    provider = _make_provider()
+    if artist:
+        _install_unidentified_track(provider)
+    else:
+        _install_unnamed_track(provider)
+    reader = _install_file_tags(monkeypatch, **({"title": "Intro"} if title_tag else {}))
+    extra_data: dict[str, Any] = {"retry_after": int(utc_timestamp()) + 3600}
+    if marked:
+        extra_data[NO_MATCH_TRIED_BY_SOUND_KEY] = True
+    cast("MagicMock", provider.mass.streams.audio_analysis).get_audio_analysis = AsyncMock(
+        return_value=AudioAnalysisData(extra_data=extra_data)
+    )
+    _install_fake_chromaprint(monkeypatch, _FakeFingerprinter())
+
+    accepted = await provider.start_analysis("session", _make_streamdetails(), _make_audio_format())
+
+    assert accepted is expected
+    assert reader.await_count == int(tags_read)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stream_type", "path", "readable"),
+    [
+        pytest.param(StreamType.HTTP, "https://example.com/track.flac", True, id="not_a_file"),
+        pytest.param(StreamType.LOCAL_FILE, None, True, id="no_path"),
+        pytest.param(StreamType.LOCAL_FILE, "/music/track.flac", False, id="unreadable"),
+    ],
+)
+async def test_a_track_that_cannot_be_read_counts_as_holding_a_title_tag(
+    monkeypatch: pytest.MonkeyPatch, *, stream_type: StreamType, path: str | None, readable: bool
+) -> None:
+    """Only a local file that can be read is known to have no title tag."""
+    provider = _make_provider()
+    reader = _install_file_tags(monkeypatch)
+    if not readable:
+        reader.side_effect = InvalidDataError("unreadable")
+
+    assert await provider._has_title_tag(_make_streamdetails(stream_type=stream_type, path=path))
+    assert reader.await_count == int(not readable)
+
+
+@pytest.mark.asyncio
+async def test_post_analysis_tells_the_source_what_the_track_was_identified_as(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The source provider learns the recording, its names and ids, by its instance id."""
+    monkeypatch.setattr(AcoustidLookupProvider, "_maybe_set_album_release_group", AsyncMock())
+    provider = _make_provider()
+    source = MagicMock(spec=MusicProvider, write_access=False)
+    source.on_track_identified = AsyncMock()
+    provider.mass.get_provider = MagicMock(  # type: ignore[method-assign]
+        side_effect=lambda provider_id, **_kwargs: (
+            source if provider_id == "filesystem_local_test" else None
+        )
+    )
+    mb_provider = MagicMock()
+    mb_provider.get_recording_details = AsyncMock(
+        return_value=MagicMock(isrcs=["GBUM71029604"], artist_credit=[])
+    )
+    cast("MagicMock", provider.mass).metadata.musicbrainz = mb_provider
+
+    await provider.post_analysis(
+        _make_streamdetails(),
+        AudioAnalysisData(
+            extra_data={
+                "mbid": "rec-queen",
+                "acoustid": "acoustid-0",
+                "title": "Bohemian Rhapsody",
+                "artists": [{"name": "Queen", "mbid": "artist-queen"}],
+            }
+        ),
+    )
+
+    source.on_track_identified.assert_awaited_once_with(
+        "track-1",
+        TrackIdentification(
+            mbid="rec-queen",
+            title="Bohemian Rhapsody",
+            artists=(IdentifiedArtist(name="Queen", mbid="artist-queen"),),
+            acoustid="acoustid-0",
+            isrcs=("GBUM71029604",),
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_nightly_scan_offers_a_track_with_a_no_match_again(tmp_path: Path) -> None:
+    """A no-match row reads as out of date, so the scan offers its track to the provider."""
+    library_db = DatabaseConnection(str(tmp_path / "library.db"))
+    await library_db.setup()
+    await library_db.execute(
+        f"CREATE TABLE {DB_TABLE_PROVIDER_MAPPINGS}("
+        "provider_item_id TEXT, provider_instance TEXT, provider_domain TEXT, media_type TEXT)"
+    )
+    await library_db.insert(
+        DB_TABLE_PROVIDER_MAPPINGS,
+        {
+            "provider_item_id": "Downloads/track_0042.mp3",
+            "provider_instance": "filesystem_local--x",
+            "provider_domain": "filesystem_local",
+            "media_type": "track",
+        },
+    )
+    await library_db.commit()
+    streams = MagicMock()
+    streams.mass.music.database = library_db
+    streams.mass.storage_path = str(tmp_path)
+    streams.mass.providers = [MagicMock(domain="filesystem_local", available=True)]
+    controller = AudioAnalysisController(streams)
+    try:
+        await controller.setup_database()
+        await controller.database.insert(
+            AA_TABLE_ANALYSIS,
+            {
+                "media_type": "track",
+                "item_id": "Downloads/track_0042.mp3",
+                "provider": "filesystem_local--x",
+                "aa_provider_domain": "acoustid_lookup",
+                "header": "{}",
+                "payload": b"",
+                "analysis_version": NO_MATCH_ANALYSIS_VERSION,
+            },
+        )
+        await controller.database.commit()
+
+        candidates = await controller._find_candidates_missing_analysis(
+            {"acoustid_lookup": AcoustidLookupProvider.analysis_version}, limit=0
+        )
+    finally:
+        await controller.close_database()
+        await library_db.close()
+
+    assert [candidate["item_id"] for candidate in candidates] == ["Downloads/track_0042.mp3"]
