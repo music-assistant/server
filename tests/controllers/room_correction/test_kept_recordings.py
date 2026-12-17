@@ -266,6 +266,22 @@ async def test_measurement_folder_without_a_profile_is_swept_at_start(
     assert Path(saved.session_dir, "pos0.flac").is_file()
 
 
+async def test_kept_recordings_stay_at_start_while_a_profile_cannot_be_read(
+    controller: RoomCorrectionController,
+) -> None:
+    """A profile a newer server wrote may own a kept folder, so the start deletes none."""
+    orphan = Path(controller._sessions_dir(kept=True), "orphan")
+    orphan.mkdir(parents=True)
+    newer = Path(controller.profiles.profiles_dir, "0123456789abcdef")
+    newer.mkdir(parents=True)
+    (newer / "profile.json").write_text('{"format_version": 999, "session_id": "orphan"}')
+    await controller.close()
+
+    await controller.setup(MagicMock())
+
+    assert orphan.is_dir()
+
+
 async def test_kept_recordings_download_as_a_zip_of_the_session_folder(
     controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
 ) -> None:
