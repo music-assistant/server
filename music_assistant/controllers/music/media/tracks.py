@@ -73,6 +73,7 @@ from music_assistant.helpers.compare import (
     get_keep_remasters_apart,
     loose_compare_strings,
     track_durations_agree,
+    track_versions_conflict,
     tracks_share_title_or_artist,
 )
 from music_assistant.helpers.database import UNSET
@@ -979,6 +980,7 @@ class TracksController(MediaControllerBase[Track]):
                 int(other.item_id) == int(track.item_id)
                 or len(self._recording_ids(other)) != 1
                 or not track_durations_agree(other, track)
+                or track_versions_conflict(other, track)
                 or not await self._confirm_library_candidate(other, track)
             ):
                 continue
