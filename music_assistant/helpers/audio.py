@@ -300,16 +300,17 @@ def get_parts_from_position(
     raise IndexError(f"Could not find any candidate part for position {seek_position}")
 
 
-def build_concat_filelist(paths: list[str], verify_ssl: bool = True) -> str:
+def build_concat_filelist(paths: list[str], verify_ssl: bool = True, inpoint: int = 0) -> str:
     """
     Build the file list content for ffmpeg's concat demuxer.
 
     :param paths: The file paths to include, in playback order.
     :param verify_ssl: Whether the certificate of an https part must be verified.
+    :param inpoint: The position in seconds in the first part where the stream starts.
     :raises InvalidDataError: If a path contains a control character.
     """
     lines = []
-    for path in paths:
+    for index, path in enumerate(paths):
         # A line break would end the file directive early, and no valid part path holds
         # control characters, so refuse them instead of escaping.
         if _CONTROL_CHARS_RE.search(path):
@@ -318,6 +319,8 @@ def build_concat_filelist(paths: list[str], verify_ssl: bool = True) -> str:
         # path must be written as '\'' to prevent the path being truncated at the quote.
         escaped_path = path.replace("'", "'\\''")
         lines.append(f"file '{escaped_path}'\n")
+        if index == 0 and inpoint:
+            lines.append(f"inpoint {inpoint}\n")
         # the stream never uses embedded chapters; the MP4 demuxer otherwise seeks to every
         # chapter title (a range request each for a remote part), other demuxers ignore it
         lines.append("option ignore_chapters 1\n")
