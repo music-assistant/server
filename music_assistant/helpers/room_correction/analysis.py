@@ -280,7 +280,8 @@ class _ClockFit:
     slope_after: float = 1.0
 
 
-def _fdw_kernels(fs: int) -> list[FloatArray]:
+@functools.lru_cache(maxsize=1)
+def _fdw_kernels(fs: int) -> tuple[FloatArray, ...]:
     """Return the windowed cosine and sine that `fdw_spectrum` takes at each frequency."""
     n_pre = int(FDW_RISE_S * fs)
     rise = 0.5 - 0.5 * np.cos(np.pi * np.arange(n_pre) / n_pre)
@@ -295,7 +296,7 @@ def _fdw_kernels(fs: int) -> list[FloatArray]:
         coarse = np.exp(1j * w * (np.arange(-(-m // b)) * b - n_pre))
         kernel = np.outer(coarse, np.exp(1j * w * np.arange(b))).ravel()[:m] * win
         kernels.append(np.stack([kernel.real, kernel.imag], axis=1))
-    return kernels
+    return tuple(kernels)
 
 
 def _analyze_recording(
