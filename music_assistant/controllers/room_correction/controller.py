@@ -69,6 +69,7 @@ from .constants import (
     ENDED_STATES,
     EQUALIZER_APO_FILENAME,
     IDLE_CLOSE_SECONDS,
+    PLAYING_SIGNAL_FILENAME,
     PROFILES_DIRNAME,
     PROFILES_ROUTE_PREFIX,
     QUIET_START_VOLUME,
@@ -673,6 +674,11 @@ class RoomCorrectionController(CoreController):
                 await self._close_saved(session)
                 if not session.keep_recordings:
                     await session.delete_folder()
+                else:
+                    # a test signal whose removal failed is no recording
+                    await asyncio.to_thread(
+                        Path(session.session_dir, PLAYING_SIGNAL_FILENAME).unlink, missing_ok=True
+                    )
                 self._signal_profiles(player_id)
             return self._listed(profile)
 

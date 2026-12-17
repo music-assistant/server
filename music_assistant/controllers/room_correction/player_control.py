@@ -33,6 +33,7 @@ from . import audio_utils
 from .constants import (
     PLAYER_POWER_ON_TIMEOUT_SECONDS,
     PLAYER_STOP_TIMEOUT_SECONDS,
+    PLAYING_SIGNAL_FILENAME,
     RESUMED_CHECK_SECONDS,
     SIGNAL_CODECS,
     SIGNAL_FETCH_WAIT_SECONDS,
@@ -52,8 +53,6 @@ if TYPE_CHECKING:
     from music_assistant.models.player_protocol import PlayerProtocol
 
     from .engine import StimulusSignal
-
-PLAYING_SIGNAL_FILENAME = "playing.wav"
 
 
 class Expected(Enum):
@@ -191,9 +190,11 @@ class PlayerControl(SessionBase):
                 yield start
         finally:
             self.controller.unpublish_signal(signal)
-            await self._restore_player()
-            with suppress(OSError):
-                await asyncio.to_thread(os.remove, path)
+            try:
+                await self._restore_player()
+            finally:
+                with suppress(OSError):
+                    await asyncio.to_thread(os.remove, path)
 
     def _hold_queue(self) -> None:
         """Keep the player's queue from taking a test signal for its own item playing."""
