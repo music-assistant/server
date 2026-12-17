@@ -102,8 +102,17 @@ def test_a_stand_in_without_a_player_registry_keeps_the_ids_equal() -> None:
 
 
 def test_the_plugin_patches_the_binding_until_it_is_unconfigured() -> None:
-    """The mode puts its binding on the class and takes it off again."""
-    original = PlayerQueuesController.queue_id_for
+    """The mode puts its binding and its detectors on the classes and takes them off again."""
+    patched = {
+        PlayerQueuesController: ("queue_id_for", "player_id_for", "__init__"),
+        PlayerController: ("holds_player_lock", "_players", "_player_command_locks"),
+    }
+    originals = {
+        (owner, name): getattr(owner, name, None)
+        for owner, names in patched.items()
+        for name in names
+    }
+    depth = sys.get_coroutine_origin_tracking_depth()
     plugin = DistinctQueueIdsPlugin()
 
     plugin.pytest_configure(MagicMock())
@@ -113,7 +122,30 @@ def test_the_plugin_patches_the_binding_until_it_is_unconfigured() -> None:
     finally:
         plugin.pytest_unconfigure(MagicMock())
 
-    assert PlayerQueuesController.queue_id_for is original
+    assert all(
+        getattr(owner, name, None) is original for (owner, name), original in originals.items()
+    )
+    assert sys.get_coroutine_origin_tracking_depth() == depth
+
+
+def test_the_plugin_watches_a_controller_that_a_test_builds_itself() -> None:
+    """A controller that a test builds itself is watched, also once its registry is replaced."""
+    plugin = DistinctQueueIdsPlugin()
+    queue_id = f"{QUEUE_ID_PREFIX}p1"
+
+    plugin.pytest_configure(MagicMock())
+    try:
+        players = _players("p1")
+        assert players.get_player(queue_id) is None
+        players._players = {"p1": MagicMock()}
+        assert players.get_player(queue_id) is None
+        players._player_command_locks = {}
+        assert not players.is_player_locked(queue_id)
+        hits = [key for key, _site, _stack in plugin._hits.registry]
+    finally:
+        plugin.pytest_unconfigure(MagicMock())
+
+    assert hits == [queue_id, queue_id, f"playback_{queue_id}"]
 
 
 def test_a_queue_id_looked_up_as_a_player_is_a_hit() -> None:
@@ -148,6 +180,25 @@ async def test_a_queue_id_used_for_a_player_lock_is_a_hit() -> None:
     async with players.get_player_lock(queue_id):
         pass
     assert [key for key, _site, _stack in hits.registry] == [f"playback_{queue_id}"]
+
+
+async def test_a_queue_id_asked_for_a_held_lock_is_a_hit() -> None:
+    """Detector 1 catches a queue id in the question whether the running task holds a lock."""
+    players = _players("p1")
+    queues = _queues(players)
+    hits = QueueIdHits()
+    watch_player_registries(players, hits)
+    queue_id = queues.queue_id_for("p1")
+
+    async with players.get_player_lock("p1"):
+        assert players.holds_player_lock(queues.player_id_for(queue_id))
+        assert hits.registry == []
+
+        assert not players.holds_player_lock(queue_id)
+
+    [(key, site, _stack)] = hits.registry
+    assert key == queue_id
+    assert "test_a_queue_id_asked_for_a_held_lock_is_a_hit" in site
 
 
 def test_a_queue_looked_up_by_its_player_id_is_a_hit() -> None:

@@ -107,8 +107,11 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   and the summary at the end of the run lists each place that looked up a queue by a player id.
   A few places take a player id on purpose (`queue_data_or_none`, `_resolve_queue_id` and the
   play action), and tests that use one id for both fail in this mode for that reason alone, so
-  read a failure before you take it for a miss. The ids differ only in tests with a real server
-  (or a real player registry); a mocked server keeps them equal.
+  read a failure before you take it for a miss. The ids differ for a player that the binding
+  finds in the registry of the players controller: on a real server, and in a stand-in that
+  holds a players controller with a registry of its own. A mocked players controller keeps them
+  equal. So the mode checks a crossing only when a test reaches it with an id that came from the
+  binding, not one that is tested with mocks or with ids the test wrote out itself.
 - **One queue per player.** A `PlayerQueue` object is created when the players controller
   publishes a player and goes when the player is dropped (disabled or removed; only a removal
   deletes its saved state). A protocol has no queue: the queue of a player plays through whichever

@@ -13,9 +13,15 @@ player ``X`` has the id ``queueof_X``, and two detectors watch where the ids end
   ``tests/``, is listed in a summary at the end of the run. It needs triage: a few lookups take a
   player id on purpose (``queue_data_or_none``, ``_resolve_queue_id`` and the play action).
 
-The ids differ only where the queue controller models a server: in a real server, and in a
-stand-in whose ``mass.players`` holds a real player registry. Every other stand-in keeps the ids
-equal, because the binding there knows of no player.
+The ids differ for a player that the binding finds in the player registry it reaches through
+``mass.players``: on a real server, and in a stand-in that holds a players controller with a
+registry of its own. A stand-in is not rekeyed, so one that keeps its queue records under the
+player id no longer finds them. Any other stand-in keeps the ids equal, because the binding there
+knows of no player.
+
+The mode sees a crossing only when a test reaches it with an id that came from the binding. Code
+that is tested with a mocked players controller alone, or with ids the test wrote out itself, is
+not checked by it.
 """
 
 from __future__ import annotations
@@ -30,7 +36,7 @@ import sys
 from asyncio import events
 from collections import defaultdict
 from collections.abc import Callable, Generator, Iterable, Iterator
-from types import FrameType
+from types import FrameType, MethodType
 from typing import Any, cast
 
 import pytest
@@ -61,8 +67,11 @@ _PASS_THROUGH = (
 _COROUTINE_ORIGIN_DEPTH = 16
 # answers for any id whether a player has it, so asking it about a queue id is no mistake
 _RESOLVE_PLAYER_ID = PlayerController.resolve_player_id.__code__
+# taken here, before the mode puts its own check on the class
+_HOLDS_PLAYER_LOCK = PlayerController.holds_player_lock
 _REGISTRY_HITS = "distinct_queue_ids_registry_hits"
 _LOOKUP_HITS = "distinct_queue_ids_lookup_hits"
+_TEST_LOOKUPS = "distinct_queue_ids_lookups_by_tests"
 # the file, line and function of a call
 type _Call = tuple[str, int, str]
 
@@ -120,22 +129,15 @@ class QueueIdHits:
 
 def watch_player_registries(players: Any, hits: QueueIdHits) -> None:
     """
-    Record a key shaped like a queue id that reaches the player registry or the player locks.
+    Record a queue id that reaches the player registry or the player locks of one controller.
 
-    :param players: The players controller, or a stand-in with its registries.
+    :param players: The players controller.
     :param hits: Where to record the hits.
     """
-
-    def on_player_key(key: object, frame: FrameType) -> None:
-        if looks_like_queue_id(key) and frame.f_code is not _RESOLVE_PLAYER_ID:
-            hits.registry.append(_registry_hit(str(key), frame))
-
-    def on_lock_key(key: object, frame: FrameType) -> None:
-        if _lock_key_names_a_queue(key):
-            hits.registry.append(_registry_hit(str(key), frame))
-
+    on_player_key, on_lock_key = _player_key_watchers(hits)
     players._players = _KeyWatchingDict(players._players, on_player_key)
     players._player_command_locks = _KeyWatchingDict(players._player_command_locks, on_lock_key)
+    players.holds_player_lock = MethodType(_lock_owner_check(hits), players)
 
 
 def watch_queue_lookups(queues: Any, hits: QueueIdHits) -> None:
@@ -170,8 +172,11 @@ class DistinctQueueIdsPlugin:
         self._hits = QueueIdHits()
         self._patches = pytest.MonkeyPatch()
         self._origin_depth = 0
-        self._registry_hits: list[tuple[str, str, str, str]] = []
-        self._lookup_hits: list[tuple[str, str, str, str, bool]] = []
+        # (the place that used a queue id as a player id, the test)
+        self._registry_hits: list[tuple[str, str]] = []
+        # (the lookup by a player id and the server code that asked for it, the test)
+        self._lookup_hits: list[tuple[str, str]] = []
+        self._lookups_by_tests = 0
 
     def pytest_configure(self, config: pytest.Config) -> None:
         """Patch the binding, and watch the registries of every controller created from now on."""
@@ -180,13 +185,17 @@ class DistinctQueueIdsPlugin:
         sys.set_coroutine_origin_tracking_depth(max(self._origin_depth, _COROUTINE_ORIGIN_DEPTH))
         self._patches.setattr(PlayerQueuesController, "queue_id_for", distinct_queue_id_for)
         self._patches.setattr(PlayerQueuesController, "player_id_for", distinct_player_id_for)
-        self._patches.setattr(
-            PlayerController,
-            "__init__",
-            _then(
-                PlayerController.__init__, lambda players: watch_player_registries(players, hits)
-            ),
-        )
+        # on the class, so a controller that a test builds around its constructor, or whose
+        # registry a test replaces, is watched like one of a server
+        on_player_key, on_lock_key = _player_key_watchers(hits)
+        for name, on_key in (
+            ("_players", on_player_key),
+            ("_player_command_locks", on_lock_key),
+        ):
+            self._patches.setattr(
+                PlayerController, name, _WatchedRegistry(name, on_key), raising=False
+            )
+        self._patches.setattr(PlayerController, "holds_player_lock", _lock_owner_check(hits))
         self._patches.setattr(
             PlayerQueuesController,
             "__init__",
@@ -208,8 +217,14 @@ class DistinctQueueIdsPlugin:
         registry_hits = list(self._hits.registry)
         lookup_hits = list(self._hits.lookups)
         self._hits.clear()
-        request.node.user_properties.append((_REGISTRY_HITS, registry_hits))
-        request.node.user_properties.append((_LOOKUP_HITS, lookup_hits))
+        request.node.user_properties.append(
+            (_REGISTRY_HITS, [site for _key, site, _stack in registry_hits])
+        )
+        request.node.user_properties.append(
+            (_LOOKUP_HITS, [hit[1:3] for hit in lookup_hits if not hit[3]])
+        )
+        tests_own_lookups = sum(1 for hit in lookup_hits if hit[3])
+        request.node.user_properties.append((_TEST_LOOKUPS, tests_own_lookups))
         if registry_hits:
             stacks = "\n".join(
                 f"queue id {key!r} used as a player id at {site}:\n{stack}"
@@ -223,11 +238,15 @@ class DistinctQueueIdsPlugin:
             return
         for name, value in report.user_properties:
             if name == _REGISTRY_HITS:
-                registry_hits = cast("list[tuple[str, str, str]]", value)
-                self._registry_hits.extend((report.nodeid, *hit) for hit in registry_hits)
+                sites = cast("list[str]", value)
+                self._registry_hits.extend((site, report.nodeid) for site in sites)
             elif name == _LOOKUP_HITS:
-                lookup_hits = cast("list[tuple[str, str, str, bool]]", value)
-                self._lookup_hits.extend((report.nodeid, *hit) for hit in lookup_hits)
+                lookups = cast("list[tuple[str, str]]", value)
+                self._lookup_hits.extend(
+                    (f"{lookup} <- {entry}", report.nodeid) for lookup, entry in lookups
+                )
+            elif name == _TEST_LOOKUPS:
+                self._lookups_by_tests += cast("int", value)
 
     def pytest_terminal_summary(self, terminalreporter: pytest.TerminalReporter) -> None:
         """List where a queue id was used as a player id, and where a player id found a queue."""
@@ -235,22 +254,12 @@ class DistinctQueueIdsPlugin:
         terminalreporter.write_line(
             f"queue ids used as a player id: {len(self._registry_hits)} (each fails its test)"
         )
-        _write_groups(
-            terminalreporter,
-            ((site, nodeid) for nodeid, _key, site, _stack in self._registry_hits),
-        )
-        from_server = [hit for hit in self._lookup_hits if not hit[4]]
+        _write_groups(terminalreporter, self._registry_hits)
         terminalreporter.write_line(
-            f"lookups of a queue by a player id: {len(from_server)} from server code, "
-            f"{len(self._lookup_hits) - len(from_server)} from a call made by a test"
+            f"lookups of a queue by a player id: {len(self._lookup_hits)} from server code, "
+            f"{self._lookups_by_tests} from a call made by a test"
         )
-        _write_groups(
-            terminalreporter,
-            (
-                (f"{lookup} <- {entry}", nodeid)
-                for nodeid, _key, lookup, entry, _from_tests in from_server
-            ),
-        )
+        _write_groups(terminalreporter, self._lookup_hits)
 
 
 class _KeyWatchingDict(dict[Any, Any]):
@@ -300,6 +309,72 @@ class _KeyWatchingDict(dict[Any, Any]):
         """Return the value of a key, set to the default when missing."""
         self._on_key(key, _caller())
         return super().setdefault(key, default)
+
+
+class _WatchedRegistry:
+    """A class attribute that watches the keys of the dict each object holds under its name."""
+
+    def __init__(self, name: str, on_key: Callable[[object, FrameType], None]) -> None:
+        """
+        Watch the dicts held under a name.
+
+        :param name: The name of the attribute.
+        :param on_key: Called with each key such a dict is asked for and the frame that asks.
+        """
+        self._name = name
+        self._on_key = on_key
+
+    def __get__(self, holder: Any, owner: type | None = None) -> Any:
+        """Return the dict an object holds, or this attribute itself on the class."""
+        if holder is None:
+            return self
+        try:
+            return holder.__dict__[self._name]
+        except KeyError:
+            raise AttributeError(self._name) from None
+
+    def __set__(self, holder: Any, registry: dict[Any, Any]) -> None:
+        """Hold a dict, watched; one that a test watches itself is held as it is."""
+        if not isinstance(registry, _KeyWatchingDict):
+            registry = _KeyWatchingDict(registry, self._on_key)
+        holder.__dict__[self._name] = registry
+
+
+def _player_key_watchers(
+    hits: QueueIdHits,
+) -> tuple[Callable[[object, FrameType], None], Callable[[object, FrameType], None]]:
+    """
+    Return what records a queue id among the keys of the player registry, and of the player locks.
+
+    :param hits: Where to record the hits.
+    """
+
+    def on_player_key(key: object, frame: FrameType) -> None:
+        if looks_like_queue_id(key) and frame.f_code is not _RESOLVE_PLAYER_ID:
+            hits.registry.append(_registry_hit(str(key), frame))
+
+    def on_lock_key(key: object, frame: FrameType) -> None:
+        if _lock_key_names_a_queue(key):
+            hits.registry.append(_registry_hit(str(key), frame))
+
+    return on_player_key, on_lock_key
+
+
+def _lock_owner_check(hits: QueueIdHits) -> Callable[..., bool]:
+    """
+    Return a ``holds_player_lock`` that records a queue id it is asked about.
+
+    The locks a task holds are kept per task, so this question never reaches the watched locks.
+
+    :param hits: Where to record the hits.
+    """
+
+    def holds_player_lock(self: Any, player_id: str, *args: Any, **kwargs: Any) -> bool:
+        if looks_like_queue_id(player_id):
+            hits.registry.append(_registry_hit(player_id, sys._getframe(1)))
+        return _HOLDS_PLAYER_LOCK(self, player_id, *args, **kwargs)
+
+    return holds_player_lock
 
 
 def _has_queue_binding(queues: Any, player_id: str) -> bool:
@@ -397,12 +472,8 @@ def _site(call: _Call) -> str:
 
 def _caller() -> FrameType:
     """Return the frame of the code that asked a watched dict for a key."""
-    frame = inspect.currentframe()
     # this function, then the dict method, then its caller
-    assert frame is not None
-    assert frame.f_back is not None
-    assert frame.f_back.f_back is not None
-    return frame.f_back.f_back
+    return sys._getframe(2)
 
 
 def _then(init: Callable[..., None], after: Callable[[Any], None]) -> Callable[..., None]:
