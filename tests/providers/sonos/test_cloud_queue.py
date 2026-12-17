@@ -102,7 +102,7 @@ class _FakeQueues(UnlinkedQueueIds):
             media_type=MediaType.TRACK,
             title=queue_item.name,
             queue_item_id=queue_item.queue_item_id,
-            source_id=QUEUE_ID,
+            source_id=self.queue_id,
         )
 
 
