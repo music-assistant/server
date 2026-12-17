@@ -154,6 +154,19 @@ def test_build_concat_filelist_skips_embedded_chapters() -> None:
     ]
 
 
+def test_build_concat_filelist_starts_the_first_part_at_the_inpoint() -> None:
+    """Only the first part starts at the in point; the parts after it play from their start."""
+    paths = ["https://example.com/part-1.m4b", "https://example.com/part-2.m4b"]
+    lines = build_concat_filelist(paths, inpoint=200).splitlines()
+    assert lines == [
+        "file 'https://example.com/part-1.m4b'",
+        "inpoint 200",
+        "option ignore_chapters 1",
+        "file 'https://example.com/part-2.m4b'",
+        "option ignore_chapters 1",
+    ]
+
+
 def test_no_code_builds_a_loudnorm_filter() -> None:
     """Loudness is measured with ebur128 only, so no source names the loudnorm filter."""
     package = Path(audio_helper.__file__).parents[1]

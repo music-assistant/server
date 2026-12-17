@@ -1203,16 +1203,27 @@ class StreamsAudio:
         if not isinstance(streamdetails.path, list):
             raise InvalidDataError("Multi-file streamdetails requires a list of MultiPartPath")
         parts, seek_position = get_parts_from_position(streamdetails.path, seek_position)
+        # ffmpeg seeks in the first part as it opens it when its duration shows it holds the
+        # position; otherwise ffmpeg reads the parts up to the position and drops that audio
+        first_part_duration = parts[0].duration
+        inpoint = (
+            seek_position if first_part_duration and seek_position < first_part_duration else 0
+        )
         files_list, pass_fds = await self.open_local_files(
             streamdetails, [part.path for part in parts]
         )
 
         # concat input files
         temp_file = f"/tmp/{shortuuid.random(20)}.txt"  # noqa: S108
+        concat_args = ["-safe", "0", "-f", "concat", "-i", temp_file]
+        if seek_position > inpoint:
+            concat_args += ["-ss", str(seek_position)]
         try:
             async with aiofiles.open(temp_file, "w") as f:
                 await f.write(
-                    build_concat_filelist(files_list, verify_ssl=streamdetails.verify_ssl)
+                    build_concat_filelist(
+                        files_list, verify_ssl=streamdetails.verify_ssl, inpoint=inpoint
+                    )
                 )
             async for chunk in get_ffmpeg_stream(
                 audio_input=temp_file,
@@ -1223,16 +1234,7 @@ class StreamsAudio:
                     bit_depth=streamdetails.audio_format.bit_depth,
                     channels=streamdetails.audio_format.channels,
                 ),
-                extra_input_args=[
-                    "-safe",
-                    "0",
-                    "-f",
-                    "concat",
-                    "-i",
-                    temp_file,
-                    "-ss",
-                    str(seek_position),
-                ],
+                extra_input_args=concat_args,
                 pass_fds=pass_fds,
             ):
                 yield chunk
