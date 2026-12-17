@@ -1309,10 +1309,10 @@ stays saved.
 ### WEB-17 · A browser player that goes when its browser disconnects finds its queue settings again
 
 The user sets the queue of a browser player that has not played to repeat, and turns Smart
-Shuffle on for it. When the server restarts while the browser is connected, the browser finds its
-queue as it was. That does not keep the player: when the browser disconnects, its saved queue goes
-and nothing of the player stays stored (WEB-4). The settings of its queue stay: when the browser
-connects again, its queue has Smart Shuffle on.
+Shuffle on for it. When the server stops abruptly (a crash) while the browser is connected, the
+browser finds its queue as it was. That does not keep the player: when the browser disconnects,
+its saved queue goes and nothing of the player stays stored (WEB-4). The settings of its queue
+stay: when the browser connects again, its queue has Smart Shuffle on.
 
 - End-to-end: **possible with** a Sendspin client that connects as a browser player.
 - Proven by: `tests/controllers/player_queues/test_queue_ids.py::test_a_browser_finds_its_queue_by_its_player_id_with_nothing_stored_for_it`
