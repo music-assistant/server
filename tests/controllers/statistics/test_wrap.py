@@ -362,6 +362,8 @@ async def test_wrap_days_count_track_plays_on_local_days(
         wrap.busiest_day.timestamp,
         wrap.busiest_day.value,
     ) == expected
+    # the heatmap shows when the user listens, to radio as well
+    assert sum(point.value for point in wrap.listening_activity) == 110
 
 
 async def test_wrap_new_artists_are_library_artists_first_played_in_the_season(
