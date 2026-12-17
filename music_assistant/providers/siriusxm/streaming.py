@@ -195,7 +195,7 @@ class SiriusXMStreamingManager:
                 track, request.match_info["segment_file"], self.provider.preferred_bitrate
             )
         except ValueError as err:
-            raise web.HTTPBadRequest(text=str(err)) from err
+            raise web.HTTPBadRequest(text="Invalid segment path") from err
         return web.Response(body=segment, content_type="audio/aac")
 
     async def _resolve_track(self, request: web.Request) -> tuple[SxmStream, SxmTrack]:
