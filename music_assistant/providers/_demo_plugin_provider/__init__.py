@@ -445,9 +445,10 @@ class MyDemoPluginprovider(PluginProvider):
         #     self._active_session_id = stream_session_id
         #
         # If allow_player_switch is False and the requesting player is not the
-        # configured target, redirect via mass.player_queues.play_media(target,
-        # uri) and then RAISE so the original (disallowed) request does not
-        # continue into get_stream_details and stream to the wrong player.
+        # configured target, redirect via mass.player_queues.play_media(
+        # mass.player_queues.queue_id_for(target), uri) and then RAISE so the
+        # original (disallowed) request does not continue into get_stream_details
+        # and stream to the wrong player.
         # A player id stored in the config can be a legacy id of a player that was
         # merged into another one: resolve it with mass.players.resolve_player_id()
         # where you read it (see "Legacy Ids" in the players controller README.md).

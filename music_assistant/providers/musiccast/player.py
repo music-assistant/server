@@ -1208,4 +1208,8 @@ class MusicCastPlayer(PlayerProtocol):
     @property
     def _queue_id(self) -> str | None:
         """Return the id of the queue of the player this protocol is attached to."""
-        return self.player.player_id if self.player is not None else None
+        return (
+            self.mass.player_queues.queue_id_for(self.player.player_id)
+            if self.player is not None
+            else None
+        )

@@ -36,6 +36,7 @@ from music_assistant.providers.party import (
     CONF_PREVENT_DUPLICATE_TRACKS,
     PartyPlugin,
 )
+from tests.common import use_queue_id_binding
 
 
 def _create_party_plugin() -> PartyPlugin:
@@ -308,6 +309,7 @@ def _create_session_test_plugin(
     """Create a party plugin with a real get_party_player for session tests."""
     plugin = PartyPlugin.__new__(PartyPlugin)
     plugin.mass = MagicMock()
+    use_queue_id_binding(plugin.mass.player_queues)
     plugin.logger = MagicMock()
     plugin.config = MagicMock()
     plugin._session = None

@@ -50,6 +50,7 @@ from music_assistant.providers.spotify_connect.provider import (
     SpotifyConnectProvider,
     _PlayerDaemon,
 )
+from tests.common import use_queue_id_binding
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -195,6 +196,7 @@ def _make_provider(
     mass.create_task.side_effect = _create_task
     # awaited inline by the deferred play_media trigger
     mass.player_queues.play_media = AsyncMock()
+    use_queue_id_binding(mass.player_queues)
     # a player that keeps no lead to re-sync, unless a test says otherwise
     output = mass.players.get_player.return_value.resolve_output_protocol.return_value
     output.resync_live_source = AsyncMock(return_value=None)

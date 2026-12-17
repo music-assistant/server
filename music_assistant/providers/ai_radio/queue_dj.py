@@ -84,7 +84,7 @@ class AIRadioQueueDJMixin:
         queue_id = str(queue_id).strip()
         if not queue_id:
             raise InvalidDataError("queue_id is required")
-        check_player_access(queue_id)
+        check_player_access(self.mass.player_queues.player_id_for(queue_id))
         if host_id is not None:
             host_id = str(host_id).strip()
             if self._host_posts(host_id):
@@ -103,7 +103,7 @@ class AIRadioQueueDJMixin:
         return {
             queue_id: {"host_id": state.host_id, "station_id": state.station_id}
             for queue_id, state in self._dj_queues.items()
-            if has_player_access(queue_id)
+            if has_player_access(self.mass.player_queues.player_id_for(queue_id))
         }
 
     async def on_queue_start(self, queue_id: str, start_index: int) -> None:
@@ -135,7 +135,7 @@ class AIRadioQueueDJMixin:
         )
         state = self._arm_dj_state(queue_id, host_id, station_id)
         self._armed_show_queues[queue_id] = station_id
-        self.mass.players.keep_player(queue_id)
+        self.mass.players.keep_player(self.mass.player_queues.player_id_for(queue_id))
         self._remove_dj_clips_from(queue_id, start_index)
         try:
             await self._replan_queue(queue_id, start_index=start_index)
@@ -198,7 +198,7 @@ class AIRadioQueueDJMixin:
                 # flipped after cleanup so a racing pass doesn't mark old clips' gaps served
                 armed.ready = True
             # the DJ is set up for its player, which is kept also while a browser or app is away
-            self.mass.players.keep_player(queue_id)
+            self.mass.players.keep_player(self.mass.player_queues.player_id_for(queue_id))
             self._schedule_replan(queue_id)
         return await self.get_queue_dj_status()
 

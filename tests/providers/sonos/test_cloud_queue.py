@@ -50,6 +50,9 @@ def _make_queue_item(item_id: str) -> QueueItem:
 class _FakeQueues:
     """The slice of the player-queues controller the cloud queue reads."""
 
+    queue_id_for = PlayerQueuesController.queue_id_for
+    player_id_for = PlayerQueuesController.player_id_for
+
     def __init__(self, items: list[QueueItem], current_index: int = 0) -> None:
         self.items = items
         self.queue = MagicMock()

@@ -1871,7 +1871,7 @@ class AirPlayStream:
             media is None
             or not media.queue_session_id
             or player.player is None
-            or media.source_id != player.player.player_id
+            or media.source_id != self.mass.player_queues.queue_id_for(player.player.player_id)
         ):
             # the stream of a group plays the queue of the group or its leader, which the
             # group re-join covers; a Sendspin bridge stream has no session

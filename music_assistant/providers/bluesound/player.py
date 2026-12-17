@@ -426,7 +426,11 @@ class BluesoundPlayer(PlayerProtocol):
                 if leader_protocol_id
                 else None
             )
-            self._attr_active_source = leader_player.player_id if leader_player else None
+            self._attr_active_source = (
+                self.mass.player_queues.queue_id_for(leader_player.player_id)
+                if leader_player
+                else None
+            )
 
         self.update_state()
 

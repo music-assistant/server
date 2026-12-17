@@ -92,7 +92,9 @@ async def play(
     target = _resolve_player(mass, player)
     item = await _resolve_media(mass, media, media_type)
     to_play = f"radio_playlist://playlist/{item.uri}" if radio_mode else item
-    await mass.player_queues.play_media(target.player_id, to_play, QueueOption(mode))
+    await mass.player_queues.play_media(
+        mass.player_queues.queue_id_for(target.player_id), to_play, QueueOption(mode)
+    )
     return {"player": target.name, "playing": _compact_item(item)}
 
 

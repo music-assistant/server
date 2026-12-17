@@ -467,7 +467,9 @@ class SnapCastPlayer(PlayerProtocol):
         resume_queue = (
             None
             if was_synced_to or member_client_ids or self.player is None
-            else self.mass.player_queues.get(self.player.player_id)
+            else self.mass.player_queues.get(
+                self.mass.player_queues.queue_id_for(self.player.player_id)
+            )
         )
         resume_item = (
             resume_queue.current_item
@@ -750,7 +752,9 @@ class SnapCastPlayer(PlayerProtocol):
             OUTPUT_PROTOCOL_NATIVE,
         ):
             return
-        queue = self.mass.player_queues.get(self.player.player_id)
+        queue = self.mass.player_queues.get(
+            self.mass.player_queues.queue_id_for(self.player.player_id)
+        )
         if not queue or not queue.active or queue.state != PlaybackState.PLAYING:
             return
         try:

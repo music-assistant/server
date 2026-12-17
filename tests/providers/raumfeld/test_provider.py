@@ -26,6 +26,7 @@ from music_assistant.providers.raumfeld.constants import (
 from music_assistant.providers.raumfeld.host import Devices, RaumfeldHost, Room, ZoneConfig
 from music_assistant.providers.raumfeld.player import RaumfeldPlayer
 from music_assistant.providers.raumfeld.provider import RaumfeldPlayerProvider
+from tests.common import use_queue_id_binding
 
 _LOCATION = "http://192.168.1.42:54730/renderer.xml"
 _ZONE_LOCATION = "http://192.168.1.41:56766/zone-1.xml"
@@ -485,6 +486,7 @@ def _zone_provider(
     _host_mock(provider).location.return_value = None
     mass = MagicMock()
     mass.players.get_protocol.side_effect = by_id.get
+    use_queue_id_binding(mass.player_queues)
     # a task a player starts (a rate check after a join) is not run unless a test runs it
     mass.create_task.side_effect = lambda coro: coro.close()
     provider.mass = mass

@@ -992,7 +992,11 @@ class SnapCastProvider(PlayerProvider):
 
     async def _is_shared_group_stream(self, media: PlayerMedia) -> bool:
         """Return whether media is the one stream a group renders for all of its members."""
-        if not media.source_id or not (group := self.mass.players.get_player(media.source_id)):
+        if not media.source_id or not (
+            group := self.mass.players.get_player(
+                self.mass.player_queues.player_id_for(media.source_id)
+            )
+        ):
             return False
         if (protocol := group.own_protocol) is None:
             return False

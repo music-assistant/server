@@ -622,7 +622,7 @@ class UniversalGroupPlayer(PlayerProtocol):
             ),
             media_type=MediaType.FLOW_STREAM,
             title=self.display_name,
-            source_id=group_player_id,
+            source_id=self.mass.player_queues.queue_id_for(group_player_id),
             queue_session_id=self.stream.session_id,
             custom_data={
                 "ugp_player_id": group_player_id,
