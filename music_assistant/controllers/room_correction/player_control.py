@@ -289,7 +289,11 @@ class PlayerControl(SessionBase):
         if self._plays_other():
             self._playback_taken = True
         # what plays now was started by someone else, who keeps it, as a group keeps its player
-        if self._playback_taken or self.grouped:
+        if self._playback_taken:
+            # it may have started without the DSP while the bypass was set
+            await self.mass.config.follow_dsp_change(self.player_id)
+            return
+        if self.grouped:
             return
         try:
             await self._send_stop()
