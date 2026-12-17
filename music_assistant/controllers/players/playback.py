@@ -194,6 +194,16 @@ class PlaybackMixin(_PlayerControllerBase):
             player = self._get_player_with_redirect(player_id)
             # the player can have joined a group while waiting for the lock
             self.check_player_access(self.get_playback_owner(player).player_id)
+            if source is not None:
+                source = self._held_source_id(source)
+            # media handed back as a client received it; a live source keeps its player's id
+            if (
+                media is not None
+                and media.source_id
+                and media.media_type != MediaType.AUDIO_SOURCE
+                and (held_source_id := self._held_source_id(media.source_id)) != media.source_id
+            ):
+                media = replace(media, source_id=held_source_id)
             await self._handle_cmd_resume(player.player_id, source, media)
 
     @api_command("players/cmd/seek", required_scope=Scope.PLAYERS_CONTROL)
@@ -1280,3 +1290,15 @@ class PlaybackMixin(_PlayerControllerBase):
                 ),
             )
         return None
+
+    def _held_source_id(self, source: str) -> str:
+        """
+        Return the id a player holds a source under as its active source.
+
+        A client names a queue by the id of its player, or by a legacy id of that player, where
+        the player holds the queue's own id. Any other source keeps the id it is named by.
+
+        :param source: The id of the source, as a client names it.
+        """
+        queue_id = self.mass.player_queues.queue_id_for(self.resolve_player_id(source))
+        return queue_id if self.mass.player_queues.get(queue_id) is not None else source

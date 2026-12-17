@@ -97,13 +97,16 @@ async def test_a_source_selected_while_stopped_is_kept(scenario: Scenario) -> No
     _speaker, player_id = await _stopped_player(scenario)
     kitchen = scenario.provider("sonos").protocol("RINCON_KITCHEN", "Kitchen", identifiers=KITCHEN)
     await scenario.register(kitchen)
-    other_queue = scenario.single_player(kitchen).player_id
+    kitchen_id = scenario.single_player(kitchen).player_id
 
     await scenario.advance(1)
-    await scenario.mass.players.select_source(player_id, other_queue)
+    # a client names the queue of the kitchen by the id of its player
+    await scenario.mass.players.select_source(player_id, kitchen_id)
     await scenario.idle()
 
-    assert _active_source(scenario, player_id) == other_queue
+    assert _active_source(scenario, player_id) == scenario.mass.player_queues.queue_id_for(
+        kitchen_id
+    )
 
 
 @pytest.mark.parametrize("device", ["is back", "never came"])
