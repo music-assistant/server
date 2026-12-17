@@ -90,6 +90,9 @@ _QUEUE_ID_METHODS = (
     "player_id_for",
     "ensure_queue_id",
     "_new_queue_id",
+    "_is_free_queue_id",
+    "_stored_player_configs",
+    "_store_queue_id_link",
     "_bind_queue_id",
 )
 
@@ -444,6 +447,8 @@ def use_queue_id_binding(queues: Any) -> None:
     """
     for links in _QUEUE_ID_LINKS:
         setattr(queues, links, {})
+    queues._unsaved_queue_ids = set()
+    queues._adoption_locks = {}
     if not issubclass(type(queues), PlayerQueuesController):
         queues._mint_queue_ids = PlayerQueuesController._mint_queue_ids
         for method in _QUEUE_ID_METHODS:

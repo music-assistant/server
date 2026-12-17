@@ -10,25 +10,33 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import json
 import os
+import shutil
 import sqlite3
+import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
 import pytest
 from music_assistant_models.enums import IdentifierType, RepeatMode
+from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.constants import (
     CONF_LEGACY_IDS,
+    CONF_MAX_VOLUME,
+    CONF_MIN_VOLUME,
     CONF_PLAYER_QUEUE_IDS,
     CONF_PLAYER_QUEUES,
     CONF_PLAYERS,
     DB_TABLE_CACHE,
 )
 from music_assistant.controllers.cache import CacheController
+from music_assistant.controllers.config import ConfigController
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.constants import (
     CACHE_CATEGORY_PLAYER_QUEUE_ITEMS,
@@ -176,17 +184,39 @@ def test_a_dropped_link_maps_both_ways_until_the_player_registers_again(
     mint_queue_ids(True)
     queues = bare_queue_controller()
     queues.mass = MagicMock()
-    queues.mass.config.get.return_value = None
+    stored: dict[str, Any] = {CONF_PLAYERS: {"p1": {}}}
+    queues.mass.config.get.side_effect = stored.get
+    queues.mass.config.set.side_effect = stored.__setitem__
+    queues.mass.config.remove.side_effect = stored.pop
     queue_id = queues.ensure_queue_id("p1")
+    assert stored[CONF_PLAYER_QUEUE_IDS] == {"p1": queue_id}
 
     queues.forget_queue_config("p1")
 
-    queues.mass.config.remove.assert_any_call(f"{CONF_PLAYER_QUEUE_IDS}/p1")
+    assert CONF_PLAYER_QUEUE_IDS not in stored
     assert queues.queue_id_for("p1") == queue_id
     assert queues.player_id_for(queue_id) == "p1"
     new_queue_id = queues.ensure_queue_id("p1")
     assert new_queue_id != queue_id
     assert queues.queue_id_for("p1") == new_queue_id
+
+
+def test_a_player_without_a_stored_config_gets_its_queue_id_back(
+    mint_queue_ids: Callable[[bool], None],
+) -> None:
+    """The queue id of a player without a stored config follows from its id, and is not stored."""
+    mint_queue_ids(True)
+    queues = bare_queue_controller()
+    queues.mass = MagicMock()
+    queues.mass.config.get.side_effect = lambda _key, default=None: default
+    queue_id = queues.ensure_queue_id("web_1")
+    assert queue_id == _derived_queue_id("web_1")
+
+    queues.forget_queue_config("web_1")
+
+    assert queues.ensure_queue_id("web_1") == queue_id
+    assert queues.player_id_for(queue_id) == "web_1"
+    queues.mass.config.set.assert_not_called()
 
 
 def test_a_new_queue_id_is_not_a_player_id_or_a_queue_id_already_known(
@@ -256,17 +286,16 @@ async def test_what_an_older_server_saved_replaces_the_queue(
     """
     After a downgrade and an upgrade, the queue and settings an older server saved win, whole.
 
-    Its state and items replace those of the queue id; a state without items empties the queue
+    Its state and items replace those of the queue id; a state without items replaces the state
     when the queue id holds no items either.
     """
     mint_queue_ids(True)
     player_id = await _kitchen(scenario)
     queue_id = scenario.mass.player_queues.queue_id_for(player_id)
-    new_queue = _saved_queue(queue_id, "new")
+    new_queue = _saved_queue(queue_id, "new", RepeatMode.OFF)
+    old_queue = _saved_queue(player_id, "old", RepeatMode.ONE)
     if not with_items:
         new_queue.pop((queue_id, ITEMS))
-    old_queue = _saved_queue(player_id, "old")
-    if not with_items:
         old_queue.pop((player_id, ITEMS))
     await _restart_on(
         scenario,
@@ -282,27 +311,36 @@ async def test_what_an_older_server_saved_replaces_the_queue(
     await scenario.idle()
 
     assert scenario.mass.player_queues.queue_id_for(player_id) == queue_id
-    _assert_queue(scenario, queue_id, ["old_1", "old_2"] if with_items else [])
+    queue = _assert_queue(scenario, queue_id, ["old_1", "old_2"] if with_items else [])
+    assert queue.repeat_mode == RepeatMode.ONE
     assert {key for key, _category in await _rows(scenario)} == {queue_id}
     assert _queue_settings_of(scenario, player_id, queue_id) == (None, "enabled")
 
 
-async def test_a_queue_an_older_server_only_started_leaves_the_queue_as_it_is(
+@pytest.mark.parametrize("old_items", ["no items row", "an empty list"])
+async def test_an_empty_queue_an_older_server_saved_leaves_the_queue_as_it_is(
     scenario: Scenario,  # noqa: F811
     mint_queue_ids: Callable[[bool], None],
+    old_items: str,
 ) -> None:
-    """A state without items under the player id is dropped when the queue id holds items."""
+    """
+    A queue without items under the player id is dropped when the queue id holds items.
+
+    An older server saves such a queue when it starts on the data of a newer one, whose queue
+    it does not see: at its first stop a state alone, at its next stop also an empty list.
+    """
     mint_queue_ids(True)
     player_id = await _kitchen(scenario)
     queue_id = scenario.mass.player_queues.queue_id_for(player_id)
     await _restart_on(scenario, rows=_saved_queue(queue_id, "new"))
-    old_queue = _saved_queue(player_id, "old")
-    old_queue.pop((player_id, ITEMS))
+    old_queue = _saved_queue(player_id, "old", RepeatMode.ONE)
+    old_queue[player_id, ITEMS] = [] if old_items == "an empty list" else None
 
     await _restart_on(scenario, rows=old_queue)
     await scenario.idle()
 
-    _assert_queue(scenario, queue_id, ["new_1", "new_2"])
+    queue = _assert_queue(scenario, queue_id, ["new_1", "new_2"])
+    assert queue.repeat_mode == RepeatMode.ALL
     assert set(await _rows(scenario)) == {(queue_id, STATE), (queue_id, ITEMS)}
 
 
@@ -330,7 +368,7 @@ async def test_items_without_a_state_under_the_player_id_stay_until_the_player_g
     assert await _rows(scenario) == {}
 
 
-@pytest.mark.parametrize("broken", ["settings", "saved queue"])
+@pytest.mark.parametrize("broken", ["settings", "values", "saved queue"])
 async def test_broken_stored_data_gives_defaults_or_an_empty_queue_and_never_fails(
     scenario: Scenario,  # noqa: F811
     mint_queue_ids: Callable[[bool], None],
@@ -344,6 +382,9 @@ async def test_broken_stored_data_gives_defaults_or_an_empty_queue_and_never_fai
     if broken == "settings":
         settings = "no mapping"
         scenario.expect_log(f"Dropping the queue settings of {player_id}")
+    elif broken == "values":
+        settings = {"queue_id": player_id, "values": 42}
+        scenario.expect_log(f"Dropping the queue settings of {player_id}")
     else:
         rows[player_id, STATE] = "no mapping"
         scenario.expect_log("Failed to restore the queue(items) for")
@@ -354,9 +395,10 @@ async def test_broken_stored_data_gives_defaults_or_an_empty_queue_and_never_fai
 
     queue_id = scenario.mass.player_queues.queue_id_for(player_id)
     assert scenario.player(player_id) is not None
-    if broken == "settings":
+    if broken in ("settings", "values"):
         _assert_queue(scenario, queue_id, ["old_1", "old_2"])
         assert _queue_settings_of(scenario, player_id, queue_id) == (None, None)
+        scenario.mass.config.get_player_queue_config(queue_id)
     else:
         _assert_queue(scenario, queue_id, [])
         assert _queue_settings_of(scenario, player_id, queue_id) == (None, "enabled")
@@ -367,89 +409,174 @@ async def test_broken_stored_data_gives_defaults_or_an_empty_queue_and_never_fai
     ("stored_ids", "log"),
     [
         ("no mapping", "Dropping the stored queue ids"),
+        (None, None),
         ({"{player}": 5}, "Dropping the stored queue id 5"),
         ({"{player}": "mq_p1"}, "Dropping the stored queue id 'mq_p1'"),
         (
             {"{player}": "mq_0123456789abcdef", "other": "mq_0123456789abcdef"},
             "Dropping the stored queue id 'mq_0123456789abcdef'",
         ),
+        ({"a/b": 42, "a": None}, "Dropping the stored queue id 42 of a/b"),
+        ({"a/b": "mq_000000000000000a"}, "Dropping the stored queue id 'mq_000000000000000a'"),
     ],
 )
 async def test_a_stored_queue_id_that_is_not_valid_is_replaced(
     scenario: Scenario,  # noqa: F811
     mint_queue_ids: Callable[[bool], None],
     stored_ids: Any,
-    log: str,
+    log: str | None,
 ) -> None:
-    """A link of the wrong type or shape, or one of two to one queue id, is dropped and redone."""
+    """
+    A link of the wrong type or shape, or one of two to one queue id, is dropped and redone.
+
+    So is a key that reads as a path in the settings, and a tree that is null or no mapping.
+    """
     mint_queue_ids(True)
     player_id = await _kitchen(scenario)
     if isinstance(stored_ids, dict):
         stored_ids = {
             key.replace("{player}", player_id): value for key, value in stored_ids.items()
         }
-    scenario.expect_log(log)
-    await scenario.seed_config({CONF_PLAYER_QUEUE_IDS: None})
-    await scenario.seed_config({CONF_PLAYER_QUEUE_IDS: stored_ids})
+    if log:
+        scenario.expect_log(log)
+    await _restart_on(scenario, raw={CONF_PLAYER_QUEUE_IDS: stored_ids})
     await scenario.idle()
 
     queue_id = scenario.mass.player_queues.queue_id_for(player_id)
     assert QUEUE_ID_PATTERN.fullmatch(queue_id)
-    assert queue_id != "mq_0123456789abcdef"
+    assert queue_id not in ("mq_0123456789abcdef", "mq_000000000000000a")
     assert scenario.mass.player_queues.get(queue_id) is not None
     await scenario.mass.config.async_save()
     assert _stored(scenario)[CONF_PLAYER_QUEUE_IDS] == {player_id: queue_id}
 
 
+@pytest.mark.parametrize("links", ["to itself", "to the player of another link"])
+async def test_a_stored_link_that_names_the_id_of_another_link_is_dropped(
+    scenario: Scenario,  # noqa: F811
+    mint_queue_ids: Callable[[bool], None],
+    links: str,
+) -> None:
+    """
+    A link whose queue id is the player id of a link, or the other way round, is not used.
+
+    The settings stored under those ids stay where they are; a player of such a link gets a new
+    queue id and its own settings move there.
+    """
+    mint_queue_ids(True)
+    player_id = await _kitchen(scenario)
+    other = "mq_000000000000000b"
+    stored_ids = (
+        {other: other} if links == "to itself" else {player_id: other, other: "mq_000000000000000c"}
+    )
+    scenario.expect_log("Dropping the stored queue id")
+    await _restart_on(
+        scenario,
+        config={
+            CONF_PLAYER_QUEUES: {
+                player_id: _queue_settings(player_id, "enabled"),
+                other: _queue_settings(other, "disabled"),
+            }
+        },
+        raw={CONF_PLAYER_QUEUE_IDS: stored_ids},
+    )
+    await scenario.idle()
+
+    queue_id = scenario.mass.player_queues.queue_id_for(player_id)
+    assert queue_id not in (other, "mq_000000000000000c")
+    assert _queue_settings_of(scenario, player_id, queue_id) == (None, "enabled")
+    queue_configs = scenario.mass.config.get(CONF_PLAYER_QUEUES)
+    assert queue_configs[other]["values"][CONF_SMART_SHUFFLE_ENABLED] == "disabled"
+    assert "mq_000000000000000c" not in queue_configs
+    await scenario.mass.config.async_save()
+    assert _stored(scenario)[CONF_PLAYER_QUEUE_IDS] == {player_id: queue_id}
+
+
+async def test_settings_of_a_queue_id_that_are_no_mapping_give_defaults(
+    scenario: Scenario,  # noqa: F811
+    mint_queue_ids: Callable[[bool], None],
+) -> None:
+    """Broken settings stored under a queue id are dropped at the start; the queue stays."""
+    mint_queue_ids(True)
+    player_id = await _kitchen(scenario)
+    queue_id = scenario.mass.player_queues.queue_id_for(player_id)
+    scenario.expect_log(f"Dropping the queue settings of {queue_id}")
+
+    await _restart_on(
+        scenario,
+        config={CONF_PLAYER_QUEUES: {queue_id: [1, 2]}},
+        rows=_saved_queue(queue_id, "new"),
+    )
+    await scenario.idle()
+
+    _assert_queue(scenario, queue_id, ["new_1", "new_2"])
+    config = scenario.mass.config.get_player_queue_config(queue_id)
+    assert config.get_value(CONF_SMART_SHUFFLE_ENABLED) == "global"
+    assert queue_id not in scenario.mass.config.get(CONF_PLAYER_QUEUES)
+
+
+async def test_null_settings_trees_do_not_stop_a_removal(
+    scenario: Scenario,  # noqa: F811
+    mint_queue_ids: Callable[[bool], None],
+) -> None:
+    """A player whose queue settings tree is null can still be removed, with its saved queue."""
+    mint_queue_ids(True)
+    player_id = await _kitchen(scenario)
+    queue_id = scenario.mass.player_queues.queue_id_for(player_id)
+    await _restart_on(scenario, raw={CONF_PLAYER_QUEUES: None}, rows=_saved_queue(queue_id, "new"))
+    await scenario.idle()
+
+    scenario.set_present("RINCON_KITCHEN", False)
+    await scenario.remove(player_id)
+    await scenario.idle()
+
+    assert scenario.player(player_id) is None
+    assert await _rows(scenario) == {}
+
+
 # --- A crash during the move ---
 
 
+@pytest.mark.parametrize("target", ["empty", "with a queue of its own"])
 @pytest.mark.parametrize(
-    "boundary",
-    [
-        "before the link is saved",
-        "before the move",
-        "between the delete and the update",
-        "after the move",
-    ],
+    "boundary", ["before the move", "between the delete and the update", "after the move"]
 )
 async def test_a_start_after_a_crash_during_the_move_finishes_it(
     scenario: Scenario,  # noqa: F811
     mint_queue_ids: Callable[[bool], None],
     monkeypatch: pytest.MonkeyPatch,
     boundary: str,
+    target: str,
 ) -> None:
     """
     A start from what was on disk at any step of the move ends with the whole queue under its id.
 
-    A user change after that start stays: nothing left under the player id comes back over it.
+    Also when the queue id held a queue of its own, which the move replaces. A user change after
+    that start stays: nothing left under the player id comes back over it.
     """
-    mint_queue_ids(False)
+    mint_queue_ids(target != "empty")
     player_id = await _kitchen(scenario)
-    await _restart_on(
-        scenario,
-        config={CONF_PLAYER_QUEUES: {player_id: _queue_settings(player_id)}},
-        rows=_saved_queue(player_id, "old"),
-    )
+    queue_id = scenario.mass.player_queues.queue_id_for(player_id)
+    rows = _saved_queue(player_id, "old")
+    if target != "empty":
+        rows |= _saved_queue(queue_id, "new", RepeatMode.OFF)
     mint_queue_ids(True)
     durable: list[_Durable] = []
-    if boundary == "before the link is saved":
-        await scenario._shutdown()
-        durable.append(_Durable(scenario._settings_file.read_text(), await _rows_on_disk(scenario)))
-        await scenario._boot()
-    else:
-        _crash_at(scenario, monkeypatch, boundary, durable)
-        scenario.expect_log(f"Failed to move the saved queue of {player_id}")
-        await scenario.restart()
+    _crash_at(scenario, monkeypatch, boundary, durable)
+    scenario.expect_log(f"Failed to move the saved queue of {player_id}")
+    await _restart_on(
+        scenario, config={CONF_PLAYER_QUEUES: {player_id: _queue_settings(player_id)}}, rows=rows
+    )
     await scenario.idle()
     assert durable
+    _assert_rows_have_links(durable[0])
 
     await _restart_from(scenario, durable[0])
     await scenario.idle()
 
     queue_id = scenario.mass.player_queues.queue_id_for(player_id)
     assert QUEUE_ID_PATTERN.fullmatch(queue_id)
-    _assert_queue(scenario, queue_id, ["old_1", "old_2"])
+    queue = _assert_queue(scenario, queue_id, ["old_1", "old_2"])
+    assert queue.repeat_mode == RepeatMode.ALL
     assert set(await _rows(scenario)) == {(queue_id, STATE), (queue_id, ITEMS)}
     assert _queue_settings_of(scenario, player_id, queue_id) == (None, "enabled")
 
@@ -467,37 +594,230 @@ async def test_a_start_after_a_crash_during_the_move_finishes_it(
     assert set(await _rows(scenario)) == {(queue_id, STATE), (queue_id, ITEMS)}
 
 
-async def test_a_start_after_a_crash_once_an_older_state_was_dropped_keeps_the_queue(
+@pytest.mark.parametrize("old_items", ["no items row", "an empty list"])
+async def test_a_start_after_a_crash_once_an_empty_older_queue_was_dropped_keeps_the_queue(
     scenario: Scenario,  # noqa: F811
     mint_queue_ids: Callable[[bool], None],
     monkeypatch: pytest.MonkeyPatch,
+    old_items: str,
 ) -> None:
-    """A crash right after the state an older server only started was dropped leaves the queue."""
+    """A crash at any step of dropping an empty queue an older server saved leaves the queue."""
     mint_queue_ids(True)
     player_id = await _kitchen(scenario)
     queue_id = scenario.mass.player_queues.queue_id_for(player_id)
     await _restart_on(scenario, rows=_saved_queue(queue_id, "new"))
     old_queue = _saved_queue(player_id, "old")
-    old_queue.pop((player_id, ITEMS))
+    old_queue[player_id, ITEMS] = [] if old_items == "an empty list" else None
     durable: list[_Durable] = []
     delete = CacheController.delete
 
-    async def crash(self: CacheController, key: str | None, *args: Any, **kwargs: Any) -> None:
+    async def snapshot(self: CacheController, key: str | None, *args: Any, **kwargs: Any) -> None:
         await delete(self, key, *args, **kwargs)
-        if key == player_id and not durable:
-            durable.append(await _durable(scenario, self.database))
-            raise _CrashError
+        if key == player_id:
+            durable.append(await _durable(scenario))
 
-    monkeypatch.setattr(CacheController, "delete", crash)
-    scenario.expect_log(f"Failed to move the saved queue of {player_id}")
+    monkeypatch.setattr(CacheController, "delete", snapshot)
     await _restart_on(scenario, rows=old_queue)
     await scenario.idle()
+    monkeypatch.setattr(CacheController, "delete", delete)
+    assert durable
 
-    await _restart_from(scenario, durable[0])
+    for moment in durable:
+        await _restart_from(scenario, moment)
+        await scenario.idle()
+
+        _assert_queue(scenario, queue_id, ["new_1", "new_2"])
+        assert set(await _rows(scenario)) == {(queue_id, STATE), (queue_id, ITEMS)}
+
+
+@pytest.mark.parametrize("old_rows", [True, False])
+async def test_nothing_is_saved_under_a_queue_id_before_its_link_is_on_disk(
+    scenario: Scenario,  # noqa: F811
+    mint_queue_ids: Callable[[bool], None],
+    monkeypatch: pytest.MonkeyPatch,
+    old_rows: bool,
+) -> None:
+    """
+    While the settings can not be saved, a new queue lives in memory and its old rows stay.
+
+    A start from what is on disk then has the old queue. Once a save works, the link is stored
+    first and the queue is saved under its id.
+    """
+    mint_queue_ids(False)
+    player_id = await _kitchen(scenario)
+    if old_rows:
+        await _restart_on(scenario, rows=_saved_queue(player_id, "old"))
+    await scenario.disable(player_id)
+    before = await _durable(scenario)
+    mint_queue_ids(True)
+    failing = _fail_settings_saves_with_links(monkeypatch)
+    scenario.expect_log("Failed to store the queue id of")
+    scenario.expect_log("No space left on device")
+
+    await scenario.enable(player_id)
+    await scenario.idle()
+    queue_id = scenario.mass.player_queues.queue_id_for(player_id)
+    await scenario.mass.player_queues.set_repeat(queue_id, RepeatMode.ONE)
+    await scenario.saved_queue(queue_id)
+
+    queue = _assert_queue(scenario, queue_id, ["old_1", "old_2"] if old_rows else [])
+    assert queue.repeat_mode == RepeatMode.ONE
+    on_disk = await _durable(scenario)
+    assert CONF_PLAYER_QUEUE_IDS not in json.loads(on_disk.settings)
+    assert {row["key"] for row in on_disk.rows} == {player_id}
+    if old_rows:
+        assert on_disk.rows == before.rows
+
+    failing.clear()
+    await scenario.saved_queue(queue_id)
+
+    on_disk = await _durable(scenario)
+    assert json.loads(on_disk.settings)[CONF_PLAYER_QUEUE_IDS] == {player_id: queue_id}
+    assert set(await _rows(scenario)) == {(queue_id, STATE), (queue_id, ITEMS)}
+    await scenario.restart()
+    await scenario.idle()
+    queue = _assert_queue(scenario, queue_id, ["old_1", "old_2"] if old_rows else [])
+    assert queue.repeat_mode == RepeatMode.ONE
+
+
+async def test_a_start_after_a_crash_before_the_link_is_on_disk_has_the_old_queue(
+    scenario: Scenario,  # noqa: F811
+    mint_queue_ids: Callable[[bool], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A crash while the link could not be saved yet leaves the old queue under the player id."""
+    mint_queue_ids(False)
+    player_id = await _kitchen(scenario)
+    await _restart_on(
+        scenario,
+        config={CONF_PLAYER_QUEUES: {player_id: _queue_settings(player_id)}},
+        rows=_saved_queue(player_id, "old"),
+    )
+    await scenario.disable(player_id)
+    mint_queue_ids(True)
+    failing = _fail_settings_saves_with_links(monkeypatch)
+    scenario.expect_log("Failed to store the queue id of")
+    scenario.expect_log("No space left on device")
+    await scenario.enable(player_id)
+    await scenario.idle()
+    await scenario.saved_queue(scenario.mass.player_queues.queue_id_for(player_id))
+    durable = await _durable(scenario)
+    failing.clear()
+
+    await _restart_from(scenario, durable)
     await scenario.idle()
 
-    _assert_queue(scenario, queue_id, ["new_1", "new_2"])
+    queue_id = scenario.mass.player_queues.queue_id_for(player_id)
+    _assert_queue(scenario, queue_id, ["old_1", "old_2"])
     assert set(await _rows(scenario)) == {(queue_id, STATE), (queue_id, ITEMS)}
+    assert _queue_settings_of(scenario, player_id, queue_id) == (None, "enabled")
+
+
+async def test_the_first_save_of_a_new_queue_finds_its_link_on_disk(
+    scenario: Scenario,  # noqa: F811
+    mint_queue_ids: Callable[[bool], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While the save of the link waits, nothing is saved under the new queue id."""
+    mint_queue_ids(True)
+    durable: list[_Durable] = []
+    set_entry = CacheController.set
+
+    async def snapshot(self: CacheController, key: str, *args: Any, **kwargs: Any) -> None:
+        if QUEUE_ID_PATTERN.fullmatch(key):
+            durable.append(await _durable(scenario))
+        await set_entry(self, key, *args, **kwargs)
+
+    monkeypatch.setattr(CacheController, "set", snapshot)
+    sonos = await scenario.add_provider("sonos")
+    speaker = sonos.protocol("RINCON_KITCHEN", "Kitchen")
+    held = _hold_settings_saves(monkeypatch)
+    registration = asyncio.create_task(scenario.register(speaker))
+    await scenario.settle()
+    player_id = scenario.single_player(speaker).player_id
+    queue_id = scenario.mass.player_queues.queue_id_for(player_id)
+    await scenario.saved_queue(queue_id)
+    assert not durable
+
+    held.release_all()
+    await registration
+    await scenario.idle()
+    await scenario.mass.player_queues.set_repeat(queue_id, RepeatMode.ONE)
+    await scenario.saved_queue(queue_id)
+
+    assert durable
+    for moment in durable:
+        assert json.loads(moment.settings)[CONF_PLAYER_QUEUE_IDS] == {player_id: queue_id}
+
+
+# --- Registrations and removals that overlap the move ---
+
+
+async def test_two_registrations_of_one_player_during_its_move_keep_its_saved_queue(
+    scenario: Scenario,  # noqa: F811
+    mint_queue_ids: Callable[[bool], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player disabled and enabled again while its queue moves keeps its old queue, whole."""
+    mint_queue_ids(False)
+    player_id = await _kitchen(scenario)
+    await _restart_on(scenario, rows=_saved_queue(player_id, "old"))
+    await scenario.disable(player_id)
+    mint_queue_ids(True)
+    held = _hold_settings_saves(monkeypatch)
+
+    config = scenario.mass.config
+    first = asyncio.create_task(config.save_player_config(player_id, {"enabled": True}))
+    await scenario.settle()
+    await config.save_player_config(player_id, {"enabled": False})
+    second = asyncio.create_task(config.save_player_config(player_id, {"enabled": True}))
+    await scenario.settle()
+    # the first registration moves the rows before the second one goes on
+    while held.waiting and (player_id, STATE) in await _rows(scenario):
+        held.release_next()
+        await scenario.settle()
+    held.release_all()
+    await asyncio.gather(first, second)
+    await scenario.idle()
+
+    queue_id = scenario.mass.player_queues.queue_id_for(player_id)
+    _assert_queue(scenario, queue_id, ["old_1", "old_2"])
+    assert set(await _rows(scenario)) == {(queue_id, STATE), (queue_id, ITEMS)}
+
+
+async def test_a_player_removed_while_its_queue_moves_leaves_nothing_behind(
+    scenario: Scenario,  # noqa: F811
+    mint_queue_ids: Callable[[bool], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A removal while the link is being saved deletes the queue under both ids, and the link."""
+    mint_queue_ids(False)
+    player_id = await _kitchen(scenario)
+    await _restart_on(
+        scenario,
+        config={CONF_PLAYER_QUEUES: {player_id: _queue_settings(player_id)}},
+        rows=_saved_queue(player_id, "old"),
+    )
+    await scenario.disable(player_id)
+    mint_queue_ids(True)
+    held = _hold_settings_saves(monkeypatch)
+    enable = asyncio.create_task(
+        scenario.mass.config.save_player_config(player_id, {"enabled": True})
+    )
+    await scenario.settle()
+
+    scenario.set_present("RINCON_KITCHEN", False)
+    removal = asyncio.create_task(scenario.mass.players.remove(player_id))
+    await scenario.settle()
+    held.release_all()
+    await asyncio.gather(enable, removal, return_exceptions=True)
+    await scenario.idle()
+    await scenario.mass.config.async_save()
+
+    assert await _rows(scenario) == {}
+    stored = _stored(scenario)
+    assert stored.get(CONF_PLAYER_QUEUE_IDS, {}) == {}
+    assert stored.get(CONF_PLAYER_QUEUES, {}) == {}
 
 
 # --- Removal ---
@@ -622,15 +942,17 @@ async def test_a_merge_deletes_the_queue_of_the_absorbed_player_and_keeps_the_ot
 
 
 @pytest.mark.parametrize("with_settings", [True, False])
-async def test_a_browser_that_goes_keeps_its_link_only_with_queue_settings(
+async def test_a_browser_finds_its_queue_by_its_player_id_with_nothing_stored_for_it(
     scenario: Scenario,  # noqa: F811
     mint_queue_ids: Callable[[bool], None],
     with_settings: bool,
 ) -> None:
     """
-    The saved queue of a browser player goes with it; its link stays only for its settings.
+    The queue of a player without a stored config has an id that follows from its player id.
 
-    A browser that comes back then has its queue settings again, under the same queue id.
+    No link is stored for it. A browser that comes back gets that id again, so it finds its
+    saved queue after a crash and its queue settings after it left; its saved queue goes
+    when it leaves.
     """
     mint_queue_ids(True)
     sendspin = await scenario.add_provider("sendspin")
@@ -639,31 +961,145 @@ async def test_a_browser_that_goes_keeps_its_link_only_with_queue_settings(
     await scenario.idle()
     player_id = scenario.single_player(browser).player_id
     queue_id = scenario.mass.player_queues.queue_id_for(player_id)
-    await scenario.mass.player_queues.set_repeat(queue_id, RepeatMode.ALL)
+    assert queue_id == _derived_queue_id(player_id)
+    await scenario.mass.player_queues.set_repeat(queue_id, RepeatMode.ONE)
     if with_settings:
         await scenario.mass.config.save_player_queue_config(
             queue_id, {CONF_SMART_SHUFFLE_ENABLED: "enabled"}
         )
     await scenario.saved_queue(queue_id)
     assert (queue_id, STATE) in await _rows(scenario)
+    assert await scenario.stored_config_mentioning(player_id) == []
+    assert CONF_PLAYER_QUEUE_IDS not in _stored(scenario)
+
+    # the server stops at once, so nothing drops the browser
+    await _restart_from(scenario, await _durable(scenario))
+    await scenario.register(scenario.protocol("sendspin_web_3f2a"))
+    await scenario.idle()
+
+    assert scenario.mass.player_queues.queue_id_for(player_id) == queue_id
+    queue = scenario.mass.player_queues.get(queue_id)
+    assert queue is not None
+    assert queue.repeat_mode == RepeatMode.ONE
+
+    await scenario.unregister(scenario.protocol("sendspin_web_3f2a"))
+    await scenario.idle()
+
+    assert await _rows(scenario) == {}
+    assert await scenario.stored_config_mentioning(player_id) == []
+    assert CONF_PLAYER_QUEUE_IDS not in _stored(scenario)
+    await scenario.register(scenario.protocol("sendspin_web_3f2a"))
+    await scenario.idle()
+    assert scenario.mass.player_queues.queue_id_for(player_id) == queue_id
+    assert _queue_settings_of(scenario, player_id, queue_id) == (
+        None,
+        "enabled" if with_settings else None,
+    )
+
+
+@pytest.mark.parametrize("with_settings", [True, False])
+async def test_a_browser_whose_queue_id_is_taken_gets_a_stored_one_until_it_goes(
+    scenario: Scenario,  # noqa: F811
+    mint_queue_ids: Callable[[bool], None],
+    with_settings: bool,
+) -> None:
+    """
+    A browser whose queue id another player has gets a new one, which is stored.
+
+    It goes again when the browser leaves without queue settings; with them it stays.
+    """
+    mint_queue_ids(True)
+    player_id = await _kitchen(scenario)
+    taken = _derived_queue_id("sendspin_web_3f2a")
+    await _restart_on(scenario, raw={CONF_PLAYER_QUEUE_IDS: {player_id: taken}})
+    await scenario.idle()
+    sendspin = await scenario.add_provider("sendspin")
+    browser = sendspin.protocol("sendspin_web_3f2a", "Web Browser", session_only=True, **WEB_PLAYER)
+    await scenario.register(browser)
+    await scenario.idle()
+    browser_id = scenario.single_player(browser).player_id
+    queue_id = scenario.mass.player_queues.queue_id_for(browser_id)
+
+    assert QUEUE_ID_PATTERN.fullmatch(queue_id)
+    assert queue_id != taken
+    assert _stored(scenario)[CONF_PLAYER_QUEUE_IDS] == {player_id: taken, browser_id: queue_id}
+    if with_settings:
+        await scenario.mass.config.save_player_queue_config(
+            queue_id, {CONF_SMART_SHUFFLE_ENABLED: "enabled"}
+        )
 
     await scenario.unregister(browser)
     await scenario.idle()
     await scenario.mass.config.async_save()
 
-    assert await _rows(scenario) == {}
-    stored = _stored(scenario)
-    if with_settings:
-        assert stored[CONF_PLAYER_QUEUE_IDS] == {player_id: queue_id}
-        await scenario.register(scenario.protocol("sendspin_web_3f2a"))
-        await scenario.idle()
-        assert scenario.mass.player_queues.queue_id_for(player_id) == queue_id
-        assert _queue_settings_of(scenario, player_id, queue_id) == (None, "enabled")
+    expected = {player_id: taken} | ({browser_id: queue_id} if with_settings else {})
+    assert _stored(scenario)[CONF_PLAYER_QUEUE_IDS] == expected
+
+
+@pytest.mark.parametrize(
+    "how", ["first save", "store session player", "played on and left", "rejected first save"]
+)
+async def test_a_browser_that_gets_a_stored_config_gets_its_link_stored_with_it(
+    scenario: Scenario,  # noqa: F811
+    mint_queue_ids: Callable[[bool], None],
+    how: str,
+) -> None:
+    """
+    A browser whose config is stored keeps its queue id: the link is stored with the config.
+
+    A first save that is refused stores neither.
+    """
+    mint_queue_ids(True)
+    sendspin = await scenario.add_provider("sendspin")
+    browser = sendspin.protocol("sendspin_web_3f2a", "Web Browser", session_only=True, **WEB_PLAYER)
+    await scenario.register(browser)
+    await scenario.idle()
+    player_id = scenario.single_player(browser).player_id
+    queue_id = scenario.mass.player_queues.queue_id_for(player_id)
+
+    if how == "first save":
+        await scenario.configure_player(player_id, name="Study browser")
+    elif how == "store session player":
+        scenario.mass.config.store_session_player(player_id)
+    elif how == "played on and left":
+        await scenario.play(player_id)
+        await scenario.mass.player_queues.stop(queue_id)
+        await scenario.unregister(browser)
     else:
-        assert stored.get(CONF_PLAYER_QUEUE_IDS, {}) == {}
-        await scenario.register(scenario.protocol("sendspin_web_3f2a"))
-        await scenario.idle()
-        assert scenario.mass.player_queues.queue_id_for(player_id) not in (queue_id, player_id)
+        with pytest.raises(InvalidDataError):
+            await scenario.mass.config.save_player_config(
+                player_id, {CONF_MIN_VOLUME: 80, CONF_MAX_VOLUME: 20}
+            )
+    await scenario.settle()
+    await scenario.mass.config.async_save()
+
+    if how == "rejected first save":
+        assert await scenario.stored_config_mentioning(player_id) == []
+        assert CONF_PLAYER_QUEUE_IDS not in _stored(scenario)
+        return
+    assert _stored(scenario)[CONF_PLAYER_QUEUE_IDS] == {player_id: queue_id}
+    await scenario.restart()
+    await scenario.register(scenario.protocol("sendspin_web_3f2a"))
+    await scenario.idle()
+    assert scenario.mass.player_queues.queue_id_for(player_id) == queue_id
+
+
+@dataclass
+class _HeldSaves:
+    """The settings saves that wait, in the order they were made."""
+
+    waiting: list[asyncio.Event] = field(default_factory=list)
+    released: bool = False
+
+    def release_next(self) -> None:
+        """Let the save that waits longest go on."""
+        self.waiting.pop(0).set()
+
+    def release_all(self) -> None:
+        """Let every save go on, also those made later."""
+        self.released = True
+        for waiting in self.waiting:
+            waiting.set()
 
 
 class _CrashError(Exception):
@@ -684,16 +1120,25 @@ async def _kitchen(scene: Scenario) -> str:
     return scene.single_player(speaker).player_id
 
 
-def _saved_queue(queue_id: str, name: str) -> dict[tuple[str, int], Any]:
+def _saved_queue(
+    queue_id: str, name: str, repeat: RepeatMode = RepeatMode.ALL
+) -> dict[tuple[str, int], Any]:
     """
     Return the rows of a saved queue of two items, the second one current, by key and category.
 
     :param queue_id: The key the rows are stored under, and the queue id they hold.
     :param name: The name of the queue: its items have the ids ``<name>_1`` and ``<name>_2``.
+    :param repeat: The repeat mode of the queue, which tells one saved state from another.
     """
     state = copy.deepcopy(STATE_2_11)
     state["queue"].update(
-        queue_id=queue_id, items=2, current_index=1, active=False, is_dynamic=False, sources=[]
+        queue_id=queue_id,
+        items=2,
+        current_index=1,
+        active=False,
+        is_dynamic=False,
+        sources=[],
+        repeat_mode=repeat.value,
     )
     state.update(enqueued_media_items=[], source_items=[])
     items = []
@@ -784,49 +1229,54 @@ async def _rows(scene: Scenario) -> dict[tuple[str, int], tuple[int, int, str]]:
     }
 
 
-async def _durable(scene: Scenario, database: DatabaseConnection | None = None) -> _Durable:
+async def _durable(scene: Scenario) -> _Durable:
     """
-    Return what the running server has on disk: its settings file and committed queue rows.
+    Return what the server has on disk: its settings file and the committed queue rows.
 
-    :param scene: The running scenario.
-    :param database: The cache database of the server, for a server that is still booting
-        (scene.mass is the stopped one then).
+    The rows are read through a connection of their own to a copy of the database files, so
+    nothing the server has not committed shows; the server keeps the database to itself.
+
+    :param scene: The scenario, whose server runs, boots or is stopped.
     """
-    database = database or scene.mass.cache.database
-    assert database is not None
-    rows = await database.get_rows_from_query(
-        f"SELECT * FROM {DB_TABLE_CACHE} WHERE provider = :provider ORDER BY key, category",
-        {"provider": QUEUES},
-    )
-    return _Durable(
-        scene._settings_file.read_text(),
-        [{name: value for name, value in dict(row).items() if name != "id"} for row in rows],
-    )
-
-
-async def _rows_on_disk(scene: Scenario) -> list[dict[str, Any]]:
-    """
-    Return the queue rows in the cache database of a stopped server.
-
-    :param scene: The scenario, whose server is stopped.
-    """
+    settings = scene._settings_file.read_text()
 
     def read() -> list[dict[str, Any]]:
-        with sqlite3.connect(_cache_file(scene)) as connection:
-            connection.row_factory = sqlite3.Row
-            rows = connection.execute(
-                f"SELECT * FROM {DB_TABLE_CACHE} WHERE provider = ? ORDER BY key, category",
-                (QUEUES,),
-            ).fetchall()
+        with tempfile.TemporaryDirectory() as folder:
+            copy_file = os.path.join(folder, "cache.db")
+            for suffix in ("", "-wal"):
+                if Path(source := _cache_file(scene) + suffix).exists():
+                    shutil.copyfile(source, copy_file + suffix)
+            connection = sqlite3.connect(copy_file)
+            try:
+                connection.row_factory = sqlite3.Row
+                rows = connection.execute(
+                    f"SELECT * FROM {DB_TABLE_CACHE} WHERE provider = ? ORDER BY key, category",
+                    (QUEUES,),
+                ).fetchall()
+            finally:
+                connection.close()
         return [{name: value for name, value in dict(row).items() if name != "id"} for row in rows]
 
-    return await asyncio.to_thread(read)
+    return _Durable(settings, await asyncio.to_thread(read))
+
+
+def _assert_rows_have_links(durable: _Durable) -> None:
+    """
+    Check that every saved queue on disk under a queue id has the link to its player on disk.
+
+    :param durable: What was on disk at one moment.
+    """
+    links = json.loads(durable.settings).get(CONF_PLAYER_QUEUE_IDS) or {}
+    for row in durable.rows:
+        if QUEUE_ID_PATTERN.fullmatch(row["key"]):
+            assert row["key"] in links.values(), f"rows under {row['key']} without a link"
 
 
 async def _restart_on(
     scene: Scenario,
     *,
     config: Mapping[str, Any] | None = None,
+    raw: Mapping[str, Any] | None = None,
     rows: Mapping[tuple[str, int], Any] | None = None,
 ) -> None:
     """
@@ -834,12 +1284,14 @@ async def _restart_on(
 
     :param scene: The running scenario.
     :param config: Nested settings to merge into the settings file; None deletes a key.
+    :param raw: Top-level settings to store as they are, None as null.
     :param rows: Data of saved queue rows to write, by key and category; None deletes a row.
     """
     await scene._shutdown()
-    if config:
+    if config or raw:
         data = json.loads(scene._settings_file.read_text())
-        _merge(data, config)
+        _merge(data, config or {})
+        data.update(copy.deepcopy(dict(raw or {})))
         scene._settings_file.write_text(json.dumps(data))
     if rows:
 
@@ -902,28 +1354,74 @@ def _crash_at(
     move = CacheController.move_entries
     execute_write = DatabaseConnection.execute_write
 
-    async def crash_once(database: DatabaseConnection | None) -> None:
+    async def crash_once() -> None:
         if durable:
             return
-        durable.append(await _durable(scene, database))
+        durable.append(await _durable(scene))
         raise _CrashError
 
     async def move_with_crash(self: CacheController, *args: Any, **kwargs: Any) -> None:
         if boundary == "before the move":
-            await crash_once(self.database)
+            await crash_once()
         await move(self, *args, **kwargs)
         if boundary == "after the move":
-            await crash_once(self.database)
+            await crash_once()
 
     async def write_with_crash(self: DatabaseConnection, query: str, *args: Any) -> Any:
         if boundary == "between the delete and the update" and query.startswith(
             f"UPDATE {DB_TABLE_CACHE} SET key"
         ):
-            await crash_once(self)
+            await crash_once()
         return await execute_write(self, query, *args)
 
     monkeypatch.setattr(CacheController, "move_entries", move_with_crash)
     monkeypatch.setattr(DatabaseConnection, "execute_write", write_with_crash)
+
+
+def _fail_settings_saves_with_links(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    """
+    Make every write of a settings file that holds links between players and queues fail.
+
+    Returns what stops the failures once it is cleared.
+
+    :param monkeypatch: Undoes the failures after the test.
+    """
+    failing = asyncio.Event()
+    failing.set()
+    save_to_disk = ConfigController._save_to_disk
+
+    def save_or_fail(self: ConfigController, json_data: str) -> None:
+        if failing.is_set() and CONF_PLAYER_QUEUE_IDS in json_data:
+            raise OSError("No space left on device")
+        save_to_disk(self, json_data)
+
+    monkeypatch.setattr(ConfigController, "_save_to_disk", save_or_fail)
+    return failing
+
+
+def _hold_settings_saves(monkeypatch: pytest.MonkeyPatch) -> _HeldSaves:
+    """
+    Hold every awaited save of the settings until it is released.
+
+    :param monkeypatch: Undoes the hold after the test.
+    """
+    held = _HeldSaves()
+    async_save = ConfigController.async_save
+
+    async def held_save(self: ConfigController) -> None:
+        if not held.released:
+            waiting = asyncio.Event()
+            held.waiting.append(waiting)
+            await waiting.wait()
+        await async_save(self)
+
+    monkeypatch.setattr(ConfigController, "async_save", held_save)
+    return held
+
+
+def _derived_queue_id(player_id: str) -> str:
+    """Return the queue id that follows from the id of a player without a stored config."""
+    return f"mq_{hashlib.sha256(player_id.encode()).hexdigest()[:16]}"
 
 
 def _cache_file(scene: Scenario) -> str:

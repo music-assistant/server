@@ -1109,6 +1109,40 @@ def test_a_removed_record_takes_the_settings_and_the_link_of_its_queue(
     assert "mq_000000000000000b" in data[CONF_PLAYER_QUEUES]
 
 
+@pytest.mark.parametrize(
+    "removed_link",
+    ["mq_000000000000000b", "mq_000000000000000c"],
+    ids=["the queue id of another player", "the player id of another link"],
+)
+def test_a_removed_record_leaves_the_settings_of_a_queue_id_it_shares(removed_link: str) -> None:
+    """
+    A removed record whose link is not valid takes only the settings under its own id.
+
+    That is a link to a queue id another player is linked to too, or to an id that another
+    link has as its player id.
+    """
+    data = _split_settings()
+    data[CONF_PLAYERS] |= deepcopy(OLDER_VERSION_PLAYERS)
+    data[CONF_PLAYER_QUEUE_IDS] = {
+        "upa1b2c3d4": removed_link,
+        "sonos_1": "mq_000000000000000b",
+        "mq_000000000000000c": "mq_000000000000000d",
+    }
+    data[CONF_PLAYER_QUEUES] |= {
+        "upa1b2c3d4": {"values": {}},
+        "mq_000000000000000b": {"values": {"crossfade": True}},
+        "mq_000000000000000c": {"values": {"crossfade": True}},
+    }
+
+    with capture_log_records(player_split.LOGGER):
+        assert remove_player_records_of_older_versions(data) is True
+
+    assert "upa1b2c3d4" not in data[CONF_PLAYER_QUEUE_IDS]
+    assert "upa1b2c3d4" not in data[CONF_PLAYER_QUEUES]
+    assert data[CONF_PLAYER_QUEUES]["mq_000000000000000b"] == {"values": {"crossfade": True}}
+    assert data[CONF_PLAYER_QUEUES]["mq_000000000000000c"] == {"values": {"crossfade": True}}
+
+
 def test_a_browser_player_with_settings_under_its_queue_id_is_customised() -> None:
     """Queue settings stored under the queue id of a browser player keep and mark its record."""
     data = _split_settings()

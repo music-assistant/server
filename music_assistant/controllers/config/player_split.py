@@ -46,7 +46,7 @@ from music_assistant.controllers.config.constants import (
     GROUP_MEMBER_KEYS,
     PLAYER_VALUE_KEYS,
 )
-from music_assistant.controllers.player_queues.constants import QUEUE_ID_PATTERN
+from music_assistant.controllers.player_queues.queue_ids import valid_queue_id_links
 
 LOGGER = logging.getLogger(__name__)
 
@@ -245,12 +245,12 @@ def _records(data: dict[str, Any], key: str) -> dict[str, Any]:
 
 
 def _queue_id_of(data: dict[str, Any], player_id: str) -> str:
-    """Return the stored id of the queue of a player, the player id when it has none."""
-    queue_ids = data.get(CONF_PLAYER_QUEUE_IDS)
-    queue_id = queue_ids.get(player_id) if isinstance(queue_ids, dict) else None
-    if isinstance(queue_id, str) and QUEUE_ID_PATTERN.fullmatch(queue_id):
-        return queue_id
-    return player_id
+    """Return the stored id of the queue of a player, the player id when it has no valid one."""
+    players = data.get(CONF_PLAYERS)
+    links = valid_queue_id_links(
+        data.get(CONF_PLAYER_QUEUE_IDS), players if isinstance(players, dict) else {}
+    )
+    return links.get(player_id, player_id)
 
 
 def _drop_player(data: dict[str, Any], player_id: str) -> None:
