@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, Protocol, cast, override
 
 import numpy as np
 from mashumaro import DataClassDictMixin
-from music_assistant_models.dsp import AudioChannel
 from music_assistant_models.room_correction import (
     RoomCorrectionCentering,
     RoomCorrectionChannelTiming,
@@ -118,7 +117,7 @@ FIR_NAMES: dict[RoomCorrectionVariant, FIRVariant] = {
     RoomCorrectionVariant.FULL_TIMING: "full_timing",
 }
 # the speakers a reflection follows, by the side the room advice names
-REFLECTION_CHANNELS = {"left": [AudioChannel.FL], "right": [AudioChannel.FR]}
+REFLECTION_CHANNELS = {"left": ["FL"], "right": ["FR"]}
 
 
 @dataclass
@@ -581,10 +580,10 @@ class RoomCorrectionEngine(Engine):
         centering = stereo_centering(view.room, view.target(TargetCurve()), view.range_hi_hz)
         timing = (
             {
-                AudioChannel(channel): RoomCorrectionChannelTiming(
+                channel: RoomCorrectionChannelTiming(
                     before_ms=round(fir_designs["bass_timing"].bass_delay_s[channel][0] * 1000, 1),
                     after_ms={
-                        variant: round(
+                        variant.value: round(
                             fir_designs[FIR_NAMES[variant]].bass_delay_s[channel][1] * 1000, 1
                         )
                         for variant in PHASE_VARIANTS
@@ -621,9 +620,7 @@ class RoomCorrectionEngine(Engine):
                 reflections=[
                     RoomCorrectionReflection(
                         extra_cm=float(item["extra_cm"]),
-                        channels=REFLECTION_CHANNELS.get(
-                            item["where"], [AudioChannel(channel) for channel in combined.channels]
-                        ),
+                        channels=REFLECTION_CHANNELS.get(item["where"], list(combined.channels)),
                         spots=int(item["spots"]),
                         spots_total=int(item["spots_total"]),
                     )
@@ -632,7 +629,7 @@ class RoomCorrectionEngine(Engine):
                 ],
                 speaker_bass=bool(speaker_bass_advice(combined)),
                 early_sound={
-                    AudioChannel(channel): RoomCorrectionEarlySound(ms=curve["ms"], db=curve["db"])
+                    channel: RoomCorrectionEarlySound(ms=curve["ms"], db=curve["db"])
                     for channel, curve in (early or {}).items()
                 },
             ),
@@ -1045,7 +1042,7 @@ def _merged_ringing(entries: list[dict[str, Any]]) -> list[RoomCorrectionRinging
     return [
         RoomCorrectionRingingMode(
             freq_hz=float(item["freq_hz"]),
-            channels=[AudioChannel(channel) for channel in item["channels"]],
+            channels=item["channels"],
             before_s=float(item["before_s"]),
             after_s=float(item["after_s"]),
         )

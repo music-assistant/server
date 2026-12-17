@@ -64,6 +64,7 @@ from music_assistant.controllers.streams.audio import LiveDspAnswer
 from music_assistant.controllers.webserver.helpers.ws_handshake import REJECTED_CLOSE_CODE
 from music_assistant.helpers.api import APICommandHandler, parse_arguments
 from music_assistant.helpers.dsp import ComplexFilter, RoomCorrectionPreview
+from music_assistant.helpers.json import json_dumps, json_loads
 from music_assistant.helpers.room_correction.analysis import smooth_power
 from music_assistant.helpers.room_correction.models import FREQ_HZ
 from music_assistant.helpers.room_correction.target import SPREAD_MIN_SPOTS, TargetCurve
@@ -302,6 +303,21 @@ async def test_session_with_a_result_reaches_the_capture_client(
     sent = [message["session"] for message in capture.sent if message["type"] == "session"]
     assert sent[-1]["state"] == SessionState.RESULT
     assert sent[-1]["result"]["selected"] == PARAMETRIC
+
+
+async def test_result_encodes_versions_and_speakers_by_name(
+    controller: RoomCorrectionController,
+) -> None:
+    """The session with a result encodes as JSON, its maps keyed by version and speaker names."""
+    session = await start_session(controller)
+    await measure_to_result(session)
+
+    result = json_loads(json_dumps(session.snapshot().to_dict()))["result"]
+
+    assert list(result["variants"]) == [variant.value for variant in VARIANTS]
+    assert set(result["quieter_db"]) <= set(result["variants"])
+    assert set(result["timing"]) == set(result["about_room"]["channels"]) == {"FL", "FR"}
+    assert set(result["timing"]["FL"]["after_ms"]) == {"bass_timing", "full_timing"}
 
 
 async def test_only_the_seat_plays_the_level_check(controller: RoomCorrectionController) -> None:
@@ -1048,7 +1064,7 @@ async def test_versions_quieter_than_every_default_still_play_level_matched(
     assert data.result is not None
     played = {
         variant: VERSION_LEVEL_DB[variant] - 4.5 + session._preview_gain(session._key(variant))
-        for variant in data.result.quieter_db
+        for variant in map(RoomCorrectionVariant, data.result.quieter_db)
     }
     assert {OFF, PARAMETRIC} <= set(played)
     assert max(played.values()) - min(played.values()) == pytest.approx(0.0, abs=0.01)

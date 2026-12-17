@@ -183,13 +183,15 @@ class Result(Measuring):
         )
         return RoomCorrectionResult(
             variants={
-                variant: RoomCorrectionVariantInfo(not_allowed=self._refusal(variant, self.options))
+                variant.value: RoomCorrectionVariantInfo(
+                    not_allowed=self._refusal(variant, self.options)
+                )
                 for variant in VARIANTS
             },
             summary=self._summary(self._key(self.selected)),
             about_room=self._about_room(self._key(self.selected)),
             quieter_db={
-                variant: self.quieter_db(key)
+                variant.value: self.quieter_db(key)
                 for variant in VARIANTS
                 if (key := self._key(variant)) in self._designs
             },
@@ -576,7 +578,7 @@ class Result(Measuring):
         return RoomCorrectionAboutRoom(
             freq_hz=self._data.freq_hz,
             channels={
-                AudioChannel(channel): RoomCorrectionRoomChannel(
+                channel: RoomCorrectionRoomChannel(
                     before_db=channel_data.before_db,
                     after_db=_curve(
                         design.after_db[channel] - design.after_offset_db.get(channel, 0.0)

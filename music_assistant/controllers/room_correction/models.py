@@ -7,7 +7,6 @@ from typing import Any
 
 from mashumaro import DataClassDictMixin
 from music_assistant_models.dsp import (  # noqa: TC002 - mashumaro resolves field types at runtime
-    AudioChannel,
     ParametricEQBand,
 )
 from music_assistant_models.room_correction import (
@@ -89,14 +88,16 @@ class ResultData(DataClassDictMixin):
     # how many spots were combined
     spots: int
     phase_usable: bool
-    timing: dict[AudioChannel, RoomCorrectionChannelTiming] | None
+    # by speaker name
+    timing: dict[str, RoomCorrectionChannelTiming] | None
     ringing: list[RoomCorrectionRingingMode]
     # the stereo pair can cancel modes
     pair_cancel: bool
     centering: RoomCorrectionCentering | None
     reflections: list[RoomCorrectionReflection]
     speaker_bass: bool
-    early_sound: dict[AudioChannel, RoomCorrectionEarlySound]
+    # by speaker name
+    early_sound: dict[str, RoomCorrectionEarlySound]
 
 
 @dataclass(kw_only=True)
