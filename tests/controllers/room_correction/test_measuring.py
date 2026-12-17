@@ -1264,15 +1264,24 @@ async def test_muted_player_is_unmuted_to_measure_and_muted_again(
     ]
 
 
+@pytest.mark.parametrize("named_before", [None, "http://server/single/old_track.flac"])
 async def test_music_someone_starts_between_spots_is_left_as_it_is(
     mass: MusicAssistant,
     controller: RoomCorrectionController,
     player: PlayerDouble,
     monkeypatch: pytest.MonkeyPatch,
+    named_before: str | None,
 ) -> None:
-    """Whoever plays on the player after a spot keeps it: its music, volume and mute."""
+    """
+    Whoever plays on the player after a spot keeps it: its music, volume and mute.
+
+    :param named_before: What the player names as playing before the session, which a player
+        that never names the test signal goes on naming while it plays it.
+    """
     queue = music_queue(PlaybackState.PLAYING)
     monkeypatch.setattr(mass.player_queues, "get_active_queue", lambda _player_id: queue)
+    if named_before is not None:
+        player.state.current_media = PlayerMedia(uri=named_before)
     player.state.volume_muted = True
     muted: list[bool] = []
 
