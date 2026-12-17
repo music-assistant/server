@@ -749,7 +749,9 @@ class SoloistBackend(SpotifyConnectBackend):
                 if proc:
                     await proc.close()
                     returncode = proc.returncode
-                    if returncode is not None and not self._stop_called:
+                    if returncode is not None and not (
+                        self._stop_called or self._respawn_requested
+                    ):
                         self._exit_codes.append(returncode)
                 # The daemon — and thus the Spotify session — is gone. Tell the
                 # provider so a dead/restarting daemon isn't treated as active and

@@ -2142,7 +2142,9 @@ async def test_diagnostics_count_restarts_exit_codes_and_engine_messages(
                     "login failed: make sure --api-key is valid",
                 ],
             ),
-            # the daemon stopped on purpose: its exit code says nothing about it
+            # closed for a planned respawn, then stopped on purpose: their exit
+            # codes say nothing about the daemon
+            _FakeProc(exit_code=-15, on_close=lambda: setattr(backend, "_respawn_requested", True)),
             _FakeProc(exit_code=-15, on_close=lambda: setattr(backend, "_stop_called", True)),
         ],
     )
@@ -2151,7 +2153,7 @@ async def test_diagnostics_count_restarts_exit_codes_and_engine_messages(
 
     assert backend.get_diagnostics() == {
         "running": False,
-        "restarts": 1,
+        "restarts": 2,
         "last_exit_codes": [1],
         "logged_in": None,
         "active_device": None,
