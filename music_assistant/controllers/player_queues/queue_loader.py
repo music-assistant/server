@@ -1322,7 +1322,13 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             queue_data.retired_source_items = []
             self.store_sources(queue, source_items)
         else:
-            self.store_sources(queue, self._queue_data[queue_id].source_items + source_items)
+            # a used-up source that is added again counts as added more than once
+            added_uris = {item.uri for item in source_items}
+            revived = [item for item in queue_data.retired_source_items if item.uri in added_uris]
+            queue_data.retired_source_items = [
+                item for item in queue_data.retired_source_items if item not in revived
+            ]
+            self.store_sources(queue, queue_data.source_items + revived + source_items)
         source_items = self._queue_data[queue_id].source_items
         queue.is_dynamic = has_dynamic_source(source_items)
         # a queue that just gained or lost its dynamic source resolves smart shuffle differently
