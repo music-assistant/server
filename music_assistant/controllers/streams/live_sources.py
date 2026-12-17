@@ -77,21 +77,22 @@ def _audio_source_headers(source_name: str, output_format_str: str) -> dict[str,
     }
 
 
-async def _wav_passthrough_stream(
+async def _pcm_passthrough_stream(
     audio_input: AsyncGenerator[bytes], output_format: AudioFormat
 ) -> AsyncGenerator[bytes]:
     """
-    Yield a WAV header followed by raw PCM bytes from ``audio_input``.
+    Yield the raw PCM bytes from ``audio_input``, after a WAV header for a WAV stream.
 
     Closes ``audio_input`` when this generator is closed, so a provider waiting in
     its own finally to release a claim is not left until garbage collection - a
     reconnect would otherwise block on a claim nobody is holding on purpose.
 
     :param audio_input: The PCM stream to pass through.
-    :param output_format: Format the WAV header should describe.
+    :param output_format: Format the stream is sent in: WAV or raw PCM.
     """
     async with aclosing(audio_input):
-        yield create_streaming_wave_header(output_format)
+        if output_format.content_type == ContentType.WAV:
+            yield create_streaming_wave_header(output_format)
         async for chunk in audio_input:
             yield chunk
 
@@ -483,15 +484,16 @@ class LiveSources:
             session_id=session.playback_session_id,
         ).filter_params
         if (
-            output_format.content_type == ContentType.WAV
+            pcm_format.content_type.is_pcm()
+            and output_format.content_type in (ContentType.WAV, pcm_format.content_type)
             and not filter_params
             and output_format.sample_rate == pcm_format.sample_rate
             and output_format.bit_depth == pcm_format.bit_depth
             and output_format.channels == pcm_format.channels
         ):
             # the player takes the source's exact PCM, so skip the encode ffmpeg and
-            # its buffer latency and send a WAV header with the raw bytes
-            audio_bytes = _wav_passthrough_stream(audio_input, output_format)
+            # its buffer latency and send the raw bytes, after a WAV header for a WAV
+            audio_bytes = _pcm_passthrough_stream(audio_input, output_format)
         else:
             audio_bytes = get_ffmpeg_stream(
                 audio_input=audio_input,
