@@ -7,6 +7,7 @@ import pytest
 import scipy.signal as sig
 
 from music_assistant.helpers.room_correction.analysis import analyze_spot
+from music_assistant.helpers.room_correction.checks import _pick_pilot_freqs
 from music_assistant.helpers.room_correction.combine import combine_spots
 from music_assistant.helpers.room_correction.fir import design_fir
 from music_assistant.helpers.room_correction.models import (
@@ -160,3 +161,30 @@ def test_mode_ringing_over_a_second_gets_a_cut() -> None:
     [band] = find_modes(_mode_irs(110.0, 1.2), FS)
 
     assert band.t60_s == pytest.approx(1.2, abs=0.1)
+
+
+def test_mode_just_below_a_low_pilot_gets_a_cut() -> None:
+    """A mode 1.5 Hz under the bin of the low pilot, picked in its room, gets its cut."""
+    t = np.arange(2 * FS) / FS
+    irs = []
+    for seed in range(SPOTS):
+        ir = np.zeros(len(t))
+        ir[0] = 1.0
+        # The mode peaks about 9 dB over the median of 100-300 Hz.
+        gain = (1.0 + 0.2 * seed) * 2.7 * 6.91 / (0.8 * FS)
+        ir += gain * np.exp(-6.91 * t / 0.8) * np.cos(2 * np.pi * 150.8 * t + 0.3 * seed)
+        irs.append(ir)
+    pink = np.fft.rfft(np.random.default_rng(0).standard_normal(10 * FS))
+    pink[1:] /= np.sqrt(np.fft.rfftfreq(10 * FS, 1 / FS)[1:])
+    pink[0] = 0
+    noise = sig.fftconvolve(np.fft.irfft(pink, 10 * FS), irs[0])[: 10 * FS]
+    schedule = build_schedule(ScheduleSpec(["ALL"], level_dbfs=-18.0), _pick_pilot_freqs(noise, FS))
+    spots = []
+    for seed, ir in enumerate(irs):
+        rec = np.concatenate([np.zeros(int(0.3 * FS)), sig.fftconvolve(schedule.audio[:, 0], ir)])
+        rec += 1e-6 * np.random.default_rng(seed).standard_normal(len(rec))
+        spots.append(analyze_spot(rec, FS, schedule))
+
+    [band] = find_modes(combine_spots(spots).channels["ALL"].decay_irs, FS)
+
+    assert band.freq_hz == pytest.approx(150.8, abs=0.5)
