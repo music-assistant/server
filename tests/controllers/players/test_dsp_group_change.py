@@ -277,8 +277,14 @@ class TestDspChangeRestart:
 
         await controller.on_player_dsp_change("player_1")
 
-        mock_mass.call_later.assert_not_called()
+        # in a task of its own, which a later follow-up of the same player cannot cancel
+        mock_mass.call_later.assert_called_once_with(
+            0, controller._restart_player_after_dsp_change, "player_1"
+        )
         stop, play = _stop_and_play(controller)
+        stop.assert_not_awaited()
+        _delay, target, *args = mock_mass.call_later.call_args.args
+        await target(*args)
         stop.assert_awaited_once_with("player_1")
         play.assert_awaited_once_with("player_1")
 
@@ -306,6 +312,8 @@ class TestDspChangeRestart:
         mock_mass.player_queues.get = MagicMock(return_value=None)
 
         await controller.on_player_dsp_change("player_1", after_group_change=True)
+        _delay, target, *args = mock_mass.call_later.call_args.args
+        await target(*args)
 
         stop, play = _stop_and_play(controller)
         stop.assert_awaited_once_with("player_1")

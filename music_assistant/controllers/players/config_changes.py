@@ -14,7 +14,7 @@ import time
 from typing import TYPE_CHECKING, cast
 
 from music_assistant_models.enums import PlaybackState, PlayerFeature, PlayerType
-from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.errors import InvalidDataError, MusicAssistantError
 
 from music_assistant.constants import (
     ATTR_ENABLED,
@@ -204,20 +204,9 @@ class ConfigChangesMixin(_PlayerControllerBase):
                 player.active_source,
             )
             return
-        # a running command (e.g. a stop) may end the playback meanwhile, which stays ended
-        async with self.get_group_and_player_lock(player_id):
-            locked_player = self.get_player(player_id)
-            if locked_player is None or locked_player.playback_state != PlaybackState.PLAYING:
-                self.logger.debug(
-                    "Not restarting %s after DSP change: it no longer plays", player.name
-                )
-                return
-            self.logger.info("Restarting playback of Player %s after DSP change", player_id)
-            # if the player is not using a queue, we need to stop and start playback, which is
-            # no command that starts a group
-            with self.without_member_power_on():
-                await self.cmd_stop(player_id)
-                await self.cmd_play(player_id)
+        # in a task of its own, so a follow-up that replaces the one running this cannot cancel
+        # it between stop and play
+        self.mass.call_later(0, self._restart_player_after_dsp_change, player_id)
 
     async def _restart_playback_after_config_change(
         self, player: Player, requires_restart: bool
@@ -347,3 +336,25 @@ class ConfigChangesMixin(_PlayerControllerBase):
                 )
                 return
             await self.mass.player_queues.resume(queue_id, False)
+
+    async def _restart_player_after_dsp_change(self, player_id: str) -> None:
+        """Stop and start a player without a queue to apply a DSP change, unless it stopped."""
+        # a running command (e.g. a stop) may end the playback meanwhile, which stays ended
+        async with self.get_group_and_player_lock(player_id):
+            player = self.get_player(player_id)
+            if player is None or player.playback_state != PlaybackState.PLAYING:
+                self.logger.debug(
+                    "Not restarting %s after DSP change: it no longer plays", player_id
+                )
+                return
+            self.logger.info("Restarting playback of Player %s after DSP change", player_id)
+            # if the player is not using a queue, we need to stop and start playback, which is
+            # no command that starts a group
+            try:
+                with self.without_member_power_on():
+                    await self.cmd_stop(player_id)
+                    await self.cmd_play(player_id)
+            except MusicAssistantError as err:
+                self.logger.warning(
+                    "Could not restart playback of Player %s after DSP change: %s", player_id, err
+                )

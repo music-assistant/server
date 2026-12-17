@@ -13,7 +13,6 @@ from music_assistant_models.constants import PLAYER_CONTROL_FAKE
 from music_assistant_models.enums import MediaType, PlaybackState, PlayerFeature, QueueOption
 from music_assistant_models.errors import (
     InsufficientPermissions,
-    MusicAssistantError,
     PlayerCommandFailed,
     PlayerUnavailableError,
     ResourceBusyError,
@@ -1970,14 +1969,14 @@ async def test_a_restart_for_changed_dsp_settings_switches_no_member_on(
     control.power_on = power_on
     assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
 
+    # a group that plays no queue may fail to play again, with or without a member that is
+    # switched off
+    scenario.expect_log("Could not restart playback of Player")
     restart = await scenario.command(players.on_player_dsp_change(group_id))
     await scenario.advance(5)
 
     assert restart.done()
-    with contextlib.suppress(MusicAssistantError):
-        # a group that plays no queue may fail to play again, with or without a member that
-        # is switched off
-        await restart
+    await restart
     assert plug.commands == []
     assert _state(scenario, player_ids[2]).powered is False
     await _stop(scenario, group_id)
