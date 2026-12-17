@@ -37,6 +37,15 @@ from music_assistant.controllers.player_queues.constants import (
 from music_assistant.controllers.webserver.helpers.api_output import api_output_context
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.controllers.webserver.websocket_client import WebsocketClientHandler
+from music_assistant.providers.party import (
+    CONF_ENABLE_ADD_QUEUE,
+    CONF_ENABLE_BOOST,
+    CONF_ENABLE_GUEST_ACCESS,
+    CONF_ENABLE_SKIP_SONG,
+    CONF_PARTY_PLAYER,
+    CONF_PARTY_SKIP_VOTES_REQUIRED,
+    CONF_PREVENT_DUPLICATE_TRACKS,
+)
 from tests.controllers.webserver.test_legacy_player_ids import (
     BEDROOM_DEVICE,
     KITCHEN_DEVICE,
@@ -46,7 +55,7 @@ from tests.controllers.webserver.test_legacy_player_ids import (
     _run,
     _send,
 )
-from tests.scenarios.harness import Scenario
+from tests.scenarios.harness import TEST_TRACK_URI, Scenario
 
 if TYPE_CHECKING:
     import pathlib
@@ -176,6 +185,44 @@ async def test_settings_under_the_player_of_a_queue_with_an_id_of_its_own_are_le
         (config["queue_id"], config["values"][CONF_VOLUME_NORMALIZATION]["value"])
         for config in configs
     ] == [(kitchen, CONF_VALUE_DISABLED)]
+
+
+@TRANSPORTS
+async def test_the_party_names_its_queue_by_the_player(
+    scenario: Scenario, admin: User, transport: Transport
+) -> None:
+    """The party player and the results of the commands of a guest name the queue by its player."""
+    kitchen = _kitchen(scenario)
+    await scenario.play(kitchen)
+    await scenario.mass.config._create_provider_instance(
+        "party",
+        {
+            CONF_ENABLE_GUEST_ACCESS: True,
+            CONF_ENABLE_ADD_QUEUE: True,
+            CONF_ENABLE_BOOST: True,
+            CONF_ENABLE_SKIP_SONG: True,
+            CONF_PREVENT_DUPLICATE_TRACKS: False,
+            CONF_PARTY_PLAYER: kitchen,
+            # a single vote is counted without skipping the track
+            CONF_PARTY_SKIP_VOTES_REQUIRED: 2,
+        },
+    )
+    await scenario.settle()
+
+    party_player = await _result(scenario, transport, admin, "party/player")
+    added = await _result(scenario, transport, admin, "party/add_to_queue", uri=TEST_TRACK_URI)
+    items = await _result(scenario, transport, admin, "player_queues/items", queue_id=kitchen)
+    boosted = await _result(
+        scenario,
+        transport,
+        admin,
+        "party/boost_queue_item",
+        queue_item_id=items[-1]["queue_item_id"],
+    )
+    vote = await _result(scenario, transport, admin, "party/skip")
+
+    assert party_player == kitchen
+    assert [result["queue_id"] for result in (added, boosted, vote)] == [kitchen] * 3
 
 
 @pytest.mark.parametrize("event_type", QUEUE_EVENTS, ids=lambda event_type: event_type.value)
