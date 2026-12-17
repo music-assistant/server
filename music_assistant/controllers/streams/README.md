@@ -823,8 +823,10 @@ switch is on.
   selected whatever it is.
 - Each player's loudness follows its own volume, also as a member of a group that runs DSP per
   player, and never the group volume. A group that cannot run DSP plays none.
-- The output details of a stream list the loudness filter with `bass_db`, the boost it plays,
-  and such an output is never reported bit perfect.
+- The output details of a stream leave loudness out of the DSP's `filters` and report the boost
+  it plays as `loudness_bass_db`, None when it plays none. A client on a models version without
+  the loudness filter fails to read a filter list that holds one. Such an output is never
+  reported bit perfect.
 - The output details of a stream show a changed DSP config or a new boost once that stream
   plays it, so a save that a stream cannot take shows the old chain until the restart.
 

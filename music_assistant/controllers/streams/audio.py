@@ -1515,14 +1515,16 @@ class StreamsAudio:
         # a neutral filter (0 dB gain, centered balance) emits no params; exclude
         # it so it is not reported as an active, non-bit-perfect stage
         effective_filters: list[DSPFilter] = []
+        loudness_bass: float | None = None
         if dsp.enabled:
             ir_dir = os.path.join(self.mass.storage_path, DSP_IRS_DIRNAME)
             known_ir_ids = {record["ir_id"] for record in self.mass.config.get_dsp_irs()}
             for dsp_filter in enabled_filters:
                 if isinstance(dsp_filter, LoudnessFilter):
-                    if (bass_db := self.dsp_loudness.bass_db(dsp_config_id, dsp)) is not None:
-                        filter_params.extend(loudness_params(bass_db))
-                        effective_filters.append(replace(dsp_filter, bass_db=bass_db))
+                    # reported apart from the filters, which older models fail to read with it
+                    loudness_bass = self.dsp_loudness.bass_db(dsp_config_id, dsp)
+                    if loudness_bass is not None:
+                        filter_params.extend(loudness_params(loudness_bass))
                     continue
                 if isinstance(dsp_filter, ConvolutionFilter) and dsp_filter.ir_id:
                     # ffmpeg fails to open the graph if the impulse response file is gone,
@@ -1595,6 +1597,7 @@ class StreamsAudio:
                 state=dsp_state,
                 filters=effective_filters,
                 preset_id=dsp.preset_id,
+                loudness_bass_db=loudness_bass,
             ),
             # together the speakers of a multi-channel player play every channel, so of a
             # speaker only the mono sum is reported

@@ -73,21 +73,17 @@ def _audio(
 
 
 def test_loudness_plays_at_its_place_with_the_boost_of_the_volume() -> None:
-    """Loudness plays where it sits in the list and reports the bass boost it plays."""
+    """Loudness plays where it sits in the list and reports its boost apart from the filters."""
     audio = _audio(LOUDNESS_DSP)
 
     plan = audio.get_player_output_plan("player-1", PCM_FORMAT, PCM_FORMAT)
 
-    loudness = plan.output_details.dsp.filters[0]
-    assert isinstance(loudness, LoudnessFilter)
-    assert loudness.bass_db is not None
-    assert loudness.bass_db > 0
-    assert plan.output_details.dsp.filters == [
-        LoudnessFilter(enabled=True, reference_volume=40, bass_db=loudness.bass_db),
-        TONE,
-    ]
+    bass_db = plan.output_details.dsp.loudness_bass_db
+    assert bass_db is not None
+    assert bass_db > 0
+    assert plan.output_details.dsp.filters == [TONE]
     assert plan.filter_params == [
-        *loudness_params(loudness.bass_db),
+        *loudness_params(bass_db),
         *filter_to_ffmpeg_params(TONE, PCM_FORMAT, ir_dir=""),
     ]
     assert plan.dsp_param_count == len(plan.filter_params)
@@ -359,8 +355,7 @@ class _Streaming:
             if item.streamdetails.audio_processing is None:
                 continue
             (output,) = item.streamdetails.audio_processing.outputs
-            (loudness,) = output.dsp.filters
-            shown[item_id] = loudness.bass_db
+            shown[item_id] = output.dsp.loudness_bass_db
         return shown
 
 

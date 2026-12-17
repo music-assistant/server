@@ -150,9 +150,6 @@ class DSPConfigMixin:
         """
         preset = deepcopy(preset)
         preset.config.preset_id = None
-        if (loudness := get_dsp_filter(preset.config, LoudnessFilter)) is not None:
-            # a client may have copied the boost from the playback details
-            loudness.bass_db = None
         preset.validate()
         self._validate_dsp_ir_refs(preset.config)
 
@@ -346,8 +343,7 @@ class DSPConfigMixin:
         """
         Prepare the loudness of a DSP config to be stored.
 
-        The boost a client copied from the playback details is dropped, and loudness that plays
-        without a reference volume gets the one it starts from.
+        Loudness that plays without a reference volume gets the one it starts from.
 
         :param player_id: The player whose DSP config it is.
         :param config: The DSP config, changed in place.
@@ -355,7 +351,6 @@ class DSPConfigMixin:
         loudness = get_dsp_filter(config, LoudnessFilter)
         if loudness is None:
             return
-        loudness.bass_db = None
         if loudness.reference_volume is not None or not is_loudness_on(config):
             return
         player = self.mass.players.get_player(player_id)
