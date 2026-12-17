@@ -505,7 +505,13 @@ class AirPlayStream:
             # the level when it fires, so it never replays a value that changed since.
             await self._send_current_volume()
             self.mass.call_later(2, self._send_current_volume)
-        elif self.player.renders_audio and (volume := self._native_start_volume) is not None:
+        elif (
+            self.player.renders_audio
+            and (volume := self._native_start_volume) is not None
+            # still applies: a mute given through the native control meanwhile holds it back,
+            # as the native control holds back a level set while muted
+            and self.player.native_start_volume is not None
+        ):
             # A device that sets a level of its own when a session starts without one is
             # handed the native level it had before connecting, or the level of a volume
             # command given through Music Assistant since that was read. The repeat also
