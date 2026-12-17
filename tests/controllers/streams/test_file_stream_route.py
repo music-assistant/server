@@ -113,6 +113,41 @@ async def test_a_plain_request_gets_the_whole_file(rig: SingleItemRig) -> None:
     assert rig.ctrl._queue_stream_requests._open_streams == {}
 
 
+@pytest.mark.parametrize(
+    ("output", "offset"),
+    [(WAV_16, HEADER_SIZE + 8 * BYTES_PER_SECOND), (MP3_44K, 8 * MP3_BYTES_PER_SECOND)],
+)
+async def test_a_file_seek_needs_new_audio_at_the_target(output: AudioFormat, offset: int) -> None:
+    """A matching range GET must send audio to confirm a seek, relative to the file start."""
+    rig = SingleItemRig(
+        make_tone(12),
+        duration=12,
+        output_format=output,
+        seek_position=2,
+        media_type=MediaType.AUDIOBOOK,
+    )
+    await rig.decode()
+    await rig.fetch("bytes=0-65535")
+    with rig.ctrl.watch_seek(PLAYER_ID, SESSION_ID, rig.queue_item, 2) as cached:
+        assert cached is None
+    with rig.ctrl.watch_seek(PLAYER_ID, "another-session", rig.queue_item, 10) as stale:
+        assert stale is None
+    with rig.ctrl.watch_seek(PLAYER_ID, SESSION_ID, rig.queue_item, 10) as probe:
+        assert probe is not None
+        assert probe.target == offset
+        part = f"bytes={offset - 512}-{offset + 8192}"
+        await rig.fetch(part, method="HEAD")
+        await rig.fetch("bytes=65536-131071")
+        assert not probe.requested.is_set()
+        request, download = rig.request(part)
+        download.writer.write.side_effect = ConnectionResetError("Connection lost")
+        await StreamsController.serve_queue_item_stream(rig.ctrl, request)
+        assert probe.requested.is_set()
+        assert not probe.delivered.is_set()
+        await rig.fetch(part)
+        assert probe.delivered.is_set()
+
+
 @pytest.mark.usefixtures("passthrough_encoder")
 async def test_a_file_counts_as_an_output_stream_while_it_is_encoded(rig: SingleItemRig) -> None:
     """Audio analysis gives way to playback while the file is encoded, and no longer."""

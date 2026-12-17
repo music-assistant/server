@@ -194,6 +194,32 @@ def _hls_stream(rig: SingleItemRig) -> HlsStream:
     return hls
 
 
+async def test_hls_seek_needs_new_audio_at_the_target() -> None:
+    """Only sending the new segment confirms the seek, even if the player retries."""
+    rig = await _hls_rig(seconds=60, duration=60)
+    await _fetch(rig.ctrl, "index.m3u8")
+    await _fetch(rig.ctrl, "0.m4s")
+    stream = _hls_stream(rig)
+    assert stream.seek_target(3) is None
+    assert stream.seek_target(13) is None
+    with rig.ctrl.watch_seek(PLAYER_ID, SESSION_ID, rig.queue_item, 43) as probe:
+        assert probe is not None
+        await _fetch(rig.ctrl, "1.m4s")
+        await _fetch(rig.ctrl, "4.m4s", method="HEAD")
+        assert not probe.requested.is_set()
+        interrupted = _request("4.m4s")
+        interrupted["download"].writer.write_eof.side_effect = ConnectionResetError(
+            "Connection lost"
+        )
+        await StreamsController.serve_queue_item_stream(rig.ctrl, interrupted)
+        assert probe.requested.is_set()
+        assert not probe.delivered.is_set()
+        assert (await _fetch(rig.ctrl, "4.m4s")).status == 200
+        assert probe.delivered.is_set()
+    assert stream.seek_probe is None
+    stream.close()
+
+
 async def test_a_track_goes_out_as_hls_where_the_player_takes_its_codec_as_hls() -> None:
     """The first request for its audio settles the choice for the session, as for a file."""
     rig = await _hls_rig()

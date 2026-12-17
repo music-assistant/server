@@ -7,6 +7,8 @@ other, each in a request of its own. Such a stream is kept here, a few per playe
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final, NamedTuple, Protocol
 
 from music_assistant.controllers.streams.file_stream import FileStream
@@ -21,6 +23,16 @@ MAX_KEPT_STREAMS_PER_PLAYER: Final[int] = 3
 # The track that plays and the one after it: the files and HLS streams that keep the audio of
 # their mixes.
 MAX_KEPT_MIXES_PER_PLAYER: Final[int] = 2
+
+
+@dataclass(slots=True)
+class SeekProbe:
+    """A seek to a new segment or byte offset, from the request to the first successful write."""
+
+    target: int
+    requested: asyncio.Event = field(default_factory=asyncio.Event)
+    delivered: asyncio.Event = field(default_factory=asyncio.Event)
+    delivery_deferred: bool = False
 
 
 class KeptStreamKey(NamedTuple):

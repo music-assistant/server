@@ -138,6 +138,7 @@ if TYPE_CHECKING:
     from music_assistant import MusicAssistant
     from music_assistant.constants import PlaylistPlayableItem
     from music_assistant.controllers.music.recency import RecencyWindows
+    from music_assistant.controllers.streams.kept_streams import SeekProbe
     from music_assistant.helpers.json import SerializableType
     from music_assistant.models.player import Player
     from music_assistant.models.player_protocol import PlayerProtocol
@@ -155,6 +156,8 @@ _WIRE_SOURCE_MEDIA_TYPES: Final = frozenset(
         MediaType.AUDIOBOOK,
     }
 )
+
+_SEEK_RETRY_DELAY: Final = 300.0
 
 # how many times play_index will try to load an item before giving up
 _MAX_LOAD_ATTEMPTS: Final = 5
@@ -1236,6 +1239,7 @@ class PlayerQueuesController(
         if not (queue := self.get(queue_id)):
             return
         queue_active = queue.active
+        self.mass.cancel_task(f"verify_seek_{queue_id}")
         pauses_playback = queue.active and queue.state == PlaybackState.PLAYING
         if pauses_playback:
             queue.resume_pos = int(self._item_position(queue))
@@ -1428,13 +1432,21 @@ class PlayerQueuesController(
             )
         if queue.current_index is None:
             raise InvalidCommand(f"Queue {queue_player.name} has no current index.")
+        self.mass.cancel_task(f"verify_seek_{queue_id}")
         # Publish the seek target before the player gets there to prevent progress snapback.
         queue.elapsed_time = position
         queue.elapsed_time_last_updated = time.time()
         self.signal_update(queue_id)
         if (protocol := self._get_file_seek_protocol(queue_player, queue, position)) is not None:
-            await self._seek_in_file(queue, protocol, position)
-            return
+            if (
+                queue.current_item.media_type != MediaType.AUDIOBOOK
+                or queue.state != PlaybackState.PLAYING
+                or protocol.playback_state != PlaybackState.PLAYING
+            ):
+                await self._seek_in_file(queue, protocol, position)
+                return
+            if await self._seek_in_audiobook(queue_player, queue, protocol, position):
+                return
         await self._play_index(queue_id, queue.current_index, position, fade_in=False)
 
     @api_command(
@@ -2755,6 +2767,9 @@ class PlayerQueuesController(
             player shows as paused until the pause timeout, and the sleep timer still waits
             for its target once the queue resumes.
         """
+        task_id = f"verify_seek_{queue_id}"
+        if self.mass.get_task(task_id) is not asyncio.current_task():
+            self.mass.cancel_task(task_id)
         # a stop ends what a sleep timer waited for, except the one of an announcement, which
         # resumes the queue afterwards
         queue_player = self.mass.players.get_player(self.player_id_for(queue_id))
@@ -2815,6 +2830,7 @@ class PlayerQueuesController(
         self, queue_id: str, queue: PlayerQueue, index: int, starts_player: bool
     ) -> None:
         """Show the item at the index as current at once and move there after a short debounce."""
+        self.mass.cancel_task(f"verify_seek_{queue_id}")
         # immediately update current item so UI shows the new track right away
         queue.current_index = index
         queue.current_item = self.get_item(queue_id, index)
@@ -3084,6 +3100,105 @@ class PlayerQueuesController(
         ):
             return None
         return protocol
+
+    async def _seek_in_audiobook(
+        self, player: Player, queue: PlayerQueue, protocol: PlayerProtocol, position: int
+    ) -> bool:
+        """
+        Return whether a seek in a playing audiobook can go without a new playback.
+
+        Some players report the new position but never fetch the audio there. A seek
+        within what the player may have buffered needs no new request.
+
+        :param player: The player of the queue.
+        :param queue: The queue that plays the audiobook.
+        :param protocol: The protocol that renders the audiobook.
+        :param position: The position in the audiobook, in seconds.
+        """
+        if (timeouts := protocol.audiobook_seek_timeouts) is None:
+            await self._seek_in_file(queue, protocol, position)
+            return True
+        request_timeout, delivery_timeout = timeouts
+        data = self._queue_data[queue.queue_id]
+        item = queue.current_item
+        session_id = data.session_id
+        assert item is not None
+        if session_id is None:
+            return False
+        if (
+            (retry := data.seek_retry)
+            and retry[0] == protocol.protocol_id
+            and time.monotonic() < retry[1]
+        ):
+            return False
+
+        queue_id = queue.queue_id
+
+        def still_playing() -> bool:
+            return (
+                self._queue_data.get(queue_id) is data
+                and data.session_id == session_id
+                and not data.halted_by_command
+                and queue.active
+                and queue.current_item is item
+                and queue.state == PlaybackState.PLAYING
+                and protocol.playback_state == PlaybackState.PLAYING
+                and self.mass.players.get_player(queue_id, True) is player
+                and self._get_file_seek_protocol(player, queue, position) is protocol
+            )
+
+        async def verify(probe: SeekProbe) -> None:
+            try:
+                async with asyncio.timeout(request_timeout):
+                    await probe.requested.wait()
+                if not probe.delivery_deferred:
+                    async with asyncio.timeout(delivery_timeout):
+                        await probe.delivered.wait()
+            except TimeoutError as err:
+                async with self.mass.players.get_group_and_player_lock(queue_id):
+                    if (
+                        not still_playing()
+                        or queue.current_index is None
+                        or probe.delivered.is_set()
+                        or probe.delivery_deferred
+                    ):
+                        return
+                    if not probe.requested.is_set():
+                        data.seek_retry = (
+                            protocol.protocol_id,
+                            time.monotonic() + _SEEK_RETRY_DELAY,
+                        )
+                    self.logger.debug(
+                        "Seek on %s failed (%r), reloading at %ss",
+                        queue.display_name,
+                        err,
+                        position,
+                    )
+                    with self._show_play_action(queue_id, while_playing=True):
+                        await self._play_index(
+                            queue_id, queue.current_index, position, fade_in=False
+                        )
+
+        # The receiver can request the range before its native seek returns.
+        with ExitStack() as stack:
+            probe = stack.enter_context(
+                self.mass.streams.watch_seek(protocol.protocol_id, session_id, item, position)
+            )
+            try:
+                await self._seek_in_file(queue, protocol, position)
+            except (TimeoutError, PlayerCommandFailed, PlayerUnavailableError) as err:
+                if not still_playing():
+                    raise
+                self.logger.debug(
+                    "Seek on %s failed (%r), reloading at %ss", queue.display_name, err, position
+                )
+                return False
+            if probe is not None:
+                task = self.mass.create_task(verify(probe), task_id=f"verify_seek_{queue_id}")
+                # Also release the probe if another seek cancels the task before it starts.
+                cleanup = stack.pop_all()
+                task.add_done_callback(lambda _: cleanup.close())
+            return True
 
     async def _seek_in_file(
         self, queue: PlayerQueue, protocol: PlayerProtocol, position: int
