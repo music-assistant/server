@@ -20,6 +20,7 @@ from music_assistant_models.enums import (
     StreamType,
 )
 from music_assistant_models.errors import (
+    InvalidDataError,
     LoginFailed,
     MediaNotFoundError,
     RateLimited,
@@ -54,7 +55,6 @@ from music_assistant.models.music_provider import MusicProvider
 from .constants import (
     CLIENT_JSON,
     DATASERVICE_BASE,
-    LOGIN_URL,
     PARTNER_ID,
     STREAM_BASE,
     VALID_ID_RE,
@@ -73,7 +73,8 @@ class MusicMeProvider(MusicProvider):
 
     _user_id: str | None = None
     http_session: aiohttp.ClientSession
-    throttler: ThrottlerManager
+    # on the class, so a wait MusicMe asked for still holds after a reload
+    throttler = ThrottlerManager(rate_limit=1, period=1)
 
     @property
     def supported_media_types(self) -> set[MediaType]:
@@ -91,10 +92,14 @@ class MusicMeProvider(MusicProvider):
             msg = "Missing MusicMe email or password"
             raise SetupFailedError(msg)
         # Dedicated session with its own cookie jar to support multi-instance
-        # (each instance has its own MusicMe login cookies)
+        # (the API hands out session cookies, which must not mix between accounts)
         self.http_session = create_clientsession(self.mass, cookie_jar=aiohttp.CookieJar())
-        self.throttler = ThrottlerManager(rate_limit=1, period=1)
-        await self._login()
+        try:
+            await self._login()
+        except BaseException:
+            # an instance that fails to initialize is never unloaded
+            await self.http_session.close()
+            raise
 
     async def unload(self, is_removed: bool = False) -> None:
         """Handle unload/close of the provider."""
@@ -787,50 +792,26 @@ class MusicMeProvider(MusicProvider):
         return result if (result.artists or result.albums or result.tracks) else None
 
     async def _login(self) -> None:
-        """Authenticate with MusicMe via web login and extract the userId."""
-        email = self.get_setup_value(CONF_USERNAME)
-        password = self.get_setup_value(CONF_PASSWORD)
-
-        try:
-            async with self.http_session.post(
-                LOGIN_URL,
-                data={
-                    "email": email,
-                    "password": password,
-                    "act": "login",
-                    "login_cookie": "1",
-                },
-                allow_redirects=True,
-            ) as resp:
-                resp.raise_for_status()
-        except (ClientResponseError, ClientConnectionError) as err:
-            msg = f"MusicMe login request failed: {err}"
-            raise LoginFailed(msg) from err
-
-        try:
-            async with self.http_session.get(f"{WEB_BASE}/?f=1") as resp:
-                resp.raise_for_status()
-                raw_bytes = await resp.read()
-                content = raw_bytes.decode("latin-1", errors="replace")
-        except (ClientResponseError, ClientConnectionError) as err:
-            msg = f"MusicMe page load failed: {err}"
-            raise LoginFailed(msg) from err
-
-        match = re.search(r"window\.playerInit\s*=\s*(\{.*?\});", content, re.DOTALL)
-        if not match:
-            msg = "Login failed — could not find playerInit in MusicMe response"
-            raise LoginFailed(msg)
-
-        player_init = json_loads(match.group(1))
-        self._user_id = player_init.get("userId")
-        if not self._user_id:
-            msg = "Login failed — no userId in MusicMe playerInit"
-            raise LoginFailed(msg)
-
-        self.logger.info(
-            "Successfully logged in to MusicMe (catalog=%s)",
-            player_init.get("catalogSize", "?"),
+        """Sign in to the MusicMe API and store the user id the other calls need."""
+        # the API only reads the credentials from the query string
+        credentials = urllib.parse.urlencode(
+            {
+                "login": self.get_setup_value(CONF_USERNAME),
+                "password": self.get_setup_value(CONF_PASSWORD),
+            }
         )
+        data = await self._api_get(f"/medialibrary/signin?{credentials}")
+        if not data:
+            msg = "MusicMe sign-in returned no usable response"
+            raise ResourceTemporarilyUnavailable(msg)
+        # a refusal holds no user, so nothing here can be taken for granted
+        results = data.get("results")
+        user = results.get("user") if isinstance(results, dict) else None
+        if not isinstance(user, dict) or not user.get("id"):
+            msg = f"MusicMe refused the sign-in: {data.get('message', 'no user in the response')}"
+            raise LoginFailed(msg)
+        self._user_id = str(user["id"])
+        self.logger.info("Successfully logged in to MusicMe")
 
     def _build_base_params(self) -> str:
         """Build the common query string for dataservice API calls."""
@@ -846,11 +827,12 @@ class MusicMeProvider(MusicProvider):
 
         :param endpoint: API endpoint path (e.g. '/search?query=...')
         """
+        path = endpoint.split("?", maxsplit=1)[0]
         url = f"{DATASERVICE_BASE}{endpoint}"
         sep = "&" if "?" in url else "?"
         url = f"{url}{sep}{self._build_base_params()}"
 
-        self.logger.debug("GET %s", endpoint.split("?", maxsplit=1)[0])
+        self.logger.debug("GET %s", path)
         try:
             async with self.http_session.get(url) as response:
                 if response.status == 429:
@@ -865,13 +847,22 @@ class MusicMeProvider(MusicProvider):
                     )
                 if response.status == 404:
                     return None
-                response.raise_for_status()
-                raw = await response.text()
-        except ClientConnectionError as err:
-            path = endpoint.split("?", maxsplit=1)[0]
-            raise ResourceTemporarilyUnavailable(
-                f"Connection error for {path}", backoff_time=10
-            ) from err
+                if response.status == 401:
+                    msg = f"MusicMe did not accept the account for {path}"
+                    raise LoginFailed(msg)
+                if response.status >= 400:
+                    msg = f"Error {response.status} ({response.reason}) while handling {path}"
+                    raise InvalidDataError(msg)
+                raw = await response.text(errors="replace")
+        # the errors of aiohttp hold the full url, which carries the password on sign-in and
+        # the user id on every other call: never pass them on or chain them, and leave out
+        # raise_for_status for the same reason
+        except ClientResponseError as err:
+            msg = f"Invalid response ({err.status}) for {path}"
+            raise InvalidDataError(msg) from None
+        except aiohttp.ClientError, TimeoutError:
+            msg = f"Connection error for {path}"
+            raise ResourceTemporarilyUnavailable(msg, backoff_time=10) from None
 
         try:
             result: dict[str, Any] = json_loads(decrypt(raw.strip()))
