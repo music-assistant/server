@@ -195,6 +195,20 @@ def test_level_step_cut_after_its_marker_reports_how_late_the_signal_arrived(
     assert check.marker_offset_s == pytest.approx(LEAD_S + 100 / FS, abs=0.002)
 
 
+def test_level_step_puts_no_pilot_on_the_bin_of_a_room_mode(level_step: Schedule) -> None:
+    """A pilot near a ringing room mode is picked off the mode, where its sweeps still show it."""
+    t = np.arange(2 * FS) / FS
+    mode = np.zeros(len(t))
+    mode[0] = 1.0
+    mode += 2.7 * 6.91 / (0.8 * FS) * np.exp(-6.91 * t / 0.8) * np.cos(2 * np.pi * 151.0 * t)
+    rec = sig.fftconvolve(_record_level_step(level_step, noise_db=-40.0), mode)
+
+    check = level_step_check(rec, FS, level_step)
+
+    # 152.34 Hz is the Welch bin that holds the mode
+    assert check.pilot_freqs["a_low"] == pytest.approx(146.48, abs=0.01)
+
+
 def test_level_step_reports_a_bass_that_grows_at_quiet_levels(level_step: Schedule) -> None:
     """A chain that lifts the bass of the quiet steps reports which band depends on the level."""
     linear = level_step_check(_record_level_step(level_step, noise_db=-50.0), FS, level_step)
