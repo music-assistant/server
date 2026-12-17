@@ -1569,6 +1569,7 @@
   "provider.bose_soundtouch.config_entries.preset_search_query.description": "Enter one or more keywords, then press Search.",
   "provider.bose_soundtouch.config_entries.preset_search_query.label": "Enter your search keywords",
   "provider.bose_soundtouch.config_entries.preset_search_result.label": "Result",
+  "provider.bose_soundtouch.config_entries.preset_search_result.options.select": "Select a result",
   "provider.bose_soundtouch.config_entries.preset_search_target.description": "Choose the physical preset that will receive the selected result.",
   "provider.bose_soundtouch.config_entries.preset_search_target.label": "Select for preset",
   "provider.bose_soundtouch.config_entries.preset_search_target.options.1": "Preset 1",

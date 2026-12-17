@@ -78,6 +78,11 @@ PRESET_TARGET_OPTIONS = [
     ),
     *[ConfigValueOption(value=str(preset_id)) for preset_id in PRESET_IDS],
 ]
+# An empty options list would let a client save any URI without a search.
+EMPTY_RESULT_OPTION = ConfigValueOption(value="", translation_key="select")
+
+# the results of the last preset search, by the media type and query they were found for
+PresetResults = dict[tuple[MediaType, str], list[ConfigValueOption]]
 
 
 def preset_media_key(preset_id: int) -> str:
@@ -89,6 +94,7 @@ async def build_preset_config_entries(
     provider: BoseSoundTouchProvider,
     *,
     refresh_results: bool = False,
+    results: PresetResults | None = None,
 ) -> list[ConfigEntry]:
     """
     Return the preset config entries for the SoundTouch provider.
@@ -97,7 +103,10 @@ async def build_preset_config_entries(
     preset buttons. Existing preset mappings remain editable independently below it.
 
     :param provider: The SoundTouch provider whose stored config the entries are built from.
-    :param refresh_results: Whether to run the media search for this render.
+    :param refresh_results: Whether to run the media search for this render; its results
+        are added to results.
+    :param results: The results of the last search, offered while the search input is the
+        same, so a save accepts any of them without searching again.
     """
     media_type = _media_type_config_value(provider, CONF_SEARCH_MEDIA_TYPE)
     query = _string_config_value(provider, CONF_SEARCH_QUERY).strip()
@@ -109,6 +118,7 @@ async def build_preset_config_entries(
         query=query,
         selected_media=selected_media,
         refresh_results=refresh_results,
+        results={} if results is None else results,
     )
 
     entries = [
@@ -147,7 +157,7 @@ async def build_preset_config_entries(
             required=False,
             default_value="",
             value=selected_media,
-            options=media_options,
+            options=[EMPTY_RESULT_OPTION, *media_options],
             category=SEARCH_CATEGORY,
             immediate_apply=True,
             hidden=not media_options,
@@ -205,9 +215,12 @@ async def _build_search_result_options(
     query: str,
     selected_media: str,
     refresh_results: bool,
+    results: PresetResults,
 ) -> list[ConfigValueOption]:
     """Build the result dropdown for a preset without losing the current selection."""
-    media_options = await _build_media_options(mass, media_type, query) if refresh_results else []
+    if refresh_results:
+        results[(media_type, query)] = await _build_media_options(mass, media_type, query)
+    media_options = list(results.get((media_type, query), []))
     if selected_media and selected_media not in {option.value for option in media_options}:
         media_options.append(ConfigValueOption(title=selected_media, value=selected_media))
     return media_options

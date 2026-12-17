@@ -49,7 +49,11 @@ async def setup_streams(
     :param bind_port: Port to configure as bind port (None picks a free one, 0 lets the OS assign one).
     :return: The port the streamserver bound to and publishes on.
     """
-    config = await mass.config.get_core_config(controller.domain)
+    with patch(
+        "music_assistant.controllers.streams.controller.get_ip_addresses",
+        AsyncMock(return_value={bind_ip}),
+    ):
+        config = await mass.config.get_core_config(controller.domain)
     config.update(
         {
             CONF_BIND_IP: bind_ip,

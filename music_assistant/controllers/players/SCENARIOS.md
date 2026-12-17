@@ -2536,6 +2536,18 @@ mute control, a volume or mute command goes to the output that renders, else to 
 and an output that takes over gets the player's level first. The examples use the Kitchen speaker
 with its own protocol at level 30 and its AirPlay receiver at level 80.
 
+### VOLUME-9 · A DLNA output can control volume only if the player has no volume control of its own
+
+Living's SoundTouch controls its own volume. The server rejects an API request to select its
+DLNA output as the volume control. On a player without native volume control, the user can
+enable a DLNA output that supports volume and select it as the volume control in the same save.
+
+- End-to-end: **possible with** two players with DLNA outputs, one with native volume control
+  and one without.
+- Proven by:
+  - `tests/scenarios/test_player_control_choices.py::test_a_player_with_native_volume_takes_no_dlna_volume_control`
+  - `tests/scenarios/test_player_control_choices.py::test_an_output_switched_on_takes_the_volume_control_in_the_same_save`
+
 ### VOLUME-8 · By default the own protocol keeps the volume and mute while another output renders
 
 The user prefers the AirPlay receiver as Kitchen's output and plays, with no volume or mute
