@@ -87,14 +87,14 @@ tests use too.
 | `players_carrying(*protocols)` | the visible players carrying these protocols |
 | `single_player(*protocols)` | the one visible player carrying them, a precondition (raises `ScenarioError`) |
 | `player_of(protocol)` | the id of the player a protocol is attached to, None when none |
-| `player(id)`, `queue(id)`, `await player_config(id)` | a player state, a queue, a stored player config |
-| `await saved_queue(queue_id)` | the URIs of the saved items of a queue, None when none were ever saved; a pending (debounced) save is written first |
+| `player(id)`, `queue(id)`, `await player_config(id)` | a player state, the queue of a player, a stored player config |
+| `await saved_queue(player_id)` | the URIs of the saved items of the queue of a player, None when none were ever saved; a pending (debounced) save is written first |
 | `await player_configs()` | the stored player configs as the settings page lists them, disabled ones included |
 | `protocol_config(protocol_id)` | the stored config values of a protocol object, None when none is stored |
 | `await stored_config_mentioning(text)` | every key and value of the stored config (settings.json) that mentions the text, e.g. a protocol id |
 | `wall_time()` | the wall clock time as the server reads it (`time.time()`), e.g. for an `elapsed_time_last_updated` a device reports |
 | `timeline` | every command any device received, in order, as (protocol id, command), as each protocol records it in `protocol.commands` |
-| `events(*types)`, `clear_events()` | the emitted events in order, from the boot on; repeats of an update event collapsed |
+| `events(*types)`, `clear_events()` | the emitted events in order, from the boot on, as a client gets them (a queue event names the queue by the id of its player); repeats of an update event collapsed |
 | `removals()` | the player id and the data of every `PLAYER_REMOVED` event in order, from the boot on |
 | `provider(domain_or_id)`, `protocol(protocol_id)` | the loaded fake provider, the current protocol object of a device |
 
@@ -156,6 +156,11 @@ async def test_native_device_attaches_as_available_player(scenario: Scenario) ->
 
 Take player ids from the observations rather than from the protocol ids: a new player gets an
 id of its own.
+
+The harness takes and gives player ids, as a client does. Where a scenario reaches an internal
+of the queue controller (a method that takes a queue id, a subscription on the event bus, a
+stored queue setting), it names the queue by `scenario.mass.player_queues.queue_id_for(player_id)`:
+in the `--distinct-queue-ids` mode a queue has an id of its own.
 
 ## The scenarios document
 

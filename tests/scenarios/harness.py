@@ -47,6 +47,7 @@ from music_assistant.controllers.player_queues.constants import (
     PLAYBACK_START_TIMEOUT,
 )
 from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.webserver.websocket_client import QUEUE_EVENTS
 from music_assistant.helpers.loop_watchdog import LoopWatchdog
 from music_assistant.helpers.util import load_provider_module
 from music_assistant.mass import MusicAssistant
@@ -143,9 +144,10 @@ class ScenarioError(Exception):
 
 
 class Event(NamedTuple):
-    """An event the server emitted."""
+    """An event the server emitted, as a client gets it."""
 
     type: EventType
+    # a queue event names the queue by the id of its player
     object_id: str | None
 
 
@@ -952,28 +954,31 @@ class Scenario:
         await self.mass.config.async_save()
         return _mentions(json.loads(self._settings_file.read_text()), text)
 
-    def queue(self, queue_id: str) -> PlayerQueue | None:
+    def queue(self, player_id: str) -> PlayerQueue | None:
         """
         Return the queue of a player.
 
-        :param queue_id: ID of the queue, which is the id of its player.
+        :param player_id: ID of the player (also a legacy one), or of its queue.
         """
-        return self.mass.player_queues.get(queue_id)
+        return self.mass.player_queues.get(player_id)
 
-    async def saved_queue(self, queue_id: str) -> list[str] | None:
+    async def saved_queue(self, player_id: str) -> list[str] | None:
         """
-        Return the URIs of the saved items of a queue, None when none were ever saved.
+        Return the URIs of the saved items of the queue of a player, None when none were saved.
 
         The saved items are what the queue is restored from after a restart; a queue that never
         held an item has none. A pending (debounced) save is written first.
 
-        :param queue_id: ID of the queue, which is the id of its player.
+        :param player_id: ID of the player, or of its queue. For a player that goes, take the
+            id of its queue while the player is there: the server forgets it at a restart.
         """
+        queues = self.mass.player_queues
+        queue_id = queues.queue_id_for(player_id)
         self.mass.cancel_timer(f"save_queue_cache_{queue_id}")
-        await self.mass.player_queues._save_queue_to_cache(queue_id)
+        await queues._save_queue_to_cache(queue_id)
         items = await self.mass.cache.get(
             queue_id,
-            provider=self.mass.player_queues.domain,
+            provider=queues.domain,
             category=CACHE_CATEGORY_PLAYER_QUEUE_ITEMS,
         )
         if items is None:
@@ -989,7 +994,8 @@ class Scenario:
         transitions; other events are all listed.
 
         :param event_types: Only return events of these types (all when omitted).
-        :param object_id: Only return events for this object (player id, queue id, ...).
+        :param object_id: Only return events for this object, such as a player (also the events
+            of its queue).
         """
         result: list[Event] = []
         for event in self._events:
@@ -1153,7 +1159,10 @@ class Scenario:
 
     def _on_event(self, event: MassEvent) -> None:
         """Capture an event the server emitted."""
-        self._events.append(Event(event.event, event.object_id))
+        object_id = event.object_id
+        if object_id is not None and event.event in QUEUE_EVENTS:
+            object_id = self.mass.player_queues.player_id_for(object_id)
+        self._events.append(Event(event.event, object_id))
         if event.event == EventType.PLAYER_REMOVED:
             self._removals.append((event.object_id, event.data))
         elif event.event == EventType.PLAYER_UPDATED:
