@@ -43,6 +43,7 @@ from music_assistant.controllers.player_queues.constants import (
     CACHE_CATEGORY_PLAYER_QUEUE_ITEMS,
     CACHE_CATEGORY_PLAYER_QUEUE_STATE,
     CONF_SMART_SHUFFLE_ENABLED,
+    QUEUE_CACHE_SAVE_DELAY,
     QUEUE_ID_PATTERN,
 )
 from music_assistant.controllers.player_queues.queue_ids import valid_queue_id_links
@@ -826,7 +827,10 @@ async def test_a_player_removed_while_its_queue_moves_leaves_nothing_behind(
     removal = asyncio.create_task(scenario.mass.players.remove(player_id))
     await scenario.settle()
     held.release_all()
-    await asyncio.gather(enable, removal, return_exceptions=True)
+    await removal
+    # the enable returns the config of the player at its end, which the removal deleted
+    with pytest.raises(KeyError, match=f"No config found for player id {player_id}"):
+        await enable
     await scenario.idle()
     await scenario.mass.config.async_save()
 
@@ -834,6 +838,73 @@ async def test_a_player_removed_while_its_queue_moves_leaves_nothing_behind(
     stored = _stored(scenario)
     assert stored.get(CONF_PLAYER_QUEUE_IDS, {}) == {}
     assert stored.get(CONF_PLAYER_QUEUES, {}) == {}
+
+
+async def test_a_player_enabled_again_during_a_slow_move_keeps_its_saved_queue(
+    scenario: Scenario,  # noqa: F811
+    mint_queue_ids: Callable[[bool], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player disabled and enabled again while its first move waits keeps its queue, whole."""
+    mint_queue_ids(False)
+    player_id = await _kitchen(scenario)
+    await _restart_on(scenario, rows=_saved_queue(player_id, "old"))
+    await scenario.disable(player_id)
+    mint_queue_ids(True)
+    move = _hold_first_move(monkeypatch)
+
+    config = scenario.mass.config
+    first = asyncio.create_task(config.save_player_config(player_id, {"enabled": True}))
+    await scenario.settle()
+    assert move.waiting
+    await config.save_player_config(player_id, {"enabled": False})
+    second = asyncio.create_task(config.save_player_config(player_id, {"enabled": True}))
+    await scenario.settle()
+    # the first move waits past the delay after which a restored queue is saved
+    await scenario.advance(QUEUE_CACHE_SAVE_DELAY)
+    move.release.set()
+    await asyncio.gather(first, second)
+    await scenario.idle()
+
+    queue_id = scenario.mass.player_queues.queue_id_for(player_id)
+    assert set(await _rows(scenario)) == {(queue_id, STATE), (queue_id, ITEMS)}
+    await scenario.restart()
+    await scenario.idle()
+    _assert_queue(scenario, queue_id, ["old_1", "old_2"])
+
+
+async def test_a_merge_while_the_absorbed_player_saves_its_link_moves_no_rows_to_its_queue_id(
+    scenario: Scenario,  # noqa: F811
+    mint_queue_ids: Callable[[bool], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The saved queue of a player merged away during its link save stays off its queue id."""
+    mint_queue_ids(False)
+    keep_id, absorb_id = await _living_tv(scenario)
+    await _restart_on(scenario, rows=_saved_queue(absorb_id, "old"))
+    await scenario.idle()
+    await scenario.disable(absorb_id)
+    mint_queue_ids(True)
+    held = _hold_settings_saves(monkeypatch)
+    enable = asyncio.create_task(
+        scenario.mass.config.save_player_config(absorb_id, {"enabled": True})
+    )
+    await scenario.settle()
+    absorb_queue = scenario.mass.player_queues.queue_id_for(absorb_id)
+    merge = asyncio.create_task(scenario.mass.players.merge_players(keep_id, absorb_id))
+    await scenario.settle()
+    assert len(held.waiting) == 2
+
+    # the link save goes first: it writes the settings as the merge left them, without the link
+    held.release_next()
+    await scenario.settle()
+    between = await _durable(scenario)
+    held.release_all()
+    await asyncio.gather(enable, merge)
+    await scenario.idle()
+
+    _assert_rows_have_links(between)
+    assert not {key for key, _category in await _rows(scenario)} & {absorb_id, absorb_queue}
 
 
 # --- Removal ---
@@ -918,17 +989,7 @@ async def test_a_merge_deletes_the_queue_of_the_absorbed_player_and_keeps_the_ot
 ) -> None:
     """A merge deletes the absorbed queue under both ids and its link; the kept queue stays."""
     mint_queue_ids(True)
-    airplay = await scenario.add_provider("airplay")
-    chromecast = await scenario.add_provider("chromecast")
-    tv_airplay = airplay.protocol("ap_tv", "Living TV", role="audio", identifiers=TV_AIRPLAY)
-    tv_cast = chromecast.protocol("cast_tv", "Living TV", role="audio", identifiers=TV_CAST)
-    await scenario.register(tv_airplay)
-    await scenario.advance(15)
-    await scenario.register(tv_cast)
-    await scenario.advance(15)
-    await scenario.idle()
-    keep_id = scenario.single_player(tv_airplay).player_id
-    absorb_id = scenario.single_player(tv_cast).player_id
+    keep_id, absorb_id = await _living_tv(scenario)
     queues = scenario.mass.player_queues
     keep_queue, absorb_queue = queues.queue_id_for(keep_id), queues.queue_id_for(absorb_id)
     leftover = _saved_queue(absorb_id, "left")
@@ -1118,6 +1179,14 @@ class _HeldSaves:
             waiting.set()
 
 
+@dataclass
+class _HeldMove:
+    """The first move of saved queue rows, which waits until it is released."""
+
+    release: asyncio.Event = field(default_factory=asyncio.Event)
+    waiting: bool = False
+
+
 class _CrashError(Exception):
     """Stands for the server stopping at once, at a step of a move of stored data."""
 
@@ -1134,6 +1203,20 @@ async def _kitchen(scene: Scenario) -> str:
     await scene.register(speaker)
     await scene.idle()
     return scene.single_player(speaker).player_id
+
+
+async def _living_tv(scene: Scenario) -> tuple[str, str]:
+    """Add the AirPlay and the Cast receiver of one TV, and return the ids of their players."""
+    airplay = await scene.add_provider("airplay")
+    chromecast = await scene.add_provider("chromecast")
+    tv_airplay = airplay.protocol("ap_tv", "Living TV", role="audio", identifiers=TV_AIRPLAY)
+    tv_cast = chromecast.protocol("cast_tv", "Living TV", role="audio", identifiers=TV_CAST)
+    await scene.register(tv_airplay)
+    await scene.advance(15)
+    await scene.register(tv_cast)
+    await scene.advance(15)
+    await scene.idle()
+    return scene.single_player(tv_airplay).player_id, scene.single_player(tv_cast).player_id
 
 
 def _saved_queue(
@@ -1434,6 +1517,29 @@ def _hold_settings_saves(monkeypatch: pytest.MonkeyPatch) -> _HeldSaves:
         await async_save(self)
 
     monkeypatch.setattr(ConfigController, "async_save", held_save)
+    return held
+
+
+def _hold_first_move(monkeypatch: pytest.MonkeyPatch) -> _HeldMove:
+    """
+    Hold the first move of saved queue rows until it is released; later moves go on at once.
+
+    :param monkeypatch: Undoes the hold after the test.
+    """
+    held = _HeldMove()
+    move = CacheController.move_entries
+    moves = 0
+
+    async def held_move(self: CacheController, *args: Any, **kwargs: Any) -> None:
+        nonlocal moves
+        moves += 1
+        if moves == 1:
+            held.waiting = True
+            await held.release.wait()
+            held.waiting = False
+        await move(self, *args, **kwargs)
+
+    monkeypatch.setattr(CacheController, "move_entries", held_move)
     return held
 
 
