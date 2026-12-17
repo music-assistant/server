@@ -7,6 +7,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import (
+    ClientError,
     ClientResponse,
     ClientResponseError,
     ClientSession,
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 
 REFRESH_COOKIE = "refresh_token"
+ERROR_CODE_API_KEY_READ_ONLY = "API_KEY_READ_ONLY"
 QUERY_PAGE_SIZE = 100
 QUERY_MAX_PAGES = 1000  # safety bound against a server that ignores paging
 _ITEM_KEYS = ("items", "content", "data", "books", "results")
@@ -38,6 +40,10 @@ _ITEM_KEYS = ("items", "content", "data", "books", "results")
 
 class BookOrbitIncompleteError(Exception):
     """Raised when pagination hits the safety bound before the full result set."""
+
+
+class BookOrbitReadOnlyKeyError(Exception):
+    """Raised when BookOrbit rejects a write because the API key is read-only."""
 
 
 class BookOrbitClient:
@@ -478,6 +484,15 @@ class BookOrbitClient:
             if status in {401, 204}:
                 return status, None
             if status >= 400:
+                if (
+                    status == 403
+                    and self.api_key
+                    and method.upper() not in {"GET", "HEAD", "OPTIONS"}
+                    and await self._response_error_code(resp) == ERROR_CODE_API_KEY_READ_ONLY
+                ):
+                    raise BookOrbitReadOnlyKeyError(
+                        f"{method} {path}: HTTP 403 ({ERROR_CODE_API_KEY_READ_ONLY})"
+                    )
                 raise ClientResponseError(
                     resp.request_info,
                     resp.history,
@@ -543,6 +558,21 @@ class BookOrbitClient:
                 f"BookOrbit {what} exceeded {QUERY_MAX_PAGES} pages ({len(items)} items collected)."
             )
         return items
+
+    @staticmethod
+    async def _response_error_code(resp: ClientResponse) -> str | None:
+        """Return BookOrbit's JSON ``errorCode`` field from an error response, if present."""
+        if "json" not in (resp.content_type or ""):
+            return None
+        try:
+            payload = await resp.json()
+        except ClientError, ValueError:
+            return None
+        if isinstance(payload, dict):
+            error_code = payload.get("errorCode")
+            if isinstance(error_code, str):
+                return error_code
+        return None
 
     @staticmethod
     def _build_query(page: int) -> dict[str, Any]:

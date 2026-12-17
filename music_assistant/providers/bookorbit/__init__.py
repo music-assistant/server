@@ -39,7 +39,7 @@ from music_assistant.helpers.aiohttp_client import create_clientsession
 from music_assistant.helpers.datetime import utc
 from music_assistant.models.music_provider import SYNC_RUN_STATE, MusicProvider
 
-from .client import BookOrbitClient, BookOrbitIncompleteError
+from .client import BookOrbitClient, BookOrbitIncompleteError, BookOrbitReadOnlyKeyError
 from .constants import (
     AIOHTTP_TIMEOUT,
     ARTWORK_PATH_PATTERN,
@@ -606,20 +606,15 @@ class BookOrbitProvider(MusicProvider):
                     fully_played=fully_played,
                     captured_at=captured_at,
                 )
-        except ClientResponseError as err:
-            if err.status == 403 and self._client.api_key:
-                # BookOrbit API key access level (Read vs Read and write) is immutable
-                # after creation, so skip further doomed writes for this instance.
-                if not self._progress_writes_forbidden:
-                    self._progress_writes_forbidden = True
-                    self.logger.warning(
-                        "BookOrbit rejected progress updates (HTTP 403). "
-                        "Your API key appears to be read-only; grant Read and write "
-                        "access to sync listening progress back to BookOrbit."
-                    )
-            else:
+        except BookOrbitReadOnlyKeyError:
+            # BookOrbit API key access level (Read vs Read and write) is immutable
+            # after creation, so skip further doomed writes for this instance.
+            if not self._progress_writes_forbidden:
+                self._progress_writes_forbidden = True
                 self.logger.warning(
-                    "Updating BookOrbit progress of %s failed: %s", prov_item_id, err
+                    "BookOrbit rejected progress updates (API_KEY_READ_ONLY). "
+                    "Your API key is read-only; grant Read and write "
+                    "access to sync listening progress back to BookOrbit."
                 )
         except (
             ClientError,
