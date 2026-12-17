@@ -38,6 +38,7 @@ from .candidates import (
     RescueAnchorGenerator,
     SegueGenerator,
     TrimClosingAnchorGenerator,
+    _both_decks_kick,
     _window_duties,
     default_generators,
 )
@@ -298,35 +299,3 @@ def _sides(out: bool | None, inc: bool | None) -> str:
 def _overlaps(runs: tuple[tuple[float, float], ...], start: float, end: float) -> bool:
     """Whether any run overlaps the window."""
     return any(left < end and right > start for left, right in runs)
-
-
-def _both_decks_kick(ctx: TransitionContext, plan: TransitionPlan) -> bool:
-    """
-    Whether both decks kick in a blend's overlap; a deck without band data counts as kicking.
-
-    :param ctx: The transition's context.
-    :param plan: A timed blend, with or without a tempo ramp.
-    """
-    # a ramped overlap plays at the ramp's final ratio, so it spans this much outgoing input
-    ratio = plan.tempo_plan.steps[-1][1] if plan.tempo_plan else 1.0
-    overlap_start = plan.fade_out_window - plan.crossfade_duration * ratio
-    trim = plan.fadein_trim_start or 0.0
-    # a window that only grazes a kick bar, by less than a beat, holds no beat to match
-    out_kicks = ctx.kick_out is None or (
-        _kick_seconds(ctx.kick_out, overlap_start, plan.fade_out_window) >= 60.0 / ctx.outgoing.bpm
-    )
-    in_kicks = ctx.kick_in is None or (
-        _kick_seconds(ctx.kick_in, trim, trim + plan.crossfade_duration) >= 60.0 / ctx.incoming.bpm
-    )
-    return out_kicks and in_kicks
-
-
-def _kick_seconds(runs: Iterable[tuple[float, float]], start_s: float, end_s: float) -> float:
-    """
-    Seconds of a window the kick runs cover.
-
-    :param runs: Disjoint kick runs, in the window's time base.
-    :param start_s: Window start.
-    :param end_s: Window end.
-    """
-    return sum(max(0.0, min(right, end_s) - max(left, start_s)) for left, right in runs)

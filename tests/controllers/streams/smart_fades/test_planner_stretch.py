@@ -19,6 +19,7 @@ from music_assistant.controllers.streams.smart_fades.planner.candidates import (
     Candidate,
     CandidateFactory,
     CandidateSpec,
+    _both_decks_kick,
 )
 from music_assistant.controllers.streams.smart_fades.planner.context import (
     TransitionContext,
@@ -245,21 +246,21 @@ class TestBothDecksKick:
         """
         ctx = _kick_ctx(kick_out, kick_in)
 
-        assert planner._both_decks_kick(ctx, _blend(ratio=None)) is kicks
+        assert _both_decks_kick(ctx, _blend(ratio=None)) is kicks
 
     def test_the_incoming_overlap_counts_from_the_trim(self) -> None:
         """An incoming kick before the trim is not in the overlap."""
         ctx = _kick_ctx(self.everywhere, ((0.0, 8.0),))
 
-        assert planner._both_decks_kick(ctx, _blend(ratio=None, trim=0.0)) is True
-        assert planner._both_decks_kick(ctx, _blend(ratio=None, trim=10.0)) is False
+        assert _both_decks_kick(ctx, _blend(ratio=None, trim=0.0)) is True
+        assert _both_decks_kick(ctx, _blend(ratio=None, trim=10.0)) is False
 
     def test_a_ramped_overlap_spans_the_crossfade_times_the_ratio(self) -> None:
         """At 1.08 a 15 s overlap plays 16.2 s of outgoing input, from 28.8 s."""
         ctx = _kick_ctx(((28.8, 30.0),), self.everywhere, in_bpm=129.6)
 
-        assert planner._both_decks_kick(ctx, _blend(ratio=1.08, crossfade=15.0)) is True
-        assert planner._both_decks_kick(ctx, _blend(ratio=None, crossfade=15.0)) is False
+        assert _both_decks_kick(ctx, _blend(ratio=1.08, crossfade=15.0)) is True
+        assert _both_decks_kick(ctx, _blend(ratio=None, crossfade=15.0)) is False
 
     def test_the_ratio_is_the_ramps_last_step(self) -> None:
         """A built ramp ends on the deck tempo ratio, rounded to 6 decimals."""
@@ -289,8 +290,8 @@ class TestDropUnneededStretch:
         assert ramped is not None
         assert unstretched is not None
         assert ramped.plan.tempo_plan
-        assert planner._both_decks_kick(ctx, ramped.plan)
-        assert not planner._both_decks_kick(ctx, unstretched.plan)
+        assert _both_decks_kick(ctx, ramped.plan)
+        assert not _both_decks_kick(ctx, unstretched.plan)
 
         assert planner._drop_unneeded_stretch(ramped, [(spec, ramped)], factory, ctx) is ramped
 
@@ -309,8 +310,8 @@ class TestDropUnneededStretch:
         assert ramped is not None
         assert unstretched is not None
         assert ramped.plan.tempo_plan
-        assert not planner._both_decks_kick(ctx, ramped.plan)
-        assert planner._both_decks_kick(ctx, unstretched.plan)
+        assert not _both_decks_kick(ctx, ramped.plan)
+        assert _both_decks_kick(ctx, unstretched.plan)
 
         assert planner._drop_unneeded_stretch(ramped, [(spec, ramped)], factory, ctx) is ramped
 

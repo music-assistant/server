@@ -1247,20 +1247,11 @@ def _window_duties(ctx: TransitionContext, seconds: float) -> tuple[float | None
     in_duty: float | None = None
     if ctx.vocal_out_scoring is not None:
         out_duty = (
-            sum(
-                max(0.0, min(right, effective_end) - max(left, effective_end - span))
-                for left, right in ctx.vocal_out_scoring.windows
-            )
+            _covered_seconds(ctx.vocal_out_scoring.windows, effective_end - span, effective_end)
             / span
         )
     if ctx.vocal_in_scoring is not None:
-        in_duty = (
-            sum(
-                max(0.0, min(right, span) - max(left, 0.0))
-                for left, right in ctx.vocal_in_scoring.windows
-            )
-            / span
-        )
+        in_duty = _covered_seconds(ctx.vocal_in_scoring.windows, 0.0, span) / span
     return out_duty, in_duty
 
 
@@ -1438,3 +1429,37 @@ def _quiet_over(analysis: AudioAnalysisData, start_s: float, end_s: float) -> bo
     last = max(first + 1, int(np.ceil(end_s / bin_duration)))
     level = float(np.median(rms[first:last]))
     return level < SEGUE_ENERGY_FRACTION * sustained_energy_floor(rms)
+
+
+def _both_decks_kick(ctx: TransitionContext, plan: TransitionPlan) -> bool:
+    """
+    Whether both decks kick in a blend's overlap. A deck without band data counts as kicking.
+
+    :param ctx: The transition's context.
+    :param plan: A timed blend, with or without a tempo ramp.
+    """
+    # a ramped overlap plays at the ramp's final ratio, so it spans this much outgoing input
+    ratio = plan.tempo_plan.steps[-1][1] if plan.tempo_plan else 1.0
+    overlap_start = plan.fade_out_window - plan.crossfade_duration * ratio
+    trim = plan.fadein_trim_start or 0.0
+    # a window that only grazes a kick bar, by less than a beat, holds no beat to match
+    out_kicks = ctx.kick_out is None or (
+        _covered_seconds(ctx.kick_out, overlap_start, plan.fade_out_window)
+        >= 60.0 / ctx.outgoing.bpm
+    )
+    in_kicks = ctx.kick_in is None or (
+        _covered_seconds(ctx.kick_in, trim, trim + plan.crossfade_duration)
+        >= 60.0 / ctx.incoming.bpm
+    )
+    return out_kicks and in_kicks
+
+
+def _covered_seconds(runs: Iterable[tuple[float, float]], start_s: float, end_s: float) -> float:
+    """
+    Return how many seconds of the window fall inside the runs.
+
+    :param runs: Disjoint runs, in the window's time base.
+    :param start_s: Window start.
+    :param end_s: Window end.
+    """
+    return sum(max(0.0, min(right, end_s) - max(left, start_s)) for left, right in runs)

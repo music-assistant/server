@@ -26,7 +26,7 @@ from music_assistant.controllers.streams.smart_fades.vocal import (
     WEIGHTED_COLLISION_LIMIT,
 )
 
-from .candidates import RUNG_LADDER, Candidate, VocalOnsetEntryGenerator
+from .candidates import RUNG_LADDER, Candidate, VocalOnsetEntryGenerator, _covered_seconds
 from .context import TransitionContext
 
 # Ambition ordering of the transition tiers, most ambitious first
@@ -127,11 +127,7 @@ class VocalTruncationPolicy(Policy):
         # trim), not vocal inside the fade - a phrase riding the fade is normal; an
         # echo out stops the phrase at its cut
         anchor = candidate.plan.outgoing_end
-        truncated = sum(
-            min(right, ctx.audio_end) - max(left, anchor)
-            for left, right in ctx.vocal_out_scoring.windows
-            if min(right, ctx.audio_end) > max(left, anchor)
-        )
+        truncated = _covered_seconds(ctx.vocal_out_scoring.windows, anchor, ctx.audio_end)
         if truncated > self.max_truncated_vocal:
             return Verdict.reject("truncates an audible outgoing vocal phrase")
         return Verdict.ok()
