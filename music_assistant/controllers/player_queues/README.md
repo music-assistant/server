@@ -100,6 +100,15 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   commands for a queue target the correct player. The binding returns the id it is given: a
   queue has its player's id, and every per-queue record on the controller and the cache entries
   are keyed by that id.
+
+  So a crossing that skips the binding still works. To check one, run the tests that reach it
+  with `pytest --distinct-queue-ids`: the queue of player `X` then has the id `queueof_X`. A test
+  fails when a queue id reaches the player registry or a player lock of the players controller,
+  and the summary at the end of the run lists each place that looked up a queue by a player id.
+  A few places take a player id on purpose (`queue_data_or_none`, `_resolve_queue_id` and the
+  play action), and tests that use one id for both fail in this mode for that reason alone, so
+  read a failure before you take it for a miss. The ids differ only in tests with a real server
+  (or a real player registry); a mocked server keeps them equal.
 - **One queue per player.** A `PlayerQueue` object is created when the players controller
   publishes a player and goes when the player is dropped (disabled or removed; only a removal
   deletes its saved state). A protocol has no queue: the queue of a player plays through whichever
