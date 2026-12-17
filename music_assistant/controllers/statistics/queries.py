@@ -44,6 +44,32 @@ PROVIDER_MAPPING_JOIN = f"""
         )
     )
 """
+# A played pair counts as its library item when it is one or maps to one, else as the
+# played item; use with PLAYED_ITEM_MAPPING_JOIN.
+PLAYED_ITEM_KEY_COLUMNS = """
+    CASE
+        WHEN played_pairs.provider = 'library' THEN played_pairs.item_id
+        WHEN provider_mappings.item_id IS NOT NULL
+            THEN CAST(provider_mappings.item_id AS TEXT)
+        ELSE played_pairs.item_id
+    END AS item_id,
+    CASE
+        WHEN played_pairs.provider = 'library'
+            OR provider_mappings.item_id IS NOT NULL THEN 'library'
+        ELSE played_pairs.provider
+    END AS provider
+"""
+PLAYED_ITEM_MAPPING_JOIN = f"""
+    LEFT JOIN {DB_TABLE_PROVIDER_MAPPINGS} AS provider_mappings
+        ON {
+    PROVIDER_MAPPING_JOIN.format(
+        mapping="provider_mappings",
+        media_type="played_pairs.media_type",
+        item_id="played_pairs.item_id",
+        provider="played_pairs.provider",
+    )
+}
+"""
 TRACK_HISTORY_CTE = f"""
     played_pairs AS (
         SELECT provider, item_id, media_type, COUNT(*) AS play_count

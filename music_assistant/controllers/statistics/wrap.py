@@ -21,6 +21,8 @@ from music_assistant_models.statistics import (
 from music_assistant.constants import DB_TABLE_PLAY_HISTORY, DB_TABLE_TRACKS
 from music_assistant.controllers.cache import use_cache
 from music_assistant.controllers.statistics.queries import (
+    PLAYED_ITEM_KEY_COLUMNS,
+    PLAYED_ITEM_MAPPING_JOIN,
     TRACK_ALBUMS_CTE,
     TRACK_ARTISTS_CTE,
     TRACK_HISTORY_CTE,
@@ -150,6 +152,8 @@ class WrapMixin(RankingsMixin, TimeSeriesMixin):
         self, user_ids: list[str], period: date, start_timestamp: float, end_timestamp: float
     ) -> ListeningSummary:
         """Return the completed track plays, listening time and unique counts of a period."""
+        # tracks and artists count as in their rankings; the history holds no duration or
+        # album, so listening time and albums only cover plays of library tracks
         query = f"""
             WITH {TRACK_HISTORY_CTE}, {TRACK_ALBUMS_CTE}, {TRACK_ARTISTS_CTE}
             SELECT
@@ -161,14 +165,16 @@ class WrapMixin(RankingsMixin, TimeSeriesMixin):
                         ON tracks.item_id = history_tracks.track_id
                     WHERE tracks.duration > 0
                 ) AS total_listening_seconds,
-                (SELECT COUNT(DISTINCT track_id) FROM history_tracks) AS unique_tracks,
-                (SELECT COUNT(DISTINCT item_id) FROM track_albums) AS unique_albums,
                 (
                     SELECT COUNT(*) FROM (
-                        SELECT DISTINCT item_id, provider
-                        FROM track_artists
-                        WHERE track_id IS NOT NULL
+                        SELECT DISTINCT {PLAYED_ITEM_KEY_COLUMNS}
+                        FROM played_pairs
+                        {PLAYED_ITEM_MAPPING_JOIN}
                     )
+                ) AS unique_tracks,
+                (SELECT COUNT(DISTINCT item_id) FROM track_albums) AS unique_albums,
+                (
+                    SELECT COUNT(*) FROM (SELECT DISTINCT item_id, provider FROM track_artists)
                 ) AS unique_artists
         """
         params = {
@@ -277,14 +283,13 @@ class WrapMixin(RankingsMixin, TimeSeriesMixin):
     async def _get_new_artist_keys(
         self, user_ids: list[str], start_timestamp: float, end_timestamp: float
     ) -> set[tuple[str, str]]:
-        """Return the artists of library tracks first played in the range, as (item_id, provider)."""
-        # a library track among the artist's plays keeps the count within unique_artists
+        """Return the artists first played in the range, as (item_id, provider)."""
         query = f"""
             WITH {TRACK_ARTISTS_CTE}
             SELECT item_id, provider
             FROM track_artists
             GROUP BY item_id, provider
-            HAVING MIN(first_played) >= :start_timestamp AND COUNT(track_id) > 0
+            HAVING MIN(first_played) >= :start_timestamp
         """
         params = {
             "user_ids": user_ids,

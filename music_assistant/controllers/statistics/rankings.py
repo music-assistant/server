@@ -26,6 +26,8 @@ from music_assistant.controllers.statistics.base import (
     validate_statistics_limit,
 )
 from music_assistant.controllers.statistics.queries import (
+    PLAYED_ITEM_KEY_COLUMNS,
+    PLAYED_ITEM_MAPPING_JOIN,
     PROVIDER_MAPPING_JOIN,
     TRACK_ALBUMS_CTE,
     TRACK_ARTISTS_CTE,
@@ -332,31 +334,13 @@ class RankingsMixin(_StatisticsBase):
                     GROUP BY provider, item_id, media_type
                 ), normalized_history AS (
                     SELECT
-                        CASE
-                            WHEN played_pairs.provider = 'library' THEN played_pairs.item_id
-                            WHEN provider_mappings.item_id IS NOT NULL
-                                THEN CAST(provider_mappings.item_id AS TEXT)
-                            ELSE played_pairs.item_id
-                        END AS item_id,
-                        CASE
-                            WHEN played_pairs.provider = 'library'
-                                OR provider_mappings.item_id IS NOT NULL THEN 'library'
-                            ELSE played_pairs.provider
-                        END AS provider,
+                        {PLAYED_ITEM_KEY_COLUMNS},
                         played_pairs.media_type,
                         played_pairs.play_count,
                         played_pairs.name,
                         played_pairs.image
                     FROM played_pairs
-                    LEFT JOIN {DB_TABLE_PROVIDER_MAPPINGS} AS provider_mappings
-                        ON {
-                PROVIDER_MAPPING_JOIN.format(
-                    mapping="provider_mappings",
-                    media_type="played_pairs.media_type",
-                    item_id="played_pairs.item_id",
-                    provider="played_pairs.provider",
-                )
-            }
+                    {PLAYED_ITEM_MAPPING_JOIN}
                 )
                 SELECT
                     item_id,

@@ -297,7 +297,8 @@ async def test_wrap_recaps_the_season(
         50,
         30 * 200 + 15 * 100,
     )
-    assert (summary.unique_tracks, summary.unique_albums, summary.unique_artists) == (2, 2, 2)
+    # track-3 and its artist are outside the library, and have no album
+    assert (summary.unique_tracks, summary.unique_albums, summary.unique_artists) == (3, 2, 3)
     assert summary.top_genre == "Rock"
     assert (wrap.days_listened, wrap.longest_streak) == (5, 3)
     assert (wrap.busiest_day.timestamp, wrap.busiest_day.value) == ("2027-02-28", 25)
@@ -366,10 +367,10 @@ async def test_wrap_days_count_track_plays_on_local_days(
     assert sum(point.value for point in wrap.listening_activity) == 110
 
 
-async def test_wrap_new_artists_are_library_artists_first_played_in_the_season(
+async def test_wrap_new_artists_are_artists_first_played_in_the_season(
     mass: MusicAssistant,
 ) -> None:
-    """New artists come from the same plays as unique_artists, up to the season's end."""
+    """New artists are the season's artists first played in it, in the library or not."""
     user = await mass.webserver.auth.create_user("wrap-new-artists")
     await _add_library_track(mass, "track-1", 200, 1995, "Rock")
     # the season's most played artist was already heard before it
@@ -384,10 +385,32 @@ async def test_wrap_new_artists_are_library_artists_first_played_in_the_season(
         wrap = await mass.statistics.get_seasonal_wrap()
 
     assert wrap is not None
-    assert (wrap.summary.unique_artists, wrap.new_artists) == (2, 1)
+    assert (wrap.summary.unique_artists, wrap.new_artists) == (3, 2)
     assert wrap.top_artists[0].item.item_id == ARTIST_A["item_id"]
     assert wrap.top_new_artist is not None
     assert wrap.top_new_artist.item.item_id == ARTIST_B["item_id"]
+
+
+async def test_wrap_counts_tracks_and_artists_as_their_rankings(mass: MusicAssistant) -> None:
+    """The unique tracks and artists match their rankings, also for plays outside the library."""
+    user = await mass.webserver.auth.create_user("wrap-unique-counts")
+    await _insert_plays(mass, user, "track-3", "2027-01-15T12:00:00", 30, [ARTIST_C])
+    await _insert_plays(mass, user, "track-4", "2027-01-16T12:00:00", 20, [ARTIST_C, ARTIST_D])
+    start_timestamp, end_timestamp = _season_bounds(date(2026, 12, 1), ZoneInfo("UTC"))
+
+    with _as_user(user), _frozen_now("2027-03-10T12:00:00"):
+        wrap = await mass.statistics.get_seasonal_wrap()
+    tracks = await mass.statistics._get_top_items(
+        MediaType.TRACK, [user.user_id], start_timestamp, end_timestamp, 0
+    )
+    artists = await mass.statistics._get_season_artist_rows(
+        [user.user_id], start_timestamp, end_timestamp
+    )
+
+    assert wrap is not None
+    summary = wrap.summary
+    assert (summary.unique_tracks, summary.unique_artists) == (len(tracks), len(artists)) == (2, 2)
+    assert (summary.unique_albums, summary.total_listening_seconds) == (0, 0)
 
 
 async def test_wrap_is_cached_per_user(mass: MusicAssistant) -> None:
