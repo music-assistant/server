@@ -25,6 +25,10 @@ DOMAIN = "bookorbit"
 
 CONF_URL = "url"
 CONF_API_KEY = "api_key"
+CONF_AUTH_METHOD = "auth_method"
+
+AUTH_METHOD_API_KEY = "api_key"
+AUTH_METHOD_PASSWORD = "password"  # noqa: S105 - auth method identifier
 
 AUDIO_FORMATS = frozenset({"m4b", "mp3", "m4a", "opus", "ogg", "flac"})
 CATALOG_TTL_SEC = 15 * 60

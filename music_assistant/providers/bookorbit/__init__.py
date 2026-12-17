@@ -265,6 +265,7 @@ class BookOrbitProvider(MusicProvider):
         self._inbound_progress_guard = InboundProgressGuard()
         self._playlog_progress_memory = PlaylogProgressMemory()
         self._playlog_poll_task: asyncio.Task[None] | None = None
+        self._progress_writes_forbidden = False
 
     async def handle_async_init(self) -> None:
         """Create the BookOrbit client from config, authenticate, and register the stream proxy."""
@@ -580,7 +581,7 @@ class BookOrbitProvider(MusicProvider):
         is_playing: bool = False,
     ) -> None:
         """Report audiobook progress back to BookOrbit."""
-        if media_type != MediaType.AUDIOBOOK:
+        if media_type != MediaType.AUDIOBOOK or self._progress_writes_forbidden:
             return
         try:
             book_id = int(prov_item_id)
@@ -604,6 +605,21 @@ class BookOrbitProvider(MusicProvider):
                     position=position,
                     fully_played=fully_played,
                     captured_at=captured_at,
+                )
+        except ClientResponseError as err:
+            if err.status == 403 and self._client.api_key:
+                # BookOrbit API key access level (Read vs Read and write) is immutable
+                # after creation, so skip further doomed writes for this instance.
+                if not self._progress_writes_forbidden:
+                    self._progress_writes_forbidden = True
+                    self.logger.warning(
+                        "BookOrbit rejected progress updates (HTTP 403). "
+                        "Your API key appears to be read-only; grant Read and write "
+                        "access to sync listening progress back to BookOrbit."
+                    )
+            else:
+                self.logger.warning(
+                    "Updating BookOrbit progress of %s failed: %s", prov_item_id, err
                 )
         except (
             ClientError,

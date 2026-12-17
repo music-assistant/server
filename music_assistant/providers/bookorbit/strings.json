@@ -1,7 +1,11 @@
 {
   "config_entries": {
-    "label": {
-      "label": "Please provide the address of your BookOrbit server and either an API key (BookOrbit 3.8+) or your username and password."
+    "auth_method": {
+      "label": "Sign-in method",
+      "options": {
+        "api_key": "API key (BookOrbit 3.8+)",
+        "password": "Username and password"
+      }
     },
     "url": {
       "label": "Server",
@@ -9,19 +13,33 @@
     },
     "api_key": {
       "label": "API Key",
-      "description": "Optional API key (BookOrbit 3.8+, Settings > You > API keys). Used instead of username and password. Grant Read and write access so listening progress stays in sync."
+      "description": "BookOrbit API key (Settings > You > API keys). Grant Read and write access so listening progress stays in sync."
     },
     "username": {
       "label": "[%key:common::config_entries::username::label%]",
-      "description": "Your BookOrbit username. Not required when using an API key."
+      "description": "[%key:common::config_entries::username::description%]"
     },
     "password": {
       "label": "[%key:common::config_entries::password::label%]",
-      "description": "Your BookOrbit password. Not required when using an API key."
+      "description": "[%key:common::config_entries::password::description%]"
     },
     "verify_ssl": {
       "label": "[%key:common::config_entries::verify_ssl::label%]",
       "description": "[%key:common::config_entries::verify_ssl::description%]"
+    }
+  },
+  "setup_flow": {
+    "auth_method": {
+      "title": "Choose sign-in method",
+      "description": "Sign in with a scoped BookOrbit API key (BookOrbit 3.8+, works with OIDC/SSO) or a local username and password."
+    },
+    "api_key": {
+      "title": "Connect to BookOrbit with an API key",
+      "description": "Provide the address of your BookOrbit server and your API key."
+    },
+    "user": {
+      "title": "Connect to BookOrbit",
+      "description": "Provide the address of your BookOrbit server and your username and password."
     }
   },
   "media": {

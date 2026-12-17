@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
@@ -753,6 +754,83 @@ async def test_on_played_swallows_timeout(
         media_item=Mock(),
     )
     _client(provider).put_playback_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_on_played_read_only_api_key_warns_once_and_skips_further_writes(
+    provider: BookOrbitProvider,
+    book_multifile: dict[str, Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A 403 on an API key logs one read-only hint and stops further outbound progress writes."""
+    forbidden = ClientResponseError(
+        request_info=Mock(real_url=URL("http://bo/playback-state")),
+        history=(),
+        status=403,
+        message="API_KEY_READ_ONLY",
+    )
+    client = _client(provider)
+    client.api_key = "bok_readonly"
+    client.put_playback_state = AsyncMock(side_effect=forbidden)
+
+    with caplog.at_level(logging.WARNING, logger=provider.logger.name):
+        await provider.on_played(
+            MediaType.AUDIOBOOK,
+            str(book_multifile["id"]),
+            fully_played=False,
+            position=10,
+            media_item=Mock(),
+            is_playing=True,
+        )
+        await provider.on_played(
+            MediaType.AUDIOBOOK,
+            str(book_multifile["id"]),
+            fully_played=False,
+            position=40,
+            media_item=Mock(),
+            is_playing=True,
+        )
+
+    assert client.get_audiobook_manifest.await_count == 1
+    assert client.put_playback_state.await_count == 1
+    warnings = [rec.message for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "read-only" in warnings[0]
+    assert "Read and write" in warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_on_played_403_without_api_key_does_not_disable_future_writes(
+    provider: BookOrbitProvider,
+    book_multifile: dict[str, Any],
+) -> None:
+    """HTTP 403 under username/password auth does not disable subsequent progress writes."""
+    forbidden = ClientResponseError(
+        request_info=Mock(real_url=URL("http://bo/playback-state")),
+        history=(),
+        status=403,
+        message="forbidden",
+    )
+    client = _client(provider)
+    client.api_key = None
+    client.put_playback_state = AsyncMock(side_effect=[forbidden, {"revision": 1}])
+
+    await provider.on_played(
+        MediaType.AUDIOBOOK,
+        str(book_multifile["id"]),
+        fully_played=False,
+        position=10,
+        media_item=Mock(),
+    )
+    await provider.on_played(
+        MediaType.AUDIOBOOK,
+        str(book_multifile["id"]),
+        fully_played=False,
+        position=25,
+        media_item=Mock(),
+    )
+
+    assert client.put_playback_state.await_count == 2
 
 
 @pytest.mark.asyncio
