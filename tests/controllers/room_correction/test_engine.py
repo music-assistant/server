@@ -17,6 +17,7 @@ from music_assistant.controllers.room_correction.engine import (
     is_quick,
 )
 from music_assistant.controllers.room_correction.engine import RoomResult as EngineResult
+from music_assistant.helpers.json import json_dumps, json_loads
 from music_assistant.helpers.room_correction.combine import (
     QUICK_RESULT_HI_HZ,
 )
@@ -269,6 +270,17 @@ def test_design_option_that_changes_the_correction_gets_its_own_allpass() -> Non
     )
 
     assert len(state.allpasses) == designed + 1
+
+
+def test_timing_is_keyed_by_speaker_and_version_name() -> None:
+    """The timing of a result encodes as JSON under the names of its speakers and versions."""
+    data = RoomCorrectionEngine()._result(_stereo_room(), "native", []).data
+
+    encoded = json_loads(json_dumps(data.to_dict()))
+
+    assert {name: set(timing["after_ms"]) for name, timing in encoded["timing"].items()} == {
+        name: {"bass_timing", "full_timing"} for name in ("A", "B")
+    }
 
 
 def _stereo_result(mode: str, fl_gain_db: float = 2.0, fr_delay_s: float = 0.0) -> Any:

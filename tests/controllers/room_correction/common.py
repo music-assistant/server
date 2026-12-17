@@ -14,7 +14,6 @@ import soundfile as sf
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from music_assistant_models.auth import UserRole
-from music_assistant_models.dsp import AudioChannel
 from music_assistant_models.enums import EventType, MediaType, PlaybackState
 from music_assistant_models.room_correction import (
     RoomCorrectionCapture,
@@ -275,9 +274,9 @@ class FakeEngine:
                 phase_usable=self.phase_usable,
                 timing={
                     ch: RoomCorrectionChannelTiming(
-                        before_ms=8.0, after_ms={BASS_TIMING: 2.0, FULL_TIMING: 2.0}
+                        before_ms=8.0, after_ms={BASS_TIMING.value: 2.0, FULL_TIMING.value: 2.0}
                     )
-                    for ch in (AudioChannel.FL, AudioChannel.FR)
+                    for ch in ("FL", "FR")
                 }
                 if self.phase_usable
                 else None,
