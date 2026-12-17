@@ -1880,7 +1880,7 @@ async def test_a_play_on_a_speaker_that_a_group_took_meanwhile_switches_no_membe
 
     async def _slow_load(item: QueueItem, *args: Any, **kwargs: Any) -> None:
         """Load an item of the queue of Office only once the music is there."""
-        if item.queue_id == office_id:
+        if item.queue_id == queues.queue_id_for(office_id):
             loads.set()
             await loaded.wait()
         await load_item(item, *args, **kwargs)
@@ -2234,7 +2234,7 @@ async def test_a_queue_that_the_server_plays_on_switches_no_member_on(
     assert queue is not None
     assert queue.current_item is not None
     if continuation == "music added while idle":
-        queues.mark_item_served(group_id, queue.current_item.queue_item_id)
+        queues.mark_item_served(queue.queue_id, queue.current_item.queue_item_id)
         await scenario.report(
             kitchen, elapsed_time=0, elapsed_time_last_updated=scenario.wall_time()
         )

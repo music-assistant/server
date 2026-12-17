@@ -1123,7 +1123,8 @@ async def test_a_player_whose_own_protocol_was_unlinked_stays_at_the_next_start(
     assert ("wiim_living", "Living Room") in [
         (player.player_id, player.name) for player in scenario.visible_players()
     ]
-    assert scenario.mass.config.get(f"{CONF_PLAYER_QUEUES}/wiim_living/values") == queue_values
+    queue_id = scenario.mass.player_queues.queue_id_for("wiim_living")
+    assert scenario.mass.config.get(f"{CONF_PLAYER_QUEUES}/{queue_id}/values") == queue_values
 
 
 def _older_version_record(
