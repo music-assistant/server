@@ -30,6 +30,7 @@ from music_assistant.controllers.streams.smart_fades.filters import (
 from music_assistant.controllers.streams.smart_fades.models import (
     CrossfadeTimingInfo,
     ShelfSchedule,
+    SmartFadeNotApplicable,
     TransitionPlan,
 )
 
@@ -56,21 +57,25 @@ class TransitionRenderer:
         :param plan: The transition plan to render.
         :param pcm_format: PCM format of both input buffers and the output.
         :param fade_in_bytes_len: Length in bytes of the incoming track's head buffer.
+        :raises SmartFadeNotApplicable: When the buffers leave no samples to crossfade.
         """
         fade_out_seconds = plan.fade_out_window - plan.tempo_plan.savings_until(
             plan.fade_out_window
         )
         fade_in_seconds = fade_in_bytes_len / pcm_format.pcm_sample_size
         fadein_trimmed = plan.fadein_trim_start or 0.0
-        # clamp CF to fit shorter inputs (defensive — normally full buffers)
+        # A short head can end at or before the planned cue. FFmpeg needs at
+        # least one sample, so fall back while both input buffers are intact.
         crossfade_samples = int(
             min(
                 plan.crossfade_duration,
                 fade_out_seconds,
-                max(0.0, fade_in_seconds - fadein_trimmed),
+                fade_in_seconds - fadein_trimmed,
             )
             * pcm_format.sample_rate
         )
+        if crossfade_samples <= 0:
+            raise SmartFadeNotApplicable("No overlap left after trimming the buffers")
         crossfade_seconds = crossfade_samples / pcm_format.sample_rate
         pre_crossfade_samples = int(
             max(0.0, fade_out_seconds - crossfade_seconds) * pcm_format.sample_rate
