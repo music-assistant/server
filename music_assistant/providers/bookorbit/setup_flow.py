@@ -10,7 +10,7 @@ from music_assistant_models.enums import ConfigEntryType
 
 from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME, CONF_VERIFY_SSL
 from music_assistant.models.setup_flow import SetupFlowError
-from music_assistant.providers.bookorbit.constants import CONF_URL
+from music_assistant.providers.bookorbit.constants import CONF_API_KEY, CONF_URL
 
 if TYPE_CHECKING:
     from music_assistant.models.setup_flow import SetupSession
@@ -26,9 +26,14 @@ _ENTRIES = (
         required=True,
     ),
     ConfigEntry(
+        key=CONF_API_KEY,
+        type=ConfigEntryType.SECURE_STRING,
+        required=False,
+    ),
+    ConfigEntry(
         key=CONF_USERNAME,
         type=ConfigEntryType.STRING,
-        required=True,
+        required=False,
     ),
     ConfigEntry(
         key=CONF_PASSWORD,
@@ -45,12 +50,12 @@ _ENTRIES = (
 )
 
 
-def _same_username(saved: dict[str, Any], submitted: dict[str, Any]) -> bool:
-    """Return whether the submitted form keeps the username that is already saved."""
-    saved_username = str(saved.get(CONF_USERNAME) or "").strip()
-    return (
-        bool(saved_username) and saved_username == str(submitted.get(CONF_USERNAME) or "").strip()
-    )
+def _normalized_str(value: Any) -> str | None:
+    """Return a trimmed non-empty string, or ``None`` when blank."""
+    if value is None:
+        return None
+    stripped = str(value).strip()
+    return stripped or None
 
 
 async def run_setup(session: SetupSession) -> None:
@@ -62,21 +67,42 @@ async def run_setup(session: SetupSession) -> None:
             replace(entry, value=setup_data.get(entry.key, entry.value)) for entry in _ENTRIES
         ]
         submitted = await session.form(entries, step_id="user", errors=errors, last_step=True)
-        # Blank password on retry must keep the in-progress password (e.g. a replacement
-        # entered before a transient load failure), not only the originally saved one.
-        if not submitted.get(CONF_PASSWORD) and _same_username(setup_data, submitted):
-            submitted = dict(submitted)
-            submitted[CONF_PASSWORD] = setup_data.get(CONF_PASSWORD)
-        prior_username = setup_data.get(CONF_USERNAME)
+        prior_username = _normalized_str(setup_data.get(CONF_USERNAME))
+        submitted_api_key = _normalized_str(submitted.get(CONF_API_KEY))
+        submitted_username = _normalized_str(submitted.get(CONF_USERNAME))
+        submitted_password = submitted.get(CONF_PASSWORD) or None
         setup_data.update(
-            (key, value)
-            for key, value in submitted.items()
-            if key != CONF_PASSWORD or value not in (None, "")
+            {
+                key: value
+                for key, value in submitted.items()
+                if key not in (CONF_API_KEY, CONF_USERNAME, CONF_PASSWORD)
+            }
         )
-        if not submitted.get(CONF_PASSWORD) and prior_username != setup_data.get(CONF_USERNAME):
+        # Secret fields are never prefilled in the form. Entering either credential
+        # switches authentication mode and clears the other; leaving both blank
+        # preserves the in-progress credential unless the username changed.
+        if submitted_api_key:
+            setup_data[CONF_API_KEY] = submitted_api_key
+            setup_data[CONF_USERNAME] = None
             setup_data[CONF_PASSWORD] = None
+        elif submitted_password:
+            setup_data[CONF_API_KEY] = None
+            setup_data[CONF_USERNAME] = submitted_username
+            setup_data[CONF_PASSWORD] = submitted_password
+        elif submitted_username != prior_username:
+            setup_data[CONF_USERNAME] = submitted_username
+            setup_data[CONF_PASSWORD] = None
+            if submitted_username:
+                setup_data[CONF_API_KEY] = None
+        has_api_key = bool(_normalized_str(setup_data.get(CONF_API_KEY)))
+        has_user_pass = bool(
+            _normalized_str(setup_data.get(CONF_USERNAME)) and setup_data.get(CONF_PASSWORD)
+        )
+        if not has_api_key and not has_user_pass:
+            errors = {"base": "credentials_required"}
+            continue
         try:
-            # session.finish loads the provider (login) and maps load errors to setup errors.
+            # session.finish loads the provider (auth check) and maps load errors to setup errors.
             await session.finish(setup_data)
             return
         except SetupFlowError as err:

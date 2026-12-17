@@ -55,6 +55,7 @@ from .constants import (
     CACHE_KEY_PLAYLOG_PROGRESS,
     CATALOG_DETAIL_CONCURRENCY,
     CATALOG_TTL_SEC,
+    CONF_API_KEY,
     CONF_URL,
     CONTINUE_LISTENING_LIMIT,
     PART_STREAM_CHUNK_SIZE,
@@ -266,9 +267,19 @@ class BookOrbitProvider(MusicProvider):
         self._playlog_poll_task: asyncio.Task[None] | None = None
 
     async def handle_async_init(self) -> None:
-        """Create the BookOrbit client from config, log in, and register the stream proxy."""
+        """Create the BookOrbit client from config, authenticate, and register the stream proxy."""
         self.base_url = normalize_base_url(str(self.get_setup_value(CONF_URL)))
         verify_ssl = bool(self.get_setup_value(CONF_VERIFY_SSL, True))
+        api_key_val = self.get_setup_value(CONF_API_KEY)
+        api_key = str(api_key_val).strip() or None if api_key_val is not None else None
+        username = str(self.get_setup_value(CONF_USERNAME) or "").strip()
+        password = str(self.get_setup_value(CONF_PASSWORD) or "")
+        if not api_key and (not username or not password):
+            raise LoginFailed(
+                "BookOrbit requires either an API key or a username and password.",
+                translation_key="credentials_required",
+                translation_owner=self.translation_owner,
+            )
         http_session = create_clientsession(
             self.mass,
             verify_ssl=verify_ssl,
@@ -277,8 +288,9 @@ class BookOrbitProvider(MusicProvider):
         )
         self._client = BookOrbitClient(
             base_url=self.base_url,
-            username=str(self.get_setup_value(CONF_USERNAME)),
-            password=str(self.get_setup_value(CONF_PASSWORD)),
+            username=username,
+            password=password,
+            api_key=api_key,
             verify_ssl=verify_ssl,
             session=http_session,
             owns_session=True,

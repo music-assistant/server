@@ -24,6 +24,7 @@ STREAMDETAILS_EXPIRATION_S = 300
 DOMAIN = "bookorbit"
 
 CONF_URL = "url"
+CONF_API_KEY = "api_key"
 
 AUDIO_FORMATS = frozenset({"m4b", "mp3", "m4a", "opus", "ogg", "flac"})
 CATALOG_TTL_SEC = 15 * 60

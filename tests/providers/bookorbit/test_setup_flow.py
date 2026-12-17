@@ -12,7 +12,7 @@ from music_assistant_models.enums import FlowStepType
 
 from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME, CONF_VERIFY_SSL
 from music_assistant.models.setup_flow import SetupFlowContext, SetupFlowError, SetupSession
-from music_assistant.providers.bookorbit.constants import CONF_URL, DOMAIN
+from music_assistant.providers.bookorbit.constants import CONF_API_KEY, CONF_URL, DOMAIN
 from music_assistant.providers.bookorbit.setup_flow import run_setup
 
 
@@ -167,3 +167,307 @@ async def test_run_setup_keeps_replacement_password_after_finish_error() -> None
 
     assert attempts == 2
     assert collected[CONF_PASSWORD] == "replacement-secret"
+
+
+@pytest.mark.asyncio
+async def test_run_setup_finishes_with_api_key_only() -> None:
+    """Setup accepts an API key without username or password (e.g. OIDC/SSO accounts)."""
+    collected: dict[str, Any] = {}
+
+    async def finish(_session: SetupSession, values: dict[str, Any]) -> dict[str, str]:
+        collected.update(values)
+        return {"instance_id": "bookorbit--test"}
+
+    session = _make_session(finish, mock.Mock())
+    task = asyncio.create_task(run_setup(session))
+    await _wait_for_form(session)
+    session.handle_submit(
+        {
+            CONF_URL: "http://bo",
+            CONF_API_KEY: "  bok_secret_key  ",
+            CONF_VERIFY_SSL: True,
+        }
+    )
+    await _wait_for(lambda: session.finished)
+    await task
+
+    assert collected[CONF_URL] == "http://bo"
+    assert collected[CONF_API_KEY] == "bok_secret_key"
+    assert collected[CONF_USERNAME] is None
+    assert collected[CONF_PASSWORD] is None
+
+
+@pytest.mark.asyncio
+async def test_run_setup_api_key_takes_precedence_over_username_and_password() -> None:
+    """Providing both an API key and username/password stores only the API key."""
+    collected: dict[str, Any] = {}
+
+    async def finish(_session: SetupSession, values: dict[str, Any]) -> dict[str, str]:
+        collected.update(values)
+        return {"instance_id": "bookorbit--test"}
+
+    session = _make_session(finish, mock.Mock())
+    task = asyncio.create_task(run_setup(session))
+    await _wait_for_form(session)
+    session.handle_submit(
+        {
+            CONF_URL: "http://bo",
+            CONF_API_KEY: "bok_secret_key",
+            CONF_USERNAME: "u",
+            CONF_PASSWORD: "p",
+            CONF_VERIFY_SSL: True,
+        }
+    )
+    await _wait_for(lambda: session.finished)
+    await task
+
+    assert collected[CONF_API_KEY] == "bok_secret_key"
+    assert collected[CONF_USERNAME] is None
+    assert collected[CONF_PASSWORD] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "submission",
+    [
+        {CONF_URL: "http://bo", CONF_VERIFY_SSL: True},
+        {CONF_URL: "http://bo", CONF_USERNAME: "u", CONF_VERIFY_SSL: True},
+        {CONF_URL: "http://bo", CONF_PASSWORD: "p", CONF_VERIFY_SSL: True},
+    ],
+)
+async def test_run_setup_rejects_incomplete_credentials(submission: dict[str, Any]) -> None:
+    """Submitting neither an API key nor a username+password pair shows credentials_required."""
+    collected: dict[str, Any] = {}
+    finish_calls = 0
+
+    async def finish(_session: SetupSession, values: dict[str, Any]) -> dict[str, str]:
+        nonlocal finish_calls
+        finish_calls += 1
+        collected.update(values)
+        return {"instance_id": "bookorbit--test"}
+
+    session = _make_session(finish, mock.Mock())
+    task = asyncio.create_task(run_setup(session))
+    await _wait_for_form(session)
+    session.handle_submit(submission)
+    step = await _wait_for_form(session, with_errors=True)
+    assert step.errors == {"base": "credentials_required"}
+    assert finish_calls == 0
+
+    session.handle_submit(
+        {
+            CONF_URL: "http://bo",
+            CONF_API_KEY: "bok_recovered",
+            CONF_VERIFY_SSL: True,
+        }
+    )
+    await _wait_for(lambda: session.finished)
+    await task
+    assert finish_calls == 1
+    assert collected[CONF_API_KEY] == "bok_recovered"
+
+
+@pytest.mark.asyncio
+async def test_run_setup_reconfigure_blank_api_key_keeps_stored() -> None:
+    """Reconfigure with blank secrets preserves the stored API key."""
+    collected: dict[str, Any] = {}
+
+    async def finish(_session: SetupSession, values: dict[str, Any]) -> dict[str, str]:
+        collected.update(values)
+        return {"instance_id": "bookorbit--test"}
+
+    session = _make_session(
+        finish,
+        mock.Mock(),
+        setup_data={
+            CONF_URL: "http://bo",
+            CONF_API_KEY: "bok_stored",
+            CONF_VERIFY_SSL: True,
+        },
+    )
+    task = asyncio.create_task(run_setup(session))
+    step = await _wait_for_form(session)
+    assert all(
+        entry.value is None for entry in step.entries if entry.key in (CONF_API_KEY, CONF_PASSWORD)
+    )
+    session.handle_submit(
+        {
+            CONF_URL: "http://bo-new",
+            CONF_API_KEY: None,
+            CONF_USERNAME: None,
+            CONF_PASSWORD: None,
+            CONF_VERIFY_SSL: True,
+        }
+    )
+    await _wait_for(lambda: session.finished)
+    await task
+
+    assert collected[CONF_URL] == "http://bo-new"
+    assert collected[CONF_API_KEY] == "bok_stored"
+
+
+@pytest.mark.asyncio
+async def test_run_setup_keeps_replacement_api_key_after_finish_error() -> None:
+    """After a failed finish with a new API key, a blank-secret retry keeps it."""
+    collected: dict[str, Any] = {}
+    attempts = 0
+
+    async def finish(_session: SetupSession, values: dict[str, Any]) -> dict[str, str]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise SetupFlowError("Temporary failure")
+        collected.update(values)
+        return {"instance_id": "bookorbit--test"}
+
+    session = _make_session(
+        finish,
+        mock.Mock(),
+        setup_data={
+            CONF_URL: "http://bo",
+            CONF_API_KEY: "bok_stored",
+            CONF_VERIFY_SSL: True,
+        },
+    )
+    task = asyncio.create_task(run_setup(session))
+    await _wait_for_form(session)
+    session.handle_submit(
+        {
+            CONF_URL: "http://bo",
+            CONF_API_KEY: "bok_replacement",
+            CONF_VERIFY_SSL: True,
+        }
+    )
+    await _wait_for_form(session, with_errors=True)
+    session.handle_submit(
+        {
+            CONF_URL: "http://bo",
+            CONF_API_KEY: None,
+            CONF_VERIFY_SSL: True,
+        }
+    )
+    await _wait_for(lambda: session.finished)
+    await task
+
+    assert attempts == 2
+    assert collected[CONF_API_KEY] == "bok_replacement"
+
+
+@pytest.mark.asyncio
+async def test_run_setup_reconfigure_switches_between_password_and_api_key() -> None:
+    """Reconfigure can switch from username/password to API key and back."""
+    collected: dict[str, Any] = {}
+
+    async def finish(_session: SetupSession, values: dict[str, Any]) -> dict[str, str]:
+        collected.clear()
+        collected.update(values)
+        return {"instance_id": "bookorbit--test"}
+
+    # Password -> API key (even when prefilled username stays in the form)
+    session = _make_session(
+        finish,
+        mock.Mock(),
+        setup_data={
+            CONF_URL: "http://bo",
+            CONF_USERNAME: "alice",
+            CONF_PASSWORD: "secret",
+            CONF_VERIFY_SSL: True,
+        },
+    )
+    task = asyncio.create_task(run_setup(session))
+    await _wait_for_form(session)
+    session.handle_submit(
+        {
+            CONF_URL: "http://bo",
+            CONF_API_KEY: "bok_switched",
+            CONF_USERNAME: "alice",
+            CONF_PASSWORD: None,
+            CONF_VERIFY_SSL: True,
+        }
+    )
+    await _wait_for(lambda: session.finished)
+    await task
+    assert collected[CONF_API_KEY] == "bok_switched"
+    assert collected[CONF_USERNAME] is None
+    assert collected[CONF_PASSWORD] is None
+
+    # API key -> Username + password
+    collected_pw: dict[str, Any] = {}
+
+    async def finish_pw(_session: SetupSession, values: dict[str, Any]) -> dict[str, str]:
+        collected_pw.update(values)
+        return {"instance_id": "bookorbit--test"}
+
+    session2 = _make_session(
+        finish_pw,
+        mock.Mock(),
+        setup_data={
+            CONF_URL: "http://bo",
+            CONF_API_KEY: "bok_switched",
+            CONF_VERIFY_SSL: True,
+        },
+    )
+    task2 = asyncio.create_task(run_setup(session2))
+    await _wait_for_form(session2)
+    session2.handle_submit(
+        {
+            CONF_URL: "http://bo",
+            CONF_API_KEY: None,
+            CONF_USERNAME: "bob",
+            CONF_PASSWORD: "new-password",
+            CONF_VERIFY_SSL: True,
+        }
+    )
+    await _wait_for(lambda: session2.finished)
+    await task2
+    assert collected_pw[CONF_API_KEY] is None
+    assert collected_pw[CONF_USERNAME] == "bob"
+    assert collected_pw[CONF_PASSWORD] == "new-password"
+
+
+@pytest.mark.asyncio
+async def test_run_setup_reconfigure_api_key_with_new_username_only_requires_password() -> None:
+    """Entering a username without a password on an API-key config prompts for credentials."""
+    collected: dict[str, Any] = {}
+
+    async def finish(_session: SetupSession, values: dict[str, Any]) -> dict[str, str]:
+        collected.update(values)
+        return {"instance_id": "bookorbit--test"}
+
+    session = _make_session(
+        finish,
+        mock.Mock(),
+        setup_data={
+            CONF_URL: "http://bo",
+            CONF_API_KEY: "bok_stored",
+            CONF_VERIFY_SSL: True,
+        },
+    )
+    task = asyncio.create_task(run_setup(session))
+    await _wait_for_form(session)
+    session.handle_submit(
+        {
+            CONF_URL: "http://bo",
+            CONF_API_KEY: None,
+            CONF_USERNAME: "bob",
+            CONF_PASSWORD: None,
+            CONF_VERIFY_SSL: True,
+        }
+    )
+    step = await _wait_for_form(session, with_errors=True)
+    assert step.errors == {"base": "credentials_required"}
+
+    session.handle_submit(
+        {
+            CONF_URL: "http://bo",
+            CONF_API_KEY: None,
+            CONF_USERNAME: "bob",
+            CONF_PASSWORD: "bob-password",
+            CONF_VERIFY_SSL: True,
+        }
+    )
+    await _wait_for(lambda: session.finished)
+    await task
+    assert collected[CONF_API_KEY] is None
+    assert collected[CONF_USERNAME] == "bob"
+    assert collected[CONF_PASSWORD] == "bob-password"
