@@ -121,7 +121,8 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   way when it serializes a result or an event for a client (see "What a Client Receives" in the
   webserver README), and `config/player_queues` lists only the settings of a queue that is the
   queue of its player. Settings under a queue id whose player is not known, such as those of a
-  browser player that is not connected, are left out until the player is back.
+  browser player that has not connected since the server started, are left out until the player
+  is back.
 - **One queue per player.** A `PlayerQueue` object is created when the players controller
   publishes a player and goes when the player is dropped (disabled or removed; only a removal
   deletes its saved state). A protocol has no queue: the queue of a player plays through whichever
@@ -214,9 +215,10 @@ player id (see below); the controller loads it at setup into two maps, one per d
 is a link when its player id is a plain id (no `/`) and its queue id is a string of the right shape.
 A link is kept only when no other link has its queue id and neither of its ids is the other id of a
 link, nor its queue id a stored player id. Any other entry is dropped with a warning, a tree that is
-no mapping is replaced, and the player gets an id again at its next registration. While the switch is off, no queue gets an id of its own and
-nothing is written to the tree, so `settings.json` and the cache hold exactly what they held before
-the link existed; a link loaded from disk is still honoured.
+no mapping is replaced, and the player gets an id again at its next registration. While the switch
+is off, no queue gets an id of its own and nothing is written to the tree, so `settings.json` and
+the cache hold exactly what they held before the link existed; a link loaded from disk is still
+honoured.
 
 With the switch on, the players controller calls `ensure_queue_id` before the first state of a
 player is calculated, so the player has its queue id from its first update on:
@@ -268,12 +270,13 @@ Each step is idempotent and a crash at any point converges at the next start: th
 before a row moves, settings that did not reach the disk are moved again at the next setup, and a
 move cut off after its `DELETE` finds the rows still under the player id. A move that fails (the
 cache can not be written) logs a warning and leaves the rows under the player id: the queue starts
-this run with what its queue id holds, which is nothing at a first move, and at the next start those
-rows replace what the queue saved since. A broken saved queue gives an empty queue, a broken
-settings node the default settings, one without the other, and neither keeps the player from
-registering, nor does a broken link cost another player its link. The cost is one `get_expiration` per registering player
-with nothing under its player id (two more lookups of the items rows when there is a state row),
-and one awaited save of `settings.json` per player that gets a stored link, once.
+this run with what its queue id holds, which is nothing at a first move, and the next registration
+moves them by the same rules, so rows with items replace what the queue saved since. A broken saved
+queue gives an empty queue, a broken settings node the default settings, one without the other, and
+neither keeps the player from registering, nor does a broken link cost another player its link. The
+cost is one `get_expiration` per registering player with nothing under its player id (two more
+lookups of the items rows when there is a state row), and one awaited save of `settings.json` per
+player that gets a stored link, once.
 
 **Removal.** A player removed for good loses its saved queue under its queue id and its player id
 (`purge_saved_queue_of_player`), and its queue settings under both ids and its link
