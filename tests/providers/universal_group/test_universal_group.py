@@ -1901,6 +1901,8 @@ class _MemberQueue:
     def _drop_pending_step(self, queue_id: str) -> None:
         """Hold no step to drop."""
 
+    queue_id_for = PlayerQueuesController.queue_id_for
+    player_id_for = PlayerQueuesController.player_id_for
     _show_play_action = PlayerQueuesController._show_play_action
 
 

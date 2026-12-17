@@ -358,6 +358,8 @@ class _FakeController:
     def _drop_pending_step(self, queue_id: str) -> None:
         self.dropped.append(queue_id)
 
+    queue_id_for = PlayerQueuesController.queue_id_for
+    player_id_for = PlayerQueuesController.player_id_for
     _show_play_action = PlayerQueuesController._show_play_action
 
 

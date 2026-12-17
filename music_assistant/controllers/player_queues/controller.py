@@ -465,12 +465,35 @@ class PlayerQueuesController(
 
         :param player_id: player_id of the player to return the active queue of.
         """
-        self._check_player_permission(player_id)
+        self._check_player_permission(self.queue_id_for(player_id))
         return self.get_active_queue(player_id)
 
     def all(self) -> tuple[PlayerQueue, ...]:
         """Return all registered PlayerQueues."""
         return tuple(queue_data.queue for queue_data in self._queue_data.values())
+
+    def queue_id_for(self, player_id: str) -> str:
+        """
+        Return the id of the queue that belongs to a player.
+
+        A group player has a queue of its own; a sync child or group member gets its own
+        queue here, not the queue it hears (use PlayerController.get_active_queue for that).
+        An id that is not a player is returned as it is.
+
+        :param player_id: The id of the player.
+        """
+        return player_id
+
+    def player_id_for(self, queue_id: str) -> str:
+        """
+        Return the id of the player that a queue belongs to.
+
+        An id that is not a queue, such as the player id a live source uses as its source id,
+        is returned as it is.
+
+        :param queue_id: The id of the queue.
+        """
+        return queue_id
 
     def get(self, queue_id: str) -> PlayerQueue | None:
         """
@@ -501,7 +524,9 @@ class PlayerQueuesController(
         """
         if (queue_data := self._queue_data.get(queue_id)) is not None:
             return queue_data
-        return self._queue_data.get(self.mass.players.resolve_player_id(queue_id))
+        return self._queue_data.get(
+            self.queue_id_for(self.mass.players.resolve_player_id(queue_id))
+        )
 
     def has_lost_paused_stream(self, queue_id: str) -> bool:
         """
@@ -516,7 +541,7 @@ class PlayerQueuesController(
         if (queue_data := self.queue_data_or_none(queue_id)) is None:
             return False
         queue_id = queue_data.queue.queue_id
-        player = self.mass.players.get_player(queue_id)
+        player = self.mass.players.get_player(self.player_id_for(queue_id))
         # a stop that could not reach the player still ends the queue's session
         return (
             (queue_data.session_id is None or queue_data.transitioning)
@@ -928,18 +953,19 @@ class PlayerQueuesController(
         ) is not None:
             # selecting a source takes the player out of its group, so a player that plays no
             # audio is refused first
-            self._check_plays_audio(queue_id)
-            await self.mass.players.select_source(queue_id, source_uri)
+            self._check_plays_audio(self.player_id_for(queue_id))
+            await self.mass.players.select_source(self.player_id_for(queue_id), source_uri)
             return
         queue_id, option = await self._get_play_media_target(queue_id, media, option, radio_mode)
         # a player that plays no audio is refused before its queue is loaded or it is taken
         # out of its group
-        self._check_plays_audio(queue_id)
+        self._check_plays_audio(self.player_id_for(queue_id))
         # a queue that does not play shows the play from the start of the power on
         with ExitStack() as showing:
             if (
                 option not in (QueueOption.ADD, QueueOption.NEXT, QueueOption.REPLACE_NEXT)
-                and (player := self.mass.players.get_player(queue_id)) is not None
+                and (player := self.mass.players.get_player(self.player_id_for(queue_id)))
+                is not None
             ):
                 # media that starts to play takes the place of a step (next, previous) that has
                 # not played yet
@@ -955,7 +981,9 @@ class PlayerQueuesController(
                 ) and not await self._only_enqueues_by_default(queue_id, media, option, radio_mode):
                     showing.enter_context(self._show_play_action(queue_id))
                     if player.offline_by_power_control:
-                        await self.mass.players._power_on_switched_off_player(queue_id)
+                        await self.mass.players._power_on_switched_off_player(
+                            self.player_id_for(queue_id)
+                        )
                     else:
                         await self.mass.players._power_on_members(player)
             # Lock is acquired by the @handle_play_action decorator on the internal handler
@@ -1213,7 +1241,7 @@ class PlayerQueuesController(
             queue.resume_pos = int(self._item_position(queue))
             self._queue_data[queue_id].halted_by_command = True
         if (
-            player := self.mass.players.get_player(queue_id)
+            player := self.mass.players.get_player(self.player_id_for(queue_id))
         ) is not None and player.offline_by_power_control:
             # a player switched off at its power control has nothing to pause
             self.mass.players._cancel_power_on(player)
@@ -1224,7 +1252,7 @@ class PlayerQueuesController(
         # Use internal handler to avoid circular redirect
         # (cmd_pause redirects to queue.pause, which calls cmd_pause again)
         try:
-            await self.mass.players._handle_cmd_pause(queue_id)
+            await self.mass.players._handle_cmd_pause(self.player_id_for(queue_id))
         except Exception:
             if pauses_playback and (queue_data := self._queue_data.get(queue_id)):
                 # the pause did not go through, so the queue plays on
@@ -1239,7 +1267,7 @@ class PlayerQueuesController(
         # we auto stop a player from paused when its paused for the configured pause timeout
         if (
             queue_active
-            and (queue_player := self.mass.players.get_player(queue_id))
+            and (queue_player := self.mass.players.get_player(self.player_id_for(queue_id)))
             and not queue_player.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS)
         ):
             self._start_pause_watch(queue_id, queue_player)
@@ -1373,7 +1401,7 @@ class PlayerQueuesController(
         """
         self._check_player_permission(queue_id)
         queue = self._require_active_queue(queue_id)
-        queue_player = self.mass.players.get_player(queue_id, True)
+        queue_player = self.mass.players.get_player(self.player_id_for(queue_id), True)
         if queue_player is None:
             raise PlayerUnavailableError(f"Player {queue_id} is not available")
         if not queue.current_item:
@@ -1434,7 +1462,7 @@ class PlayerQueuesController(
             # the item the queue is parked on is no longer in it: fall back to the current
             # index (or the first item) below instead of failing on the missing item
             resume_item = None
-        queue_player = self.mass.players.get_player(queue_id)
+        queue_player = self.mass.players.get_player(self.player_id_for(queue_id))
         # Queue can still look PLAYING during announce.
         # Don't trust the wall clock — use the parked resume_pos instead.
         announcement_in_progress = bool(
@@ -1553,7 +1581,7 @@ class PlayerQueuesController(
         # the target gets the items of the source, which take the place of a step (next,
         # previous) on it that has not played yet
         self._drop_pending_step(target_queue_id)
-        target_player = self.mass.players.get_player(target_queue_id)
+        target_player = self.mass.players.get_player(self.player_id_for(target_queue_id))
         # a target that does not play shows the transfer from the start of the power on
         async with AsyncExitStack() as stack:
             if plays_on_target and target_player is not None:
@@ -1566,11 +1594,15 @@ class PlayerQueuesController(
                     and target_player.type in PLAYBACK_TARGET_TYPES
                 ):
                     stack.enter_context(self._show_play_action(target_queue_id))
-                    await self.mass.players._power_on_switched_off_player(target_queue_id)
+                    await self.mass.players._power_on_switched_off_player(
+                        self.player_id_for(target_queue_id)
+                    )
             # both queues change here, and a play action on either runs under its player's lock:
             # hold both players until the target plays, so neither runs in the middle of the other
             await stack.enter_async_context(
-                self.mass.players.get_playback_locks(source_queue_id, target_queue_id)
+                self.mass.players.get_playback_locks(
+                    self.player_id_for(source_queue_id), self.player_id_for(target_queue_id)
+                )
             )
             if not (source_queue := self.get(source_queue_id)):
                 raise PlayerUnavailableError(f"Queue {source_queue_id} is not available")
@@ -1607,7 +1639,9 @@ class PlayerQueuesController(
                 )
             elif auto_play:
                 start = functools.partial(self.resume, target_queue_id)
-            if start is not None and self.mass.players.holds_playback_owner_lock(target_queue_id):
+            if start is not None and self.mass.players.holds_playback_owner_lock(
+                self.player_id_for(target_queue_id)
+            ):
                 await start()
                 start = None
         if start is not None:
@@ -1620,7 +1654,7 @@ class PlayerQueuesController(
 
     async def on_player_register(self, player: Player) -> None:
         """Register PlayerQueue for given player/queue id."""
-        queue_id = player.player_id
+        queue_id = self.queue_id_for(player.player_id)
         queue_data: PlayerQueueData | None = None
         # try to restore previous state
         try:
@@ -1657,7 +1691,7 @@ class PlayerQueuesController(
             )
         # new queues and queues restored without a pinned override follow the global defaults
         self._resolve_default_toggles(queue_data)
-        if self.mass.players.get_player(queue_id) is not player:
+        if self.mass.players.get_player(self.player_id_for(queue_id)) is not player:
             # the player was removed while its queue was restored
             return
         self._queue_data[queue_id] = queue_data
@@ -1686,7 +1720,7 @@ class PlayerQueuesController(
         :param player: The player whose queue to update.
         :param changed_values: Not used.
         """
-        queue_id = player.player_id
+        queue_id = self.queue_id_for(player.player_id)
         if (queue := self.get(queue_id)) is None:
             # race condition
             return
@@ -1763,7 +1797,7 @@ class PlayerQueuesController(
         held = queue_data.queue.extra_attributes.pop(ATTR_ANNOUNCEMENT_IN_PROGRESS, False)
         # the player's updates were ignored during the clip, also by a queue it did not hold; a
         # queue that plays again follows the next report of its player instead
-        player = self.mass.players.get_player(queue_id)
+        player = self.mass.players.get_player(self.player_id_for(queue_id))
         if player is not None and not (
             held and played_again and player.playback_state == PlaybackState.PLAYING
         ):
@@ -1773,7 +1807,7 @@ class PlayerQueuesController(
 
     def on_player_elapsed_time_corrected(self, player: Player) -> None:
         """Correct the queue's timing base if the player's real elapsed_time diverged."""
-        queue_id = player.player_id
+        queue_id = self.queue_id_for(player.player_id)
         if (queue := self.get(queue_id)) is None:
             return
         if player.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS):
@@ -1844,10 +1878,11 @@ class PlayerQueuesController(
 
         :param player_id: The player whose playback path is gone.
         """
+        queue_id = self.queue_id_for(player_id)
         self.mass.streams.audio_processing.clear(player_id)
-        self._cancel_pending_playback(player_id)
-        if (queue_data := self._queue_data.get(player_id)) is not None:
-            self._release_queue_audio(player_id, queue_data)
+        self._cancel_pending_playback(queue_id)
+        if (queue_data := self._queue_data.get(queue_id)) is not None:
+            self._release_queue_audio(queue_id, queue_data)
 
     def on_player_remove(self, player_id: str, permanent: bool) -> None:
         """
@@ -1856,23 +1891,24 @@ class PlayerQueuesController(
         :param player_id: The player whose queue is removed.
         :param permanent: Also delete the queue's persisted state and items.
         """
+        queue_id = self.queue_id_for(player_id)
         self.mass.streams.audio_processing.clear(player_id)
-        self._cancel_pending_playback(player_id)
+        self._cancel_pending_playback(queue_id)
         # cancel a pending debounced cache write AND an already-started one, so neither can
         # recreate a deleted entry after the player is gone (the timer becomes a task once it fires)
-        self.mass.cancel_timer(f"save_queue_cache_{player_id}")
-        self.mass.cancel_task(f"save_queue_cache_{player_id}")
+        self.mass.cancel_timer(f"save_queue_cache_{queue_id}")
+        self.mass.cancel_task(f"save_queue_cache_{queue_id}")
         if permanent:
-            self.purge_saved_queue(player_id)
-        if (queue_data := self._queue_data.pop(player_id, None)) is not None:
+            self.purge_saved_queue(queue_id)
+        if (queue_data := self._queue_data.pop(queue_id, None)) is not None:
             # no queue removal event exists, so clients get the gone queue as idle
             queue_data.queue.state = PlaybackState.IDLE
             self.mass.signal_event(
-                EventType.QUEUE_UPDATED, object_id=player_id, data=queue_data.queue
+                EventType.QUEUE_UPDATED, object_id=queue_id, data=queue_data.queue
             )
             # released here: _cleanup_queue_audio_data looks the queue up, and it is gone now
-            self._release_queue_audio(player_id, queue_data)
-        self._managed_pool.forget(player_id)
+            self._release_queue_audio(queue_id, queue_data)
+        self._managed_pool.forget(queue_id)
 
     def purge_saved_queue(self, queue_id: str) -> None:
         """Delete the persisted state and items of the given queue."""
@@ -1987,7 +2023,7 @@ class PlayerQueuesController(
         replaceable = (
             not faded_in
             and not queue.flow_mode
-            and self.mass.players.replaces_enqueued_media(queue_id)
+            and self.mass.players.replaces_enqueued_media(self.player_id_for(queue_id))
         )
         lock_task_id = f"lock_next_item_{queue_id}"
         self.mass.cancel_timer(lock_task_id)
@@ -2240,7 +2276,7 @@ class PlayerQueuesController(
         # always send the base event
         self.mass.signal_event(EventType.QUEUE_UPDATED, object_id=queue_id, data=queue)
         # also signal update to the player itself so it can update its current_media
-        self.mass.players.trigger_player_update(queue_id)
+        self.mass.players.trigger_player_update(self.player_id_for(queue_id))
         # persist the (settings-bearing) queue state, debounced so a burst of updates or the
         # per-track updates during playback collapse into a single cache write
         self._schedule_queue_save(queue_id)
@@ -2444,7 +2480,7 @@ class PlayerQueuesController(
 
         :param queue_id: The queue.
         """
-        if (player := self.mass.players.get_player(queue_id)) is None:
+        if (player := self.mass.players.get_player(self.player_id_for(queue_id))) is None:
             return None
         if (protocol := self.mass.players.get_playback_protocol(player)) is None:
             return None
@@ -2487,7 +2523,9 @@ class PlayerQueuesController(
         ) is None:
             return
         translation_owner = translation_owner or self.translation_owner
-        if (leader := protocol.player) is None or leader.player_id == queue.queue_id:
+        if (leader := protocol.player) is None or leader.player_id == self.player_id_for(
+            queue.queue_id
+        ):
             raise InvalidCommand(
                 f"{queue.display_name} can not play {feature} with its playback method",
                 translation_key=own_key,
@@ -2548,7 +2586,9 @@ class PlayerQueuesController(
     def _has_player_permission(self, queue_id: str) -> bool:
         """Return whether the current user may use the player of this queue."""
         return has_player_access(
-            get_current_user(), queue_id, self.mass.players.get_player(queue_id)
+            get_current_user(),
+            self.player_id_for(queue_id),
+            self.mass.players.get_player(self.player_id_for(queue_id)),
         )
 
     def _queues_played_by_users_players(self) -> set[str]:
@@ -2630,18 +2670,25 @@ class PlayerQueuesController(
         :raises InsufficientPermissions: When the request goes to the owner's queue and the
             current user lacks access to the owner.
         """
-        if (player := self.mass.players.get_player(queue_id)) is None:
+        if (player := self.mass.players.get_player(self.player_id_for(queue_id))) is None:
             return queue_id, option
         owner = self.mass.players.get_playback_owner(player)
-        if owner is player or self.get(owner.player_id) is None:
+        if owner is player or self.get(self.queue_id_for(owner.player_id)) is None:
             return queue_id, option
         requested_option = option
         if option is None and radio_mode:
             # the loader plays a radio mode request as a radio playlist
-            option = self._default_enqueue_option(MediaType.PLAYLIST, owner.player_id)
+            option = self._default_enqueue_option(
+                MediaType.PLAYLIST, self.queue_id_for(owner.player_id)
+            )
         if (
             option is None
-            and (option := await self._get_default_play_option(media, owner.player_id)) is None
+            and (
+                option := await self._get_default_play_option(
+                    media, self.queue_id_for(owner.player_id)
+                )
+            )
+            is None
         ):
             return queue_id, option
         if option in (QueueOption.PLAY, QueueOption.REPLACE) and bool(
@@ -2653,13 +2700,13 @@ class PlayerQueuesController(
         ):
             # the loader settles a default against the player's own queue, which plays it
             return queue_id, requested_option
-        self._check_player_permission(owner.player_id)
+        self._check_player_permission(self.queue_id_for(owner.player_id))
         self.logger.info(
             "Player %s is synced or grouped, its play request goes to the queue of %s",
             player.name,
             owner.name,
         )
-        return owner.player_id, option
+        return self.queue_id_for(owner.player_id), option
 
     async def _get_default_play_option(
         self,
@@ -2698,7 +2745,7 @@ class PlayerQueuesController(
         """
         # a stop ends what a sleep timer waited for, except the one of an announcement, which
         # resumes the queue afterwards
-        queue_player = self.mass.players.get_player(queue_id)
+        queue_player = self.mass.players.get_player(self.player_id_for(queue_id))
         if not (keep_sleep_timer or pause) and not (
             queue_player and queue_player.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS)
         ):
@@ -2722,7 +2769,7 @@ class PlayerQueuesController(
             # a player switched off at its power control has nothing left to stop, while its
             # session below still needs the teardown
             if (
-                player := self.mass.players.get_player(queue_id)
+                player := self.mass.players.get_player(self.player_id_for(queue_id))
             ) and player.offline_by_power_control:
                 self.mass.players._cancel_power_on(player)
             else:
@@ -2731,12 +2778,12 @@ class PlayerQueuesController(
                     # ends here
                     self.mass.players._cancel_member_power_ons(player)
                 if pause:
-                    await self.mass.players._handle_fake_pause(queue_id)
+                    await self.mass.players._handle_fake_pause(self.player_id_for(queue_id))
                 else:
                     # Use internal handler to avoid circular redirect:
                     # public cmd_stop redirects to queue.stop when a queue is active,
                     # which would loop back here indefinitely.
-                    await self.mass.players._handle_cmd_stop(queue_id)
+                    await self.mass.players._handle_cmd_stop(self.player_id_for(queue_id))
         except Exception:
             if halts_playback:
                 # the stop did not go through, so the queue plays on
@@ -2762,7 +2809,7 @@ class PlayerQueuesController(
         queue.elapsed_time = 0
         queue.elapsed_time_last_updated = time.time()
         self.signal_update(queue_id)
-        if queue_player := self.mass.players.get_player(queue_id, True):
+        if queue_player := self.mass.players.get_player(self.player_id_for(queue_id), True):
             queue_player.update_state()
 
         # debounce rapid next/previous button presses using call_later
@@ -2809,7 +2856,7 @@ class PlayerQueuesController(
         if queue.ended:
             # a queue that played to its end holds nothing and starts over from its first item
             return None
-        player = self.mass.players.get_player(queue_id)
+        player = self.mass.players.get_player(self.player_id_for(queue_id))
         if (player is not None and player.fake_paused) or queue.state not in (
             PlaybackState.PLAYING,
             PlaybackState.PAUSED,
@@ -2858,7 +2905,7 @@ class PlayerQueuesController(
         :param queue_data: The data of the queue whose start failed.
         """
         queue_id = queue_data.queue.queue_id
-        player = self.mass.players.get_player(queue_id)
+        player = self.mass.players.get_player(self.player_id_for(queue_id))
         if player is None or self.mass.players.get_playback_owner(player) is player:
             await self.stop(queue_id)
             return
@@ -2906,7 +2953,7 @@ class PlayerQueuesController(
     @handle_play_action(switched_off=SwitchedOffAction.POWER_ON)
     async def _handle_play(self, queue_id: str) -> None:
         """Handle play under the player's playback lock, skipping the caller's permission check."""
-        queue_player = self.mass.players.get_player(queue_id, True)
+        queue_player = self.mass.players.get_player(self.player_id_for(queue_id), True)
         if queue_player is None:
             raise PlayerUnavailableError(f"Player {queue_id} is not available")
         if (
@@ -2918,7 +2965,7 @@ class PlayerQueuesController(
             # forward the actual play/unpause command to the player,
             # holding the action until the player confirms it resumed playback
             async with self.mass.players.wait_for_player_update(
-                queue_id,
+                self.player_id_for(queue_id),
                 attribute_name="playback_state",
                 attribute_value=PlaybackState.PLAYING,
                 timeout=PLAYBACK_START_TIMEOUT,
@@ -3069,7 +3116,7 @@ class PlayerQueuesController(
                 self.mass.create_task(self.stop(queue_id))
             else:
                 # a player that stopped for its pause has nothing left to play on
-                self.mass.players._drop_fake_pause(queue_id)
+                self.mass.players._drop_fake_pause(self.player_id_for(queue_id))
         queue.current_index = None
         queue.current_item = None
         queue.next_item = None
@@ -3331,7 +3378,7 @@ class PlayerQueuesController(
         :param index: The index of the item to play.
         :param starts_player: Whether the queue did not play when the step was asked for.
         """
-        player = self.mass.players.get_player(queue_id)
+        player = self.mass.players.get_player(self.player_id_for(queue_id))
         # the group player itself, or the group that the playback of a member goes to
         target = self.mass.players._resolve_play_media_target(player) if player else None
         if starts_player and target is not None and target.type == PlayerType.GROUP:
@@ -3394,7 +3441,7 @@ class PlayerQueuesController(
                 index = temp_index
             # At this point index is guaranteed to be int
             self._reset_load_state(queue_id, queue_data, index, seek_position)
-            target_player = self.mass.players.get_player(queue_id)
+            target_player = self.mass.players.get_player(self.player_id_for(queue_id))
             if target_player is None:
                 raise PlayerUnavailableError(f"Player {queue_id} is not available")
             session_id = self._open_session(queue_id, queue_data)
@@ -3444,13 +3491,13 @@ class PlayerQueuesController(
             # The device's own state counts: an announcement keeps the player published
             # as playing until the music it resumes plays again.
             async with self.mass.players.wait_for_player_update(
-                queue_id,
+                self.player_id_for(queue_id),
                 attribute_name=ATTR_DEVICE_PLAYBACK_STATE,
                 attribute_value=PlaybackState.PLAYING,
                 timeout=PLAYBACK_START_TIMEOUT,
             ):
                 try:
-                    await self.mass.players.play_media(queue_id, player_media)
+                    await self.mass.players.play_media(self.player_id_for(queue_id), player_media)
                 except Exception:
                     # a start the player refused plays nothing, so its session ends here and
                     # the audio it prepared lets go of its source. No stop is sent: the player
@@ -3674,7 +3721,7 @@ class PlayerQueuesController(
         """
         if queue_id in self._queue_data:
             return queue_id
-        return self.mass.players.resolve_player_id(queue_id)
+        return self.queue_id_for(self.mass.players.resolve_player_id(queue_id))
 
     def _playlist_uris(self, queue_id: str) -> list[str]:
         """Return the URIs of the queue's playlist-compatible items, checking player access."""
@@ -3753,7 +3800,9 @@ class PlayerQueuesController(
                     # also suppressed while an action is transitioning; recalculate it
                     # here so the update that clears the flag already carries the
                     # action's resulting state
-                    if (player := self.mass.players.get_player(queue_id)) is not None:
+                    if (
+                        player := self.mass.players.get_player(self.player_id_for(queue_id))
+                    ) is not None:
                         self.on_player_update(player, {})
                     self.signal_update(queue_id)
 
@@ -3834,7 +3883,7 @@ class PlayerQueuesController(
 
     async def _prepare_transfer_target(self, target_queue_id: str, auto_play: bool) -> None:
         """Refuse a target that can not take the transfer, and free it from its group."""
-        target_player = self.mass.players.get_player(target_queue_id)
+        target_player = self.mass.players.get_player(self.player_id_for(target_queue_id))
         if target_player is None:
             raise PlayerUnavailableError(f"Player {target_queue_id} is not available")
         # refuse targets that can never render audio (display/visualizer/lighting clients)
@@ -3868,12 +3917,12 @@ class PlayerQueuesController(
             # For a virtual group player (active_group), release the group so its static
             # members are handled correctly.
             ungroup_target = (
-                target_queue_id
+                self.player_id_for(target_queue_id)
                 if target_player.synced_to and not target_player.active_group
                 else group_id
             )
             async with self.mass.players.wait_for_player_update(
-                target_queue_id,
+                self.player_id_for(target_queue_id),
                 attribute_name=("active_group" if target_player.active_group else "synced_to"),
                 attribute_value=None,
                 timeout=5,

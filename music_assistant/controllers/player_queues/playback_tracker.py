@@ -180,7 +180,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         player: Player,
     ) -> None:
         """Update the Queue when the player state changed."""
-        queue_id = player.player_id
+        queue_id = self.queue_id_for(player.player_id)
         queue_data = self._queue_data[queue_id]
         queue = queue_data.queue
 
@@ -321,7 +321,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                     data=queue.elapsed_time,
                 )
                 # also signal update to the player itself so it can update its current_media
-                self.mass.players.trigger_player_update(queue_id)
+                self.mass.players.trigger_player_update(self.player_id_for(queue_id))
 
         processing_update_sent = False
         if "output_player_ids" in changed_keys:
@@ -616,7 +616,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             # the queue, so the queue must stay where it is and remain resumable
             return
         if (
-            player := self.mass.players.get_player(queue.queue_id)
+            player := self.mass.players.get_player(self.player_id_for(queue.queue_id))
         ) and player.offline_by_power_control:
             # it was switched off, so it did not reach the end of the queue either
             return
@@ -830,7 +830,9 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         # a command that holds the player (a play action that starts the queue, a stop) is
         # done first; a player that stays busy keeps its queue as it is
         try:
-            async with self.mass.players.get_group_and_player_lock(queue.queue_id):
+            async with self.mass.players.get_group_and_player_lock(
+                self.player_id_for(queue.queue_id)
+            ):
                 pass
         except ResourceBusyError:
             return False
@@ -848,7 +850,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
     def _switched_off(self, queue: PlayerQueue) -> bool:
         """Return whether the player of the queue was switched off at its power control."""
         # a player switched off meanwhile is not powered on again to continue playback
-        player = self.mass.players.get_player(queue.queue_id)
+        player = self.mass.players.get_player(self.player_id_for(queue.queue_id))
         return player is not None and player.offline_by_power_control
 
     def _finish_queue(self, queue: PlayerQueue, prev_item: QueueItem | None) -> None:
@@ -922,7 +924,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         await asyncio.sleep(delay)
         # a command that holds the player (a play action, a stop) is done first
         try:
-            async with self.mass.players.get_group_and_player_lock(queue_id):
+            async with self.mass.players.get_group_and_player_lock(self.player_id_for(queue_id)):
                 pass
         except ResourceBusyError:
             return
@@ -956,7 +958,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
 
         :param queue: The queue.
         """
-        player = self.mass.players.get_player(queue.queue_id)
+        player = self.mass.players.get_player(self.player_id_for(queue.queue_id))
         if (
             player is None
             or not queue.active
@@ -1093,7 +1095,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             fully_played=fully_played,
             is_playing=is_playing,
             userid=item_to_report.userid,
-            player_id=queue.queue_id,
+            player_id=self.player_id_for(queue.queue_id),
         )
         if record_play:
             # signal 'media item played' event for external clients (e.g. Home Assistant);
