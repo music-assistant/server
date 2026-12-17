@@ -1421,22 +1421,17 @@ class AirPlayControlPlayer(AirPlayPlayer):
             DeviceState.Seeking: PlaybackState.PLAYING,
             DeviceState.Paused: PlaybackState.PAUSED,
         }.get(playing.device_state, PlaybackState.IDLE)
-        # Loading only means "about to play" while playback is already going on
-        # (buffering between tracks). HomePods can get stuck in a perpetual
-        # Loading state carrying the cached metadata of a long-dead session, so
-        # a Loading snapshot on a player that is not already playing must map
-        # to idle (matching Home Assistant's apple_tv handling), not playing.
-        if (
-            playing.device_state == DeviceState.Loading
-            and self._attr_playback_state == PlaybackState.PLAYING
-        ):
-            playback_state = PlaybackState.PLAYING
         # Many tvOS apps (e.g. Netflix) report Idle rather than Paused when
         # paused. While the same app stays the active source, keep it paused
         # instead of going idle so transport controls resume the app itself
         # rather than falling back to the Music Assistant queue.
+        # Loading is pyatv's name for an interrupted session, which is no pause: a HomePod
+        # dropped from another sender's session, or holding a long-dead one, stays Loading
+        # with its cached metadata and sends nothing after it. Like Home Assistant's
+        # apple_tv integration, it maps to idle.
         if (
             playback_state == PlaybackState.IDLE
+            and playing.device_state != DeviceState.Loading
             and app is not None
             and self._attr_active_source == app.identifier
         ):
