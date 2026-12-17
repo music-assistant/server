@@ -21,6 +21,7 @@ from music_assistant.constants import (
     CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
     CONF_PLAYER_DSP,
     CONF_PLAYER_PROTOCOLS,
+    CONF_PLAYER_QUEUE_IDS,
     CONF_PLAYER_QUEUES,
     CONF_PLAYER_SPLIT_SESSION_ONLY,
     CONF_PLAYER_SPLIT_TREE,
@@ -1084,6 +1085,42 @@ def test_records_an_older_version_stored_for_a_split_config_are_removed() -> Non
         assert remove_player_records_of_older_versions(again) is False
     assert again == data
     assert records == []
+
+
+@pytest.mark.parametrize("stored_queue_id", ["mq_000000000000000a", 5, "mq_bad"])
+def test_a_removed_record_takes_the_settings_and_the_link_of_its_queue(
+    stored_queue_id: Any,
+) -> None:
+    """A removed player's queue settings go under its queue id, or its own id without a valid one."""
+    data = _split_settings()
+    data[CONF_PLAYERS] |= deepcopy(OLDER_VERSION_PLAYERS)
+    data[CONF_PLAYER_QUEUE_IDS] = {"upa1b2c3d4": stored_queue_id, "sonos_1": "mq_000000000000000b"}
+    removed_queue_id = stored_queue_id if stored_queue_id == "mq_000000000000000a" else "upa1b2c3d4"
+    data[CONF_PLAYER_QUEUES] |= {
+        removed_queue_id: {"values": {}},
+        "mq_000000000000000b": {"values": {}},
+    }
+
+    with capture_log_records(player_split.LOGGER):
+        assert remove_player_records_of_older_versions(data) is True
+
+    assert data[CONF_PLAYER_QUEUE_IDS] == {"sonos_1": "mq_000000000000000b"}
+    assert removed_queue_id not in data[CONF_PLAYER_QUEUES]
+    assert "mq_000000000000000b" in data[CONF_PLAYER_QUEUES]
+
+
+def test_a_browser_player_with_settings_under_its_queue_id_is_customised() -> None:
+    """Queue settings stored under the queue id of a browser player keep and mark its record."""
+    data = _split_settings()
+    data[CONF_PLAYERS] |= deepcopy(OLDER_VERSION_PLAYERS)
+    data[CONF_PLAYER_QUEUE_IDS] = {"ss_web_1": "mq_000000000000000a"}
+    data[CONF_PLAYER_QUEUES] |= {"mq_000000000000000a": {"values": {"crossfade": True}}}
+
+    with capture_log_records(player_split.LOGGER):
+        remove_player_records_of_older_versions(data)
+
+    assert data[CONF_PLAYERS]["ss_web_1"]["values"]["session_only"] is True
+    assert data[CONF_PLAYER_QUEUE_IDS] == {"ss_web_1": "mq_000000000000000a"}
 
 
 def test_a_kept_browser_player_of_a_split_config_gets_the_defaults_of_its_client() -> None:
