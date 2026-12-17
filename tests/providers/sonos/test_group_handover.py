@@ -22,6 +22,7 @@ from music_assistant_models.player import PlayerMedia
 from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.constants import ATTR_GROUP_MEMBERS
+from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.models.player import Player
 from music_assistant.providers.sonos import player as player_module
 from music_assistant.providers.sonos.cloud_queue import SonosCloudQueue
@@ -130,6 +131,9 @@ def _own_item(item_id: str) -> QueueItem:
 
 class _Queues:
     """The queues the speakers read, by queue id."""
+
+    queue_id_for = PlayerQueuesController.queue_id_for
+    player_id_for = PlayerQueuesController.player_id_for
 
     def __init__(self, queues: dict[str, _FakeQueues]) -> None:
         self._queues = queues

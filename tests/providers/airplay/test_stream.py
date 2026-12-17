@@ -44,6 +44,7 @@ from music_assistant.providers.airplay.constants import (
 )
 from music_assistant.providers.airplay.helpers import RemoteControls
 from music_assistant.providers.airplay.stream import AirPlayStream, CliError
+from tests.common import use_queue_id_binding
 
 START_UNIX_MS = 1_750_000_000_000
 AP2_FEATURES = "0x4A7FDFD5,0x3C177FDE"
@@ -127,6 +128,7 @@ def _make_player() -> MagicMock:
     prov.mass.streams.get_publish_ip = MagicMock(return_value=None)
     prov.mass.runtime_path = "/ma-runtime"
     prov.mass.timeline_clock = TimelineClock()
+    use_queue_id_binding(prov.mass.player_queues)
     prov.get_protocol = lambda pid: prov.mass.players.get_protocol(pid)
     player.provider = prov
     return player

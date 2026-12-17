@@ -181,14 +181,17 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
                         EventType.QUEUE_UPDATED,
                         EventType.QUEUE_TIME_UPDATED,
                     ),
-                    id_filter=self._ma_player_id,
+                    id_filter=(
+                        self._ma_player_id,
+                        self.provider.mass.player_queues.queue_id_for(self._ma_player_id),
+                    ),
                 )
             )
             self._unsub_callbacks.append(
                 self.provider.mass.subscribe(
                     self._handle_queue_items_updated,
                     EventType.QUEUE_ITEMS_UPDATED,
-                    id_filter=self._ma_player_id,
+                    id_filter=self.provider.mass.player_queues.queue_id_for(self._ma_player_id),
                 )
             )
 

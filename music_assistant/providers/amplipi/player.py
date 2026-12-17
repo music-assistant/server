@@ -132,7 +132,11 @@ class AmpliPiZonePlayer(PlayerProtocol):
         # AmpliPi has no native unpause: pause() stopped the stream, so a play/unpause of a
         # Music Assistant queue must re-resolve playback from the saved resume position
         # rather than replay the (stale) stream, which would restart from the stream's start.
-        queue = self.mass.player_queues.get(self.player.player_id) if self.player else None
+        queue = (
+            self.mass.player_queues.get(self.mass.player_queues.queue_id_for(self.player.player_id))
+            if self.player
+            else None
+        )
         if self._attr_playback_state == PlaybackState.PAUSED and queue is not None and queue.active:
             await self.mass.player_queues.resume(queue.queue_id)
             return

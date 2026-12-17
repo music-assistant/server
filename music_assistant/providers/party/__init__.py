@@ -563,7 +563,7 @@ class PartyPlugin(PluginProvider):
             return session.queue_id if session else None
 
         if player_id := self._configured_player_id():
-            return player_id
+            return self.mass.player_queues.queue_id_for(player_id)
 
         # Auto-select: prefer playing queue, then paused, then any active queue
         best_queue: str | None = None
@@ -839,10 +839,11 @@ class PartyPlugin(PluginProvider):
 
         # A vote counts towards skipping, so it needs the same player access as skipping
         current_user = get_current_user()
+        player_id = self.mass.player_queues.player_id_for(queue_id)
         if current_user and not has_player_access(
-            current_user, queue_id, self.mass.players.get_player(queue_id)
+            current_user, player_id, self.mass.players.get_player(player_id)
         ):
-            msg = f"{current_user.username} does not have access to player {queue_id}"
+            msg = f"{current_user.username} does not have access to player {player_id}"
             raise InsufficientPermissions(msg)
 
         votes_required = cast("int", self.config.get_value(CONF_PARTY_SKIP_VOTES_REQUIRED))

@@ -454,7 +454,7 @@ class SonosPlayer(PlayerProtocol):
         active_source = self.player.active_source if self.player is not None else None
         if (
             active_source
-            and self.mass.player_queues.get(active_source)
+            and self.mass.player_queues.get(self.mass.player_queues.queue_id_for(active_source))
             and not self._pauses_in_place(group)
         ):
             # Sonos resumes a paused track by asking for the rest of it, which only a track
@@ -2170,7 +2170,9 @@ class SonosPlayer(PlayerProtocol):
         """Hand the queue of this player's former group to the player that coordinates it now."""
         # only the player's own queue moves, as core hands over only the leader's own
         # queue; a group player's queue stops with the group instead
-        own_queue = self.player is not None and queue_id == self.player.player_id
+        own_queue = self.player is not None and queue_id == self.mass.player_queues.queue_id_for(
+            self.player.player_id
+        )
         if not await self._wait_for_moved_group(new_coordinator, queue_id, own_queue):
             return
         if self.cloud_queue_item_generation != generation or self._playing_queue_id() not in (
@@ -2222,17 +2224,18 @@ class SonosPlayer(PlayerProtocol):
             self.display_name,
             new_coordinator.display_name,
         )
-        await self.mass.player_queues.transfer_queue(queue_id, target.player_id, auto_play=False)
+        target_queue_id = self.mass.player_queues.queue_id_for(target.player_id)
+        await self.mass.player_queues.transfer_queue(queue_id, target_queue_id, auto_play=False)
         if not playing:
             return
         # core's resume takes a queue that reads as playing at its own clock, and the new
         # coordinator's does (its speaker plays the moved copy): start it where ours stopped
-        queue = self.mass.player_queues.get(target.player_id)
+        queue = self.mass.player_queues.get(target_queue_id)
         if queue is None or (item := queue.current_item) is None:
             return
         # a radio stream cannot be started part way in
         position = 0 if item.media_type == MediaType.RADIO else int(queue.resume_pos)
-        await self.mass.player_queues.play_index(target.player_id, item.queue_item_id, position)
+        await self.mass.player_queues.play_index(target_queue_id, item.queue_item_id, position)
 
     async def _wait_for_moved_group(
         self, new_coordinator: SonosPlayer, queue_id: str, own_queue: bool
@@ -2537,7 +2540,9 @@ class SonosPlayer(PlayerProtocol):
         """Return whether a queue belongs to a group whose stream this speaker renders."""
         # the queue's player plays through a protocol of its own (a sync group) that has
         # this speaker render its stream; a speaker's own queue resolves to the speaker itself
-        if (player := self.mass.players.get_player(queue_id)) is None:
+        if (
+            player := self.mass.players.get_player(self.mass.player_queues.player_id_for(queue_id))
+        ) is None:
             return False
         owner = player.resolve_output_protocol()
         return owner is not None and owner is not self and owner.resolve_output_protocol() is self
@@ -2770,7 +2775,9 @@ class SonosPlayer(PlayerProtocol):
 
     async def _resume_paused_flow(self, queue_id: str, session_id: str) -> None:
         """Resume the queue where its flow stream was paused, unless it was loaded anew meanwhile."""
-        async with self.mass.players.get_group_and_player_lock(queue_id):
+        async with self.mass.players.get_group_and_player_lock(
+            self.mass.player_queues.player_id_for(queue_id)
+        ):
             # a command or a restart that held the lock went first
             queue_data = self.mass.player_queues.queue_data_or_none(queue_id)
             if queue_data is None or queue_data.session_id != session_id:
@@ -2847,7 +2854,9 @@ class SonosPlayer(PlayerProtocol):
         :param position: The position in the item to play from, in seconds.
         :param generation: The load generation of the cloud queue the item was asked for in.
         """
-        async with self.mass.players.get_group_and_player_lock(queue_id):
+        async with self.mass.players.get_group_and_player_lock(
+            self.mass.player_queues.player_id_for(queue_id)
+        ):
             # a command that held the lock went first
             if self.cloud_queue_item_generation != generation or self.cloud_queue_id != queue_id:
                 return
@@ -2899,7 +2908,9 @@ class SonosPlayer(PlayerProtocol):
     async def _load_stream_item_again(self, media: PlayerMedia, generation: int) -> None:
         """Load the stream item again, unless it was loaded anew or is not wanted any more."""
         assert media.source_id is not None  # the route of a stream item
-        async with self.mass.players.get_group_and_player_lock(media.source_id):
+        async with self.mass.players.get_group_and_player_lock(
+            self.mass.player_queues.player_id_for(media.source_id)
+        ):
             # a command that held or waited for the lock (a stop, another source or stream)
             # went first
             if (
@@ -3365,7 +3376,7 @@ class SonosPlayer(PlayerProtocol):
         :param new_coordinator: The speaker that holds the session.
         :return: Whether the group follows that speaker.
         """
-        group_player = self.mass.players.get_player(queue_id)
+        group_player = self.mass.players.get_player(self.mass.player_queues.player_id_for(queue_id))
         if group_player is None or (sync_group := group_player.own_protocol) is None:
             return False
         async with self.mass.players.get_player_lock(group_player.player_id):
