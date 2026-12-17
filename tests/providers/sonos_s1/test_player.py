@@ -228,6 +228,11 @@ def test_a_speaker_fetches_files(sonos_player: SonosPlayer) -> None:
     assert sonos_player.fetches_files is True
 
 
+def test_a_speaker_gets_complete_files(sonos_player: SonosPlayer) -> None:
+    """A file that ends short of the length it declared is filled up with silence for a speaker."""
+    assert sonos_player.requires_complete_files is True
+
+
 @pytest.mark.parametrize(("served_as_file", "flag"), [(True, "01"), (False, "00")])
 async def test_the_metadata_of_a_track_tells_whether_its_stream_answers_parts(
     sonos_player: SonosPlayer, served_as_file: bool, flag: str
