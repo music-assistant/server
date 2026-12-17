@@ -113,7 +113,7 @@ def _held_error(instance: str) -> ProviderStreamHeldError:
     provider.instance_id = instance
     holder = MagicMock(queue_id="living_room")
     holder.display_name = "Living Room"
-    return ProviderStreamHeldError(provider, holder)
+    return ProviderStreamHeldError(provider, holder, "living_room")
 
 
 def _refuse_busy(instance: str, _queue_id: str) -> None:

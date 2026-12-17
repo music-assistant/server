@@ -936,7 +936,7 @@ class PlayerQueuesController(
         """
         self._check_player_permission(queue_id)
         if not self.get(queue_id):
-            raise PlayerUnavailableError(f"Queue {queue_id} is not available")
+            raise PlayerUnavailableError(f"Queue {self.player_id_for(queue_id)} is not available")
         # a request with a sort that is not offered is rejected before anything is played
         sort_field, sort_direction = await _resolve_play_sort(
             media, sort_field, sort_direction, sort_by
@@ -1214,7 +1214,7 @@ class PlayerQueuesController(
         """
         self._check_player_permission(queue_id)
         if not self.get(queue_id):
-            raise PlayerUnavailableError(f"Queue {queue_id} is not available")
+            raise PlayerUnavailableError(f"Queue {self.player_id_for(queue_id)} is not available")
         await self._handle_play(queue_id)
 
     @api_command(
@@ -1607,9 +1607,13 @@ class PlayerQueuesController(
                 )
             )
             if not (source_queue := self.get(source_queue_id)):
-                raise PlayerUnavailableError(f"Queue {source_queue_id} is not available")
+                raise PlayerUnavailableError(
+                    f"Queue {self.player_id_for(source_queue_id)} is not available"
+                )
             if not (target_queue := self.get(target_queue_id)):
-                raise PlayerUnavailableError(f"Queue {target_queue_id} is not available")
+                raise PlayerUnavailableError(
+                    f"Queue {self.player_id_for(target_queue_id)} is not available"
+                )
             if not self._queue_data[source_queue_id].items:
                 # the target would lose its own items to an empty queue
                 raise QueueEmpty(
@@ -2647,7 +2651,10 @@ class PlayerQueuesController(
             and not self._has_player_permission(queue_id)
             and queue_id not in self._queues_played_by_users_players()
         ):
-            msg = f"{current_user.username} does not have access to queue {queue_id}"
+            msg = (
+                f"{current_user.username} does not have access to queue "
+                f"{self.player_id_for(queue_id)}"
+            )
             raise InsufficientPermissions(msg)
 
     async def _get_play_media_target(
@@ -2757,7 +2764,7 @@ class PlayerQueuesController(
             self._clear_sleep_timer(queue_id)
         self._cancel_pending_playback(queue_id)
         if not (queue_data := self._queue_data.get(queue_id)):
-            raise PlayerUnavailableError(f"Queue {queue_id} is not available")
+            raise PlayerUnavailableError(f"Queue {self.player_id_for(queue_id)} is not available")
         session_id = queue_data.session_id
         halts_playback = False
         if (queue := self.get(queue_id)) and queue.active:
@@ -2831,10 +2838,10 @@ class PlayerQueuesController(
         """Return the queue, raising InvalidCommand when it is not active."""
         if (queue := self.get(queue_id)) is None or not queue.active:
             raise InvalidCommand(
-                f"Queue {queue_id} is not active",
+                f"Queue {self.player_id_for(queue_id)} is not active",
                 translation_key="queue_not_active",
                 translation_owner=self.translation_owner,
-                translation_args=[queue.display_name if queue else queue_id],
+                translation_args=[queue.display_name if queue else self.player_id_for(queue_id)],
             )
         return queue
 
@@ -3734,7 +3741,7 @@ class PlayerQueuesController(
         """Return the URIs of the queue's playlist-compatible items, checking player access."""
         self._check_player_permission(queue_id)
         if not (queue := self.get(queue_id)):
-            raise PlayerUnavailableError(f"Queue {queue_id} is not available")
+            raise PlayerUnavailableError(f"Queue {self.player_id_for(queue_id)} is not available")
         queue_items = queue_data.items if (queue_data := self._queue_data.get(queue_id)) else []
         if not queue_items:
             raise QueueEmpty(

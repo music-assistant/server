@@ -209,12 +209,14 @@ class ProviderStreamHeldError(ProviderStreamLimitError, ProviderStreamHeldErrorB
 
     translation_key = "provider_stream_held"
 
-    def __init__(self, provider: MusicProvider, holder: PlayerQueue) -> None:
+    def __init__(self, provider: MusicProvider, holder: PlayerQueue, holder_player_id: str) -> None:
         """
         Initialize the error.
 
         :param provider: Provider instance whose source-stream slots are all held.
         :param holder: The queue whose playback holds the slot.
+        :param holder_player_id: The id of the player of that queue, which API clients know the
+            queue by.
         """
         limit = provider.max_concurrent_streams
         assert limit is not None
@@ -225,7 +227,7 @@ class ProviderStreamHeldError(ProviderStreamLimitError, ProviderStreamHeldErrorB
             f"{provider.name} is already playing on {holder.display_name}",
             translation_args=[provider.name, holder.display_name],
             data={
-                "queue_id": holder.queue_id,
+                "queue_id": holder_player_id,
                 "player_name": holder.display_name,
                 "provider_instance": provider.instance_id,
             },
