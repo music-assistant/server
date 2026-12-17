@@ -985,7 +985,7 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         for key in (
             f"{CONF_PLAYERS}/{player_id}",
             f"{CONF_PLAYER_DSP}/{player_id}",
-            f"{CONF_PLAYER_QUEUES}/{player_id}",
+            f"{CONF_PLAYER_QUEUES}/{self.mass.player_queues.queue_id_for(player_id)}",
         ):
             self.mass.config.remove(key)
         self._build_legacy_id_index()

@@ -275,20 +275,22 @@ class PlayerMergingMixin(_PlayerControllerBase):
         absorbed_dsp = config.get(f"{CONF_PLAYER_DSP}/{absorb_id}")
         if absorbed_dsp and not config.get(f"{CONF_PLAYER_DSP}/{keep_id}"):
             config.set(f"{CONF_PLAYER_DSP}/{keep_id}", deepcopy(absorbed_dsp))
-        absorbed_queue = config.get(f"{CONF_PLAYER_QUEUES}/{absorb_id}")
+        absorbed_queue_id = self.mass.player_queues.queue_id_for(absorb_id)
+        kept_queue_id = self.mass.player_queues.queue_id_for(keep_id)
+        absorbed_queue = config.get(f"{CONF_PLAYER_QUEUES}/{absorbed_queue_id}")
         if isinstance(absorbed_queue, dict) and absorbed_queue.get("values"):
-            kept_queue = deepcopy(config.get(f"{CONF_PLAYER_QUEUES}/{keep_id}") or {})
-            kept_queue["queue_id"] = keep_id
+            kept_queue = deepcopy(config.get(f"{CONF_PLAYER_QUEUES}/{kept_queue_id}") or {})
+            kept_queue["queue_id"] = kept_queue_id
             kept_queue["values"] = {
                 **deepcopy(absorbed_queue["values"]),
                 **(kept_queue.get("values") or {}),
             }
-            config.set(f"{CONF_PLAYER_QUEUES}/{keep_id}", kept_queue)
+            config.set(f"{CONF_PLAYER_QUEUES}/{kept_queue_id}", kept_queue)
         self._update_group_memberships(absorb_id, keep_id)
         for key in (
             f"{CONF_PLAYERS}/{absorb_id}",
             f"{CONF_PLAYER_DSP}/{absorb_id}",
-            f"{CONF_PLAYER_QUEUES}/{absorb_id}",
+            f"{CONF_PLAYER_QUEUES}/{absorbed_queue_id}",
         ):
             config.remove(key)
         self._build_legacy_id_index()
@@ -632,6 +634,7 @@ class PlayerMergingMixin(_PlayerControllerBase):
             *filter(None, map(config.get_protocol_record, self._get_protocol_ids(player_id))),
         ]
         dsp = config.get(f"{CONF_PLAYER_DSP}/{player_id}")
+        queue_id = self.mass.player_queues.queue_id_for(player_id)
         state = player.state
         return not (
             record.get("name")
@@ -641,10 +644,8 @@ class PlayerMergingMixin(_PlayerControllerBase):
                 for key in stored.get("values") or {}
             )
             or (isinstance(dsp, dict) and dsp.get("enabled"))
-            or config.get(f"{CONF_PLAYER_QUEUES}/{player_id}") is not None
-            or self.mass.player_queues.items(
-                self.mass.player_queues.queue_id_for(player_id), limit=1
-            )
+            or config.get(f"{CONF_PLAYER_QUEUES}/{queue_id}") is not None
+            or self.mass.player_queues.items(queue_id, limit=1)
             or state.playback_state != PlaybackState.IDLE
             or self._is_group_member(player_id)
             or state.synced_to
