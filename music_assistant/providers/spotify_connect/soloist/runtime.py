@@ -70,8 +70,16 @@ UNPAIRED_MARKER: Final[str] = "waiting for login"
 # event and no exit: the line is its only report. Seen as a one-off that the
 # very next daemon did not repeat, so it fails the item, not the pairing.
 LOGIN_FAILED_MARKER: Final[str] = "login failed"
+# The engine erases a stored login Spotify refuses for good; from then on every
+# --single-track run prints this and exits at once. Only pairing again cures it.
+NO_STORED_LOGIN_MARKER: Final[str] = "requires stored credentials"
 # the known engine lines, recorded when they appear to tell what went wrong
-KNOWN_ENGINE_MESSAGES: Final = (LOGIN_FAILED_MARKER, UNPAIRED_MARKER, DATA_DIR_BUSY_MARKER)
+KNOWN_ENGINE_MESSAGES: Final = (
+    LOGIN_FAILED_MARKER,
+    UNPAIRED_MARKER,
+    DATA_DIR_BUSY_MARKER,
+    NO_STORED_LOGIN_MARKER,
+)
 
 # platform.machine() values mapped to the CDN artifact architecture;
 # anything else has no official build and is rejected.
