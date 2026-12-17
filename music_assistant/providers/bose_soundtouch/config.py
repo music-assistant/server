@@ -78,8 +78,7 @@ PRESET_TARGET_OPTIONS = [
     ),
     *[ConfigValueOption(value=str(preset_id)) for preset_id in PRESET_IDS],
 ]
-# lets a client clear the picked result, and keeps the options from ever being empty,
-# which would accept any value
+# An empty options list would let a client save any URI without a search.
 EMPTY_RESULT_OPTION = ConfigValueOption(value="", translation_key="select")
 
 # the results of the last preset search, by the media type and query they were found for

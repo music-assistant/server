@@ -110,7 +110,10 @@ class BoseSoundTouchProvider(PlayerProvider):
 
     async def update_config(self, config: ProviderConfig, changed_keys: set[str]) -> None:
         """Handle logic when the config is updated."""
-        for key in _search_values_to_reset(changed_keys):
+        reset_keys = _search_values_to_reset(changed_keys)
+        if CONF_SEARCH_RESULT in reset_keys:
+            self._preset_results = {}
+        for key in reset_keys:
             self._update_config_value(key, "", immediate=True)
             if entry := config.values.get(key):
                 entry.value = ""
