@@ -45,6 +45,7 @@ from music_assistant.controllers.player_queues.constants import (
     CONF_SMART_SHUFFLE_ENABLED,
     QUEUE_ID_PATTERN,
 )
+from music_assistant.controllers.player_queues.queue_ids import valid_queue_id_links
 from music_assistant.helpers.database import DatabaseConnection
 from tests.common import bare_queue_controller
 from tests.controllers.player_queues.saved_queue_rows import ITEMS_2_11, STATE_2_11
@@ -490,6 +491,20 @@ async def test_a_stored_link_that_names_the_id_of_another_link_is_dropped(
     assert "mq_000000000000000c" not in queue_configs
     await scenario.mass.config.async_save()
     assert _stored(scenario)[CONF_PLAYER_QUEUE_IDS] == {player_id: queue_id}
+
+
+@pytest.mark.parametrize(
+    "no_link",
+    [{"other": "kitchen"}, {"a/b": "mq_0123456789abcdef"}],
+    ids=["its queue id is a player id", "its player id is a path"],
+)
+def test_an_entry_that_is_no_link_leaves_the_link_of_another_player(
+    no_link: dict[str, str],
+) -> None:
+    """An entry that is no link itself, but names an id of a link, does not cost that link."""
+    link = {"kitchen": "mq_0123456789abcdef"}
+
+    assert valid_queue_id_links({**no_link, **link}, ()) == link
 
 
 async def test_settings_of_a_queue_id_that_are_no_mapping_give_defaults(

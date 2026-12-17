@@ -188,6 +188,21 @@ async def test_settings_under_the_player_of_a_queue_with_an_id_of_its_own_are_le
 
 
 @TRANSPORTS
+async def test_settings_under_a_queue_id_without_a_known_player_are_left_out(
+    scenario: Scenario, admin: User, transport: Transport
+) -> None:
+    """Settings under a queue id of its own are not listed while no player has that queue."""
+    scenario.mass.config.set(
+        f"{CONF_PLAYER_QUEUES}/mq_00000000000000aa",
+        {"values": {CONF_VOLUME_NORMALIZATION: CONF_VALUE_ENABLED}},
+    )
+
+    configs = await _result(scenario, transport, admin, "config/player_queues")
+
+    assert configs == []
+
+
+@TRANSPORTS
 async def test_the_party_names_its_queue_by_the_player(
     scenario: Scenario, admin: User, transport: Transport
 ) -> None:
