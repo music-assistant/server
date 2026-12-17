@@ -112,6 +112,11 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   holds a players controller with a registry of its own. A mocked players controller keeps them
   equal. So the mode checks a crossing only when a test reaches it with an id that came from the
   binding, not one that is tested with mocks or with ids the test wrote out itself.
+
+  An API client knows a queue only by the id of its player: the webserver names each queue that
+  way when it serializes a result or an event for a client (see "What a Client Receives" in the
+  webserver README), and `config/player_queues` lists only the settings of a queue that is the
+  queue of its player.
 - **One queue per player.** A `PlayerQueue` object is created when the players controller
   publishes a player and goes when the player is dropped (disabled or removed; only a removal
   deletes its saved state). A protocol has no queue: the queue of a player plays through whichever

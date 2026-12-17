@@ -481,6 +481,20 @@ Remote Client → WebRTC Data Channel → Gateway → Local WebSocket API
                                          └─ Message forwarding (bidirectional)
 ```
 
+### What a Client Receives
+
+Every result, error and event goes to a client serialized inside `api_output_context`
+([helpers/api_output.py](helpers/api_output.py)): the websocket serializes in an executor thread
+(or inline for an event), the `/api` route and its error responses inline. While it is bound, the
+`__post_serialize__` hooks of the models inject image proxy ids, localize texts for the locale of
+the client and name each queue by the id of its player (`player_id_for` of the player queues
+controller): `PlayerQueue.queue_id`, `QueueItem.queue_id`, `PlayerQueueConfig.queue_id`,
+`PlayerMedia.source_id` and `Player.active_source`. The websocket sends an event about a queue
+with the id of its player as `object_id`, and filters it on that id. Inside the server a queue
+keeps its own id: the context is bound only around the serialization, and only the task (or
+thread) that serializes gets player ids, so a task started meanwhile still saves a queue under
+its own id. Ids that devices hold, such as the queue id in a stream URL, are not mapped.
+
 ### Browser and App Players
 
 The web player of the frontend and the local player of the mobile app are Sendspin clients that
@@ -688,6 +702,7 @@ webserver/
 ├── api_docs.py                         # API documentation generator
 ├── README.md                           # This file
 ├── helpers/
+│   ├── api_output.py                   # Resolvers that shape what a client receives
 │   ├── auth_middleware.py              # HTTP/WebSocket auth helpers
 │   ├── auth_providers.py               # Authentication providers
 │   ├── login_flow.py                   # Pending sign-ins, transport and PKCE verification

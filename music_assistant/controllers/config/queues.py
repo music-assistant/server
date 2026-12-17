@@ -42,10 +42,14 @@ class PlayerQueueConfigMixin:
 
     @api_command("config/player_queues", required_scope=Scope.CONFIG_PLAYERS_READ)
     def get_player_queue_configs(self) -> list[PlayerQueueConfig]:
-        """Return all (stored) queue configurations."""
+        """Return the stored configuration of each queue that is the queue of its player."""
+        queues = self.mass.player_queues
         return [
             self._parse_player_queue_config(queue_id, raw_conf)
             for queue_id, raw_conf in list(self.get(CONF_PLAYER_QUEUES, {}).items())
+            # settings stored under a player id whose queue has an id of its own are not
+            # that queue's
+            if queues.queue_id_for(queues.player_id_for(queue_id)) == queue_id
         ]
 
     @api_command("config/player_queues/get", required_scope=Scope.CONFIG_PLAYERS_READ)

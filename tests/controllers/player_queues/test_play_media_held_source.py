@@ -54,7 +54,7 @@ def _held_error() -> ProviderStreamHeldError:
     provider.instance_id = INSTANCE
     holder = MagicMock(queue_id="living_room")
     holder.display_name = "Living Room"
-    return ProviderStreamHeldError(provider, holder)
+    return ProviderStreamHeldError(provider, holder, "living_room")
 
 
 def _controller(default_option: QueueOption = QueueOption.REPLACE) -> Any:
