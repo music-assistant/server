@@ -442,21 +442,30 @@ AIRPLAY_VOLUME_MUTE: Final[float] = -144.0
 # an echo that arrives after the next level was already sent would otherwise be
 # read as the user turning the knob and written straight back to the device.
 AIRPLAY_VOLUME_ECHO_GRACE_S: Final[float] = 2.0
-# Providers of the native protocol of devices that can set a level of their own when an
+# Providers of the own protocol of devices that can set a level of their own when an
 # AirPlay session starts without one (a WiiM Mini jumps to 60%, a Bose SoundTouch to
-# 100%). While that native protocol owns the volume, a session to such a device starts
-# at its native level. The value is how far below the whole percent that level is sent,
-# in volume points: on a WiiM a whole percent is the border between two of its levels,
-# of which it takes the higher one for most levels, and a quarter point lower is inside
-# the level itself. Only devices whose AirPlay scale has the steps of their native scale
-# are listed: one with another scale needs its level converted first. Any other device
-# gets no start volume and keeps the level it has. Only a protocol with the native role
-# counts: a device such a provider only controls (a generic LinkPlay device of the wiim
-# provider) is not known to set a level of its own.
+# 100%, a generic LinkPlay speaker such as an Edifier MS50A to the level it had when it
+# last left AirPlay, which is 100% after a power cut). While that protocol owns the
+# volume, a session to such a device starts at its level. The value is how far below the
+# whole percent that level is sent, in volume points: on a WiiM or an Edifier a whole
+# percent is the border between two of its levels, of which it takes the higher one for
+# most levels, and a quarter point lower is inside the level itself. Only devices whose
+# AirPlay scale has the steps of their own scale are listed: one with another scale needs
+# its level converted first. Any other device gets no start volume and keeps the level it
+# has. The wiim provider counts with both its native WiiM devices and the generic LinkPlay
+# devices it only controls.
 AIRPLAY_NATIVE_START_VOLUME_PROVIDERS: Final[dict[str, float]] = {
     "wiim": 0.25,
     "bose_soundtouch": 0.0,
 }
+# How long a session start waits for the native start protocol to read the level of its
+# device afresh (see AirPlayPlayer.refresh_native_start_volume) before it starts at the
+# level already known.
+AIRPLAY_NATIVE_VOLUME_REFRESH_TIMEOUT_S: Final[float] = 1.0
+# How long before a session reads its native start level a volume command given through
+# Music Assistant still counts as newer than that level. The command is recorded when it is
+# given, but can wait behind another one before it reaches the device and its protocol.
+AIRPLAY_QUEUED_VOLUME_COMMAND_S: Final[float] = 2.0
 
 AIRPLAY_PCM_FORMAT = AudioFormat(
     content_type=ContentType.from_bit_depth(16), sample_rate=44100, bit_depth=16
