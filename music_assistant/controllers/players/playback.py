@@ -204,6 +204,17 @@ class PlaybackMixin(_PlayerControllerBase):
                 and (held_source_id := self._held_source_id(media.source_id)) != media.source_id
             ):
                 media = replace(media, source_id=held_source_id)
+            own_queue_id = self.mass.player_queues.queue_id_for(player.player_id)
+            if (
+                source is None
+                and media is not None
+                and media.source_id == own_queue_id
+                and media.queue_item_id is not None
+                and media.queue_session_id is None
+            ):
+                # an item of the own queue that a client hands back has no playback session,
+                # which its stream needs: the queue it names is what resumes
+                source, media = own_queue_id, None
             await self._handle_cmd_resume(player.player_id, source, media)
 
     @api_command("players/cmd/seek", required_scope=Scope.PLAYERS_CONTROL)
@@ -808,21 +819,12 @@ class PlaybackMixin(_PlayerControllerBase):
         if active_source and not active_source.passive:
             await self.select_source(player_id, active_source.id)
             return
-        own_queue_id = self.mass.player_queues.queue_id_for(player.player_id)
-        # an item of the own queue that a client hands back has no playback session, which its
-        # stream needs, so the queue resumes instead
-        lacks_its_session = (
-            media is not None
-            and media.source_id == own_queue_id
-            and media.queue_item_id is not None
-            and media.queue_session_id is None
-        )
-        if media and not lacks_its_session:
+        if media:
             # try to re-play the current media item
             await self._handle_play_media(player.player_id, media)
             return
         # fallback: just try to resume queue playback
-        await self.mass.player_queues.resume(own_queue_id)
+        await self.mass.player_queues.resume(self.mass.player_queues.queue_id_for(player.player_id))
 
     async def _handle_play_media(self, player_id: str, media: PlayerMedia) -> None:
         """

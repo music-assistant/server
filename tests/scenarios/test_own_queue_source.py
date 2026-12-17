@@ -125,6 +125,8 @@ async def test_media_a_client_hands_back_plays_as_the_queue_it_came_from(
     # what a client holds: the media as it was sent, with the queue named by the id of its player
     held_media = replace(PlayerMedia.from_dict(state.current_media.to_dict()), source_id=player_id)
     await _taken_over_by_an_app(scenario, speaker, queue_id)
+    # the app shows what it plays itself
+    await scenario.report(speaker, current_media=PlayerMedia(uri="spotify:track:1"))
     speaker.commands.clear()
 
     task = await scenario.command(scenario.mass.players.cmd_resume(player_id, media=held_media))
@@ -135,8 +137,10 @@ async def test_media_a_client_hands_back_plays_as_the_queue_it_came_from(
 
     played = [command[1] for command in speaker.commands if command[0] == "play_media"]
     assert played
-    # the media of a playback session of the queue, which a device can fetch the stream of
-    assert await scenario.mass.streams.resolve_stream_url(speaker.protocol_id, played[-1])
+    # media of the playback session the queue runs now, which a device can fetch the stream of
+    session_id = scenario.mass.player_queues.queue_data(queue_id).session_id
+    assert session_id is not None
+    assert (played[-1].source_id, played[-1].queue_session_id) == (queue_id, session_id)
     assert _holds_its_queue(scenario, player_id, queue_id)
 
 

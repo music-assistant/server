@@ -77,6 +77,44 @@ async def test_media_of_the_queue_names_the_queue_by_its_own_id() -> None:
     assert passed_media.uri == media.uri
 
 
+def _queue_item(source_id: str, session_id: str | None = None) -> PlayerMedia:
+    """Return the media of a queue item, with the playback session only the server knows."""
+    return PlayerMedia(
+        uri="http://ma.local/track.flac",
+        media_type=MediaType.TRACK,
+        source_id=source_id,
+        queue_item_id="item_1",
+        queue_session_id=session_id,
+    )
+
+
+async def test_an_item_of_the_own_queue_without_its_session_resumes_the_queue() -> None:
+    """An item of the own queue, as a client holds it, is passed on as the queue to resume."""
+    controller, queue_id = _controller()
+
+    await controller.cmd_resume(PLAYER_ID, media=_queue_item(PLAYER_ID))
+
+    controller._handle_cmd_resume.assert_awaited_once_with(PLAYER_ID, queue_id, None)
+
+
+@pytest.mark.parametrize(
+    ("source", "session_id"),
+    [("hdmi", None), (None, "session_1")],
+    ids=["with_another_source", "with_its_session"],
+)
+async def test_an_item_of_the_own_queue_is_passed_on_unless_only_the_queue_can_play_it(
+    source: str | None, session_id: str | None
+) -> None:
+    """With a source to resume, or with its session, the item is passed on as media."""
+    controller, queue_id = _controller()
+
+    await controller.cmd_resume(PLAYER_ID, source=source, media=_queue_item(PLAYER_ID, session_id))
+
+    passed_source, passed_media = controller._handle_cmd_resume.await_args.args[1:]
+    assert passed_source == source
+    assert (passed_media.source_id, passed_media.queue_item_id) == (queue_id, "item_1")
+
+
 @pytest.mark.parametrize(
     "media",
     [
