@@ -11,17 +11,21 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import re
 import subprocess
 import sys
 import tarfile
+import urllib.request
+import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 CHANNEL_PATTERNS = {
     "stable": re.compile(r"^(?P<base>\d+\.\d+\.\d+)$"),
@@ -45,6 +49,27 @@ PROVIDERS_PATH = "music_assistant/providers"
 # which a server only loads in dev mode
 PROVIDER_MANIFEST_PATTERN = re.compile(rf"^{PROVIDERS_PATH}/(?P<domain>[^/_][^/]*)/manifest\.json$")
 FRONTEND_VERSION_PATTERN = re.compile(r"^(?P<base>\d+(?:\.\d+)+)(?:\.post(?P<post>\d+))?$")
+RELEASE_URL = "https://github.com/music-assistant/server/releases/tag/{version}"
+PULL_REQUEST_URL = "https://github.com/music-assistant/server/pull/{number}"
+WEBSITE_URL = "https://www.music-assistant.io"
+# the beta website has the release blog post before the release, from its rc phase on
+BETA_WEBSITE_URL = "https://beta.music-assistant.io"
+BLOG_FEED_PATH = "/blog/rss.xml"
+# the website refuses Python's default user agent
+BLOG_FEED_USER_AGENT = "MusicAssistantRelease (https://github.com/music-assistant/server, 1)"
+BLOG_FEED_TIMEOUT = 15
+# a server pull request as the release notes credit it; Home Assistant does not link a bare #1234
+PULL_REQUEST_REF_PATTERN = re.compile(r" in #(?P<number>\d+)\)$", re.MULTILINE)
+# the release notes sections a stable X.Y.0 keeps in the add-on changelog, each up to the next
+# heading of its level or higher
+ADDON_SUMMARY_SECTION_PATTERNS = (
+    re.compile(r"^## ⚠\ufe0f? Important Notes[ \t]*$(?:\n(?!#{1,2} ).*)*", re.MULTILINE),
+    re.compile(r"^### ⚠\ufe0f? Breaking Changes[ \t]*$(?:\n(?!#{1,3} ).*)*", re.MULTILINE),
+)
+ADDON_BLOG_LINK_TEXT = (
+    "Read all about this release in our [release blog]({blog_url}), "
+    "or see the [release notes]({release_url}) for the full list of changes."
+)
 
 
 class ReleaseWorkflowError(RuntimeError):
@@ -679,16 +704,22 @@ def update_addon_release(
     version: str,
     release_date: str,
     notes: str,
+    blog_url: str | None = None,
     retain: int = 3,
 ) -> None:
     """
     Update an add-on channel to one canonical release entry.
+
+    Server pull request numbers in the whole changelog become links, which Home Assistant
+    does not add by itself.
 
     :param config_path: Add-on ``config.yaml`` path.
     :param changelog_path: Add-on ``CHANGELOG.md`` path.
     :param version: Server version and image tag.
     :param release_date: Canonical release date in ``DD.MM.YYYY`` format.
     :param notes: Published server release notes.
+    :param blog_url: Release blog post; with it the entry keeps only the important notes and
+        breaking changes of the notes and links the blog post and the full release notes.
     :param retain: Total number of distinct changelog releases to retain.
     """
     if retain < 1:
@@ -704,9 +735,10 @@ def update_addon_release(
             continue
         seen_versions.add(block_version)
         previous_blocks.append(block)
-    new_block = f"# [{version}] - {release_date}\n\n{notes.strip()}"
+    body = notes.strip() if blog_url is None else _addon_release_summary(notes, version, blog_url)
+    new_block = f"# [{version}] - {release_date}\n\n{body}"
     content = "\n\n\n".join([new_block, *previous_blocks[: retain - 1]]) + "\n"
-    changelog_path.write_text(content, encoding="utf-8")
+    changelog_path.write_text(_link_pull_requests(content), encoding="utf-8")
 
 
 def set_addon_version(config_path: Path, version: str) -> None:
@@ -727,6 +759,58 @@ def set_addon_version(config_path: Path, version: str) -> None:
     if replacements != 1:
         raise ReleaseWorkflowError(f"Expected one version field in {config_path}")
     config_path.write_text(config, encoding="utf-8")
+
+
+def blog_post_url(feed: str, line: str, website: str) -> str | None:
+    """
+    Return the link of a release line's blog post, or ``None`` when the feed has none.
+
+    :param feed: RSS feed of the blog of a Music Assistant website.
+    :param line: Release line, such as ``2.11``.
+    :param website: Website the link points to, such as ``https://beta.music-assistant.io``.
+    """
+    slug = f"/music-assistant-{line.replace('.', '-')}/"
+    title = re.compile(rf"Music Assistant {re.escape(line)}(?!\d)")
+    # the feed comes from our own site
+    for item in ET.fromstring(feed).iter("item"):  # noqa: S314
+        link = (item.findtext("link") or "").strip()
+        if slug in link or title.match((item.findtext("title") or "").strip()):
+            # the beta website's feed links its posts on the main website
+            return website + urlsplit(link).path
+    return None
+
+
+def fetch_blog_post_url(line: str, website: str) -> str | None:
+    """
+    Return the link of a release line's blog post on a website.
+
+    Returns ``None`` when the website has no such post or its blog feed cannot be read.
+
+    :param line: Release line, such as ``2.11``.
+    :param website: Website whose blog to read, such as ``https://beta.music-assistant.io``.
+    """
+    feed_url = f"{website}{BLOG_FEED_PATH}"
+    request = urllib.request.Request(  # noqa: S310
+        feed_url, headers={"User-Agent": BLOG_FEED_USER_AGENT}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=BLOG_FEED_TIMEOUT) as response:  # noqa: S310
+            return blog_post_url(response.read().decode(), line, website)
+    except (OSError, http.client.HTTPException, ET.ParseError, ValueError) as err:
+        # the blog post is optional, so the caller goes on without it
+        print(f"Unable to read the blog feed of {website}: {type(err).__name__}", file=sys.stderr)
+        return None
+
+
+def stable_blog_post_url(line: str) -> str | None:
+    """
+    Return the blog post of a stable release line, or ``None`` when no website has one yet.
+
+    The website's post wins; the beta website's stands in until the website has it.
+
+    :param line: Release line, such as ``2.11``.
+    """
+    return fetch_blog_post_url(line, WEBSITE_URL) or fetch_blog_post_url(line, BETA_WEBSITE_URL)
 
 
 def _is_stable_minor_release(channel: str, version: str) -> bool:
@@ -867,6 +951,24 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _addon_release_summary(notes: str, version: str, blog_url: str) -> str:
+    sections = [
+        match.group().strip()
+        for pattern in ADDON_SUMMARY_SECTION_PATTERNS
+        if (match := pattern.search(notes))
+    ]
+    release_url = RELEASE_URL.format(version=version)
+    link = ADDON_BLOG_LINK_TEXT.format(blog_url=blog_url, release_url=release_url)
+    return "\n\n".join([*sections, link])
+
+
+def _link_pull_requests(content: str) -> str:
+    return PULL_REQUEST_REF_PATTERN.sub(
+        lambda ref: f" in [#{ref['number']}]({PULL_REQUEST_URL.format(number=ref['number'])}))",
+        content,
+    )
+
+
 def _changelog_blocks(content: str) -> list[tuple[str, str]]:
     header_pattern = re.compile(r"(?m)^# \[([^\]]+)\] - .+$")
     matches = list(header_pattern.finditer(content))
@@ -943,6 +1045,13 @@ def _configure_build_info_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--wheel-sha256", required=True)
 
 
+def _addon_blog_url(channel: str, version: str) -> str | None:
+    if not _is_stable_minor_release(channel, version):
+        return None
+    major, minor, _patch = _version_tuple(version)
+    return stable_blog_post_url(f"{major}.{minor}")
+
+
 def _configure_addon_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--version", required=True)
@@ -1002,6 +1111,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     addon_parser = subparsers.add_parser("update-addon")
     _configure_addon_parser(addon_parser)
+    addon_parser.add_argument("--channel", required=True)
     addon_parser.add_argument("--changelog", type=Path, required=True)
     addon_parser.add_argument("--release-date", required=True)
     addon_parser.add_argument("--notes", type=Path, required=True)
@@ -1155,6 +1265,7 @@ def main() -> int:  # noqa: PLR0915
                 version=args.version,
                 release_date=args.release_date,
                 notes=args.notes.read_text(encoding="utf-8"),
+                blog_url=_addon_blog_url(args.channel, args.version),
                 retain=args.retain,
             )
         elif args.command == "set-addon-version":
