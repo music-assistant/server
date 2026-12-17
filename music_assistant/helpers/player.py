@@ -172,7 +172,25 @@ def get_active_queue_or_source(
     ):
         # the own queue of a player that is still registering
         return None
-    return next((x for x in owner.source_list if x.id == owner.active_source), None)
+    return get_source_list_entry(mass, owner, owner.active_source)
+
+
+def get_source_list_entry(
+    mass: MusicAssistant, player: Player, source: str | None
+) -> PlayerSource | None:
+    """
+    Return the entry of a player's source list for a source, such as its active source.
+
+    A queue is listed under the id of its player, so the queue's own id finds that entry too.
+
+    :param mass: The MusicAssistant instance.
+    :param player: The player whose source list to search.
+    :param source: The id of the source, None for no source.
+    """
+    if source is None:
+        return None
+    listed_ids = (source, mass.player_queues.player_id_for(source))
+    return next((x for x in player.source_list if x.id in listed_ids), None)
 
 
 class PlayerAvailabilityTracker:
