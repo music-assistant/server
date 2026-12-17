@@ -52,13 +52,16 @@ class _FakeQueues(UnlinkedQueueIds):
 
     def __init__(self, items: list[QueueItem], current_index: int = 0) -> None:
         self.items = items
+        self.queue_id = QUEUE_ID
+        # a server without stored players, for a test that gives the queue an id of its own
+        self.mass = MagicMock()
         self.queue = MagicMock()
         self.queue.current_index = current_index
         self.queue.index_in_buffer = current_index
 
     def get(self, queue_id: str) -> MagicMock | None:
         """Return the queue for the given id."""
-        return self.queue if queue_id == QUEUE_ID else None
+        return self.queue if queue_id == self.queue_id else None
 
     def queue_data_or_none(self, queue_id: str) -> None:
         """Return no record of the queue: it plays in no session."""
