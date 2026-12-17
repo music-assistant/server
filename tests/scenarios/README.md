@@ -87,7 +87,8 @@ tests use too.
 | `players_carrying(*protocols)` | the visible players carrying these protocols |
 | `single_player(*protocols)` | the one visible player carrying them, a precondition (raises `ScenarioError`) |
 | `player_of(protocol)` | the id of the player a protocol is attached to, None when none |
-| `player(id)`, `queue(id)`, `await player_config(id)` | a player state, the queue of a player (by the id of the player, a legacy one, or the id of the queue), a stored player config |
+| `player(id)`, `queue(id)`, `await player_config(id)` | a player state as the server holds it (a queue it plays by the id of the queue), the queue of a player (by the id of the player, a legacy one, or the id of the queue), a stored player config |
+| `player_as_sent(id)` | a player state as the API sends it to a client (a queue it plays by the id of its player) |
 | `await saved_queue(id)` | the URIs of the saved items of the queue of a player (by the id of the player or of the queue), None when none were ever saved; a pending (debounced) save is written first |
 | `await player_configs()` | the stored player configs as the settings page lists them, disabled ones included |
 | `protocol_config(protocol_id)` | the stored config values of a protocol object, None when none is stored |
@@ -101,8 +102,10 @@ tests use too.
 For a client command the DSL does not wrap, call the server's own API on `scenario.mass` (e.g.
 `await scenario.mass.players.cmd_power(player_id, True)`) and `await scenario.settle()` after it.
 
-**Queue ids.** A client names a queue by the id of its player, and so does the harness. Inside the
-server a queue can have an id of its own (`mq_` and 16 hex characters): the suite also runs with
+**Queue ids.** A client names a queue by the id of its player, and so does the harness: `queue()`
+and `saved_queue()` take the id of the player, `events()` and `player_as_sent()` name the queue by
+it. `player()` and the queue `queue()` returns hold the queue's own id. Inside the server a queue
+can have an id of its own (`mq_` and 16 hex characters): the suite also runs with
 `pytest --distinct-queue-ids`, which gives every queue such an id (see "Ids cross through the
 binding" in the [queue controller README](../../music_assistant/controllers/player_queues/README.md)).
 Where a scenario reaches the server past what a client uses (a method of the queue controller that

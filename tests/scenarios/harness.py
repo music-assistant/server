@@ -32,6 +32,7 @@ from music_assistant_models.enums import (
     ProviderType,
 )
 from music_assistant_models.player import DeviceInfo
+from music_assistant_models.player import Player as PlayerState
 from music_assistant_models.player_control import PlayerControl
 from music_assistant_models.queue_item import QueueItem
 
@@ -47,6 +48,7 @@ from music_assistant.controllers.player_queues.constants import (
     PLAYBACK_START_TIMEOUT,
 )
 from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.webserver.helpers.api_output import api_output_context
 from music_assistant.controllers.webserver.websocket_client import QUEUE_EVENTS
 from music_assistant.helpers.loop_watchdog import LoopWatchdog
 from music_assistant.helpers.util import load_provider_module
@@ -64,7 +66,6 @@ if TYPE_CHECKING:
     import pytest
     from music_assistant_models.config_entries import PlayerConfig, ProviderConfig
     from music_assistant_models.event import MassEvent
-    from music_assistant_models.player import Player as PlayerState
     from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.provider import ProviderManifest
 
@@ -911,11 +912,29 @@ class Scenario:
 
     def player(self, player_id: str) -> PlayerState | None:
         """
-        Return the state of a player as clients see it.
+        Return the state of a player as the server holds it.
+
+        A queue it plays goes by the id of the queue; player_as_sent() gives the state as a
+        client gets it.
 
         :param player_id: ID of the player.
         """
         return self.mass.players.get_player_state(player_id)
+
+    def player_as_sent(self, player_id: str) -> PlayerState | None:
+        """
+        Return the state of a player as the API sends it to a client.
+
+        A queue it plays (the active source, the source of the current media) goes by the id of
+        its player, as the queue is listed in the source list.
+
+        :param player_id: ID of the player.
+        """
+        if (state := self.player(player_id)) is None:
+            return None
+        with api_output_context(self.mass, None):
+            sent = state.to_dict()
+        return PlayerState.from_dict(sent)
 
     async def player_config(self, player_id: str) -> PlayerConfig | None:
         """
