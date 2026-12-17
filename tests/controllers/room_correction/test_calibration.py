@@ -55,6 +55,19 @@ async def test_unusable_calibration_file_is_refused_with_its_code(
     assert err.value.data == {"code": "invalid_calibration"}
 
 
+@pytest.mark.parametrize("calibration_id", ["0123abcd", "../profiles"])
+async def test_unknown_calibration_is_refused_with_its_code(
+    controller: RoomCorrectionController, calibration_id: str
+) -> None:
+    """A calibration id that names no stored calibration is refused with a code."""
+    session = await start_session(controller)
+
+    with pytest.raises(InvalidDataError) as err:
+        await controller.set_calibration(session.session_id, calibration_id)
+
+    assert err.value.data == {"code": "invalid_calibration"}
+
+
 async def test_unreadable_stored_calibration_is_left_out_with_a_warning(
     controller: RoomCorrectionController, caplog: pytest.LogCaptureFixture
 ) -> None:

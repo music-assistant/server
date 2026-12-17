@@ -1082,7 +1082,7 @@ class RoomCorrectionController(CoreController):
     def _calibration_path(self, calibration_id: str) -> Path:
         """Return the file of a stored calibration, raising when the id is not one."""
         if not calibration_id.isalnum():
-            raise InvalidDataError(f"Unknown calibration: {calibration_id}")
+            raise api_error(InvalidDataError, ErrorCode.INVALID_CALIBRATION)
         return Path(self._storage_dir(), CALIBRATIONS_DIRNAME, f"{calibration_id}.json")
 
     async def _load_calibration(self, calibration_id: str) -> StoredCalibration:
@@ -1090,7 +1090,7 @@ class RoomCorrectionController(CoreController):
         path = self._calibration_path(calibration_id)
         calibration = await asyncio.to_thread(_read_stored, StoredCalibration, path, self.logger)
         if calibration is None:
-            raise InvalidDataError(f"Unknown calibration: {calibration_id}")
+            raise api_error(InvalidDataError, ErrorCode.INVALID_CALIBRATION)
         return calibration
 
     @staticmethod
