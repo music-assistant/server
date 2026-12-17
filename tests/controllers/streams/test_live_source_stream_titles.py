@@ -57,7 +57,7 @@ async def _serve(
     :param asks_for_metadata: Whether the player asks for metadata in the stream.
     :param on_chunk: Called with the number of a chunk before the encoder hands it over.
     """
-    ctrl, provider, player, _store = _controller(session)
+    ctrl, _provider, player, _store = _controller(session)
     player.shows_stream_titles = shows_stream_titles
     player.requires_content_length = False
     player.live_stream_head_start.return_value = None
@@ -86,7 +86,7 @@ async def _serve(
     )
 
     resp, audio_bytes = await ctrl._live_sources._prepare_audio_source_stream(
-        request, player, session, MagicMock(), provider, "tok-1"
+        request, player, session, MagicMock(), "tok-1"
     )
 
     assert resp is response

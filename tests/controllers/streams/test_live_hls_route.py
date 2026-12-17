@@ -292,7 +292,9 @@ class _ClockedLiveSource:
         self.more.set()
         await asyncio.wait({live._task}, timeout=2)
 
-    async def _open(self, session: Any, _consumer_player_id: str) -> AudioSourceStream:
+    async def _open(
+        self, session: Any, _consumer_player_id: str, **_kwargs: Any
+    ) -> AudioSourceStream:
         self.events.append("select")
         return AudioSourceStream(
             self.rig.ctrl,
@@ -561,7 +563,7 @@ async def test_a_live_source_goes_out_as_a_live_stream_with_a_window(
     assert "#EXT-X-TARGETDURATION:3" in playlist
     assert audio == rig.rig.pcm[: 2 * 3 * PCM_16.pcm_sample_size]
     rig.ctrl._live_sources._open_audio_source_stream.assert_awaited_once_with(
-        session, SOURCE_PLAYER_ID
+        session, PLAYER_ID, selected_for=SOURCE_PLAYER_ID
     )
     assert rig.bursts == [3]
 
@@ -853,6 +855,32 @@ async def test_a_live_source_that_fails_to_open_is_logged(
 
     # a refusal is logged where the source refuses
     assert rig.ctrl.logger.error.called is not refused
+
+
+async def test_a_live_source_that_fails_to_open_with_a_multi_line_error_still_gets_a_404(
+    live_rig: _LiveRig,
+) -> None:
+    """An error text with a line break can not be a reason phrase, so the 404 carries its own."""
+    rig = live_rig
+    session = MagicMock(
+        playback_session_id=SOURCE_SESSION_ID, player_id=SOURCE_PLAYER_ID, source_id="line_in"
+    )
+    rig.ctrl.mass.players.audio_sources.get.return_value = session
+    rig.ctrl._live_sources._resolve_audio_source_request.return_value = (
+        session,
+        rig.rig.player,
+        MagicMock(),
+    )
+    error = RuntimeError("plugin broke\nTraceback follows")
+    rig.ctrl._live_sources._open_audio_source_stream = AsyncMock(side_effect=error)
+    request = _part_request(
+        "source", "index.m3u8", session_id=SOURCE_SESSION_ID, source_player_id=SOURCE_PLAYER_ID
+    )
+
+    with pytest.raises(web.HTTPNotFound) as raised:
+        await StreamsController.serve_audio_source_stream(rig.ctrl, request)
+
+    assert raised.value.reason == "Failed to open AudioSource"
 
 
 async def test_a_live_stream_of_an_item_whose_audio_fails_is_logged(live_rig: _LiveRig) -> None:

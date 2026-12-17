@@ -279,7 +279,7 @@ async def test_http_output_is_registered_to_the_source_session(
 ) -> None:
     """The HTTP output plan is owned by the live source playback session."""
     session = _session()
-    ctrl, provider, player, _store = _controller(session)
+    ctrl, _provider, player, _store = _controller(session)
     ctrl.audio = MagicMock()
     pcm_format = AudioFormat(
         content_type=ContentType.PCM_S24LE,
@@ -313,7 +313,6 @@ async def test_http_output_is_registered_to_the_source_session(
         player,
         session,
         MagicMock(),
-        provider,
         "tok-1",
     )
 
@@ -329,14 +328,15 @@ async def test_http_output_is_registered_to_the_source_session(
     )
 
 
-async def test_the_route_publishes_the_processing_of_the_source_once_its_output_stands(
+async def test_the_route_publishes_the_processing_of_the_source_once_it_opened_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """What the source does to its audio is published after the response and the output plan."""
+    """What the source does to its audio is published once it is opened, before the response."""
     session = _session()
     session.streamdetails = MagicMock()
     ctrl, provider, player, _store = _controller(session)
     steps: list[str] = []
+    provider.on_source_selected = AsyncMock(side_effect=lambda *_args: steps.append("select"))
     ctrl.audio = MagicMock()
     output_format = AudioFormat(content_type=ContentType.FLAC, sample_rate=48000, bit_depth=24)
     ctrl.audio.select_pcm_format = AsyncMock(return_value=output_format)
@@ -353,25 +353,25 @@ async def test_the_route_publishes_the_processing_of_the_source_once_its_output_
     player.requires_content_length = False
     response = SimpleNamespace(
         prepare=AsyncMock(side_effect=lambda _request: steps.append("response")),
+        write=AsyncMock(),
         content_type=None,
         content_length=None,
     )
     monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))
+
+    async def encoded_audio() -> AsyncGenerator[bytes]:
+        yield b"audio"
+
     monkeypatch.setattr(
         "music_assistant.controllers.streams.live_sources.get_ffmpeg_stream",
-        MagicMock(return_value="encoded-audio"),
+        MagicMock(return_value=encoded_audio()),
     )
+    request = _request(session_id=session.playback_session_id)
+    request.match_info["fmt"] = "flac"
 
-    await ctrl._live_sources._prepare_audio_source_stream(
-        SimpleNamespace(match_info={"fmt": "flac"}),
-        player,
-        session,
-        session.streamdetails,
-        provider,
-        "tok-1",
-    )
+    await ctrl.serve_audio_source_stream(request)
 
-    assert steps == ["response", "output plan", "source processing"]
+    assert steps == ["select", "source processing", "response", "output plan"]
 
 
 async def test_the_route_names_the_source_in_its_logs_as_the_fetching_player_shows_it(
@@ -379,7 +379,7 @@ async def test_the_route_names_the_source_in_its_logs_as_the_fetching_player_sho
 ) -> None:
     """The log lines of the source's own stream name it as the player fetching it shows it."""
     session = _session()
-    ctrl, provider, player, _store = _controller(session)
+    ctrl, _provider, player, _store = _controller(session)
     player.player = MagicMock(player_id="living_room")
     ctrl.mass.players.get_audio_source_name = MagicMock(
         side_effect=lambda source, player_id=None: f"{source.name} on {player_id}"
@@ -398,7 +398,7 @@ async def test_the_route_names_the_source_in_its_logs_as_the_fetching_player_sho
     )
 
     await ctrl._live_sources._prepare_audio_source_stream(
-        SimpleNamespace(match_info={"fmt": "flac"}), player, session, MagicMock(), provider, "tok-1"
+        SimpleNamespace(match_info={"fmt": "flac"}), player, session, MagicMock(), "tok-1"
     )
 
     display_name = ctrl.audio.get_audio_source_stream.call_args.kwargs["display_name"]
@@ -411,7 +411,7 @@ async def test_a_player_that_needs_a_head_start_gets_the_live_source_with_one(
 ) -> None:
     """The head start goes on the source's PCM, before it is passed through; 0 leaves it be."""
     session = _session()
-    ctrl, provider, player, _store = _controller(session)
+    ctrl, _provider, player, _store = _controller(session)
     ctrl.audio = MagicMock()
     pcm_format = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16)
     output_format = AudioFormat(content_type=ContentType.WAV, sample_rate=44100, bit_depth=16)
@@ -430,7 +430,7 @@ async def test_a_player_that_needs_a_head_start_gets_the_live_source_with_one(
     monkeypatch.setattr(f"{module}._wav_passthrough_stream", passthrough)
 
     await ctrl._live_sources._prepare_audio_source_stream(
-        SimpleNamespace(match_info={"fmt": "wav"}), player, session, MagicMock(), provider, "tok-1"
+        SimpleNamespace(match_info={"fmt": "wav"}), player, session, MagicMock(), "tok-1"
     )
 
     player.live_stream_head_start.assert_called_once_with(ContentType.WAV)
@@ -448,7 +448,7 @@ async def test_a_live_source_declares_a_length_to_a_player_that_needs_one(
 ) -> None:
     """A player that needs a content length gets one a live source never reaches."""
     session = _session()
-    ctrl, provider, player, _store = _controller(session)
+    ctrl, _provider, player, _store = _controller(session)
     ctrl.audio = MagicMock()
     output_format = AudioFormat(content_type=ContentType.FLAC, sample_rate=48000, bit_depth=24)
     ctrl.audio.select_pcm_format = AsyncMock(return_value=output_format)
@@ -463,7 +463,7 @@ async def test_a_live_source_declares_a_length_to_a_player_that_needs_one(
     )
 
     await ctrl._live_sources._prepare_audio_source_stream(
-        SimpleNamespace(match_info={"fmt": "flac"}), player, session, MagicMock(), provider, "tok-1"
+        SimpleNamespace(match_info={"fmt": "flac"}), player, session, MagicMock(), "tok-1"
     )
 
     never_reached = calculate_content_length(output_format, 12 * 3600)
@@ -475,7 +475,7 @@ async def test_the_encode_of_a_live_source_is_paced_for_low_latency(
 ) -> None:
     """The encode of a live source reads no further ahead than the low latency pacing allows."""
     session = _session()
-    ctrl, provider, player, _store = _controller(session)
+    ctrl, _provider, player, _store = _controller(session)
     ctrl.audio = MagicMock()
     output_format = AudioFormat(content_type=ContentType.FLAC, sample_rate=48000, bit_depth=24)
     ctrl.audio.select_pcm_format = AsyncMock(return_value=output_format)
@@ -490,7 +490,7 @@ async def test_the_encode_of_a_live_source_is_paced_for_low_latency(
     )
 
     await ctrl._live_sources._prepare_audio_source_stream(
-        SimpleNamespace(match_info={"fmt": "flac"}), player, session, MagicMock(), provider, "tok-1"
+        SimpleNamespace(match_info={"fmt": "flac"}), player, session, MagicMock(), "tok-1"
     )
 
     assert encode.call_args.kwargs["extra_input_args"] == output_pacing_args(
@@ -717,6 +717,55 @@ async def test_failing_stream_details_also_takes_the_source_off_the_player() -> 
     )
 
 
+async def test_failing_stream_details_are_logged_once_the_source_is_released() -> None:
+    """The route logs that the source failed to open for the player, after releasing it."""
+    session = _session()
+    ctrl, provider, player, _store = _controller(session)
+    player.display_name = "Kitchen"
+    steps: list[str] = []
+    failure = OSError("daemon gone")
+    provider.get_stream_details = AsyncMock(side_effect=failure)
+    provider.on_source_unselected = AsyncMock(side_effect=lambda *_args: steps.append("release"))
+    ctrl.logger.error.side_effect = lambda *_args: steps.append("error")
+
+    with pytest.raises(web.HTTPNotFound, match="Failed to open AudioSource"):
+        await ctrl.serve_audio_source_stream(_request(session_id=session.playback_session_id))
+
+    ctrl.logger.error.assert_called_once_with(
+        "Failed to open AudioSource %s for %s: %s", session.source_id, "Kitchen", failure
+    )
+    assert steps == ["release", "error"]
+    ctrl.mass.players.deselect_source.assert_awaited_once_with(
+        OWNER_ID,
+        provider_instance_id=session.provider_instance_id,
+        source_id=session.source_id,
+        playback_session_id=session.playback_session_id,
+    )
+
+
+async def test_an_unexpected_error_of_the_plugin_at_select_is_a_404_logged_once() -> None:
+    """A plugin that fails at select with an error that is no refusal gets a 404, not a 500."""
+    session = _session()
+    ctrl, provider, player, _store = _controller(session)
+    player.display_name = "Kitchen"
+    failure = ValueError("plugin broke")
+    provider.on_source_selected = AsyncMock(side_effect=failure)
+
+    with pytest.raises(web.HTTPNotFound, match="Failed to open AudioSource"):
+        await ctrl.serve_audio_source_stream(_request(session_id=session.playback_session_id))
+
+    ctrl.logger.error.assert_called_once_with(
+        "Failed to open AudioSource %s for %s: %s", session.source_id, "Kitchen", failure
+    )
+    provider.on_source_unselected.assert_awaited_once()
+    ctrl.mass.players.deselect_source.assert_awaited_once_with(
+        OWNER_ID,
+        provider_instance_id=session.provider_instance_id,
+        source_id=session.source_id,
+        playback_session_id=session.playback_session_id,
+    )
+
+
 async def test_a_session_already_superseded_is_not_released() -> None:
     """A newer session on the player is not this request's to take away."""
     session = _session()
@@ -794,6 +843,24 @@ async def test_live_hls_setup_turns_a_reselected_session_away_without_an_error()
     )
     provider.on_source_unselected.assert_awaited_once()
     ctrl.mass.players.deselect_source.assert_not_awaited()
+
+
+async def test_a_live_hls_refusal_is_logged_for_the_fetching_protocol() -> None:
+    """A refusal of a live HLS stream names the protocol that fetched it; the plugin got the owner."""
+    session = _session()
+    ctrl, provider, _player, _store = _controller(session)
+    refusal = RuntimeError("switching disabled")
+    provider.on_source_selected = AsyncMock(side_effect=refusal)
+    request = _request(session_id=session.playback_session_id)
+    request.match_info["hls_part"] = "index.m3u8"
+
+    with pytest.raises(web.HTTPNotFound, match="switching disabled"):
+        await ctrl.serve_audio_source_stream(request)
+
+    ctrl.logger.info.assert_called_once_with(
+        "AudioSource %s aborted stream for player %s: %s", session.source_id, CONSUMER_ID, refusal
+    )
+    _assert_selected_and_released_per_request(provider, session, OWNER_ID, 1)
 
 
 async def test_direct_pcm_setup_stops_when_the_session_is_reselected() -> None:
