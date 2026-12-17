@@ -1620,13 +1620,20 @@ class LocalFileSystemProvider(MusicProvider):
         # a CUE sheet names its own tracks
         if self.media_content_type != "music" or parse_cue_track_id(prov_track_id) is not None:
             return
+        try:
+            tags = await self._parse_tags(await self.resolve(prov_track_id))
+        except OSError, MusicAssistantError:
+            # a file that is gone or unreadable has nothing to name
+            return
         library_track = await self.mass.music.tracks.get_library_item_by_prov_id(
             prov_track_id, self.instance_id
         )
         unnamed = library_track is not None and [
             artist.name for artist in library_track.artists
         ] == [UNKNOWN_ARTIST]
-        await self._identifications.store(prov_track_id, identification, read_again=unnamed)
+        await self._identifications.store(
+            prov_track_id, identification, tags.duration or 0, read_again=unnamed
+        )
 
     async def _enumerate_files_for_sync(
         self,
@@ -3724,7 +3731,11 @@ class LocalFileSystemProvider(MusicProvider):
         if (
             self.media_content_type != "music"
             or (tagged.title and tagged.artists and tags.musicbrainz_recordingid)
-            or not (identification := await self._identifications.get(file_item.relative_path))
+            or not (
+                identification := await self._identifications.get(
+                    file_item.relative_path, tags.duration or 0
+                )
+            )
         ):
             return None
         if (

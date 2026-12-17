@@ -205,3 +205,6 @@ its track gets the identified title and artists; the files to read are stored, s
 after a restart, and each is read once for it. Any other identified file takes its identification
 the next time it is read for another reason. The identification of a removed file is dropped, and
 all of them are when the source is removed. CUE sheet tracks are named by their sheet and keep none.
+
+An identification is kept with the length of its file. Tags can change without the audio changing,
+but audio of another length at the same path is another file, so its identification is dropped.

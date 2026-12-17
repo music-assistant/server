@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
+from mashumaro import DataClassDictMixin
 from mashumaro.exceptions import InvalidFieldValue, MissingField
 
 from music_assistant.models.audio_analysis import TrackIdentification
@@ -18,6 +20,8 @@ if TYPE_CHECKING:
 IDENTIFICATIONS_CACHE_EXPIRATION: Final[int] = 86400 * 365 * 10
 # the cache key of the files the next sync reads again to take their identification
 FILES_TO_NAME_KEY: Final[str] = "files"
+# the same audio gives the same length on every read, also after its tags were written
+IDENTIFIED_FILE_LENGTH_TOLERANCE: Final[float] = 1.0
 
 
 class TrackIdentifications:
@@ -37,18 +41,21 @@ class TrackIdentifications:
         self._provider = provider
         self._files_to_name_lock = asyncio.Lock()
 
-    async def store(self, path: str, identification: TrackIdentification, read_again: bool) -> None:
+    async def store(
+        self, path: str, identification: TrackIdentification, duration: float, read_again: bool
+    ) -> None:
         """
         Store the identification of a file.
 
         :param path: The relative path of the file.
         :param identification: The recording the file was identified as.
+        :param duration: The length of the file in seconds.
         :param read_again: Whether the next sync reads the file again.
         """
         provider = self._provider
         await provider.cache.set(
             path,
-            identification.to_dict(),
+            _IdentifiedFile(identification, duration).to_dict(),
             expiration=IDENTIFICATIONS_CACHE_EXPIRATION,
             provider=provider.instance_id,
             category=CACHE_CATEGORY_TRACK_IDENTIFICATIONS,
@@ -61,11 +68,14 @@ class TrackIdentifications:
             if path not in files:
                 await self._store_files_to_name(files | {path})
 
-    async def get(self, path: str) -> TrackIdentification | None:
+    async def get(self, path: str, duration: float) -> TrackIdentification | None:
         """
-        Return the identification of a file, None when there is none or it is unreadable.
+        Return the identification of a file, None when there is none for the file as it is now.
+
+        The identification of another file that was at this path is dropped.
 
         :param path: The relative path of the file.
+        :param duration: The length of the file in seconds.
         """
         provider = self._provider
         stored = await provider.cache.get(
@@ -77,9 +87,14 @@ class TrackIdentifications:
         if not isinstance(stored, dict):
             return None
         try:
-            return TrackIdentification.from_dict(stored)
+            identified = _IdentifiedFile.from_dict(stored)
         except MissingField, InvalidFieldValue, TypeError, ValueError:
             return None
+        # audio of another length is another file that took this path
+        if abs(identified.duration - duration) > IDENTIFIED_FILE_LENGTH_TOLERANCE:
+            await self.forget(path)
+            return None
+        return identified.identification
 
     async def files_to_read_again(self) -> frozenset[str]:
         """Return the files the next sync reads again to take their identification."""
@@ -146,3 +161,11 @@ class TrackIdentifications:
             category=CACHE_CATEGORY_FILES_TO_NAME,
             persistent=True,
         )
+
+
+@dataclass(frozen=True)
+class _IdentifiedFile(DataClassDictMixin):
+    """The identification of a file, with the length of the audio it was made for."""
+
+    identification: TrackIdentification
+    duration: float

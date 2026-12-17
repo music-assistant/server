@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from music_assistant_models.enums import ExternalID
@@ -12,6 +13,7 @@ from music_assistant.providers.filesystem_local.cue import make_cue_track_id
 from music_assistant.providers.filesystem_local.identifications import TrackIdentifications
 from tests.providers.filesystem_local.test_album_artist_from_tracks import (
     INSTANCE_ID,
+    PARSE_TAGS_TARGET,
     Library,
     _load_provider,
     _sync,
@@ -23,6 +25,7 @@ if TYPE_CHECKING:
     from music_assistant_models.media_items import Track
 
     from music_assistant.mass import MusicAssistant
+    from music_assistant.providers.filesystem_local import LocalFileSystemProvider
 
 RECORDING_MBID = "11111111-1111-1111-1111-111111111111"
 ARTIST_MBID = "22222222-2222-2222-2222-222222222222"
@@ -33,6 +36,8 @@ IDENTIFICATION = TrackIdentification(
     acoustid="acoustid-1",
     isrcs=("GBUM71029604",),
 )
+# the length the dummy audio files have
+FILE_LENGTH = 180.0
 
 
 @pytest.fixture(name="library")
@@ -57,6 +62,18 @@ async def _track(mass: MusicAssistant, path: str) -> Track:
     return track
 
 
+async def _identify(provider: LocalFileSystemProvider, library: Library, path: str) -> None:
+    """
+    Tell the source that a file was identified, as an audio analysis provider does.
+
+    :param provider: The source of the file.
+    :param library: The folder of the source.
+    :param path: The path of the file in the folder of the source.
+    """
+    with patch(PARSE_TAGS_TARGET, new=AsyncMock(side_effect=library.parse)):
+        await provider.on_track_identified(path, IDENTIFICATION)
+
+
 async def test_a_file_without_tags_takes_its_identification_in_the_next_sync(
     mass: MusicAssistant, library: Library
 ) -> None:
@@ -68,7 +85,7 @@ async def test_a_file_without_tags_takes_its_identification_in_the_next_sync(
     track = await _track(mass, "Downloads/track_0042.mp3")
     assert (track.name, [artist.name for artist in track.artists]) == ("track 0042", ["[unknown]"])
 
-    await provider.on_track_identified("Downloads/track_0042.mp3", IDENTIFICATION)
+    await _identify(provider, library, "Downloads/track_0042.mp3")
 
     # only the identified file is read again, once
     assert await _sync(provider, library) == ["track_0042.mp3"]
@@ -89,7 +106,7 @@ async def test_a_file_with_an_artist_keeps_the_identification_for_its_next_read(
     provider = await _load_provider(mass, library)
     await _sync(provider, library)
 
-    await provider.on_track_identified("Queen/Bohemian Rhapsody (Live).mp3", IDENTIFICATION)
+    await _identify(provider, library, "Queen/Bohemian Rhapsody (Live).mp3")
 
     assert await _sync(provider, library) == []
     library.change("Queen/Bohemian Rhapsody (Live).mp3", title="", artist="Queen")
@@ -112,7 +129,7 @@ async def test_the_tags_win_over_the_identification(mass: MusicAssistant, librar
     provider = await _load_provider(mass, library)
     await _sync(provider, library)
 
-    await provider.on_track_identified("Queen/Bohemian Rhapsody.mp3", IDENTIFICATION)
+    await _identify(provider, library, "Queen/Bohemian Rhapsody.mp3")
 
     assert await _sync(provider, library) == ["Bohemian Rhapsody.mp3"]
     track = await _track(mass, "Queen/Bohemian Rhapsody.mp3")
@@ -132,7 +149,7 @@ async def test_a_title_tag_that_names_another_song_ignores_the_identification(
     provider = await _load_provider(mass, library)
     await _sync(provider, library)
 
-    await provider.on_track_identified("Unsorted/intro.mp3", IDENTIFICATION)
+    await _identify(provider, library, "Unsorted/intro.mp3")
 
     assert await _sync(provider, library) == ["intro.mp3"]
     track = await _track(mass, "Unsorted/intro.mp3")
@@ -151,11 +168,11 @@ async def test_the_files_to_read_again_survive_a_restart(
     provider = await _load_provider(mass, library)
     await _sync(provider, library)
 
-    await provider.on_track_identified("Downloads/track_0042.mp3", IDENTIFICATION)
+    await _identify(provider, library, "Downloads/track_0042.mp3")
 
     restarted = TrackIdentifications(provider)
     assert await restarted.files_to_read_again() == {"Downloads/track_0042.mp3"}
-    assert await restarted.get("Downloads/track_0042.mp3") == IDENTIFICATION
+    assert await restarted.get("Downloads/track_0042.mp3", FILE_LENGTH) == IDENTIFICATION
 
 
 async def test_the_identification_of_a_removed_file_is_dropped(
@@ -166,13 +183,70 @@ async def test_the_identification_of_a_removed_file_is_dropped(
     library.add("Downloads/Waterloo.mp3", artist="ABBA")
     provider = await _load_provider(mass, library)
     await _sync(provider, library)
-    await provider.on_track_identified("Downloads/track_0042.mp3", IDENTIFICATION)
+    await _identify(provider, library, "Downloads/track_0042.mp3")
     await _sync(provider, library)
 
     library.remove("Downloads/track_0042.mp3")
     await _sync(provider, library)
 
-    assert await TrackIdentifications(provider).get("Downloads/track_0042.mp3") is None
+    assert await TrackIdentifications(provider).get("Downloads/track_0042.mp3", FILE_LENGTH) is None
+
+
+async def test_another_file_under_the_same_name_does_not_take_the_identification(
+    mass: MusicAssistant, library: Library
+) -> None:
+    """A file that replaces an identified one is not named after it, and the name is dropped."""
+    library.add("Downloads/track_0042.mp3", title="")
+    provider = await _load_provider(mass, library)
+    await _sync(provider, library)
+    await _identify(provider, library, "Downloads/track_0042.mp3")
+    await _sync(provider, library)
+    assert (await _track(mass, "Downloads/track_0042.mp3")).name == "Bohemian Rhapsody"
+
+    library.replace("Downloads/track_0042.mp3", duration=FILE_LENGTH + 65, title="")
+    assert await _sync(provider, library) == ["track_0042.mp3"]
+
+    track = await _track(mass, "Downloads/track_0042.mp3")
+    assert (track.name, [artist.name for artist in track.artists]) == ("track 0042", ["[unknown]"])
+    identifications = TrackIdentifications(provider)
+    assert await identifications.get("Downloads/track_0042.mp3", FILE_LENGTH) is None
+
+
+async def test_a_file_whose_tags_changed_keeps_its_name(
+    mass: MusicAssistant, library: Library
+) -> None:
+    """A change of the tags of an identified file leaves its identification in place."""
+    library.add("Downloads/track_0042.mp3", title="")
+    provider = await _load_provider(mass, library)
+    await _sync(provider, library)
+    await _identify(provider, library, "Downloads/track_0042.mp3")
+    await _sync(provider, library)
+
+    library.change("Downloads/track_0042.mp3", title="", genre="Rock")
+    assert await _sync(provider, library) == ["track_0042.mp3"]
+
+    track = await _track(mass, "Downloads/track_0042.mp3")
+    assert (track.name, [artist.name for artist in track.artists]) == (
+        "Bohemian Rhapsody",
+        ["Queen"],
+    )
+    assert track.mbid == RECORDING_MBID
+
+
+async def test_a_file_that_is_gone_keeps_no_identification(
+    mass: MusicAssistant, library: Library
+) -> None:
+    """An identification that arrives for a file that was removed meanwhile is not kept."""
+    library.add("Downloads/track_0042.mp3", title="")
+    provider = await _load_provider(mass, library)
+    await _sync(provider, library)
+    (library.root / "Downloads/track_0042.mp3").unlink()
+
+    await _identify(provider, library, "Downloads/track_0042.mp3")
+
+    identifications = TrackIdentifications(provider)
+    assert await identifications.get("Downloads/track_0042.mp3", FILE_LENGTH) is None
+    assert await identifications.files_to_read_again() == frozenset()
 
 
 async def test_cue_tracks_and_other_content_are_not_kept(
@@ -184,12 +258,12 @@ async def test_cue_tracks_and_other_content_are_not_kept(
     identifications = TrackIdentifications(provider)
     cue_track_id = make_cue_track_id("Live/concert.cue", 3)
 
-    await provider.on_track_identified(cue_track_id, IDENTIFICATION)
+    await _identify(provider, library, cue_track_id)
     provider.media_content_type = "audiobooks"
-    await provider.on_track_identified("Downloads/track_0042.mp3", IDENTIFICATION)
+    await _identify(provider, library, "Downloads/track_0042.mp3")
 
-    assert await identifications.get(cue_track_id) is None
-    assert await identifications.get("Downloads/track_0042.mp3") is None
+    assert await identifications.get(cue_track_id, FILE_LENGTH) is None
+    assert await identifications.get("Downloads/track_0042.mp3", FILE_LENGTH) is None
 
 
 async def test_removing_the_source_forgets_its_identifications(
@@ -199,12 +273,12 @@ async def test_removing_the_source_forgets_its_identifications(
     library.add("Downloads/track_0042.mp3", title="")
     provider = await _load_provider(mass, library)
     await _sync(provider, library)
-    await provider.on_track_identified("Downloads/track_0042.mp3", IDENTIFICATION)
+    await _identify(provider, library, "Downloads/track_0042.mp3")
     identifications = TrackIdentifications(provider)
 
     await mass.cache.clear()
-    assert await identifications.get("Downloads/track_0042.mp3") == IDENTIFICATION
+    assert await identifications.get("Downloads/track_0042.mp3", FILE_LENGTH) == IDENTIFICATION
 
     await provider.unload(is_removed=True)
-    assert await identifications.get("Downloads/track_0042.mp3") is None
+    assert await identifications.get("Downloads/track_0042.mp3", FILE_LENGTH) is None
     assert await identifications.files_to_read_again() == frozenset()
