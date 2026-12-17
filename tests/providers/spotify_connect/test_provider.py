@@ -440,6 +440,16 @@ async def test_sync_player_volume_restores_cache_on_failure() -> None:
     assert daemon.last_volume_sent is None
 
 
+async def test_volume_change_after_the_session_ended_is_not_synced() -> None:
+    """A player volume change without a Spotify session neither syncs nor fails."""
+    provider, _, set_volume = _volume_sync_provider(25)
+
+    # raising here would abort the player's own volume set (music-assistant/support#7490)
+    await provider.on_volume_change(_PLAYER_ID, 18)
+
+    set_volume.assert_not_awaited()
+
+
 def _tethered_provider() -> tuple[SpotifyConnectProvider, _PlayerDaemon, AsyncMock]:
     """Build a provider tethered to queue 'player1' with an active (paused) Spotify session."""
     provider = object.__new__(SpotifyConnectProvider)

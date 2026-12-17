@@ -678,7 +678,8 @@ class SpotifyConnectProvider(PluginProvider):
         if daemon is None:
             return
         if not daemon.playing and not daemon.spotify_session_active:
-            raise self._not_active_error(daemon)
+            # no Spotify slider to sync; a new session starts from the player's volume
+            return
         # Prevent ping-pong: only push if the value actually changed from what we
         # last sent to / received from the backend.
         if daemon.last_volume_sent == volume:
