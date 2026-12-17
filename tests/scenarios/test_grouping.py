@@ -257,7 +257,9 @@ async def test_a_leader_that_leaves_its_playing_group_hands_it_to_a_member(
     assert office_queue is not None
     assert office_queue.current_item is not None
     assert office_queue.current_item.uri == TEST_TRACK_URI
-    assert _state(scenario, office_id).active_source == office_id
+    assert _state(scenario, office_id).active_source == scenario.mass.player_queues.queue_id_for(
+        office_id
+    )
     assert kitchen_queue is not None
     assert kitchen_queue.items == 0
 
