@@ -811,3 +811,24 @@ async def test_turning_on_album_track_import_links_the_tracks_of_an_identified_a
         {"spotify", "tidal"},
         {"spotify", "tidal"},
     ]
+
+
+async def test_set_identifiers_keeps_a_live_version_apart(mass: MusicAssistant) -> None:
+    """A live take given the studio track's recording id stays a track of its own."""
+    album = await _add_spotify_album(mass)
+    spotify_track = (await mass.music.albums.get_library_album_tracks(int(album.item_id)))[0]
+    await _set_recording_id(mass, spotify_track, RECORDING_IDS[0])
+    await mass.music.tracks.add_item_to_library(
+        Track(
+            item_id="0",
+            provider="library",
+            name="Track 1 (Live)",
+            duration=203,
+            artists=UniqueList(album.artists),
+            provider_mappings={_tidal("td-live")},
+        )
+    )
+
+    await mass.music.tracks.set_identifiers("td-live", TIDAL_INSTANCE, mbid=RECORDING_IDS[0])
+
+    assert sorted(map(sorted, await _track_domains(mass))) == [["spotify"], ["spotify"], ["tidal"]]
