@@ -65,7 +65,11 @@ from music_assistant.providers.spotify_connect.soloist import (
     write_audio_prefs,
 )
 from music_assistant.providers.spotify_connect.soloist.runtime import (
+    DATA_DIR_BUSY_MARKER,
     EXIT_CODE_BUILD_EXPIRED,
+    KNOWN_ENGINE_MESSAGES,
+    LOGIN_FAILED_MARKER,
+    UNPAIRED_MARKER,
     WS_ADDR_FILE,
     WS_PORT_FILE,
     SoloistAuthState,
@@ -171,22 +175,8 @@ _BYTES_PER_MS: Final[float] = _BYTES_PER_SECOND / 1000
 # Between two items of a queue no run is up for about a second. For this long
 # after a run that played, the account still counts as Music Assistant's.
 _ACCOUNT_HELD_GRACE_S: Final[float] = 10.0
-# The engine allows one daemon per data directory and refuses to start otherwise,
-# exiting with a plain code 1 - its message is the only way to tell that case
-# apart from any other startup failure.
-_DATA_DIR_BUSY_MARKER: Final[str] = "another session is running"
-# A daemon that cannot log in advertises itself for pairing instead of failing,
-# and then sits there until the startup budget runs out. The engine reports no
-# other way that a stored session is gone.
-_UNPAIRED_MARKER: Final[str] = "waiting for login"
-# A sign-in Spotify turns down leaves the daemon running and silent, with no
-# event and no exit: the line is its only report. Seen as a one-off that the
-# very next daemon did not repeat, so it fails the item, not the pairing.
-_LOGIN_FAILED_MARKER: Final[str] = "login failed"
 # how long the log reader is given to catch up on a daemon's parting words
 _LOG_DRAIN_TIMEOUT_S: Final[float] = 2.0
-# the engine lines a run records when they appear, to tell why a start failed
-_KNOWN_ENGINE_MESSAGES: Final = (_LOGIN_FAILED_MARKER, _UNPAIRED_MARKER, _DATA_DIR_BUSY_MARKER)
 # A run that ends without audio this long after its spawn was not just stopped early:
 # the engine normally sounds within a second, and the queue waits at least 15 s for it.
 _SLOW_START_S: Final[float] = 10.0
@@ -1238,7 +1228,7 @@ class _SingleTrackRun:
             if provider.available:
                 provider.unload_with_error(error)
             raise error
-        if _DATA_DIR_BUSY_MARKER in self._engine_messages:
+        if DATA_DIR_BUSY_MARKER in self._engine_messages:
             # a daemon from an earlier Music Assistant process is still holding
             # this provider's data directory; nothing here can reach it
             raise AudioError(
@@ -1326,12 +1316,12 @@ class _SingleTrackRun:
             text = line.replace(api_key, "<redacted>") if api_key else line
             self._engine_messages.extend(
                 message
-                for message in _KNOWN_ENGINE_MESSAGES
+                for message in KNOWN_ENGINE_MESSAGES
                 if message in text and message not in self._engine_messages
             )
-            if _UNPAIRED_MARKER in text and not self._unpaired:
+            if UNPAIRED_MARKER in text and not self._unpaired:
                 await self._check_pairing_lost()
-            if _LOGIN_FAILED_MARKER in text and not self._started.is_set():
+            if LOGIN_FAILED_MARKER in text and not self._started.is_set():
                 # only a sign-in refused before the item started is this run's
                 # failure; once it plays, the engine's own recovery (or the
                 # stall timeout) decides

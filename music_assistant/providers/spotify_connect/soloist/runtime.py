@@ -58,6 +58,21 @@ WS_PORT_FILE: Final[str] = "ws.port"
 # soloist exits with this code once its build passed the 90-day expiry.
 EXIT_CODE_BUILD_EXPIRED: Final[int] = 10
 
+# The engine allows one daemon per data directory and refuses to start otherwise,
+# exiting with a plain code 1 - its message is the only way to tell that case
+# apart from any other startup failure.
+DATA_DIR_BUSY_MARKER: Final[str] = "another session is running"
+# A daemon that cannot log in advertises itself for pairing instead of failing,
+# and then sits there until the startup budget runs out. The engine reports no
+# other way that a stored session is gone.
+UNPAIRED_MARKER: Final[str] = "waiting for login"
+# A sign-in Spotify turns down leaves the daemon running and silent, with no
+# event and no exit: the line is its only report. Seen as a one-off that the
+# very next daemon did not repeat, so it fails the item, not the pairing.
+LOGIN_FAILED_MARKER: Final[str] = "login failed"
+# the known engine lines, recorded when they appear to tell what went wrong
+KNOWN_ENGINE_MESSAGES: Final = (LOGIN_FAILED_MARKER, UNPAIRED_MARKER, DATA_DIR_BUSY_MARKER)
+
 # platform.machine() values mapped to the CDN artifact architecture;
 # anything else has no official build and is rejected.
 _MACHINE_TO_ARCH: Final[dict[str, str]] = {
