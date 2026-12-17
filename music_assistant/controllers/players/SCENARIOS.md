@@ -867,7 +867,9 @@ the AirPlay one. The kept player carries both receivers, also after a restart. W
 players have a name or a setting, the kept player's stays; a name, a setting, DSP and queue
 settings only the other one had are carried over, and nothing of it is stored under its own id
 any more. A group that listed it, and a user limited to it, name the kept player from then on.
-When it played, its device is stopped and its saved queue goes.
+The kept player keeps its own queue, and the saved queue of the other one goes. When that one
+played its own queue, its device is stopped; a group it played in keeps playing, with the kept
+player as its member.
 
 - End-to-end: **possible with** two players that may be one, such as an AirPlay and a DLNA
   receiver.
@@ -877,6 +879,8 @@ When it played, its device is stopped and its saved queue goes.
   - `tests/controllers/players/test_merge.py::test_merge_carries_over_what_only_the_absorbed_player_has`
   - `tests/controllers/players/test_merge.py::test_merge_moves_group_memberships_and_user_filters`
   - `tests/controllers/players/test_merge.py::test_merge_of_a_player_that_plays_stops_its_queue`
+  - `tests/controllers/players/test_merge.py::test_merge_of_a_group_member_keeps_it_in_its_group`
+  - `tests/controllers/player_queues/test_queue_ids.py::test_a_merge_deletes_the_queue_of_the_absorbed_player_and_keeps_the_other`
 
 ### MERGE-9 · A merged player's old id keeps working for clients
 
@@ -1049,14 +1053,15 @@ its queue and its settings go, and clients are told it is removed.
 
 ### REMOVE-3 · A removed player whose device is still there comes back with its defaults
 
-The user named the Living player Kitchen, then removes it. Clients are told it is removed. Its
-provider finds the device again, and clients are told about a player added under a new
-id, available, with the default name Living.
+The user named the Living player Kitchen, then removes it. Clients are told it is removed, and
+its saved queue and its queue settings are gone. Its provider finds the device again, and clients
+are told about a player added under a new id, available, with the default name Living.
 
 - End-to-end: **yes**. Remove a virtual player whose container keeps running.
 - Proven by:
   - `test_lifecycle.py::test_removed_player_of_a_present_device_comes_back_as_new`
   - `test_lifecycle.py::test_a_player_the_user_removes_is_announced_as_removed`
+  - `tests/controllers/player_queues/test_queue_ids.py::test_removing_a_player_deletes_its_saved_queue_settings_and_link`
 
 ### REMOVE-4 · A disabled player leaves the players and comes back with its id when enabled
 
@@ -1176,10 +1181,11 @@ attaches, and the player of Patio is removed.
 ## Browser and app players
 
 A browser or app player has the id of its client and is the same player in every session. Until
-it is used, nothing of it is stored and it exists only while it is connected. Once it is used (the
-user customised it, it played, or a plugin keeps it for something the user set up), it is stored
-and stays like the player of a device: unavailable while its client is away. The examples use a
-browser connected through Sendspin.
+it is used, nothing of it but the settings of its queue is stored and it exists only while it is
+connected. Once it is used (the user customised it, its queue still has items when its browser
+disconnects, or a plugin keeps it for something the user set up), it is stored and stays like the
+player of a device: unavailable while its client is away. The examples use a browser connected
+through Sendspin.
 
 ### WEB-1 · A browser player exists while it is connected and leaves nothing stored
 
@@ -1299,6 +1305,17 @@ stays saved.
 
 - End-to-end: **possible with** a Sendspin client that connects as a browser player.
 - Proven by: `test_lifecycle.py::test_a_browser_player_whose_queue_was_cleared_is_removed_when_its_client_disconnects`
+
+### WEB-17 · A browser player that goes when its browser disconnects finds its queue settings again
+
+The user sets the queue of a browser player that has not played to repeat, and turns Smart
+Shuffle on for it. When the server restarts while the browser is connected, the browser finds its
+queue as it was. That does not keep the player: when the browser disconnects, its saved queue goes
+and nothing of the player stays stored (WEB-4). The settings of its queue stay: when the browser
+connects again, its queue has Smart Shuffle on.
+
+- End-to-end: **possible with** a Sendspin client that connects as a browser player.
+- Proven by: `tests/controllers/player_queues/test_queue_ids.py::test_a_browser_finds_its_queue_by_its_player_id_with_nothing_stored_for_it`
 
 ### WEB-14 · A browser player an older version stored without changes keeps its saved queue
 
