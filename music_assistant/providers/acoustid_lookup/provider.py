@@ -13,6 +13,7 @@ import numpy as np
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import ConfigEntryType, ExternalID, MediaType, StreamType
 from music_assistant_models.errors import (
+    InvalidDataError,
     LoginFailed,
     MusicAssistantError,
     RateLimited,
@@ -27,7 +28,7 @@ from music_assistant.constants import UNKNOWN_ARTIST
 from music_assistant.controllers.cache import use_cache
 from music_assistant.helpers.app_vars import app_var
 from music_assistant.helpers.datetime import utc_timestamp
-from music_assistant.helpers.tags import write_identifier_tags
+from music_assistant.helpers.tags import async_parse_tags, write_identifier_tags
 from music_assistant.helpers.throttle_retry import throttle_with_retries
 from music_assistant.helpers.util import import_module_in_thread, parse_title_and_version
 from music_assistant.models.audio_analysis import (
@@ -95,7 +96,7 @@ class _AcoustidSessionData:
     track_duration: int
     expected_track_title: str | None = None
     expected_album_title: str | None = None
-    # the library track has no artist, and its title is most likely its file name
+    # the track has no artist and its file no title tag, so its title is its file name
     unnamed: bool = False
     pcm_seconds_fed: float = 0.0
     error: str | None = None
@@ -387,8 +388,16 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
             )
             return False
 
-        unnamed = _is_unnamed(track)
-        if await self._within_no_match_cooldown(streamdetails, unnamed):
+        no_match = await self._no_match_in_cooldown(streamdetails)
+        # the tags are only read when they decide: a track with an artist is never unnamed,
+        # and a no-match of a track that was tried by its sound holds either way
+        unnamed = (
+            not (no_match and no_match.get(NO_MATCH_TRIED_BY_SOUND_KEY))
+            and _has_no_artist(track)
+            and not await self._has_title_tag(streamdetails)
+        )
+        # an unnamed track is tried again: its no-match is from before it was tried by sound
+        if no_match and not unnamed:
             self.logger.debug(
                 "Skipping %s — earlier AcoustID lookup found no match; still within retry cooldown",
                 session_id,
@@ -561,12 +570,11 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
             }
         )
 
-    async def _within_no_match_cooldown(self, streamdetails: StreamDetails, unnamed: bool) -> bool:
+    async def _no_match_in_cooldown(self, streamdetails: StreamDetails) -> dict[str, Any] | None:
         """
-        Return whether a prior no-match result for this track is still within its retry cooldown.
+        Return the prior no-match result for this track while its retry cooldown runs, else None.
 
         :param streamdetails: Stream details for the track being analysed.
-        :param unnamed: Whether the track has no title and artist of its own.
         """
         stored = await self.mass.streams.audio_analysis.get_audio_analysis(
             streamdetails.item_id,
@@ -575,19 +583,35 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
             priority=(self.domain,),
         )
         if not stored or not stored.extra_data:
-            return False
-        if unnamed and not stored.extra_data.get(NO_MATCH_TRIED_BY_SOUND_KEY):
-            # that lookup could not name a track by its sound alone, this one can
-            return False
+            return None
         retry_after = stored.extra_data.get("retry_after")
-        return retry_after is not None and int(utc_timestamp()) < int(retry_after)
+        if retry_after is None or int(utc_timestamp()) >= int(retry_after):
+            return None
+        return stored.extra_data
+
+    async def _has_title_tag(self, streamdetails: StreamDetails) -> bool:
+        """
+        Return whether the file of a track holds a title tag, so its title is not its file name.
+
+        Anything but a local file that can be read counts as holding one.
+
+        :param streamdetails: Stream details for the track being analysed.
+        """
+        path = streamdetails.path
+        if streamdetails.stream_type != StreamType.LOCAL_FILE or not isinstance(path, str):
+            return True
+        try:
+            tags = await async_parse_tags(path)
+        except InvalidDataError, TimeoutError:
+            return True
+        return bool(tags.tags.get("title"))
 
     async def _persist_no_match(self, session_id: str, tried_by_sound: bool) -> None:
         """
         Record that a track fingerprinted but found no match, scheduling a later retry.
 
         :param session_id: Active analysis session ID.
-        :param tried_by_sound: Whether the track has no title and artist of its own, so the
+        :param tried_by_sound: Whether the track has no title tag and no artist, so the
             lookup tried to name it by its sound alone.
         """
         session = self._sessions.get(session_id)
@@ -1512,8 +1536,8 @@ def _extract_track_title(track: Any) -> str | None:
     return name if isinstance(name, str) and name else None
 
 
-def _is_unnamed(track: Track) -> bool:
-    """Return whether a library track has no artist, so its title is most likely its file name."""
+def _has_no_artist(track: Track) -> bool:
+    """Return whether a library track has no artist of its own, only the unknown one."""
     return [artist.name for artist in track.artists] == [UNKNOWN_ARTIST]
 
 

@@ -12,6 +12,7 @@ import aiohttp
 import pytest
 from music_assistant_models.enums import MediaType, StreamType
 from music_assistant_models.errors import (
+    InvalidDataError,
     LoginFailed,
     UnsupportedSystemError,
 )
@@ -1829,6 +1830,15 @@ def _install_unnamed_track(provider: AcoustidLookupProvider, title: str = "track
     )
 
 
+def _install_file_tags(monkeypatch: pytest.MonkeyPatch, **tags: str) -> AsyncMock:
+    """Make the tag reader return a file holding the given tags; return the reader."""
+    reader = AsyncMock(return_value=MagicMock(tags=tags))
+    monkeypatch.setattr(
+        "music_assistant.providers.acoustid_lookup.provider.async_parse_tags", reader
+    )
+    return reader
+
+
 @pytest.mark.parametrize(
     ("response", "expected_mbid"),
     [
@@ -1998,6 +2008,7 @@ async def test_finalize_names_an_unnamed_track_by_its_sound(
     """A track without title and artist is matched by its sound, with the recording's names."""
     provider = _make_provider()
     _install_unnamed_track(provider)
+    _install_file_tags(monkeypatch)
 
     result = await _finalize_with(monkeypatch, provider, UNNAMED_RESPONSE)
 
@@ -2033,12 +2044,29 @@ async def test_finalize_keeps_the_title_filter_for_a_named_track(
 
 
 @pytest.mark.asyncio
+async def test_finalize_keeps_the_title_filter_for_a_title_tag_without_artist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A track without artist whose file holds a title tag is not named by its sound."""
+    provider = _make_provider()
+    _install_unnamed_track(provider, title="Intro")
+    _install_file_tags(monkeypatch, title="Intro")
+
+    assert await _finalize_with(monkeypatch, provider, UNNAMED_RESPONSE) is None
+
+    set_aa = cast("AsyncMock", provider.mass.streams.audio_analysis.set_audio_analysis)
+    assert set_aa.await_args is not None
+    assert NO_MATCH_TRIED_BY_SOUND_KEY not in set_aa.await_args.kwargs["analysis"].extra_data
+
+
+@pytest.mark.asyncio
 async def test_finalize_marks_the_no_match_of_an_unnamed_track(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An unnamed track no recording can name is a no-match marked as tried by its sound."""
     provider = _make_provider()
     _install_unnamed_track(provider)
+    _install_file_tags(monkeypatch)
     response = _response((0.95, [_recording("rec-queen", sources=1)]))
 
     assert await _finalize_with(monkeypatch, provider, response) is None
@@ -2056,6 +2084,7 @@ async def test_finalize_keeps_the_title_match_of_an_unnamed_track(
     """An unnamed track whose title matches a recording takes that one, as any other track."""
     provider = _make_provider()
     _install_unnamed_track(provider, title="Bohemian Rhapsody")
+    _install_file_tags(monkeypatch)
     response = _response(
         (
             0.95,
@@ -2075,22 +2104,40 @@ async def test_finalize_keeps_the_title_match_of_an_unnamed_track(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("unnamed", "marked", "expected"),
+    ("artist", "title_tag", "marked", "expected", "tags_read"),
     [
-        pytest.param(True, False, True, id="unnamed_tried_again_after_an_earlier_no_match"),
-        pytest.param(True, True, False, id="unnamed_waits_after_its_marked_no_match"),
-        pytest.param(False, False, False, id="named_waits_after_an_earlier_no_match"),
+        pytest.param(
+            False, False, False, True, True, id="unnamed_tried_again_after_an_earlier_no_match"
+        ),
+        pytest.param(
+            False, False, True, False, False, id="unnamed_waits_after_its_marked_no_match"
+        ),
+        pytest.param(
+            False, True, False, False, True, id="title_tag_waits_after_an_earlier_no_match"
+        ),
+        pytest.param(True, False, False, False, False, id="named_waits_after_an_earlier_no_match"),
     ],
 )
 async def test_no_match_cooldown_of_an_unnamed_track(
-    monkeypatch: pytest.MonkeyPatch, *, unnamed: bool, marked: bool, expected: bool
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    artist: bool,
+    title_tag: bool,
+    marked: bool,
+    expected: bool,
+    tags_read: bool,
 ) -> None:
-    """An unnamed track with a no-match from before it could be named by sound is tried again."""
+    """
+    An unnamed track with a no-match from before it could be named by sound is tried again.
+
+    The tags of the file are only read when they decide.
+    """
     provider = _make_provider()
-    if unnamed:
-        _install_unnamed_track(provider)
-    else:
+    if artist:
         _install_unidentified_track(provider)
+    else:
+        _install_unnamed_track(provider)
+    reader = _install_file_tags(monkeypatch, **({"title": "Intro"} if title_tag else {}))
     extra_data: dict[str, Any] = {"retry_after": int(utc_timestamp()) + 3600}
     if marked:
         extra_data[NO_MATCH_TRIED_BY_SOUND_KEY] = True
@@ -2102,6 +2149,29 @@ async def test_no_match_cooldown_of_an_unnamed_track(
     accepted = await provider.start_analysis("session", _make_streamdetails(), _make_audio_format())
 
     assert accepted is expected
+    assert reader.await_count == int(tags_read)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stream_type", "path", "readable"),
+    [
+        pytest.param(StreamType.HTTP, "https://example.com/track.flac", True, id="not_a_file"),
+        pytest.param(StreamType.LOCAL_FILE, None, True, id="no_path"),
+        pytest.param(StreamType.LOCAL_FILE, "/music/track.flac", False, id="unreadable"),
+    ],
+)
+async def test_a_track_that_cannot_be_read_counts_as_holding_a_title_tag(
+    monkeypatch: pytest.MonkeyPatch, *, stream_type: StreamType, path: str | None, readable: bool
+) -> None:
+    """Only a local file that can be read is known to have no title tag."""
+    provider = _make_provider()
+    reader = _install_file_tags(monkeypatch)
+    if not readable:
+        reader.side_effect = InvalidDataError("unreadable")
+
+    assert await provider._has_title_tag(_make_streamdetails(stream_type=stream_type, path=path))
+    assert reader.await_count == int(not readable)
 
 
 @pytest.mark.asyncio

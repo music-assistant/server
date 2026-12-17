@@ -24,9 +24,9 @@ read in this order of trust:
 2. Among matching recordings: the one on a release named like the library album, then the one most
    submissions link to the fingerprint, then the one on the most releases.
 
-A track named by its file only (its only artist is `[unknown]`, so its title is most likely the file
-name) cannot pass the title check. For such a track, when no recording matches its title, the
-answer still names it when all of these hold:
+A track named by its file only (its only artist is `[unknown]` and its file holds no title tag, so
+its title is the file name) cannot pass the title check. For such a track, when no recording
+matches its title, the answer still names it when all of these hold:
 
 - only results scoring at least the configured minimum score count, and of their recordings only
   those with a title, artists, a MusicBrainz length within 8 seconds of the track (the tolerance
