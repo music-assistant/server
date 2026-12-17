@@ -15,12 +15,12 @@ A profile holds:
 | `variant` | The version of the correction: `parametric`, `detailed`, `bass_timing` or `full_timing`. |
 | `level_match_db` | The gain the profile plays with. |
 | `peq` | For a parametric profile, its `bands` (channel, type, frequency, q, gain), `preamp_db` and `channel_gain_db` per speaker, null for other versions. |
-| `correction` | The sample rate, channel count and delay in samples of the taps in `correction.wav`. |
+| `correction` | The sample rate, channel count and delay in samples of the profile's taps, in `correction.wav` or, after a change, `correction_<N>.wav` (see [Changing a profile](#changing-a-profile)). |
 | `format_version` | The profile file format. |
 
 The taps hold the whole correction, also that of the bands in `peq`. They have 1 channel for one speaker, 2 channels (one per speaker) for a stereo pair, or 4 channels for true stereo (L, R, R, L).
 
-**Downloading a profile.** `GET /room_correction/profiles/<profile id>/correction.wav` returns a profile's taps, `GET /room_correction/profiles/<profile id>/equalizer_apo.txt` the bands of a parametric profile without true stereo taps as an Equalizer APO configuration (its preamp without `level_match_db`, then the bands of every speaker, then a `Channel: L` and `Channel: R` block with that speaker's cut and bands). Both need a bearer token or a Home Assistant Ingress login (401 without) of a user with the `config.players.read` scope (403 without), and answer 404 for an unknown profile or a file it does not have.
+**Downloading a profile.** `GET /room_correction/profiles/<profile id>/correction.wav` returns a profile's taps, the current ones also after a change, `GET /room_correction/profiles/<profile id>/equalizer_apo.txt` the bands of a parametric profile without true stereo taps as an Equalizer APO configuration (its preamp without `level_match_db`, then the bands of every speaker, then a `Channel: L` and `Channel: R` block with that speaker's cut and bands). Both need a bearer token or a Home Assistant Ingress login (401 without) of a user with the `config.players.read` scope (403 without), and answer 404 for an unknown profile or a file it does not have.
 
 The commands:
 
@@ -51,10 +51,10 @@ Everything lives under `room_correction/` in the Music Assistant storage folder.
 | Path | Content |
 |---|---|
 | `profiles/<profile id>/profile.json` | A profile, as listed above. |
-| `profiles/<profile id>/correction.wav` | The profile's taps at their own rate, as 32 bit float. |
+| `profiles/<profile id>/correction.wav` | The profile's taps at their own rate, as 32 bit float, until their first change (see [Changing a profile](#changing-a-profile)). |
 | `profiles/<profile id>/room.json` | What the profile can be designed again from. |
 
-The setting lives in the Music Assistant config under `room_correction/<player id>/setting`, removed with the player. The profiles are read once when the server starts. An entry is skipped with a warning that names the reason when its `profile.json` is unusable or of a newer `format_version`, or when its `correction.wav` is missing, unreadable, of another format than `profile.json` names, longer than 20 s, silent or holds values that are no numbers.
+The setting lives in the Music Assistant config under `room_correction/<player id>/setting`, removed with the player. The profiles are read once when the server starts. An entry is skipped with a warning that names the reason when its `profile.json` is unusable or of a newer `format_version`, or when its taps file (`correction.wav`, or `correction_<N>.wav` after a change) is missing, unreadable, of another format than `profile.json` names, longer than 20 s, silent or holds values that are no numbers.
 
 ## Measurement sessions
 
