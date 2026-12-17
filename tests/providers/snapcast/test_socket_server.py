@@ -6,10 +6,16 @@ from pathlib import Path
 from typing import cast
 from unittest.mock import MagicMock
 
+from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import ImageType
 from music_assistant_models.media_items import MediaItemImage
 from music_assistant_models.media_items.metadata import IMAGE_PROXY_ID_RESOLVER
 
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    set_current_user,
+    user_auth_context,
+)
 from music_assistant.helpers.api import APICommandHandler
 from music_assistant.providers.snapcast.socket_server import SnapcastSocketServer
 
@@ -69,9 +75,51 @@ async def test_command_reaches_a_queue_by_a_legacy_id_of_its_player(tmp_path: Pa
         "player_queues/play": APICommandHandler.parse("player_queues/play", play)
     }
     mass.players.resolve_player_id = lambda player_id: (
-        "queue-1" if player_id == "old-queue" else player_id
+        "player-1" if player_id == "old-player" else player_id
+    )
+    mass.player_queues.queue_id_for = lambda player_id: (
+        "queue-1" if player_id == "player-1" else player_id
     )
 
-    await server._execute_command("player_queues/play", {"queue_id": "old-queue"})
+    await server._execute_command("player_queues/play", {"queue_id": "old-player"})
 
     assert played == ["queue-1"]
+
+
+async def test_command_runs_as_the_server(tmp_path: Path) -> None:
+    """A command on a connection that carries the user who started the stream runs as the server."""
+    server = _make_server(tmp_path / "control.sock")
+    senders: list[User | None] = []
+
+    async def play() -> None:
+        senders.append(get_current_user())
+
+    mass = cast("MagicMock", server.mass)
+    mass.command_handlers = {
+        "player_queues/play": APICommandHandler.parse("player_queues/play", play)
+    }
+
+    with user_auth_context(User(user_id="user-a", username="a", role=UserRole.USER)):
+        await server._execute_command("player_queues/play", {})
+
+    assert senders == [None]
+
+
+async def test_user_set_by_a_command_does_not_reach_the_next_command(tmp_path: Path) -> None:
+    """A user a command sets while it runs is not the user of the next command on the connection."""
+    server = _make_server(tmp_path / "control.sock")
+    senders: list[User | None] = []
+
+    async def play() -> None:
+        senders.append(get_current_user())
+        set_current_user(User(user_id="user-b", username="b", role=UserRole.USER))
+
+    mass = cast("MagicMock", server.mass)
+    mass.command_handlers = {
+        "player_queues/play": APICommandHandler.parse("player_queues/play", play)
+    }
+
+    await server._execute_command("player_queues/play", {})
+    await server._execute_command("player_queues/play", {})
+
+    assert senders == [None, None]

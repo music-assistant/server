@@ -24,7 +24,7 @@ import contextlib
 import logging
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from music_assistant_models.enums import PlayerType, ProtocolRole
 
@@ -39,7 +39,6 @@ from music_assistant.constants import (
     CONF_PLAYERS,
     CONF_PROTOCOL_DEFAULTS,
     CONF_SESSION_ONLY,
-    PROTOCOL_PRIORITY,
 )
 from music_assistant.controllers.config.constants import (
     AUTOMATIC_VALUE_KEYS,
@@ -60,6 +59,15 @@ LEGACY_PROTOCOL_PARENT_ID = "protocol_parent_id"
 # devices without a native provider
 LEGACY_UNIVERSAL_PLAYER = "universal_player"
 
+# the protocol priorities (lower = more preferred) when the player split was written
+LEGACY_PROTOCOL_PRIORITY: Final[dict[str, int]] = {
+    "airplay": 10,
+    "squeezelite": 20,
+    "chromecast": 30,
+    "sendspin": 40,
+    "dlna": 50,
+}
+
 # the domains whose players are no device: their protocol has the virtual role
 VIRTUAL_DOMAINS = frozenset({"sync_group", "universal_group"})
 
@@ -73,10 +81,10 @@ SESSION_ONLY_DEFAULTS: dict[str, dict[str, bool]] = {
         "expose_to_ha_by_default": False,
         "private": True,
     },
-    # a display, visualizer or light (SendspinVisualizerPlayer) and a source
+    # a display, visualizer or light (SendspinVisualizerPlayer)
     **{
         player_type.value: {
-            "hidden_by_default": True,
+            "hidden_by_default": False,
             "expose_to_ha_by_default": False,
             "private": False,
         }
@@ -84,8 +92,13 @@ SESSION_ONLY_DEFAULTS: dict[str, dict[str, bool]] = {
             PlayerType.DISPLAY,
             PlayerType.VISUALIZER,
             PlayerType.LIGHT,
-            PlayerType.SOURCE,
         )
+    },
+    # a source (SendspinSourcePlayer)
+    PlayerType.SOURCE.value: {
+        "hidden_by_default": True,
+        "expose_to_ha_by_default": False,
+        "private": False,
     },
 }
 
@@ -575,7 +588,7 @@ def _convert_wrapper(
     best_child = min(
         child_ids,
         key=lambda protocol_id: (
-            PROTOCOL_PRIORITY.get(_domain(records[protocol_id]), 100),
+            LEGACY_PROTOCOL_PRIORITY.get(_domain(records[protocol_id]), 100),
             protocol_id,
         ),
         default=None,

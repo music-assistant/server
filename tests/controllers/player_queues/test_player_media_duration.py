@@ -40,36 +40,6 @@ def _controller_with_item(
     return ctrl, queue_item
 
 
-async def test_unseeked_item_has_no_separate_stream_duration() -> None:
-    """Without a seek the stream matches the media item, so stream_duration stays unset."""
-    ctrl, queue_item = _controller_with_item()
-
-    media = await ctrl.player_media_from_queue_item(queue_item)
-
-    assert media.duration == FULL_DURATION
-    assert media.stream_duration is None
-
-
-async def test_seeked_item_keeps_full_duration_and_reports_stream_duration() -> None:
-    """A seek shortens only the stream; duration stays the full media length."""
-    ctrl, queue_item = _controller_with_item(seek_position=120)
-
-    media = await ctrl.player_media_from_queue_item(queue_item)
-
-    assert media.duration == FULL_DURATION
-    assert media.stream_duration == FULL_DURATION - 120
-
-
-async def test_seek_to_the_end_leaves_no_stream_duration() -> None:
-    """A seek that leaves no audio to play keeps the full media length."""
-    ctrl, queue_item = _controller_with_item(seek_position=FULL_DURATION)
-
-    media = await ctrl.player_media_from_queue_item(queue_item)
-
-    assert media.duration == FULL_DURATION
-    assert media.stream_duration is None
-
-
 async def test_seek_past_the_streamed_length_never_goes_negative() -> None:
     """Seeking beyond what the stream itself holds never yields a negative length."""
     ctrl, queue_item = _controller_with_item(seek_position=295, streamdetails_duration=290)

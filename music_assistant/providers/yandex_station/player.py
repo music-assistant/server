@@ -28,7 +28,6 @@ from music_assistant_models.errors import (
 from music_assistant_models.player import PlayerSource
 
 from music_assistant.constants import (
-    CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
     PlaybackQuality,
 )
@@ -315,12 +314,13 @@ class YandexStationPlayer(PlayerProtocol):
         # WAV for prompt queue playback
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
-    async def get_config_entries(self) -> list[ConfigEntry]:
-        """
-        Return player-specific config entries.
+    @property
+    def default_live_source_quality(self) -> PlaybackQuality:
+        """Return the uncompressed level, which plays a live source with the shortest delay."""
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
-        Default to WAV for live-source playback.
-        """
+    async def get_config_entries(self) -> list[ConfigEntry]:
+        """Return player-specific config entries."""
         # List players that can receive a redirected track.  We dispatch
         # the handoff via ``mass.player_queues.play_media(queue_id=...)``
         # which routes through the per-player queue and works on any
@@ -345,7 +345,6 @@ class YandexStationPlayer(PlayerProtocol):
             key=lambda o: (o.title or "").lower(),
         )
         return [
-            CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
             CONF_ENTRY_VOICE_CONTROL,
             ConfigEntry(
                 key=CONF_INTERCEPT_ENABLED,
@@ -409,7 +408,9 @@ class YandexStationPlayer(PlayerProtocol):
             # queue now instead of waiting for her answer or the scheduled resume.
             source = self._voice.source or self._queue_id
             self._end_voice_interruption()
-            await self.mass.players.cmd_resume(self._queue_id, source=source)
+            await self.mass.players.cmd_resume(
+                self.mass.player_queues.player_id_for(self._queue_id), source=source
+            )
             return
         # The user's command supersedes an auto-resume after Alice, whatever its outcome.
         self._end_voice_interruption()
@@ -644,7 +645,11 @@ class YandexStationPlayer(PlayerProtocol):
         """Return the id of the queue of the Station's player, which its resumes target."""
         # Glagol reports, and so Music Assistant playback runs, only while the protocol is
         # attached: the protocol id only stands in for the moment it is detached
-        return self.player.player_id if self.player is not None else self.protocol_id
+        return (
+            self.mass.player_queues.queue_id_for(self.player.player_id)
+            if self.player is not None
+            else self.protocol_id
+        )
 
     @property
     def _voice_control_enabled(self) -> bool:
@@ -782,7 +787,9 @@ class YandexStationPlayer(PlayerProtocol):
         if (source := self._voice.start_resume()) is None:
             return
         try:
-            await self.mass.players.cmd_resume(self._queue_id, source=source)
+            await self.mass.players.cmd_resume(
+                self.mass.player_queues.player_id_for(self._queue_id), source=source
+            )
         except (PlayerCommandFailed, PlayerUnavailableError) as exc:
             _LOGGER.warning("[%s] Resume after voice command failed: %s", self.protocol_id, exc)
             if (
@@ -1043,7 +1050,7 @@ class YandexStationPlayer(PlayerProtocol):
                 _raise_if_failed(mute_result, "intercept-mute")
                 self._station_muted_by_intercept = True
             await self.mass.player_queues.play_media(
-                queue_id=target_id,
+                queue_id=self.mass.player_queues.queue_id_for(target_id),
                 media=track_uri,
                 option=QueueOption.REPLACE,
             )
@@ -1397,7 +1404,7 @@ class YandexStationPlayer(PlayerProtocol):
             self.update_state()
             return
 
-        player_state = state.get("playerState", {})
+        player_state = state.get("playerState") or {}
         playing = state.get("playing", False)
         extra = player_state.get("extra", {})
 

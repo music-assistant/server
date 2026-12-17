@@ -425,7 +425,7 @@ class Storytel(RecommendationPayloadMixin, MusicProvider):
         # Set bookmark position to the media duration if the item was fully played and the duration is known. Otherwise, use the provided position.
         bookmark_position = position
         if fully_played and isinstance(media_item, (Audiobook, PodcastEpisode)):
-            bookmark_position = media_item.duration
+            bookmark_position = int(media_item.duration)
         try:
             await self.api.set_bookmark(
                 consumable_id,

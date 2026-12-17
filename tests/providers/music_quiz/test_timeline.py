@@ -8,6 +8,7 @@ from typing import Any, cast
 import pytest
 from music_assistant_models.errors import InvalidDataError
 
+from music_assistant.providers.music_quiz.answer_types.base import QuizAnswerOutcome
 from music_assistant.providers.music_quiz.answer_types.timeline import (
     MAX_BONUS_TEXT_LENGTH,
     TimelineAnswerType,
@@ -1044,3 +1045,33 @@ def test_strategy_rejects_matching_discriminator_on_wrong_state_class() -> None:
 
     with pytest.raises(InvalidDataError, match="does not match"):
         ANSWER_TYPE.serialize_round(state, revealed=False)
+
+
+def test_answer_outcomes_report_the_placement_without_bonuses() -> None:
+    """Judge players on their placement only, timed from the round start."""
+    state = _state(bonus_definitions=[_choice_definition()])
+    game = _game(state, ("p1", "p2"), title_mode=TimelineBonusMode.MULTIPLE_CHOICE)
+    ANSWER_TYPE.submit(game, state, game.players["p1"], _correct_placement(), 105.0)
+    ANSWER_TYPE.submit(
+        game,
+        state,
+        game.players["p1"],
+        TimelineBonusChoiceSubmission(TimelineBonusType.TITLE, "wrong-a"),
+        107.0,
+    )
+    ANSWER_TYPE.submit(
+        game, state, game.players["p2"], TimelinePlacementSubmission(None, "anchor"), 103.0
+    )
+    ANSWER_TYPE.submit(
+        game,
+        state,
+        game.players["p2"],
+        TimelineBonusChoiceSubmission(TimelineBonusType.TITLE, "correct-option"),
+        104.0,
+    )
+    ANSWER_TYPE.reveal(game, state)
+
+    assert ANSWER_TYPE.answer_outcomes(state, 100.0, 130.0) == {
+        "p1": QuizAnswerOutcome(correct=True, seconds=5.0, seconds_to_spare=25.0),
+        "p2": QuizAnswerOutcome(correct=False, seconds=3.0, seconds_to_spare=27.0),
+    }

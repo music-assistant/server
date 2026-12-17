@@ -73,11 +73,6 @@ class MusicCastZoneDevice:
 
         self.physical_device.register_group_update_callback(self._group_update)
 
-    async def _group_update(self) -> None:
-        for entity in self.controller.all_server_devices:
-            if self.device.group_reduce_by_source:
-                await entity._check_client_list()
-
     @property
     def sound_mode_id(self) -> str | None:
         """ID of current sound mode."""
@@ -460,6 +455,11 @@ class MusicCastZoneDevice:
         else:
             # this is not as in HA
             await self._client_leave_group(True)
+
+    async def _group_update(self) -> None:
+        for entity in self.controller.all_server_devices:
+            if self.device.group_reduce_by_source:
+                await entity._check_client_list()
 
     # Internal client functions
 

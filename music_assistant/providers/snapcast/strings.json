@@ -21,6 +21,13 @@
         "pcm": "PCM"
       }
     },
+    "playback_quality": {
+      "disabled_reasons": {
+        "lossless_uncompressed": "Snapcast sends the audio in the codec of the Snapcast server. Change it in the Snapcast provider settings.",
+        "lossless_compressed": "Snapcast sends the audio in the codec of the Snapcast server. Change it in the Snapcast provider settings.",
+        "compressed": "Snapcast sends the audio in the codec of the Snapcast server. Change it in the Snapcast provider settings."
+      }
+    },
     "snapcast_use_external_server": {
       "label": "Use existing Snapserver"
     },
@@ -35,7 +42,8 @@
       "description": "The stream buffer (in ms) your external Snapserver is configured with. Music Assistant cannot read it from the server, but needs it to time playback and announcements. Only change it if you changed buffer in snapserver.conf. Default is 1000."
     },
     "snapcast_stream_idle_threshold": {
-      "label": "Snapcast idle threshold stream parameter"
+      "label": "Stream idle threshold (ms)",
+      "description": "How long the stream can be silent before Snapcast marks it as idle. The default is 60000, which is one minute."
     },
     "snapcast_stream_sample_rate": {
       "label": "Snapcast stream sample rate",

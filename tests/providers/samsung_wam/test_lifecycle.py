@@ -113,7 +113,7 @@ async def test_a_new_speaker_keeps_its_settings_on_its_own_record(scenario: Scen
     assert protocol.player is not None
     player_id = protocol.player.player_id
 
-    # the playback quality defaults to lossless compressed
+    # the playback quality defaults to lossless uncompressed
     await scenario.mass.config.save_protocol_config(
         MAC_ADDRESS, {CONF_PLAYBACK_QUALITY: "compressed"}
     )

@@ -36,7 +36,6 @@ if TYPE_CHECKING:
         MusicBrainzRecording,
         MusicBrainzRelease,
     )
-    from music_assistant.providers.musicbrainz.provider import MusicbrainzProvider
 
 LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.lastfm_recommendations")
 
@@ -406,7 +405,7 @@ async def _resolve_via_musicbrainz(
         not hand the item over, so a miss elsewhere is inconclusive.
     """
     mbid = item_mapping.mbid
-    musicbrainz = cast("MusicbrainzProvider | None", mass.get_provider("musicbrainz"))
+    musicbrainz = mass.metadata.musicbrainz
     if not mbid or musicbrainz is None:
         return None, False
     entity: MusicBrainzArtist | MusicBrainzRelease | MusicBrainzRecording

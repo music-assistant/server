@@ -7,16 +7,19 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 from music_assistant_models.config_entries import ConfigEntry, PlayerConfig
-from music_assistant_models.enums import ConfigEntryType, ContentType
+from music_assistant_models.enums import ConfigEntryType, ContentType, MediaType
 
-from music_assistant.constants import CONF_PLAYBACK_QUALITY
+from music_assistant.constants import CONF_LIVE_SOURCE_PLAYBACK_QUALITY, CONF_PLAYBACK_QUALITY
 from music_assistant.providers.yandex_station.player import YandexStationPlayer
 
 if TYPE_CHECKING:
     from music_assistant import MusicAssistant
 
-# the playback quality entry the config controller adds for the Station
-PLAYBACK_QUALITY_ENTRY = ConfigEntry(key=CONF_PLAYBACK_QUALITY, type=ConfigEntryType.STRING)
+# the playback quality entries the config controller adds for the Station
+PLAYBACK_QUALITY_ENTRIES = [
+    ConfigEntry(key=CONF_PLAYBACK_QUALITY, type=ConfigEntryType.STRING),
+    ConfigEntry(key=CONF_LIVE_SOURCE_PLAYBACK_QUALITY, type=ConfigEntryType.STRING),
+]
 
 
 def _make_player() -> YandexStationPlayer:
@@ -34,7 +37,7 @@ def _make_player() -> YandexStationPlayer:
 async def test_new_station_uses_wav_for_queue_and_live_sources() -> None:
     """An unconfigured Station uses the measured low-latency streaming profile."""
     player = _make_player()
-    entries = [*await player.get_config_entries(), PLAYBACK_QUALITY_ENTRY]
+    entries = [*await player.get_config_entries(), *PLAYBACK_QUALITY_ENTRIES]
     player._config = cast(
         "PlayerConfig",
         PlayerConfig.parse(
@@ -44,7 +47,7 @@ async def test_new_station_uses_wav_for_queue_and_live_sources() -> None:
     )
 
     assert player.output_codec == ContentType.WAV
-    assert player.config.get_value("prefer_wav_for_live_sources") is True
+    assert player.output_codec_for(MediaType.AUDIO_SOURCE) == ContentType.WAV
 
 
 def test_a_station_requires_a_content_length() -> None:
@@ -65,7 +68,7 @@ async def test_saved_stream_preferences_override_station_defaults(
 ) -> None:
     """Existing explicit choices remain effective after updating the provider."""
     player = _make_player()
-    entries = [*await player.get_config_entries(), PLAYBACK_QUALITY_ENTRY]
+    entries = [*await player.get_config_entries(), *PLAYBACK_QUALITY_ENTRIES]
     player._config = cast(
         "PlayerConfig",
         PlayerConfig.parse(
@@ -75,11 +78,11 @@ async def test_saved_stream_preferences_override_station_defaults(
                 "player_id": "test_station",
                 "values": {
                     CONF_PLAYBACK_QUALITY: playback_quality,
-                    "prefer_wav_for_live_sources": False,
+                    CONF_LIVE_SOURCE_PLAYBACK_QUALITY: "same_as_playback_quality",
                 },
             },
         ),
     )
 
     assert player.output_codec == codec
-    assert player.config.get_value("prefer_wav_for_live_sources") is False
+    assert player.output_codec_for(MediaType.AUDIO_SOURCE) == codec

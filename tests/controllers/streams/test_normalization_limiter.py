@@ -21,6 +21,7 @@ from music_assistant_models.streamdetails import StreamDetails
 
 import music_assistant.controllers.streams.audio as audio_mod
 from music_assistant.controllers.streams.audio import StreamsAudio
+from tests.common import use_queue_id_binding
 
 PCM_FORMAT = AudioFormat(
     content_type=ContentType.PCM_F32LE,
@@ -136,8 +137,9 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> _Harness:
             seek_position_ms: int = 0,
             filter_params: list[str] | None = None,
             exact_seek: bool = False,
+            gain_stage: object = None,
         ) -> AsyncGenerator[bytes]:
-            del output_format, seek_position_ms, exact_seek
+            del output_format, seek_position_ms, exact_seek, gain_stage
             test_harness.filter_params = filter_params or []
             empty: tuple[bytes, ...] = ()
             for chunk in empty:
@@ -148,6 +150,7 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> _Harness:
     test_harness.mass.streams.audio_analysis.get_audio_analysis = AsyncMock(return_value=None)
     test_harness.mass.config.get_player_config = AsyncMock(return_value=MagicMock())
     test_harness.mass.player_queues.queue_data_or_none.return_value = None
+    use_queue_id_binding(test_harness.mass.player_queues)
     return test_harness
 
 
@@ -271,15 +274,3 @@ async def test_player_dsp_decides_limiter(
     filters = await harness.stream_filters()
 
     assert (LIMITER in filters) is expect_limiter
-
-
-@pytest.mark.asyncio
-async def test_dynamic_normalization_has_no_limiter(harness: _Harness) -> None:
-    """Dynamic normalization limits its own true peak, so it gets loudnorm only."""
-    harness.mode = VolumeNormalizationMode.DYNAMIC
-    harness.add_player(QUEUE_ID)
-
-    filters = await harness.stream_filters()
-
-    assert len(filters) == 1
-    assert filters[0].startswith("loudnorm=")

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
 from copy import deepcopy
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
 
@@ -30,6 +30,11 @@ from music_assistant.controllers.music.media.tracks import (
     TrackProviderMatch,
     TrackProviderMatchResult,
 )
+from music_assistant.controllers.streams.stream_sources import (
+    DEFAULT_POLICY,
+    StreamSourceMode,
+    StreamSourcePolicy,
+)
 from music_assistant.helpers.compare import TrackMatchConfidence
 from music_assistant.helpers.throttle_retry import _give_up
 from music_assistant.mass import MusicAssistant
@@ -47,6 +52,16 @@ async def music(mass_minimal: MusicAssistant) -> AsyncGenerator[MusicController]
     yield controller
     if controller._database:
         await controller._database.close()
+
+
+@pytest.fixture(autouse=True)
+def default_stream_source_policy() -> Iterator[None]:
+    """Run each migration under the default source selection settings."""
+    with patch(
+        "music_assistant.controllers.music.media.playlists.read_stream_source_policy",
+        return_value=DEFAULT_POLICY,
+    ):
+        yield
 
 
 def _playlist(
@@ -1071,6 +1086,8 @@ async def test_builtin_migration_keeps_all_enriched_mappings(
         provider_instance_ids={"builtin", "spotify_1"},
         trust_track_mappings=True,
         provider_failures=ProviderMatchFailures(),
+        search_non_streaming_without_mapping=True,
+        skip_streaming_after_local_match=False,
     )
     assert create_builtin.await_args is not None
     entries = create_builtin.await_args.args[1]
@@ -1108,6 +1125,126 @@ async def test_builtin_resolution_does_not_return_unfiltered_track_on_failure(
 
     assert result.track is None
     assert result.error == "Matching failed on Music Assistant (TimeoutError)"
+
+
+@pytest.mark.parametrize(
+    ("mode", "skip_streaming"),
+    [
+        pytest.param(StreamSourceMode.PREFER_LOCAL, True, id="prefer-local"),
+        pytest.param(StreamSourceMode.BEST_QUALITY, False, id="best-quality"),
+    ],
+)
+async def test_builtin_resolution_skips_streaming_search_only_when_preferring_local(
+    music: MusicController,
+    mode: StreamSourceMode,
+    skip_streaming: bool,
+) -> None:
+    """With the Prefer local mode a local match ends the search for a track."""
+    source = create_track("spotify_1", "source")
+    builtin_provider = MagicMock(spec=MusicProvider)
+    builtin_provider.instance_id = "builtin"
+    builtin_provider.domain = "builtin"
+    builtin_provider.name = "Music Assistant"
+    enrich_provider_mappings = AsyncMock(
+        return_value=TrackProviderEnrichment(
+            track=source,
+            matches=(),
+            ambiguous_providers=(),
+            failed_providers=(),
+            used_library_item=False,
+        )
+    )
+
+    with (
+        patch.object(music.tracks, "enrich_provider_mappings", enrich_provider_mappings),
+        patch(
+            "music_assistant.controllers.music.media.playlists.read_stream_source_policy",
+            return_value=StreamSourcePolicy(mode=mode),
+        ),
+    ):
+        await music.playlists._resolve_migration_track(
+            source,
+            builtin_provider,
+            TrackMatchConfidence.LIKELY,
+            {"builtin", "spotify_1", "plex_1"},
+            True,
+            ProviderMatchFailures(),
+        )
+
+    assert enrich_provider_mappings.await_args is not None
+    assert (
+        enrich_provider_mappings.await_args.kwargs["skip_streaming_after_local_match"]
+        is skip_streaming
+    )
+
+
+async def test_builtin_resolution_finds_local_copy_on_another_local_provider(
+    music: MusicController,
+) -> None:
+    """A track whose own local source is disabled is found on another local provider."""
+    # library row of a disabled filesystem provider, unrelated to the row of the Emby copy
+    source = create_track("filesystem_1", "song.flac")
+    source.provider = "library"
+    source.item_id = "1"
+    emby_track = create_track("emby_1", "emby-song")
+    qobuz_track = create_track("qobuz_1", "qobuz-song")
+    providers: dict[str, MagicMock] = {}
+    for instance_id, domain, is_streaming in (
+        ("emby_1", "emby", False),
+        ("qobuz_1", "qobuz", True),
+    ):
+        provider = MagicMock(spec=MusicProvider)
+        provider.name = domain
+        provider.instance_id = instance_id
+        provider.domain = domain
+        provider.available = True
+        provider.is_streaming_provider = is_streaming
+        providers[instance_id] = provider
+    builtin_provider = MagicMock(spec=MusicProvider)
+    builtin_provider.instance_id = "builtin"
+    builtin_provider.domain = "builtin"
+    builtin_provider.name = "Music Assistant"
+    searched: list[str] = []
+
+    async def find_match(
+        _track: Track, provider: MusicProvider, **_kwargs: object
+    ) -> TrackProviderMatchResult:
+        searched.append(provider.instance_id)
+        match_track = emby_track if provider.instance_id == "emby_1" else qobuz_track
+        return TrackProviderMatchResult(
+            match=TrackProviderMatch(
+                track=match_track,
+                mapping=next(iter(match_track.provider_mappings)),
+                confidence=TrackMatchConfidence.LIKELY,
+            )
+        )
+
+    with (
+        patch.object(music.tracks, "get_library_match", AsyncMock(return_value=source)),
+        patch.object(music.tracks, "_get_full_track_album", AsyncMock(return_value=None)),
+        patch.object(music.tracks, "find_provider_match", AsyncMock(side_effect=find_match)),
+        patch.object(
+            music.mass,
+            "get_provider",
+            side_effect=lambda instance_id, **_kwargs: providers[instance_id],
+        ),
+        patch(
+            "music_assistant.controllers.music.media.playlists.read_stream_source_policy",
+            return_value=StreamSourcePolicy(mode=StreamSourceMode.PREFER_LOCAL),
+        ),
+    ):
+        result = await music.playlists._resolve_migration_track(
+            source,
+            builtin_provider,
+            TrackMatchConfidence.LIKELY,
+            set(providers),
+            False,
+            ProviderMatchFailures(),
+        )
+
+    assert searched == ["emby_1"]
+    assert result.track is not None
+    assert {mapping.provider_instance for mapping in result.track.provider_mappings} == {"emby_1"}
 
 
 async def test_builtin_migration_counts_only_skipped_tracks_as_rate_limited(

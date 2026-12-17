@@ -6,10 +6,14 @@ import logging
 import re
 from collections import Counter
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
-from music_assistant_models.enums import CrossfadeMode, TaskScheduleType
+from music_assistant_models.enums import (
+    CrossfadeMode,
+    TaskScheduleType,
+    VolumeNormalizationMode,
+)
 from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.constants import (
@@ -19,6 +23,7 @@ from music_assistant.constants import (
     CONF_ANNOUNCE_TTS_ENGINE,
     CONF_APPLE_MUSIC_SYNC_SCHEDULE_MIGRATED,
     CONF_CACHED_ARP_MAC,
+    CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED,
     CONF_CORE,
     CONF_CROSSFADE_DURATION,
     CONF_CROSSFADE_MODE,
@@ -30,7 +35,13 @@ from music_assistant.constants import (
     CONF_ENABLE_ICY_METADATA,
     CONF_ENABLED,
     CONF_ICON,
+    CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
+    CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
+    CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
+    CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
     CONF_MUTE_CONTROL,
+    CONF_OUTPUT_CHANNELS,
+    CONF_PLAYBACK_METHOD,
     CONF_PLAYBACK_QUALITY,
     CONF_PLAYER_DSP,
     CONF_PLAYER_PROTOCOLS,
@@ -45,12 +56,18 @@ from music_assistant.constants import (
     CONF_RAUMFELD_ICY_BASIC_MIGRATED,
     CONF_REPORTED_MAC,
     CONF_SENDSPIN_ONE_OUTPUT_MIGRATED,
+    CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED,
     CONF_SMART_FADES_MODE,
     CONF_SYNC_ADJUST,
     CONF_UNDERLYING_PLAYER_ID,
     CONF_VOLUME_CONTROL,
     CONF_VOLUME_NORMALIZATION,
-    NON_HTTP_PROVIDERS,
+    CONF_VOLUME_NORMALIZATION_RADIO,
+    CONF_VOLUME_NORMALIZATION_TRACKS,
+    MIN_CROSSFADE_DURATION,
+    SAME_AS_PLAYBACK_QUALITY,
+    PlaybackMethod,
+    PlaybackQuality,
 )
 from music_assistant.controllers.config.player_split import (
     LEGACY_LINKED_PROTOCOL_IDS,
@@ -61,6 +78,14 @@ from music_assistant.controllers.config.player_split import (
 from music_assistant.controllers.player_queues.constants import CONF_DEFAULT_ENQUEUE_SELECT_ARTIST
 from music_assistant.controllers.tasks.constants import TASK_STATE_CONFIG_KEY
 from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS
+from music_assistant.helpers.util import system_meets_requirements
+from music_assistant.providers.filesystem_local.constants import (
+    CONF_FILE_NAMES_REREAD_DUE,
+    CONF_FOLDER_NAMES_REREAD_DUE,
+    CONF_REREAD_ALL_FILES_DUE,
+    CONF_VARIOUS_ARTISTS_REREAD_DUE,
+)
+from music_assistant.providers.smart_fades import RECOMMENDED_CPU_CORES, RECOMMENDED_RAM_GB
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -88,6 +113,19 @@ LEGACY_HTTP_PROFILE_KEY = "http_profile"
 # removed player fixed content length config key, only referenced by its migration
 LEGACY_FIXED_CONTENT_LENGTH_KEY = "requires_fixed_content_length"
 
+# removed universal group output format config key, only referenced by its migration
+LEGACY_UGP_OUTPUT_FORMAT_KEY = "ugp_output_format"
+
+# removed Sendspin audio format config key, only referenced by its migration
+LEGACY_SENDSPIN_FORMAT_KEY = "preferred_sendspin_format"
+
+# the playback quality level of each codec a value of the removed Sendspin audio format names
+LEGACY_SENDSPIN_CODEC_PLAYBACK_QUALITY = {
+    "pcm": "lossless_uncompressed",
+    "flac": "lossless_compressed",
+    "opus": "compressed",
+}
+
 # removed player output codec config key, only referenced by its migration
 LEGACY_OUTPUT_CODEC_KEY = "output_codec"
 
@@ -100,6 +138,47 @@ LEGACY_OUTPUT_CODEC_PLAYBACK_QUALITY = {
     "aac": "compressed",
 }
 
+# removed player switch to send live sources uncompressed, only referenced by its migration
+LEGACY_PREFER_WAV_FOR_LIVE_SOURCES_KEY = "prefer_wav_for_live_sources"
+
+# removed player flow mode switch, only referenced by its migration
+LEGACY_FLOW_MODE_KEY = "flow_mode"
+
+# removed player flow mode sample rate config key, only referenced by its migration
+LEGACY_FLOW_MODE_SAMPLE_RATE_KEY = "flow_mode_sample_rate"
+
+# removed queue switch to order smart shuffle for Smart Fades, only referenced by its migration
+LEGACY_SMART_SHUFFLE_OPTIMIZE_SMART_FADES_KEY = "smart_shuffle_optimize_smart_fades"
+
+# removed global settings for what clicking an item does, only referenced by their migration
+LEGACY_CLICK_ACTION_KEYS = (
+    "default_click_action_artist",
+    "default_click_action_album",
+    "default_click_action_playlist",
+    "default_click_action_genre",
+    "default_click_action_track",
+    "default_click_action_radio",
+    "default_click_action_podcast_episode",
+)
+
+# removed setting of the Local files sources for a track without an album artist tag and the
+# values that built albums another way than the rule that took its place, only referenced by
+# its migration
+LEGACY_MISSING_ALBUM_ARTIST_KEY = "missing_album_artist_action"
+LEGACY_MISSING_ALBUM_ARTIST_REREAD_VALUES = ("track_artist", "folder_name")
+
+# domains of the sources built on the Local files provider, including the SMB and NFS sources
+# that are converted into Local files sources after the migrations
+FILESYSTEM_PROVIDER_DOMAINS = (
+    "filesystem_local",
+    "filesystem_smb",
+    "filesystem_nfs",
+    "filesystem_google_drive",
+    "filesystem_onedrive",
+    "filesystem_yandex_disk",
+    "webdav",
+)
+
 # domains of the removed builtin providers, whose stored configs nothing can load anymore
 RETIRED_BUILTIN_PROVIDER_DOMAINS = ("builtin_player", "universal_player", "sendspin_source")
 
@@ -107,12 +186,18 @@ RETIRED_BUILTIN_PROVIDER_DOMAINS = ("builtin_player", "universal_player", "sends
 # own, only referenced by the migration that folds those outputs into one
 LEGACY_SENDSPIN_BRIDGE_ORDER = ("airplay", "squeezelite", "chromecast")
 
-# values of a Sendspin output that the migration to one output per player reads and writes
+# the provider domains that did not stream over HTTP when the migrations below were written
+LEGACY_NON_HTTP_PROVIDERS: Final[tuple[str, ...]] = ("airplay", "sendspin", "snapcast")
+
+# values of a Sendspin output that the Sendspin migrations read and write
 _SENDSPIN_STATIC_DELAY = "sendspin_static_delay"
 _SENDSPIN_BRIDGE_STATIC_DELAYS = "sendspin_bridge_static_delays"
 _SENDSPIN_CAST_OPT_IN = "sendspin_cast_opt_in"
 # value of a Cast protocol whose bridge had yet to switch its new output off
 _LEGACY_SENDSPIN_OPT_OUT_PENDING = "sendspin_opt_out_pending"
+# how much later the Sendspin Cast receiver used to play than the one that replaced it, at the
+# same static delay
+_LEGACY_CAST_RECEIVER_LATENESS_MS = 200
 
 # values of a Sendspin output that describe that output only, which no other one inherits
 _SENDSPIN_OUTPUT_OWN_KEYS = frozenset(
@@ -673,6 +758,12 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     if _migrate_milkdrop_drop_color_tint(data):
         changed = True
 
+    # Drop the stored value of the removed AcoustID API key setting; lookups use the Music
+    # Assistant application key, and the user key is collected by the setup flow.
+    # TODO: remove after 2.13 release
+    if _migrate_acoustid_drop_api_key(data):
+        changed = True
+
     # Move Raumfeld players still on the former "full" ICY default to "basic".
     # TODO: remove after 2.13 release
     if _migrate_raumfeld_icy_basic(data):
@@ -705,6 +796,19 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     if _migrate_output_codec_to_playback_quality(data):
         changed = True
 
+    # Move the stored value of the removed switch to send live sources uncompressed to the
+    # playback quality for live sources. It reads both trees, so it also reaches a config
+    # that was split before.
+    # TODO: remove after 2.13 release
+    if _migrate_prefer_wav_to_live_source_quality(data):
+        changed = True
+
+    # Move the stored value of the removed flow mode switch to the playback method. It reads
+    # both trees, so it also reaches a config that was split before.
+    # TODO: remove after 2.13 release
+    if _migrate_flow_mode_to_playback_method(data):
+        changed = True
+
     # Negate the stored sync adjust of every AirPlay player, whose positive value now plays
     # earlier like it does on every other protocol. It reads the split trees, so it runs
     # after the split.
@@ -731,10 +835,91 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     if _migrate_sendspin_one_output(data):
         changed = True
 
+    # Lower the stored static delay of every Sendspin output on a Cast protocol by how much
+    # later the old Sendspin Cast receiver played. It reads the split tree, so it runs after
+    # the split.
+    # TODO: remove after 2.13 release
+    if _migrate_cast_sendspin_static_delays(data):
+        changed = True
+
     # Drop the stored value of the removed fixed content length setting from every player
     # and protocol.
     # TODO: remove after 2.13 release
     if _migrate_drop_fixed_content_length(data):
+        changed = True
+
+    # Drop the stored value of the removed output format setting from every universal group:
+    # each member follows its own playback quality.
+    # TODO: remove after 2.13 release
+    if _migrate_drop_ugp_output_format(data):
+        changed = True
+
+    # Move the stored value of the removed Sendspin audio format setting to the playback
+    # quality level of its codec. It reads both trees, so it also reaches a config that was
+    # split before.
+    # TODO: remove after 2.13 release
+    if _migrate_sendspin_format_to_playback_quality(data):
+        changed = True
+
+    # Drop the stored output channels of every protocol that rides on another one: it plays
+    # the output channels of that protocol.
+    # TODO: remove after 2.13 release
+    if _migrate_drop_derived_protocol_output_channels(data):
+        changed = True
+
+    # Switch Smart Fades off on a host below its recommended hardware, where it was set up
+    # automatically before that setup required the recommended hardware.
+    # TODO: remove after 2.13 release
+    if _migrate_smart_fades_below_recommended(data):
+        changed = True
+
+    # Drop the stored value of the removed flow mode sample rate setting from every player and
+    # protocol: a continuous stream keeps the sample rate of its first track.
+    # TODO: remove after 2.13 release
+    if _migrate_drop_flow_mode_sample_rate(data):
+        changed = True
+
+    # Drop the stored value of the removed switch to order smart shuffle for Smart Fades from the
+    # global and every per-queue config: smart shuffle does so whenever Smart crossfade is active.
+    # TODO: remove after 2.13 release
+    if _migrate_drop_smart_shuffle_optimize_smart_fades(data):
+        changed = True
+
+    # Move a stored Dynamic volume normalization method to Automatic, which took its place.
+    # TODO: remove after 2.13 release
+    if _migrate_dynamic_volume_normalization_to_automatic(data):
+        changed = True
+
+    # Drop the stored values of the removed global click actions: each user chooses what clicking
+    # an item does in their own preferences.
+    # TODO: remove after 2.13 release
+    if _migrate_drop_click_actions(data):
+        changed = True
+
+    # Drop the stored value of the removed album artist setting from every Local files source,
+    # and let each source read the files of its Various Artists albums again: the tracks of an
+    # album decide the album artist of a file without that tag. A source that built its albums
+    # another way reads all its files again.
+    # TODO: remove after 2.13 release
+    if _migrate_local_files_album_artist(data):
+        changed = True
+
+    # Let each Local files source read the files again whose title or artist came from the file
+    # name alone: the names of the files of a folder are now judged together.
+    # TODO: remove after 2.13 release
+    if _migrate_local_files_file_names(data):
+        changed = True
+
+    # Let each Local files source read the files again that may take their album or artist from
+    # the other files of their folder now.
+    # TODO: remove after 2.13 release
+    if _migrate_local_files_folder_names(data):
+        changed = True
+
+    # Raise a stored crossfade duration below the shortest one the setting offers to that minimum:
+    # a shorter crossfade was never played.
+    # TODO: remove after 2.13 release
+    if _migrate_crossfade_duration_minimum(data):
         changed = True
 
     return changed
@@ -1307,6 +1492,22 @@ def _migrate_drop_fixed_content_length(data: dict[str, Any]) -> bool:
     return changed
 
 
+def _migrate_drop_ugp_output_format(data: dict[str, Any]) -> bool:
+    """Drop the stored value of the removed output format setting from every universal group."""
+    changed = _drop_player_setting(data, LEGACY_UGP_OUTPUT_FORMAT_KEY)
+    if changed:
+        LOGGER.info("Dropped the removed output format from the universal group configuration(s)")
+    return changed
+
+
+def _migrate_drop_flow_mode_sample_rate(data: dict[str, Any]) -> bool:
+    """Drop the stored value of the removed flow mode sample rate setting from every player."""
+    changed = _drop_player_setting(data, LEGACY_FLOW_MODE_SAMPLE_RATE_KEY)
+    if changed:
+        LOGGER.info("Dropped the removed flow mode sample rate from the player configuration(s)")
+    return changed
+
+
 def _drop_player_setting(data: dict[str, Any], setting_key: str) -> bool:
     """
     Drop the stored value of a removed setting from every player and protocol record.
@@ -1355,7 +1556,7 @@ def _migrate_output_codec_to_playback_quality(data: dict[str, Any]) -> bool:
             if not isinstance(values, dict):
                 continue
             # the protocols of these providers never used their own output codec value
-            skip_own_value = _provider_domain(data, record) in NON_HTTP_PROVIDERS
+            skip_own_value = _provider_domain(data, record) in LEGACY_NON_HTTP_PROVIDERS
             for key in [
                 key
                 for key in values
@@ -1374,6 +1575,111 @@ def _migrate_output_codec_to_playback_quality(data: dict[str, Any]) -> bool:
                     values[quality_key] = quality
     if changed:
         LOGGER.info("Moved the output codec to the playback quality in the player configuration(s)")
+    return changed
+
+
+def _migrate_prefer_wav_to_live_source_quality(data: dict[str, Any]) -> bool:
+    """Move the stored live sources switch of every player and protocol to its quality choice."""
+    # a player record can hold a copy of a protocol's value under a prefixed key, like the
+    # removed output codec above
+    protocol_key_suffix = f"{CONF_PROTOCOL_KEY_SPLITTER}{LEGACY_PREFER_WAV_FOR_LIVE_SOURCES_KEY}"
+    protocols = data.get(CONF_PLAYER_PROTOCOLS)
+    changed = False
+    for tree in (CONF_PLAYERS, CONF_PLAYER_PROTOCOLS):
+        records = data.get(tree)
+        if not isinstance(records, dict):
+            continue
+        for record in records.values():
+            if not isinstance(record, dict):
+                continue
+            values = record.get("values")
+            if not isinstance(values, dict):
+                continue
+            for key in [
+                key
+                for key in values
+                if key == LEGACY_PREFER_WAV_FOR_LIVE_SOURCES_KEY
+                or key.endswith(protocol_key_suffix)
+            ]:
+                enabled = values.pop(key)
+                changed = True
+                if not isinstance(enabled, bool):
+                    continue
+                # a Sonos speaker plays a live source compressed only, whatever its switch
+                # said, so that value has nothing to move to
+                owner: Any = record
+                if key != LEGACY_PREFER_WAV_FOR_LIVE_SOURCES_KEY:
+                    protocol_id = key.removesuffix(protocol_key_suffix)
+                    owner = protocols.get(protocol_id) if isinstance(protocols, dict) else None
+                if _provider_domain(data, owner) == "sonos":
+                    continue
+                quality_key = (
+                    key.removesuffix(LEGACY_PREFER_WAV_FOR_LIVE_SOURCES_KEY)
+                    + CONF_LIVE_SOURCE_PLAYBACK_QUALITY
+                )
+                if values.get(quality_key) is None:
+                    values[quality_key] = (
+                        PlaybackQuality.LOSSLESS_UNCOMPRESSED.value
+                        if enabled
+                        else SAME_AS_PLAYBACK_QUALITY
+                    )
+    if changed:
+        LOGGER.info(
+            "Moved the live sources switch to the playback quality for live sources in the "
+            "player configuration(s)"
+        )
+    return changed
+
+
+def _migrate_flow_mode_to_playback_method(data: dict[str, Any]) -> bool:
+    """Move the stored flow mode switch of every player and protocol to its playback method."""
+    # a player record can hold a copy of a protocol's value under a prefixed key, like the
+    # removed output codec above
+    protocol_key_suffix = f"{CONF_PROTOCOL_KEY_SPLITTER}{LEGACY_FLOW_MODE_KEY}"
+    protocols = data.get(CONF_PLAYER_PROTOCOLS)
+    changed = False
+    for tree in (CONF_PLAYERS, CONF_PLAYER_PROTOCOLS):
+        records = data.get(tree)
+        if not isinstance(records, dict):
+            continue
+        for record in records.values():
+            if not isinstance(record, dict):
+                continue
+            values = record.get("values")
+            if not isinstance(values, dict):
+                continue
+            for key in [
+                key
+                for key in values
+                if key == LEGACY_FLOW_MODE_KEY or key.endswith(protocol_key_suffix)
+            ]:
+                flow_mode = values.pop(key)
+                changed = True
+                if not isinstance(flow_mode, bool):
+                    continue
+                owner: Any = record
+                if key != LEGACY_FLOW_MODE_KEY:
+                    protocol_id = key.removesuffix(protocol_key_suffix)
+                    owner = protocols.get(protocol_id) if isinstance(protocols, dict) else None
+                domain = _provider_domain(data, owner)
+                if domain in LEGACY_NON_HTTP_PROVIDERS:
+                    # these do not offer the switch, so a value they still hold is not in use
+                    continue
+                if flow_mode:
+                    method = PlaybackMethod.CONTINUOUS
+                elif domain == "raumfeld":
+                    # flow mode was on by default on Raumfeld, so off was the user's choice
+                    method = PlaybackMethod.PLAYER_QUEUE
+                else:
+                    # off was the default everywhere else, which the playback method keeps
+                    continue
+                method_key = key.removesuffix(LEGACY_FLOW_MODE_KEY) + CONF_PLAYBACK_METHOD
+                if values.get(method_key) is None:
+                    values[method_key] = method.value
+    if changed:
+        LOGGER.info(
+            "Moved the flow mode switch to the playback method in the player configuration(s)"
+        )
     return changed
 
 
@@ -1710,6 +2016,25 @@ def _migrate_milkdrop_drop_color_tint(data: dict[str, Any]) -> bool:
     return True
 
 
+def _migrate_acoustid_drop_api_key(data: dict[str, Any]) -> bool:
+    """Remove the stored API key value from every acoustid_lookup provider instance."""
+    all_provider_configs = data.get(CONF_PROVIDERS, {})
+    if not isinstance(all_provider_configs, dict):
+        return False
+    dropped = 0
+    for provider_cfg in all_provider_configs.values():
+        if not isinstance(provider_cfg, dict) or provider_cfg.get("domain") != "acoustid_lookup":
+            continue
+        stored = provider_cfg.get("values")
+        if isinstance(stored, dict) and "api_key" in stored:
+            del stored["api_key"]
+            dropped += 1
+    if not dropped:
+        return False
+    LOGGER.info("Removed %d unused AcoustID API key value(s)", dropped)
+    return True
+
+
 def _migrate_raumfeld_icy_basic(data: dict[str, Any]) -> bool:
     """
     Move Raumfeld players still on the former "full" ICY default to "basic", once.
@@ -1818,6 +2143,175 @@ def _migrate_artist_catalogue_selection(data: dict[str, Any]) -> bool:
     return True
 
 
+def _migrate_drop_smart_shuffle_optimize_smart_fades(data: dict[str, Any]) -> bool:
+    """Drop the stored value of the removed Smart Fades ordering switch from every queue config."""
+    core_cfg = data.get(CONF_CORE)
+    all_queue_configs = data.get(CONF_PLAYER_QUEUES)
+    records = [
+        core_cfg.get(CONF_PLAYER_QUEUES) if isinstance(core_cfg, dict) else None,
+        *(all_queue_configs.values() if isinstance(all_queue_configs, dict) else ()),
+    ]
+    changed = False
+    for record in records:
+        values = record.get("values") if isinstance(record, dict) else None
+        if isinstance(values, dict) and LEGACY_SMART_SHUFFLE_OPTIMIZE_SMART_FADES_KEY in values:
+            del values[LEGACY_SMART_SHUFFLE_OPTIMIZE_SMART_FADES_KEY]
+            changed = True
+    if changed:
+        LOGGER.info(
+            "Dropped the removed Smart Fades ordering setting from the queue configuration(s)"
+        )
+    return changed
+
+
+def _migrate_drop_click_actions(data: dict[str, Any]) -> bool:
+    """Drop the stored values of the removed global click actions from the queue config."""
+    core_cfg = data.get(CONF_CORE)
+    queue_cfg = core_cfg.get(CONF_PLAYER_QUEUES) if isinstance(core_cfg, dict) else None
+    values = queue_cfg.get("values") if isinstance(queue_cfg, dict) else None
+    if not isinstance(values, dict):
+        return False
+    dropped = [key for key in LEGACY_CLICK_ACTION_KEYS if key in values]
+    for key in dropped:
+        del values[key]
+    if dropped:
+        LOGGER.info("Dropped the removed click action settings from the queue configuration")
+    return bool(dropped)
+
+
+def _migrate_local_files_album_artist(data: dict[str, Any]) -> bool:
+    """
+    Move every Local files source to the album artist rule of the tracks of an album, once.
+
+    Guarded by CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED, which a new installation starts with and
+    which is claimed even when no source exists, so a source added afterwards reads nothing
+    again. Returns True when the settings were modified, including the first run's marker.
+    """
+    if data.get(CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED):
+        return False
+    all_provider_configs = data.get(CONF_PROVIDERS)
+    sources = 0
+    for provider_cfg in (
+        all_provider_configs.values() if isinstance(all_provider_configs, dict) else ()
+    ):
+        if (
+            not isinstance(provider_cfg, dict)
+            or provider_cfg.get("domain") not in FILESYSTEM_PROVIDER_DOMAINS
+        ):
+            continue
+        values = provider_cfg.setdefault("values", {})
+        if not isinstance(values, dict):
+            continue
+        if values.pop(LEGACY_MISSING_ALBUM_ARTIST_KEY, None) in (
+            LEGACY_MISSING_ALBUM_ARTIST_REREAD_VALUES
+        ):
+            values[CONF_REREAD_ALL_FILES_DUE] = True
+        values[CONF_VARIOUS_ARTISTS_REREAD_DUE] = True
+        sources += 1
+    if sources:
+        LOGGER.info("Moved %d Local files source(s) to the album artist of their tracks", sources)
+    data[CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED] = True
+    return True
+
+
+def _migrate_local_files_file_names(data: dict[str, Any]) -> bool:
+    """
+    Let every Local files source read the files again that were named by the file name, once.
+
+    Guarded by CONF_LOCAL_FILES_FILE_NAMES_MIGRATED, which a new installation starts with and
+    which is claimed even when no source exists, so a source added afterwards reads nothing
+    again. Returns True when the settings were modified, including the first run's marker.
+    """
+    if data.get(CONF_LOCAL_FILES_FILE_NAMES_MIGRATED):
+        return False
+    all_provider_configs = data.get(CONF_PROVIDERS)
+    sources = 0
+    for provider_cfg in (
+        all_provider_configs.values() if isinstance(all_provider_configs, dict) else ()
+    ):
+        if (
+            not isinstance(provider_cfg, dict)
+            or provider_cfg.get("domain") not in FILESYSTEM_PROVIDER_DOMAINS
+        ):
+            continue
+        values = provider_cfg.setdefault("values", {})
+        if not isinstance(values, dict):
+            continue
+        values[CONF_FILE_NAMES_REREAD_DUE] = True
+        sources += 1
+    if sources:
+        LOGGER.info("Let %d Local files source(s) read their files without tags again", sources)
+    data[CONF_LOCAL_FILES_FILE_NAMES_MIGRATED] = True
+    return True
+
+
+def _migrate_local_files_folder_names(data: dict[str, Any]) -> bool:
+    """
+    Let every Local files source read the files again that may take an album or artist now, once.
+
+    Guarded by CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED, which a new installation starts with and
+    which is claimed even when no source exists, so a source added afterwards reads nothing
+    again. Returns True when the settings were modified, including the first run's marker.
+    """
+    if data.get(CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED):
+        return False
+    all_provider_configs = data.get(CONF_PROVIDERS)
+    sources = 0
+    for provider_cfg in (
+        all_provider_configs.values() if isinstance(all_provider_configs, dict) else ()
+    ):
+        if (
+            not isinstance(provider_cfg, dict)
+            or provider_cfg.get("domain") not in FILESYSTEM_PROVIDER_DOMAINS
+        ):
+            continue
+        values = provider_cfg.setdefault("values", {})
+        if not isinstance(values, dict):
+            continue
+        values[CONF_FOLDER_NAMES_REREAD_DUE] = True
+        sources += 1
+    if sources:
+        LOGGER.info("Let %d Local files source(s) read their files without album again", sources)
+    data[CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED] = True
+    return True
+
+
+def _migrate_dynamic_volume_normalization_to_automatic(data: dict[str, Any]) -> bool:
+    """Move a stored Dynamic volume normalization method to Automatic."""
+    core_cfg = data.get(CONF_CORE)
+    streams_cfg = core_cfg.get("streams") if isinstance(core_cfg, dict) else None
+    values = streams_cfg.get("values") if isinstance(streams_cfg, dict) else None
+    if not isinstance(values, dict):
+        return False
+    changed = False
+    for key in (CONF_VOLUME_NORMALIZATION_TRACKS, CONF_VOLUME_NORMALIZATION_RADIO):
+        if values.get(key) == VolumeNormalizationMode.DYNAMIC.value:
+            values[key] = VolumeNormalizationMode.FALLBACK_DYNAMIC.value
+            changed = True
+    if changed:
+        LOGGER.info("Moved the Dynamic volume normalization method to Automatic")
+    return changed
+
+
+def _migrate_crossfade_duration_minimum(data: dict[str, Any]) -> bool:
+    """Raise a stored crossfade duration below MIN_CROSSFADE_DURATION to that minimum."""
+    core_cfg = data.get(CONF_CORE)
+    queues_cfg = core_cfg.get(CONF_PLAYER_QUEUES) if isinstance(core_cfg, dict) else None
+    values = queues_cfg.get("values") if isinstance(queues_cfg, dict) else None
+    if not isinstance(values, dict):
+        return False
+    duration = values.get(CONF_CROSSFADE_DURATION)
+    if not isinstance(duration, int | float) or duration >= MIN_CROSSFADE_DURATION:
+        return False
+    values[CONF_CROSSFADE_DURATION] = MIN_CROSSFADE_DURATION
+    LOGGER.info(
+        "Raised the crossfade duration from %s to %s seconds, the shortest one offered",
+        duration,
+        MIN_CROSSFADE_DURATION,
+    )
+    return True
+
+
 def _migrate_remove_retired_builtin_providers(data: dict[str, Any]) -> bool:
     """Remove the stored configs of the retired builtin providers."""
     all_provider_configs = data.get(CONF_PROVIDERS)
@@ -1864,6 +2358,85 @@ def _migrate_sendspin_one_output(data: dict[str, Any]) -> bool:
     except Exception:
         LOGGER.exception("Could not migrate the Sendspin outputs to one per player")
     data[CONF_SENDSPIN_ONE_OUTPUT_MIGRATED] = True
+    return True
+
+
+def _migrate_cast_sendspin_static_delays(data: dict[str, Any]) -> bool:
+    """
+    Lower every stored static delay of a Sendspin output for a Cast protocol, once.
+
+    The Sendspin Cast receiver that replaced the old one plays _LEGACY_CAST_RECEIVER_LATENESS_MS
+    earlier at the same static delay. A delay does not go below 0. Guarded by
+    CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED, which is claimed even when nothing moved, so a
+    value stored afterwards is kept. Returns True when the settings were modified, including
+    the first run's marker.
+    """
+    if data.get(CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED):
+        return False
+    migrated: list[str] = []
+    try:
+        for output_id, output in _sendspin_outputs(data).items():
+            values = output["values"]
+            # each delay with the carrier it belongs to: the one in use, then the set-aside ones
+            slots = [(values, _SENDSPIN_STATIC_DELAY, values[CONF_UNDERLYING_PLAYER_ID])]
+            set_aside = values.get(_SENDSPIN_BRIDGE_STATIC_DELAYS)
+            if isinstance(set_aside, dict):
+                slots += [(set_aside, carrier_id, carrier_id) for carrier_id in set_aside]
+            for owner, key, carrier_id in slots:
+                delay = owner.get(key)
+                if (
+                    not isinstance(delay, int)
+                    or delay <= 0
+                    or _provider_domain(data, data[CONF_PLAYER_PROTOCOLS].get(carrier_id))
+                    != "chromecast"
+                ):
+                    continue
+                owner[key] = max(0, delay - _LEGACY_CAST_RECEIVER_LATENESS_MS)
+                migrated.append(f"{output_id} ({delay} -> {owner[key]})")
+    except Exception:
+        LOGGER.exception("Could not lower the static delays of the Sendspin outputs on Cast")
+    if migrated:
+        LOGGER.info(
+            "Lowered the static delay of the Sendspin outputs on Cast by %s ms, which the new "
+            "Sendspin Cast receiver plays early otherwise: %s",
+            _LEGACY_CAST_RECEIVER_LATENESS_MS,
+            ", ".join(migrated),
+        )
+    data[CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED] = True
+    return True
+
+
+def _migrate_smart_fades_below_recommended(data: dict[str, Any]) -> bool:
+    """
+    Switch Smart Fades off once on a host below its recommended hardware.
+
+    Return True when the settings changed, which includes storing the marker on the first run.
+    """
+    if data.get(CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED):
+        return False
+    all_provider_configs = data.get(CONF_PROVIDERS)
+    if not isinstance(all_provider_configs, dict):
+        all_provider_configs = {}
+    enabled_configs = [
+        provider_cfg
+        for provider_cfg in all_provider_configs.values()
+        if isinstance(provider_cfg, dict)
+        and provider_cfg.get("domain") == "smart_fades"
+        and provider_cfg.get(CONF_ENABLED, True)
+    ]
+    if enabled_configs and not system_meets_requirements(
+        min_memory_gb=RECOMMENDED_RAM_GB, min_cpu_cores=RECOMMENDED_CPU_CORES
+    ):
+        for provider_cfg in enabled_configs:
+            provider_cfg[CONF_ENABLED] = False
+        LOGGER.warning(
+            "Turned Smart Fades off: this system is below its recommended hardware "
+            "(%.0fGB RAM, %d CPU cores). It can be turned on again in its provider settings.",
+            RECOMMENDED_RAM_GB,
+            RECOMMENDED_CPU_CORES,
+        )
+    # stored even when nothing changed, so Smart Fades turned on again afterwards stays on
+    data[CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED] = True
     return True
 
 
@@ -2047,6 +2620,89 @@ def _fold_sendspin_outputs(data: dict[str, Any], player_id: str, output_ids: lis
         kept_values.pop(_SENDSPIN_BRIDGE_STATIC_DELAYS, None)
     if _sendspin_carrier(data, protocols[kept_id])[0] not in ("chromecast", ""):
         kept_values.pop(CONF_PROTOCOL_EXPERIMENTAL_NOTE, None)
+
+
+def _migrate_sendspin_format_to_playback_quality(data: dict[str, Any]) -> bool:
+    """Move the stored Sendspin audio format of every player and protocol to its quality level."""
+    # a player record can hold a copy of a protocol's value under a prefixed key, like the
+    # removed output codec
+    protocol_key_suffix = f"{CONF_PROTOCOL_KEY_SPLITTER}{LEGACY_SENDSPIN_FORMAT_KEY}"
+    changed = False
+    for tree in (CONF_PLAYERS, CONF_PLAYER_PROTOCOLS):
+        records = data.get(tree)
+        if not isinstance(records, dict):
+            continue
+        for record in records.values():
+            if not isinstance(record, dict):
+                continue
+            values = record.get("values")
+            if not isinstance(values, dict):
+                continue
+            for key in [
+                key
+                for key in values
+                if key == LEGACY_SENDSPIN_FORMAT_KEY or key.endswith(protocol_key_suffix)
+            ]:
+                audio_format = values.pop(key)
+                changed = True
+                # "automatic" stores no level: the default is the codec the client prefers
+                if not isinstance(audio_format, str) or ":" not in audio_format:
+                    continue
+                codec = audio_format.split(":", 1)[0]
+                if (quality := LEGACY_SENDSPIN_CODEC_PLAYBACK_QUALITY.get(codec)) is None:
+                    continue
+                quality_key = key.removesuffix(LEGACY_SENDSPIN_FORMAT_KEY) + CONF_PLAYBACK_QUALITY
+                if values.get(quality_key) is None:
+                    values[quality_key] = quality
+    if changed:
+        LOGGER.info(
+            "Moved the Sendspin audio format to the playback quality in the player configuration(s)"
+        )
+    return changed
+
+
+def _migrate_drop_derived_protocol_output_channels(data: dict[str, Any]) -> bool:
+    """Drop the stored output channels of every protocol that rides on another protocol."""
+    protocols = data.get(CONF_PLAYER_PROTOCOLS)
+    if not isinstance(protocols, dict):
+        return False
+    derived_ids = {
+        protocol_id
+        for protocol_id, record in protocols.items()
+        if isinstance(record, dict)
+        and isinstance(values := record.get("values"), dict)
+        and isinstance(values.get(CONF_UNDERLYING_PLAYER_ID), str)
+        and values[CONF_UNDERLYING_PLAYER_ID]
+    }
+    # a player record can hold a copy of a protocol's value under a prefixed key, like the
+    # removed output codec
+    derived_keys = {
+        f"{protocol_id}{CONF_PROTOCOL_KEY_SPLITTER}{CONF_OUTPUT_CHANNELS}"
+        for protocol_id in derived_ids
+    }
+    changed = False
+    for tree in (CONF_PLAYERS, CONF_PLAYER_PROTOCOLS):
+        records = data.get(tree)
+        if not isinstance(records, dict):
+            continue
+        for record_id, record in records.items():
+            if not isinstance(record, dict):
+                continue
+            values = record.get("values")
+            if not isinstance(values, dict):
+                continue
+            drop_keys = derived_keys
+            if tree == CONF_PLAYER_PROTOCOLS and record_id in derived_ids:
+                drop_keys = {*derived_keys, CONF_OUTPUT_CHANNELS}
+            for key in drop_keys & values.keys():
+                del values[key]
+                changed = True
+    if changed:
+        LOGGER.info(
+            "Dropped the output channels of the protocol(s) that ride on another protocol, "
+            "they play the output channels of that protocol"
+        )
+    return changed
 
 
 def _read_feature_engine_picks(

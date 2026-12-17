@@ -18,9 +18,10 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from music_assistant_models.errors import InvalidDataError
+from mutagen._vorbis import VCommentDict
 from mutagen.apev2 import APEv2
 from mutagen.flac import FLAC
-from mutagen.id3 import ID3, TCOM, TDOR, TDRC, TPE2, TXXX, UFID
+from mutagen.id3 import ID3, TCOM, TDOR, TDRC, TPE2, TSST, TXXX, UFID
 from mutagen.mp4 import MP4, MP4FreeForm
 from PIL import Image
 
@@ -427,6 +428,42 @@ async def test_parse_metadata_from_filename() -> None:
     assert _tags.musicbrainz_artistids == ()
     assert _tags.musicbrainz_releasegroupid is None
     assert _tags.musicbrainz_recordingid is None
+
+
+@pytest.mark.parametrize(
+    ("filename", "title", "artists", "track"),
+    [
+        ("/music/Mr. Brightside.mp3", "Mr. Brightside", (UNKNOWN_ARTIST,), None),
+        ("/music/Dr. Dre - Still D.R.E..flac", "Still D.R.E.", ("Dr. Dre",), None),
+        ("/music/01 - Title (feat. X).mp3", "Title (feat. X)", ("01",), 1),
+        ("/music/My.Song.v2.mp3", "My.Song.v2", (UNKNOWN_ARTIST,), None),
+        # a stream: its query is no part of the name
+        ("https://example.com/files/Song.mp3?token=a.b.c", "Song", (UNKNOWN_ARTIST,), None),
+        ("https://example.com/live/", "live", (UNKNOWN_ARTIST,), None),
+        # no path to name it by
+        ("http://radio.example.com", "", (UNKNOWN_ARTIST,), None),
+    ],
+)
+def test_the_file_name_fallback_reads_the_whole_name(
+    filename: str, title: str, artists: tuple[str, ...], track: int | None
+) -> None:
+    """Without tags, the name of the file is read up to its extension, not its first dot."""
+    audio_tags = tags.AudioTags(
+        raw={},
+        sample_rate=44100,
+        channels=2,
+        bits_per_sample=16,
+        format="mp3",
+        bit_rate=None,
+        duration=180.0,
+        tags={},
+        has_cover_image=False,
+        filename=filename,
+    )
+
+    assert audio_tags.title == title
+    assert audio_tags.artists == artists
+    assert audio_tags.track == track
 
 
 async def test_parse_metadata_from_invalid_filename() -> None:
@@ -1407,6 +1444,36 @@ def _tags_with(raw_tags: dict[str, str]) -> tags.AudioTags:
         has_cover_image=False,
         filename="track.flac",
     )
+
+
+@pytest.mark.parametrize(
+    ("raw_tags", "expected"),
+    [
+        ({}, None),
+        ({"discsubtitle": ""}, None),
+        ({"discsubtitle": "   "}, None),
+        ({"discsubtitle": "  Act I; Part A  "}, "Act I; Part A"),
+        ({"tsst": "Act II"}, "Act II"),
+    ],
+)
+def test_disc_subtitle(raw_tags: dict[str, str], expected: str | None) -> None:
+    """Named discs are optional text, not a list of artists or a track subtitle."""
+    assert _tags_with(raw_tags).disc_subtitle == expected
+
+
+def test_disc_subtitle_tag_formats() -> None:
+    """Read ID3v2.4, Vorbis comments, APEv2 and Picard's MP4 freeform convention."""
+    id3 = ID3()  # type: ignore[no-untyped-call]
+    id3.add(TSST(encoding=3, text=["Act I"]))  # type: ignore[no-untyped-call]
+    assert _parse_id3_tags(id3)["discsubtitle"] == "Act I"
+    mp4 = {"----:com.apple.iTunes:DISCSUBTITLE": [MP4FreeForm(b"Act II")]}  # type: ignore[no-untyped-call]
+    assert _parse_mp4_tags(mp4)["discsubtitle"] == "Act II"  # type: ignore[arg-type]
+    vorbis = VCommentDict()  # type: ignore[no-untyped-call]
+    vorbis["discsubtitle"] = ["Act III"]
+    assert _parse_vorbis_tags(vorbis)["discsubtitle"] == "Act III"
+    apev2 = APEv2()  # type: ignore[no-untyped-call]
+    apev2["DiscSubtitle"] = "Act IV"
+    assert _parse_apev2_tags(apev2)["discsubtitle"] == "Act IV"
 
 
 @pytest.mark.parametrize(

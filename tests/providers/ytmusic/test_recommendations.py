@@ -123,6 +123,8 @@ async def test_get_recommendations_returns_rows_without_items(
         f"{provider.instance_id}_mixed_for_you",
     ]
     assert all(len(f.items) == 0 for f in result)
+    # only the personal mixes are on by default, every home feed section is off
+    assert [f.enabled_by_default for f in result] == [False, False, True]
     assert result[0].name == "Listen again"
     mixed_row = result[2]
     assert mixed_row.name == "Mixed for you"

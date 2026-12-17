@@ -18,6 +18,9 @@
       "option_descriptions": {
         "standard": "Always available, on any account.",
         "high": "Requires an active Pandora subscription; otherwise playback falls back to Standard."
+      },
+      "disabled_reasons": {
+        "high": "Your Pandora account does not include high quality audio."
       }
     },
     "socks_url": {

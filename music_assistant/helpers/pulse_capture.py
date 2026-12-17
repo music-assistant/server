@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import logging
+import os
 import shutil
 import threading
 import uuid
@@ -459,6 +460,17 @@ class PipeSink:
         """Resume a suspended sink."""
         await self._set_suspended(False)
 
+    async def discard_unread_audio(self) -> int:
+        """
+        Throw away the audio waiting unread in the FIFO.
+
+        Call it only while nothing reads the FIFO, e.g. just before a new reader opens it:
+        it takes the audio a reader would get.
+
+        :return: The number of bytes thrown away.
+        """
+        return await asyncio.to_thread(_drain_fifo, self._fifo_path)
+
     async def unload(self) -> None:
         """
         Unload the sink's module and remove its FIFO (idempotent).
@@ -820,3 +832,20 @@ def _get_full_lib() -> ctypes.CDLL:
     if _full_lib is None:
         _full_lib = _load_full_lib()
     return _full_lib
+
+
+def _drain_fifo(fifo_path: Path) -> int:
+    """Read and drop whatever a FIFO holds right now, without waiting for more."""
+    try:
+        fd = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return 0
+    drained = 0
+    try:
+        while chunk := os.read(fd, 65536):
+            drained += len(chunk)
+    except BlockingIOError:
+        pass
+    finally:
+        os.close(fd)
+    return drained

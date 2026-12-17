@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, PropertyMock, patch
 
@@ -24,6 +26,7 @@ from music_assistant.constants import (
     DB_TABLE_PROVIDER_MAPPINGS,
 )
 from music_assistant.controllers.metadata import MetaDataController
+from music_assistant.controllers.metadata import controller as metadata_controller
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.musicbrainz.models import (
     MusicBrainzArtist,
@@ -38,6 +41,8 @@ from music_assistant.providers.musicbrainz.models import (
 from music_assistant.providers.musicbrainz.provider import IdentifiedArtist, MusicbrainzProvider
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
     from music_assistant.mass import MusicAssistant
 
 RELEASE_ID = "5d9c6e8a-1c3b-4f2e-9a7d-2b8c4e6f0a11"
@@ -150,8 +155,8 @@ def _release() -> MusicBrainzRelease:
     )
 
 
-async def _add_spotify_album(mass: MusicAssistant) -> Album:
-    """Store an album that came in from Spotify with its two tracks and return it."""
+async def _add_spotify_album(mass: MusicAssistant, with_tracks: bool = True) -> Album:
+    """Store an album that came in from Spotify, with its two tracks unless told not to."""
     artist = await mass.music.artists.add_item_to_library(
         Artist(
             item_id="0",
@@ -171,7 +176,16 @@ async def _add_spotify_album(mass: MusicAssistant) -> Album:
             external_ids={(ExternalID.BARCODE, BARCODE)},
         )
     )
-    for number in (1, 2):
+    if with_tracks:
+        await _add_spotify_tracks(mass, album)
+    return album
+
+
+async def _add_spotify_tracks(
+    mass: MusicAssistant, album: Album, numbers: tuple[int, ...] = (1, 2)
+) -> None:
+    """Store the given tracks of a Spotify album, which carry no ISRC."""
+    for number in numbers:
         await mass.music.tracks.add_item_to_library(
             Track(
                 item_id="0",
@@ -180,12 +194,11 @@ async def _add_spotify_album(mass: MusicAssistant) -> Album:
                 duration=200 + number,
                 disc_number=1,
                 track_number=number,
-                artists=UniqueList([artist]),
+                artists=UniqueList(album.artists),
                 album=album,
                 provider_mappings={_spotify(f"sp-{number}")},
             )
         )
-    return album
 
 
 async def test_album_is_identified_and_linked_through_musicbrainz(mass: MusicAssistant) -> None:
@@ -584,3 +597,217 @@ async def test_set_identifiers_joins_tracks_of_one_recording(mass: MusicAssistan
     )
 
     assert sorted(await _track_domains(mass), key=len) == [{"spotify"}, {"spotify", "tidal"}]
+
+
+async def _add_identified_spotify_album(mass: MusicAssistant) -> Album:
+    """Store the Spotify album without tracks and have MusicBrainz identify it."""
+    mass._providers[TIDAL_INSTANCE] = _TidalStub(mass)
+    album = await _add_spotify_album(mass, with_tracks=False)
+    with (
+        patch.object(MusicbrainzProvider, "resolve_release", AsyncMock(return_value=_release())),
+        patch.object(MetaDataController, "providers", new_callable=PropertyMock, return_value=[]),
+    ):
+        await mass.metadata._update_album_metadata(album, force_refresh=True)
+    return album
+
+
+async def test_tracks_added_after_the_album_lookup_take_the_release_recordings(
+    mass: MusicAssistant,
+) -> None:
+    """Tracks joining an identified album later are linked like its other tracks."""
+    album = await _add_identified_spotify_album(mass)
+    # the third is on neither the release nor Tidal's tracklist
+    await _add_spotify_tracks(mass, album, (1, 2, 3))
+
+    recording_details = AsyncMock()
+    with (
+        patch.object(metadata_controller, "MUSICBRAINZ_LINK_ITEM_INTERVAL", 0),
+        patch.object(
+            MusicbrainzProvider, "get_release_details", AsyncMock(return_value=_release())
+        ),
+        patch.object(MusicbrainzProvider, "get_recording_details", recording_details),
+        # on their own the tracks are unknown to MusicBrainz
+        patch.object(MusicbrainzProvider, "get_mbid_by_url", AsyncMock(return_value=None)),
+        patch.object(MusicbrainzProvider, "search", AsyncMock(return_value=None)),
+    ):
+        await mass.metadata._link_library_to_musicbrainz()
+
+    tracks = sorted(
+        await mass.music.albums.get_library_album_tracks(int(album.item_id)),
+        key=lambda x: x.track_number,
+    )
+    assert [track.mbid for track in tracks] == [*RECORDING_IDS, None]
+    assert [{x.provider_domain for x in track.provider_mappings} for track in tracks] == [
+        {"spotify", "tidal"},
+        {"spotify", "tidal"},
+        {"spotify"},
+    ]
+    # the release names the recordings, so none is asked for on its own
+    recording_details.assert_not_awaited()
+
+
+async def test_late_track_survives_joining_another_track_of_its_recording(
+    mass: MusicAssistant,
+) -> None:
+    """A late track looked up on its own stays when another track is the same recording."""
+    album = await _add_identified_spotify_album(mass)
+    await _add_spotify_tracks(mass, album, (1,))
+    spotify_track = (await mass.music.albums.get_library_album_tracks(album.item_id))[0]
+    await _add_tidal_track(mass, album, 1)
+
+    with patch.object(
+        MusicbrainzProvider, "get_release_details", AsyncMock(return_value=_release())
+    ):
+        await mass.metadata.link_item_to_musicbrainz(spotify_track)
+
+    tracks = await mass.music.albums.get_library_album_tracks(album.item_id)
+    assert [(track.item_id, track.mbid) for track in tracks] == [
+        (spotify_track.item_id, RECORDING_IDS[0])
+    ]
+    assert {x.provider_domain for x in tracks[0].provider_mappings} == {"spotify", "tidal"}
+
+
+SPOTIFY_INSTANCE = "spotify--test"
+
+
+class _SpotifyStub(MusicProvider):
+    """A loaded Spotify instance that imports the tracks of an added album."""
+
+    def __init__(self, mass: MusicAssistant) -> None:
+        manifest = ProviderManifest(
+            type=ProviderType.MUSIC,
+            domain="spotify",
+            name="Spotify",
+            description="Spotify",
+            codeowners=["@music-assistant"],
+        )
+        config = ProviderConfig(
+            values={},
+            type=ProviderType.MUSIC,
+            domain="spotify",
+            instance_id=SPOTIFY_INSTANCE,
+            name="Spotify",
+        )
+        super().__init__(mass, manifest, config)
+        self.available = True
+        # the "import album tracks" option of the provider
+        self.album_tracks_import = True
+
+    def library_sync_album_tracks_enabled(self) -> bool:
+        """Return whether the tracks of a library album are imported too."""
+        return self.album_tracks_import
+
+    async def get_library_albums(self) -> AsyncGenerator[Album]:
+        """Yield the one album in the user's Spotify library."""
+        yield await self.get_album("sp-album")
+
+    async def get_album(self, prov_album_id: str) -> Album:
+        """Return the album."""
+        return Album(
+            item_id=prov_album_id,
+            provider=SPOTIFY_INSTANCE,
+            name="In Rainbows",
+            album_type=AlbumType.ALBUM,
+            artists=UniqueList([self._artist()]),
+            provider_mappings={self._mapping(prov_album_id)},
+            external_ids={(ExternalID.BARCODE, BARCODE)},
+        )
+
+    async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
+        """Return the album's tracks, which carry no ISRC, after a network round trip."""
+        await asyncio.sleep(0)
+        return [
+            Track(
+                item_id=f"sp-{number}",
+                provider=SPOTIFY_INSTANCE,
+                name=f"Track {number}",
+                duration=200 + number,
+                disc_number=1,
+                track_number=number,
+                artists=UniqueList([self._artist()]),
+                provider_mappings={self._mapping(f"sp-{number}")},
+            )
+            for number in (1, 2)
+        ]
+
+    def _artist(self) -> Artist:
+        """Return the album's artist."""
+        return Artist(
+            item_id="sp-artist",
+            provider=SPOTIFY_INSTANCE,
+            name="Radiohead",
+            provider_mappings={self._mapping("sp-artist")},
+        )
+
+    def _mapping(self, item_id: str) -> ProviderMapping:
+        """Return the provider mapping of an item."""
+        return ProviderMapping(
+            item_id=item_id, provider_domain="spotify", provider_instance=SPOTIFY_INSTANCE
+        )
+
+
+async def test_album_added_with_track_import_links_its_tracks(mass: MusicAssistant) -> None:
+    """An album added with its track import has its tracks linked by its own lookup."""
+    spotify = _SpotifyStub(mass)
+    mass._providers[SPOTIFY_INSTANCE] = spotify
+
+    with (
+        patch.object(MusicbrainzProvider, "resolve_release", AsyncMock(return_value=_release())),
+        patch.object(MetaDataController, "providers", new_callable=PropertyMock, return_value=[]),
+    ):
+        album = await mass.music.add_item_to_library(await spotify.get_album("sp-album"))
+
+    tracks = sorted(
+        await mass.music.albums.get_library_album_tracks(int(album.item_id)),
+        key=lambda x: x.track_number,
+    )
+    assert [track.mbid for track in tracks] == list(RECORDING_IDS)
+
+
+async def test_turning_on_album_track_import_links_the_tracks_of_an_identified_album(
+    mass: MusicAssistant,
+) -> None:
+    """Tracks a later sync imports for an album identified without them are linked."""
+    spotify = _SpotifyStub(mass)
+    spotify.album_tracks_import = False
+    mass._providers[SPOTIFY_INSTANCE] = spotify
+    mass._providers[TIDAL_INSTANCE] = _TidalStub(mass)
+    musicbrainz_patches = (
+        patch.object(metadata_controller, "MUSICBRAINZ_LINK_ITEM_INTERVAL", 0),
+        patch.object(MusicbrainzProvider, "resolve_release", AsyncMock(return_value=_release())),
+        patch.object(
+            MusicbrainzProvider, "get_release_details", AsyncMock(return_value=_release())
+        ),
+        # on their own the tracks are unknown to MusicBrainz
+        patch.object(MusicbrainzProvider, "get_mbid_by_url", AsyncMock(return_value=None)),
+        patch.object(MusicbrainzProvider, "search", AsyncMock(return_value=None)),
+        patch.object(MetaDataController, "providers", new_callable=PropertyMock, return_value=[]),
+    )
+
+    # the first sync brings in the album alone, which MusicBrainz then identifies
+    await spotify._sync_library_albums()
+    (album,) = await mass.music.albums.library_items()
+    with contextlib.ExitStack() as stack:
+        for musicbrainz_patch in musicbrainz_patches:
+            stack.enter_context(musicbrainz_patch)
+        await mass.metadata._link_library_to_musicbrainz()
+    assert (await mass.music.albums.get_library_item(album.item_id)).mbid == RELEASE_ID
+    assert await mass.music.albums.get_library_album_tracks(album.item_id) == []
+
+    # with the option turned on, the next sync imports the tracks of the album it already had
+    spotify.album_tracks_import = True
+    await spotify._sync_library_albums()
+    with contextlib.ExitStack() as stack:
+        for musicbrainz_patch in musicbrainz_patches:
+            stack.enter_context(musicbrainz_patch)
+        await mass.metadata._link_library_to_musicbrainz()
+
+    tracks = sorted(
+        await mass.music.albums.get_library_album_tracks(album.item_id),
+        key=lambda x: x.track_number,
+    )
+    assert [track.mbid for track in tracks] == list(RECORDING_IDS)
+    assert [{x.provider_domain for x in track.provider_mappings} for track in tracks] == [
+        {"spotify", "tidal"},
+        {"spotify", "tidal"},
+    ]

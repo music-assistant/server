@@ -26,6 +26,7 @@ from music_assistant_models.errors import (
     MediaNotFoundError,
     ProviderUnavailableError,
 )
+from music_assistant_models.unique_list import UniqueList
 from PIL import Image, UnidentifiedImageError
 
 from music_assistant.constants import APPLICATION_NAME, CONF_PROVIDERS
@@ -35,6 +36,9 @@ from music_assistant.helpers.tags import get_embedded_image
 from music_assistant.helpers.util import join_task
 
 if TYPE_CHECKING:
+    from collections.abc import Collection, Iterable
+
+    from music_assistant_models.media_items import MediaItemImage
     from PIL.Image import Image as ImageClass
 
     from music_assistant.mass import MusicAssistant
@@ -107,13 +111,18 @@ _CUSTOM_IMAGE_FORMAT_EXTENSIONS: dict[str, str] = {"JPEG": "jpg", "MPO": "jpg"}
 
 def is_svg_data(data: bytes) -> bool:
     """Return True when the given bytes appear to be an SVG image."""
-    if not data:
-        return False
-    # the root <svg> may be preceded by an xml declaration, doctype or comment
-    sample = data[:1024].lstrip()
-    if not sample[:64].lower().startswith((b"<?xml", b"<svg", b"<!--", b"<!doctype")):
-        return False
-    return b"<svg" in sample.lower()
+    # the root <svg> may be preceded by a byte order mark, xml declaration, comments and
+    # an svg doctype; each of those is skipped by finding its end, which keeps this linear
+    sample = data[:1024].removeprefix(b"\xef\xbb\xbf").lower()
+    pos = 0
+    while pos >= 0:
+        while sample[pos : pos + 1].isspace():
+            pos += 1
+        if sample.startswith(b"<svg", pos):
+            after_name = sample[pos + 4 : pos + 5]
+            return after_name in (b">", b"/") or after_name.isspace()
+        pos = _svg_prolog_end(sample, pos)
+    return False
 
 
 def detect_image_content_format(data: bytes) -> str | None:
@@ -166,6 +175,33 @@ def create_thumb_hash(provider: str, path_or_url: str) -> str:
     """Create a safe filesystem hash from provider and image path."""
     raw = f"{provider}/{path_or_url}"
     return hashlib.sha256(raw.encode(), usedforsecurity=False).hexdigest()
+
+
+def replace_provider_images(
+    images: Iterable[MediaItemImage],
+    provider_ids: Collection[str],
+    new_images: Iterable[MediaItemImage],
+) -> UniqueList[MediaItemImage] | None:
+    """
+    Return the images with a provider's images swapped for the ones it supplies now.
+
+    Only the image types in the new images are swapped, so an empty list of new images keeps
+    everything. The new images take the place of the provider's first swapped image. Images
+    of other providers and of other types stay. Returns None when nothing changes.
+
+    :param images: The stored images.
+    :param provider_ids: The ids the provider's images are tagged with.
+    :param new_images: The images the provider supplies now.
+    """
+    stored = list(images)
+    new_own = [img for img in new_images if img.provider in provider_ids]
+    new_types = {img.type for img in new_own}
+    old_own = [img for img in stored if img.provider in provider_ids and img.type in new_types]
+    if old_own == new_own:
+        return None
+    position = stored.index(old_own[0]) if old_own else len(stored)
+    kept = [img for img in stored if img not in old_own]
+    return UniqueList([*kept[:position], *new_own, *kept[position:]])
 
 
 def _thumb_cache_filename(
@@ -973,3 +1009,23 @@ async def _write_thumb_to_disk(
     finally:
         with contextlib.suppress(OSError):
             await asyncio.to_thread(Path(temp_filepath).unlink)
+
+
+def _svg_prolog_end(sample: bytes, pos: int) -> int:
+    """Return the index after the svg prolog part at pos, or -1 when there is none."""
+    if sample.startswith(b"<?xml", pos):
+        end = sample.find(b"?>", pos)
+        return -1 if end < 0 else end + 2
+    if sample.startswith(b"<!--", pos):
+        end = sample.find(b"-->", pos + 4)
+        return -1 if end < 0 else end + 3
+    if sample.startswith(b"<!doctype", pos) and sample[pos + 9 : pos + 20].lstrip().startswith(
+        b"svg"
+    ):
+        end = sample.find(b">", pos)
+        # an internal subset in [...] may hold '>' characters of its own
+        if end >= 0 and (subset := sample.find(b"[", pos, end)) >= 0:
+            subset_end = sample.find(b"]", subset)
+            end = sample.find(b">", subset_end) if subset_end >= 0 else -1
+        return -1 if end < 0 else end + 1
+    return -1

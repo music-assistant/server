@@ -15,6 +15,7 @@ import music_assistant.models.music_provider as music_provider_mod
 from music_assistant.models.music_provider import (
     DEFAULT_MAX_CONCURRENT_STREAMS,
     MusicProvider,
+    ProviderPlayingElsewhereError,
     ProviderStreamHeldError,
     ProviderStreamLimitError,
 )
@@ -159,6 +160,29 @@ def test_a_held_stream_slot_names_the_player_and_stays_a_capacity_error() -> Non
     }
     assert err.provider_instance == "test_provider--1"
     assert err.limit == 1
+
+
+def test_an_account_playing_elsewhere_names_the_device_and_stays_a_capacity_error() -> None:
+    """The refusal names the device outside Music Assistant, and no player to stop."""
+    provider = _make_provider(_SingleStreamProvider)
+
+    err = ProviderPlayingElsewhereError(provider, "Phone")
+
+    assert isinstance(err, ProviderStreamLimitError)
+    assert not isinstance(err, ProviderStreamHeldError)
+    assert str(err) == "Test Provider is already playing on Phone"
+    assert err.translation_key == "provider_stream_held"
+    assert err.translation_args == ["Test Provider", "Phone"]
+    assert err.data is None
+    assert err.provider_instance == "test_provider--1"
+    assert err.limit == 1
+
+
+async def test_a_provider_knows_of_no_playback_elsewhere_by_default() -> None:
+    """A provider that does not tell where its account plays never holds a stream back."""
+    provider = _make_provider(_SingleStreamProvider)
+
+    assert await provider.playing_elsewhere(alternative_available=True) is None
 
 
 async def test_stream_slot_is_granted_once_released() -> None:

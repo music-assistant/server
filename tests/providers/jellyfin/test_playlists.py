@@ -3,7 +3,7 @@
 import asyncio
 import json
 import logging
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from copy import copy
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -18,6 +18,7 @@ from music_assistant_models.enums import MediaType, ProviderFeature
 from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.media_items import ItemMapping, Playlist
 
+from music_assistant.helpers.playlists import move_playlist_block
 from music_assistant.providers.jellyfin import SUPPORTED_FEATURES, JellyfinProvider
 
 if TYPE_CHECKING:
@@ -32,6 +33,8 @@ async def playlist_server(
 ) -> AsyncGenerator[tuple[JellyfinProvider, dict[str, Any]]]:
     """Serve a duplicate-containing playlist and the connected user's permissions."""
     app, state = _playlist_app()
+    move_route = "/jellyfin/Playlists/playlist/Items/{entry_id}/Move/{new_index}"
+    app.router.add_post(move_route, _move_handler(state))
     server = await aiohttp_server(app)
     async with aiohttp.ClientSession() as session:
         config = SessionConfiguration(
@@ -208,7 +211,7 @@ async def test_edit_invalidates_all_playlist_pages(
     await provider.remove_playlist_tracks("playlist", (1,))
     assert len(await provider.get_playlist_tracks("playlist", 0)) == 100
     assert len(await provider.get_playlist_tracks("playlist", 1)) == 4
-    assert state["reads"] == [0, 0, 100]
+    assert state["reads"] == [0, 100, 0, 100]
     assert await cache.get("sync-tracks", provider=provider.instance_id, category=1) == ["keep"]
     assert await cache.get("other-playlist", provider=provider.instance_id) == ["keep"]
 
@@ -235,7 +238,7 @@ async def test_large_removal_resolves_before_batches(
     await provider.remove_playlist_tracks("playlist", tuple(range(1, 501)))
     assert state["items"] == original[500:]
     assert len(state["writes"]) > 1
-    assert state["reads_at_write"] == [5] * len(state["writes"])
+    assert state["reads_at_write"] == [6] * len(state["writes"])
     assert max(state["request_sizes"]) < 8192
 
 
@@ -287,6 +290,81 @@ async def test_listing_permissions_have_bounded_concurrency(
         result = await task
     assert result == [p["Id"] for p in state["playlists"]]
     assert state["permission_peak"] <= 5
+
+
+@pytest.mark.parametrize(
+    ("positions", "to_position"),
+    [([2], 5), ([5], 1), ([4], 3), ([2, 3], 1), ([1, 4], None), ([102, 104], 2)],
+)
+async def test_move_tracks(
+    playlist_server: tuple[JellyfinProvider, dict[str, Any]],
+    positions: list[int],
+    to_position: int | None,
+) -> None:
+    """Reorder single tracks and blocks through Jellyfin's native Move call."""
+    provider, state = playlist_server
+    for index, item in enumerate(state["items"]):
+        item["PlaylistItemId"] = f"entry-{index}"
+    before = [x["PlaylistItemId"] for x in state["items"]]
+    if to_position is None:
+        await provider.move_playlist_tracks("playlist", positions)
+        to_position = len(before) - len(positions) + 1
+    elif len(positions) == 1:
+        await provider.move_playlist_track("playlist", positions[0], to_position)
+    else:
+        await provider.move_playlist_tracks("playlist", positions, to_position)
+    expected = move_playlist_block(before, positions, to_position)
+    assert [x["PlaylistItemId"] for x in state["items"]] == expected
+    assert all(method == "MOVE" for method, _query in state["writes"])
+
+
+@pytest.mark.parametrize(
+    ("from_position", "to_position", "allowed"),
+    [(1, 3, True), (4, 1, False), (2, 5, False), (5, 6, True)],
+)
+async def test_move_repeated_copies(
+    playlist_server: tuple[JellyfinProvider, dict[str, Any]],
+    from_position: int,
+    to_position: int,
+    allowed: bool,
+) -> None:
+    """Refuse moves Jellyfin would apply to another copy of a repeated track."""
+    provider, state = playlist_server
+    state["items"] = _entries("A", "B", "C", "A", "D", "E")
+    before = [x["PlaylistItemId"] for x in state["items"]]
+    if not allowed:
+        with pytest.raises(InvalidDataError):
+            await provider.move_playlist_track("playlist", from_position, to_position)
+        assert not state["writes"]
+        return
+    await provider.move_playlist_track("playlist", from_position, to_position)
+    expected = move_playlist_block(before, [from_position], to_position)
+    assert [x["PlaylistItemId"] for x in state["items"]] == expected
+
+
+@pytest.mark.parametrize(("positions", "allowed"), [((4,), False), ((1, 4), True), ((2,), True)])
+async def test_remove_repeated_copies(
+    playlist_server: tuple[JellyfinProvider, dict[str, Any]],
+    positions: tuple[int, ...],
+    allowed: bool,
+) -> None:
+    """Refuse removing only some copies, since Jellyfin removes every copy of a track."""
+    provider, state = playlist_server
+    state["items"] = _entries("A", "B", "C", "A")
+    if not allowed:
+        with pytest.raises(InvalidDataError):
+            await provider.remove_playlist_tracks("playlist", positions)
+        assert not state["writes"]
+        return
+    await provider.remove_playlist_tracks("playlist", positions)
+    removed = {"ABCA"[position - 1] for position in positions}
+    assert state["writes"] == [("DELETE", {"entryIds": ",".join(sorted(removed))})]
+
+
+def _entries(*entry_ids: str) -> list[dict[str, Any]]:
+    """Build playlist entries whose entry ids repeat like Jellyfin's do for repeated tracks."""
+    track = json.loads((Path(__file__).parent / "fixtures/tracks/do_i_wanna_know.json").read_text())
+    return [{**track, "Id": entry_id, "PlaylistItemId": entry_id} for entry_id in entry_ids]
 
 
 def _playlist_app() -> tuple[web.Application, dict[str, Any]]:
@@ -509,3 +587,28 @@ def _assert_readonly_fallback(items: list[Playlist | ItemMapping], read_path: st
     for item in items:
         assert isinstance(item, Playlist)
         assert item.is_editable == (item.item_id != "playlist-0")
+
+
+def _move_handler(state: dict[str, Any]) -> Callable[[web.Request], Awaitable[web.Response]]:
+    """Build a Move endpoint that mirrors Jellyfin's lookup of entries by their first id."""
+
+    async def move(request: web.Request) -> web.Response:
+        assert 'Token="test-token"' in request.headers["Authorization"]
+        if not state["can_edit"]:
+            return web.Response(status=403)
+        entry_id = request.match_info["entry_id"]
+        new_index = int(request.match_info["new_index"])
+        state["writes"].append(("MOVE", {"entry": entry_id, "index": str(new_index)}))
+        ids = [x["PlaylistItemId"] for x in state["items"]]
+        if ids.index(entry_id) == new_index:
+            return web.Response(status=204)
+        prior = ids.index(ids[max(new_index - 1, 0)])
+        adjusted = prior + 1 if new_index else max(prior - 1, 0)
+        item = state["items"].pop(ids.index(entry_id))
+        if new_index >= len(state["items"]):
+            state["items"].append(item)
+        else:
+            state["items"].insert(adjusted, item)
+        return web.Response(status=204)
+
+    return move

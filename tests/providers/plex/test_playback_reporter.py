@@ -24,13 +24,14 @@ def _report(
     seconds_played: int = 30,
     player_id: str | None = "player1",
     media_type: MediaType = MediaType.TRACK,
+    duration: float = 180,
 ) -> MediaItemPlaybackProgressReport:
     """Return a playback progress report of a track."""
     return MediaItemPlaybackProgressReport(
         uri=f"{INSTANCE_ID}://track/101",
         media_type=media_type,
         name="Track",
-        duration=180,
+        duration=duration,
         seconds_played=seconds_played,
         fully_played=False,
         is_playing=True,
@@ -322,3 +323,16 @@ async def test_provider_reports_the_tracks_it_streamed(
     else:
         provider.playback_reporter.report.assert_not_awaited()
     provider.playback_reporter.stop.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    ("duration", "sent"), [(180, "180000"), (180.0, "180000"), (256.013, "256013")]
+)
+async def test_duration_is_sent_in_whole_milliseconds(duration: float, sent: str) -> None:
+    """The Plex server gets the duration in milliseconds, the fraction of a second included."""
+    reporter = _reporter()
+
+    await reporter.report(_report(duration=duration), TRACK_1, PlaybackState.PLAYING)
+
+    [(params, _)] = _sent(reporter)
+    assert params["duration"] == sent

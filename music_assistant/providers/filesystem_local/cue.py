@@ -63,6 +63,7 @@ class _TrackBuildContext:
 
     audio_format: AudioFormat
     disc_number: int
+    disc_subtitle: str | None
     date_added: datetime | None
     embedded_image: MediaItemImage | None
     track_genres: set[str] | None  # fallback genres from the audio file
@@ -402,6 +403,7 @@ class CueSheetHandler:
             audio_format=self._audio_format_from_tags(audio_relative_path, tags),
             # honor audio file's DISCNUMBER (CUE does not carry disc info); defaults to 1
             disc_number=tags.disc or 1,
+            disc_subtitle=tags.disc_subtitle,
             date_added=(
                 datetime.fromtimestamp(cue_item.created_at, tz=UTC) if cue_item.created_at else None
             ),
@@ -543,7 +545,8 @@ class CueSheetHandler:
             },
             track_number=cue_track.number,
             disc_number=ctx.disc_number,
-            duration=round(duration),
+            disc_subtitle=ctx.disc_subtitle,
+            duration=duration,
             date_added=ctx.date_added,
         )
 

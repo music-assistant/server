@@ -43,6 +43,20 @@ def test_a_track_played_from_its_start_gets_its_duration() -> None:
     assert '<res duration="00:03:18"' in didl
 
 
+@pytest.mark.parametrize(
+    ("duration", "told"), [(198, "00:03:18"), (198.0, "00:03:18"), (198.6, "00:03:19")]
+)
+def test_a_duration_is_told_in_whole_seconds(duration: float, told: str) -> None:
+    """A whole duration reads as before, one with a fraction as the nearest second."""
+    media = PlayerMedia(
+        uri="library://track/1", title="Buena", duration=duration, queue_item_id="q2"
+    )
+
+    didl = create_didl_metadata(media, f"{_BASE_URL}/single/session1/queue1/q2/player1.flac")
+
+    assert f'<res duration="{told}"' in didl
+
+
 @pytest.mark.parametrize(("served_as_file", "flag"), [(True, "01"), (False, "00")])
 @pytest.mark.parametrize(("codec", "mime_type"), [("wav", "audio/wav"), ("mp3", "audio/mpeg")])
 def test_only_a_track_served_as_a_file_offers_byte_seek(

@@ -53,6 +53,7 @@ Music Assistant runs one Zigbee stream at a time: a start takes it over from the
 | **Ambient** | Colour cycling only, no brightness modulation — relaxing, smooth transitions. |
 | **Flashing** | Brightness pulse on every beat, stronger on downbeats. |
 | **Energetic** | Large brightness swings on hits plus fast palette rotation. |
+| **Party** | Ignores the album colours: vivid random colours, a different one per light, changing every few beats. |
 
 ## Hue streaming layer
 
@@ -94,7 +95,7 @@ The setup flow asks for the backend (`backend`: `hue_bridge` or `zha`), then pai
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `brightness` | Integer | 100 | Overall light brightness (0-100) |
-| `color_mode` | String | smooth | Visualization mode (smooth / ambient / flashing / energetic) |
+| `color_mode` | String | smooth | Visualization mode (smooth / ambient / flashing / energetic / party) |
 | `hue_latency_ms` | Integer | 20 | Lead time lights render ahead of the playhead (0-3000) |
 
 ## Quick Setup

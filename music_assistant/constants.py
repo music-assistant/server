@@ -71,7 +71,7 @@ PLAYLIST_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
 # a new enum value or error code, a change in what an existing field holds, or a command that
 # only the bundled frontend uses: the frontend ships in lockstep with the server and never
 # gates on this.
-API_SCHEMA_VERSION: Final[int] = 128
+API_SCHEMA_VERSION: Final[int] = 133
 
 # MIN_SCHEMA_VERSION is the minimum API schema version that the current server
 # version can work with. Only bump when there are breaking changes to existing
@@ -126,13 +126,22 @@ CONF_ENCRYPTION_KEY: Final[str] = "encryption_key"
 CONF_ENCRYPTION_KEY_MIGRATED: Final[str] = "encryption_key_migrated"
 CONF_APPLE_MUSIC_SYNC_SCHEDULE_MIGRATED: Final[str] = "apple_music_sync_schedule_migrated"
 CONF_EMBY_ALBUM_ARTISTS_HEAL_MIGRATED: Final[str] = "emby_album_artists_heal_migrated"
+CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED: Final[str] = "local_files_album_artist_migrated"
+CONF_LOCAL_FILES_FILE_NAMES_MIGRATED: Final[str] = "local_files_file_names_migrated"
+CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED: Final[str] = "local_files_folder_names_migrated"
 CONF_RAUMFELD_ICY_BASIC_MIGRATED: Final[str] = "raumfeld_icy_basic_migrated"
 CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED: Final[str] = "airplay_sync_adjust_sign_migrated"
 CONF_SENDSPIN_ONE_OUTPUT_MIGRATED: Final[str] = "sendspin_one_output_migrated"
+CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED: Final[str] = "cast_sendspin_static_delays_migrated"
+CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED: Final[str] = "smart_fades_below_recommended_migrated"
 CONF_EMBY_ALBUM_ARTISTS_HEAL_PENDING: Final[str] = "emby_album_artists_heal_pending"
 CONF_RETIRED_LOCAL_AUDIO_CLEANED: Final[str] = "retired_local_audio_cleaned"
 CONF_PROVIDER_ACCESS_MIGRATED: Final[str] = "provider_access_migrated"
 CONF_AI_DEFAULT_ENGINES_MIGRATED: Final[str] = "ai_default_engines_migrated"
+CONF_CROSSFADE_OVERLAY_PLAYBACK_METHOD_MIGRATED: Final[str] = (
+    "crossfade_overlay_playback_method_migrated"
+)
+CONF_BLUESOUND_PLAYBACK_METHOD_MIGRATED: Final[str] = "bluesound_playback_method_migrated"
 CONF_PLAYER_SPLIT_SESSION_ONLY: Final[str] = "player_split_session_only"
 CONF_PLAYER_SPLIT_TREE: Final[str] = "player_split_tree"
 # the rate correction the timeline clock runs on, as measured on this host
@@ -175,8 +184,7 @@ DEFAULT_CROSSOVER_FREQUENCY: Final[int] = 80
 DEFAULT_SUBWOOFER_LEVEL: Final[int] = 0
 DEFAULT_SUBWOOFER_OWN_CROSSOVER: Final[bool] = False
 DEFAULT_HIGH_PASS_MAIN_SPEAKERS: Final[bool] = True
-CONF_FLOW_MODE: Final[str] = "flow_mode"
-CONF_FLOW_MODE_SAMPLE_RATE: Final[str] = "flow_mode_sample_rate"
+CONF_PLAYBACK_METHOD: Final[str] = "playback_method"
 CONF_LOG_LEVEL: Final[str] = "log_level"
 CONF_HIDE_GROUP_CHILDS: Final[str] = "hide_group_childs"
 CONF_CROSSFADE_DURATION: Final[str] = "crossfade_duration"
@@ -255,7 +263,8 @@ CONF_PROTOCOL_OFF_BY_DEFAULT: Final[str] = "protocol_off_by_default"
 CONF_CACHED_ARP_MAC: Final[str] = "cached_arp_mac"  # cached ARP-resolved MAC for fast restart
 CONF_REPORTED_MAC: Final[str] = "reported_mac"  # original MAC reported by provider (before ARP)
 CONF_PLAYBACK_QUALITY: Final[str] = "playback_quality"
-CONF_PREFER_WAV_FOR_LIVE_SOURCES: Final[str] = "prefer_wav_for_live_sources"
+CONF_LIVE_SOURCE_PLAYBACK_QUALITY: Final[str] = "live_source_playback_quality"
+CONF_RADIO_PLAYBACK_QUALITY: Final[str] = "radio_playback_quality"
 CONF_ALLOW_AUDIO_CACHE: Final[str] = "allow_audio_cache"
 CONF_SMART_FADES_MODE: Final[str] = "smart_fades_mode"  # legacy; consumed by one-time migration
 CONF_CROSSFADE_MODE: Final[str] = "crossfade_mode"
@@ -463,41 +472,19 @@ CONF_ENTRY_MAX_CONCURRENT_TASKS = ConfigEntry(
 DEFAULT_PROVIDER_CONFIG_ENTRIES = (CONF_ENTRY_LOG_LEVEL,)
 DEFAULT_CORE_CONFIG_ENTRIES = (CONF_ENTRY_LOG_LEVEL,)
 
+
+class PlaybackMethod(StrEnum):
+    """How a player plays the tracks of a queue, the value of the playback method setting."""
+
+    # each track on its own, started by Music Assistant when the previous one ended
+    TRACK_BY_TRACK = "track_by_track"
+    # each track on its own, the next one handed to the player ahead of time
+    PLAYER_QUEUE = "player_queue"
+    # the whole queue as one stream (flow mode)
+    CONTINUOUS = "continuous"
+
+
 # some reusable player config entries
-
-CONF_ENTRY_FLOW_MODE = ConfigEntry(
-    key=CONF_FLOW_MODE,
-    type=ConfigEntryType.BOOLEAN,
-    default_value=False,
-    category="protocol_generic",
-    advanced=True,
-    requires_reload=True,
-)
-
-
-FLOW_MODE_SAMPLE_RATE_SMART: Final[str] = "smart"
-FLOW_MODE_SAMPLE_RATE_BIT_PERFECT: Final[str] = "bit_perfect"
-FLOW_MODE_SAMPLE_RATE_48000: Final[str] = "48000"
-FLOW_MODE_SAMPLE_RATE_96000: Final[str] = "96000"
-FLOW_MODE_SAMPLE_RATE_HIGHEST: Final[str] = "highest"
-
-CONF_ENTRY_FLOW_MODE_SAMPLE_RATE = ConfigEntry(
-    key=CONF_FLOW_MODE_SAMPLE_RATE,
-    type=ConfigEntryType.STRING,
-    options=[
-        ConfigValueOption(FLOW_MODE_SAMPLE_RATE_SMART),
-        ConfigValueOption(FLOW_MODE_SAMPLE_RATE_BIT_PERFECT),
-        ConfigValueOption(FLOW_MODE_SAMPLE_RATE_48000),
-        ConfigValueOption(FLOW_MODE_SAMPLE_RATE_96000),
-        ConfigValueOption(FLOW_MODE_SAMPLE_RATE_HIGHEST),
-    ],
-    default_value=FLOW_MODE_SAMPLE_RATE_SMART,
-    depends_on=CONF_FLOW_MODE,
-    category="protocol_generic",
-    advanced=True,
-    requires_reload=True,
-)
-
 
 CONF_ENTRY_AUTO_PLAY = ConfigEntry(
     key=CONF_AUTO_PLAY,
@@ -598,12 +585,18 @@ CONF_ENTRY_VOLUME_NORMALIZATION_TARGET = ConfigEntry(
 # Note: the crossfade_mode select entry (standard/smart) is built dynamically in the config
 # controller because its options and default depend on smart fades availability.
 
+# Minimum overlap worth blending; below this the tail plays out and the boundary
+# is a hard cut. The configured mode picks the fade, this only decides whether a
+# boundary can carry one at all. It is also the shortest duration the crossfade
+# duration setting offers.
+MIN_CROSSFADE_DURATION: Final[int] = 3
+
 # Crossfade duration is a global-only (queue controller) setting; it is read fresh per stream, so a
 # change applies on the next track (no reload needed — a reload of the queues core is disruptive).
 CONF_ENTRY_CROSSFADE_DURATION = ConfigEntry(
     key=CONF_CROSSFADE_DURATION,
     type=ConfigEntryType.INTEGER,
-    range=(1, 15),
+    range=(MIN_CROSSFADE_DURATION, 15),
     default_value=8,
     category="crossfade",
     depends_on=CONF_CROSSFADE_MODE,
@@ -632,17 +625,9 @@ class PlaybackQuality(StrEnum):
         return cls.COMPRESSED
 
 
-CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES = ConfigEntry(
-    key=CONF_PREFER_WAV_FOR_LIVE_SOURCES,
-    type=ConfigEntryType.BOOLEAN,
-    default_value=False,
-    category="protocol_generic",
-    advanced=True,
-    requires_reload=True,
-)
-CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED = ConfigEntry.from_dict(
-    {**CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES.to_dict(), "default_value": True}
-)
+# the choices the playback quality settings for radio and live sources offer besides a level
+SAME_AS_PLAYBACK_QUALITY: Final[str] = "same_as_playback_quality"
+FOLLOW_THE_STATION: Final[str] = "follow_station"
 
 
 CONF_ENTRY_SYNC_ADJUST = ConfigEntry(
@@ -684,6 +669,8 @@ CONF_ENTRY_ANNOUNCE_VOLUME = ConfigEntry(
     default_value=85,
     category="announcements",
     advanced=True,
+    depends_on=CONF_ANNOUNCE_VOLUME_STRATEGY,
+    depends_on_value_not="none",
 )
 
 CONF_ENTRY_ANNOUNCE_VOLUME_MIN = ConfigEntry(
@@ -741,8 +728,8 @@ CONF_ENTRY_ENABLE_ICY_METADATA = ConfigEntry(
         ConfigValueOption("basic"),
         ConfigValueOption("full"),
     ],
-    depends_on=CONF_FLOW_MODE,
-    depends_on_value_not=False,
+    depends_on=CONF_PLAYBACK_METHOD,
+    depends_on_value=PlaybackMethod.CONTINUOUS.value,
     default_value="disabled",
     category="protocol_generic",
     advanced=True,
@@ -776,8 +763,9 @@ CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES = ConfigEntry(
     category="protocol_generic",
     advanced=True,
     requires_reload=True,
-    depends_on=CONF_FLOW_MODE,
-    depends_on_value_not=True,
+    depends_on=CONF_PLAYBACK_METHOD,
+    # the player queue is the one playback method that mixes item streams into each other
+    depends_on_value=PlaybackMethod.PLAYER_QUEUE.value,
 )
 
 CONF_ENTRY_WARN_PREVIEW = ConfigEntry(
@@ -1001,14 +989,15 @@ ATTR_FAKE_POWER: Final[str] = "fake_power"
 ATTR_FAKE_VOLUME: Final[str] = "fake_volume_level"
 ATTR_FAKE_MUTE: Final[str] = "fake_volume_muted"
 ATTR_ANNOUNCEMENT_IN_PROGRESS: Final[str] = "announcement_in_progress"
+ATTR_ANNOUNCEMENT_HELD_QUEUE: Final[str] = "announcement_held_queue"
 ATTR_PREVIOUS_VOLUME: Final[str] = "previous_volume"
-ATTR_LAST_POLL: Final[str] = "last_poll"
 ATTR_GROUP_MEMBERS: Final[str] = "group_members"
 ATTR_GROUP_VOLUME_SNAPSHOT: Final[str] = "group_volume_snapshot"
 ATTR_VOLUME_TARGET: Final[str] = "volume_target"
 ATTR_ENABLED: Final[str] = "enabled"
 ATTR_AVAILABLE: Final[str] = "available"
 ATTR_REACHABLE: Final[str] = "reachable"
+ATTR_DEVICE_PLAYBACK_STATE: Final[str] = "device_playback_state"
 ATTR_POWERED: Final[str] = "powered"
 ATTR_MUTE_LOCK: Final[str] = "mute_lock"
 ATTR_ACTIVE_SOURCE: Final[str] = "active_source"
@@ -1018,6 +1007,8 @@ ATTR_VOLUME_CONTROL: Final[str] = "volume_control"
 ATTR_POWER_CONTROL: Final[str] = "power_control"
 ATTR_PLAY_ACTION_IN_PROGRESS: Final[str] = "play_action_in_progress"
 ATTR_IDLE_SINCE: Final[str] = "idle_since"
+# a queue item the managed pool mixed into a dynamic queue
+ATTR_MIXED_IN: Final[str] = "mixed_in"
 
 # Album type detection patterns
 LIVE_INDICATORS = [
@@ -1041,20 +1032,9 @@ SOUNDTRACK_INDICATORS = [
 # how often we report the playback progress in the player_queues controller
 PLAYBACK_REPORT_INTERVAL_SECONDS = 30
 
-# List of providers that do not use HTTP streaming
-# but consume raw audio data over other protocols
-# for provider domains in this list, we won't show the default
-# http-streaming specific config options in player settings
-NON_HTTP_PROVIDERS = ("airplay", "sendspin", "snapcast")
-
-# Protocol priority values (lower = more preferred)
-PROTOCOL_PRIORITY: Final[dict[str, int]] = {
-    "airplay": 10,
-    "squeezelite": 20,
-    "chromecast": 30,
-    "sendspin": 40,
-    "dlna": 50,
-}
+# id of the output that plays on the player's own protocol, as against the id of an
+# attached audio protocol
+OUTPUT_PROTOCOL_NATIVE: Final[str] = "native"
 
 # How a provider whose native protocol stands for a device of another make ranks below the
 # vendor's own native protocol of that device (0, any domain not listed): of two native

@@ -138,3 +138,18 @@ async def test_get_data_failure_logs_cause(
     with caplog.at_level(logging.INFO), pytest.raises(MusicAssistantError):
         await provider._get_data(track_name="Song", artist_name="Artist")
     assert f"LRCLIB request failed: {cause}" in caplog.text
+
+
+@pytest.mark.parametrize(("duration", "asked"), [(200, 200), (200.0, 200), (200.6, 201)])
+async def test_get_track_metadata_asks_for_whole_seconds(
+    provider: LrclibProvider, duration: float, asked: int
+) -> None:
+    """LRCLIB is asked for a whole duration as it is, one with a fraction as the nearest second."""
+    provider._get_data = AsyncMock(return_value=None)  # type: ignore[method-assign]
+
+    await provider.get_track_metadata(create_track("spotify", "track", duration=duration))
+
+    assert provider._get_data.await_args is not None
+    sent = provider._get_data.await_args.kwargs["duration"]
+    assert sent == asked
+    assert type(sent) is int

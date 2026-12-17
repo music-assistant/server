@@ -26,6 +26,7 @@ from music_assistant.providers.raumfeld.constants import (
 from music_assistant.providers.raumfeld.host import Devices, RaumfeldHost, Room, ZoneConfig
 from music_assistant.providers.raumfeld.player import RaumfeldPlayer
 from music_assistant.providers.raumfeld.provider import RaumfeldPlayerProvider
+from tests.common import use_queue_id_binding
 
 _LOCATION = "http://192.168.1.42:54730/renderer.xml"
 _ZONE_LOCATION = "http://192.168.1.41:56766/zone-1.xml"
@@ -485,6 +486,7 @@ def _zone_provider(
     _host_mock(provider).location.return_value = None
     mass = MagicMock()
     mass.players.get_protocol.side_effect = by_id.get
+    use_queue_id_binding(mass.player_queues)
     # a task a player starts (a rate check after a join) is not run unless a test runs it
     mass.create_task.side_effect = lambda coro: coro.close()
     provider.mass = mass
@@ -1353,12 +1355,11 @@ def test_a_group_plays_the_rates_every_room_plays() -> None:
     bar, sofa = players["Bar"], players["Sofa"]
     _allow(bar, 192000)
     _allow(sofa, 96000)
-    rates = bar.supported_sample_rates
-    assert rates is not None
+    rates = bar.get_supported_sample_rates()
     assert max(rate for rate, _ in rates) == 96000
     assert (96000, 24) in rates
     # a room on its own plays what its own setting allows
-    assert sofa.supported_sample_rates is None
+    assert sofa.declares_supported_sample_rates is False
 
 
 def _allow_16_bit(player: RaumfeldPlayer, max_rate: int) -> None:

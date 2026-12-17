@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import ExitStack
 from typing import cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 from music_assistant_models.auth import User, UserRole
@@ -112,6 +112,10 @@ async def music(mass_minimal: MusicAssistant) -> AsyncGenerator[MusicController]
         side_effect=lambda tracks: [None] * len(tracks)
     )
     mass_minimal.metadata = MagicMock()
+    # MusicBrainz as the real controller finds it: on the providers this server loaded
+    type(mass_minimal.metadata).musicbrainz = PropertyMock(
+        side_effect=lambda: mass_minimal.get_provider("musicbrainz")
+    )
     mass_minimal.webserver = MagicMock()
     mass_minimal.webserver.auth.get_user = AsyncMock(return_value=None)
     mass_minimal.webserver.auth.list_users = AsyncMock(return_value=[])

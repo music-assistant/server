@@ -430,6 +430,25 @@ async def test_stream_details_declare_the_source_format(
     )
 
 
+@pytest.mark.parametrize(("channels", "layout"), [(3, "3.0"), (4, "quad")])
+async def test_stream_details_name_the_flac_channel_order(
+    fake_client: _FakeClient, monkeypatch: pytest.MonkeyPatch, channels: int, layout: str
+) -> None:
+    """The details name the FLAC channel layout of a 3- or 4-channel source for FFmpeg."""
+    sources = await make_sources([fake_client])
+    monkeypatch.setattr(sources, "_create_bridge", lambda *_args: _StubBridge())
+    await sources.on_source_selected("client-1", "player-1", "queue-1", "session-1")
+    details = asyncio.create_task(sources.get_stream_details("client-1", MediaType.AUDIO_SOURCE))
+    await _settle()
+    fake_client.emit(
+        SourceStreamStartedEvent(
+            audio_format=SendspinAudioFormat(sample_rate=48000, bit_depth=16, channels=channels),
+            handle=_fake_handle([(b"\x01\x02" * channels, 1_000_000)]),
+        )
+    )
+    assert (await details).extra_input_args == ["-channel_layout", layout]
+
+
 async def test_stream_details_fall_back_when_the_source_never_starts(
     fake_client: _FakeClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

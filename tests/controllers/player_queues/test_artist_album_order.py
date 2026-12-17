@@ -531,10 +531,11 @@ async def test_the_artist_plays_each_album_as_the_album_button_does(
     result = await resolver.get_artist_tracks(artist)
 
     album_buttons = [
-        *await resolver.get_album_tracks(waterloo, None),
-        *await resolver.get_album_tracks(arrival, None),
+        resolved.item.name
+        for album in (waterloo, arrival)
+        for resolved in await resolver._resolve_media_items(album)
     ]
-    assert _names(result) == _names(album_buttons)
+    assert _names(result) == album_buttons
     assert "Arrival unsaved" in _names(result)
 
 

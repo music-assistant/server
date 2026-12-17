@@ -183,9 +183,7 @@ class Replayer:
         :param ceiling: Most seconds of outgoing tail to plan with.
         """
         # music_assistant loads from --code, so it is imported only once that is on sys.path
-        from music_assistant.controllers.streams.audio import (  # noqa: PLC0415
-            MIN_CROSSFADE_DURATION,
-        )
+        from music_assistant.constants import MIN_CROSSFADE_DURATION  # noqa: PLC0415
         from music_assistant.controllers.streams.smart_fades.helpers import (  # noqa: PLC0415
             SMART_CROSSFADE_DURATION,
         )

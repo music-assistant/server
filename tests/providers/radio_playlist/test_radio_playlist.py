@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+from types import MethodType
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -9,14 +11,20 @@ import pytest
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import UnsupportedFeaturedException
 
-from music_assistant.controllers.music.constants import RADIO_TRACK_MAX_DURATION_SECS
+from music_assistant.controllers.cache import CacheController
+from music_assistant.controllers.cache.constants import BYPASS_CACHE
+from music_assistant.controllers.music.constants import (
+    DYNAMIC_RADIO_DYNAMIC_TARGET,
+    RADIO_TRACK_MAX_DURATION_SECS,
+)
+from music_assistant.helpers.track_filter import track_filter
 from music_assistant.providers.radio_playlist import RadioPlaylistProvider
 
 if TYPE_CHECKING:
     from music_assistant import MusicAssistant
 
 
-def _track(item_id: str, duration: int = 200) -> MagicMock:
+def _track(item_id: str, duration: int = 200, popularity: int | None = None) -> MagicMock:
     track = MagicMock()
     track.item_id = item_id
     track.provider = "test"
@@ -24,6 +32,7 @@ def _track(item_id: str, duration: int = 200) -> MagicMock:
     track.name = f"Track {item_id}"
     track.duration = duration
     track.media_type = MediaType.TRACK
+    track.metadata.popularity = popularity
     return track
 
 
@@ -266,3 +275,165 @@ async def test_multiple_track_seeds_skip_neighborhood_widening() -> None:
     similar_tracks = cast("Any", prov.mass.music.tracks.similar_tracks)
     called_item_ids = {call.args[0] for call in similar_tracks.await_args_list}
     assert called_item_ids == {"a", "b"}
+
+
+@pytest.mark.asyncio
+async def test_lookups_use_the_cache_inside_a_bypassing_caller() -> None:
+    """A caller's cache bypass does not reach the seed and similar-track lookups."""
+    seen_bypass: list[bool] = []
+
+    async def _seed_tracks(_item: MagicMock) -> list[MagicMock]:
+        seen_bypass.append(BYPASS_CACHE.get())
+        return [_track("b1")]
+
+    async def _similar(*_args: Any, **_kwargs: Any) -> list[MagicMock]:
+        seen_bypass.append(BYPASS_CACHE.get())
+        return [_track("sim1")]
+
+    prov = _make_provider({}, [])
+    mass = cast("MagicMock", prov.mass)
+    mass.player_queues.get_tracks_for_playback = AsyncMock(side_effect=_seed_tracks)
+    mass.music.tracks.similar_tracks = AsyncMock(side_effect=_similar)
+    mass.cache.handle_refresh = MethodType(CacheController.handle_refresh, mass.cache)
+
+    async with mass.cache.handle_refresh(True):
+        await prov.get_dynamic_tracks([_seed(MediaType.PLAYLIST, "p1")])
+
+    assert seen_bypass == [False, False]
+
+
+@pytest.mark.parametrize("rejected", [{"b1", "b2"}, {"b0", "b1", "b2", "b3", "b4"}])
+@pytest.mark.asyncio
+async def test_filtered_base_tracks_stay_seeds_but_leave_the_result(rejected: set[str]) -> None:
+    """Every sampled base track gets a lookup; those the track filter rejects are not returned."""
+    seed = _seed(MediaType.PLAYLIST, "p1")
+    base_ids = [f"b{index}" for index in range(5)]
+    prov = _make_provider({"p1": [_track(item_id) for item_id in base_ids]}, [])
+    similar_tracks = cast("Any", prov.mass.music.tracks.similar_tracks)
+    similar_tracks.side_effect = lambda item_id, _provider, **_kwargs: [
+        _track(f"{item_id}-similar")
+    ]
+
+    with track_filter(lambda track: track.item_id not in rejected):
+        result = await prov.get_dynamic_tracks([seed], include_base_tracks=True, target_size=25)
+
+    assert {call.args[0] for call in similar_tracks.await_args_list} == set(base_ids)
+    result_ids = {track.item_id for track in result}
+    assert not result_ids & rejected
+    assert set(base_ids) - rejected <= result_ids
+    assert {f"{item_id}-similar" for item_id in base_ids} <= result_ids
+
+
+@pytest.mark.asyncio
+async def test_rejected_base_tracks_stay_when_nothing_else_is_left() -> None:
+    """Without similar tracks, base tracks the filter rejects are returned rather than nothing."""
+    seed = _seed(MediaType.ALBUM, "a1")
+    base_ids = [f"b{index}" for index in range(3)]
+    prov = _make_provider({"a1": [_track(item_id) for item_id in base_ids]}, [])
+
+    with track_filter(lambda _track: False):
+        result = await prov.get_dynamic_tracks([seed], include_base_tracks=True, target_size=25)
+
+    assert {track.item_id for track in result} == set(base_ids)
+
+
+@pytest.mark.parametrize("base_count", [5, 2])
+@pytest.mark.asyncio
+async def test_each_seed_supplies_at_most_its_share(base_count: int) -> None:
+    """Each seed supplies at most an even share of the batch's similar tracks."""
+    seed = _seed(MediaType.PLAYLIST, "p1")
+    base_ids = [f"b{index}" for index in range(base_count)]
+    prov = _make_provider({"p1": [_track(item_id) for item_id in base_ids]}, [])
+    similar_tracks = cast("Any", prov.mass.music.tracks.similar_tracks)
+    similar_tracks.side_effect = lambda item_id, _provider, **_kwargs: [
+        _track(f"{item_id}-similar-{index}") for index in range(25)
+    ]
+
+    result = await prov.get_dynamic_tracks([seed], target_size=DYNAMIC_RADIO_DYNAMIC_TARGET)
+
+    share = math.ceil(DYNAMIC_RADIO_DYNAMIC_TARGET / base_count)
+    for item_id in base_ids:
+        assert sum(track.item_id.startswith(f"{item_id}-") for track in result) <= share
+    assert len(result) == min(share * base_count, DYNAMIC_RADIO_DYNAMIC_TARGET)
+
+
+@pytest.mark.asyncio
+async def test_seeds_without_similar_tracks_leave_their_share_to_the_others() -> None:
+    """Seeds that find no similar tracks do not shrink the batch."""
+    seed = _seed(MediaType.PLAYLIST, "p1")
+    base_ids = [f"b{index}" for index in range(5)]
+    prov = _make_provider({"p1": [_track(item_id) for item_id in base_ids]}, [])
+    similar_tracks = cast("Any", prov.mass.music.tracks.similar_tracks)
+    similar_tracks.side_effect = lambda item_id, _provider, **_kwargs: (
+        [_track(f"{item_id}-similar-{index}") for index in range(25)]
+        if item_id in {"b0", "b1"}
+        else []
+    )
+
+    result = await prov.get_dynamic_tracks([seed], target_size=DYNAMIC_RADIO_DYNAMIC_TARGET)
+
+    assert len(result) == DYNAMIC_RADIO_DYNAMIC_TARGET
+
+
+@pytest.mark.asyncio
+async def test_larger_target_collects_a_larger_batch() -> None:
+    """A caller asking for more similar tracks than a batch holds gets a larger batch."""
+    seed = _seed(MediaType.PLAYLIST, "p1")
+    base_ids = [f"b{index}" for index in range(5)]
+    prov = _make_provider({"p1": [_track(item_id) for item_id in base_ids]}, [])
+    similar_tracks = cast("Any", prov.mass.music.tracks.similar_tracks)
+    similar_tracks.side_effect = lambda item_id, _provider, **_kwargs: [
+        _track(f"{item_id}-similar-{index}") for index in range(25)
+    ]
+
+    result = await prov.get_dynamic_tracks([seed], target_size=50)
+
+    assert len(result) == 50
+
+
+@pytest.mark.asyncio
+async def test_least_popular_quarter_of_similar_tracks_is_dropped() -> None:
+    """The least popular quarter of the similar tracks is left out, unrated tracks are kept."""
+    seed = _seed(MediaType.ALBUM, "a1")
+    rated = [_track(f"rated{popularity}", popularity=popularity) for popularity in range(1, 21)]
+    unrated = [_track(f"unrated{index}") for index in range(3)]
+    prov = _make_provider({"a1": [_track("b1")]}, [*rated, *unrated])
+
+    result = await prov.get_dynamic_tracks([seed], target_size=50)
+
+    assert {track.item_id for track in result} == {
+        *(f"rated{popularity}" for popularity in range(6, 21)),
+        *(f"unrated{index}" for index in range(3)),
+    }
+
+
+@pytest.mark.asyncio
+async def test_few_popularities_keep_all_similar_tracks() -> None:
+    """Fewer than four similar tracks with a popularity are all kept."""
+    seed = _seed(MediaType.ALBUM, "a1")
+    similar = [
+        _track("low", popularity=1),
+        _track("mid", popularity=50),
+        _track("high", popularity=90),
+        _track("unrated"),
+    ]
+    prov = _make_provider({"a1": [_track("b1")]}, similar)
+
+    result = await prov.get_dynamic_tracks([seed], target_size=50)
+
+    assert {track.item_id for track in result} == {"low", "mid", "high", "unrated"}
+
+
+@pytest.mark.asyncio
+async def test_single_track_walk_drops_least_popular_quarter() -> None:
+    """The similar tracks a single track seed's walk collects lose their least popular quarter."""
+    seed = _seed(MediaType.TRACK, "s1")
+    rated = [_track(f"rated{popularity}", popularity=popularity) for popularity in range(1, 21)]
+    prov = _make_provider({"s1": [_track("s1")]}, [*rated, _track("unrated")])
+
+    result = await prov.get_dynamic_tracks([seed], target_size=50)
+
+    assert {track.item_id for track in result} == {
+        *(f"rated{popularity}" for popularity in range(6, 21)),
+        "unrated",
+    }

@@ -300,7 +300,9 @@ async def test_the_search_has_one_time_budget_for_all_services(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A service that uses up the time budget ends the search, and is not taken as a miss."""
-    monkeypatch.setattr("music_assistant.controllers.streams.audio.STREAM_SLOT_MATCH_TIMEOUT", 0.05)
+    monkeypatch.setattr(
+        "music_assistant.controllers.streams.source_selection.STREAM_SLOT_MATCH_TIMEOUT", 0.05
+    )
     mass = _mass([_provider(LOCAL, streaming=False), _provider(SPOTIFY), _provider(TIDAL)])
 
     async def _never_done(*_args: Any, **_kwargs: Any) -> list[ProviderMapping]:

@@ -33,7 +33,7 @@ from music_assistant.constants import (
     CONF_VOLUME_NORMALIZATION_TRACKS,
 )
 from music_assistant.controllers.streams.constants import VOICE_OVER_RAMP
-from music_assistant.helpers.audio import parse_loudnorm
+from music_assistant.helpers.audio import parse_ebur128_metrics
 from music_assistant.helpers.ffmpeg import get_ffmpeg_stream, tls_verify_args, user_agent_args
 from music_assistant.helpers.plugin_engines import resolve_ai_engine_setting
 from music_assistant.helpers.process import check_output
@@ -60,6 +60,7 @@ from .constants import (
     DEFAULT_TTS_LOUDNESS_BOOST,
     DEFERRED_PLACEHOLDERS,
     FALLBACK_TRACK_SECONDS,
+    LOUDNESS_GATE_LUFS,
     LOUDNESS_MEASURE_TIMEOUT,
     MIN_CLIP_MEDIA_LIFETIME,
     MIN_LOUDNESS_REFERENCE_SECONDS,
@@ -594,9 +595,10 @@ class AIRadioRenderMixin:
                 path,
                 # measure behind speechnorm: it is what the gain is applied on top of, and it
                 # levels the clip itself, so the reading has to come from its output or the
-                # gain corrects for a level that no longer reaches it
+                # gain corrects for a level that no longer reaches it. the frame log goes to
+                # the verbose level so only the summary lands in the output
                 "-af",
-                f"{TTS_SPEECHNORM_FILTER},loudnorm=print_format=json",
+                f"{TTS_SPEECHNORM_FILTER},ebur128=framelog=verbose",
                 "-f",
                 "null",
                 "-",
@@ -608,7 +610,10 @@ class AIRadioRenderMixin:
         if returncode != 0:
             self.logger.debug("Could not measure AI Radio clip loudness: ffmpeg failed")
             return None
-        return parse_loudnorm(output)
+        loudness, _, _ = parse_ebur128_metrics(output.decode(errors="replace").splitlines())
+        # silence reads as the gate, which is a clip without a level rather than a level to
+        # correct against
+        return loudness if loudness is not None and loudness > LOUDNESS_GATE_LUFS else None
 
     async def _render_tts_media(
         self,
@@ -707,18 +712,16 @@ class AIRadioRenderMixin:
         if next_item is None or not isinstance(next_item.media_item, Track):
             self._post_skipped(queue_item.name, "no next track in the queue")
             return None
-        # the overlap is only mixed at a flow stream's boundary or between the item streams
-        # of a player that plays gapless; a show requires its boundaries mixed before its
-        # first play start, so its first clip already passes here
+        # the overlap is only mixed at a flow stream's boundary or by a player whose playback
+        # method mixes one track into the next. a group that picks its leader at the play
+        # start is not known yet: a leader that does not mix plays the break whole
         queue = self.mass.player_queues.get(queue_item.queue_id)
+        protocol = self.mass.player_queues.get_playback_protocol(queue_item.queue_id)
         if queue is None or not (
-            queue.flow_mode
-            or self.mass.streams.flow_mode_required(queue.queue_id)
-            or self.mass.streams.boundary_mix_required(queue.queue_id)
-            or self.mass.streams.mixes_item_boundaries(queue.queue_id)
+            queue.flow_mode or protocol is None or protocol.mixes_item_boundaries
         ):
             self._post_skipped(
-                next_item.name, "the player neither plays gapless nor streams in flow mode"
+                next_item.name, "the playback method of the player does not mix tracks"
             )
             return None
         # which copy of the track streams is only known once its stream details are

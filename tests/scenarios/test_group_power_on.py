@@ -228,9 +228,6 @@ async def test_a_member_that_does_not_come_online_is_left_out(
     assert plug.commands == [True]
     await _stop(scenario, group_id)
 
-    if group == "dynamic sync group":
-        # it let go of the member that is unavailable
-        return
     await scenario.switch(plug, False)
     play = await _play(scenario, group_id)
     assert not play.done(), play.exception()
@@ -314,6 +311,8 @@ async def test_a_stop_of_the_group_calls_off_the_start_that_waits(
     play = await _play(scenario, group_id)
     assert not play.done(), play.exception()
     assert plug.commands == [True]
+    if call_off == "power off":
+        assert _state(scenario, group_id).powered is False
     players, queues = scenario.mass.players, scenario.mass.player_queues
 
     command = await scenario.command(
@@ -830,18 +829,25 @@ async def test_a_queue_that_is_transferred_to_a_group_that_plays_waits_for_its_m
     await _stop(scenario, group_id)
 
 
-@pytest.mark.parametrize("group", ["fixed sync group", "universal group"])
-@pytest.mark.parametrize("after", ["its members played out", "a member plays something else"])
+@pytest.mark.parametrize(
+    ("group", "after"),
+    [
+        ("fixed sync group", "its members played out"),
+        ("fixed sync group", "a member plays something else"),
+        # a universal group whose members played out is idle at once
+        ("universal group", "a member plays something else"),
+    ],
+)
 async def test_a_resume_of_a_group_that_still_reads_as_playing_waits_for_its_members(
     scenario: Scenario, group: str, after: str
 ) -> None:
     """
     A resume of a group that reads as playing while its queue does not play waits for its members.
 
-    The group plays on Kitchen and Office, without Den. Kitchen and Office play the track
-    out, or Kitchen plays something of its own instead: the group still reads as playing. A
-    resume of its queue starts it: Den's plug is switched on, and the group plays its queue
-    on all three once Den has started up.
+    The group plays on Kitchen and Office, without Den. Kitchen plays something of its own
+    instead, or, for a sync group, Kitchen and Office play the track out: the group still reads
+    as playing. A resume of its queue starts it: Den's plug is switched on, and the group plays
+    its queue on all three once Den has started up.
 
     :param after: What happened to the playback of the group.
     """
@@ -2259,6 +2265,11 @@ async def test_a_queue_that_the_server_plays_on_switches_no_member_on(
     await scenario.advance(SETTLE_SECONDS + 2)
 
     assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    assert [_plays_along(scenario, group_id, player_id) for player_id in player_ids] == [
+        True,
+        True,
+        False,
+    ]
     assert queue.current_index == 1
     assert _starts(kitchen) == 1
     assert plug.commands == []
@@ -2606,10 +2617,27 @@ async def test_an_announcement_to_a_group_switches_no_member_on(
         await scenario.advance(1)
         await pause
 
+    kitchen, office = speakers[:2]
+    kitchen.commands.clear()
+    office.commands.clear()
+
     await _announce(scenario, group_id, group_id, speakers)
 
     assert plug.commands == []
     assert den.commands == []
+    plays_on = before == "playing"
+    if GROUPS[group][0] == "sync_group":
+        # Kitchen leads: it plays the clip with Office in its group, then the track it played
+        played = [
+            command[1].media_type for command in kitchen.commands if command[0] == "play_media"
+        ]
+        assert played == [MediaType.ANNOUNCEMENT, *([MediaType.TRACK] if plays_on else [])]
+        assert _starts(office) == 0
+        clip_at = [command[0] for command in kitchen.commands].index("play_media")
+        assert ("set_members", ["sonos_office"], None) in kitchen.commands[:clip_at]
+    else:
+        # each member plays the stream of the group: the clip, then what the group played
+        assert [_starts(kitchen), _starts(office)] == [2 if plays_on else 1] * 2
     await _stop(scenario, group_id)
 
 
@@ -2659,10 +2687,10 @@ async def test_media_that_is_only_added_by_default_switches_nothing_on(
     :param target: Whether the request names Den or its group.
     :param default: The user's default option for tracks.
     """
-    await scenario.mass.config.save_core_config(
-        "player_queues", {"default_enqueue_option_track": default}
+    # Add and Next can be stored defaults but are not offered for new selections.
+    scenario.mass.config.set_raw_core_config_value(
+        "player_queues", "default_enqueue_option_track", default
     )
-    await scenario.settle()
     group_id, speakers, player_ids = await _downstairs(
         scenario, "universal group", "Kitchen", "Den"
     )

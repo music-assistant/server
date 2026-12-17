@@ -12,7 +12,7 @@ import asyncio
 import contextlib
 import time
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from music_assistant_models.enums import (
@@ -50,6 +50,7 @@ from music_assistant.providers.spotify_connect.provider import (
     SpotifyConnectProvider,
     _PlayerDaemon,
 )
+from tests.common import use_queue_id_binding
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -169,7 +170,7 @@ class QueueControlFakeBackend(FakeBackend):
         self.calls.append(("request_queue", limit))
 
 
-def _create_task(coro_or_result: Any, *, eager_start: bool = True) -> Any:
+def _create_task(coro_or_result: Any, *, eager_start: bool = True, **_kwargs: Any) -> Any:
     """Run coroutines as real tasks, started eagerly like mass.create_task; mock the rest."""
     if asyncio.iscoroutine(coro_or_result):
         return asyncio.Task(
@@ -195,8 +196,13 @@ def _make_provider(
     mass.create_task.side_effect = _create_task
     # awaited inline by the deferred play_media trigger
     mass.player_queues.play_media = AsyncMock()
+    use_queue_id_binding(mass.player_queues)
+    # a player that keeps no lead to re-sync, unless a test says otherwise
+    output = mass.players.get_player.return_value.resolve_output_protocol.return_value
+    output.resync_live_source = AsyncMock(return_value=None)
+    output.resolve_output_protocol.return_value = output
     # no live source session yet: every stream request starts a fresh selection
-    mass.players.get_audio_source_session.return_value = None
+    mass.players.audio_sources.get.return_value = None
     provider = object.__new__(SpotifyConnectProvider)
     provider.mass = mass
     provider.logger = MagicMock()
@@ -228,7 +234,7 @@ def _make_provider(
 def _source_session(mass: MagicMock, owner_player_id: str, playback_session_id: str) -> None:
     """Give the given player a live source session with the given playback session id."""
     session = MagicMock(playback_session_id=playback_session_id)
-    mass.players.get_audio_source_session.side_effect = lambda player_id: (
+    mass.players.audio_sources.get.side_effect = lambda player_id: (
         session if player_id == owner_player_id else None
     )
 
@@ -404,6 +410,45 @@ async def test_playing_while_claimed_does_not_fire_play_media() -> None:
     assert daemon.pending_play_media_task is None
 
 
+@pytest.mark.parametrize(
+    "event_types",
+    [
+        (BackendEventType.BUFFERING, BackendEventType.SESSION_ACTIVE),
+        (BackendEventType.SESSION_ACTIVE, BackendEventType.BUFFERING),
+    ],
+    ids=["buffering_first", "session_active_first"],
+)
+async def test_buffering_of_the_active_session_fires_play_media(
+    monkeypatch: pytest.MonkeyPatch, event_types: tuple[BackendEventType, BackendEventType]
+) -> None:
+    """A session buffering until a stream reads its audio starts playback like 'playing'."""
+    monkeypatch.setattr(provider_mod, "PLAY_MEDIA_DEBOUNCE_S", 0.01)
+    backend = FakeBackend()
+    provider, daemon, mass = _make_provider(backend, active_player_id="player1")
+    _player_with_volume(mass, 40)
+
+    for event_type in event_types:
+        await provider._handle_backend_event(daemon, BackendEvent(event_type))
+
+    task = daemon.pending_play_media_task
+    assert task is not None
+    await task
+    mass.player_queues.play_media.assert_called_once_with("player1", _SOURCE_URI)
+
+
+async def test_buffering_ended_by_a_pause_fires_no_play_media() -> None:
+    """A session that paused after buffering starts no playback once it becomes active."""
+    backend = FakeBackend()
+    provider, daemon, mass = _make_provider(backend, active_player_id="player1")
+    _player_with_volume(mass, 40)
+
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.BUFFERING))
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PAUSED))
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.SESSION_ACTIVE))
+
+    assert daemon.pending_play_media_task is None
+
+
 async def test_metadata_event_updates_stream_metadata_and_pushes() -> None:
     """A METADATA event updates the live StreamMetadata and pushes it to the active queue."""
     backend = FakeBackend()
@@ -436,7 +481,7 @@ async def test_metadata_event_updates_stream_metadata_and_pushes() -> None:
     assert daemon.stream_metadata.elapsed_time == 5
     assert daemon.last_context_uri == "spotify:playlist:ctx"
     assert daemon.last_track_uri == "spotify:track:tr"
-    mass.players.update_source_metadata.assert_called_once_with(
+    mass.players.audio_sources.update_metadata.assert_called_once_with(
         "queue1", _PLAYER_ID, _INSTANCE_ID, daemon.stream_metadata
     )
 
@@ -537,6 +582,30 @@ async def test_stream_teardown_while_playing_releases_spotify(
     assert backend.calls == [("deactivate", None)]
 
 
+async def test_stream_teardown_while_buffering_releases_spotify(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stop before a buffering session reports 'playing' releases the Spotify session too."""
+    monkeypatch.setattr(provider_mod, "STREAM_REOPEN_GRACE_S", 0)
+    backend = FakeBackend()
+    provider, daemon, _mass = _make_provider(
+        backend,
+        session_active=True,
+        in_use_by_queue="queue1",
+        active_session_id="sess1",
+    )
+    daemon.buffering = True
+
+    await provider.on_source_unselected(_PLAYER_ID, "queue1", "sess1")
+    release = daemon.pending_release_task
+    assert release is not None
+    await release
+
+    assert daemon.in_use_by_player is None
+    assert daemon.active_session_id is None
+    assert backend.calls == [("deactivate", None)]
+
+
 async def test_stream_reopened_within_grace_keeps_spotify() -> None:
     """A renderer that drops its stream and reopens it at once keeps the Spotify session."""
     backend = FakeBackend()
@@ -557,6 +626,35 @@ async def test_stream_reopened_within_grace_keeps_spotify() -> None:
     assert daemon.pending_release_task is None
     assert daemon.active_session_id == "sess2"
     assert daemon.in_use_by_player == "queue1"
+
+
+@pytest.mark.parametrize("buffering", [False, True], ids=["playing", "buffering"])
+async def test_reopened_stream_keeps_its_claim_and_unread_audio(buffering: bool) -> None:
+    """A renderer reopening its own stream (Sonos) keeps its claim and the audio waiting for it."""
+    backend = FakeBackend()
+    provider, daemon, mass = _make_provider(
+        backend,
+        playing=not buffering,
+        session_active=True,
+        active_player_id="queue1",
+        in_use_by_queue="queue1",
+        active_session_id="sess1",
+    )
+    _player_with_volume(mass, 25)
+    daemon.buffering = buffering
+    daemon.streamed_playback_session_id = "pb1"
+    _source_session(mass, "queue1", "pb1")
+    discard = AsyncMock()
+
+    with patch.object(backend, "discard_unread_audio", discard):
+        await provider.on_source_unselected(_PLAYER_ID, "queue1", "sess1")
+        await provider.on_source_selected(_PLAYER_ID, "proto1", "queue1", "sess2")
+
+    discard.assert_not_awaited()
+    assert daemon.pending_release_task is None
+    assert daemon.active_session_id == "sess2"
+    assert daemon.in_use_by_player == "queue1"
+    assert backend.calls == [("set_volume", 25)]
 
 
 async def test_stream_teardown_holds_claim_during_grace() -> None:
@@ -598,6 +696,15 @@ async def test_stop_daemon_cancels_pending_release() -> None:
     assert pending is not None
     assert pending.cancelled()
     assert backend.calls == [("stop", None)]
+
+
+async def test_stop_daemon_cancels_a_pending_resync() -> None:
+    """A stopped daemon leaves no re-sync behind to reach its player."""
+    provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
+
+    await provider._stop_daemon(daemon)
+
+    mass.cancel_task.assert_any_call(f"spotify_connect_resync_{daemon.player_id}")
 
 
 async def test_stream_teardown_after_spotify_pause_does_not_pause_again() -> None:
@@ -688,6 +795,52 @@ async def test_source_control_commands_dispatch_to_backend() -> None:
         ("previous", None),
         ("seek", 42000),
     ]
+
+
+async def test_play_after_a_lost_session_takes_playback_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Play on a source whose session ended replays the last context on the player kept."""
+    monkeypatch.setattr(provider_mod, "PLAY_MEDIA_DEBOUNCE_S", 0.01)
+    backend = FakeBackend()
+    provider, daemon, mass = _make_provider(
+        backend,
+        playing=True,
+        session_active=True,
+        active_player_id="queue1",
+        in_use_by_queue="queue1",
+        active_session_id="sess1",
+        last_context_uri="spotify:playlist:ctx",
+        last_track_uri="spotify:track:tr",
+    )
+    _player_with_volume(mass, 25)
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.CONNECTION_LOST))
+    # the stream ends without audio, the player keeps the source
+    await provider.on_source_unselected(_PLAYER_ID, "queue1", "sess1")
+
+    with pytest.raises(AudioError, match="not the active Spotify playback device"):
+        await provider.on_source_control(_PLAYER_ID, SourceControl.PAUSE)
+    await provider.on_source_control(_PLAYER_ID, SourceControl.PLAY)
+    assert backend.calls == [("play", ("spotify:playlist:ctx", "spotify:track:tr"))]
+
+    # the backend reports the new session and its playback, which restarts the stream
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.SESSION_ACTIVE))
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PLAYING))
+    task = daemon.pending_play_media_task
+    assert task is not None
+    await task
+    mass.player_queues.play_media.assert_called_once_with("queue1", _SOURCE_URI)
+
+
+async def test_play_without_session_or_last_context_is_refused() -> None:
+    """Play without an active session or a context to take back points to the Spotify app."""
+    backend = FakeBackend()
+    provider, _daemon, _mass = _make_provider(backend)
+
+    with pytest.raises(AudioError, match="not the active Spotify playback device"):
+        await provider.on_source_control(_PLAYER_ID, SourceControl.PLAY)
+
+    assert backend.calls == []
 
 
 async def test_on_volume_change_pushes_deduped_volume_to_backend() -> None:
@@ -783,7 +936,7 @@ async def test_options_changed_pushes_options_to_the_claiming_player() -> None:
         ),
     )
 
-    mass.players.update_source_options.assert_called_once_with(
+    mass.players.audio_sources.update_options.assert_called_once_with(
         "queue1",
         _PLAYER_ID,
         _INSTANCE_ID,
@@ -791,7 +944,7 @@ async def test_options_changed_pushes_options_to_the_claiming_player() -> None:
         repeat_mode=RepeatMode.ALL,
     )
     # an options report is no reason to re-push the (unchanged) stream metadata
-    mass.players.update_source_metadata.assert_not_called()
+    mass.players.audio_sources.update_metadata.assert_not_called()
 
 
 async def test_options_changed_without_claiming_queue_pushes_nothing() -> None:
@@ -807,7 +960,7 @@ async def test_options_changed_without_claiming_queue_pushes_nothing() -> None:
         ),
     )
 
-    mass.players.update_source_options.assert_not_called()
+    mass.players.audio_sources.update_options.assert_not_called()
     # the options are cached for the push that follows once a queue claims the source
     assert daemon.last_playback_options == BackendPlaybackOptions(
         shuffle=True, repeat=RepeatMode.ALL
@@ -827,17 +980,72 @@ async def test_options_cached_before_claim_are_pushed_on_claim() -> None:
             options=BackendPlaybackOptions(shuffle=True, repeat=RepeatMode.ALL),
         ),
     )
-    mass.players.update_source_options.assert_not_called()
+    mass.players.audio_sources.update_options.assert_not_called()
 
     await provider.on_source_selected(_PLAYER_ID, "proto1", "queue1", "sess1")
 
-    mass.players.update_source_options.assert_called_once_with(
+    mass.players.audio_sources.update_options.assert_called_once_with(
         "queue1",
         _PLAYER_ID,
         _INSTANCE_ID,
         shuffle_enabled=True,
         repeat_mode=RepeatMode.ALL,
     )
+
+
+async def test_claim_discards_unread_audio_before_resuming() -> None:
+    """A claimed stream does not open with audio the backend played before the claim."""
+    backend = FakeBackend()
+    provider, daemon, mass = _make_provider(backend, session_active=True)
+    _player_with_volume(mass, 25)
+
+    def _mark_playing() -> None:
+        daemon.playing = True
+
+    backend.on_acquire = _mark_playing
+
+    async def _record_discard() -> None:
+        backend.calls.append(("discard_unread_audio", None))
+
+    with patch.object(backend, "discard_unread_audio", side_effect=_record_discard):
+        await provider.on_source_selected(_PLAYER_ID, "proto1", "queue1", "sess1")
+
+    names = [name for name, _ in backend.calls]
+    assert names.index("discard_unread_audio") < names.index("resume")
+
+
+@pytest.mark.parametrize("playing", [True, False], ids=["playing", "buffering"])
+async def test_external_claim_drains_only_audio_from_before_it(playing: bool) -> None:
+    """A claim keeps the unread start of a playing session and drains a buffering one's pipe."""
+    backend = FakeBackend()
+    provider, daemon, mass = _make_provider(backend, playing=playing, session_active=True)
+    _player_with_volume(mass, 25)
+    mass.loop = asyncio.get_running_loop()
+    daemon.buffering = not playing
+    discard = AsyncMock()
+
+    with patch.object(backend, "discard_unread_audio", discard):
+        async with asyncio.timeout(1):
+            await provider.on_source_selected(_PLAYER_ID, "proto1", "queue1", "sess1")
+
+    assert discard.await_count == (0 if playing else 1)
+    assert daemon.in_use_by_player == "queue1"
+
+
+async def test_claim_of_a_buffering_session_neither_resumes_nor_waits() -> None:
+    """A claim on a buffering session starts its stream without resuming or awaiting 'playing'."""
+    backend = FakeBackend()
+    provider, daemon, mass = _make_provider(backend, session_active=True)
+    _player_with_volume(mass, 25)
+    mass.loop = asyncio.get_running_loop()
+    daemon.buffering = True
+
+    async with asyncio.timeout(1):
+        await provider.on_source_selected(_PLAYER_ID, "proto1", "queue1", "sess1")
+
+    assert daemon.in_use_by_player == "queue1"
+    assert daemon.active_session_id == "sess1"
+    assert backend.calls == [("set_volume", 25)]
 
 
 async def test_session_inactive_clears_cached_options() -> None:
@@ -873,8 +1081,8 @@ async def test_queue_changed_event_is_ignored_for_now() -> None:
         ),
     )
 
-    mass.players.update_source_metadata.assert_not_called()
-    mass.players.update_source_options.assert_not_called()
+    mass.players.audio_sources.update_metadata.assert_not_called()
+    mass.players.audio_sources.update_options.assert_not_called()
     # the context memo still applies: it piggybacks on every event type
     assert daemon.last_context_uri == "spotify:playlist:ctx"
 
@@ -1220,15 +1428,15 @@ def test_translate_event_maps_metadata_fields() -> None:
     assert metadata.artist == "Main Artist"
     assert metadata.album == "The Album"
     assert metadata.image_url == "http://img.invalid/c.jpg"
-    assert metadata.duration == 215
-    assert metadata.position == 32
+    assert metadata.duration == 215.5
+    assert metadata.position == 32.9
 
 
 def test_translate_event_maps_seek_position_ms_to_seconds() -> None:
-    """Seek events carry the position converted from milliseconds to whole seconds."""
+    """Seek events carry the position converted from milliseconds to seconds, to the ms."""
     event = _make_backend()._translate_event("seek", {"position": 61999})
     assert event.type is BackendEventType.POSITION
-    assert event.position == 61
+    assert event.position == 61.999
 
 
 @pytest.mark.parametrize(
@@ -1255,6 +1463,35 @@ def test_translate_event_volume_without_value_is_other() -> None:
     event = _make_backend()._translate_event("volume", {"max": 100})
     assert event.type is BackendEventType.OTHER
     assert event.volume is None
+
+
+@pytest.mark.parametrize("stage", ["load", "playback"])
+def test_translate_event_maps_playback_error_to_error(stage: str) -> None:
+    """A failed track load or output carries the daemon's message as a backend error."""
+    message = "failed creating stream for spotify:track:t1: media is restricted"
+    event = _make_backend()._translate_event(
+        "playback_error",
+        {
+            "context_uri": "spotify:playlist:ctx",
+            "uri": "spotify:track:t1",
+            "stage": stage,
+            "kind": "restricted",
+            "unplayable": True,
+            "message": message,
+        },
+    )
+    assert event.type is BackendEventType.ERROR
+    assert event.error == message
+    assert event.track_uri == "spotify:track:t1"
+
+
+def test_translate_event_maps_lost_session_to_connection_lost() -> None:
+    """A playback error for a session the daemon gave up on reports the connection as lost."""
+    event = _make_backend()._translate_event(
+        "playback_error",
+        {"stage": "session", "kind": "network", "message": "lost the connection to Spotify"},
+    )
+    assert event.type is BackendEventType.CONNECTION_LOST
 
 
 @pytest.mark.parametrize(
@@ -1326,7 +1563,8 @@ async def test_duplicate_paused_events_stop_player_once() -> None:
     assert stopped == ["player-1"]
 
 
-async def test_playing_cancels_pending_pause_stop() -> None:
+@pytest.mark.parametrize("resumed", [BackendEventType.PLAYING, BackendEventType.BUFFERING])
+async def test_resume_cancels_pending_pause_stop(resumed: BackendEventType) -> None:
     """A quick resume cancels the in-flight pause-stop so it can't kill the new stream."""
     backend = FakeBackend()
     provider, daemon, mass = _make_provider(
@@ -1348,7 +1586,7 @@ async def test_playing_cancels_pending_pause_stop() -> None:
     async with asyncio.timeout(1.0):
         await stop_started.wait()
 
-    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PLAYING))
+    await provider._handle_backend_event(daemon, BackendEvent(resumed))
 
     assert daemon.pending_pause_stop_task is None
     with contextlib.suppress(asyncio.CancelledError):
@@ -1357,9 +1595,10 @@ async def test_playing_cancels_pending_pause_stop() -> None:
     assert stopped == []  # the stale stop never reached the player
 
 
+@pytest.mark.parametrize("resumed", [BackendEventType.PLAYING, BackendEventType.BUFFERING])
 @pytest.mark.parametrize("stop_seconds", [0, 3600], ids=["stop_done", "stop_in_flight"])
 async def test_resume_before_the_stopped_stream_ends_restarts_playback(
-    monkeypatch: pytest.MonkeyPatch, stop_seconds: int
+    monkeypatch: pytest.MonkeyPatch, stop_seconds: int, resumed: BackendEventType
 ) -> None:
     """A quick resume starts playback anew; the late end of the old stream releases nothing."""
     monkeypatch.setattr(provider_mod, "PLAY_MEDIA_DEBOUNCE_S", 0)
@@ -1381,7 +1620,7 @@ async def test_resume_before_the_stopped_stream_ends_restarts_playback(
     await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PAUSED))
     for _ in range(3):
         await asyncio.sleep(0)
-    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PLAYING))
+    await provider._handle_backend_event(daemon, BackendEvent(resumed))
     await provider.on_source_unselected(_PLAYER_ID, "queue1", "sess1")
     task = daemon.pending_play_media_task
     assert task is not None
@@ -1463,6 +1702,498 @@ async def test_handoff_kick_cannot_release_the_session() -> None:
     assert daemon.active_session_id == "sess_new"
     assert daemon.active_player_id == "queue_new"
     mass.players.cmd_stop.assert_awaited_once_with("queue_old")
+
+
+def _resync_output(mass: MagicMock) -> AsyncMock:
+    """
+    Make the player's output re-sync.
+
+    :return: A mock awaited with the position the output read, once per re-sync.
+    """
+    output = mass.players.get_player.return_value.resolve_output_protocol.return_value
+    # a single player's protocol renders its own stream
+    output.resolve_output_protocol.return_value = output
+    resync = AsyncMock()
+
+    async def _resync_live_source(get_position: Any) -> None:
+        await resync(get_position())
+
+    output.resync_live_source = _resync_live_source
+    return resync
+
+
+async def _let_the_resync_run() -> None:
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+def _set_clock(monkeypatch: pytest.MonkeyPatch, now: list[float]) -> None:
+    """Make the provider's wall clock read now[0]."""
+    monkeypatch.setattr(
+        "music_assistant.providers.spotify_connect.provider.time.time", lambda: now[0]
+    )
+
+
+async def test_seeking_from_the_player_resyncs_its_queued_audio(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A seek drops what the player queued, so the new position is heard right away."""
+    monkeypatch.setattr(provider_mod, "SEEK_RESYNC_SETTLE_S", 0)
+    provider, _daemon, mass = _make_provider(
+        FakeBackend(), playing=True, active_player_id="player1"
+    )
+    resync = _resync_output(mass)
+
+    await provider.on_source_control(_PLAYER_ID, SourceControl.SEEK, 42)
+    await _let_the_resync_run()
+
+    resync.assert_awaited_once()
+
+
+async def test_seeking_from_the_player_resyncs_to_the_seek_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The re-sync uses the target, even before the backend reports the new position."""
+    monkeypatch.setattr(provider_mod, "SEEK_RESYNC_SETTLE_S", 0)
+    provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
+    resync = _resync_output(mass)
+    _set_clock(monkeypatch, [100.0])
+    await provider._handle_backend_event(
+        daemon, BackendEvent(BackendEventType.POSITION, position=10)
+    )
+
+    await provider.on_source_control(_PLAYER_ID, SourceControl.SEEK, 42)
+    await _let_the_resync_run()
+
+    resync.assert_awaited_once_with(42.0)
+
+
+async def test_a_pause_without_a_position_report_is_not_a_seek(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Time spent paused does not count as playback when the backend resumes."""
+    monkeypatch.setattr(provider_mod, "SEEK_RESYNC_SETTLE_S", 0)
+    provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
+    daemon.stream_metadata.uri = "spotify:track:a"
+    resync = _resync_output(mass)
+    now = [100.0]
+    _set_clock(monkeypatch, now)
+
+    await provider._handle_backend_event(
+        daemon, BackendEvent(BackendEventType.POSITION, position=10)
+    )
+    now[0] = 105.0
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PAUSED))
+    now[0] = 165.0
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PLAYING))
+    now[0] = 170.0
+    await provider._handle_backend_event(
+        daemon, BackendEvent(BackendEventType.POSITION, position=20)
+    )
+    await _let_the_resync_run()
+
+    resync.assert_not_awaited()
+
+
+async def test_a_position_jump_during_playback_resyncs_the_player(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A seek made in the Spotify app shows up as a jump in the reported position."""
+    monkeypatch.setattr(provider_mod, "SEEK_RESYNC_SETTLE_S", 0)
+    provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
+    daemon.stream_metadata.uri = "spotify:track:a"
+    resync = _resync_output(mass)
+    now = [100.0]
+    _set_clock(monkeypatch, now)
+
+    for at, position in ((100.0, 10), (105.0, 15)):
+        now[0] = at
+        await provider._handle_backend_event(
+            daemon, BackendEvent(BackendEventType.POSITION, position=position)
+        )
+    await _let_the_resync_run()
+    # playback moving on as expected is not a seek
+    resync.assert_not_awaited()
+
+    now[0] = 106.0
+    await provider._handle_backend_event(
+        daemon, BackendEvent(BackendEventType.POSITION, position=80)
+    )
+    await _let_the_resync_run()
+
+    resync.assert_awaited_once_with(80.0)
+
+
+async def test_a_seek_on_a_sync_group_resyncs_the_protocol_of_its_leader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A group whose leader plays its stream is re-synced through that leader's protocol."""
+    monkeypatch.setattr(provider_mod, "SEEK_RESYNC_SETTLE_S", 0)
+    provider, _daemon, mass = _make_provider(
+        FakeBackend(), playing=True, active_player_id="syncgroup1"
+    )
+    group_protocol = mass.players.get_player.return_value.resolve_output_protocol.return_value
+    group_protocol.resync_live_source = AsyncMock()
+    leader_protocol = MagicMock(resync_live_source=AsyncMock())
+    group_protocol.resolve_output_protocol.return_value = leader_protocol
+
+    await provider.on_source_control(_PLAYER_ID, SourceControl.SEEK, 42)
+    await _let_the_resync_run()
+
+    leader_protocol.resync_live_source.assert_awaited_once()
+    group_protocol.resync_live_source.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("jump", "resynced"), [(1.9, False), (2.1, True)])
+async def test_a_position_jump_of_more_than_two_seconds_is_a_seek(
+    monkeypatch: pytest.MonkeyPatch, jump: float, resynced: bool
+) -> None:
+    """
+    A report up to 2 s off where playback should be is the backend's own jitter, not a seek.
+
+    :param jump: How far the reported position is off, in seconds.
+    :param resynced: Whether the player re-syncs.
+    """
+    monkeypatch.setattr(provider_mod, "SEEK_RESYNC_SETTLE_S", 0)
+    provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
+    resync = _resync_output(mass)
+    now = [100.0]
+    _set_clock(monkeypatch, now)
+    await provider._handle_backend_event(
+        daemon, BackendEvent(BackendEventType.POSITION, position=10)
+    )
+
+    now[0] = 105.0
+    await provider._handle_backend_event(
+        daemon, BackendEvent(BackendEventType.POSITION, position=15 + jump)
+    )
+    await _let_the_resync_run()
+
+    assert resync.await_count == int(resynced)
+
+
+async def test_a_seek_reported_only_as_a_position_after_metadata_resyncs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A backend that reports a position only on a seek is measured against the metadata."""
+    monkeypatch.setattr(provider_mod, "SEEK_RESYNC_SETTLE_S", 0)
+    provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
+    resync = _resync_output(mass)
+    now = [100.0]
+    _set_clock(monkeypatch, now)
+
+    await provider._handle_backend_event(
+        daemon,
+        BackendEvent(
+            BackendEventType.METADATA,
+            metadata=BackendTrackMetadata(track_uri="spotify:track:a", position=10),
+        ),
+    )
+    now[0] = 105.0
+    await provider._handle_backend_event(
+        daemon, BackendEvent(BackendEventType.POSITION, position=80)
+    )
+    await _let_the_resync_run()
+
+    resync.assert_awaited_once_with(80.0)
+
+
+async def test_selecting_the_source_does_not_resync_the_player() -> None:
+    """A start keeps the audio read while the speaker starts up, so the intro is heard."""
+    backend = QueueControlFakeBackend()
+    provider, _daemon, mass = _make_provider(backend, playing=True, session_active=True)
+    _player_with_volume(mass, 25)
+    resync = _resync_output(mass)
+
+    await provider.on_source_selected(_PLAYER_ID, "proto1", "queue1", "sess1")
+    await _let_the_resync_run()
+
+    resync.assert_not_awaited()
+
+
+async def test_a_pause_and_a_resume_refresh_the_players_position() -> None:
+    """The player is told the position moved, so a resume does not count the paused time."""
+    provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
+    daemon.in_use_by_player = "player1"
+
+    for event_type in (
+        BackendEventType.PAUSED,
+        BackendEventType.PLAYING,
+        BackendEventType.PLAYING,
+    ):
+        await provider._handle_backend_event(daemon, BackendEvent(event_type))
+
+    assert mass.players.trigger_player_update.call_args_list == [call("player1"), call("player1")]
+
+
+async def test_a_resume_after_a_pause_stop_refreshes_the_active_player() -> None:
+    """A pause that stopped the player dropped the stream's claim; the active player is told."""
+    provider, daemon, mass = _make_provider(FakeBackend(), active_player_id="player1")
+    daemon.in_use_by_player = None
+
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PLAYING))
+
+    mass.players.trigger_player_update.assert_called_once_with("player1")
+
+
+async def test_a_start_settles_a_seek_still_waiting_to_resync() -> None:
+    """The new stream already plays from Spotify's position, so a waiting re-sync is dropped."""
+    backend = QueueControlFakeBackend()
+    provider, daemon, mass = _make_provider(backend, playing=True, session_active=True)
+    _player_with_volume(mass, 25)
+
+    await provider.on_source_selected(_PLAYER_ID, "proto1", "queue1", "sess1")
+
+    mass.cancel_task.assert_any_call(f"spotify_connect_resync_{daemon.player_id}")
+
+
+async def test_a_seek_made_while_paused_is_heard_from_the_new_stream_on_resume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pause lets the player's stream go, so the resume plays a new one from the new position."""
+    monkeypatch.setattr(provider_mod, "SEEK_RESYNC_SETTLE_S", 0)
+    monkeypatch.setattr(provider_mod, "PLAY_MEDIA_DEBOUNCE_S", 0.01)
+    provider, daemon, mass = _make_provider(
+        FakeBackend(),
+        playing=True,
+        session_active=True,
+        active_player_id="player1",
+        in_use_by_queue="player1",
+        active_session_id="sess1",
+    )
+    _player_with_volume(mass, 25)
+    mass.players.pause_audio_source = AsyncMock()
+    resync = _resync_output(mass)
+    _set_clock(monkeypatch, [100.0])
+    await provider._handle_backend_event(
+        daemon, BackendEvent(BackendEventType.POSITION, position=20)
+    )
+
+    async def _stream_opens(*_args: Any) -> None:
+        await provider.on_source_selected(_PLAYER_ID, "proto1", "player1", "sess2")
+
+    mass.player_queues.play_media = AsyncMock(side_effect=_stream_opens)
+
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PAUSED))
+    await _let_the_resync_run()
+    mass.players.pause_audio_source.assert_awaited_once()
+    await provider._handle_backend_event(
+        daemon, BackendEvent(BackendEventType.POSITION, position=90)
+    )
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PLAYING))
+    assert daemon.pending_play_media_task is not None
+    await daemon.pending_play_media_task
+    await _let_the_resync_run()
+
+    mass.player_queues.play_media.assert_called_once_with("player1", _SOURCE_URI)
+    assert daemon.stream_metadata.elapsed_time == 90
+    resync.assert_not_awaited()
+
+
+async def test_a_track_that_starts_seconds_in_after_buffering_is_not_a_seek(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Soloist reports a new track at 0 while buffering; with crossfade on it then plays seconds in.
+
+    That jump is the track's start, not a seek.
+    """
+    monkeypatch.setattr(provider_mod, "SEEK_RESYNC_SETTLE_S", 0)
+    provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
+    resync = _resync_output(mass)
+    now = [100.0]
+    _set_clock(monkeypatch, now)
+
+    await provider._handle_backend_event(
+        daemon,
+        BackendEvent(
+            BackendEventType.METADATA,
+            metadata=BackendTrackMetadata(track_uri="spotify:track:b", position=0),
+        ),
+    )
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.BUFFERING))
+    await provider._handle_backend_event(
+        daemon, BackendEvent(BackendEventType.POSITION, position=0)
+    )
+    now[0] = 100.2
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PLAYING))
+    await provider._handle_backend_event(
+        daemon, BackendEvent(BackendEventType.POSITION, position=3.92)
+    )
+    await _let_the_resync_run()
+
+    resync.assert_not_awaited()
+
+
+async def test_a_seek_reported_while_buffering_resyncs_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Soloist reports a seek at the new position while buffering, then again once it plays."""
+    monkeypatch.setattr(provider_mod, "SEEK_RESYNC_SETTLE_S", 0)
+    provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
+    resync = _resync_output(mass)
+    now = [100.0]
+    _set_clock(monkeypatch, now)
+    await provider._handle_backend_event(
+        daemon, BackendEvent(BackendEventType.POSITION, position=10)
+    )
+
+    now[0] = 105.0
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.BUFFERING))
+    await provider._handle_backend_event(
+        daemon, BackendEvent(BackendEventType.POSITION, position=178.4)
+    )
+    await _let_the_resync_run()
+    now[0] = 105.1
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PLAYING))
+    await provider._handle_backend_event(
+        daemon, BackendEvent(BackendEventType.POSITION, position=178.4)
+    )
+    await _let_the_resync_run()
+
+    resync.assert_awaited_once_with(178.4)
+
+
+async def test_a_new_track_starting_from_zero_is_not_a_seek(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The position resetting for the next track does not re-sync the player."""
+    provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
+    daemon.stream_metadata.uri = "spotify:track:a"
+    resync = _resync_output(mass)
+    _set_clock(monkeypatch, [100.0])
+
+    await provider._handle_backend_event(
+        daemon, BackendEvent(BackendEventType.POSITION, position=200)
+    )
+    await provider._handle_backend_event(
+        daemon,
+        BackendEvent(
+            BackendEventType.METADATA,
+            metadata=BackendTrackMetadata(track_uri="spotify:track:b", position=0),
+        ),
+    )
+    await provider._handle_backend_event(
+        daemon, BackendEvent(BackendEventType.POSITION, position=0)
+    )
+    await _let_the_resync_run()
+
+    resync.assert_not_awaited()
+
+
+async def test_a_session_that_moves_over_at_its_position_is_not_a_seek(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session landing mid-track reports its position before it plays, which is no seek."""
+    monkeypatch.setattr(provider_mod, "SEEK_RESYNC_SETTLE_S", 0)
+    provider, daemon, mass = _make_provider(FakeBackend(), active_player_id="player1")
+    resync = _resync_output(mass)
+    _set_clock(monkeypatch, [100.0])
+
+    for event in (
+        BackendEvent(
+            BackendEventType.METADATA,
+            metadata=BackendTrackMetadata(track_uri="spotify:track:a", position=0),
+        ),
+        BackendEvent(BackendEventType.POSITION, position=97),
+        BackendEvent(BackendEventType.PLAYING),
+        BackendEvent(BackendEventType.POSITION, position=97),
+    ):
+        await provider._handle_backend_event(daemon, event)
+    await _let_the_resync_run()
+
+    assert daemon.stream_metadata.elapsed_time == 97
+    resync.assert_not_awaited()
+
+
+async def test_starting_playback_does_not_resync_the_player(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A start from the Spotify app plays the track from its start, without a re-sync."""
+    monkeypatch.setattr(provider_mod, "PLAY_MEDIA_DEBOUNCE_S", 0.01)
+    provider, daemon, mass = _make_provider(
+        FakeBackend(), session_active=True, active_player_id="player1"
+    )
+    _player_with_volume(mass, 25)
+    resync = _resync_output(mass)
+
+    async def _stream_opens(*_args: Any) -> None:
+        # the player opens the source's stream, which selects it
+        await provider.on_source_selected(_PLAYER_ID, "proto1", "player1", "sess1")
+
+    mass.player_queues.play_media = AsyncMock(side_effect=_stream_opens)
+
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PLAYING))
+    assert daemon.pending_play_media_task is not None
+    await daemon.pending_play_media_task
+    await _let_the_resync_run()
+
+    mass.player_queues.play_media.assert_called_once_with("player1", _SOURCE_URI)
+    resync.assert_not_awaited()
+
+
+async def test_a_repeated_track_is_not_a_seek(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The same track starting over (repeat one) reports its uri at 0, which is no seek."""
+    monkeypatch.setattr(provider_mod, "SEEK_RESYNC_SETTLE_S", 0)
+    provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
+    resync = _resync_output(mass)
+    now = [100.0]
+    _set_clock(monkeypatch, now)
+    track = BackendTrackMetadata(track_uri="spotify:track:a", position=0)
+
+    await provider._handle_backend_event(
+        daemon, BackendEvent(BackendEventType.METADATA, metadata=track)
+    )
+    now[0] = 300.0
+    await provider._handle_backend_event(
+        daemon, BackendEvent(BackendEventType.METADATA, metadata=track)
+    )
+    await _let_the_resync_run()
+
+    resync.assert_not_awaited()
+
+
+async def test_a_pause_cancels_a_pending_resync() -> None:
+    """A re-sync waiting for audio a paused source no longer delivers is cancelled."""
+    provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
+
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PAUSED))
+
+    mass.cancel_task.assert_any_call(f"spotify_connect_resync_{daemon.player_id}")
+
+
+async def test_a_plain_pause_and_resume_does_not_resync(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resuming without a seek leaves the player's queue alone."""
+    provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
+    daemon.stream_metadata.uri = "spotify:track:a"
+    resync = _resync_output(mass)
+    _set_clock(monkeypatch, [100.0])
+    await provider._handle_backend_event(
+        daemon, BackendEvent(BackendEventType.POSITION, position=20)
+    )
+
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PAUSED))
+    await provider._handle_backend_event(
+        daemon, BackendEvent(BackendEventType.POSITION, position=20)
+    )
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PLAYING))
+    await _let_the_resync_run()
+
+    resync.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "event_type", [BackendEventType.SESSION_INACTIVE, BackendEventType.CONNECTION_LOST]
+)
+async def test_the_session_ending_cancels_a_running_resync(event_type: BackendEventType) -> None:
+    """A re-sync would wait for audio a session that ended no longer sends."""
+    provider, daemon, mass = _make_provider(
+        FakeBackend(), playing=True, session_active=True, active_player_id="player1"
+    )
+
+    await provider._handle_backend_event(daemon, BackendEvent(event_type))
+
+    mass.cancel_task.assert_any_call(f"spotify_connect_resync_{daemon.player_id}")
 
 
 async def test_reselect_during_handoff_kick_is_no_reopen(monkeypatch: pytest.MonkeyPatch) -> None:

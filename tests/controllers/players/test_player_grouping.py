@@ -35,7 +35,15 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     set_current_user,
 )
-from tests.common import MockProtocol, MockProvider, as_user, attach_mock, use_real_create_task
+from tests.common import (
+    MockProtocol,
+    MockProvider,
+    as_user,
+    attach_mock,
+    record_lock_waits,
+    use_queue_id_binding,
+    use_real_create_task,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine
@@ -68,6 +76,7 @@ def mock_mass() -> MagicMock:
     mass.config.set = MagicMock()
     mass.signal_event = MagicMock()
     mass.get_providers = MagicMock(return_value=[])
+    use_queue_id_binding(mass.player_queues)
     return mass
 
 
@@ -141,14 +150,14 @@ class TestCanGroupWithBasics:
         assert not player_b.available
         assert player_b.player_id not in player_a.can_group_with
 
-    def test_playing_players_with_different_source_excluded(
+    def test_playing_players_with_different_source_offered(
         self, controller: PlayerController
     ) -> None:
         """
-        Test that players playing different sources are NOT excluded (behavior changed).
+        Test that players playing different sources are NOT excluded.
 
-        Note: Previously, players with different active sources were excluded from grouping,
-        but this was removed as it was difficult to track reliably.
+        A different active source is no reason to leave a player out, as it is difficult to
+        track reliably.
         """
         provider = MockProvider(
             "test_provider", instance_id="test", mass=cast("MagicMock", controller.mass)
@@ -166,7 +175,7 @@ class TestCanGroupWithBasics:
         # Trigger state calculation
         _refresh(player_a, player_b)
 
-        # Player with different active source is now ALLOWED (behavior changed)
+        # Player with different active source is ALLOWED
         assert player_b.player_id in player_a.can_group_with
 
 
@@ -283,7 +292,7 @@ class TestCircularDependency:
         """
         Test that synced_to calculation doesn't cause circular dependency.
 
-        Regression test for: synced_to calling group_members causing infinite recursion.
+        A leader that lists itself among its members is synced to nothing, and its member to it.
         """
         provider = MockProvider(
             "test_provider", instance_id="test", mass=cast("MagicMock", controller.mass)
@@ -387,11 +396,11 @@ class TestProviderInstanceIdExpansion:
         assert leader.can_group_with == set()
 
 
-class TestFinalActiveGroupNewModel:
+class TestActiveGroupFromPowerAndSession:
     """
     The active_group derivation respects is_active_session and the powered signal.
 
-    Verifies the post-refactor contract:
+    Verifies the contract:
 
     - A group whose ``powered`` attribute is ``False`` (e.g. user explicitly
       pinned it off via Fake control) never captures its members.
@@ -438,7 +447,7 @@ class TestFinalActiveGroupNewModel:
 
     def test_dormant_group_does_not_capture_members(self, controller: PlayerController) -> None:
         """No power signal, no session → member's active_group is None."""
-        # explicitly "no opinion" on power (matches new default for groups); listed as a
+        # explicitly "no opinion" on power (the default for groups); listed as a
         # configured member, but no active session: is_active_session base default is False
         _group, member = self._group_of(controller, powered=None)
 
@@ -560,6 +569,8 @@ class _PlayingQueues:
     def _drop_pending_step(self, queue_id: str) -> None:
         """Hold no step to drop."""
 
+    queue_id_for = PlayerQueuesController.queue_id_for
+    player_id_for = PlayerQueuesController.player_id_for
     _show_play_action = PlayerQueuesController._show_play_action
 
 
@@ -683,12 +694,13 @@ class TestGroupAndMemberLockOrder:
         try:
             # the join holds the group's lock and is parked inside set_members
             await group.entered.wait()
+            waits = record_lock_waits(controller)
             task = asyncio.create_task(command)
             # let the command get as far as it can before the join continues
             for _ in range(10):
                 await asyncio.sleep(0)
             # the command is parked on the group's lock, which the join still holds
-            assert not task.done()
+            assert waits == ["playback_g1"]
             assert controller._player_command_locks["playback_g1"].locked()
             group.release.set()
             # the join now wants the member's lock: a deadlock never resolves,
@@ -906,11 +918,11 @@ class TestGroupAndMemberLockOrder:
         assert "playback_member" not in lock_keys
 
     @pytest.mark.parametrize("command", ["play", "resume", "resume-with-media"])
-    async def test_a_command_that_waits_for_an_announcement_needs_access_to_the_group(
+    async def test_a_command_during_an_announcement_cannot_control_an_inaccessible_group(
         self, mock_mass: MagicMock, command: str
     ) -> None:
         """
-        A play or resume that waits for the member's announcement is refused on the group.
+        Play is discarded; a resume waiting for the announcement is refused on the group.
 
         The announcement takes the member out of its group and joins it back under the
         member's lock, so the command finds the group only once it holds that lock.
@@ -956,17 +968,23 @@ class TestGroupAndMemberLockOrder:
                 await announcing.wait()
             # the member plays the clip on its own, so the command passes its first check
             assert member.active_group != "g1"
+            waits = record_lock_waits(controller)
             task = asyncio.create_task(commands[command]())
-            for _ in range(20):
-                await asyncio.sleep(0)
-            assert not task.done()
+            if command == "play":
+                await asyncio.wait_for(task, timeout=1)
+            else:
+                for _ in range(20):
+                    await asyncio.sleep(0)
+                assert waits == ["playback_member"]
             finish.set()
             async with asyncio.timeout(5):
                 await announcement
-                with pytest.raises(
-                    InsufficientPermissions, match=r"limited does not have access to player Group$"
-                ):
-                    await task
+                if command != "play":
+                    with pytest.raises(
+                        InsufficientPermissions,
+                        match=r"limited does not have access to player Group$",
+                    ):
+                        await task
 
         assert member.active_group == "g1"
         device_calls["g1_group", "play_media"].assert_not_awaited()
@@ -1522,7 +1540,3 @@ async def test_leadership_transfer_runs_as_the_server(mock_mass: MagicMock) -> N
         "leader", "member", auto_play=False
     )
     assert acting_users == [None, None]
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])

@@ -1,0 +1,549 @@
+"""
+The part of the troubleshooter for the playback problems of a player.
+
+It asks what the user notices on a player and offers the change of its settings that helps,
+which the flow engine saves when the flow finishes. A problem its protocol declares can also
+hand over to something else that helps. When there is nothing left to change, the flow ends in
+a report of the problem instead.
+
+The settings it looks at are those of the protocol the player plays through, as the config of
+the player holds them. Besides its own problems it offers the ones that protocol declares.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Final
+
+from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
+from music_assistant_models.enums import ConfigEntryType, ProviderType
+
+from music_assistant.constants import (
+    CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
+    CONF_PLAYBACK_METHOD,
+    CONF_PLAYBACK_QUALITY,
+    CONF_PLUGIN_KEY_SPLITTER,
+    CONF_PROTOCOL_KEY_SPLITTER,
+    CONF_RADIO_PLAYBACK_QUALITY,
+    FOLLOW_THE_STATION,
+    SAME_AS_PLAYBACK_QUALITY,
+    PlaybackMethod,
+    PlaybackQuality,
+)
+from music_assistant.controllers.config.troubleshoot.ai import (
+    AI_CHANGES_HINT,
+    AI_CHANGES_STEP_ID,
+    AITarget,
+    get_ai_engine,
+    run_ai_troubleshooter,
+)
+from music_assistant.controllers.config.troubleshoot.helpers import (
+    CONF_GROUP_LEADER_NOTE,
+    CONF_PROBLEM,
+    DECLARED_FIX_STEP_ID,
+    DECLARED_PROBLEM_STEP_ID,
+    NOT_LISTED,
+    PLAYER_SAVED_STEP_ID,
+    PROBLEM_DESCRIBE,
+    PROBLEM_NOT_LISTED,
+    PROVIDER_ERROR_STATUSES,
+    create_declared_fix_entry,
+    create_declared_hint,
+    create_problem_entry,
+    describe_settings,
+    finish_with_report,
+    first_offered,
+    get_declared_changes,
+    get_effective_value,
+    get_problem_summary,
+    get_provider_title,
+    offer_changes,
+    offers,
+    set_target,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from music_assistant_models.config_entries import ConfigValueType, ProviderConfig
+
+    from music_assistant.mass import MusicAssistant
+    from music_assistant.models.player import Player
+    from music_assistant.models.player_protocol import PlayerProtocol
+    from music_assistant.models.plugin import AIEngine
+    from music_assistant.models.setup_flow import SetupSession
+
+PROBLEM_DROPOUTS: Final[str] = "dropouts"
+PROBLEM_PAUSE_BETWEEN_TRACKS: Final[str] = "pause_between_tracks"
+# the problem of a player that is not found, reported when no provider explains it
+PROBLEM_PLAYER_NOT_FOUND: Final[str] = "player_not_found"
+
+CONF_VIA: Final[str] = "troubleshoot_via"
+CONF_DROPOUTS_HINT: Final[str] = "troubleshoot_dropouts_hint"
+CONF_CONTINUOUS_STREAM_HINT: Final[str] = "troubleshoot_continuous_stream_hint"
+CONF_PLAYER_PROVIDER: Final[str] = "troubleshoot_player_provider"
+
+# the step that offers the player providers with an error, for a player that is not found
+PLAYER_PROVIDERS_STEP_ID: Final[str] = "player_providers"
+# the step that explains how to get a player found, before the report
+PLAYER_NOT_FOUND_STEP_ID: Final[str] = "player_not_found"
+
+# the settings of the protocol a player plays through that the troubleshooter looks at
+PLAYBACK_SETTING_KEYS: Final = (
+    CONF_PLAYBACK_QUALITY,
+    CONF_RADIO_PLAYBACK_QUALITY,
+    CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
+    CONF_PLAYBACK_METHOD,
+)
+LOSSLESS_LEVELS: Final = (
+    PlaybackQuality.LOSSLESS_UNCOMPRESSED,
+    PlaybackQuality.LOSSLESS_COMPRESSED,
+)
+
+
+@dataclass
+class _PlaybackSettings:
+    """The settings of the protocol a player plays through."""
+
+    # protocol: the protocol the player plays through, None while it has none to play through
+    protocol: PlayerProtocol | None
+    # entries: the entries of those settings in the config of the player, by their bare key
+    entries: dict[str, ConfigEntry]
+
+
+async def run_player_troubleshooter(session: SetupSession, player: Player) -> None:
+    """
+    Run the part of the troubleshooter for a player.
+
+    Finishes with the values to save, by the key of their entry in the config of the player, on
+    the step a declared problem hands over on, or on the report step with the problem and the
+    details of the player to report.
+
+    :param session: The session of the flow.
+    :param player: The player to troubleshoot.
+    """
+    mass = session.mass
+    set_target(
+        session,
+        domain=_get_player_domain(player),
+        instance_id=player.provider_id,
+        player_id=player.player_id,
+    )
+    protocol = mass.players.get_playback_protocol(player)
+    declared = await protocol.get_troubleshoot_problems() if protocol is not None else []
+    declared_keys = [key for problem in declared for key in problem.settings]
+    settings = await _get_playback_settings(mass, player, protocol, declared_keys)
+    engine = await get_ai_engine(mass)
+    # the protocol labels the problems it declares; its strings fall back to the common ones
+    problem_owner = protocol.translation_owner if protocol is not None else None
+    entries: list[ConfigEntry] = []
+    if protocol is not None:
+        entries.append(
+            ConfigEntry(
+                key=CONF_VIA,
+                type=ConfigEntryType.LABEL,
+                translation_params=[protocol.provider.manifest.name],
+            )
+        )
+    entries.append(
+        create_problem_entry(
+            _get_problems(settings, [p.id for p in declared], describe=engine is not None),
+            problem_owner,
+        )
+    )
+    values = await session.form(entries, step_id="problem")
+    problem = str(values[CONF_PROBLEM])
+    declared_problem = next((p for p in declared if p.id == problem), None)
+    if problem == PROBLEM_DROPOUTS and (changes := _get_dropout_changes(settings)):
+        hint = ConfigEntry(key=CONF_DROPOUTS_HINT, type=ConfigEntryType.LABEL)
+        await _offer_player_changes(session, player, changes, PROBLEM_DROPOUTS, hint)
+    elif problem == PROBLEM_PAUSE_BETWEEN_TRACKS and (
+        changes := _get_continuous_stream_changes(settings)
+    ):
+        hint = ConfigEntry(key=CONF_CONTINUOUS_STREAM_HINT, type=ConfigEntryType.LABEL)
+        await _offer_player_changes(session, player, changes, PROBLEM_PAUSE_BETWEEN_TRACKS, hint)
+    elif (
+        declared_problem is not None
+        and protocol is not None
+        and (changes := get_declared_changes(declared_problem, settings.entries))
+    ):
+        if declared_problem.handover_step_id is not None:
+            fix_entry = create_declared_fix_entry(declared_problem, protocol.translation_owner)
+            values = await session.form([fix_entry], step_id=DECLARED_FIX_STEP_ID)
+            if values[fix_entry.key] == declared_problem.handover_step_id:
+                session.finish_step_id = declared_problem.handover_step_id
+                session.finish_translation_owner = protocol.translation_owner
+                await session.finish({"player_id": player.player_id})
+                return
+        await _offer_player_changes(
+            session,
+            player,
+            changes,
+            DECLARED_PROBLEM_STEP_ID,
+            create_declared_hint(declared_problem, protocol.translation_owner),
+        )
+    elif problem == PROBLEM_DESCRIBE and engine is not None:
+        await _troubleshoot_described(session, player, settings, engine)
+    else:
+        reported_problem = "" if problem == PROBLEM_NOT_LISTED else problem
+        await finish_with_report(
+            session,
+            problem=reported_problem,
+            summary=get_problem_summary(mass, reported_problem, problem_owner),
+            details=_get_report_details(mass, player, settings),
+            domain=_get_player_domain(player),
+            player_id=player.player_id,
+        )
+
+
+async def run_player_not_listed(session: SetupSession) -> str | None:
+    """
+    Run the part of the troubleshooter for a player that is not found.
+
+    Offers the player providers that failed to load, which can keep a player from being found.
+    Without one, or when the user picks none of them, it explains how a player gets found and
+    finishes on the report step.
+
+    :param session: The session of the flow.
+    :return: The player provider the user picked to look into, None when the flow finished.
+    """
+    mass = session.mass
+    failing = await _get_failing_player_providers(mass)
+    if failing:
+        options = [
+            ConfigValueOption(value=conf.instance_id, title=get_provider_title(mass, conf))
+            for conf in failing
+        ]
+        values = await session.form(
+            [
+                ConfigEntry(
+                    key=CONF_PLAYER_PROVIDER,
+                    type=ConfigEntryType.STRING,
+                    required=True,
+                    options=[*options, ConfigValueOption(NOT_LISTED)],
+                    expanded_options=True,
+                )
+            ],
+            step_id=PLAYER_PROVIDERS_STEP_ID,
+        )
+        if (instance_id := str(values[CONF_PLAYER_PROVIDER])) != NOT_LISTED:
+            return instance_id
+    await session.form([], step_id=PLAYER_NOT_FOUND_STEP_ID)
+    player_providers = await mass.config.get_provider_configs(provider_type=ProviderType.PLAYER)
+    names = sorted(
+        mass.get_provider_manifest(conf.domain).name for conf in player_providers if conf.enabled
+    )
+    await finish_with_report(
+        session,
+        problem=PROBLEM_PLAYER_NOT_FOUND,
+        summary=get_problem_summary(mass, PROBLEM_PLAYER_NOT_FOUND, None),
+        details=f"Player providers: {', '.join(names) or 'none'}",
+    )
+    return None
+
+
+async def get_group_leader_values(
+    mass: MusicAssistant, player: Player, values: dict[str, ConfigValueType]
+) -> tuple[Player, dict[str, ConfigValueType]] | None:
+    """
+    Return the group leader of a player, with the given playback settings keyed for the leader.
+
+    A player that is synced to a group leader plays the audio the leader fetches for the group,
+    so a playback setting of the player takes effect with the leader set the same.
+
+    :param mass: The MusicAssistant instance.
+    :param player: The player the settings are for.
+    :param values: Playback settings of the player, by the key of their entry in its config.
+    :return: The leader and the values for its config; None when the player is not synced to a
+        leader that offers any of these settings.
+    """
+    if not player.synced_to or (leader := mass.players.get_player(player.synced_to)) is None:
+        return None
+    leader_settings = await _get_playback_settings(
+        mass, leader, mass.players.get_playback_protocol(leader)
+    )
+    leader_values: dict[str, ConfigValueType] = {}
+    for key, value in values.items():
+        entry = leader_settings.entries.get(key.rsplit(CONF_PROTOCOL_KEY_SPLITTER, 1)[-1])
+        if entry is not None and offers(entry, value):
+            leader_values[entry.key] = value
+    return (leader, leader_values) if leader_values else None
+
+
+async def _troubleshoot_described(
+    session: SetupSession, player: Player, settings: _PlaybackSettings, engine: AIEngine
+) -> None:
+    """
+    Ask the AI engine about a problem of a player in the user's own words.
+
+    :param session: The session of the flow.
+    :param player: The player.
+    :param settings: The playback settings of the player.
+    :param engine: The AI engine to ask.
+    """
+    mass = session.mass
+    target = await _get_ai_target(mass, player, settings.protocol)
+    if (outcome := await run_ai_troubleshooter(session, engine, target)) is None:
+        return
+    if outcome.changes:
+        await _offer_player_changes(
+            session, player, outcome.changes, AI_CHANGES_STEP_ID, AI_CHANGES_HINT
+        )
+        return
+    await finish_with_report(
+        session,
+        problem="",
+        summary="",
+        details=_get_report_details(mass, player, settings),
+        domain=_get_player_domain(player),
+        player_id=player.player_id,
+        description=outcome.description,
+        ai_analysis=outcome.analysis,
+    )
+
+
+async def _offer_player_changes(
+    session: SetupSession,
+    player: Player,
+    changes: list[ConfigEntry],
+    step_id: str,
+    hint: ConfigEntry,
+) -> None:
+    """
+    Offer changes of the settings of a player, noting the group leader that gets them too.
+
+    :param session: The session of the flow.
+    :param player: The player the settings are for.
+    :param changes: The entries of the settings, with the proposed values.
+    :param step_id: The id of the form step.
+    :param hint: The label that explains the change.
+    """
+    notes: list[ConfigEntry] = []
+    proposed = {entry.key: entry.value for entry in changes}
+    if (leader_values := await get_group_leader_values(session.mass, player, proposed)) is not None:
+        leader, _ = leader_values
+        notes.append(
+            ConfigEntry(
+                key=CONF_GROUP_LEADER_NOTE,
+                type=ConfigEntryType.LABEL,
+                translation_params=[leader.name],
+            )
+        )
+    await offer_changes(
+        session,
+        changes,
+        step_id=step_id,
+        hint=hint,
+        finish_step_id=PLAYER_SAVED_STEP_ID,
+        notes=notes,
+    )
+
+
+async def _get_playback_settings(
+    mass: MusicAssistant,
+    player: Player,
+    protocol: PlayerProtocol | None,
+    extra_keys: Iterable[str] = (),
+) -> _PlaybackSettings:
+    """
+    Return the settings of the protocol a player plays through.
+
+    :param mass: The MusicAssistant instance.
+    :param player: The player.
+    :param protocol: The protocol the player plays through.
+    :param extra_keys: The bare keys of other settings of that protocol to include.
+    """
+    if protocol is None:
+        return _PlaybackSettings(protocol=None, entries={})
+    # the settings of its own protocol are the unprefixed ones in the config of the player
+    prefix = (
+        ""
+        if protocol is player.own_protocol
+        else f"{protocol.protocol_id}{CONF_PROTOCOL_KEY_SPLITTER}"
+    )
+    config = await mass.config.get_player_config(player.player_id)
+    return _PlaybackSettings(
+        protocol=protocol,
+        entries={
+            key: config.values[f"{prefix}{key}"]
+            for key in (*PLAYBACK_SETTING_KEYS, *extra_keys)
+            if f"{prefix}{key}" in config.values
+        },
+    )
+
+
+def _get_problems(settings: _PlaybackSettings, declared: list[str], describe: bool) -> list[str]:
+    """
+    Return the problems that apply to a player, in the order to offer them.
+
+    :param settings: The playback settings of the player.
+    :param declared: The ids of the problems the protocol it plays through declares.
+    :param describe: Whether to offer to describe the problem to an AI engine.
+    """
+    problems = [PROBLEM_DROPOUTS]
+    # a protocol that offers no other method than the continuous stream plays the queue as one
+    # stream already
+    playback_method = settings.entries.get(CONF_PLAYBACK_METHOD)
+    if playback_method is not None and any(
+        not option.disabled and option.value != PlaybackMethod.CONTINUOUS
+        for option in playback_method.options
+    ):
+        problems.append(PROBLEM_PAUSE_BETWEEN_TRACKS)
+    problems.extend(problem for problem in declared if problem not in problems)
+    if describe:
+        problems.append(PROBLEM_DESCRIBE)
+    problems.append(PROBLEM_NOT_LISTED)
+    return problems
+
+
+def _get_dropout_changes(settings: _PlaybackSettings) -> list[ConfigEntry]:
+    """
+    Return the playback quality entries, set to the values that make the player play compressed.
+
+    Empty when everything plays compressed already, or the player has no compressed level to go
+    to.
+
+    :param settings: The playback settings of the player.
+    """
+    quality = settings.entries.get(CONF_PLAYBACK_QUALITY)
+    compressed = PlaybackQuality.COMPRESSED.value
+    if quality is None or not offers(quality, compressed):
+        return []
+    changes: list[ConfigEntry] = []
+    if get_effective_value(quality) != compressed:
+        changes.append(replace(quality, value=compressed))
+    # radio and live sources follow the playback quality, unless they are set to a lossless
+    # level of their own (or default to one)
+    radio = settings.entries.get(CONF_RADIO_PLAYBACK_QUALITY)
+    if radio is not None and get_effective_value(radio) in LOSSLESS_LEVELS:
+        changes.append(replace(radio, value=FOLLOW_THE_STATION))
+    live = settings.entries.get(CONF_LIVE_SOURCE_PLAYBACK_QUALITY)
+    if (
+        live is not None
+        and get_effective_value(live) in LOSSLESS_LEVELS
+        and (live_value := first_offered(live, SAME_AS_PLAYBACK_QUALITY, compressed)) is not None
+    ):
+        changes.append(replace(live, value=live_value))
+    return changes
+
+
+def _get_continuous_stream_changes(settings: _PlaybackSettings) -> list[ConfigEntry]:
+    """
+    Return the playback method entry set to the continuous stream.
+
+    Empty when the player plays a continuous stream already, or cannot play one.
+
+    :param settings: The playback settings of the player.
+    """
+    playback_method = settings.entries.get(CONF_PLAYBACK_METHOD)
+    continuous = PlaybackMethod.CONTINUOUS.value
+    if (
+        playback_method is None
+        or not offers(playback_method, continuous)
+        or get_effective_value(playback_method) == continuous
+    ):
+        return []
+    return [replace(playback_method, value=continuous)]
+
+
+def _get_report_details(mass: MusicAssistant, player: Player, settings: _PlaybackSettings) -> str:
+    """
+    Return the details of a player for a problem report, in plain English.
+
+    Names the device by its make and model, never by the name of the player, which can be
+    personal.
+
+    :param mass: The MusicAssistant instance.
+    :param player: The player.
+    :param settings: The playback settings of the player.
+    """
+    lines = _get_device_lines(player, settings.protocol)
+    lines.extend(describe_settings(mass, list(settings.entries.values())))
+    return "\n".join(lines)
+
+
+async def _get_ai_target(
+    mass: MusicAssistant, player: Player, protocol: PlayerProtocol | None
+) -> AITarget:
+    """
+    Return what an AI engine gets to see of a player: its device, state and settings.
+
+    The settings are its own and those of the protocol it plays through, by their bare key;
+    the errors are those of the provider of that protocol.
+
+    :param mass: The MusicAssistant instance.
+    :param player: The player.
+    :param protocol: The protocol the player plays through.
+    """
+    config = await mass.config.get_player_config(player.player_id)
+    # the settings of the player and its own protocol have no prefix in its config, and those
+    # of another protocol a prefix that holds the id of the device
+    settings = {
+        key: entry
+        for key, entry in config.values.items()
+        if CONF_PROTOCOL_KEY_SPLITTER not in key and CONF_PLUGIN_KEY_SPLITTER not in key
+    }
+    if protocol is not None and protocol is not player.own_protocol:
+        # they take the place of the settings of its own protocol with the same key
+        prefix = f"{protocol.protocol_id}{CONF_PROTOCOL_KEY_SPLITTER}"
+        settings |= {
+            key.removeprefix(prefix): entry
+            for key, entry in config.values.items()
+            if key.startswith(prefix)
+        }
+    details = [
+        "It is about a player.",
+        *_get_device_lines(player, protocol),
+        f"Available: {'yes' if player.available else 'no'}",
+        f"Playback state: {player.playback_state.value}",
+    ]
+    if player.synced_to:
+        details.append("It is synced to another player, which leads the group.")
+    elif len(player.group_members) > 1:
+        details.append(f"It leads a group of {len(player.group_members)} players.")
+    provider = protocol.provider if protocol is not None else mass.get_provider(player.provider_id)
+    return AITarget(
+        details=details,
+        settings=settings,
+        logger_names=(provider.logger.name,) if provider is not None else (),
+    )
+
+
+def _get_device_lines(player: Player, protocol: PlayerProtocol | None) -> list[str]:
+    """
+    Return the device of a player and the protocol it plays through, in plain English.
+
+    Names the device by its make and model, never by the name of the player, which can be
+    personal.
+
+    :param player: The player.
+    :param protocol: The protocol the player plays through.
+    """
+    device_info = player.device_info
+    lines = [f"Device: {device_info.manufacturer} {device_info.model}"]
+    if protocol is not None:
+        lines.append(f"Plays through: {protocol.provider.manifest.name}")
+    return lines
+
+
+async def _get_failing_player_providers(mass: MusicAssistant) -> list[ProviderConfig]:
+    """
+    Return the player providers that failed to load, which the caller may manage.
+
+    :param mass: The MusicAssistant instance.
+    """
+    return [
+        conf
+        for conf in await mass.config.get_provider_configs(provider_type=ProviderType.PLAYER)
+        if conf.status in PROVIDER_ERROR_STATUSES
+        and mass.config.can_manage_provider(conf.instance_id)
+    ]
+
+
+def _get_player_domain(player: Player) -> str:
+    """
+    Return the domain of the provider of a player.
+
+    :param player: The player.
+    """
+    return player.provider_id.split("--", maxsplit=1)[0]
