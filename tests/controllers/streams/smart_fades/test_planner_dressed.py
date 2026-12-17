@@ -137,10 +137,10 @@ class TestDressedScenarios:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """
-        The 4-bar cut stacks two kicks for 2.67 weighted bars; a 4-bar filter out replaces it.
+        The 4-bar cut stacks two kicks for 2.67 weighted bars. A 2-bar filter out replaces it.
 
         The outgoing low end is swept away while the next track fades in at full range,
-        and the filter out lasts as long as the cut it replaces.
+        bringing the clash below one weighted bar.
         """
         out, inc = _track(120.0), _track(134.0)
 
@@ -156,15 +156,32 @@ class TestDressedScenarios:
         assert four_bar_cut.candidate.metrics.rhythm_clash_bars == pytest.approx(8 / 3)
         assert winner is not None
         assert plan.style is TransitionStyle.FILTER_OUT
-        assert plan.crossfade_duration == pytest.approx(8.0)
+        assert plan.crossfade_duration == pytest.approx(4.0)
+        assert plan.metrics.rhythm_clash_bars < 1.0
         assert plan.highpass is not None
         assert plan.highpass.end_s == pytest.approx(plan.fade_out_window)
-        assert plan.highpass.start_s == pytest.approx(plan.fade_out_window - 8.0)
+        assert plan.highpass.start_s == pytest.approx(plan.fade_out_window - 4.0)
         assert plan.eq_plan.low_in is None
         assert not plan.tempo_plan
         today = _plan_undressed(monkeypatch, out, inc)
         assert today.style is TransitionStyle.CUT
         assert today.crossfade_duration == pytest.approx(8.0)
+
+    def test_a_skipped_opening_phrase_cannot_hide_a_filter_clash(self) -> None:
+        """Only the music after the shared cue can change which sweep sounds cleaner."""
+        outgoing = _track(120.0)
+        incoming = _track(138.0)
+        assert incoming.beats is not None
+        beats = [beat + 2.32 for beat in incoming.beats if beat + 2.32 < DURATION]
+        incoming = dataclasses.replace(incoming, beats=beats, downbeats=beats[::4])
+        singing = dataclasses.replace(incoming, vocal_activity=_vocals((0.0, 1.8)))
+
+        for track in (incoming, singing):
+            plan = _plan(outgoing, track)
+            assert plan.style is TransitionStyle.FILTER_OUT
+            assert plan.fadein_trim_start == pytest.approx(2.32)
+            assert plan.crossfade_duration == pytest.approx(4.0)
+            assert plan.metrics.rhythm_clash_bars < 1.0
 
     def test_a_filter_out_ends_where_the_clashing_cut_does(
         self, monkeypatch: pytest.MonkeyPatch
@@ -179,7 +196,7 @@ class TestDressedScenarios:
         assert today.metrics.rhythm_clash_bars > 2.0
         assert plan.style is TransitionStyle.FILTER_OUT
         assert plan.fade_out_window == pytest.approx(today.fade_out_window)
-        assert plan.crossfade_duration == pytest.approx(today.crossfade_duration)
+        assert plan.crossfade_duration == pytest.approx(today.crossfade_duration / 2)
 
     def test_an_echo_out_needs_a_beat_before_its_cut(self) -> None:
         """A downbeat at the very start of the buffer has no beat to echo, a later one does."""
@@ -372,7 +389,7 @@ def test_the_plan_line_names_the_dressed_style_and_the_cut_it_replaced(
     assert lines[0].startswith(
         "planned transition: style=filter_out tier=quick_fade trigger=tempo "
     )
-    assert " source=filter-out bars=4 overlap=8.00s " in lines[0]
+    assert " source=filter-out bars=2 overlap=4.00s " in lines[0]
     assert lines[0].endswith(' reason="cut kick clash 2.67 bars"')
     assert lines[1].startswith("planned transition: style=echo_out tier=quick_fade trigger=tempo ")
     assert " source=echo-out overlap=2.00s " in lines[1]
