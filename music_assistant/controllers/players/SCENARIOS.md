@@ -1521,7 +1521,8 @@ source. It is still the source after the 5 s have passed.
 ## Grouping speakers
 
 Players are grouped through the protocol that can carry the group: their own protocol when they
-are of one make, else an audio protocol they share, such as AirPlay. Most examples use speakers of
+are of one make, else an audio protocol they share, such as AirPlay. Once one member needs that
+audio protocol, every member that has it joins on it. Most examples use speakers of
 one make that can all group with each other (Kitchen, Office, Den), and speakers of two makes that
 share an AirPlay receiver (Lounge, Study).
 
@@ -1625,6 +1626,25 @@ receiver, Study shows as synced to Lounge, and both have their AirPlay receiver 
   AirPlay receiver on their host.
 - Proven by: `test_grouping.py::test_speakers_of_different_makes_group_over_a_shared_audio_protocol`
 
+### GROUP-82 · Members join the audio protocol their group needs, whatever their order
+
+Kitchen and Office are Sonos speakers with an AirPlay receiver, Den is a Sonos speaker without
+one, and Study only has AirPlay. The user adds Office and Study to Kitchen, in either order: Study
+needs AirPlay, so Kitchen's AirPlay receiver takes Study and Office, and Kitchen's own protocol
+takes nobody. Den, added with them, has no AirPlay receiver and joins Kitchen on its own protocol.
+Office and Den alone need no AirPlay: they both join Kitchen on its own protocol. A sync group of
+Sonos speakers with a Sendspin bridge and a speaker that only has Sendspin plays them all over
+Sendspin the same way when it starts.
+
+- End-to-end: **possible with** two Sonos speakers with AirPlay, a Sonos speaker without it and an
+  AirPlay receiver; the sync group also needs a Sendspin bridge on the Sonos speakers and a Sendspin
+  client.
+- Proven by:
+  - `test_grouping.py::test_members_join_the_audio_protocol_the_group_needs_in_any_order`
+  - `test_grouping.py::test_a_member_without_the_groups_audio_protocol_joins_natively_beside_it`
+  - `test_grouping.py::test_members_that_all_group_natively_stay_on_the_leaders_own_protocol`
+  - `test_grouping.py::test_a_sync_group_plays_its_speakers_over_the_protocol_one_of_them_needs`
+
 ### GROUP-10 · A playing leader moves to the protocol a new member needs
 
 Lounge plays through its own protocol. The user adds Study, which can only follow over AirPlay:
@@ -1643,16 +1663,21 @@ the playback there: the receiver gets no play, and Lounge does not play.
 - End-to-end: **no**: the pause has to fall within the group change.
 - Proven by: `test_grouping.py::test_a_leader_paused_during_the_join_moves_its_output_without_resuming`
 
-### GROUP-51 · Members on the leader's own stream follow it onto AirPlay, or leave
+### GROUP-51 · Native members follow their leader onto AirPlay when they have it
 
 Kitchen plays with Office and Den on HEOS, which can not pass AirPlay on to its members. The
 user adds Office again and Patio, which only has AirPlay. Kitchen's playback moves to its AirPlay
 receiver, which takes Patio and Office in one call. Den has no AirPlay receiver: it leaves the
-group, and that is logged as a warning.
+group, and that is logged as a warning. Speakers whose own group plays on beside AirPlay, such as
+Sonos, move the same way: when Study, which only has AirPlay, is added to a Sonos Kitchen that
+plays with Office and Den, Office follows over its AirPlay receiver and leaves the Sonos group, and
+Den, without one, stays in it.
 
 - End-to-end: **possible with** two HEOS speakers with AirPlay, a HEOS speaker without it, and an
-  AirPlay receiver.
-- Proven by: `test_grouping.py::test_members_on_the_leaders_own_stream_follow_it_onto_airplay`
+  AirPlay receiver; for Sonos, the setup of GROUP-82.
+- Proven by:
+  - `test_grouping.py::test_members_on_the_leaders_own_stream_follow_it_onto_airplay`
+  - `test_grouping.py::test_native_members_with_airplay_follow_their_leader_onto_it`
 
 ### GROUP-11 · A member that would silence another member is refused
 

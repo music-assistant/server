@@ -762,7 +762,8 @@ class GroupRules:
 
         Members of another domain are left out. A join that switches protocols moves every
         member along, silencing those without it: it is refused while the leader renders.
-        Members that ride the leader's own stream are stranded by the switch, so they join the
+        A switch off the leader's own protocol moves its native members that can play on the
+        protocol along (all of them, when they ride the leader's own stream): they join the
         protocol group in the same call and are released from the own protocol afterwards.
 
         :param leader: The leader.
@@ -986,14 +987,15 @@ class GroupRules:
         supports_native = (
             parent_own is not None and PlayerFeature.SET_MEMBERS in parent_own.features
         )
-        ordered = list(player_ids)
-        if self._live_native_session(parent):
-            ordered.sort(
-                key=lambda player_id: bool(
-                    (child := self.snapshot.player(player_id))
-                    and self._groups_natively(child, parent, supports_native)
-                )
-            )
+        # members that can not group natively go first: the protocol they need decides how
+        # the others join, whatever the order they were asked in
+        ordered = sorted(
+            player_ids,
+            key=lambda player_id: bool(
+                (child := self.snapshot.player(player_id))
+                and self._groups_natively(child, parent, supports_native)
+            ),
+        )
         for child_id in ordered:
             if (child := self.snapshot.player(child_id)) is None:
                 continue
@@ -1008,10 +1010,10 @@ class GroupRules:
             and protocol
             and parent_own is not None
             and protocol.protocol_id != parent_own.protocol_id
-            and parent_own.needs_own_stream
         ):
-            protocol_members.extend(self._move_to_domain(parent, domain, native_members))
-            native_members.clear()
+            moving = self._leaving_native(parent_own, protocol, native_members)
+            protocol_members.extend(self._move_to_domain(parent, domain, moving))
+            native_members = [member for member in native_members if member not in moving]
         return protocol_members, native_members, protocol, domain
 
     def _select_grouping(
@@ -1220,7 +1222,7 @@ class GroupRules:
         self, parent: PlayerView, protocol: ProtocolView, add: list[str]
     ) -> list[str]:
         """
-        Move the native members a switch to the protocol strands onto it.
+        Move the leader's native members that leave its own protocol onto the protocol.
 
         :param parent: The leader.
         :param protocol: The protocol the leader will render through.
@@ -1228,11 +1230,15 @@ class GroupRules:
         :return: The native members to release from the own protocol.
         """
         own = self.snapshot.own(parent)
-        if own is None or protocol.protocol_id == own.protocol_id or not own.needs_own_stream:
+        if own is None or protocol.protocol_id == own.protocol_id:
             return []
         if self.active_output(parent) not in (None, OUTPUT_PROTOCOL_NATIVE):
             return []
-        stranded = [member_id for member_id in own.group_members if member_id != own.protocol_id]
+        stranded = self._leaving_native(
+            own,
+            protocol,
+            [member_id for member_id in own.group_members if member_id != own.protocol_id],
+        )
         for protocol_id in self._move_to_domain(parent, protocol.domain, stranded):
             if protocol_id not in add:
                 add.append(protocol_id)
@@ -1318,6 +1324,28 @@ class GroupRules:
                 continue
             translated.append(self._member_protocol_id(member, output))
         return translated
+
+    def _leaving_native(
+        self, own: ProtocolView, protocol: ProtocolView, member_ids: Sequence[str]
+    ) -> list[str]:
+        """
+        Return the native members of a leader that leave its own protocol for a group protocol.
+
+        Those that can join the group protocol leave. The others stay natively grouped, unless
+        the leader's native grouping needs its own stream: then all of them leave.
+
+        :param own: The leader's own protocol.
+        :param protocol: The protocol that carries the group.
+        :param member_ids: The native member ids.
+        """
+        if own.needs_own_stream:
+            return list(member_ids)
+        return [
+            member_id
+            for member_id in member_ids
+            if (member := self.snapshot.player_of(member_id))
+            and self._group_protocol_output(member, protocol, protocol.domain)
+        ]
 
     def _native_additions(
         self, member_ids: Sequence[str], parent: PlayerView, own: ProtocolView
