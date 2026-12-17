@@ -13,6 +13,7 @@ import aiofiles
 from music_assistant_models.enums import EventType, PlaybackState
 from music_assistant_models.errors import InvalidDataError
 
+from music_assistant.controllers.player_queues.constants import QUEUE_ID_PATTERN
 from music_assistant.helpers.json import async_json_loads, json_loads
 
 from .constants import (
@@ -77,7 +78,7 @@ class AIRadioQueueDJMixin:
 
         :param queue_id: The queue to change.
         :param host_id: The host to enable, or None to disable.
-        :return: The full per-queue DJ status after the change.
+        :return: The DJ status of every queue after the change, by player.
         :raises InvalidCommand: When enabling a host that talks over the start of the next track
             while the playback method of the queue's player does not mix one track into the next.
         """
@@ -99,12 +100,15 @@ class AIRadioQueueDJMixin:
         return await self._set_queue_dj(queue_id, host_id)
 
     async def get_queue_dj_status(self) -> dict[str, dict[str, str]]:
-        """Return, for the queues the calling user may see, the armed host and show station."""
-        return {
-            queue_id: {"host_id": state.host_id, "station_id": state.station_id}
-            for queue_id, state in self._dj_queues.items()
-            if has_player_access(self.mass.player_queues.player_id_for(queue_id))
-        }
+        """Return, by player, the armed host and show station of the queues the user may see."""
+        status: dict[str, dict[str, str]] = {}
+        for queue_id, state in self._dj_queues.items():
+            player_id = self.mass.player_queues.player_id_for(queue_id)
+            # a client knows a queue only by its player
+            if QUEUE_ID_PATTERN.fullmatch(player_id) or not has_player_access(player_id):
+                continue
+            status[player_id] = {"host_id": state.host_id, "station_id": state.station_id}
+        return status
 
     async def on_queue_start(self, queue_id: str, start_index: int) -> None:
         """
@@ -155,7 +159,7 @@ class AIRadioQueueDJMixin:
         :param host_id: The host to enable, or None to disable.
         :param station_id: The show an automatic arm binds the DJ to. Such an arm leaves a DJ
             the queue already has alone.
-        :return: The full per-queue DJ status after the change.
+        :return: The DJ status of every queue after the change, by player.
         """
         armed: DJQueueState | None = None
         try:
@@ -246,6 +250,35 @@ class AIRadioQueueDJMixin:
         }
         await self._write_json_file(self._dj_file, payload)
         self.signal_provider_event({"event": EVENT_QUEUE_DJ_UPDATED})
+
+    async def _move_queue_djs_to_queue_ids(self, keys: tuple[str, ...]) -> None:
+        """
+        Move the DJ stored under a player's id to the id its queue has of its own, and store that.
+
+        A DJ the queue has under its own id already stays, and the one under the player's id goes.
+
+        :param keys: The keys of the DJs to check, such as the id of a player that registered.
+        """
+        queue_id_for = self.mass.player_queues.queue_id_for
+        if not any(key in self._dj_queues and queue_id_for(key) != key for key in keys):
+            return
+        async with self._dj_lock:
+            moved = False
+            for key in keys:
+                if key not in self._dj_queues or (queue_id := queue_id_for(key)) == key:
+                    continue
+                state = self._dj_queues.pop(key)
+                moved = True
+                if queue_id not in self._dj_queues:
+                    state.queue_id = queue_id
+                    self._dj_queues[queue_id] = state
+            if not moved:
+                return
+            try:
+                await self._write_queue_dj()
+            except OSError as err:
+                # the move holds in memory and reaches the file with its next write
+                self.logger.warning("Failed to store the queue DJs under their queue ids: %s", err)
 
     def _arm_dj_state(self, queue_id: str, host_id: str, station_id: str = "") -> DJQueueState:
         """Create fresh in-memory DJ state for a queue."""
@@ -349,6 +382,10 @@ class AIRadioQueueDJMixin:
                     if player_id_for(recorded_queue_id) == queue_id
                 ),
                 queue_id,
+            )
+        else:
+            await self._move_queue_djs_to_queue_ids(
+                (self.mass.player_queues.player_id_for(queue_id),)
             )
         await self._ensure_show_dj(queue_id)
         if queue_id in self._dj_queues:
