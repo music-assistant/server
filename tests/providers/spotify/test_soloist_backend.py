@@ -2289,6 +2289,32 @@ async def test_an_engine_exiting_at_its_start_fails_the_start_at_once(
         manager.ensure_fresh.assert_not_called()
 
 
+async def test_an_engine_without_a_stored_login_sends_the_user_back_through_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The engine erased a refused login: the per-user folder it left does not count as a pairing."""
+    _install_build(monkeypatch)
+    backend = _streamable_backend(tmp_path)
+    (backend._data_dir / "settings" / "Users" / "alice-user").mkdir(parents=True)
+    backend.provider.unload_with_error = MagicMock()  # type: ignore[method-assign]
+    run = _SingleTrackRun(backend, TRACK_A, 0, _streamdetails_for(uri=TRACK_A))
+    _swallow_tasks(run)
+    _engine_exiting_at_start(
+        monkeypatch, 1, "--single-track requires stored credentials — run with --pair first"
+    )
+    try:
+        with pytest.raises(LoginFailed) as err:
+            async with asyncio.timeout(5):
+                await run.start()
+    finally:
+        await run.stop()
+    assert err.value.translation_key == "soloist_pairing_required"
+    backend.provider.unload_with_error.assert_called_once()
+    # setup then pairs again instead of offering to keep a pairing that is gone
+    assert backend._has_stored_session() is False
+    assert (backend._data_dir / "settings").is_dir()
+
+
 async def test_an_expired_build_is_named_in_the_warning_not_its_replacement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
