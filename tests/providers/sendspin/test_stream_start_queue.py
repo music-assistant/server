@@ -302,7 +302,7 @@ async def test_member_processing_at_a_high_rate_holds_the_start_queue(
         noise = np.random.default_rng(0).standard_normal(4_800 * 2).reshape(-1, 2)
         ir_file.writeframes((noise * decay[:, None] * 8_000).astype("<i2").tobytes())
     filter_params = filter_to_ffmpeg_params(
-        ConvolutionFilter(enabled=True, ir_id="room"), pcm_format, ir_dir=str(tmp_path)
+        ConvolutionFilter(enabled=True, ir_id="room"), pcm_format, ir_dir=str(tmp_path), irs={}
     )
     monkeypatch.setattr(
         session,

@@ -5663,7 +5663,7 @@ class StreamsAudio:
             enabled=True, mode=mode, frequency=frequency, slope=HighLowPassSlope.DB12
         )
         # a high-pass or low-pass reads no impulse response
-        params = filter_to_ffmpeg_params(section, audio_format, ir_dir="") * sections
+        params = filter_to_ffmpeg_params(section, audio_format, ir_dir="", irs={}) * sections
         if subwoofer and (
             # a gain above 0 dB clips loud bass
             level := min(
