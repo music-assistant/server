@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import gc
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
 from music_assistant_models.enums import ContentType, MediaType, VolumeNormalizationMode
-from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.media_items import AudioFormat, ItemMapping, ProviderMapping, Track
+from music_assistant_models.queue_item import QueueItemOrigin
 from music_assistant_models.streamdetails import StreamDetails
 
 import music_assistant.controllers.streams.audio as audio_mod
 from music_assistant.constants import (
+    CONF_VALUE_DISABLED,
     CONF_VALUE_ENABLED,
     CONF_VOLUME_NORMALIZATION_FIXED_GAIN_RADIO,
     CONF_VOLUME_NORMALIZATION_FIXED_GAIN_TRACKS,
@@ -51,6 +53,23 @@ FIXED_GAIN_TRACKS = -6.0
 FIXED_GAIN_RADIO = -3.5
 # the album of the item measures -10 LUFS: -14 - (-10) = -4 dB
 RELATED = RelatedLoudness(-10.0, RelatedLoudnessBasis.ALBUM, 9)
+ALBUM = ItemMapping(media_type=MediaType.ALBUM, item_id="album_a", provider="library", name="A")
+ALBUM_TRACKS = [
+    Track(
+        item_id="track_a",
+        provider="library",
+        name="A",
+        provider_mappings={
+            ProviderMapping(
+                item_id="track_a",
+                provider_domain="filesystem_local",
+                provider_instance="filesystem_local--a",
+            )
+        },
+    )
+]
+# the whole album, from the values of its tracks: -14 - (-12) = -2 dB
+ALBUM_LOUDNESS = -12.0
 
 
 class _Harness:
@@ -64,8 +83,14 @@ class _Harness:
         self.preference = VolumeNormalizationMode.FALLBACK_DYNAMIC
         # runs while the buffer gets ready, with the stream details of the item
         self.while_buffering: Callable[[StreamDetails], None] | None = None
+        # runs when the stream starts reading its buffer
+        self.while_streaming: Callable[[], Awaitable[None]] | None = None
         self.related = AsyncMock(return_value=RELATED)
         self.mass.streams.audio_analysis.get_related_loudness = self.related
+        self.album_tracks = AsyncMock(return_value=ALBUM_TRACKS)
+        self.mass.music.albums.tracks = self.album_tracks
+        self.album_loudness = AsyncMock(return_value=ALBUM_LOUDNESS)
+        self.mass.streams.audio_analysis.get_album_loudness = self.album_loudness
         self.mass.streams.audio_analysis.get_audio_analysis = AsyncMock(return_value=None)
         self.mass.streams.source_normalizes_audio.return_value = False
         self.mass.streams.get_config_value.side_effect = self._config_value
@@ -90,6 +115,18 @@ class _Harness:
         queue_item.media_type = media_type
         queue_item.streamdetails = self.stream_details(media_type, loudness)
         queue_item.name = "Item A"
+        return queue_item
+
+    def album_item(self, loudness: float | None = None) -> MagicMock:
+        """Return a queue item played as part of an album, resolved as get_stream_details does."""
+        queue_item = self.item(loudness=loudness)
+        queue_item.origin = QueueItemOrigin(container=ALBUM)
+        queue_item.extra_attributes = {}
+        streamdetails = queue_item.streamdetails
+        streamdetails.prefer_album_loudness = True
+        streamdetails.volume_normalization_mode = self.controller._resolve_normalization_mode(
+            streamdetails, QUEUE_ID
+        )
         return queue_item
 
     def stream_details(
@@ -156,6 +193,8 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> _Harness:
             del output_format, seek_position_ms, exact_seek
             test_harness.filter_params = filter_params or []
             test_harness.gain_stage = gain_stage
+            if test_harness.while_streaming is not None:
+                await test_harness.while_streaming()
             empty: tuple[bytes, ...] = ()
             for chunk in empty:
                 yield chunk
@@ -617,6 +656,252 @@ async def test_the_estimate_is_for_the_copy_that_supplies_the_audio(harness: _Ha
     assert harness.estimated_gain(queue_item) == -2.0
     assert harness.controller.item_gains.get(other) is not None
     assert harness.controller.item_gains.get(original) is None
+
+
+def _never_answers(cancelled: asyncio.Event) -> Callable[..., Coroutine[Any, Any, None]]:
+    """Return a lookup that never answers and sets the given event when it is cancelled."""
+
+    async def _lookup(*_args: Any) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    return _lookup
+
+
+def _running_tasks() -> list[asyncio.Task[Any]]:
+    """Return the tasks, other than the current one, that have not finished."""
+    current = asyncio.current_task()
+    return [task for task in asyncio.all_tasks() if task is not current and not task.done()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("preference", "loudness"),
+    [
+        pytest.param(VolumeNormalizationMode.FALLBACK_DYNAMIC, None, id="automatic"),
+        pytest.param(VolumeNormalizationMode.FALLBACK_DYNAMIC, -20.0, id="automatic, measured"),
+        pytest.param(VolumeNormalizationMode.MEASUREMENT_ONLY, None, id="measured loudness"),
+        pytest.param(
+            VolumeNormalizationMode.MEASUREMENT_ONLY, -20.0, id="measured loudness, measured"
+        ),
+        pytest.param(VolumeNormalizationMode.FALLBACK_FIXED_GAIN, None, id="fallback fixed gain"),
+    ],
+)
+async def test_a_track_of_an_album_plays_at_the_loudness_of_the_album(
+    harness: _Harness, preference: VolumeNormalizationMode, loudness: float | None
+) -> None:
+    """The album's loudness from the values of its tracks sets the gain of each of them."""
+    harness.preference = preference
+    queue_item = harness.album_item(loudness)
+
+    assert await harness.stream_filters(queue_item) == ["volume=-2.0dB"]
+    streamdetails = queue_item.streamdetails
+    assert streamdetails.volume_normalization_mode == VolumeNormalizationMode.MEASUREMENT_ONLY
+    assert streamdetails.loudness_album == ALBUM_LOUDNESS
+    assert streamdetails.volume_normalization_gain_correct == -2.0
+    assert harness.controller.item_gains.get(streamdetails) is None
+    harness.album_tracks.assert_awaited_once_with("album_a", "library", limit=0)
+    harness.album_loudness.assert_awaited_once_with(ALBUM_TRACKS)
+
+
+@pytest.mark.asyncio
+async def test_the_loudness_of_an_album_is_worked_out_from_the_tracks_the_queue_plays(
+    harness: _Harness,
+) -> None:
+    """A track of the album that is not available does not count, as the queue skips it."""
+    unavailable = Track(
+        item_id="track_b",
+        provider="library",
+        name="B",
+        provider_mappings={
+            ProviderMapping(
+                item_id="track_b",
+                provider_domain="filesystem_local",
+                provider_instance="filesystem_local--a",
+                available=False,
+            )
+        },
+    )
+    harness.album_tracks.return_value = [*ALBUM_TRACKS, unavailable]
+
+    assert await harness.stream_filters(harness.album_item()) == ["volume=-2.0dB"]
+    harness.album_loudness.assert_awaited_once_with(ALBUM_TRACKS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
+@pytest.mark.parametrize(
+    ("preference", "loudness", "expected", "expected_mode"),
+    [
+        # each track on its own: the estimate of related audio
+        pytest.param(
+            VolumeNormalizationMode.FALLBACK_DYNAMIC,
+            None,
+            [LIMITER],
+            VolumeNormalizationMode.DYNAMIC,
+            id="automatic",
+        ),
+        pytest.param(
+            VolumeNormalizationMode.FALLBACK_DYNAMIC,
+            -20.0,
+            ["volume=6.0dB", LIMITER],
+            VolumeNormalizationMode.MEASUREMENT_ONLY,
+            id="automatic, measured",
+        ),
+        # the whole album alike, also a track with a value of its own
+        pytest.param(
+            VolumeNormalizationMode.MEASUREMENT_ONLY,
+            -20.0,
+            [],
+            VolumeNormalizationMode.DISABLED,
+            id="measured loudness",
+        ),
+        pytest.param(
+            VolumeNormalizationMode.FALLBACK_FIXED_GAIN,
+            -20.0,
+            [f"volume={FIXED_GAIN_TRACKS}dB"],
+            VolumeNormalizationMode.FIXED_GAIN,
+            id="fallback fixed gain",
+        ),
+    ],
+)
+@pytest.mark.parametrize("lookup", ["no value", "lookup fails", "late"])
+async def test_a_track_of_an_album_without_its_loudness_follows_the_method(
+    harness: _Harness,
+    preference: VolumeNormalizationMode,
+    loudness: float | None,
+    expected: list[str],
+    expected_mode: VolumeNormalizationMode,
+    lookup: str,
+) -> None:
+    """Without the album's loudness in time, a track plays as the method plays an album without."""
+    cancelled = asyncio.Event()
+    if lookup == "no value":
+        harness.album_loudness.return_value = None
+    elif lookup == "lookup fails":
+        harness.album_tracks.side_effect = RuntimeError("provider gone")
+    else:
+        harness.album_loudness.side_effect = _never_answers(cancelled)
+    harness.preference = preference
+    queue_item = harness.album_item(loudness)
+    # measured on the loop's clock, which only the waits of the code move
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+
+    assert await harness.stream_filters(queue_item) == expected
+    assert queue_item.streamdetails.volume_normalization_mode == expected_mode
+    assert queue_item.streamdetails.loudness_album is None
+    assert loop.time() - started < LOUDNESS_ESTIMATE_WAIT_SECONDS + 0.2
+    if lookup == "late":
+        assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
+async def test_the_loudness_of_the_album_within_the_bound_after_the_buffer_is_ready_is_used(
+    harness: _Harness,
+) -> None:
+    """A lookup that lands shortly after the buffer got ready still sets the gain."""
+
+    async def _slow(_tracks: list[Track]) -> float:
+        await asyncio.sleep(LOUDNESS_ESTIMATE_WAIT_SECONDS / 2)
+        return ALBUM_LOUDNESS
+
+    harness.album_loudness.side_effect = _slow
+
+    assert await harness.stream_filters(harness.album_item()) == ["volume=-2.0dB"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
+async def test_the_estimate_a_track_of_an_album_does_not_start_on_is_cancelled(
+    harness: _Harness,
+) -> None:
+    """Once the album's loudness sets the gain, the estimate of related audio is not waited for."""
+    cancelled = asyncio.Event()
+    harness.related.side_effect = _never_answers(cancelled)
+    left_while_streaming: list[list[asyncio.Task[Any]]] = []
+
+    async def _streaming() -> None:
+        # let a cancellation reach its task
+        await asyncio.sleep(0)
+        left_while_streaming.append(_running_tasks())
+
+    harness.while_streaming = _streaming
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+
+    assert await harness.stream_filters(harness.album_item()) == ["volume=-2.0dB"]
+    assert left_while_streaming == [[]]
+    assert cancelled.is_set()
+    assert loop.time() - started < LOUDNESS_ESTIMATE_WAIT_SECONDS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["disabled", "fixed gain", "queue off", "album value from tags", "on its own"]
+)
+async def test_the_loudness_of_the_album_is_only_looked_up_when_it_would_set_the_gain(
+    harness: _Harness, case: str
+) -> None:
+    """A method, queue or item the album's value could not change makes no lookup."""
+    if case == "disabled":
+        harness.preference = VolumeNormalizationMode.DISABLED
+    elif case == "fixed gain":
+        harness.preference = VolumeNormalizationMode.FIXED_GAIN
+    elif case == "queue off":
+        harness.mass.config.get_effective_player_queue_config_value.return_value = (
+            CONF_VALUE_DISABLED
+        )
+    queue_item = harness.album_item()
+    if case == "album value from tags":
+        queue_item.streamdetails.loudness_album = -10.0
+    elif case == "on its own":
+        queue_item.streamdetails.prefer_album_loudness = False
+
+    await harness.stream_filters(queue_item)
+
+    harness.album_tracks.assert_not_awaited()
+    harness.album_loudness.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
+async def test_a_track_of_an_album_keeps_the_gain_it_started_with(harness: _Harness) -> None:
+    """A track that started on an estimate keeps it when the album's loudness turns up later."""
+    harness.album_loudness.return_value = None
+    queue_item = harness.album_item()
+    await harness.stream_filters(queue_item)
+    assert harness.estimated_gain(queue_item) == -4.0
+
+    # the album gets its value, and the track is streamed again: a seek, for instance
+    harness.album_loudness.return_value = ALBUM_LOUDNESS
+
+    assert await harness.stream_filters(queue_item) == [LIMITER]
+    assert queue_item.streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC
+    assert harness.estimated_gain(queue_item) == -4.0
+    harness.album_loudness.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_the_lookup_of_the_album_ends_with_a_stream_that_never_starts(
+    harness: _Harness,
+) -> None:
+    """A stream whose consumer left before its buffer got ready leaves no lookup running."""
+    harness.album_loudness.side_effect = _never_answers(asyncio.Event())
+    queue_item = harness.album_item()
+
+    async for _ in harness.controller.get_queue_item_stream(
+        queue_item, PCM_FORMAT, consumer_connected=lambda: False
+    ):
+        pass
+    # let a cancellation reach its task
+    await asyncio.sleep(0)
+
+    assert _running_tasks() == []
 
 
 def test_a_gain_leaves_with_the_stream_details_of_its_item() -> None:
