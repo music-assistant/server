@@ -21,6 +21,7 @@ from music_assistant.constants import (
     DB_TABLE_PROVIDER_MAPPINGS,
 )
 from music_assistant.controllers.statistics.base import (
+    OPEN_END_TIMESTAMP,
     _StatisticsBase,
     validate_statistics_limit,
 )
@@ -61,124 +62,9 @@ class RankingsMixin(_StatisticsBase):
             return []
         limit = validate_statistics_limit(limit)
         cutoff_timestamp = self._get_period_cutoff(period, timezone)
-
-        if media_type == MediaType.ARTIST:
-            query = f"""
-                WITH {TRACK_ARTISTS_CTE}
-                SELECT
-                    item_id,
-                    provider,
-                    '{MediaType.ARTIST.value}' AS media_type,
-                    MAX(name) AS name,
-                    MAX(image) AS image,
-                    SUM(play_count) AS play_count
-                FROM track_artists
-                GROUP BY item_id, provider
-                ORDER BY play_count DESC, provider, item_id
-            """
-            params = {"user_ids": user_ids, "cutoff_timestamp": cutoff_timestamp}
-        elif media_type == MediaType.ALBUM:
-            query = f"""
-                WITH {TRACK_HISTORY_CTE}, {TRACK_ALBUMS_CTE}
-                SELECT
-                    CAST(item_id AS TEXT) AS item_id,
-                    'library' AS provider,
-                    '{MediaType.ALBUM.value}' AS media_type,
-                    MAX(name) AS name,
-                    MAX(image) AS image,
-                    SUM(play_count) AS play_count
-                FROM track_albums
-                GROUP BY item_id
-                ORDER BY play_count DESC, item_id
-            """
-            params = {
-                "user_ids": user_ids,
-                "media_type": MediaType.TRACK.value,
-                "cutoff_timestamp": cutoff_timestamp,
-            }
-        else:
-            query = f"""
-                WITH played_pairs AS (
-                    SELECT
-                        provider,
-                        item_id,
-                        media_type,
-                        COUNT(*) AS play_count,
-                        MAX(name) AS name,
-                        MAX(image) AS image
-                    FROM {DB_TABLE_PLAY_HISTORY}
-                    WHERE userid IN :user_ids
-                        AND media_type = :media_type
-                        AND timestamp >= :cutoff_timestamp
-                    GROUP BY provider, item_id, media_type
-                ), normalized_history AS (
-                    SELECT
-                        CASE
-                            WHEN played_pairs.provider = 'library' THEN played_pairs.item_id
-                            WHEN provider_mappings.item_id IS NOT NULL
-                                THEN CAST(provider_mappings.item_id AS TEXT)
-                            ELSE played_pairs.item_id
-                        END AS item_id,
-                        CASE
-                            WHEN played_pairs.provider = 'library'
-                                OR provider_mappings.item_id IS NOT NULL THEN 'library'
-                            ELSE played_pairs.provider
-                        END AS provider,
-                        played_pairs.media_type,
-                        played_pairs.play_count,
-                        played_pairs.name,
-                        played_pairs.image
-                    FROM played_pairs
-                    LEFT JOIN {DB_TABLE_PROVIDER_MAPPINGS} AS provider_mappings
-                        ON {
-                PROVIDER_MAPPING_JOIN.format(
-                    mapping="provider_mappings",
-                    media_type="played_pairs.media_type",
-                    item_id="played_pairs.item_id",
-                    provider="played_pairs.provider",
-                )
-            }
-                )
-                SELECT
-                    item_id,
-                    provider,
-                    media_type,
-                    MAX(name) AS name,
-                    MAX(image) AS image,
-                    SUM(play_count) AS play_count
-                FROM normalized_history
-                GROUP BY item_id, provider, media_type
-                ORDER BY play_count DESC, provider, item_id
-            """
-            params = {
-                "user_ids": user_ids,
-                "media_type": media_type.value,
-                "cutoff_timestamp": cutoff_timestamp,
-            }
-
-        rows = await self.mass.music.database.get_rows_from_query(query, params, limit=limit)
-        available_providers = ("library", *get_global_cache_value("available_providers", []))
-        result: list[TopItemResult] = []
-        for row in rows:
-            provider = row["provider"]
-            image = None
-            if row["image"]:
-                image_dict = json_loads(row["image"])
-                if image_dict:
-                    image = MediaItemImage.from_dict(image_dict)
-
-            item_mapping = ItemMapping(
-                item_id=row["item_id"],
-                provider=provider,
-                media_type=MediaType(row["media_type"]),
-                name=row["name"],
-                image=image,
-                available=provider in available_providers,
-            )
-            result.append(TopItemResult(item=item_mapping, play_count=row["play_count"]))
-
-        await self._refresh_item_references([entry.item for entry in result])
-        return result
+        return await self._get_top_items(
+            media_type, user_ids, cutoff_timestamp, OPEN_END_TIMESTAMP, limit
+        )
 
     @api_command("statistics/genre_distribution", required_scope=Scope.LIBRARY_READ)
     async def get_genre_distribution(
@@ -202,29 +88,11 @@ class RankingsMixin(_StatisticsBase):
         """
         if not (user_ids := await self._get_statistics_user_ids(users, all_users)):
             return []
-
         limit = validate_statistics_limit(limit)
-        query = f"""
-            WITH {TRACK_HISTORY_CTE}
-            SELECT genres.name, SUM(history_tracks.play_count) as play_count
-            FROM history_tracks
-            INNER JOIN {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING} as genre_mappings
-                ON genre_mappings.media_id = history_tracks.track_id
-                AND genre_mappings.media_type = :media_type
-            INNER JOIN {DB_TABLE_GENRES} as genres
-                ON genres.item_id = genre_mappings.genre_id
-            GROUP BY genres.item_id
-            ORDER BY play_count DESC, genres.sort_name
-        """
-
-        params = {
-            "user_ids": user_ids,
-            "media_type": MediaType.TRACK.value,
-            "cutoff_timestamp": self._get_period_cutoff(period, timezone),
-        }
-        rows = await self.mass.music.database.get_rows_from_query(query, params, limit=limit)
-
-        return [DistributionItem(name=row["name"], value=row["play_count"]) for row in rows]
+        cutoff_timestamp = self._get_period_cutoff(period, timezone)
+        return await self._get_genre_distribution(
+            user_ids, cutoff_timestamp, OPEN_END_TIMESTAMP, limit
+        )
 
     @api_command("statistics/decade_distribution", required_scope=Scope.LIBRARY_READ)
     async def get_decade_distribution(
@@ -250,40 +118,10 @@ class RankingsMixin(_StatisticsBase):
         if not (user_ids := await self._get_statistics_user_ids(users, all_users)):
             return []
         limit = validate_statistics_limit(limit)
-
         cutoff_timestamp = self._get_period_cutoff(period, timezone)
-
-        query = f"""
-            WITH {TRACK_HISTORY_CTE}, track_decades AS (
-                SELECT album_tracks.track_id, MIN(albums.year) AS year
-                FROM {DB_TABLE_ALBUM_TRACKS} as album_tracks
-                INNER JOIN {DB_TABLE_ALBUMS} as albums
-                    ON album_tracks.album_id = albums.item_id
-                WHERE albums.year > 0
-                GROUP BY album_tracks.track_id
-            ), history_decades AS (
-                SELECT history_tracks.play_count, (track_decades.year / 10) * 10 AS decade
-                FROM history_tracks
-                INNER JOIN track_decades
-                    ON history_tracks.track_id = track_decades.track_id
-            )
-            SELECT decade, SUM(play_count) as play_count
-            FROM history_decades
-            GROUP BY decade
-            ORDER BY decade DESC
-        """
-
-        params = {
-            "user_ids": user_ids,
-            "media_type": MediaType.TRACK.value,
-            "cutoff_timestamp": cutoff_timestamp,
-        }
-
-        rows = await self.mass.music.database.get_rows_from_query(query, params, limit=limit)
-
-        return [
-            DistributionItem(name=f"{int(row['decade'])}s", value=row["play_count"]) for row in rows
-        ]
+        return await self._get_decade_distribution(
+            user_ids, cutoff_timestamp, OPEN_END_TIMESTAMP, limit
+        )
 
     @api_command("statistics/play_count", required_scope=Scope.LIBRARY_READ)
     async def get_play_count(
@@ -422,7 +260,206 @@ class RankingsMixin(_StatisticsBase):
                 MediaType.TRACK.value if media_type == MediaType.ALBUM else media_type.value
             ),
             "cutoff_timestamp": 0,
+            "end_timestamp": OPEN_END_TIMESTAMP,
         }
 
         rows = await self.mass.music.database.get_rows_from_query(query, params, limit=1)
         return int(rows[0]["count"]) if rows else 0
+
+    async def _get_top_items(
+        self,
+        media_type: MediaType,
+        user_ids: list[str],
+        cutoff_timestamp: float,
+        end_timestamp: float,
+        limit: int,
+    ) -> list[TopItemResult]:
+        """Return the most played items of the given users in [cutoff, end)."""
+        if media_type == MediaType.ARTIST:
+            query = f"""
+                WITH {TRACK_ARTISTS_CTE}
+                SELECT
+                    item_id,
+                    provider,
+                    '{MediaType.ARTIST.value}' AS media_type,
+                    MAX(name) AS name,
+                    MAX(image) AS image,
+                    SUM(play_count) AS play_count
+                FROM track_artists
+                GROUP BY item_id, provider
+                ORDER BY play_count DESC, provider, item_id
+            """
+            params = {
+                "user_ids": user_ids,
+                "cutoff_timestamp": cutoff_timestamp,
+                "end_timestamp": end_timestamp,
+            }
+        elif media_type == MediaType.ALBUM:
+            query = f"""
+                WITH {TRACK_HISTORY_CTE}, {TRACK_ALBUMS_CTE}
+                SELECT
+                    CAST(item_id AS TEXT) AS item_id,
+                    'library' AS provider,
+                    '{MediaType.ALBUM.value}' AS media_type,
+                    MAX(name) AS name,
+                    MAX(image) AS image,
+                    SUM(play_count) AS play_count
+                FROM track_albums
+                GROUP BY item_id
+                ORDER BY play_count DESC, item_id
+            """
+            params = {
+                "user_ids": user_ids,
+                "media_type": MediaType.TRACK.value,
+                "cutoff_timestamp": cutoff_timestamp,
+                "end_timestamp": end_timestamp,
+            }
+        else:
+            query = f"""
+                WITH played_pairs AS (
+                    SELECT
+                        provider,
+                        item_id,
+                        media_type,
+                        COUNT(*) AS play_count,
+                        MAX(name) AS name,
+                        MAX(image) AS image
+                    FROM {DB_TABLE_PLAY_HISTORY}
+                    WHERE userid IN :user_ids
+                        AND media_type = :media_type
+                        AND timestamp >= :cutoff_timestamp
+                        AND timestamp < :end_timestamp
+                    GROUP BY provider, item_id, media_type
+                ), normalized_history AS (
+                    SELECT
+                        CASE
+                            WHEN played_pairs.provider = 'library' THEN played_pairs.item_id
+                            WHEN provider_mappings.item_id IS NOT NULL
+                                THEN CAST(provider_mappings.item_id AS TEXT)
+                            ELSE played_pairs.item_id
+                        END AS item_id,
+                        CASE
+                            WHEN played_pairs.provider = 'library'
+                                OR provider_mappings.item_id IS NOT NULL THEN 'library'
+                            ELSE played_pairs.provider
+                        END AS provider,
+                        played_pairs.media_type,
+                        played_pairs.play_count,
+                        played_pairs.name,
+                        played_pairs.image
+                    FROM played_pairs
+                    LEFT JOIN {DB_TABLE_PROVIDER_MAPPINGS} AS provider_mappings
+                        ON {
+                PROVIDER_MAPPING_JOIN.format(
+                    mapping="provider_mappings",
+                    media_type="played_pairs.media_type",
+                    item_id="played_pairs.item_id",
+                    provider="played_pairs.provider",
+                )
+            }
+                )
+                SELECT
+                    item_id,
+                    provider,
+                    media_type,
+                    MAX(name) AS name,
+                    MAX(image) AS image,
+                    SUM(play_count) AS play_count
+                FROM normalized_history
+                GROUP BY item_id, provider, media_type
+                ORDER BY play_count DESC, provider, item_id
+            """
+            params = {
+                "user_ids": user_ids,
+                "media_type": media_type.value,
+                "cutoff_timestamp": cutoff_timestamp,
+                "end_timestamp": end_timestamp,
+            }
+
+        rows = await self.mass.music.database.get_rows_from_query(query, params, limit=limit)
+        available_providers = ("library", *get_global_cache_value("available_providers", []))
+        result: list[TopItemResult] = []
+        for row in rows:
+            provider = row["provider"]
+            image = None
+            if row["image"]:
+                image_dict = json_loads(row["image"])
+                if image_dict:
+                    image = MediaItemImage.from_dict(image_dict)
+
+            item_mapping = ItemMapping(
+                item_id=row["item_id"],
+                provider=provider,
+                media_type=MediaType(row["media_type"]),
+                name=row["name"],
+                image=image,
+                available=provider in available_providers,
+            )
+            result.append(TopItemResult(item=item_mapping, play_count=row["play_count"]))
+
+        await self._refresh_item_references([entry.item for entry in result])
+        return result
+
+    async def _get_genre_distribution(
+        self, user_ids: list[str], cutoff_timestamp: float, end_timestamp: float, limit: int
+    ) -> list[DistributionItem]:
+        """Return the plays per genre of the given users in [cutoff, end)."""
+        query = f"""
+            WITH {TRACK_HISTORY_CTE}
+            SELECT genres.name, SUM(history_tracks.play_count) as play_count
+            FROM history_tracks
+            INNER JOIN {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING} as genre_mappings
+                ON genre_mappings.media_id = history_tracks.track_id
+                AND genre_mappings.media_type = :media_type
+            INNER JOIN {DB_TABLE_GENRES} as genres
+                ON genres.item_id = genre_mappings.genre_id
+            GROUP BY genres.item_id
+            ORDER BY play_count DESC, genres.sort_name
+        """
+
+        params = {
+            "user_ids": user_ids,
+            "media_type": MediaType.TRACK.value,
+            "cutoff_timestamp": cutoff_timestamp,
+            "end_timestamp": end_timestamp,
+        }
+        rows = await self.mass.music.database.get_rows_from_query(query, params, limit=limit)
+
+        return [DistributionItem(name=row["name"], value=row["play_count"]) for row in rows]
+
+    async def _get_decade_distribution(
+        self, user_ids: list[str], cutoff_timestamp: float, end_timestamp: float, limit: int
+    ) -> list[DistributionItem]:
+        """Return the plays per release decade of the given users in [cutoff, end)."""
+        query = f"""
+            WITH {TRACK_HISTORY_CTE}, track_decades AS (
+                SELECT album_tracks.track_id, MIN(albums.year) AS year
+                FROM {DB_TABLE_ALBUM_TRACKS} as album_tracks
+                INNER JOIN {DB_TABLE_ALBUMS} as albums
+                    ON album_tracks.album_id = albums.item_id
+                WHERE albums.year > 0
+                GROUP BY album_tracks.track_id
+            ), history_decades AS (
+                SELECT history_tracks.play_count, (track_decades.year / 10) * 10 AS decade
+                FROM history_tracks
+                INNER JOIN track_decades
+                    ON history_tracks.track_id = track_decades.track_id
+            )
+            SELECT decade, SUM(play_count) as play_count
+            FROM history_decades
+            GROUP BY decade
+            ORDER BY decade DESC
+        """
+
+        params = {
+            "user_ids": user_ids,
+            "media_type": MediaType.TRACK.value,
+            "cutoff_timestamp": cutoff_timestamp,
+            "end_timestamp": end_timestamp,
+        }
+
+        rows = await self.mass.music.database.get_rows_from_query(query, params, limit=limit)
+
+        return [
+            DistributionItem(name=f"{int(row['decade'])}s", value=row["play_count"]) for row in rows
+        ]
