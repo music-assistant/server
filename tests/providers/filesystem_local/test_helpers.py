@@ -123,16 +123,16 @@ def test_a_disc_folder_belongs_to_the_audiobook_folder_above_it() -> None:
         "Author/Book/Disk3",
         "Author/Book/Disc_1",
         "Author/Book/Disc 1 - The Beginning",
+        "Author/Book/DVD 1",
     ):
         assert get_audiobook_folder(folder) == "Author/Book"
 
 
 def test_other_folders_are_audiobook_folders_of_their_own() -> None:
-    """A volume, part or DVD folder and a disc folder at the root of the source hold a book."""
+    """A volume or part folder and a disc folder at the root of the source hold a book."""
     for folder in (
         "Author/Series/Volume 1",
         "Author/Series/Vol 2",
-        "Author/Book/DVD 1",
         "Author/Book/Part 1",
         "Author/Book/CD1a",
         "Author/Discography",

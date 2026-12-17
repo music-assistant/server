@@ -18,7 +18,7 @@ from music_assistant.helpers.compare import compare_strings
 from music_assistant.helpers.external_ids import is_valid_isrc
 from music_assistant.helpers.json import make_utf8_safe
 from music_assistant.helpers.security import is_safe_path, real_path_of_fd
-from music_assistant.helpers.util import has_disc_marker, try_parse_int
+from music_assistant.helpers.util import disc_folder_number, has_disc_marker, try_parse_int
 
 from .constants import IMAGE_EXTENSIONS, METADATA_IMAGE_STEMS, NFO_FILENAMES
 
@@ -305,22 +305,17 @@ def is_later_chapter_file(tags: AudioTags) -> bool:
     return track_num is not None and track_num > 1
 
 
-# a disc folder of an audiobook (Disc 1, CD 2, Disk 3, Disc004); unlike a music album, a volume
-# of an audiobook is a book of its own
-_AUDIOBOOK_DISC_FOLDER_RE = re.compile(r"^(?:disc|disk|cd)[\s._-]*\d+\b", re.IGNORECASE)
-
-
 def get_audiobook_folder(folder: str) -> str:
     """
     Return the folder of the book that the audiobook files in the given folder belong to.
 
-    A disc folder (Disc 1, CD 2, Disk 3) inside another folder belongs to the book of that
-    folder, any other folder holds a book of its own.
+    A disc folder (Disc 1, CD 2, Disk 3, DVD 4) inside another folder belongs to the book of
+    that folder, any other folder (such as Volume 2) holds a book of its own.
 
     :param folder: The folder that holds the files, relative to the source.
     """
     parent, name = os.path.split(folder)
-    if parent and _AUDIOBOOK_DISC_FOLDER_RE.match(name.strip()):
+    if parent and disc_folder_number(name) is not None:
         return parent
     return folder
 

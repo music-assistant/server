@@ -208,3 +208,29 @@ all of them are when the source is removed. CUE sheet tracks are named by their 
 
 An identification is kept with the length of its file. Tags can change without the audio changing,
 but audio of another length at the same path is another file, so its identification is dropped.
+
+## How files become an audiobook
+
+A source with audiobooks reads a book from one file or from a folder of files. A single file with
+embedded chapters is a book of its own, stored with the checksum of that file.
+
+Any other book is a folder of chapter files. Its book folder is the folder that holds the files,
+together with its disc folders, the subfolders whose name starts with a numbered CD, disc, disk or
+DVD (`CD1`, `Disc 2`), so a book split over discs is one book. A volume or part folder (`Vol. 2`,
+`Part 1`) holds a book of its own, and so does a disc folder directly under the root. A file whose
+album tag differs from the book's and that has a title tag is another book in the same folder.
+
+The chapters follow the disc and track number tags when every pair is unique. Otherwise, when the
+track numbers start again without disc tags or the files have no track tags, they follow the file
+paths, with numbers in numeric order (`Part 2` before `Part 10`, `CD2` before `CD10`). The first
+file in that order that its own tags do not mark as a later chapter holds the book, and its path is
+the book's id. Every other file of the book raises `IsChapterFile` when it is read, so it is no
+book of its own and the sync removes a book stored for it before. The album tag names the book;
+without one, a file without a track tag gives its title, and otherwise the book folder its name.
+
+Such a book is stored with the signature of its book folder and disc folders, their audio files
+and artwork, so a change to any of them, on any disc, reads the book again. The chapters (position,
+start and end) are stored with the book, while playback takes the list of chapter files from the
+cache and makes it again when that has expired. So a change to the chapter order must read the
+stored books again, once: the hidden `*_reparse_done` config values of the source mark which of
+those one-time reads are done.
