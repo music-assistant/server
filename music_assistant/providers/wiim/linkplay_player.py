@@ -79,9 +79,9 @@ class LinkPlayPlayer(PlayerProtocol):
         # the firmware lifts the mute on any volume command, so a level set while muted
         # is held here and only sent at the unmute
         self._volume_while_muted: int | None = None
-        # counts the volume and mute commands given, so a status read that one of them
-        # overtook is not applied over the level or mute the command set
-        self._volume_commands = 0
+        # serializes the volume and mute commands with the reads of the level and mute, so a
+        # read never overlaps a command and puts back a level or mute the command replaced
+        self._volume_lock = asyncio.Lock()
 
         self._attr_name = upnp_device.friendly_name or protocol_id
         self._attr_supported_features = {
@@ -248,26 +248,26 @@ class LinkPlayPlayer(PlayerProtocol):
 
     async def volume_set(self, volume_level: int) -> None:
         """Handle VOLUME_SET command on the player."""
-        self._volume_commands += 1
-        if self._attr_volume_muted:
-            self._volume_while_muted = volume_level
-        else:
-            await self._set_device_volume(volume_level)
-        self._attr_volume_level = volume_level
+        async with self._volume_lock:
+            if self._attr_volume_muted:
+                self._volume_while_muted = volume_level
+            else:
+                await self._set_device_volume(volume_level)
+            self._attr_volume_level = volume_level
         self.update_state()
 
     async def volume_mute(self, muted: bool) -> None:
         """Handle VOLUME MUTE command on the player."""
-        self._volume_commands += 1
-        if not muted and self._volume_while_muted is not None:
-            # sent first, so the speaker never plays at the level it was muted at
-            await self._set_device_volume(self._volume_while_muted)
-            self._volume_while_muted = None
-        try:
-            await self._client.set_mute(muted)
-        except WiiMError as err:
-            raise PlayerCommandFailed(f"Failed to set the mute of {self.name}: {err}") from err
-        self._attr_volume_muted = muted
+        async with self._volume_lock:
+            if not muted and self._volume_while_muted is not None:
+                # sent first, so the speaker never plays at the level it was muted at
+                await self._set_device_volume(self._volume_while_muted)
+                self._volume_while_muted = None
+            try:
+                await self._client.set_mute(muted)
+            except WiiMError as err:
+                raise PlayerCommandFailed(f"Failed to set the mute of {self.name}: {err}") from err
+            self._attr_volume_muted = muted
         self.update_state()
 
     async def async_handle_address_change(
@@ -339,26 +339,25 @@ class LinkPlayPlayer(PlayerProtocol):
         """
         Read the level and mute of the device, keeping a level set while muted.
 
-        A read that a volume or mute command overtook is dropped: the device may have
-        answered it before the command, and the command already set the level and mute.
+        The read waits for a volume or mute command that is under way, and a command waits
+        for the read, so an answer the device gave before a command never replaces the level
+        or mute that command set.
         """
-        commands = self._volume_commands
-        try:
-            status = await self._client.get_player_status()
-        except WiiMError as err:
-            self.logger.debug("Failed to read the volume of %s: %s", self.name, err)
-            return
-        if commands != self._volume_commands:
-            return
-        if (muted := status.get("mute")) is not None:
-            if not muted:
-                # unmuted on the device itself, which then plays at the level it reports
-                self._volume_while_muted = None
-            self._attr_volume_muted = muted
-        if (level := status.get("volume")) is not None:
-            self._attr_volume_level = (
-                level if self._volume_while_muted is None else self._volume_while_muted
-            )
+        async with self._volume_lock:
+            try:
+                status = await self._client.get_player_status()
+            except WiiMError as err:
+                self.logger.debug("Failed to read the volume of %s: %s", self.name, err)
+                return
+            if (muted := status.get("mute")) is not None:
+                if not muted:
+                    # unmuted on the device itself, which then plays at the level it reports
+                    self._volume_while_muted = None
+                self._attr_volume_muted = muted
+            if (level := status.get("volume")) is not None:
+                self._attr_volume_level = (
+                    level if self._volume_while_muted is None else self._volume_while_muted
+                )
         self.update_state()
 
     async def _set_device_volume(self, volume_level: int) -> None:

@@ -36,6 +36,7 @@ from music_assistant.providers.airplay.constants import (
     AIRPLAY_DEFAULT_PORT,
     AIRPLAY_JOIN_START_ACK_TIMEOUT_MS,
     AIRPLAY_PCM_FORMAT,
+    AIRPLAY_QUEUED_VOLUME_COMMAND_S,
     AIRPLAY_RAOP_SEND_AHEAD_MS,
     AIRPLAY_REPLACE_ANSWER_TIMEOUT,
     AIRPLAY_STANDARD_BUFFER_MS,
@@ -235,7 +236,8 @@ class AirPlayStream:
         # AirPlayPlayer.native_start_volume).
         self._native_start_volume: float | None = None
         # When that level was read (time.monotonic()), taken before its protocol read the
-        # device afresh: a volume command given since then wins over it.
+        # device afresh: a volume command given since then, or shortly before and still
+        # queued (AIRPLAY_QUEUED_VOLUME_COMMAND_S), wins over it.
         self._native_start_volume_read_at: float = 0.0
         # Receiver storm guard state: last-honored monotonic time per remote
         # command, with its arguments (the position of a seek, the state a
@@ -510,7 +512,9 @@ class AirPlayStream:
             # corrects a level the device only sets after this first command, but never
             # undoes a volume command given after the level it repeats.
             level_at = self._native_start_volume_read_at
-            if commanded := self.player.commanded_start_volume(level_at):
+            if commanded := self.player.commanded_start_volume(
+                level_at - AIRPLAY_QUEUED_VOLUME_COMMAND_S
+            ):
                 volume, level_at = commanded
             await self.send_cli_command(f"VOLUME_DB={volume:.6f}")
             self.mass.call_later(2, self._resend_native_start_volume, volume, level_at)

@@ -462,6 +462,10 @@ AIRPLAY_NATIVE_START_VOLUME_PROVIDERS: Final[dict[str, float]] = {
 # device afresh (see AirPlayPlayer.refresh_native_start_volume) before it starts at the
 # level already known.
 AIRPLAY_NATIVE_VOLUME_REFRESH_TIMEOUT_S: Final[float] = 1.0
+# How long before a session reads its native start level a volume command given through
+# Music Assistant still counts as newer than that level. The command is recorded when it is
+# given, but can wait behind another one before it reaches the device and its protocol.
+AIRPLAY_QUEUED_VOLUME_COMMAND_S: Final[float] = 2.0
 
 AIRPLAY_PCM_FORMAT = AudioFormat(
     content_type=ContentType.from_bit_depth(16), sample_rate=44100, bit_depth=16

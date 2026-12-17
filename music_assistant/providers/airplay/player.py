@@ -1392,6 +1392,8 @@ class AirPlayPlayer(PlayerProtocol):
         A volume command given through Music Assistant after a session read its native start
         level wins over that level, which the native protocol may not report yet. None when
         no volume command went to the player since, or the session has no native start level.
+        The command holds the logical level, which the device plays within the volume limits
+        of the player.
 
         :param since: A time.monotonic() timestamp.
         """
@@ -1401,6 +1403,8 @@ class AirPlayPlayer(PlayerProtocol):
         if target is None or target[1] <= since:
             return None
         level, commanded_at = target
+        if level > 0:
+            level = self.mass.players.scale_volume_to_device(player.player_id, level)
         return _native_start_volume_db(native.provider.domain, level), commanded_at
 
     async def refresh_native_start_volume(self) -> None:

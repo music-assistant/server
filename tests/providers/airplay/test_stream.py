@@ -29,6 +29,7 @@ from music_assistant.helpers.timeline_clock import TimelineClock
 from music_assistant.providers.airplay.constants import (
     AIRPLAY_ARTWORK_SIZE,
     AIRPLAY_JOIN_START_ACK_TIMEOUT_MS,
+    AIRPLAY_QUEUED_VOLUME_COMMAND_S,
     AIRPLAY_START_ACK_TIMEOUT_MS,
     CONF_AIRPLAY_CREDENTIALS,
     CONF_BUFFER_DEPTH,
@@ -4082,7 +4083,8 @@ async def test_wait_for_connection_sends_a_level_commanded_since_the_native_leve
         stream._connected.set()
         await stream.wait_for_connection()
 
-    player.commanded_start_volume.assert_called_once_with(read_at)
+    # a command given shortly before the read may still have been queued behind another
+    player.commanded_start_volume.assert_called_once_with(read_at - AIRPLAY_QUEUED_VOLUME_COMMAND_S)
     send_command.assert_awaited_once_with("VOLUME_DB=-29.775000")
     player.provider.mass.call_later.assert_called_once_with(
         2, stream._resend_native_start_volume, -29.775, read_at + 1.0
