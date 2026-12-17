@@ -38,6 +38,7 @@ from tests.common import (
     as_user,
     attach_mock,
     grouping_player_controller,
+    use_queue_id_binding,
 )
 
 KINDS = ["synced", "dynamic", "static"]
@@ -234,6 +235,7 @@ class _Setup:
         real = PlayerQueuesController.__new__(PlayerQueuesController)
         real.mass = self.mass
         queues = MagicMock()
+        use_queue_id_binding(queues)
         queue = (
             PlayerQueue(
                 queue_id=queue_id, active=True, display_name=queue_id, available=True, items=1

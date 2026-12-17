@@ -329,16 +329,18 @@ class AudioProcessingManager:
         :param player_ids: Player identifiers that belong to the output.
         :return: Whether reconciliation published an updated current chain.
         """
+        # the outputs are those of the queue's player, and so is a live source it holds
+        owner_player_id = self.mass.player_queues.player_id_for(queue_id)
         queue_session = self._sessions.get(queue_id)
         queue_changed = queue_session is not None and self._retain_session_outputs(
             queue_session,
-            queue_id,
+            owner_player_id,
             player_ids,
         )
-        source_session = self._source_sessions.get(queue_id)
+        source_session = self._source_sessions.get(owner_player_id)
         source_changed = source_session is not None and self._retain_session_outputs(
             source_session,
-            queue_id,
+            owner_player_id,
             player_ids,
         )
         current_changed = False
@@ -349,7 +351,7 @@ class AudioProcessingManager:
                 self.mass.player_queues.signal_update(queue_id)
         if source_changed:
             assert source_session is not None
-            self._publish_source(queue_id, source_session)
+            self._publish_source(owner_player_id, source_session)
         return current_changed
 
     def clear_source(

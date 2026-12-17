@@ -68,6 +68,15 @@ if TYPE_CHECKING:
 
 MAX_PENDING_MSG = 512
 CANCELLATION_ERRORS: Final = (asyncio.CancelledError, futures.CancelledError)
+# the events whose object id is the id of a queue
+QUEUE_EVENTS: Final = frozenset(
+    {
+        EventType.QUEUE_ADDED,
+        EventType.QUEUE_ITEMS_UPDATED,
+        EventType.QUEUE_TIME_UPDATED,
+        EventType.QUEUE_UPDATED,
+    }
+)
 
 
 class WebsocketClientHandler:
@@ -600,7 +609,8 @@ class WebsocketClientHandler:
         receives its player's removal event. A bound player that is not private, such as a
         shared speaker, never counts, so it stays filtered.
 
-        :param object_id: The event's object id (a player or queue id), or None.
+        :param object_id: The id of the player an event is about (a queue event is about the
+            player of the queue), or the event's object id; None for an event without one.
         """
         if object_id is None or self._sendspin_player_id is None:
             return False
@@ -616,10 +626,14 @@ class WebsocketClientHandler:
             return
 
         def handle_event(event: MassEvent) -> None:
+            # access goes by player, and a queue event is about the player of the queue
+            object_id = event.object_id
+            if object_id and event.event in QUEUE_EVENTS:
+                object_id = self.mass.player_queues.player_id_for(object_id)
             # Latch the bound player's private status on every event, before applying the
             # filter: the user may be unrestricted now and restricted later, and the flag
             # must already be set so the owner still receives the player's removal event.
-            own_private_player = self._is_own_private_player(event.object_id)
+            own_private_player = self._is_own_private_player(object_id)
             # filter events for objects the user has no access to
             player_filter = player_access_filter(self._authenticated_user)
             if (
@@ -635,8 +649,8 @@ class WebsocketClientHandler:
                     EventType.QUEUE_TIME_UPDATED,
                     EventType.QUEUE_UPDATED,
                 )
-                and event.object_id
-                and event.object_id not in player_filter
+                and object_id
+                and object_id not in player_filter
                 # the private client player bound to this connection is always allowed
                 and not own_private_player
             ):

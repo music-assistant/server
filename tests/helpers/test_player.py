@@ -19,6 +19,7 @@ from music_assistant.helpers.player import (
     get_available_player,
     served_duration,
 )
+from tests.common import use_queue_id_binding
 
 
 def _make_mass(players: dict[str, bool]) -> Any:
@@ -281,6 +282,7 @@ def _make_players(*players: SimpleNamespace, queues: dict[str, Any] | None = Non
     mass.players = PlayerController(mass)
     mass.players._players.update({player.player_id: player for player in players})
     mass.player_queues.get.side_effect = (queues or {}).get
+    use_queue_id_binding(mass.player_queues)
     return mass
 
 

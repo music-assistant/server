@@ -114,6 +114,7 @@ class PlayerView:
     A player, as far as grouping depends on it.
 
     :param player_id: Id of the player.
+    :param own_queue_id: Id of its own queue.
     :param name: Its name.
     :param type: Its type.
     :param iterated: Whether ``iter_players(return_unavailable=False)`` yields it.
@@ -137,6 +138,7 @@ class PlayerView:
     """
 
     player_id: str
+    own_queue_id: str
     name: str
     type: PlayerType
     iterated: bool = True
@@ -1808,7 +1810,7 @@ class _Planner(GroupRules):
         if (
             has_playback_heir
             and queue
-            and queue.queue_id == target.player_id
+            and queue.queue_id == target.own_queue_id
             and queue.state != PlaybackState.IDLE
         ):
             self.steps.append(

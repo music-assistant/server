@@ -559,6 +559,7 @@ def _player_view(players: _PlayerControllerBase, player: Player) -> PlayerView:
     own = player.own_protocol
     return PlayerView(
         player_id=player.player_id,
+        own_queue_id=players.mass.player_queues.queue_id_for(player.player_id),
         name=player.name,
         type=player.type,
         iterated=state.available and state.enabled and player.initialized.is_set(),

@@ -5399,7 +5399,9 @@ class StreamsAudio:
 
         :param queue_id: The queue to check; an unknown queue or player counts as no DSP.
         """
-        if not queue_id or not (player := self.mass.players.get_player(queue_id)):
+        if not queue_id or not (
+            player := self.mass.players.get_player(self.mass.player_queues.player_id_for(queue_id))
+        ):
             return False
         output_players = [
             member

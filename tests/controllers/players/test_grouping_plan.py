@@ -123,6 +123,7 @@ class _World:
         ]
         view = PlayerView(
             player_id=player_id,
+            own_queue_id=player_id,
             name=f"Player {player_id}",
             type=values.pop("type", PlayerType.PLAYER),
             features=values.pop("features", frozenset({PlayerFeature.SET_MEMBERS})),

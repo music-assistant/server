@@ -762,7 +762,11 @@ class StreamsController(CoreController):
             if (
                 protocol_player is not None
                 and media.source_id
-                and (source_player := self.mass.players.get_player(media.source_id))
+                and (
+                    source_player := self.mass.players.get_player(
+                        self.mass.player_queues.player_id_for(media.source_id)
+                    )
+                )
                 and (source_protocol := source_player.own_protocol) is not None
                 and (url := source_protocol.get_shared_stream_url(media, protocol_player))
             ):
@@ -1256,7 +1260,11 @@ class StreamsController(CoreController):
             return self.get_announcement_stream(cast("AnnounceData", media.custom_data), pcm_format)
         if (
             media.source_id
-            and (source_player := self.mass.players.get_player(media.source_id))
+            and (
+                source_player := self.mass.players.get_player(
+                    self.mass.player_queues.player_id_for(media.source_id)
+                )
+            )
             and (source_protocol := source_player.own_protocol) is not None
             and (shared_stream := source_protocol.get_shared_stream(media, pcm_format))
         ):
