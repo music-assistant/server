@@ -1369,22 +1369,33 @@ def test_owns_volume_is_what_its_player_says_of_this_output(
 
 
 @pytest.mark.parametrize(
-    ("domain", "level", "airplay_volume"),
+    ("domain", "role", "level", "airplay_volume"),
     [
         # a whole percent can land a WiiM on its next level up, so its level goes out below it
-        ("wiim", 7, -27.975),
-        ("wiim", 1, -29.775),
-        ("bose_soundtouch", 7, -27.9),
+        ("wiim", ProtocolRole.NATIVE, 7, -27.975),
+        ("wiim", ProtocolRole.NATIVE, 1, -29.775),
+        ("bose_soundtouch", ProtocolRole.NATIVE, 7, -27.9),
+        # a generic LinkPlay speaker (an Edifier) the wiim provider only controls returns to
+        # its last AirPlay level, 100 after a power cut, and has the steps of a WiiM
+        ("wiim", ProtocolRole.CONTROL, 7, -27.975),
+        ("wiim", ProtocolRole.CONTROL, 20, -24.075),
         # below the AirPlay scale there is only mute
-        ("wiim", 0, -144.0),
-        ("bose_soundtouch", 0, -144.0),
+        ("wiim", ProtocolRole.NATIVE, 0, -144.0),
+        ("wiim", ProtocolRole.CONTROL, 0, -144.0),
+        ("bose_soundtouch", ProtocolRole.NATIVE, 0, -144.0),
     ],
 )
 def test_native_start_volume_is_the_level_of_a_device_that_sets_its_own(
-    airplay_player: AirPlayPlayer, domain: str, level: int, airplay_volume: float
+    airplay_player: AirPlayPlayer,
+    domain: str,
+    role: ProtocolRole,
+    level: int,
+    airplay_volume: float,
 ) -> None:
-    """A WiiM or Bose SoundTouch whose native protocol owns the volume starts at that level."""
-    player = _attach_to_player(airplay_player, own=_native_protocol(domain, volume_level=level))
+    """A WiiM, Edifier or Bose SoundTouch whose own protocol owns the volume starts at its level."""
+    player = _attach_to_player(
+        airplay_player, own=_native_protocol(domain, volume_level=level, role=role)
+    )
     player.volume_control_for_output.return_value = PLAYER_CONTROL_NATIVE
     player.volume_muted = False
 
@@ -1403,12 +1414,12 @@ def test_native_start_volume_is_none_for_a_device_that_keeps_its_own_level(
     assert airplay_player.native_start_volume is None
 
 
-def test_native_start_volume_is_none_for_a_device_its_provider_only_controls(
+def test_native_start_volume_is_none_for_a_device_another_provider_only_controls(
     airplay_player: AirPlayPlayer,
 ) -> None:
-    """A device the wiim provider only controls (a generic LinkPlay device) gets none."""
+    """A device only controlled by a provider not known to set a level of its own gets none."""
     player = _attach_to_player(
-        airplay_player, own=_native_protocol("wiim", role=ProtocolRole.CONTROL)
+        airplay_player, own=_native_protocol("musiccast", role=ProtocolRole.CONTROL)
     )
     player.volume_control_for_output.return_value = PLAYER_CONTROL_NATIVE
     player.volume_muted = False

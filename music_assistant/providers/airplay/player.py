@@ -1341,15 +1341,17 @@ class AirPlayPlayer(PlayerProtocol):
         """
         Return the AirPlay volume (dB) of the native level a session starts at.
 
-        None when the native protocol does not own the volume of this output, the player
-        is muted, or its device keeps its own level when a session starts without one.
+        The native level is the one of the device's own protocol, whether that is native or
+        only controls the device (a generic LinkPlay speaker). None when that protocol does
+        not own the volume of this output, the player is muted, or its device keeps its own
+        level when a session starts without one.
         """
         if (player := self.player) is None or player.volume_muted:
             return None
         if player.volume_control_for_output(self.protocol_id) != PLAYER_CONTROL_NATIVE:
             return None
         native = player.get_control_protocol(PLAYER_CONTROL_NATIVE)
-        if native is None or native.role != ProtocolRole.NATIVE:
+        if native is None:
             return None
         points_below = AIRPLAY_NATIVE_START_VOLUME_PROVIDERS.get(native.provider.domain)
         if points_below is None or (level := native.volume_level) is None:
