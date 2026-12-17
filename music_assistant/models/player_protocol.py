@@ -398,9 +398,9 @@ class PlayerProtocol(ABC):
         """
         Return if the player shows the titles sent inside the stream of a radio station.
 
-        Such a player gets them (as ICY metadata) in the stream of a radio station whenever it
-        asks for them. The ICY metadata setting plays no part in that: it only applies to a
-        queue in flow mode.
+        Such a player gets them (as ICY metadata) in the stream of a radio station or of a live
+        source whenever it asks for them. The ICY metadata setting plays no part in that: it
+        only applies to a queue in flow mode.
         """
         return False
 

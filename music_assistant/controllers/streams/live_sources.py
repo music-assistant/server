@@ -54,7 +54,7 @@ if TYPE_CHECKING:
 
     from music_assistant.controllers.players import PlayerController
     from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
-    from music_assistant.controllers.streams.controller import StreamsController
+    from music_assistant.controllers.streams.controller import StreamsController, _IcyFraming
     from music_assistant.models.player_protocol import PlayerProtocol
 
 
@@ -470,10 +470,21 @@ class LiveSources:
         """
         pcm_format, output_format = await self._audio_source_formats(request, player, streamdetails)
         source_name = self._audio_source_name(session, player)
+        # a player that shows the titles inside a stream follows what the source plays
+        icy = (
+            self.streams._icy_title_framing(
+                request, lambda: _audio_source_title(session, source_name)
+            )
+            if player.shows_stream_titles
+            else None
+        )
         resp = web.StreamResponse(
             status=200,
             reason="OK",
-            headers=_audio_source_headers(source_name, output_format.output_format_str),
+            headers={
+                **(icy.headers if icy else {}),
+                **_audio_source_headers(source_name, output_format.output_format_str),
+            },
         )
         resp.content_type = get_mime_type(output_format.output_format_str)
         if player.requires_content_length:
@@ -510,16 +521,18 @@ class LiveSources:
         ):
             # the player takes the source's exact PCM, so skip the encode ffmpeg and
             # its buffer latency and send a WAV header with the raw bytes
-            return resp, _wav_passthrough_stream(audio_input, output_format)
-        return resp, get_ffmpeg_stream(
-            audio_input=audio_input,
-            input_format=pcm_format,
-            output_format=output_format,
-            filter_params=filter_params,
-            # keep the encode stage from reading further ahead than it needs to: a live
-            # source's latency is whatever is buffered between it and the player
-            extra_input_args=output_pacing_args(PacingProfile.LOW_LATENCY),
-        )
+            audio_bytes = _wav_passthrough_stream(audio_input, output_format)
+        else:
+            audio_bytes = get_ffmpeg_stream(
+                audio_input=audio_input,
+                input_format=pcm_format,
+                output_format=output_format,
+                filter_params=filter_params,
+                # keep the encode stage from reading further ahead than it needs to: a live
+                # source's latency is whatever is buffered between it and the player
+                extra_input_args=output_pacing_args(PacingProfile.LOW_LATENCY),
+            )
+        return resp, _with_stream_titles(audio_bytes, icy) if icy else audio_bytes
 
     async def _audio_source_formats(
         self, request: web.Request, player: PlayerProtocol, streamdetails: StreamDetails
@@ -819,6 +832,34 @@ class LiveSources:
             crossfade_enabled=provider.delivers_crossfaded_audio(session.streamdetails),
             volume_normalization_enabled=provider.delivers_normalized_audio(session.streamdetails),
         )
+
+
+def _audio_source_title(session: AudioSourceSession, source_name: str) -> str:
+    """
+    Return the title a stream shows for what a live source plays now.
+
+    :param session: The session whose source is streamed.
+    :param source_name: The name of the source, shown while it reports no title.
+    """
+    metadata = session.stream_metadata
+    if metadata is None or not metadata.title:
+        return source_name
+    return f"{metadata.artist} - {metadata.title}" if metadata.artist else metadata.title
+
+
+async def _with_stream_titles(
+    audio_bytes: AsyncGenerator[bytes], icy: _IcyFraming
+) -> AsyncGenerator[bytes]:
+    """
+    Yield the audio of a stream with its titles framed in.
+
+    :param audio_bytes: The encoded audio of the stream.
+    :param icy: The framing that puts the titles in.
+    """
+    async with aclosing(audio_bytes):
+        async for chunk in audio_bytes:
+            for part in icy.frame(chunk):
+                yield part
 
 
 async def _chunks_with_idle_ticks(
