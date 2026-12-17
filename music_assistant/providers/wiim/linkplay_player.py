@@ -79,6 +79,9 @@ class LinkPlayPlayer(PlayerProtocol):
         # the firmware lifts the mute on any volume command, so a level set while muted
         # is held here and only sent at the unmute
         self._volume_while_muted: int | None = None
+        # counts the volume and mute commands given, so a status read that one of them
+        # overtook is not applied over the level or mute the command set
+        self._volume_commands = 0
 
         self._attr_name = upnp_device.friendly_name or protocol_id
         self._attr_supported_features = {
@@ -245,6 +248,7 @@ class LinkPlayPlayer(PlayerProtocol):
 
     async def volume_set(self, volume_level: int) -> None:
         """Handle VOLUME_SET command on the player."""
+        self._volume_commands += 1
         if self._attr_volume_muted:
             self._volume_while_muted = volume_level
         else:
@@ -254,6 +258,7 @@ class LinkPlayPlayer(PlayerProtocol):
 
     async def volume_mute(self, muted: bool) -> None:
         """Handle VOLUME MUTE command on the player."""
+        self._volume_commands += 1
         if not muted and self._volume_while_muted is not None:
             # sent first, so the speaker never plays at the level it was muted at
             await self._set_device_volume(self._volume_while_muted)
@@ -331,11 +336,19 @@ class LinkPlayPlayer(PlayerProtocol):
             self._native_groups.schedule_republish()
 
     async def _refresh_volume(self) -> None:
-        """Read the level and mute of the device, keeping a level set while muted."""
+        """
+        Read the level and mute of the device, keeping a level set while muted.
+
+        A read that a volume or mute command overtook is dropped: the device may have
+        answered it before the command, and the command already set the level and mute.
+        """
+        commands = self._volume_commands
         try:
             status = await self._client.get_player_status()
         except WiiMError as err:
             self.logger.debug("Failed to read the volume of %s: %s", self.name, err)
+            return
+        if commands != self._volume_commands:
             return
         if (muted := status.get("mute")) is not None:
             if not muted:

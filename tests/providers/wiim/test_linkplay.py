@@ -474,6 +474,30 @@ class TestVolume:
         mock_client.get_device_info_model.assert_not_awaited()
         mock_provider.native_groups.refresh_leader.assert_not_awaited()
 
+    async def test_a_read_a_volume_command_overtook_is_dropped(
+        self, mock_provider: MagicMock, mock_client: MagicMock, mock_upnp_device: MagicMock
+    ) -> None:
+        """
+        A level read before a volume command, but answered after it, is not applied.
+
+        The command already set the level, which the older answer would put back.
+        """
+        player = _make_shell(mock_provider, mock_client, mock_upnp_device)
+        player._linkplay_available = True
+        player._attr_volume_level = 75
+        player._attr_volume_muted = False
+
+        async def answered_after_a_volume_command() -> dict[str, object]:
+            await player.volume_set(1)
+            return {"volume": 75, "mute": False}
+
+        mock_client.get_player_status.side_effect = answered_after_a_volume_command
+
+        await player.refresh_volume()
+
+        assert player.volume_level == 1
+        mock_client.send_command.assert_awaited_once_with("setPlayerCmd:vol:1")
+
     async def test_refresh_volume_reads_nothing_while_the_api_is_unreachable(
         self, mock_provider: MagicMock, mock_client: MagicMock, mock_upnp_device: MagicMock
     ) -> None:

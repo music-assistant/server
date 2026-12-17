@@ -135,6 +135,20 @@ if TYPE_CHECKING:
 _DOCKER_SUBNET = ipaddress.ip_network("172.17.0.0/16")
 
 
+def _native_start_volume_db(domain: str, level: int) -> float:
+    """
+    Return the AirPlay volume (dB) a session starts at for a native level.
+
+    :param domain: Domain of the provider of the native start protocol, a key of
+        AIRPLAY_NATIVE_START_VOLUME_PROVIDERS.
+    :param level: The native level, 0 to 100.
+    """
+    if level <= 0:
+        return AIRPLAY_VOLUME_MUTE
+    points_below = AIRPLAY_NATIVE_START_VOLUME_PROVIDERS[domain]
+    return (level - points_below - 100) * AIRPLAY_VOLUME_DB_PER_POINT
+
+
 class AirPlayPlayer(PlayerProtocol):
     """Base implementation shared by all AirPlay players."""
 
@@ -1367,12 +1381,27 @@ class AirPlayPlayer(PlayerProtocol):
             return None
         if (native := self.native_start_protocol) is None:
             return None
-        points_below = AIRPLAY_NATIVE_START_VOLUME_PROVIDERS[native.provider.domain]
         if (level := native.volume_level) is None:
             return None
-        if level <= 0:
-            return AIRPLAY_VOLUME_MUTE
-        return (level - points_below - 100) * AIRPLAY_VOLUME_DB_PER_POINT
+        return _native_start_volume_db(native.provider.domain, level)
+
+    def commanded_start_volume(self, since: float) -> tuple[float, float] | None:
+        """
+        Return the AirPlay volume (dB) of a level commanded since then, and when it was.
+
+        A volume command given through Music Assistant after a session read its native start
+        level wins over that level, which the native protocol may not report yet. None when
+        no volume command went to the player since, or the session has no native start level.
+
+        :param since: A time.monotonic() timestamp.
+        """
+        if (player := self.player) is None or (native := self.native_start_protocol) is None:
+            return None
+        target = player.extra_data.get(ATTR_VOLUME_TARGET)
+        if target is None or target[1] <= since:
+            return None
+        level, commanded_at = target
+        return _native_start_volume_db(native.provider.domain, level), commanded_at
 
     async def refresh_native_start_volume(self) -> None:
         """
