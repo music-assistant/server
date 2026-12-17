@@ -521,7 +521,7 @@ class Result(Measuring):
         self,
         room: StoredRoom,
         sound: RoomCorrectionSound,
-        options: dict[RoomCorrectionOption, bool],
+        options: dict[str, bool],
         variant: RoomCorrectionVariant,
     ) -> None:
         """

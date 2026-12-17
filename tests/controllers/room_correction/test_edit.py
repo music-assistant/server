@@ -12,7 +12,6 @@ import numpy as np
 import pytest
 from music_assistant_models.enums import PlaybackState
 from music_assistant_models.errors import ActionUnavailable, InvalidCommand, PlayerCommandFailed
-from music_assistant_models.room_correction import RoomCorrectionOption
 
 from music_assistant.controllers.room_correction.constants import (
     ERROR_MESSAGES,
@@ -242,8 +241,7 @@ async def test_profile_stored_with_an_unknown_option_opens_with_the_others(
     saved = await controller.save_profile(session.session_id, PARAMETRIC, "Sofa")
     stored = controller.profiles.get(saved.profile_id)
     assert stored is not None
-    # a name this version does not know reads as unknown
-    stored.options[RoomCorrectionOption("room_eq")] = True
+    stored.options["room_eq"] = True
 
     data = await controller.edit_profile(saved.profile_id)
 
