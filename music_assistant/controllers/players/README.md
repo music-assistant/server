@@ -909,6 +909,13 @@ the only code of the controller that calls a protocol's grouping methods. The en
 use are `cmd_set_members`, `cmd_ungroup`, and `_handle_set_members` and `_detach_member` for a
 group provider or a protocol that changes the group of its leader itself.
 
+A member joins the leader's own protocol only when the group needs no audio protocol, or when it
+has no output of the one the group needs: once one member needs an audio protocol (AirPlay,
+Sendspin, ...), every member that has it joins on it, whatever the order the members were asked
+in, and the leader's native members move onto it when the leader switches to it. A leader whose
+native grouping works beside that protocol keeps the members without it natively grouped; one whose
+native grouping only works on its own stream lets them go.
+
 A plan stops at a step whose outcome decides what follows, and the change is planned again on a new
 snapshot from where it got to (`GroupProgress`). That is the admission of the members to add: it
 stops after a member is released from another leader, gives up a group of its own, or is powered
@@ -919,8 +926,8 @@ group's protocol runs first, and a failure later in the join aborts the takeover
 - each joining member's output moves to the group's protocol, then that protocol's join call adds
   and removes the members;
 - the members that left drop their output, and the leader's output moves to the protocol;
-- members that rode the leader's own stream are released from its own protocol, which stops when
-  the leader hands its output over;
+- the leader's native members that moved onto the protocol are released from its own protocol,
+  which stops when the leader hands its output over;
 - on a hand-over the protocol the leader rendered on before stops and lets its members go, the
   leader resumes when it played, and those members join it again;
 - the members of the leader's own protocol join last, those that leave it drop the audio
