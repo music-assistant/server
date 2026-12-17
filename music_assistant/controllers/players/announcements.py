@@ -1015,6 +1015,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
                     not in (
                         player.active_source,
                         volume_player.player_id,
+                        self.mass.player_queues.queue_id_for(volume_player.player_id),
                         None,
                     )
                     and volume_player.playback_state == PlaybackState.PLAYING

@@ -477,8 +477,11 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
             the one playing.
         """
         active_source_id = player.active_source or player.player_id
-        # a queue can be named by a legacy id of its player
-        if source_id is not None and self.resolve_player_id(source_id) != active_source_id:
+        queue_id_for = self.mass.player_queues.queue_id_for
+        # a queue can be named by the id of its player, also by a legacy one
+        if source_id is not None and queue_id_for(
+            self.resolve_player_id(source_id)
+        ) != queue_id_for(active_source_id):
             msg = f"The source this was meant for is no longer playing on {player.name}."
             raise PlayerCommandFailed(
                 msg,
