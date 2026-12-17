@@ -73,7 +73,7 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
     input_format: AudioFormat,
     *,
     ir_dir: str,
-    irs: Mapping[str, Mapping[str, Any]] | None = None,
+    irs: Mapping[str, Mapping[str, Any]],
 ) -> list[str | ComplexFilter]:
     """
     Convert a DSP filter model to FFmpeg filter parameters.
@@ -82,7 +82,8 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
     :param input_format: Input audio format (sample rate/channels).
     :param ir_dir: Directory holding convolution impulse responses, used to resolve a
         ConvolutionFilter's ir_id to a file path.
-    :param irs: The stored impulse response records by id.
+    :param irs: The stored impulse response records by id, which give a ConvolutionFilter
+        the sample rate of its impulse response.
     :return: Ordered chain of FFmpeg filter strings and/or ComplexFilter fragments.
     """
     filter_params: list[str | ComplexFilter] = []
@@ -275,7 +276,7 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
 
     # the id rule also rejects the empty "no impulse response selected" value
     if isinstance(dsp_filter, ConvolutionFilter) and DSP_IR_ID_RE.match(dsp_filter.ir_id):
-        ir_rate = (irs or {}).get(dsp_filter.ir_id, {}).get("sample_rate", 0)
+        ir_rate = irs.get(dsp_filter.ir_id, {}).get("sample_rate", 0)
         # resampling the IR changes the norm irnorm divides by, so the stream is convolved at
         # the IR's own rate
         conv_rate = ir_rate or input_format.sample_rate
