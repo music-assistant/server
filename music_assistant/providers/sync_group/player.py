@@ -912,6 +912,9 @@ class SyncGroupPlayer(PlayerProtocol):
         if member_player is self.sync_leader and ATTR_GROUP_MEMBERS in changed_values:
             self._take_joined_members(*changed_values[ATTR_GROUP_MEMBERS])
             self._note_left_members(*changed_values[ATTR_GROUP_MEMBERS])
+        # A member can reconnect before we judge why it left the leader.
+        if not _is_online(member_player):
+            self._left_member_ids.discard(member_player.player_id)
         self._update_attributes()
         super().on_group_member_updated(member_player, changed_values)
         if not self.is_dynamic and self.sync_leader is not None:
@@ -2281,6 +2284,8 @@ class SyncGroupPlayer(PlayerProtocol):
             if player_id not in (current or [])
             and player_id != leader.player_id
             and player_id in self._attr_group_members
+            and (member := self.mass.players.get_player(player_id)) is not None
+            and _is_online(member)
         }
         if left:
             self._left_member_ids |= left
