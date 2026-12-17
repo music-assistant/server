@@ -1518,6 +1518,44 @@ def test_parse_response_aggregates_release_groups() -> None:
             "acoustid-exact",
             id="exact_album_match_beats_substring",
         ),
+        # Title and album tie after version stripping; the recording most
+        # submissions link to this audio beats the studio one on more releases.
+        pytest.param(
+            "Angel In The Snow",
+            "Memorial Beach",
+            {
+                "status": "ok",
+                "results": [
+                    {
+                        "id": "acoustid-angel",
+                        "score": 0.98,
+                        "recordings": [
+                            {
+                                "id": "rec-studio",
+                                "title": "Angel in the Snow",
+                                "sources": 1,
+                                "releases": [
+                                    {"id": f"rel-studio-{i}", "title": "Memorial Beach"}
+                                    for i in range(16)
+                                ],
+                            },
+                            {
+                                "id": "rec-acoustic",
+                                "title": "Angel in the Snow (acoustic instrumental)",
+                                "sources": 40,
+                                "releases": [
+                                    {"id": f"rel-acoustic-{i}", "title": "Memorial Beach"}
+                                    for i in range(2)
+                                ],
+                            },
+                        ],
+                    }
+                ],
+            },
+            "rec-acoustic",
+            "acoustid-angel",
+            id="most_submissions_beats_most_releases",
+        ),
     ],
 )
 def test_parse_response_track_name_behaviour(
@@ -1591,6 +1629,17 @@ async def test_lookup_sends_the_keys_as_headers(
     params = get.call_args.kwargs["params"]
     assert "client" not in params
     assert "user" not in params
+
+
+@pytest.mark.asyncio
+async def test_lookup_asks_for_the_submission_counts() -> None:
+    """The lookup asks AcoustID for each recording's submission count."""
+    provider = _make_provider()
+    get = _install_http_response(provider, 200, {"status": "ok", "results": []})
+
+    await _unwrapped_lookup(provider)
+
+    assert "sources" in get.call_args.kwargs["params"]["meta"].split(" ")
 
 
 @pytest.mark.parametrize(
