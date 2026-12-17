@@ -28,6 +28,9 @@ matched to a folder of the same name where there is one. `album.nfo`, `artist.nf
 in those folders add metadata, and a change to one of them reads its album again. The album of a
 changed file is written to the library once per album, after the sync has read all its files.
 
+A `.lrc` file with the same name as a music file gives the track its synced lyrics, ahead of
+synced lyrics in the tags. Adding, changing or removing one reads its track again.
+
 ## When tags are missing
 
 What the tags say always wins. A gap is filled from the album as a whole, never from one file

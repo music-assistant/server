@@ -84,8 +84,8 @@ def _source(mass: MusicAssistant, media: Path) -> LocalFileSystemProvider:
     )
     # MusicBrainz is not loaded, so no folder is asked for its album
     mass.metadata = MagicMock(musicbrainz=None)
-    # no folder was read for its album before
-    provider.cache = MagicMock(get=AsyncMock(return_value=None))
+    # no folder was read for its album before, and no lyrics file for its track
+    provider.cache = MagicMock(get=AsyncMock(return_value=None), get_all=AsyncMock(return_value={}))
     provider._process_deletions = AsyncMock()  # type: ignore[method-assign]
     provider._process_orphaned_albums_and_artists = AsyncMock()  # type: ignore[method-assign]
     # reported as skipped, so the sync writes no flag to the mocked provider config
