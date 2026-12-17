@@ -542,9 +542,10 @@ connects again is a new player under the same id, announced with `PLAYER_ADDED`.
 
 The queue of a player lives as long as the player object. It is created and restored from the
 saved queue right after `PLAYER_ADDED`, so a subscriber of that event can not count on the queue
-yet. When the protocol that rendered the audio of the player is detached, the queue releases its
-audio and pending work and keeps its items and position. It goes with the player object, and its
-saved state when the player is removed (not when it is disabled).
+yet; `QUEUE_ADDED` tells when it can. The id of the queue is known earlier: the player gets it
+before its first state is calculated. When the protocol that rendered the audio of the player is
+detached, the queue releases its audio and pending work and keeps its items and position. It goes
+with the player object, and its saved state when the player is removed (not when it is disabled).
 
 ## Commands, Outputs, Volume and Power
 
