@@ -1039,7 +1039,12 @@ class WiimPlayer(PlayerProtocol):
         if self.player is None:
             return None
         queue = self.mass.players.get_active_queue(self.player)
-        if not queue or queue.queue_id != self.player.active_source:
+        active_source = self.player.active_source
+        if (
+            not queue
+            or not active_source
+            or queue.queue_id != self.mass.player_queues.queue_id_for(active_source)
+        ):
             return None
         if not queue.active or not queue.current_item:
             return None

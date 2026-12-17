@@ -339,6 +339,17 @@ class AIRadioQueueDJMixin:
     async def _on_dj_queue_event(self, event: MassEvent) -> None:
         """Handle queue and player events for the queues that run a DJ."""
         queue_id = str(event.object_id or "")
+        if event.event == EventType.PLAYER_REMOVED:
+            # the event names the player, while the records go by the queue it had
+            player_id_for = self.mass.player_queues.player_id_for
+            queue_id = next(
+                (
+                    recorded_queue_id
+                    for recorded_queue_id in (*self._dj_queues, *self._armed_show_queues)
+                    if player_id_for(recorded_queue_id) == queue_id
+                ),
+                queue_id,
+            )
         await self._ensure_show_dj(queue_id)
         if queue_id in self._dj_queues:
             if event.event == EventType.PLAYER_REMOVED:

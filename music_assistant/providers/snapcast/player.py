@@ -356,7 +356,11 @@ class SnapCastPlayer(PlayerProtocol):
         if (
             (curr_ma_stream := self.snap_provider.get_snap_ma_stream(curr_stream_id))
             and (media_src_id := curr_ma_stream.media.source_id)
-            and (source_player := self.mass.players.get_player(media_src_id))
+            and (
+                source_player := self.mass.players.get_player(
+                    self.mass.player_queues.player_id_for(media_src_id)
+                )
+            )
             and (source_protocol := source_player.own_protocol)
             and source_protocol.protocol_id.startswith(SGP_PREFIX)
         ):

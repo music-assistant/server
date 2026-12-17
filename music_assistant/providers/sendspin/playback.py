@@ -3079,7 +3079,7 @@ class SendspinPlaybackSession:
         if media.media_type != MediaType.FLOW_STREAM or not media.source_id:
             return False
         # A group that streams one source to all its members (a Universal Group) hands each
-        # member a flow stream of it, under the id of the group player as source_id.
+        # member a flow stream of it, under the id of the group player's queue as source_id.
         group_player = self.player.mass.players.get_player(
             self.player.mass.player_queues.player_id_for(media.source_id)
         )
