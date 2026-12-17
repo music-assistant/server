@@ -2136,6 +2136,22 @@ async def test_a_start_that_failed_early_warns(
     )
 
 
+@pytest.mark.parametrize("returncode", [0, 1, None])
+async def test_an_item_that_ended_without_audio_soon_after_its_start_warns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, returncode: int | None
+) -> None:
+    """A refused item, or an engine that died or gave up on it, failed however soon it ended."""
+    _install_build(monkeypatch)
+    run = _run_that_got_to(tmp_path, "started", waited=1.0)
+    _end_with(run, b"", returncode=returncode)
+    with pytest.raises(AudioError) as raised:
+        await _collect(run)
+    await run.stop()
+    assert len(_no_audio_warnings(run)) == 1
+    assert run.backend._finished_runs[-1]["outcome"] == "failed"
+    assert run.backend._finished_runs[-1]["error"] == str(raised.value)
+
+
 @pytest.mark.parametrize("start_error", [None, asyncio.CancelledError()])
 async def test_a_run_stopped_soon_after_its_spawn_does_not_warn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, start_error: BaseException | None
@@ -2271,3 +2287,29 @@ async def test_an_engine_exiting_at_its_start_fails_the_start_at_once(
         manager.ensure_fresh.assert_awaited_once_with(False, force=True)
     else:
         manager.ensure_fresh.assert_not_called()
+
+
+async def test_an_expired_build_is_named_in_the_warning_not_its_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The warning names the build that failed, not the one installed in its place."""
+    manager = _install_build(monkeypatch, version="1.2.3")
+
+    async def _install_replacement(*_args: Any, **_kwargs: Any) -> Path:
+        manager.diagnostics.return_value = {"installed": True, "version": "1.2.4"}
+        return Path("/nonexistent/soloist")
+
+    manager.ensure_fresh.side_effect = _install_replacement
+    run = _SingleTrackRun(
+        _streamable_backend(tmp_path), TRACK_A, 0, _streamdetails_for(uri=TRACK_A)
+    )
+    run.logger = MagicMock()
+    _engine_exiting_at_start(monkeypatch, 10)
+    with pytest.raises(AudioError, match="build expired") as raised:
+        async with asyncio.timeout(5):
+            await run.start()
+    await run.stop(start_error=raised.value)
+    assert _no_audio_warnings(run) == [
+        f"Spotify Soloist gave no audio for {TRACK_A}: "
+        "exited right after starting (exit code 10) (Soloist build 1.2.3)"
+    ]

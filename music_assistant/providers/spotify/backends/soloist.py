@@ -726,6 +726,8 @@ class _SingleTrackRun:
     _last_audio_at: float | None = None
     # the status the engine reported last
     _engine_status: str | None = None
+    # the build that exited as expired, read before its replacement was installed
+    _expired_build_version: str | None = None
 
     def __init__(
         self,
@@ -910,7 +912,12 @@ class _SingleTrackRun:
             yield chunk
         if self._error is not None:
             raise AudioError(self._error)
-        self._validate_delivery(delivery)
+        try:
+            self._validate_delivery(delivery)
+        except AudioError as err:
+            # kept, so the run's teardown counts it as failed
+            self._error = str(err)
+            raise
 
     def release(self) -> bool:
         """
@@ -1201,11 +1208,12 @@ class _SingleTrackRun:
 
     async def _handle_expired_build(self) -> NoReturn:
         """Replace the expired soloist build and fail the item with an accurate message."""
+        manager = SoloistBinaryManager(self.mass)
+        build = await asyncio.to_thread(manager.diagnostics)
+        self._expired_build_version = build.get("version") or "unknown"
         try:
             # bypass the verify cache — it would hand back the same expired binary
-            self.backend._binary = await SoloistBinaryManager(self.mass).ensure_fresh(
-                self.backend._consent, force=True
-            )
+            self.backend._binary = await manager.ensure_fresh(self.backend._consent, force=True)
         except SoloistError as err:
             raise AudioError(
                 "Spotify Soloist build expired and no replacement could be installed"
@@ -1813,14 +1821,16 @@ class _SingleTrackRun:
 
     async def _warn_no_audio(self, outcome: dict[str, SerializableType]) -> None:
         """Log why the run ended without audio."""
-        build = await asyncio.to_thread(SoloistBinaryManager(self.mass).diagnostics)
+        if (version := self._expired_build_version) is None:
+            build = await asyncio.to_thread(SoloistBinaryManager(self.mass).diagnostics)
+            version = build.get("version") or "unknown"
         messages = ", ".join(f'"{message}"' for message in self._engine_messages)
         self.logger.warning(
             "Spotify Soloist gave no audio for %s: %s (%sSoloist build %s)",
             self.spotify_uri,
             outcome["progress"],
             f"engine reported {messages}; " if messages else "",
-            build.get("version") or "unknown",
+            version,
         )
 
     def _log_end_timing(self, delivery: _Delivery, owed: int | None) -> None:
