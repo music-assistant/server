@@ -188,6 +188,9 @@ class SnapcastSocketServer:
         handler = self.mass.command_handlers.get(command)
         if handler is None:
             raise ValueError(f"Unknown command: {command}")
+        if isinstance(player_id := args.get("player_id"), str):
+            # the control script names the player by the id of the queue it controls
+            args = {**args, "player_id": self.mass.player_queues.player_id_for(player_id)}
 
         # Execute the handler as the server: the connection keeps the context of the play that
         # started this server, and a user that one command sets must not reach the next one
