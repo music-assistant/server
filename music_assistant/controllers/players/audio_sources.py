@@ -753,7 +753,7 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
         await self._release_audio_source(player_id)
         # check if source is a mass queue
         # this can be used to restore the queue after a source switch
-        if self.mass.player_queues.get(source):
+        if self.mass.player_queues.get(self.mass.player_queues.queue_id_for(source)):
             player.set_active_mass_source(source)
             return
         # A plugin's instance_id as the source plays its only AudioSource via
