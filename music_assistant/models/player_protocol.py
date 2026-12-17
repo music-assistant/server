@@ -1290,7 +1290,7 @@ class PlayerProtocol(ABC):
 
         Override in the protocol of a group that hands its members media of a stream it
         produces itself. A member that takes raw audio asks for it here, under the media
-        it was handed (whose ``source_id`` is the id of the group player).
+        it was handed (whose ``source_id`` is the id of the queue of the group player).
 
         :param media: The media a member was asked to play.
         :param pcm_format: The PCM format the member wants the audio in.
@@ -1304,8 +1304,8 @@ class PlayerProtocol(ABC):
 
         Override in the protocol of a group that hands its members media of a stream it
         produces itself. A member that fetches its audio over HTTP asks for the url here,
-        under the media it was handed (whose ``source_id`` is the id of the group player),
-        once the protocol that plays it is known.
+        under the media it was handed (whose ``source_id`` is the id of the queue of the
+        group player), once the protocol that plays it is known.
 
         :param media: The media a member was asked to play.
         :param protocol: The protocol of the member that plays the media.

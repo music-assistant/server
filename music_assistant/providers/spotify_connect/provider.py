@@ -678,7 +678,8 @@ class SpotifyConnectProvider(PluginProvider):
         if daemon is None:
             return
         if not daemon.playing and not daemon.spotify_session_active:
-            raise self._not_active_error(daemon)
+            # no Spotify slider to sync; a new session starts from the player's volume
+            return
         # Prevent ping-pong: only push if the value actually changed from what we
         # last sent to / received from the backend.
         if daemon.last_volume_sent == volume:
@@ -1136,7 +1137,10 @@ class SpotifyConnectProvider(PluginProvider):
         # awaited inline so the tracked deferred task covers the whole start and
         # a daemon teardown can still cancel an in-flight source selection
         try:
-            await self.mass.player_queues.play_media(target_player_id, str(daemon.audio_source.uri))
+            await self.mass.player_queues.play_media(
+                self.mass.player_queues.queue_id_for(target_player_id),
+                str(daemon.audio_source.uri),
+            )
         except PlayerUnavailableError as err:
             # the player is not available (off, and no power control woke it). The start failed
             # before the player took the source, so no on_source_released follows: release the

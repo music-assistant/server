@@ -2607,7 +2607,13 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
 
         def _registered() -> Player | None:
             player = self.mass.players.get_player_by_protocol(protocol_id)
-            if player is not None and self.mass.player_queues.get(player.player_id) is not None:
+            if (
+                player is not None
+                and self.mass.player_queues.get(
+                    self.mass.player_queues.queue_id_for(player.player_id)
+                )
+                is not None
+            ):
                 return player
             return None
 

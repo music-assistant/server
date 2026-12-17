@@ -1793,6 +1793,7 @@ joins the playing group once it is back.
   - `test_member_left_by_itself.py::test_a_soundbar_of_a_fixed_group_whose_tv_turns_off_stays_out_while_the_group_plays`
   - `test_member_left_by_itself.py::test_a_member_taken_out_of_a_fixed_group_stays_out_when_another_member_leads`
   - `test_member_left_by_itself.py::test_a_member_of_a_fixed_group_that_drops_off_the_network_is_taken_back_once_back`
+  - `test_member_left_by_itself.py::test_a_member_that_reconnects_before_the_fixed_group_reforms_rejoins`
   - `test_member_left_by_itself.py::test_the_leader_that_leaves_a_fixed_group_by_itself_stays_out_until_it_plays_again`
 
 ### GROUP-81 · A play of a sync group leaves a soundbar on its TV

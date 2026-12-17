@@ -356,7 +356,11 @@ class SnapCastPlayer(PlayerProtocol):
         if (
             (curr_ma_stream := self.snap_provider.get_snap_ma_stream(curr_stream_id))
             and (media_src_id := curr_ma_stream.media.source_id)
-            and (source_player := self.mass.players.get_player(media_src_id))
+            and (
+                source_player := self.mass.players.get_player(
+                    self.mass.player_queues.player_id_for(media_src_id)
+                )
+            )
             and (source_protocol := source_player.own_protocol)
             and source_protocol.protocol_id.startswith(SGP_PREFIX)
         ):
@@ -467,7 +471,9 @@ class SnapCastPlayer(PlayerProtocol):
         resume_queue = (
             None
             if was_synced_to or member_client_ids or self.player is None
-            else self.mass.player_queues.get(self.player.player_id)
+            else self.mass.player_queues.get(
+                self.mass.player_queues.queue_id_for(self.player.player_id)
+            )
         )
         resume_item = (
             resume_queue.current_item
@@ -750,7 +756,9 @@ class SnapCastPlayer(PlayerProtocol):
             OUTPUT_PROTOCOL_NATIVE,
         ):
             return
-        queue = self.mass.player_queues.get(self.player.player_id)
+        queue = self.mass.player_queues.get(
+            self.mass.player_queues.queue_id_for(self.player.player_id)
+        )
         if not queue or not queue.active or queue.state != PlaybackState.PLAYING:
             return
         try:

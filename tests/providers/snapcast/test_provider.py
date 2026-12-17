@@ -15,6 +15,7 @@ from music_assistant.constants import CONF_LOG_LEVEL, VERBOSE_LOG_LEVEL
 from music_assistant.models.player_provider import PlayerProvider
 from music_assistant.providers.snapcast.constants import MASS_STREAM_PREFIX
 from music_assistant.providers.snapcast.provider import SnapCastProvider
+from tests.common import use_queue_id_binding
 
 
 def _provider_with_log_level(level: int) -> SnapCastProvider:
@@ -130,6 +131,7 @@ def _group_media(shared: bool) -> tuple[SnapCastProvider, PlayerMedia]:
     """Return a provider and media a group with a minted player id hands its members."""
     provider = _provider_with_log_level(logging.INFO)
     provider.mass = MagicMock()
+    use_queue_id_binding(provider.mass.player_queues)
     provider._snapcast_ma_streams = {}
     provider._snapcast_ma_streams_lock = asyncio.Lock()
     provider._controlscript_available = False
