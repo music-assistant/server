@@ -1934,7 +1934,8 @@ async def test_a_restart_for_a_changed_setting_switches_no_member_on(
             if entry.requires_reload and entry.options
         )
         value = next(o.value for o in entry.options if o.value != entry.default_value)
-        await scenario.mass.config.save_player_queue_config(group_id, {entry.key: value})
+        queue_id = scenario.mass.player_queues.queue_id_for(group_id)
+        await scenario.mass.config.save_player_queue_config(queue_id, {entry.key: value})
     assert _state(scenario, group_id).playback_state != PlaybackState.PLAYING
     await scenario.advance(CONFIG_CHANGE_RESUME_DELAY + 5)
 
