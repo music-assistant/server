@@ -6,8 +6,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from music_assistant_models.auth import Scope
-from music_assistant_models.config_entries import ConfigEntry
-from music_assistant_models.enums import ConfigEntryType
+from music_assistant_models.enums import DashboardType
 
 from music_assistant.models.plugin import PluginProvider
 
@@ -22,8 +21,20 @@ if TYPE_CHECKING:
 
     from music_assistant.mass import MusicAssistant
 
-CONF_SHOW_ON_DASHBOARDS = "show_on_dashboards"
-CONFIG_COMMAND = "milkdrop_visualizer/config"
+APPEARANCE_KEYS = frozenset(
+    {
+        "visualizer_preset",
+        "visualizer_preset_mode",
+        "visualizer_favorites",
+        "visualizer_blur",
+        "visualizer_opacity",
+        "visualizer_quality",
+        "visualizer_beat_switch",
+        "visualizer_beat_dwell",
+        "visualizer_palette_colors",
+        "visualizer_palette_ramp",
+    }
+)
 CAPABILITY_COMMAND = "milkdrop_visualizer/report_capability"
 # viewer-reported strings go straight into the server log, cap what a display can write
 MAX_REPORT_FIELD_LEN = 500
@@ -44,36 +55,21 @@ class MilkdropVisualizerProvider(PluginProvider):
         self._relay = MilkdropRelay(self)
         self._unregister_handles: list[Callable[[], None]] = []
 
-    async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
-        """Return the (options) config entries for the MilkDrop Visualizer provider."""
-        return (
-            ConfigEntry(
-                key=CONF_SHOW_ON_DASHBOARDS,
-                type=ConfigEntryType.BOOLEAN,
-                default_value=False,
-            ),
-        )
-
     async def loaded_in_mass(self) -> None:
-        """Register the relay route once fully loaded."""
+        """Register the relay, capability reporting and dashboard preferences."""
         await super().loaded_in_mass()
         self._relay.setup()
-        # PROVIDERS_READ (held by guests) so the dashboard viewer user can use these
-        for command, handler in (
-            (CONFIG_COMMAND, self.get_visualizer_config),
-            (CAPABILITY_COMMAND, self.report_capability),
-        ):
+        self._unregister_handles.append(
+            self.mass.register_api_command(
+                CAPABILITY_COMMAND, self.report_capability, required_scope=Scope.PROVIDERS_READ
+            )
+        )
+        for dashboard in (DashboardType.NOW_PLAYING, DashboardType.PARTY):
             self._unregister_handles.append(
-                self.mass.register_api_command(
-                    command,
-                    handler,
-                    required_scope=Scope.PROVIDERS_READ,
+                self.mass.dashboard.register_settings_provider(
+                    dashboard, APPEARANCE_KEYS | {f"dashboard.{dashboard.value}.show_visualizer"}
                 )
             )
-
-    async def get_visualizer_config(self) -> dict[str, bool]:
-        """Return the visualizer settings that apply to every viewer."""
-        return {CONF_SHOW_ON_DASHBOARDS: bool(self.config.get_value(CONF_SHOW_ON_DASHBOARDS))}
 
     async def report_capability(
         self,
