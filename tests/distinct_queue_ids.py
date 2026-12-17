@@ -2,9 +2,11 @@
 The ``--distinct-queue-ids`` test mode: the queue of a player gets an id of its own.
 
 Code that goes from a queue to its player or back maps the id through the binding of the queue
-controller (``queue_id_for``, ``player_id_for``). The binding returns the id it is given, so a
-place that skips it, or maps the wrong way, works and passes every test. In this mode the queue of
-player ``X`` has the id ``queueof_X``, and two detectors watch where the ids end up:
+controller (``queue_id_for``, ``player_id_for``). While the queue controller gives no queue an id
+of its own, the binding returns the id it is given, so a place that skips it, or maps the wrong
+way, works and passes every test. This mode turns that on (``_mint_queue_ids``): a player that
+registers gets a queue id like ``mq_0123456789abcdef``, linked to it in the config as on a server
+that has it on, and two detectors watch where the ids end up:
 
 - A key shaped like a queue id in the player registry or the player locks of the players
   controller is a queue id used as a player id. The test fails at teardown, with the stack of
@@ -13,11 +15,10 @@ player ``X`` has the id ``queueof_X``, and two detectors watch where the ids end
   ``tests/``, is listed in a summary at the end of the run. It needs triage: a few lookups take a
   player id on purpose (``queue_data_or_none``, ``_resolve_queue_id`` and the play action).
 
-The ids differ for a player that the binding finds in the player registry it reaches through
-``mass.players``: on a real server, and in a stand-in that holds a players controller with a
-registry of its own. A stand-in is not rekeyed, so one that keeps its queue records under the
-player id no longer finds them. Any other stand-in keeps the ids equal, because the binding there
-knows of no player.
+The ids differ for a player that registered through the players controller (on a real server),
+and for one a test gave a queue id itself (``bind_queue_id`` in ``tests/common.py``, which a test
+that builds a queue by hand calls before it builds the queue). Any other player keeps its id as
+the id of its queue.
 
 The mode sees a crossing only when a test reaches it with an id that came from the binding. Code
 that is tested with a mocked players controller alone, or with ids the test wrote out itself, is
@@ -44,11 +45,9 @@ import pytest
 from music_assistant import mass
 from music_assistant.controllers import player_queues
 from music_assistant.controllers.player_queues import PlayerQueuesController
+from music_assistant.controllers.player_queues.constants import QUEUE_ID_PATTERN
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players.constants import PlayerLockPurpose
-
-# every id of a queue starts with it, so a queue id is recognised by its shape alone
-QUEUE_ID_PREFIX = "queueof_"
 
 _REPO_ROOT = pathlib.Path(__file__).parents[1]
 _TESTS_DIR = f"{_REPO_ROOT / 'tests'}/"
@@ -78,37 +77,11 @@ type _Call = tuple[str, int, str]
 
 def looks_like_queue_id(value: object) -> bool:
     """
-    Return whether a value has the shape of a queue id.
+    Return whether a value has the shape of a queue id of its own.
 
     :param value: The value to check, such as a key of a registry.
     """
-    return isinstance(value, str) and value.startswith(QUEUE_ID_PREFIX)
-
-
-def distinct_queue_id_for(self: Any, player_id: str) -> str:
-    """
-    Return the id of the queue that belongs to a player, which differs from the player's id.
-
-    An id that is not a player, or no longer has a queue, is returned as it is.
-
-    :param self: The queue controller, or a stand-in for it.
-    :param player_id: The id of the player.
-    """
-    if not _has_queue_binding(self, player_id):
-        return player_id
-    return f"{QUEUE_ID_PREFIX}{player_id}"
-
-
-def distinct_player_id_for(self: Any, queue_id: str) -> str:  # noqa: ARG001 - a method
-    """
-    Return the id of the player that a queue belongs to.
-
-    An id that is not a queue is returned as it is.
-
-    :param self: The queue controller, or a stand-in for it.
-    :param queue_id: The id of the queue.
-    """
-    return queue_id.removeprefix(QUEUE_ID_PREFIX)
+    return isinstance(value, str) and QUEUE_ID_PATTERN.fullmatch(value) is not None
 
 
 class QueueIdHits:
@@ -179,12 +152,11 @@ class DistinctQueueIdsPlugin:
         self._lookups_by_tests = 0
 
     def pytest_configure(self, config: pytest.Config) -> None:
-        """Patch the binding, and watch the registries of every controller created from now on."""
+        """Give queues ids of their own, and watch the registries of every controller from now on."""
         hits = self._hits
         self._origin_depth = sys.get_coroutine_origin_tracking_depth()
         sys.set_coroutine_origin_tracking_depth(max(self._origin_depth, _COROUTINE_ORIGIN_DEPTH))
-        self._patches.setattr(PlayerQueuesController, "queue_id_for", distinct_queue_id_for)
-        self._patches.setattr(PlayerQueuesController, "player_id_for", distinct_player_id_for)
+        self._patches.setattr(PlayerQueuesController, "_mint_queue_ids", True)
         # on the class, so a controller that a test builds around its constructor, or whose
         # registry a test replaces, is watched like one of a server
         on_player_key, on_lock_key = _player_key_watchers(hits)
@@ -205,7 +177,7 @@ class DistinctQueueIdsPlugin:
         )
 
     def pytest_unconfigure(self, config: pytest.Config) -> None:
-        """Restore the binding and the controllers."""
+        """Take the queue ids and the watchers off the controllers again."""
         self._patches.undo()
         sys.set_coroutine_origin_tracking_depth(self._origin_depth)
 
@@ -375,23 +347,6 @@ def _lock_owner_check(hits: QueueIdHits) -> Callable[..., bool]:
         return _HOLDS_PLAYER_LOCK(self, player_id, *args, **kwargs)
 
     return holds_player_lock
-
-
-def _has_queue_binding(queues: Any, player_id: str) -> bool:
-    """
-    Return whether a player id has a queue: a registered player, or a removed one whose queue lives.
-
-    The registries are read past the detectors, as the binding's own reads are no lookups.
-
-    :param queues: The queue controller, or a stand-in for it.
-    :param player_id: The id to check.
-    """
-    registry = getattr(getattr(getattr(queues, "mass", None), "players", None), "_players", None)
-    queue_data = getattr(queues, "_queue_data", None)
-    return (isinstance(registry, dict) and dict.__contains__(registry, player_id)) or (
-        isinstance(queue_data, dict)
-        and dict.__contains__(queue_data, f"{QUEUE_ID_PREFIX}{player_id}")
-    )
 
 
 def _lock_key_names_a_queue(lock_key: object) -> bool:
