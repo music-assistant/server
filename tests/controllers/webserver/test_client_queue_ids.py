@@ -9,49 +9,59 @@ unless the tests run with ``--distinct-queue-ids``, and every check holds either
 
 from __future__ import annotations
 
-import asyncio
+import contextvars
 import json
 from typing import TYPE_CHECKING, Any, Literal
-from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import web
-from aiohttp.streams import StreamReader
 from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.api import CommandMessage
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import EventType
 from music_assistant_models.errors import InsufficientPermissions
+from music_assistant_models.media_items.metadata import IMAGE_PROXY_ID_RESOLVER
+from music_assistant_models.queue_ids import CLIENT_QUEUE_ID_RESOLVER
+from music_assistant_models.translations import TRANSLATION_RESOLVER
 
+from music_assistant.constants import (
+    CONF_PLAYER_QUEUES,
+    CONF_VALUE_DISABLED,
+    CONF_VALUE_ENABLED,
+    CONF_VOLUME_NORMALIZATION,
+)
 from music_assistant.controllers.player_queues.constants import (
     CACHE_CATEGORY_PLAYER_QUEUE_ITEMS,
     CACHE_CATEGORY_PLAYER_QUEUE_STATE,
 )
-from music_assistant.controllers.webserver import controller as webserver_controller
+from music_assistant.controllers.webserver.helpers.api_output import api_output_context
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.controllers.webserver.websocket_client import WebsocketClientHandler
-from music_assistant.helpers.json import json_dumps
+from tests.controllers.webserver.test_legacy_player_ids import (
+    BEDROOM_DEVICE,
+    KITCHEN_DEVICE,
+    TRANSPORTS,
+    Transport,
+    _kitchen,
+    _run,
+    _send,
+)
 from tests.scenarios.harness import Scenario
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import AsyncGenerator, Coroutine
+    from collections.abc import AsyncGenerator
 
     from music_assistant_models.event import MassEvent
+    from music_assistant_models.player_queue import PlayerQueue
 
-# the protocols of the two devices; their players get ids of their own
-KITCHEN_DEVICE = "sonos_kitchen"
-BEDROOM_DEVICE = "sonos_bedroom"
 QUEUE_EVENTS = (
     EventType.QUEUE_ADDED,
     EventType.QUEUE_UPDATED,
     EventType.QUEUE_ITEMS_UPDATED,
     EventType.QUEUE_TIME_UPDATED,
 )
-
-type Transport = Literal["websocket", "http"]
-
-TRANSPORTS = pytest.mark.parametrize("transport", ["websocket", "http"])
+RESOLVERS = (IMAGE_PROXY_ID_RESOLVER, TRANSLATION_RESOLVER, CLIENT_QUEUE_ID_RESOLVER)
 
 
 @pytest.fixture
@@ -89,11 +99,11 @@ async def test_a_queue_is_named_by_its_player(
     kitchen = _kitchen(scenario)
     await scenario.play(kitchen)
 
-    queue = await _send(scenario, transport, admin, "player_queues/get", queue_id=kitchen)
-    active_queue = await _send(
+    queue = await _result(scenario, transport, admin, "player_queues/get", queue_id=kitchen)
+    active_queue = await _result(
         scenario, transport, admin, "player_queues/get_active_queue", player_id=kitchen
     )
-    queues = await _send(scenario, transport, admin, "player_queues/all")
+    queues = await _result(scenario, transport, admin, "player_queues/all")
 
     assert queue["queue_id"] == kitchen
     assert active_queue["queue_id"] == kitchen
@@ -108,8 +118,8 @@ async def test_a_queue_item_is_named_by_the_player_of_its_queue(
     kitchen = _kitchen(scenario)
     await scenario.play(kitchen)
 
-    items = await _send(scenario, transport, admin, "player_queues/items", queue_id=kitchen)
-    queue = await _send(scenario, transport, admin, "player_queues/get", queue_id=kitchen)
+    items = await _result(scenario, transport, admin, "player_queues/items", queue_id=kitchen)
+    queue = await _result(scenario, transport, admin, "player_queues/get", queue_id=kitchen)
 
     assert [item["queue_id"] for item in items] == [kitchen]
     assert queue["current_item"]["queue_id"] == kitchen
@@ -123,8 +133,8 @@ async def test_a_player_names_the_queue_it_plays_by_its_player(
     kitchen = _kitchen(scenario)
     await scenario.play(kitchen)
 
-    player = await _send(scenario, transport, admin, "players/get", player_id=kitchen)
-    players = await _send(scenario, transport, admin, "players/all")
+    player = await _result(scenario, transport, admin, "players/get", player_id=kitchen)
+    players = await _result(scenario, transport, admin, "players/all")
 
     assert player["active_source"] == kitchen
     assert player["current_media"]["source_id"] == kitchen
@@ -141,7 +151,7 @@ async def test_the_settings_of_a_queue_are_listed_under_its_player(
     kitchen = _kitchen(scenario)
     await scenario.mass.config.save_player_queue_config(_own_queue_id(scenario, kitchen), {})
 
-    configs = await _send(scenario, transport, admin, "config/player_queues")
+    configs = await _result(scenario, transport, admin, "config/player_queues")
 
     assert [config["queue_id"] for config in configs] == [kitchen]
 
@@ -150,14 +160,22 @@ async def test_the_settings_of_a_queue_are_listed_under_its_player(
 async def test_settings_under_the_player_of_a_queue_with_an_id_of_its_own_are_left_out(
     scenario: Scenario, admin: User, transport: Transport
 ) -> None:
-    """Of a queue with settings under its own id and under its player's, the list holds one."""
+    """Of a queue with settings under its own id and under its player's, the list holds its own."""
     kitchen = _kitchen(scenario)
-    await scenario.mass.config.save_player_queue_config(_own_queue_id(scenario, kitchen), {})
-    scenario.mass.config.set(f"player_queues/{kitchen}", {"values": {}})
+    scenario.mass.config.set(
+        f"{CONF_PLAYER_QUEUES}/{kitchen}",
+        {"values": {CONF_VOLUME_NORMALIZATION: CONF_VALUE_ENABLED}},
+    )
+    await scenario.mass.config.save_player_queue_config(
+        _own_queue_id(scenario, kitchen), {CONF_VOLUME_NORMALIZATION: CONF_VALUE_DISABLED}
+    )
 
-    configs = await _send(scenario, transport, admin, "config/player_queues")
+    configs = await _result(scenario, transport, admin, "config/player_queues")
 
-    assert [config["queue_id"] for config in configs] == [kitchen]
+    assert [
+        (config["queue_id"], config["values"][CONF_VOLUME_NORMALIZATION]["value"])
+        for config in configs
+    ] == [(kitchen, CONF_VALUE_DISABLED)]
 
 
 @pytest.mark.parametrize("event_type", QUEUE_EVENTS, ids=lambda event_type: event_type.value)
@@ -274,7 +292,7 @@ async def test_a_task_started_while_serializing_saves_a_queue_under_its_own_id(
         _subscribed_client(scenario, admin)
         await _run(scenario, scenario.mass.player_queues.set_shuffle(own_queue_id, True))
     else:
-        await _send(scenario, sink, admin, "player_queues/get", queue_id=kitchen)
+        await _result(scenario, sink, admin, "player_queues/get", queue_id=kitchen)
 
     assert saved
     assert all(queue_ids == {own_queue_id} for queue_ids in saved)
@@ -289,9 +307,64 @@ async def test_a_queue_saved_after_a_result_was_sent_keeps_its_own_id(
     own_queue_id = _own_queue_id(scenario, kitchen)
     await scenario.play(kitchen)
 
-    await _send(scenario, transport, admin, "player_queues/get", queue_id=kitchen)
+    await _result(scenario, transport, admin, "player_queues/get", queue_id=kitchen)
 
     assert await _save_queue(scenario, own_queue_id) == {own_queue_id}
+
+
+async def test_a_serialization_that_fails_leaves_the_queue_its_own_id(scenario: Scenario) -> None:
+    """A serialization that fails ends as one that succeeds, also inside another one."""
+    kitchen = _kitchen(scenario)
+    own_queue_id = _own_queue_id(scenario, kitchen)
+    queue = scenario.mass.player_queues.get(own_queue_id)
+    assert queue is not None
+    resolvers_before = [resolver.get(None) for resolver in RESOLVERS]
+
+    with api_output_context(scenario.mass, None):
+        resolvers_outside = [resolver.get(None) for resolver in RESOLVERS]
+        with pytest.raises(RuntimeError):
+            _fail_while_serializing(scenario, queue)
+        assert [resolver.get(None) for resolver in RESOLVERS] == resolvers_outside
+        assert queue.to_dict()["queue_id"] == kitchen
+
+    assert [resolver.get(None) for resolver in RESOLVERS] == resolvers_before
+    assert queue.to_dict()["queue_id"] == own_queue_id
+
+
+async def test_a_context_copied_while_serializing_names_a_queue_by_its_own_id_afterwards(
+    scenario: Scenario,
+) -> None:
+    """What ran inside a serialization and goes on after it gets the queue's own id."""
+    own_queue_id = _own_queue_id(scenario, _kitchen(scenario))
+    queue = scenario.mass.player_queues.get(own_queue_id)
+    assert queue is not None
+
+    with api_output_context(scenario.mass, None):
+        context = contextvars.copy_context()
+
+    assert context.run(queue.to_dict)["queue_id"] == own_queue_id
+
+
+async def test_a_command_for_a_queue_the_server_does_not_hold_names_its_player(
+    scenario: Scenario, admin: User
+) -> None:
+    """The error of a command for a queue that is not registered names it by its player."""
+    kitchen = _kitchen(scenario)
+    # a client can send a command for a player whose queue is not restored yet
+    del scenario.mass.player_queues._queue_data[_own_queue_id(scenario, kitchen)]
+    scenario.expect_log("Error handling message: player_queues/shuffle")
+    client = WebsocketClientHandler(
+        scenario.mass.webserver, make_mocked_request("GET", "/ws", app=web.Application())
+    )
+    client._authenticated_user = admin
+    command = CommandMessage(
+        "1", "player_queues/shuffle", {"queue_id": kitchen, "shuffle_enabled": True}
+    )
+
+    await _run(scenario, client._handle_command(command))
+
+    answer = json.loads(client._to_write.get_nowait() or "")
+    assert (answer["error_code"], answer["details"]) == (999, repr(kitchen))
 
 
 async def test_a_refusal_names_the_queue_by_its_player(scenario: Scenario) -> None:
@@ -310,11 +383,6 @@ async def test_a_refusal_names_the_queue_by_its_player(scenario: Scenario) -> No
     assert str(refusal.value) == f"bedroom_user does not have access to queue {kitchen}"
 
 
-def _kitchen(scenario: Scenario) -> str:
-    """Return the id of the kitchen player."""
-    return scenario.single_player(scenario.protocol(KITCHEN_DEVICE)).player_id
-
-
 def _own_queue_id(scenario: Scenario, player_id: str) -> str:
     """
     Return the id the server keeps the queue of a player under.
@@ -325,19 +393,7 @@ def _own_queue_id(scenario: Scenario, player_id: str) -> str:
     return scenario.mass.player_queues.queue_id_for(player_id)
 
 
-async def _run[T](scenario: Scenario, operation: Coroutine[Any, Any, T]) -> T:
-    """
-    Run an operation on the server of the scenario to its end.
-
-    :param scenario: The scenario whose server runs the operation.
-    :param operation: The operation, which must not wait for the clock.
-    """
-    task = await scenario.command(operation)
-    assert task.done()
-    return await task
-
-
-async def _send(
+async def _result(
     scenario: Scenario, transport: Transport, user: User, command: str, **args: Any
 ) -> Any:
     """
@@ -349,26 +405,19 @@ async def _send(
     :param command: The command to send.
     :param args: The arguments of the command.
     """
-    message = {"message_id": "1", "command": command, "args": args}
-    webserver = scenario.mass.webserver
-    if transport == "websocket":
-        client = WebsocketClientHandler(
-            webserver, make_mocked_request("GET", "/ws", app=web.Application())
-        )
-        client._authenticated_user = user
-        await _run(scenario, client._handle_command(CommandMessage.from_dict(message)))
-        answer = json.loads(client._to_write.get_nowait() or "")
-        assert "error_code" not in answer, answer
-        return answer["result"]
-    payload = StreamReader(MagicMock(), 2**16, loop=asyncio.get_running_loop())
-    payload.feed_data(json_dumps(message).encode())
-    payload.feed_eof()
-    request = make_mocked_request("POST", "/api", payload=payload, app=web.Application())
-    with patch.object(webserver_controller, "get_authenticated_user", AsyncMock(return_value=user)):
-        response = await _run(scenario, webserver._handle_jsonrpc_api_command(request))
-    assert response.status == 200, response.text
-    assert response.text is not None
-    return json.loads(response.text)
+    return (await _send(scenario, transport, user, command, **args)).result
+
+
+def _fail_while_serializing(scenario: Scenario, queue: PlayerQueue) -> None:
+    """
+    Serialize a queue for a client and fail before the serialization ends.
+
+    :param scenario: The scenario whose server holds the queue.
+    :param queue: The queue to serialize.
+    """
+    with api_output_context(scenario.mass, "nl"):
+        queue.to_dict()
+        raise RuntimeError
 
 
 def _subscribed_client(scenario: Scenario, user: User) -> WebsocketClientHandler:

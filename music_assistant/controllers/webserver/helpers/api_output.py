@@ -6,7 +6,7 @@ import asyncio
 import threading
 from contextlib import contextmanager
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from music_assistant_models.media_items.metadata import IMAGE_PROXY_ID_RESOLVER
 from music_assistant_models.queue_ids import CLIENT_QUEUE_ID_RESOLVER
@@ -16,12 +16,6 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from music_assistant import MusicAssistant
-
-# the task that serializes for an API client on a thread right now, None for a callback or a
-# thread without an event loop; unlike a context variable, it does not pass to a task that is
-# created meanwhile
-_output = threading.local()
-_NOT_SERIALIZING = object()
 
 
 @contextmanager
@@ -36,42 +30,47 @@ def api_output_context(mass: MusicAssistant, locale: str | None) -> Iterator[Non
     :param mass: The MusicAssistant instance.
     :param locale: The UI locale of the client, None for the default.
     """
+    # A task created in the block copies the resolver with the context, and one that starts
+    # eagerly runs its first step inside the block. So the resolver names a queue by its player
+    # only for the task or thread that serializes, and for nobody once the block has ended.
+    serializer: object | None = _current_task_or_thread()
+
+    def client_queue_id(queue_id: str) -> str:
+        if serializer is not _current_task_or_thread():
+            return queue_id
+        return mass.player_queues.player_id_for(queue_id)
+
     image_token = IMAGE_PROXY_ID_RESOLVER.set(mass.metadata.get_image_proxy_id)
     translation_token = TRANSLATION_RESOLVER.set(
         partial(mass.translations.get_translation, locale=locale)
     )
-    queue_token = CLIENT_QUEUE_ID_RESOLVER.set(partial(_client_queue_id, mass))
-    serializer_before = getattr(_output, "serializer", _NOT_SERIALIZING)
-    _output.serializer = _current_task()
+    queue_token = CLIENT_QUEUE_ID_RESOLVER.set(client_queue_id)
     try:
         yield
     finally:
-        _output.serializer = serializer_before
+        serializer = None
         CLIENT_QUEUE_ID_RESOLVER.reset(queue_token)
         TRANSLATION_RESOLVER.reset(translation_token)
         IMAGE_PROXY_ID_RESOLVER.reset(image_token)
 
 
-def _client_queue_id(mass: MusicAssistant, queue_id: str) -> str:
+def client_error_text(mass: MusicAssistant, error: Exception) -> str:
     """
-    Return the id a client knows a queue by, inside the serialization for a client.
-
-    A task created during a serialization copies this resolver with the context, and one that
-    starts eagerly runs its first step inside the serialization. Outside the serialization
-    that bound it, the resolver returns the id as it is, so such a task saves a queue under its
-    own id.
+    Return the text of an unexpected error of a command the way an API client receives it.
 
     :param mass: The MusicAssistant instance.
-    :param queue_id: The id of a queue, or of another source of a player.
+    :param error: The error the command raised.
     """
-    if getattr(_output, "serializer", _NOT_SERIALIZING) is not _current_task():
-        return queue_id
-    return mass.player_queues.player_id_for(queue_id)
+    if isinstance(error, KeyError) and len(error.args) == 1 and isinstance(error.args[0], str):
+        # a command on a queue that is not registered fails on the lookup of the queue's id
+        error = KeyError(mass.player_queues.player_id_for(error.args[0]))
+    return str(error) or error.__class__.__name__
 
 
-def _current_task() -> asyncio.Task[Any] | None:
-    """Return the task that runs now, None in a callback or a thread without an event loop."""
+def _current_task_or_thread() -> object:
+    """Return the task that runs now, or the thread when no task runs on it."""
     try:
-        return asyncio.current_task()
+        task = asyncio.current_task()
     except RuntimeError:
-        return None
+        task = None
+    return task or threading.current_thread()

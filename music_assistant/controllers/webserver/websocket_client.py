@@ -44,7 +44,7 @@ from music_assistant.helpers.api import (
 from music_assistant.helpers.provider_access import access_allows, with_derived_provider_filter
 from music_assistant.helpers.throttle_retry import RequestPriority, set_request_priority
 
-from .helpers.api_output import api_output_context
+from .helpers.api_output import api_output_context, client_error_text
 from .helpers.auth_middleware import (
     INGRESS_CLIENT_KEY,
     has_scope,
@@ -411,7 +411,7 @@ class WebsocketClientHandler:
                 )
             else:
                 self._logger.error("Error handling message: %s: %s", msg.command, str(err))
-            err_msg = str(err) or err.__class__.__name__
+            err_msg = client_error_text(self.mass, err)
             await self._send_message(
                 ErrorResultMessage(msg.message_id, getattr(err, "error_code", 999), err_msg)
             )
@@ -448,7 +448,9 @@ class WebsocketClientHandler:
         # `__post_serialize__` hooks.
         loop = asyncio.get_running_loop()
         ctx = contextvars.copy_context()
-        _message = await loop.run_in_executor(None, ctx.run, self._to_client_json, message)
+        _message = await loop.run_in_executor(
+            None, ctx.run, self._to_client_json, message, self._locale
+        )
 
         try:
             self._to_write.put_nowait(_message)
@@ -463,7 +465,7 @@ class WebsocketClientHandler:
 
         Serializes inline without executor overhead since events are typically small.
         """
-        _message = self._to_client_json(message)
+        _message = self._to_client_json(message, self._locale)
 
         try:
             self._to_write.put_nowait(_message)
@@ -755,11 +757,12 @@ class WebsocketClientHandler:
             self._send_message_sync(MassEvent(event=EventType.MEDIA_ITEM_DELETED, object_id=uri))
         return False
 
-    def _to_client_json(self, message: MessageType) -> str:
+    def _to_client_json(self, message: MessageType, locale: str | None) -> str:
         """
         Serialize a message the way this client receives it.
 
         :param message: The message to serialize.
+        :param locale: The UI locale of the client at the time the message was handed over.
         """
-        with api_output_context(self.mass, self._locale):
+        with api_output_context(self.mass, locale):
             return message.to_json()

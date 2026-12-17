@@ -495,6 +495,11 @@ keeps its own id: the context is bound only around the serialization, and only t
 thread) that serializes gets player ids, so a task started meanwhile still saves a queue under
 its own id. Ids that devices hold, such as the queue id in a stream URL, are not mapped.
 
+The text of an error is not a model, so it gets no hook: code that raises an error for a client
+names the queue by its player itself. The websocket sends the text of an unexpected error as it
+is, and a command for a queue the server does not hold fails with the id of that queue as its
+text; `client_error_text` gives that text with the id of the player.
+
 ### Browser and App Players
 
 The web player of the frontend and the local player of the mobile app are Sendspin clients that
