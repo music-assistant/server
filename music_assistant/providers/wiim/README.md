@@ -89,7 +89,10 @@ status. A detach cancels a setup that is still running and releases the SDK devi
 
 **Generic device.** It is polled every 30 seconds: reachability of the LinkPlay API, volume and
 mute, and the live group topology. While the API does not answer, the protocol reports itself
-unavailable.
+unavailable. Volume and mute are also read on demand (`refresh_volume`) just before an AirPlay
+session starts at the device's own level, so a level changed on the speaker since the last poll is
+not lost. The AirPlay provider waits up to one second for that read and otherwise keeps the polled
+level.
 
 ## Playback
 
@@ -114,7 +117,9 @@ announcement support; the player controller's default announcement path is used.
 
 Volume and mute go to the device on both kinds. The firmware lifts the mute on any volume command,
 so a level set while muted is held and sent just before the unmute. A device unmuted on its own
-drops the held level and reports the level it plays at.
+drops the held level and reports the level it plays at. On a generic device, volume and mute
+commands and volume and mute reads take turns on one lock: a read started during a command waits for
+it, and a command given during a read is sent after it.
 
 ## Active Source
 
