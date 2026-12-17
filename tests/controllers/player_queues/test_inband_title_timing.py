@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 from music_assistant_models.enums import (
     ContentType,
@@ -27,6 +27,7 @@ from music_assistant.controllers.streams.constants import (
     STREAMDETAILS_INBAND_TITLE_KEY,
 )
 from music_assistant.controllers.streams.inband_titles import record_inband_title
+from tests.common import use_real_create_task
 
 if TYPE_CHECKING:
     import pytest
@@ -37,9 +38,9 @@ NEXT_SONG = "Daft Punk - One More Time"
 NEXT_SONG_POSITION = 27
 
 
-def _controller() -> tuple[PlayerQueuesController, StreamDetails, Mock]:
+def _controller() -> tuple[PlayerQueuesController, StreamDetails, AsyncMock]:
     """Return a queue playing a radio station whose next song was read ahead, and its callback."""
-    callback = Mock()
+    callback = AsyncMock()
     streamdetails = StreamDetails(
         provider="prov",
         item_id="station",
@@ -84,6 +85,7 @@ def _controller() -> tuple[PlayerQueuesController, StreamDetails, Mock]:
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player.return_value.offline_by_power_control = False
     ctrl.mass.streams.is_smart_fades_active.return_value = False
+    use_real_create_task(ctrl.mass)
     return ctrl, streamdetails, callback
 
 
