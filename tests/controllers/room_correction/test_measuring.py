@@ -38,6 +38,7 @@ from music_assistant_models.room_correction import (
 from music_assistant.controllers.room_correction import controller as controller_module
 from music_assistant.controllers.room_correction import player_control as player_control_module
 from music_assistant.controllers.room_correction.constants import (
+    ANALYSIS_SAMPLE_RATE,
     ERROR_MESSAGES,
     MOVE_SECONDS,
     SIGNAL_HEAD_MARGIN_SECONDS,
@@ -47,7 +48,7 @@ from music_assistant.controllers.room_correction.constants import (
     ErrorCode,
     SessionState,
 )
-from music_assistant.controllers.room_correction.engine import StepResult
+from music_assistant.controllers.room_correction.engine import RoomCorrectionEngine, StepResult
 from music_assistant.helpers.room_correction.checks import MAX_LATENCY_S
 from music_assistant.helpers.room_correction.models import LiveLevel
 from tests.controllers.room_correction.common import (
@@ -64,6 +65,7 @@ from tests.controllers.room_correction.common import (
     record_spot,
     start_session,
 )
+from tests.helpers.room_correction.test_checks import _record_level_step
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -1456,3 +1458,17 @@ async def test_last_spot_leaves_nothing_to_measure_or_skip(
         controller.skip_spot(session.session_id)
 
     assert (shown.next_spot, shown.can_measure, shown.can_skip) == (shown.spots_max, False, False)
+
+
+@pytest.mark.parametrize(("noise_db", "self_test"), [(-60.0, True), (-9.0, False)])
+def test_level_step_gives_a_self_test_only_when_it_checked_gain_control(
+    noise_db: float, self_test: bool
+) -> None:
+    """A level step whose quieter steps drown in the room noise gives no self test result."""
+    engine = RoomCorrectionEngine()
+    signal = engine.build_level_step(["FL"])
+    recording = _record_level_step(signal.handle, noise_db=noise_db).astype(np.float32)
+
+    level = engine.level_step_check(recording, ANALYSIS_SAMPLE_RATE, signal)
+
+    assert (level.self_test is not None) == self_test
