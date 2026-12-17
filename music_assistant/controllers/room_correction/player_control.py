@@ -224,10 +224,8 @@ class PlayerControl(SessionBase):
         if token in media.uri:
             self._signal = (token, None)
             return False
-        if self._expected is Expected.SIGNAL:
-            return media.uri != uri_before
-        # a player that never named the signal tells nothing by what it names once stopped
-        return uri_before is None
+        # a player that never named the signal goes on naming what it named before it
+        return media.uri != uri_before
 
     def _signal_format(self, sample_rate: int) -> tuple[int, int, ContentType]:
         """
