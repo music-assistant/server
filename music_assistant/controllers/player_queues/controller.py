@@ -1747,7 +1747,7 @@ class PlayerQueuesController(
         queue_id = self.queue_id_for(player.player_id)
         saved_under = queue_id
         if queue_id != player.player_id:
-            saved_under = await self._adopt_stored_queue(player, queue_id)
+            saved_under = await self._adopt_stored_queue(player.player_id, queue_id)
         queue_data: PlayerQueueData | None = None
         # try to restore previous state
         try:
@@ -4187,7 +4187,7 @@ class PlayerQueuesController(
             except Exception as err:  # noqa: BLE001 - one broken node must not cost the others
                 self.logger.warning("Failed to move the queue settings of %s - %s", player_id, err)
 
-    async def _adopt_stored_queue(self, player: Player, queue_id: str) -> str:
+    async def _adopt_stored_queue(self, player_id: str, queue_id: str) -> str:
         """
         Move the queue settings and the saved queue stored under a player's id to its queue's id.
 
@@ -4196,10 +4196,9 @@ class PlayerQueuesController(
         stored under now: the player id while the link to the queue id is not on disk. A
         failure leaves the default settings or an empty queue for this run, never an error.
 
-        :param player: The player that registers.
+        :param player_id: The id of the player that registers.
         :param queue_id: The id of its queue, which differs from the player id.
         """
-        player_id = player.player_id
         async with self._adoption_locks.setdefault(player_id, asyncio.Lock()):
             try:
                 self._adopt_queue_settings(player_id, queue_id)
@@ -4207,11 +4206,8 @@ class PlayerQueuesController(
                 self.logger.warning("Failed to move the queue settings of %s - %s", player_id, err)
             if not await self._save_queue_id_link(queue_id):
                 return player_id
-            if (
-                self.mass.players.get_player(player_id) is not player
-                or self._queue_id_by_player.get(player_id) != queue_id
-            ):
-                # the player went, or registered again, while the link was saved
+            if self._queue_id_by_player.get(player_id) != queue_id:
+                # the player was removed or merged away while the link was saved
                 return queue_id
             try:
                 await self._adopt_saved_queue(player_id, queue_id)
