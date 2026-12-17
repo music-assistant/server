@@ -179,15 +179,19 @@ async def test_blind_block_plays_both_sounds_as_loud_as_the_quieter(
     assert gains == {PARAMETRIC: pytest.approx(-9.0 - (-7.0)), BASS_TIMING: pytest.approx(0.0)}
 
 
+@pytest.mark.parametrize("variant", ["off", "no_such_version"])
 async def test_blind_block_never_compares_against_off(
-    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    monkeypatch: pytest.MonkeyPatch,
+    variant: str,
 ) -> None:
-    """A blind block compares two corrections, Off is refused."""
+    """A blind block compares two corrections, Off and a name that is no version are refused."""
     session, _ = await _blind_result(mass, controller, monkeypatch)
 
     with pytest.raises(InvalidCommand) as refused:
         await controller.start_blind(
-            session.session_id, [{"variant": "off"}, {"variant": "parametric"}]
+            session.session_id, [{"variant": variant}, {"variant": "parametric"}]
         )
 
     assert refused.value.data == {"code": ErrorCode.UNKNOWN_VARIANT}
