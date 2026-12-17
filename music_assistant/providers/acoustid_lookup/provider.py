@@ -590,7 +590,7 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
         """
         params = {
             # Selectors must be space-separated; AcoustID rejects '+'-joined values.
-            "meta": "recordings releases releasegroups",
+            "meta": "recordings releases releasegroups sources",
             "fingerprint": fingerprint,
             "duration": str(duration),
             "format": "json",
@@ -1117,13 +1117,16 @@ def _parse_response(
         candidates.append({"acoustid": acoustid_id, "score": score, "recordings": rec_ids})
 
         chosen_recording: dict[str, Any] | None = None
-        chosen_quality: tuple[int, int, int] = (-1, -1, -1)
+        chosen_quality: tuple[int, int, int, int] = (-1, -1, -1, -1)
         for rec in recordings:
             if not rec.get("id"):
                 continue
             quality = (
                 _recording_title_match_strength(rec, expected_track_title),
                 _release_title_match_strength(rec, expected_album_title),
+                # a live or acoustic take ties with its studio recording on title and album;
+                # the number of submissions linking this audio to it tells them apart
+                _recording_sources(rec),
                 _recording_richness(rec),
             )
             if quality > chosen_quality:
@@ -1225,10 +1228,10 @@ def _recording_richness(recording: dict[str, Any]) -> int:
 
     :param recording: Single recording entry from an AcoustID result.
     """
-    # Within-result tiebreaker for when track-title and album-title signals
-    # are tied. Counts releases quantitatively — the canonical version of a
-    # track is almost always linked to many more releases (compilations,
-    # reissues, country variants) than niche remixes or 5.1 mixes.
+    # Last within-result tiebreaker, for when the track-title, album-title and
+    # submission-count signals are tied. Counts releases quantitatively — the
+    # canonical version of a track is almost always linked to many more releases
+    # (compilations, reissues, country variants) than niche remixes or 5.1 mixes.
     score = 0
     if recording.get("artists"):
         score += 1
@@ -1240,6 +1243,12 @@ def _recording_richness(recording: dict[str, Any]) -> int:
     if recording.get("title"):
         score += 1
     return score
+
+
+def _recording_sources(recording: dict[str, Any]) -> int:
+    """Return the number of AcoustID submissions that link the fingerprint to this recording."""
+    sources = recording.get("sources")
+    return sources if isinstance(sources, int) else 0
 
 
 def _release_title_match_strength(recording: dict[str, Any], expected_title: str | None) -> int:
