@@ -140,11 +140,17 @@ class SqueezelitePlayer(PlayerProtocol):
         """
         Return the playback quality level to use when the user picked none.
 
-        Compressed (MP3) for a player on Logitech firmware, uncompressed (WAV) for any other.
+        Compressed (MP3) for a player on Logitech firmware, lossless compressed (FLAC) for any
+        other.
         """
         if self.client.device_type in LOGITECH_FIRMWARE_DEVICE_TYPES:
             return PlaybackQuality.COMPRESSED
-        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+        return PlaybackQuality.LOSSLESS_COMPRESSED
+
+    @property
+    def reads_wav_header(self) -> bool:
+        """Return False: slimproto tells the player the PCM format of a stream."""
+        return False
 
     @property
     def playable_formats(self) -> list[PlayableFormat]:
