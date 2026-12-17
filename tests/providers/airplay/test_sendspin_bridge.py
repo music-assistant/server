@@ -48,10 +48,12 @@ from aiosendspin.server.roles import AudioChunk
 from music_assistant_models.enums import IdentifierType, PlaybackState
 
 from music_assistant.controllers.players.constants import PlayerLockPurpose
+from music_assistant.providers.airplay.bridge_role import AirPlayBridgeRole
 from music_assistant.providers.airplay.constants import (
     AIRPLAY_CLOCK_READY_LEAD_MS,
     AIRPLAY_GROUP_START_LEAD_MS,
     AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS,
+    AIRPLAY_PCM_FORMAT,
     AIRPLAY_SILENT_MEMBER_REJOIN_DELAY,
     AIRPLAY_SILENT_MEMBER_RESET_WINDOW,
     AIRPLAY_SPLICE_LEAD_MARGIN_MS,
@@ -68,7 +70,6 @@ from music_assistant.providers.airplay.sendspin_bridge import (
     MAX_DEVICE_BUFFER_SECONDS,
     MAX_HELD_AUDIO_US,
     MAX_HELD_CHUNKS,
-    PAD_BLOCK_FRAMES,
     SILENCE_BLOCK,
     SendspinAirPlayBridge,
     SendspinBridgeManager,
@@ -83,7 +84,6 @@ from music_assistant.providers.sendspin.bridge_role import (
     BRIDGE_BYTES_PER_SAMPLE,
     BRIDGE_CHANNELS,
     BRIDGE_SAMPLE_RATE,
-    BridgePlayerRole,
 )
 
 if TYPE_CHECKING:
@@ -249,6 +249,8 @@ def _make_bridge(
     airplay_player.endpoints = [airplay_player]
     airplay_player.silent_member = None
     airplay_player.renders_audio = True
+    # Real formats: the hello of its bridge lists them, and a 16-bit player takes one.
+    airplay_player.stream_pcm_formats = [AIRPLAY_PCM_FORMAT]
     sendspin_server = MagicMock()
     sendspin_server.clock = ManualClock(now_us_value=clock_now_us)
     bridge = SendspinAirPlayBridge(provider, airplay_player, sendspin_server)
@@ -922,6 +924,8 @@ def _make_anchor_stream(
     stream.warm_lead_ms = warm_lead_ms
     stream.flushed_head_unix_ms = flushed_head_unix_ms
     stream.audio_pending_ms = audio_pending_ms
+    # A real format: a process is only kept for the format the bridge plays.
+    stream.pcm_format = AIRPLAY_PCM_FORMAT
     return stream
 
 
@@ -2199,7 +2203,7 @@ def test_a_long_timeline_gap_is_padded_from_one_shared_block() -> None:
 
     pad, data = queued[:-1], queued[-1]
     gap_frames = round(gap_us * BRIDGE_SAMPLE_RATE / 1_000_000)
-    assert len(pad) == gap_frames // PAD_BLOCK_FRAMES
+    assert len(pad) == gap_frames * BRIDGE_BYTES_PER_FRAME // len(SILENCE_BLOCK)
     # Identity, not equality: the whole hole costs one allocation.
     assert all(block is SILENCE_BLOCK for block in pad)
     # The hole is still filled exactly, so the device stays on the group's clock.
@@ -2515,6 +2519,8 @@ def _make_kept_stream(
     stream.cumulative_shift_seconds = 0.0
     # A real int, as a buffered stream reports it: the warm lead compares it with 0.
     stream.warm_lead_ms = 0
+    # A real format: a process is only kept for the format the bridge plays.
+    stream.pcm_format = AIRPLAY_PCM_FORMAT
     return stream
 
 
@@ -2785,7 +2791,8 @@ async def test_superseded_start_failure_leaves_the_newer_stream_alone() -> None:
 def _make_timed_bridge(sync_adjust: int = 0) -> tuple[SendspinAirPlayBridge, MagicMock]:
     """Return a bridge with a mocked bridge role attached, plus that role."""
     bridge = _make_bridge(clock_now_us=SENDSPIN_EPOCH_US, sync_adjust=sync_adjust)
-    role = MagicMock()
+    # Sendspin selected no format for it, so the bridge plays the 16-bit base
+    role = MagicMock(preferred_format=None)
     bridge._bridge_role = role
     return bridge, role
 
@@ -2860,7 +2867,7 @@ async def test_a_warm_restart_plays_the_first_chunk_scheduled_at_the_warm_lead(
 def test_a_set_reports_the_warm_lead_of_the_speaker_that_needs_the_most() -> None:
     """A set needs the warm lead of its most demanding speaker; its Apple TV joins after them."""
     bridge, homepods, apple_tv = _make_room_bridge(speakers=2)
-    role = MagicMock()
+    role = MagicMock(preferred_format=None)
     bridge._bridge_role = role
     for device, warm_lead_ms in ((homepods[0], 0), (homepods[1], 1500), (apple_tv, 5000)):
         stream = _make_kept_stream()
@@ -4342,7 +4349,7 @@ async def test_a_hold_parks_the_transport_instead_of_tearing_it_down() -> None:
 async def test_the_resume_after_a_hold_rides_the_parked_stream() -> None:
     """The next stream gets the warm lead and resumes with a flush and a START, no connect."""
     bridge, stream, tasks = _make_paused_bridge()
-    role = MagicMock()
+    role = MagicMock(preferred_format=None)
     bridge._bridge_role = role
     bridge._on_bridge_hold()
     await _settle(tasks)
@@ -4830,7 +4837,7 @@ def test_a_raop_member_keeps_its_warm_process_beside_an_ap2_member() -> None:
     raop = _make_warm_bridge(use_shared_ptp=None, protocol=StreamingProtocol.RAOP)
     ap2 = _make_warm_bridge(use_shared_ptp=True)
     _group_bridges(raop, ap2, daemon_ready=True)
-    raop._bridge_role = MagicMock()
+    raop._bridge_role = MagicMock(preferred_format=None)
 
     assert raop._can_reuse_stream_warm() is True
 
@@ -4931,10 +4938,10 @@ def test_an_abandoned_process_stops_deciding_for_its_group() -> None:
 
 def _make_bridge_with_role(
     volume: int | None = 40, muted: bool = False
-) -> tuple[SendspinAirPlayBridge, BridgePlayerRole]:
+) -> tuple[SendspinAirPlayBridge, AirPlayBridgeRole]:
     """Build a bridge whose (real) role is wired to its mocked AirPlay player."""
     bridge = _make_bridge(clock_now_us=SENDSPIN_EPOCH_US)
-    role = BridgePlayerRole(client=MagicMock())
+    role = AirPlayBridgeRole(client=MagicMock())
     role.set_callbacks(
         on_audio_chunk=bridge._on_audio_chunk,
         on_volume_change=bridge._on_volume_change,
