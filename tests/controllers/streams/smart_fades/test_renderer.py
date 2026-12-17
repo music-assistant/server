@@ -26,6 +26,7 @@ from music_assistant.controllers.streams.smart_fades.models import (
     FadeOutTrim,
     HighPassSweep,
     ShelfSchedule,
+    SmartFadeNotApplicable,
     TempoPlan,
     TransitionPlan,
     TransitionTier,
@@ -136,6 +137,12 @@ class TestTransitionRenderer:
         _, timing = TransitionRenderer(LOGGER).render(plan, PCM, _seconds(5))
         assert timing.crossfade_duration == pytest.approx(4.0)
         assert timing.post_crossfade_duration == 0.0
+
+    @pytest.mark.parametrize("trim", [5.0, 5.5, 5.0 - 0.5 / PCM.sample_rate])
+    def test_no_incoming_sample_after_trim(self, trim: float) -> None:
+        """Fall back before starting FFmpeg when the cue leaves no complete sample."""
+        with pytest.raises(SmartFadeNotApplicable):
+            TransitionRenderer(LOGGER).render(_plan(fadein_trim_start=trim), PCM, _seconds(5))
 
     def test_short_fadein_clamps_acrossfade_overlap(self) -> None:
         """
