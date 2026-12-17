@@ -328,7 +328,7 @@ class ConfigChangesMixin(_PlayerControllerBase):
             if queue is None or not queue.items:
                 self.logger.debug("Not restarting queue %s after DSP change: it is empty", queue_id)
                 return
-            player = self.get_player(queue_id)
+            player = self.get_player(self.mass.player_queues.player_id_for(queue_id))
             if player is None or player.playback_state != PlaybackState.PLAYING:
                 # a stop or pause that held the lock is not undone
                 self.logger.debug(

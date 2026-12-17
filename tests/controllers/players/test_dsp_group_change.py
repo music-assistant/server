@@ -27,6 +27,7 @@ def mock_mass() -> Iterator[MagicMock]:
     mass.config.get_player_dsp_config = MagicMock(return_value=SimpleNamespace(enabled=True))
     mass.player_queues.is_playing_queue = MagicMock(return_value=True)
     mass.config.get_player_dsp_config_id = MagicMock(side_effect=lambda player_id: player_id)
+    mass.player_queues.player_id_for = MagicMock(side_effect=lambda queue_id: queue_id)
     yield mass
     for scheduled in mass.create_task.call_args_list:
         target = scheduled.args[0] if scheduled.args else None
@@ -354,6 +355,22 @@ class TestDspChangeRestart:
         await target(*args)
 
         mock_mass.player_queues.resume.assert_not_awaited()
+
+    async def test_restart_finds_the_player_of_a_queue_with_an_id_of_its_own(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """The restart looks the player up by the player of the queue, not by the queue's id."""
+        controller = _controller(mock_mass, _player())
+        queue = MagicMock(queue_id="queueof_player_1", items=3)
+        mock_mass.player_queues.get = MagicMock(return_value=queue)
+        mock_mass.player_queues.player_id_for = MagicMock(
+            side_effect=lambda queue_id: queue_id.removeprefix("queueof_")
+        )
+        mock_mass.player_queues.resume = AsyncMock()
+
+        await controller._resume_queue_after_dsp_change("queueof_player_1")
+
+        mock_mass.player_queues.resume.assert_awaited_once_with("queueof_player_1", False)
 
     @pytest.mark.parametrize("has_queue", [True, False])
     async def test_restart_skips_a_player_stopped_while_waiting_for_the_lock(
