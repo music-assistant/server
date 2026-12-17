@@ -34,7 +34,6 @@ from .result import Result
 
 if TYPE_CHECKING:
     from music_assistant_models.event import MassEvent
-    from music_assistant_models.room_correction import RoomCorrectionOption
 
     from .engine import DesignOptions
     from .result import DesignKey, Sound
@@ -180,7 +179,7 @@ class BlindCompare(Result):
     async def set_preview(
         self,
         variant: RoomCorrectionVariant | None,
-        options: dict[RoomCorrectionOption, bool] | None = None,
+        options: dict[str, bool] | None = None,
     ) -> None:
         """
         Let the player play a version or end the preview, either of which ends a blind block.
