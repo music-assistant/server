@@ -54,7 +54,9 @@ async def test_a_stopped_player_keeps_its_source_for_5_seconds(scenario: Scenari
     assert _active_source(scenario, player_id) == "group_queue"
 
     await scenario.advance(0.1)
-    assert _active_source(scenario, player_id) == player_id
+    assert _active_source(scenario, player_id) == scenario.mass.player_queues.queue_id_for(
+        player_id
+    )
 
 
 @pytest.mark.parametrize("state", [PlaybackState.PLAYING, PlaybackState.PAUSED])
@@ -85,7 +87,9 @@ async def test_stopping_again_starts_the_5_seconds_over(scenario: Scenario) -> N
     assert _active_source(scenario, player_id) == "group_queue"
 
     await scenario.advance(0.1)
-    assert _active_source(scenario, player_id) == player_id
+    assert _active_source(scenario, player_id) == scenario.mass.player_queues.queue_id_for(
+        player_id
+    )
 
 
 async def test_a_source_selected_while_stopped_is_kept(scenario: Scenario) -> None:

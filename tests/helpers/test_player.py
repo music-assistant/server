@@ -328,3 +328,16 @@ def test_the_own_queue_of_a_registering_player_is_not_known() -> None:
     )
 
     assert get_active_queue_or_source(_make_players(player), player) is None
+
+
+def test_the_own_queue_by_its_id_of_a_registering_player_is_not_known() -> None:
+    """A player that holds its own queue by the queue's id before that queue exists plays nothing known."""
+    player = _player(
+        "player",
+        active_source="queue_of_player",
+        source_list=[PlayerSource(id="player", name="Music Assistant Queue")],
+    )
+    mass = _make_players(player)
+    mass.player_queues.queue_id_for = MagicMock(side_effect=lambda pid: f"queue_of_{pid}")
+
+    assert get_active_queue_or_source(mass, player) is None

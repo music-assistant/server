@@ -166,7 +166,10 @@ def get_active_queue_or_source(
     owner = mass.players.get_playback_owner(player)
     if queue := mass.players.get_active_queue(owner):
         return queue
-    if owner.active_source == owner.player_id:
+    if owner.active_source in (
+        owner.player_id,
+        mass.player_queues.queue_id_for(owner.player_id),
+    ):
         # the own queue of a player that is still registering
         return None
     return next((x for x in owner.source_list if x.id == owner.active_source), None)
