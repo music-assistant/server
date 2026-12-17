@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from numba import njit
+from numba import njit  # shipped transitively via core dependency librosa
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -293,7 +293,7 @@ class DBNDownBeatTracker:
         return np.array(beats, dtype=np.int64)
 
 
-@njit(boundscheck=False, fastmath=True, cache=False)
+@njit(boundscheck=False, fastmath=True, cache=False, nogil=True)
 def _semi_markov_viterbi(
     prefix: NDArray[np.float64],
     intervals: NDArray[np.int32],
@@ -353,7 +353,7 @@ def _semi_markov_viterbi(
     return path, float(best_score)
 
 
-@njit(boundscheck=False, fastmath=True, cache=False, inline="always")
+@njit(boundscheck=False, fastmath=True, cache=False, nogil=True, inline="always")
 def _fill_block_beat_ends(
     block: NDArray[np.float32],
     w: int,
@@ -394,7 +394,7 @@ def _fill_block_beat_ends(
                     )
 
 
-@njit(boundscheck=False, fastmath=True, cache=False, inline="always")
+@njit(boundscheck=False, fastmath=True, cache=False, nogil=True, inline="always")
 def _fill_block_beat_starts(
     block: NDArray[np.float32],
     w: int,
@@ -440,7 +440,7 @@ def _fill_block_beat_starts(
                     beat_start[b, to_i, t0 + k] = best
 
 
-@njit(boundscheck=False, fastmath=True, cache=False)
+@njit(boundscheck=False, fastmath=True, cache=False, nogil=True)
 def _best_final_state(
     prefix: NDArray[np.float64],
     beat_start: NDArray[np.float32],
@@ -482,7 +482,7 @@ def _best_final_state(
     return best_b, best_i, best_k, best_score
 
 
-@njit(boundscheck=False, fastmath=True, cache=False)
+@njit(boundscheck=False, fastmath=True, cache=False, nogil=True)
 def _backtrack(  # noqa: PLR0913
     b: int,
     i: int,
@@ -542,7 +542,7 @@ def _backtrack(  # noqa: PLR0913
         start = end - intervals[i]
 
 
-@njit(boundscheck=False, fastmath=True, cache=False, inline="always")
+@njit(boundscheck=False, fastmath=True, cache=False, nogil=True, inline="always")
 def _beat_end_score(
     beat_prefix: NDArray[np.float64],
     no_beat_prefix: NDArray[np.float64],
@@ -565,7 +565,7 @@ def _beat_end_score(
     )
 
 
-@njit(boundscheck=False, fastmath=True, cache=False, inline="always")
+@njit(boundscheck=False, fastmath=True, cache=False, nogil=True, inline="always")
 def _initial_beat_score(
     beat_prefix: NDArray[np.float64],
     no_beat_prefix: NDArray[np.float64],
@@ -582,7 +582,7 @@ def _initial_beat_score(
     return log_prob + _segment_score(beat_prefix, no_beat_prefix, 0, split, end)
 
 
-@njit(boundscheck=False, fastmath=True, cache=False, inline="always")
+@njit(boundscheck=False, fastmath=True, cache=False, nogil=True, inline="always")
 def _segment_score(
     beat_prefix: NDArray[np.float64],
     no_beat_prefix: NDArray[np.float64],
