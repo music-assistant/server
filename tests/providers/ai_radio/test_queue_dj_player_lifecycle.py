@@ -233,7 +233,7 @@ async def test_a_dj_stored_under_the_id_of_a_player_moves_to_its_queue_when_that
 
 def _store_queue_djs(tmp_path: Path, queues: dict[str, Any]) -> None:
     """
-    Write the stored DJ assignments, as a version before this one left them.
+    Write the stored DJ assignments.
 
     :param tmp_path: Where the DJ stores its assignments.
     :param queues: The assignments, by key.

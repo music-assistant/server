@@ -488,7 +488,7 @@ def _linked_dj(tmp_path: Path) -> DummyQueueDJ:
 
 def _store_queue_djs(dj: DummyQueueDJ, content: Any) -> None:
     """
-    Write the stored DJ assignments, as a version before this one left them.
+    Write the stored DJ assignments.
 
     :param dj: The harness whose file to write.
     :param content: The assignments by key, or the whole file as text.

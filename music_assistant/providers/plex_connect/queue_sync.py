@@ -10,7 +10,7 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, Any
 
-from music_assistant_models.enums import EventType, PlaybackState, QueueOption
+from music_assistant_models.enums import PlaybackState, QueueOption
 from plexapi.playqueue import PlayQueue
 
 from .parsing import PLEX_FETCH_ERRORS, plex_item_fields, plex_key_for_item
@@ -457,21 +457,14 @@ class QueueSyncMixin:
         except PLEX_FETCH_ERRORS as e:
             LOGGER.debug("Failed to sync initial queue to Plex on startup: %s", e)
 
-    def _on_mass_event(self, event: MassEvent) -> None:
-        """Start the handler of a player or queue event of the connected player."""
-        # matched by player: the queue can get an id of its own after this server started
-        if (
-            event.object_id is None
-            or self.provider.mass.player_queues.player_id_for(event.object_id) != self._ma_player_id
-        ):
-            return
-        if event.event == EventType.QUEUE_ITEMS_UPDATED:
-            self.provider.mass.create_task(self._handle_queue_items_updated(event))
-        else:
-            self.provider.mass.create_task(self._handle_state_event(event))
-
     async def _handle_state_event(self, event: MassEvent) -> None:
         """Forward an MA player/queue state change to the subscribed Plex controllers."""
+        if not self._ma_player_id or event.object_id not in (
+            self._ma_player_id,
+            self.provider.mass.player_queues.queue_id_for(self._ma_player_id),
+        ):
+            return
+
         if self._updating_from_plex:
             return
 
@@ -482,7 +475,13 @@ class QueueSyncMixin:
 
     async def _handle_queue_items_updated(self, event: MassEvent) -> None:
         """Handle queue items being added/removed/reordered."""
-        if not self._ma_player_id or self._updating_from_plex:
+        if (
+            not self._ma_player_id
+            or event.object_id != self.provider.mass.player_queues.queue_id_for(self._ma_player_id)
+        ):
+            return
+
+        if self._updating_from_plex:
             return
 
         if not self.provider.mass.player_queues.items(
