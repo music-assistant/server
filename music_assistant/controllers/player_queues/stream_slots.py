@@ -245,7 +245,7 @@ class StreamSlotsMixin(_PlayerQueuesBase):
         """
         if (holder_id := self._stream_slot_to_take_over(provider_instance, queue_id)) is None:
             return False
-        async with self.mass.players.get_group_and_player_lock(holder_id):
+        async with self.mass.players.get_group_and_player_lock(self.player_id_for(holder_id)):
             moves = not self._is_paused(holder_id) and await self._has_free_source_elsewhere(
                 holder_id, provider_instance
             )
@@ -302,7 +302,7 @@ class StreamSlotsMixin(_PlayerQueuesBase):
         :param queue_id: The queue to stop.
         :param session_id: The playback session the items failed in.
         """
-        async with self.mass.players.get_group_and_player_lock(queue_id):
+        async with self.mass.players.get_group_and_player_lock(self.player_id_for(queue_id)):
             queue_data = self._queue_data.get(queue_id)
             # a command that held or waited for the lock (stop, next, play) went first
             if queue_data is None or queue_data.session_id != session_id:
@@ -537,7 +537,11 @@ class StreamSlotsMixin(_PlayerQueuesBase):
             # a player outside the caller's filter stays out of sight: the refusal then
             # reads like any other capacity error
             user = get_current_user()
-            if has_player_access(user, holder_id, self.mass.players.get_player(holder_id)):
+            if has_player_access(
+                user,
+                self.player_id_for(holder_id),
+                self.mass.players.get_player(self.player_id_for(holder_id)),
+            ):
                 raise ProviderStreamHeldError(provider, self._queue_data[holder_id].queue)
             raise ProviderStreamLimitError(provider, None)
 
@@ -559,7 +563,11 @@ class StreamSlotsMixin(_PlayerQueuesBase):
             if not self._is_paused(holder_id):
                 continue
             # the starting user only takes the slot of a player they may control
-            if has_player_access(user, holder_id, self.mass.players.get_player(holder_id)):
+            if has_player_access(
+                user,
+                self.player_id_for(holder_id),
+                self.mass.players.get_player(self.player_id_for(holder_id)),
+            ):
                 return holder_id
         return None
 
@@ -632,7 +640,7 @@ class StreamSlotsMixin(_PlayerQueuesBase):
 
         :param queue_id: The queue to resume.
         """
-        async with self.mass.players.get_group_and_player_lock(queue_id):
+        async with self.mass.players.get_group_and_player_lock(self.player_id_for(queue_id)):
             queue_data = self._queue_data.get(queue_id)
             # a command that held or waited for the lock (play, clear) went first
             if queue_data is None or queue_data.session_id is not None or not queue_data.items:
@@ -680,7 +688,7 @@ class StreamSlotsMixin(_PlayerQueuesBase):
     def _is_paused(self, queue_id: str) -> bool:
         """Return whether the queue is paused and its player confirms it is paused on it."""
         queue_data = self._queue_data.get(queue_id)
-        player = self.mass.players.get_player(queue_id)
+        player = self.mass.players.get_player(self.player_id_for(queue_id))
         return (
             queue_data is not None
             and queue_data.queue.state == PlaybackState.PAUSED

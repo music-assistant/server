@@ -78,6 +78,10 @@ class _PlayActionHost(Protocol):
     mass: MusicAssistant
     _queue_data: dict[str, PlayerQueueData]
 
+    def queue_id_for(self, player_id: str) -> str: ...
+
+    def player_id_for(self, queue_id: str) -> str: ...
+
     def signal_update(self, queue_id: str, items_changed: bool = False) -> None: ...
 
     def on_player_update(
@@ -154,7 +158,7 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
             queue_data = self._queue_data.get(queue_id)
             if queue_data is None:
                 # a legacy id of the queue's player: the action works on the queue's own id
-                queue_id = self.mass.players.resolve_player_id(queue_id)
+                queue_id = self.queue_id_for(self.mass.players.resolve_player_id(queue_id))
                 if (queue_data := self._queue_data.get(queue_id)) is None:
                     return await fn(self, *args, **kwargs)
                 if "queue_id" in kwargs:
@@ -169,7 +173,7 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
             # players to start up; once it holds the locks it shows by itself
             with ExitStack() as waiting:
                 if (
-                    player := self.mass.players.get_player(queue_id)
+                    player := self.mass.players.get_player(self.player_id_for(queue_id))
                 ) is not None and player.offline_by_power_control:
                     if switched_off == SwitchedOffAction.REFUSE:
                         msg = f"Player {player.name} is switched off"
@@ -183,7 +187,9 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
                         return None
                     if switched_off == SwitchedOffAction.POWER_ON:
                         waiting.enter_context(self._show_play_action(queue_id))
-                        await self.mass.players._power_on_switched_off_player(queue_id)
+                        await self.mass.players._power_on_switched_off_player(
+                            self.player_id_for(queue_id)
+                        )
                 elif player is not None and (
                     switched_off == SwitchedOffAction.POWER_ON
                     or (
@@ -201,7 +207,9 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
                 # a play action on the queue of a player captured by a (sync)group releases the
                 # player from it first, which takes the group's lock - so that one is taken
                 # before the player's own (see PlayerController.get_group_and_player_lock)
-                async with self.mass.players.get_group_and_player_lock(queue_id):
+                async with self.mass.players.get_group_and_player_lock(
+                    self.player_id_for(queue_id)
+                ):
                     # the queue can register anew while its player starts up: the action
                     # shows on the queue that is registered by now
                     with self._show_play_action(queue_id, while_playing=True):

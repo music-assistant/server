@@ -56,7 +56,8 @@ and the targets for playback, and coordinates with several sibling controllers:
   controller drives the player (stop/pause/play/enqueue-next, grouping/ungrouping, active-queue
   lookup) and serializes transport via the player's playback lock. Inbound, the player controller
   calls the queue controller's register/update/elapsed-time/detach/remove hooks, which is how the
-  queue reconciles itself against real player state. The `queue_id` is the `player_id`.
+  queue reconciles itself against real player state. Between the two, ids go through the
+  binding (see Invariants).
 - **Streams Controller (`mass.streams`)** — resolves a `QueueItem`'s stream details when loading
   and pre-loading items, and provides the audio-buffer primitive. It also drives next-track buffer
   warming: near the end of the item being streamed, or once a realtime source has delivered all
@@ -93,10 +94,12 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
 
 ## Invariants
 
-- **`queue_id == player_id`.** A `PlayerQueue`'s id is always the id of the player that owns it
-  (a leaf player, a group player, or a sync leader). Every per-queue record on the controller
-  and the cache entries are keyed by this shared id, so provider and transport commands keyed on
-  `queue_id` target the correct player.
+- **Ids cross through the binding.** A `PlayerQueue` belongs to one player (a leaf player, a
+  group player, or a sync leader). Wherever code goes from a queue to its player or back, it maps
+  the id with `queue_id_for(player_id)` or `player_id_for(queue_id)`, so provider and transport
+  commands for a queue target the correct player. The binding returns the id it is given: a
+  queue has its player's id, and every per-queue record on the controller and the cache entries
+  are keyed by that id.
 - **One queue per player.** A `PlayerQueue` object is created when the players controller
   publishes a player and goes when the player is dropped (disabled or removed; only a removal
   deletes its saved state). A protocol has no queue: the queue of a player plays through whichever

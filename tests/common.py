@@ -35,6 +35,7 @@ from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.constants import CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY, CONF_PROVIDERS
 from music_assistant.controllers.config import ConfigController
+from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
@@ -388,6 +389,16 @@ def use_player_registry(mass: MagicMock | MusicAssistant) -> MagicMock:
     players.scale_volume_from_device = MagicMock(side_effect=lambda _player_id, volume: volume)
     mass.players = players
     return players
+
+
+def use_queue_id_binding(queues: Any) -> None:
+    """
+    Give a stand-in for the queue controller the real binding between queue and player ids.
+
+    :param queues: The stand-in (a mock, a namespace or an instance of a fake class).
+    """
+    queues.queue_id_for = MethodType(PlayerQueuesController.queue_id_for, queues)
+    queues.player_id_for = MethodType(PlayerQueuesController.player_id_for, queues)
 
 
 def use_api_command_registry(mass: MagicMock, *command_owners: object) -> None:

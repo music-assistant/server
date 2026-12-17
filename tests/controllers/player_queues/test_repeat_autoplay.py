@@ -23,6 +23,7 @@ from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.autoplay import AutoplayMode
 from music_assistant.controllers.player_queues.queue_loader import QueueLoaderMixin
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import use_queue_id_binding
 
 
 def _mappings(item_id: str, provider: str) -> set[ProviderMapping]:
@@ -115,6 +116,7 @@ def _controller(*, global_autoplay: bool = True) -> tuple[Any, dict[str, bool]]:
         "_put_content_state",
     ):
         setattr(queues, name, getattr(PlayerQueuesController, name).__get__(queues))
+    use_queue_id_binding(queues)
     return queues, defaults
 
 
