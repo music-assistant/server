@@ -1557,6 +1557,31 @@ async def test_output_format_ignores_source_depth_for_full_range_media(
     assert fmt.bit_depth == 24
 
 
+@pytest.mark.parametrize(
+    ("reads_wav_header", "content_type", "output_format_str"),
+    [
+        (True, ContentType.WAV, "wav;rate=96000;bitrate=24;channels=2"),
+        (False, ContentType.PCM_S24LE, "pcm;codec=pcm;rate=96000;bitrate=24;channels=2"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_output_format_sends_wav_as_raw_pcm_to_a_player_that_does_not_read_its_header(
+    reads_wav_header: bool,
+    content_type: ContentType,
+    output_format_str: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Such a player gets the PCM in the chosen format, which the Content-Type states."""
+    audio, player = _hires_capable_audio()
+    monkeypatch.setattr(type(player), "reads_wav_header", property(lambda _self: reads_wav_header))
+
+    fmt = await audio.get_output_format("wav", player, 96000, 32, MediaType.FLOW_STREAM)
+
+    assert fmt.content_type == content_type
+    assert (fmt.sample_rate, fmt.bit_depth, fmt.channels) == (96000, 24, 2)
+    assert fmt.output_format_str == output_format_str
+
+
 @pytest.mark.asyncio
 async def test_single_stream_handler_uses_declared_source_bit_depth(
     monkeypatch: pytest.MonkeyPatch,

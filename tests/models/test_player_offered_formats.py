@@ -284,7 +284,7 @@ def test_formats_of_a_squeezelite_player(
 
     assert offered_formats(protocol) == {
         "levels": DEFAULT_LEVELS,
-        "default": UNCOMPRESSED,
+        "default": LOSSLESS,
         "declares_rates": True,
         "pairs": pairs_of_every_codec(pairs),
     }
