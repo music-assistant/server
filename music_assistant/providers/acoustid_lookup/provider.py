@@ -23,15 +23,22 @@ from music_assistant_models.errors import (
 )
 from music_assistant_models.helpers import create_safe_string
 
+from music_assistant.constants import UNKNOWN_ARTIST
 from music_assistant.controllers.cache import use_cache
 from music_assistant.helpers.app_vars import app_var
 from music_assistant.helpers.datetime import utc_timestamp
 from music_assistant.helpers.tags import write_identifier_tags
 from music_assistant.helpers.throttle_retry import throttle_with_retries
 from music_assistant.helpers.util import import_module_in_thread, parse_title_and_version
-from music_assistant.models.audio_analysis import AudioAnalysisData
+from music_assistant.models.audio_analysis import (
+    AudioAnalysisData,
+    IdentifiedArtist,
+    TrackIdentification,
+)
 from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
+from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.acoustid_lookup.auth import THROTTLER
+from music_assistant.providers.musicbrainz.constants import RECORDING_LENGTH_TOLERANCE_MS
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ProviderConfig
@@ -56,6 +63,12 @@ NO_MATCH_RETRY_DAYS = 60
 # No-match results are stored at this version so they always read as stale and are
 # re-offered to the provider, which then gates the actual retry on NO_MATCH_RETRY_DAYS.
 NO_MATCH_ANALYSIS_VERSION = -1
+# Set in the extra_data of a no-match result once the lookup also tried to name a track without
+# title and artist by its sound alone; such a track with an older no-match result is tried again.
+NO_MATCH_NAMED_BY_SOUND_KEY = "named_by_sound"
+# A track without title and artist is only named by its sound by recordings that this many
+# submissions link to its fingerprint; a single submission can be a wrong link.
+MIN_SOURCES_TO_NAME_BY_SOUND = 2
 MAX_FINGERPRINT_SECONDS = 120
 MAX_CANDIDATES = 5
 # Per-recording cap on stored release-groups; sized to fit popular tracks
@@ -82,6 +95,8 @@ class _AcoustidSessionData:
     track_duration: int
     expected_track_title: str | None = None
     expected_album_title: str | None = None
+    # the library track has no artist, and its title is most likely its file name
+    unnamed: bool = False
     pcm_seconds_fed: float = 0.0
     error: str | None = None
 
@@ -262,6 +277,7 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
             mbid,
         )
 
+        source_provider = self.mass.get_provider(streamdetails.provider)
         # Album-level consensus is a pure DB write on the album row and is
         # independent of write_tags_back — must run for every analysis so
         # tag-write-off users still get MB_RELEASEGROUP populated (which is
@@ -273,6 +289,21 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
         except Exception as err:
             self.logger.warning("Album release-group lookup failed: %s", err, exc_info=True)
 
+        if mbid and isinstance(source_provider, MusicProvider):
+            await source_provider.on_track_identified(
+                streamdetails.item_id,
+                TrackIdentification(
+                    mbid=mbid,
+                    title=extra.get("title"),
+                    artists=tuple(
+                        IdentifiedArtist(name=artist["name"], mbid=artist.get("mbid"))
+                        for artist in extra.get("artists") or []
+                    ),
+                    acoustid=acoustid,
+                    isrcs=tuple(isrcs),
+                ),
+            )
+
         if not self.config.get_value(CONF_WRITE_TAGS_BACK):
             return
         if not isinstance(streamdetails.path, str) or not streamdetails.path:
@@ -280,7 +311,6 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
                 "Skipping tag write — no usable file path (got %r)", streamdetails.path
             )
             return
-        source_provider = self.mass.get_provider(streamdetails.provider)
         if not getattr(source_provider, "write_access", False):
             self.logger.debug(
                 "Skipping tag write — source provider %s has no write access",
@@ -355,7 +385,8 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
             )
             return False
 
-        if await self._within_no_match_cooldown(streamdetails):
+        unnamed = _is_unnamed(track)
+        if await self._within_no_match_cooldown(streamdetails, unnamed):
             self.logger.debug(
                 "Skipping %s — earlier AcoustID lookup found no match; still within retry cooldown",
                 session_id,
@@ -394,6 +425,7 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
             track_duration=track_duration,
             expected_track_title=expected_track_title,
             expected_album_title=expected_album_title,
+            unnamed=unnamed,
         )
         self.logger.info(
             "AcoustID lookup started for track=%r album=%r",
@@ -474,7 +506,7 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
         (
             chosen_score,
             chosen_acoustid,
-            chosen_mbid,
+            chosen_recording,
             candidates,
             _album_matched,
             release_groups,
@@ -484,7 +516,16 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
             expected_album_title=data.expected_album_title,
             min_score=min_score,
         )
-        if chosen_mbid is None:
+        if chosen_recording is None and data.unnamed:
+            named = _pick_recording_by_sound(response, data.track_duration, min_score)
+            if named is not None:
+                chosen_score, chosen_acoustid, chosen_recording, release_groups = named
+                self.logger.debug(
+                    "Naming %r by its sound alone as recording %s",
+                    data.expected_track_title,
+                    chosen_recording["id"],
+                )
+        if chosen_recording is None:
             if data.expected_track_title:
                 self.logger.debug(
                     "No AcoustID match for %r — recording no-match result, "
@@ -509,18 +550,21 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
         return AudioAnalysisData(
             extra_data={
                 "acoustid": chosen_acoustid,
-                "mbid": chosen_mbid,
+                "mbid": chosen_recording["id"],
+                "title": chosen_recording.get("title") or None,
+                "artists": _recording_artists(chosen_recording),
                 "match_score": round(chosen_score, 4),
                 "candidates": candidates,
                 "release_groups": release_groups,
             }
         )
 
-    async def _within_no_match_cooldown(self, streamdetails: StreamDetails) -> bool:
+    async def _within_no_match_cooldown(self, streamdetails: StreamDetails, unnamed: bool) -> bool:
         """
         Return whether a prior no-match result for this track is still within its retry cooldown.
 
         :param streamdetails: Stream details for the track being analysed.
+        :param unnamed: Whether the track has no title and artist of its own.
         """
         stored = await self.mass.streams.audio_analysis.get_audio_analysis(
             streamdetails.item_id,
@@ -529,6 +573,9 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
             priority=(self.domain,),
         )
         if not stored or not stored.extra_data:
+            return False
+        if unnamed and not stored.extra_data.get(NO_MATCH_NAMED_BY_SOUND_KEY):
+            # that lookup could not name a track by its sound alone, this one can
             return False
         retry_after = stored.extra_data.get("retry_after")
         return retry_after is not None and int(utc_timestamp()) < int(retry_after)
@@ -548,7 +595,9 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
             item_id=streamdetails.item_id,
             provider_instance_id_or_domain=streamdetails.provider,
             aa_provider_domain=self.domain,
-            analysis=AudioAnalysisData(extra_data={"retry_after": retry_after}),
+            analysis=AudioAnalysisData(
+                extra_data={"retry_after": retry_after, NO_MATCH_NAMED_BY_SOUND_KEY: True}
+            ),
             analysis_version=NO_MATCH_ANALYSIS_VERSION,
             media_type=streamdetails.media_type,
         )
@@ -1079,15 +1128,15 @@ def _parse_response(
 ) -> tuple[
     float,
     str | None,
-    str | None,
+    dict[str, Any] | None,
     list[dict[str, Any]],
     bool,
     list[dict[str, Any]],
 ]:
     """
-    Reduce an AcoustID lookup payload to the chosen identifiers and RG candidates.
+    Reduce an AcoustID lookup payload to the chosen recording and RG candidates.
 
-    Returns ``(score, acoustid, mbid, candidates, album_title_matched, release_groups)``.
+    Returns ``(score, acoustid, recording, candidates, album_title_matched, release_groups)``.
 
     :param response: Raw AcoustID `/v2/lookup` JSON payload.
     :param expected_track_title: Track title from the library row, if any.
@@ -1166,10 +1215,81 @@ def _parse_response(
     return (
         best_score,
         best_acoustid,
-        best_rec.get("id"),
+        best_rec,
         candidates,
         bool(best_album_match),
         release_groups,
+    )
+
+
+def _pick_recording_by_sound(
+    response: dict[str, Any], track_duration: int, min_score: float
+) -> tuple[float, str | None, dict[str, Any], list[dict[str, Any]]] | None:
+    """
+    Return the recording a track without title and artist is by its sound alone, None when unsure.
+
+    Only results scoring at least ``min_score`` count, and of those only the recordings that
+    `_confirms_track` the track. All of them must agree on one title and one artist credit; the
+    pick is the one most submissions back.
+
+    Returns ``(score, acoustid, recording, release_groups)``.
+
+    :param response: Raw AcoustID `/v2/lookup` JSON payload.
+    :param track_duration: Duration of the track in seconds.
+    :param min_score: Score floor below which a result does not count.
+    """
+    witnesses: list[tuple[float, str | None, dict[str, Any]]] = []
+    for result in (response.get("results") or [])[:MAX_CANDIDATES]:
+        score = float(result.get("score") or 0.0)
+        if score < min_score:
+            continue
+        witnesses.extend(
+            (score, result.get("id"), recording)
+            for recording in result.get("recordings") or []
+            if _confirms_track(recording, track_duration)
+        )
+    if not witnesses:
+        return None
+    titles = {_normalize_for_match(recording["title"]) for _, _, recording in witnesses}
+    artist_credits = {_artist_credit_key(recording) for _, _, recording in witnesses}
+    if len(titles) > 1 or len(artist_credits) > 1:
+        return None
+    score, acoustid_id, recording = max(
+        witnesses,
+        key=lambda witness: (
+            _recording_sources(witness[2]),
+            _recording_richness(witness[2]),
+            witness[0],
+        ),
+    )
+    release_groups: dict[str, dict[str, Any]] = {}
+    for _, _, witness in witnesses:
+        for rg in _extract_release_groups(witness):
+            release_groups.setdefault(rg["id"], rg)
+    return score, acoustid_id, recording, list(release_groups.values())
+
+
+def _confirms_track(recording: dict[str, Any], track_duration: int) -> bool:
+    """
+    Return whether a recording can name a track by its sound alone.
+
+    That takes a title, artists, a MusicBrainz length close to the duration of the track and
+    enough submissions linking the fingerprint to the recording.
+
+    :param recording: Single recording entry from an AcoustID result.
+    :param track_duration: Duration of the track in seconds.
+    """
+    title = recording.get("title")
+    length = recording.get("duration")
+    return (
+        bool(recording.get("id"))
+        and isinstance(title, str)
+        and bool(_normalize_for_match(title))
+        and bool(_recording_artists(recording))
+        and isinstance(length, (int, float))
+        and track_duration > 0
+        and abs(length - track_duration) * 1000 <= RECORDING_LENGTH_TOLERANCE_MS
+        and _recording_sources(recording) >= MIN_SOURCES_TO_NAME_BY_SOUND
     )
 
 
@@ -1249,6 +1369,25 @@ def _recording_sources(recording: dict[str, Any]) -> int:
     """Return the number of AcoustID submissions that link the fingerprint to this recording."""
     sources = recording.get("sources")
     return sources if isinstance(sources, int) else 0
+
+
+def _recording_artists(recording: dict[str, Any]) -> list[dict[str, str | None]]:
+    """Return the named artists of a recording in credit order, each with its MusicBrainz id."""
+    return [
+        {
+            "name": artist["name"],
+            "mbid": mbid if isinstance(mbid := artist.get("id"), str) else None,
+        }
+        for artist in recording.get("artists") or []
+        if isinstance(artist, dict) and isinstance(artist.get("name"), str) and artist["name"]
+    ]
+
+
+def _artist_credit_key(recording: dict[str, Any]) -> tuple[str, ...]:
+    """Return what tells the artist credit of a recording apart: the artist ids, else names."""
+    return tuple(
+        artist["mbid"] or str(artist["name"]).casefold() for artist in _recording_artists(recording)
+    )
 
 
 def _release_title_match_strength(recording: dict[str, Any], expected_title: str | None) -> int:
@@ -1365,6 +1504,11 @@ def _extract_track_title(track: Any) -> str | None:
         return None
     name = getattr(track, "name", None)
     return name if isinstance(name, str) and name else None
+
+
+def _is_unnamed(track: Track) -> bool:
+    """Return whether a library track has no artist, so its title is most likely its file name."""
+    return [artist.name for artist in track.artists] == [UNKNOWN_ARTIST]
 
 
 def _extract_primary_artist_name(track: Any) -> str | None:

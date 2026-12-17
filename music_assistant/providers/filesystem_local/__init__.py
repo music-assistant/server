@@ -90,7 +90,7 @@ from music_assistant.controllers.tasks.context import (
     update_current_task_progress_text,
 )
 from music_assistant.helpers import lyrics
-from music_assistant.helpers.compare import compare_strings
+from music_assistant.helpers.compare import compare_strings, compare_track_title
 from music_assistant.helpers.cue_sheet import CueSheet
 from music_assistant.helpers.json import SerializableType, json_loads
 from music_assistant.helpers.nfo import parse_artist_nfo, parse_nfo_root
@@ -193,6 +193,7 @@ from .helpers import (
     recursive_iter,
     sorted_scandir,
 )
+from .identifications import TrackIdentifications
 from .missing_tags import AlbumTracks, TrackSummary, artist_from_folder
 from .parsers import nfo_album_artist, parse_album_nfo
 
@@ -205,6 +206,7 @@ if TYPE_CHECKING:
     from music_assistant.helpers.playlists import PlaylistItem
     from music_assistant.mass import MusicAssistant
     from music_assistant.models import ProviderInstanceType
+    from music_assistant.models.audio_analysis import TrackIdentification
 
 
 isfile = wrap(os.path.isfile)
@@ -462,6 +464,8 @@ class LocalFileSystemProvider(MusicProvider):
         # a check that already started runs as a task under the same id, and it would
         # otherwise keep talking to storage this unload is in the middle of tearing down
         self.mass.cancel_task(self._availability_probe_id)
+        if is_removed:
+            await self._identifications.forget_all()
 
     async def get_diagnostics(self) -> dict[str, SerializableType]:
         """Return diagnostics info for this provider to include in diagnostics reports."""
@@ -696,7 +700,13 @@ class LocalFileSystemProvider(MusicProvider):
             )
         )
         self._reread_paths = frozenset()
+        files_to_name = (
+            await self._identifications.files_to_read_again()
+            if self.media_content_type == "music"
+            else frozenset()
+        )
         if self.media_content_type == "music" and not self._reread_all_files:
+            self._reread_paths |= files_to_name
             if various_artists_reread_due:
                 self._reread_paths |= await self._various_artists_album_files()
             if file_names_reread_due:
@@ -948,8 +958,14 @@ class LocalFileSystemProvider(MusicProvider):
         if self._reread_all_files:
             self._reread_all_files = False
             self._update_config_value(CONF_REREAD_ALL_FILES_DUE, False, immediate=True)
-        if various_artists_reread_due or file_names_reread_due or folder_names_reread_due:
+        if (
+            various_artists_reread_due
+            or file_names_reread_due
+            or folder_names_reread_due
+            or files_to_name
+        ):
             self._reread_paths = frozenset()
+        await self._identifications.read_again(files_to_name)
         if various_artists_reread_due:
             self._update_config_value(CONF_VARIOUS_ARTISTS_REREAD_DUE, False, immediate=True)
         if file_names_reread_due:
@@ -1589,6 +1605,28 @@ class LocalFileSystemProvider(MusicProvider):
     def get_absolute_path(self, file_path: str) -> str:
         """Return absolute path for given file path."""
         return get_absolute_path(self.base_path, file_path)
+
+    async def on_track_identified(
+        self, prov_track_id: str, identification: TrackIdentification
+    ) -> None:
+        """
+        Keep the recording a music file was identified as, to fill the gaps of its tags.
+
+        A file whose library track has no artist is read again in the next sync.
+
+        :param prov_track_id: The relative path of the identified file.
+        :param identification: The recording the file was identified as.
+        """
+        # a CUE sheet names its own tracks
+        if self.media_content_type != "music" or parse_cue_track_id(prov_track_id) is not None:
+            return
+        library_track = await self.mass.music.tracks.get_library_item_by_prov_id(
+            prov_track_id, self.instance_id
+        )
+        unnamed = library_track is not None and [
+            artist.name for artist in library_track.artists
+        ] == [UNKNOWN_ARTIST]
+        await self._identifications.store(prov_track_id, identification, read_again=unnamed)
 
     async def _enumerate_files_for_sync(
         self,
@@ -3266,6 +3304,7 @@ class LocalFileSystemProvider(MusicProvider):
                     controller = self.mass.music.get_controller(MediaType.PLAYLIST)
                 elif ext in TRACK_EXTENSIONS and self.media_content_type == "music":
                     controller = self.mass.music.get_controller(MediaType.TRACK)
+                    await self._identifications.forget(file_path)
                 else:
                     # unsupported file extension?
                     continue
@@ -3496,6 +3535,8 @@ class LocalFileSystemProvider(MusicProvider):
         """Parse full track details from file tags (implementation, see :meth:`_parse_track`)."""
         # ruff: noqa: PLR0915
         fields = await self._album_tracks.track_fields(file_item, tags)
+        identification = await self._identification_of(file_item, tags)
+        title_from_name = None if TrackFields.from_tags(tags).title else fields.title or tags.title
         album_file = None if tags.album else await self._album_tracks.album_file(file_item)
         has_album_artist_tag = bool(tags.album_artists)
         # parsed as if the file carried the release of its album in its tags
@@ -3503,6 +3544,14 @@ class LocalFileSystemProvider(MusicProvider):
             file_item, tags, fields, album_file[1].album if album_file else None
         )
         name, version = parse_title_and_version(fields.title or tags.title, tags.version)
+        if (
+            identification
+            and identification.title
+            and title_from_name is not None
+            and (fields.title or tags.title) == title_from_name
+        ):
+            # the identified title replaces one taken from the file name, not the version it names
+            name, version = parse_title_and_version(identification.title, version or None)
         track = Track(
             item_id=file_item.relative_path,
             provider=self.instance_id,
@@ -3560,12 +3609,21 @@ class LocalFileSystemProvider(MusicProvider):
         track_artists = fields.artists
         if not track_artists and album and (folder_artist := artist_from_folder(album.artists)):
             track_artists = (folder_artist,)
-        resolved_track_artists = await self._resolve_artists_with_mbids(
-            track_artists or (UNKNOWN_ARTIST,),
-            tags.musicbrainz_artistids,
-            tags.artist_sort_names,
-            log_label="ARTISTS tag",
-        )
+        if not track_artists and identification and identification.artists:
+            artist_mbids = tuple(artist.mbid for artist in identification.artists if artist.mbid)
+            resolved_track_artists = await self._resolve_artists_with_mbids(
+                tuple(artist.name for artist in identification.artists),
+                artist_mbids if len(artist_mbids) == len(identification.artists) else (),
+                (),
+                log_label="AcoustID artists",
+            )
+        else:
+            resolved_track_artists = await self._resolve_artists_with_mbids(
+                track_artists or (UNKNOWN_ARTIST,),
+                tags.musicbrainz_artistids,
+                tags.artist_sort_names,
+                log_label="ARTISTS tag",
+            )
         for name, mbid, sort_name in resolved_track_artists:
             # prefer the existing album artist object when it's the same artist
             if album_artist_match := self._match_album_artist(album, name, mbid):
@@ -3611,6 +3669,13 @@ class LocalFileSystemProvider(MusicProvider):
             track.mbid = recording_mbid
         if release_track_mbid := clean_mbid(tags.musicbrainz_releasetrackid, tags.filename):
             track.external_ids.add((ExternalID.MB_TRACK, release_track_mbid))
+        if identification:
+            if not track.mbid:
+                track.mbid = identification.mbid
+            if identification.acoustid and not track.get_external_id(ExternalID.ACOUSTID):
+                track.external_ids.add((ExternalID.ACOUSTID, identification.acoustid))
+            for isrc in identification.isrcs:
+                track.external_ids.add((ExternalID.ISRC, isrc))
 
         # handle (optional) loudness measurement tag(s)
         if tags.track_loudness is not None:
@@ -3642,6 +3707,31 @@ class LocalFileSystemProvider(MusicProvider):
             track.metadata.lrc_lyrics = lyrics.convert_to_lrc_lyrics(syn_lyrics)
 
         return track
+
+    async def _identification_of(
+        self, file_item: FileSystemItem, tags: AudioTags
+    ) -> TrackIdentification | None:
+        """
+        Return the recording a music file was identified as, None when its title tag says otherwise.
+
+        :param file_item: The audio file.
+        :param tags: The tags of the file.
+        """
+        tagged = TrackFields.from_tags(tags)
+        # an identification only fills a title, artists or recording id the tags lack
+        if (
+            self.media_content_type != "music"
+            or (tagged.title and tagged.artists and tags.musicbrainz_recordingid)
+            or not (identification := await self._identifications.get(file_item.relative_path))
+        ):
+            return None
+        if (
+            tagged.title
+            and identification.title
+            and not compare_track_title(tagged.title, identification.title)
+        ):
+            return None
+        return identification
 
     async def _resolve_artists_with_mbids(
         self,
@@ -4945,6 +5035,11 @@ class LocalFileSystemProvider(MusicProvider):
     def _album_tracks(self) -> AlbumTracks:
         """Return what the audio files of this source say about their albums."""
         return AlbumTracks(self)
+
+    @cached_property
+    def _identifications(self) -> TrackIdentifications:
+        """Return the recordings the music files of this source were identified as."""
+        return TrackIdentifications(self)
 
     async def _has_path(self, file_path: str) -> bool:
         """
