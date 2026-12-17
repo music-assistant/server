@@ -31,8 +31,8 @@ def is_loudness_on(dsp: DSPConfig) -> bool:
 
 
 def plays_loudness(dsp: AudioDSPDetails) -> bool:
-    """Return whether the DSP details of an output list a loudness filter, which it then plays."""
-    return any(isinstance(f, LoudnessFilter) for f in dsp.filters)
+    """Return whether the DSP details of an output report a loudness boost, which it then plays."""
+    return dsp.loudness_bass_db is not None
 
 
 def loudness_bass_db(volume: int, reference: int) -> float:
