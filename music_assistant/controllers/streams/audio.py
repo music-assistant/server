@@ -3838,19 +3838,31 @@ class StreamsAudio:
         if (album := played_as_part_of_album(queue_item)) is None:
             return None
         try:
-            if not (tracks := self._get_album_run_tracks(queue_item, album)):
+            queues = self.mass.player_queues
+            queue_id = queue_item.queue_id
+            if (index := queues.index_by_id(queue_id, queue_item.queue_item_id)) is None:
                 return None
+            if (
+                index > 0
+                and (previous := queues.get_item(queue_id, index - 1)) is not None
+                and (played_from := played_as_part_of_album(previous)) is not None
+                and played_from.uri == album.uri
+                and (details := previous.streamdetails) is not None
+                # the gain is set once the item starts playing
+                and details.volume_normalization_gain_correct is not None
+                and details.loudness_album is None
+            ):
+                # the rest of an album run plays as the run started, so it keeps its balance
+                return None
+            tracks = self._get_album_run_tracks(queue_id, index, album)
             return await self.mass.streams.audio_analysis.get_album_loudness(tracks)
         except Exception as err:  # noqa: BLE001 - it must never fail a stream start
             self.logger.debug("Loudness lookup of album %s failed: %s", album.uri, err)
             return None
 
-    def _get_album_run_tracks(self, queue_item: QueueItem, album: ItemMapping) -> list[Track]:
-        """Return the tracks of the queue items around an item that play as part of its album."""
+    def _get_album_run_tracks(self, queue_id: str, index: int, album: ItemMapping) -> list[Track]:
+        """Return the tracks of the queue items around an index that play as part of the album."""
         queues = self.mass.player_queues
-        queue_id = queue_item.queue_id
-        if (index := queues.index_by_id(queue_id, queue_item.queue_item_id)) is None:
-            return []
         tracks: set[Track] = set()
         for start, step in ((index, -1), (index + 1, 1)):
             position = start

@@ -770,7 +770,9 @@ async def test_the_loudness_of_an_album_is_worked_out_from_what_the_queue_plays_
         if name.startswith("*"):
             return _played_from(queue_item, _track(name[1:]), ALBUM)
         album = OTHER_ALBUM if name.startswith("b") else ALBUM
-        return _played_from(MagicMock(), _track(name.lstrip("~")), album, name.startswith("~"))
+        entry = _played_from(MagicMock(), _track(name.lstrip("~")), album, name.startswith("~"))
+        entry.streamdetails = None
+        return entry
 
     harness.queue = [_entry(name) for name in queue]
 
@@ -780,6 +782,37 @@ async def test_the_loudness_of_an_album_is_worked_out_from_what_the_queue_plays_
     assert sorted(track.item_id for track in tracks) == expected
     # the queue alone tells what plays of the album
     assert harness.mass.music.albums.mock_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("album", "previous_started", "previous_loudness_album", "expected"),
+    [
+        pytest.param(ALBUM, True, None, [], id="it started without the album's value"),
+        pytest.param(ALBUM, True, ALBUM_LOUDNESS, ["volume=-2.0dB"], id="it started with it"),
+        pytest.param(ALBUM, False, None, ["volume=-2.0dB"], id="it was skipped before it started"),
+        pytest.param(OTHER_ALBUM, True, None, ["volume=-2.0dB"], id="it is of another album"),
+    ],
+)
+async def test_an_album_run_plays_on_as_it_started(
+    harness: _Harness,
+    album: ItemMapping,
+    previous_started: bool,
+    previous_loudness_album: float | None,
+    expected: list[str],
+) -> None:
+    """A track plays without the album's value when the item before it in the run did."""
+    harness.preference = VolumeNormalizationMode.MEASUREMENT_ONLY
+    queue_item = harness.album_item()
+    previous = _played_from(MagicMock(), _track("a0"), album)
+    previous.streamdetails = harness.stream_details()
+    previous.streamdetails.loudness_album = previous_loudness_album
+    if previous_started:
+        previous.streamdetails.volume_normalization_gain_correct = 0.0
+    harness.queue = [previous, queue_item]
+
+    assert await harness.stream_filters(queue_item) == expected
+    assert harness.album_loudness.await_count == (1 if expected else 0)
 
 
 @pytest.mark.asyncio
