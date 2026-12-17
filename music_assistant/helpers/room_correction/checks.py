@@ -907,15 +907,19 @@ def _step_shapes(
 
 
 def _pick_pilot_freqs(x: FloatArray, fs: int) -> dict[str, float]:
-    """Pick each pilot at the strongest response within 4% of nominal, from pink noise."""
+    """Pick each pilot at the strongest response within 4% of nominal, off a peak, from pink noise."""
     if len(x) < WELCH_SEG:
         return dict(DEFAULT_PILOT_FREQS)
     f, p = sig.welch(x, fs, nperseg=WELCH_SEG)
     response = p * np.maximum(f, 1.0)
+    # a pilot on the bin of a room mode leaves the mode's ringing in the sweeps, so it gets no cut
+    peak = np.zeros(len(f), dtype=bool)
+    peak[1:-1] = (response[1:-1] > response[:-2]) & (response[1:-1] > response[2:])
     picked = {}
     for key, nominal in DEFAULT_PILOT_FREQS.items():
         near = (f >= nominal * (1 - PILOT_PICK_SPAN)) & (f <= nominal * (1 + PILOT_PICK_SPAN))
-        picked[key] = float(f[near][np.argmax(response[near])])
+        candidates = near & ~peak if (near & ~peak).any() else near
+        picked[key] = float(f[candidates][np.argmax(response[candidates])])
     return picked
 
 
