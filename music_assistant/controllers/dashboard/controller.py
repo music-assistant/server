@@ -41,12 +41,23 @@ ALL_DASHBOARD_TYPES = frozenset(t for t in DashboardType if t != DashboardType.U
 # the frontend's router leaves these literal in a query value; escaped, it never matches
 ROUTE_SAFE_CHARS = ":!'()*@,;$/"
 
-# the only preference namespace a dashboard viewer is handed
-VIEWER_PREFERENCE_PREFIX = "visualizer_"
-
 # route query param carrying the per-session secret that authorizes viewer_preferences
 VIEWER_KEY_PARAM = "viewer_key"
 VIEWER_KEY_BYTES = 16
+
+# the Now Playing dashboard's own setting, available without any plugin
+NOW_PLAYING_WAVEFORM_KEY = "dashboard.now_playing.show_waveform"
+
+
+@dataclass
+class _Cast:
+    """A dashboard cast: its public session plus what stays private to the controller."""
+
+    session: DashboardSession
+    # secret carried in the launched url, authorizes viewer_preferences
+    viewer_key: str
+    # the user who cast it, whose preferences the viewer follows
+    owner_id: str | None
 
 
 @dataclass
@@ -72,11 +83,15 @@ class DashboardController(CoreController):
         self.manifest.description = "Casts Music Assistant dashboards to display devices."
         self.manifest.documentation = CORE_DOCS_URL
         self._dashboards: dict[str, _RegisteredDashboard] = {}
-        self._sessions: dict[str, DashboardSession] = {}
-        # who cast each session: dashboard viewers follow that user's visualizer preferences
-        self._session_owners: dict[str, str] = {}
-        # dashboard_id -> secret in the launched url; kept out of sessions, which are listed
-        self._viewer_keys: dict[str, str] = {}
+        # casts on screen, listed as sessions
+        self._casts: dict[str, _Cast] = {}
+        # launches in flight; each one suspends the key of the cast it replaces
+        self._pending_casts: dict[str, _Cast] = {}
+        self._settings_providers: list[tuple[DashboardType, frozenset[str]]] = []
+        self.register_settings_provider(
+            DashboardType.NOW_PLAYING, frozenset({NOW_PLAYING_WAVEFORM_KEY})
+        )
+        mass.webserver.auth.subscribe_user_preferences_changed(self.notify_user_preferences_changed)
 
     @api_command("dashboard/register")
     async def register_dashboard(
@@ -165,7 +180,7 @@ class DashboardController(CoreController):
     @api_command("dashboard/sessions")
     async def get_dashboard_sessions(self) -> list[DashboardSession]:
         """Return all active dashboard cast sessions."""
-        return list(self._sessions.values())
+        return self._list_sessions()
 
     @api_command("dashboard/show", required_scope=Scope.USERS_INVITE)
     async def show_dashboard(
@@ -200,18 +215,16 @@ class DashboardController(CoreController):
             dashboard=dashboard,
             player_id=player_id,
         )
-
-        # every show gets a fresh viewer key, so a replaced cast's url stops working;
-        # the endpoint's url resolution below mints it
-        previous_key = self._viewer_keys.pop(dashboard_id, None)
-        # bound before the launch: its new key is usable as soon as the url is out,
-        # and must never read the previous caster's preferences
-        previous_owner = self._session_owners.get(dashboard_id)
-        previous_session = self._sessions.get(dashboard_id)
         user = get_current_user()
-        _set_or_pop(self._session_owners, dashboard_id, user.user_id if user else None)
+        # a fresh key per show, so a replaced cast's url stops working; the viewer can be up
+        # with it before the launch returns, and must read this caster's preferences
+        cast = _Cast(
+            session=session,
+            viewer_key=secrets.token_urlsafe(VIEWER_KEY_BYTES),
+            owner_id=user.user_id if user else None,
+        )
+        self._pending_casts[dashboard_id] = cast
 
-        shown = False
         try:
             if registration.on_show is not None:
                 # the consumer resolves its own url if needed; raises before showing on failure
@@ -221,19 +234,17 @@ class DashboardController(CoreController):
                 self.mass.signal_event(
                     EventType.DASHBOARD_SHOW, object_id=dashboard_id, data=session
                 )
-            shown = True
-        finally:
-            # unless a hide or unregister during the launch cleared the dashboard,
-            # the previous cast is still on screen: give it back its key and owner
-            if (
-                not shown
-                and self._dashboards.get(dashboard_id) is registration
-                and self._sessions.get(dashboard_id) is previous_session
-            ):
-                _set_or_pop(self._viewer_keys, dashboard_id, previous_key)
-                _set_or_pop(self._session_owners, dashboard_id, previous_owner)
+        except BaseException:
+            # the previous cast is still on screen and gets its key back
+            if self._pending_casts.get(dashboard_id) is cast:
+                del self._pending_casts[dashboard_id]
+            raise
 
-        self._sessions[dashboard_id] = session
+        # a hide or a newer show during the launch took the slot
+        if self._pending_casts.get(dashboard_id) is not cast:
+            return
+        del self._pending_casts[dashboard_id]
+        self._casts[dashboard_id] = cast
         self._signal_sessions_updated()
 
     @api_command("dashboard/hide", required_scope=Scope.USERS_INVITE)
@@ -267,30 +278,30 @@ class DashboardController(CoreController):
         viewer_key: str,
     ) -> dict[str, Any]:
         """
-        Return the visualizer preferences a dashboard viewer should render with.
+        Return the dashboard settings a dashboard viewer should render with.
 
         A dashboard session runs as the shared viewer user, which has no
         preferences and no way to set any; it follows the preferences of the
         user who cast it instead. PROVIDERS_READ (held by guests) so the
         viewer itself can read this, and the viewer_key from its launched url is what
-        authorizes it; only visualizer settings are exposed.
+        authorizes it. Only the saved values of the settings registered for the
+        cast's dashboard type are returned; unset settings are left out.
 
         :param dashboard_id: The viewer's own dashboard id, carried in the launched
             url; identifies its session when several displays show the same dashboard.
         :param viewer_key: The session's secret, carried in the launched url.
         :raises InsufficientPermissions: If the dashboard has no viewer key or it does not match.
         """
-        stored_key = self._viewer_keys.get(dashboard_id)
-        if stored_key is None or not secrets.compare_digest(stored_key, viewer_key):
+        cast = self._current_cast(dashboard_id)
+        if cast is None or not secrets.compare_digest(cast.viewer_key, viewer_key):
             msg = "Insufficient permissions to read viewer preferences"
             raise InsufficientPermissions(msg)
-        owner_id = self._session_owners.get(dashboard_id)
-        if owner_id is None:
+        if cast.owner_id is None:
             return {}
-        owner = await self.mass.webserver.auth.get_user(owner_id)
+        owner = await self.mass.webserver.auth.get_user(cast.owner_id)
         if owner is None:
             return {}
-        return _viewer_preferences(owner.preferences)
+        return _filter_preferences(owner.preferences, self._settings_keys(cast.session.dashboard))
 
     @api_command("dashboard/get_url")
     async def get_url_for_dashboard(
@@ -346,6 +357,29 @@ class DashboardController(CoreController):
 
         return unregister
 
+    def register_settings_provider(
+        self, dashboard: DashboardType, keys: frozenset[str]
+    ) -> Callable[[], None]:
+        """
+        Hand viewers of a dashboard type the casting user's saved values for these preferences.
+
+        Viewers re-fetch `dashboard/viewer_preferences` on the sessions-updated event,
+        so registering or unregistering reaches a showing display live.
+
+        :param dashboard: Dashboard type whose viewers read these preferences.
+        :param keys: User preference keys to hand those viewers.
+        :return: Callable that removes the registration again.
+        """
+        registration = (dashboard, keys)
+        self._settings_providers.append(registration)
+        self._signal_settings_changed(dashboard)
+
+        def unregister() -> None:
+            self._settings_providers.remove(registration)
+            self._signal_settings_changed(dashboard)
+
+        return unregister
+
     def handle_client_disconnected(self, client_id: str) -> None:
         """Drop all dashboard registrations (and sessions) owned by a disconnected client."""
         stale_ids = [
@@ -373,7 +407,7 @@ class DashboardController(CoreController):
         current: dict[str, Any] | None,
     ) -> None:
         """
-        Signal active dashboard sessions when their owner's visualizer preferences changed.
+        Signal active dashboard sessions when their owner changed a setting their viewers read.
 
         Viewers re-fetch `dashboard/viewer_preferences` on the sessions-updated
         event, so a preference change reaches a cast display live.
@@ -382,22 +416,27 @@ class DashboardController(CoreController):
         :param previous: The user's preferences before the update.
         :param current: The user's preferences after the update.
         """
-        if _viewer_preferences(previous) == _viewer_preferences(current):
-            return
-        if user_id in self._session_owners.values():
-            self._signal_sessions_updated()
+        for cast in self._active_casts():
+            if cast.owner_id != user_id:
+                continue
+            keys = self._settings_keys(cast.session.dashboard)
+            if _filter_preferences(previous, keys) != _filter_preferences(current, keys):
+                self._signal_sessions_updated()
+                return
 
     def end_session(self, dashboard_id: str, reason: str) -> None:
         """
         End the active session for an endpoint that stopped showing its dashboard.
 
+        A launch still in flight on the endpoint is left alone.
+
         :param dashboard_id: Id of a registered dashboard endpoint.
         :param reason: Human-readable cause, logged as a warning.
         """
-        session = self._forget_session(dashboard_id)
-        if session is None:
+        cast = self._casts.pop(dashboard_id, None)
+        if cast is None:
             return
-        self.logger.warning("Dashboard session on %s ended: %s", session.name, reason)
+        self.logger.warning("Dashboard session on %s ended: %s", cast.session.name, reason)
         self._signal_sessions_updated()
 
     async def resolve_dashboard_url(
@@ -474,8 +513,11 @@ class DashboardController(CoreController):
             for dashboard_id, registration in self._dashboards.items():
                 if registration.client_id != client_id:
                     continue
-                session = self._sessions.get(dashboard_id)
-                if session is None or session.dashboard != dashboard:
+                cast = self._casts.get(dashboard_id)
+                if cast is None:
+                    continue
+                session = cast.session
+                if session.dashboard != dashboard:
                     continue
                 if dashboard == DashboardType.NOW_PLAYING and session.player_id != player_id:
                     continue
@@ -509,7 +551,7 @@ class DashboardController(CoreController):
         :param dashboard: Dashboard to show.
         :param player_id: Player to show, required when dashboard is NOW_PLAYING.
         :param dashboard_id: When given, carried as a route query param so the viewer
-            can identify its own session, plus its secret viewer key.
+            can identify its own session, plus the secret viewer key of its current cast.
         :raises InvalidCommand: If dashboard is NOW_PLAYING without a player_id, or unsupported.
         """
         query: dict[str, str] = {}
@@ -530,10 +572,8 @@ class DashboardController(CoreController):
             raise InvalidCommand(msg)
         if dashboard_id is not None:
             query["dashboard_id"] = dashboard_id
-            # setdefault: re-resolving must not invalidate the key a showing display carries
-            query[VIEWER_KEY_PARAM] = self._viewer_keys.setdefault(
-                dashboard_id, secrets.token_urlsafe(VIEWER_KEY_BYTES)
-            )
+            if (cast := self._current_cast(dashboard_id)) is not None:
+                query[VIEWER_KEY_PARAM] = cast.viewer_key
         if not query:
             return route
         return f"{route}?{urlencode(query, safe=ROUTE_SAFE_CHARS)}"
@@ -551,33 +591,38 @@ class DashboardController(CoreController):
 
     def _signal_sessions_updated(self) -> None:
         """Signal the current list of dashboard cast sessions to subscribers."""
-        self.mass.signal_event(
-            EventType.DASHBOARD_SESSIONS_UPDATED, data=list(self._sessions.values())
+        self.mass.signal_event(EventType.DASHBOARD_SESSIONS_UPDATED, data=self._list_sessions())
+
+    def _signal_settings_changed(self, dashboard: DashboardType) -> None:
+        """Signal sessions updated when a cast of this dashboard type is active."""
+        if any(cast.session.dashboard == dashboard for cast in self._active_casts()):
+            self._signal_sessions_updated()
+
+    def _list_sessions(self) -> list[DashboardSession]:
+        """Return the public sessions of the casts on screen."""
+        return [cast.session for cast in self._casts.values()]
+
+    def _current_cast(self, dashboard_id: str) -> _Cast | None:
+        """Return the cast whose viewer key is valid: a launch in flight, else the one on screen."""
+        return self._pending_casts.get(dashboard_id) or self._casts.get(dashboard_id)
+
+    def _active_casts(self) -> list[_Cast]:
+        """Return all casts on screen or being launched."""
+        return [*self._casts.values(), *self._pending_casts.values()]
+
+    def _settings_keys(self, dashboard: DashboardType) -> frozenset[str]:
+        """Return all preference keys registered for a dashboard type."""
+        return frozenset().union(
+            *(keys for registered, keys in self._settings_providers if registered == dashboard)
         )
 
     def _forget_session(self, dashboard_id: str) -> DashboardSession | None:
-        """Drop a dashboard's session, owner and viewer key, returning the session if any."""
-        self._session_owners.pop(dashboard_id, None)
-        self._viewer_keys.pop(dashboard_id, None)
-        return self._sessions.pop(dashboard_id, None)
+        """Drop a dashboard's cast and any launch in flight, returning the shown session if any."""
+        self._pending_casts.pop(dashboard_id, None)
+        cast = self._casts.pop(dashboard_id, None)
+        return cast.session if cast else None
 
 
-def _set_or_pop(mapping: dict[str, str], key: str, value: str | None) -> None:
-    """Store value under key, or drop the key when value is None."""
-    if value is None:
-        mapping.pop(key, None)
-    else:
-        mapping[key] = value
-
-
-def _viewer_preferences(preferences: dict[str, Any] | None) -> dict[str, Any]:
-    """
-    Return the visualizer subset of a user's preferences, the only part a viewer is shown.
-
-    :param preferences: A user's full preferences, or None when they have none.
-    """
-    return {
-        key: value
-        for key, value in (preferences or {}).items()
-        if key.startswith(VIEWER_PREFERENCE_PREFIX)
-    }
+def _filter_preferences(preferences: dict[str, Any] | None, keys: frozenset[str]) -> dict[str, Any]:
+    """Return the saved values of the given keys from a user's preferences."""
+    return {key: value for key, value in (preferences or {}).items() if key in keys}

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -21,30 +22,49 @@ from music_assistant.controllers.dashboard import DashboardController
 from music_assistant.controllers.dashboard.controller import (
     ALL_DASHBOARD_TYPES,
     DASHBOARD_VIEWER_USERNAME,
+    NOW_PLAYING_WAVEFORM_KEY,
     VIEWER_KEY_PARAM,
+    _Cast,
     _RegisteredDashboard,
 )
 from music_assistant.mass import MusicAssistant
 
 VIEWER_KEY = "test-viewer-key"
+PARTY_KEY = "dashboard.party.show_visualizer"
 
 
 def _make_controller() -> DashboardController:
-    """Build a DashboardController instance without running its (network-touching) __init__."""
-    controller = DashboardController.__new__(DashboardController)
-    controller.mass = MagicMock()
-    controller.logger = MagicMock()
-    controller._dashboards = {}
-    controller._sessions = {}
-    controller._session_owners = {}
-    controller._viewer_keys = {}
+    """Build a DashboardController on a mocked mass."""
+    mass = MagicMock()
+    mass.config.get_raw_core_config_value.return_value = "GLOBAL"
     # neither casting mechanism configured by default: individual tests opt in
-    controller.mass.webserver.base_url = ""
-    controller.mass.webserver.external_url = None
-    controller.mass.webserver.remote_access.is_enabled = False
-    controller.mass.webserver.remote_access.remote_id = ""
-    controller.mass.version = "0.0.0"
+    mass.webserver.base_url = ""
+    mass.webserver.external_url = None
+    mass.webserver.remote_access.is_enabled = False
+    mass.webserver.remote_access.remote_id = ""
+    mass.version = "0.0.0"
+    controller = DashboardController(mass)
+    controller.logger = MagicMock()
     return controller
+
+
+def _add_cast(
+    controller: DashboardController,
+    dashboard_id: str = "dash1",
+    dashboard: DashboardType = DashboardType.PARTY,
+    *,
+    owner_id: str | None = None,
+    viewer_key: str = VIEWER_KEY,
+    player_id: str | None = None,
+) -> DashboardSession:
+    """Put a cast on screen for dashboard_id and return its public session."""
+    session = DashboardSession(
+        dashboard_id=dashboard_id, name="Living Room", dashboard=dashboard, player_id=player_id
+    )
+    controller._casts[dashboard_id] = _Cast(
+        session=session, viewer_key=viewer_key, owner_id=owner_id
+    )
+    return session
 
 
 def _query(url: str) -> dict[str, str]:
@@ -210,6 +230,7 @@ async def test_resolve_dashboard_url_embeds_dashboard_id(
     """The endpoint's dashboard id rides along in the route so the viewer knows its session."""
     controller = _make_controller()
     controller.mass.webserver.base_url = "https://mass.example.com"  # type: ignore[misc]
+    _add_cast(controller, "chromecast_abc", dashboard, player_id=player_id)
 
     with patch.object(
         DashboardController, "_get_dashboard_code", AsyncMock(return_value="code456")
@@ -220,29 +241,29 @@ async def test_resolve_dashboard_url_embeds_dashboard_id(
 
     path = _query(url)["path"]
     assert path.startswith(expected_path)
-    assert VIEWER_KEY_PARAM in _route_query(url)
+    assert _route_query(url)[VIEWER_KEY_PARAM] == VIEWER_KEY
 
 
 async def test_resolve_dashboard_url_viewer_key_is_stable_until_the_session_ends() -> None:
     """Re-resolving keeps the key a showing display carries; hiding drops it."""
     controller = _make_controller()
     controller.mass.webserver.base_url = "https://mass.example.com"  # type: ignore[misc]
+    _add_cast(controller)
 
-    async def resolve() -> str:
+    async def resolve() -> str | None:
         with patch.object(
             DashboardController, "_get_dashboard_code", AsyncMock(return_value="code456")
         ):
             url = await controller.resolve_dashboard_url(
                 DashboardType.PARTY, None, dashboard_id="dash1"
             )
-        return _route_query(url)[VIEWER_KEY_PARAM]
+        return _route_query(url).get(VIEWER_KEY_PARAM)
 
-    first = await resolve()
-    assert first
-    assert await resolve() == first
+    assert await resolve() == VIEWER_KEY
+    assert await resolve() == VIEWER_KEY
 
     await controller.hide_dashboard("dash1")
-    assert await resolve() != first
+    assert await resolve() is None
 
 
 async def test_resolve_dashboard_url_rejects_unknown_dashboard_type() -> None:
@@ -468,10 +489,7 @@ async def test_unregister_dashboard_removes_registration_and_session() -> None:
     controller = _make_controller()
     device = DashboardDevice(dashboard_id="dash1", name="Living Room")
     controller._dashboards["dash1"] = _RegisteredDashboard(device=device, client_id="client1")
-    controller._sessions["dash1"] = DashboardSession(
-        dashboard_id="dash1", name="Living Room", dashboard=DashboardType.PARTY
-    )
-    controller._session_owners["dash1"] = "user-1"
+    _add_cast(controller, owner_id="user-1")
 
     with patch(
         "music_assistant.controllers.dashboard.controller.get_current_client_id",
@@ -480,8 +498,7 @@ async def test_unregister_dashboard_removes_registration_and_session() -> None:
         await controller.unregister_dashboard("dash1")
 
     assert "dash1" not in controller._dashboards
-    assert "dash1" not in controller._sessions
-    assert "dash1" not in controller._session_owners
+    assert "dash1" not in controller._casts
     controller.mass.signal_event.assert_any_call(  # type: ignore[attr-defined]
         EventType.DASHBOARDS_UPDATED, data=[]
     )
@@ -641,7 +658,7 @@ async def test_show_dashboard_callback_path_invokes_on_show() -> None:
     # the controller no longer resolves the url; the consumer does that itself
     on_show.assert_awaited_once_with(DashboardType.PARTY, None)
 
-    session = controller._sessions["dash1"]
+    session = controller._casts["dash1"].session
     assert session == DashboardSession(
         dashboard_id="dash1", name="Living Room", dashboard=DashboardType.PARTY
     )
@@ -662,7 +679,7 @@ async def test_show_dashboard_callback_error_propagates_without_storing_session(
     with pytest.raises(MusicAssistantError):
         await controller.show_dashboard("dash1", DashboardType.PARTY)
 
-    assert "dash1" not in controller._sessions
+    assert "dash1" not in controller._casts
     controller.mass.signal_event.assert_not_called()  # type: ignore[attr-defined]
 
 
@@ -688,6 +705,17 @@ def _register_resolving_endpoint(controller: DashboardController, keys: list[str
     controller._dashboards["dash1"] = _RegisteredDashboard(device=device, on_show=on_show)
 
 
+def _register_endpoint(
+    controller: DashboardController,
+    on_show: Callable[[DashboardType, str | None], Awaitable[None]],
+) -> None:
+    """Register dash1 as an in-server endpoint for every dashboard type."""
+    device = DashboardDevice(
+        dashboard_id="dash1", name="Living Room", supported_types=set(ALL_DASHBOARD_TYPES)
+    )
+    controller._dashboards["dash1"] = _RegisteredDashboard(device=device, on_show=on_show)
+
+
 async def _viewer_prefs_allowed(controller: DashboardController, key: str) -> bool:
     """Whether the given key authorizes reading dash1's viewer preferences."""
     controller.mass.webserver.auth.get_user = AsyncMock(  # type: ignore[method-assign]
@@ -706,10 +734,12 @@ async def test_show_dashboard_rotates_the_viewer_key_on_every_show() -> None:
     keys: list[str] = []
     _register_resolving_endpoint(controller, keys)
 
-    await controller.show_dashboard("dash1", DashboardType.PARTY)
-    controller._session_owners["dash1"] = "user-1"
-    await controller.show_dashboard("dash1", DashboardType.PARTY)
-    controller._session_owners["dash1"] = "user-1"
+    with patch(
+        "music_assistant.controllers.dashboard.controller.get_current_user",
+        return_value=_owner_user("user-1", None),
+    ):
+        await controller.show_dashboard("dash1", DashboardType.PARTY)
+        await controller.show_dashboard("dash1", DashboardType.PARTY)
 
     first, second = keys
     assert first != second
@@ -721,10 +751,11 @@ async def test_replacing_show_never_serves_the_previous_casters_preferences() ->
     """A viewer up with the new key while the launch is still running reads the new caster."""
     controller = _make_controller()
     controller.mass.webserver.base_url = "https://mass.example.com"  # type: ignore[misc]
-    controller._session_owners["dash1"] = "user-1"
+    controller.register_settings_provider(DashboardType.PARTY, frozenset({PARTY_KEY}))
+    _add_cast(controller, owner_id="user-1")
     users = {
-        "user-1": _owner_user("user-1", {"visualizer_preset": "previous caster"}),
-        "user-2": _owner_user("user-2", {"visualizer_preset": "new caster"}),
+        "user-1": _owner_user("user-1", {PARTY_KEY: False}),
+        "user-2": _owner_user("user-2", {PARTY_KEY: True}),
     }
     controller.mass.webserver.auth.get_user = AsyncMock(side_effect=users.get)  # type: ignore[method-assign]
     seen: list[dict[str, Any]] = []
@@ -744,7 +775,7 @@ async def test_replacing_show_never_serves_the_previous_casters_preferences() ->
     ):
         await controller.show_dashboard("dash1", DashboardType.PARTY)
 
-    assert seen == [{"visualizer_preset": "new caster"}]
+    assert seen == [{PARTY_KEY: True}]
 
 
 async def test_failed_show_leaves_the_previous_cast_its_key_and_owner() -> None:
@@ -752,11 +783,15 @@ async def test_failed_show_leaves_the_previous_cast_its_key_and_owner() -> None:
     controller = _make_controller()
     keys: list[str] = []
     _register_resolving_endpoint(controller, keys)
-    await controller.show_dashboard("dash1", DashboardType.PARTY)
-    controller._session_owners["dash1"] = "user-1"
+    with patch(
+        "music_assistant.controllers.dashboard.controller.get_current_user",
+        return_value=_owner_user("user-1", None),
+    ):
+        await controller.show_dashboard("dash1", DashboardType.PARTY)
+    previous_session = controller._casts["dash1"].session
 
     async def failing_on_show(_dashboard: DashboardType, _player_id: str | None) -> None:
-        await _resolve_key(controller)
+        keys.append(await _resolve_key(controller))
         raise MusicAssistantError("launch failed")
 
     controller._dashboards["dash1"].on_show = failing_on_show
@@ -769,8 +804,11 @@ async def test_failed_show_leaves_the_previous_cast_its_key_and_owner() -> None:
     ):
         await controller.show_dashboard("dash1", DashboardType.PARTY)
 
-    assert controller._viewer_keys["dash1"] == keys[0]
-    assert controller._session_owners["dash1"] == "user-1"
+    assert controller._casts["dash1"].viewer_key == keys[0]
+    assert controller._casts["dash1"].owner_id == "user-1"
+    assert await controller.get_dashboard_sessions() == [previous_session]
+    assert await _viewer_prefs_allowed(controller, keys[0])
+    assert not await _viewer_prefs_allowed(controller, keys[1])
 
 
 async def test_failed_show_after_a_hide_mid_launch_restores_nothing() -> None:
@@ -779,7 +817,6 @@ async def test_failed_show_after_a_hide_mid_launch_restores_nothing() -> None:
     keys: list[str] = []
     _register_resolving_endpoint(controller, keys)
     await controller.show_dashboard("dash1", DashboardType.PARTY)
-    controller._session_owners["dash1"] = "user-1"
 
     async def hidden_then_failing_on_show(
         _dashboard: DashboardType, _player_id: str | None
@@ -792,8 +829,72 @@ async def test_failed_show_after_a_hide_mid_launch_restores_nothing() -> None:
     with pytest.raises(MusicAssistantError):
         await controller.show_dashboard("dash1", DashboardType.PARTY)
 
-    assert "dash1" not in controller._viewer_keys
-    assert "dash1" not in controller._session_owners
+    assert "dash1" not in controller._casts
+    assert "dash1" not in controller._pending_casts
+
+
+async def test_a_launch_completing_after_a_hide_stays_hidden() -> None:
+    """A launch that succeeds after a hide during it does not bring the cast back."""
+    controller = _make_controller()
+
+    async def hidden_on_show(_dashboard: DashboardType, _player_id: str | None) -> None:
+        await controller.hide_dashboard("dash1")
+
+    _register_endpoint(controller, hidden_on_show)
+
+    await controller.show_dashboard("dash1", DashboardType.PARTY)
+
+    assert "dash1" not in controller._casts
+    assert "dash1" not in controller._pending_casts
+
+
+async def test_a_launch_completing_after_a_newer_show_keeps_the_newer_cast() -> None:
+    """A stale launch completion never overwrites the cast that replaced it."""
+    controller = _make_controller()
+
+    async def on_show(dashboard: DashboardType, _player_id: str | None) -> None:
+        if dashboard == DashboardType.PARTY:
+            await controller.show_dashboard("dash1", DashboardType.MUSIC_QUIZ)
+
+    _register_endpoint(controller, on_show)
+
+    await controller.show_dashboard("dash1", DashboardType.PARTY)
+
+    assert controller._casts["dash1"].session.dashboard == DashboardType.MUSIC_QUIZ
+    assert "dash1" not in controller._pending_casts
+
+
+async def test_a_launch_in_flight_is_listed_only_once_it_succeeds() -> None:
+    """While a launch runs, sessions still list the cast that is on screen."""
+    controller = _make_controller()
+    previous_session = _add_cast(controller)
+    listed: list[list[DashboardSession]] = []
+
+    async def on_show(_dashboard: DashboardType, _player_id: str | None) -> None:
+        listed.append(await controller.get_dashboard_sessions())
+
+    _register_endpoint(controller, on_show)
+
+    await controller.show_dashboard("dash1", DashboardType.MUSIC_QUIZ)
+
+    assert listed == [[previous_session]]
+    assert await controller.get_dashboard_sessions() == [controller._casts["dash1"].session]
+    assert controller._casts["dash1"].session.dashboard == DashboardType.MUSIC_QUIZ
+
+
+async def test_end_session_during_a_launch_keeps_the_launch() -> None:
+    """The replaced cast ending mid-launch does not cancel the launch that replaced it."""
+    controller = _make_controller()
+    _add_cast(controller)
+
+    async def on_show(_dashboard: DashboardType, _player_id: str | None) -> None:
+        controller.end_session("dash1", "the receiver app was closed")
+
+    _register_endpoint(controller, on_show)
+
+    await controller.show_dashboard("dash1", DashboardType.MUSIC_QUIZ)
+
+    assert controller._casts["dash1"].session.dashboard == DashboardType.MUSIC_QUIZ
 
 
 async def test_get_url_between_shows_keeps_the_current_viewer_key() -> None:
@@ -831,7 +932,7 @@ async def test_show_dashboard_api_path_emits_event_without_url() -> None:
         if call.args[0] == EventType.DASHBOARD_SHOW
     )
     assert show_call.kwargs == {"object_id": "dash1", "data": session}
-    assert controller._sessions["dash1"] == session
+    assert controller._casts["dash1"].session == session
 
 
 async def test_show_dashboard_api_path_now_playing_requires_player_id() -> None:
@@ -845,7 +946,7 @@ async def test_show_dashboard_api_path_now_playing_requires_player_id() -> None:
     with pytest.raises(InvalidCommand):
         await controller.show_dashboard("dash1", DashboardType.NOW_PLAYING)
 
-    assert "dash1" not in controller._sessions
+    assert "dash1" not in controller._casts
     controller.mass.signal_event.assert_not_called()  # type: ignore[attr-defined]
 
 
@@ -873,14 +974,12 @@ async def test_hide_dashboard_callback_path_invokes_on_hide() -> None:
     device = DashboardDevice(dashboard_id="dash1", name="Living Room")
     on_hide = AsyncMock()
     controller._dashboards["dash1"] = _RegisteredDashboard(device=device, on_hide=on_hide)
-    controller._sessions["dash1"] = DashboardSession(
-        dashboard_id="dash1", name="Living Room", dashboard=DashboardType.PARTY
-    )
+    _add_cast(controller, "dash1", DashboardType.PARTY)
 
     await controller.hide_dashboard("dash1")
 
     on_hide.assert_awaited_once()
-    assert "dash1" not in controller._sessions
+    assert "dash1" not in controller._casts
     controller.mass.signal_event.assert_called_once_with(  # type: ignore[attr-defined]
         EventType.DASHBOARD_SESSIONS_UPDATED, data=[]
     )
@@ -892,13 +991,11 @@ async def test_hide_dashboard_callback_error_is_swallowed() -> None:
     device = DashboardDevice(dashboard_id="dash1", name="Living Room")
     on_hide = AsyncMock(side_effect=MusicAssistantError("nothing to hide"))
     controller._dashboards["dash1"] = _RegisteredDashboard(device=device, on_hide=on_hide)
-    controller._sessions["dash1"] = DashboardSession(
-        dashboard_id="dash1", name="Living Room", dashboard=DashboardType.PARTY
-    )
+    _add_cast(controller, "dash1", DashboardType.PARTY)
 
     await controller.hide_dashboard("dash1")  # should not raise
 
-    assert "dash1" not in controller._sessions
+    assert "dash1" not in controller._casts
 
 
 async def test_hide_dashboard_api_path_emits_event() -> None:
@@ -906,9 +1003,7 @@ async def test_hide_dashboard_api_path_emits_event() -> None:
     controller = _make_controller()
     device = DashboardDevice(dashboard_id="dash1", name="Living Room")
     controller._dashboards["dash1"] = _RegisteredDashboard(device=device)
-    controller._sessions["dash1"] = DashboardSession(
-        dashboard_id="dash1", name="Living Room", dashboard=DashboardType.PARTY
-    )
+    _add_cast(controller, "dash1", DashboardType.PARTY)
 
     await controller.hide_dashboard("dash1")
 
@@ -918,7 +1013,7 @@ async def test_hide_dashboard_api_path_emits_event() -> None:
     controller.mass.signal_event.assert_any_call(  # type: ignore[attr-defined]
         EventType.DASHBOARD_SESSIONS_UPDATED, data=[]
     )
-    assert "dash1" not in controller._sessions
+    assert "dash1" not in controller._casts
 
 
 async def test_hide_dashboard_unknown_id_is_graceful_noop() -> None:
@@ -940,14 +1035,12 @@ async def test_end_session_removes_session_and_logs_warning(
     controller.logger = logging.getLogger("test.dashboard")
     device = DashboardDevice(dashboard_id="dash1", name="Living Room")
     controller._dashboards["dash1"] = _RegisteredDashboard(device=device)
-    controller._sessions["dash1"] = DashboardSession(
-        dashboard_id="dash1", name="Living Room", dashboard=DashboardType.PARTY
-    )
+    _add_cast(controller, "dash1", DashboardType.PARTY)
 
     with caplog.at_level(logging.WARNING, logger="test.dashboard"):
         controller.end_session("dash1", "the receiver app was closed")
 
-    assert "dash1" not in controller._sessions
+    assert "dash1" not in controller._casts
     controller.mass.signal_event.assert_called_once_with(  # type: ignore[attr-defined]
         EventType.DASHBOARD_SESSIONS_UPDATED, data=[]
     )
@@ -967,10 +1060,7 @@ async def test_end_session_unknown_id_is_noop() -> None:
 async def test_get_dashboard_sessions_returns_stored_sessions() -> None:
     """The sessions command returns all currently tracked sessions."""
     controller = _make_controller()
-    session = DashboardSession(
-        dashboard_id="dash1", name="Living Room", dashboard=DashboardType.PARTY
-    )
-    controller._sessions["dash1"] = session
+    session = _add_cast(controller)
 
     sessions = await controller.get_dashboard_sessions()
 
@@ -1019,9 +1109,7 @@ async def test_get_url_for_dashboard_allows_owner_with_matching_session() -> Non
     controller.mass.webserver.base_url = "https://mass.example.com"  # type: ignore[misc]
     device = DashboardDevice(dashboard_id="dash1", name="Living Room")
     controller._dashboards["dash1"] = _RegisteredDashboard(device=device, client_id="client1")
-    controller._sessions["dash1"] = DashboardSession(
-        dashboard_id="dash1", name="Living Room", dashboard=DashboardType.PARTY
-    )
+    _add_cast(controller, "dash1", DashboardType.PARTY)
 
     with (
         patch(
@@ -1041,7 +1129,7 @@ async def test_get_url_for_dashboard_allows_owner_with_matching_session() -> Non
     assert _query(url)["dashboard"] == "code456"
     route_query = _route_query(url)
     assert route_query["dashboard_id"] == "dash1"
-    assert route_query[VIEWER_KEY_PARAM] == controller._viewer_keys["dash1"]
+    assert route_query[VIEWER_KEY_PARAM] == VIEWER_KEY
 
 
 async def test_get_url_for_dashboard_rejects_owner_without_session() -> None:
@@ -1071,12 +1159,7 @@ async def test_get_url_for_dashboard_now_playing_session_must_match_player() -> 
     controller.mass.webserver.base_url = "https://mass.example.com"  # type: ignore[misc]
     device = DashboardDevice(dashboard_id="dash1", name="Living Room")
     controller._dashboards["dash1"] = _RegisteredDashboard(device=device, client_id="client1")
-    controller._sessions["dash1"] = DashboardSession(
-        dashboard_id="dash1",
-        name="Living Room",
-        dashboard=DashboardType.NOW_PLAYING,
-        player_id="player1",
-    )
+    _add_cast(controller, dashboard=DashboardType.NOW_PLAYING, player_id="player1")
 
     with (
         patch(
@@ -1099,14 +1182,12 @@ async def test_handle_client_disconnected_removes_owned_registrations_and_sessio
     device2 = DashboardDevice(dashboard_id="dash2", name="Kitchen")
     controller._dashboards["dash1"] = _RegisteredDashboard(device=device1, client_id="client-a")
     controller._dashboards["dash2"] = _RegisteredDashboard(device=device2, client_id="client-b")
-    controller._sessions["dash1"] = DashboardSession(
-        dashboard_id="dash1", name="Living Room", dashboard=DashboardType.PARTY
-    )
+    _add_cast(controller, "dash1", DashboardType.PARTY)
 
     controller.handle_client_disconnected("client-a")
 
     assert "dash1" not in controller._dashboards
-    assert "dash1" not in controller._sessions
+    assert "dash1" not in controller._casts
     assert "dash2" in controller._dashboards
     controller.mass.signal_event.assert_any_call(  # type: ignore[attr-defined]
         EventType.DASHBOARDS_UPDATED, data=[device2]
@@ -1179,46 +1260,58 @@ def _owner_user(user_id: str, preferences: dict[str, Any] | None) -> MagicMock:
     return user
 
 
-async def test_viewer_preferences_follow_the_casting_user() -> None:
-    """A viewer receives the session owner's preferences, filtered to visualizer keys."""
+def test_controller_follows_user_preference_changes() -> None:
+    """The controller subscribes to stored preference changes when it is created."""
     controller = _make_controller()
-    controller._sessions["dash1"] = DashboardSession(
-        dashboard_id="dash1", name="Living Room", dashboard=DashboardType.PARTY
+
+    controller.mass.webserver.auth.subscribe_user_preferences_changed.assert_called_once_with(  # type: ignore[attr-defined]
+        controller.notify_user_preferences_changed
     )
-    controller._session_owners["dash1"] = "user-1"
-    controller._viewer_keys["dash1"] = VIEWER_KEY
+
+
+async def test_viewer_preferences_follow_the_casting_user_for_the_cast_type() -> None:
+    """A viewer receives its caster's saved values of the settings registered for its type."""
+    controller = _make_controller()
+    controller.register_settings_provider(
+        DashboardType.PARTY, frozenset({PARTY_KEY, "visualizer_preset"})
+    )
+    _add_cast(controller, "dash1", owner_id="user-1", viewer_key="key-party")
+    _add_cast(
+        controller,
+        "dash2",
+        DashboardType.NOW_PLAYING,
+        owner_id="user-1",
+        viewer_key="key-now-playing",
+        player_id="player1",
+    )
     owner = _owner_user(
         "user-1",
         {
-            "visualizer_enabled": True,
+            PARTY_KEY: True,
             "visualizer_preset": "martin - mandelbox explorer",
+            NOW_PLAYING_WAVEFORM_KEY: False,
             "visualizer_enabled.player1": False,
             "theme": "dark",
         },
     )
     controller.mass.webserver.auth.get_user = AsyncMock(return_value=owner)  # type: ignore[method-assign]
 
-    prefs = await controller.get_viewer_preferences(dashboard_id="dash1", viewer_key=VIEWER_KEY)
+    party = await controller.get_viewer_preferences("dash1", "key-party")
+    now_playing = await controller.get_viewer_preferences("dash2", "key-now-playing")
 
-    assert prefs == {
-        "visualizer_enabled": True,
-        "visualizer_preset": "martin - mandelbox explorer",
-        "visualizer_enabled.player1": False,
-    }
+    assert party == {PARTY_KEY: True, "visualizer_preset": "martin - mandelbox explorer"}
+    assert now_playing == {NOW_PLAYING_WAVEFORM_KEY: False}
 
 
 async def test_viewer_preferences_resolve_each_display_by_dashboard_id() -> None:
     """Two displays showing the same dashboard each follow their own caster's preferences."""
     controller = _make_controller()
+    controller.register_settings_provider(DashboardType.PARTY, frozenset({PARTY_KEY}))
     for dashboard_id, owner_id in (("dash1", "user-1"), ("dash2", "user-2")):
-        controller._sessions[dashboard_id] = DashboardSession(
-            dashboard_id=dashboard_id, name=dashboard_id, dashboard=DashboardType.PARTY
-        )
-        controller._session_owners[dashboard_id] = owner_id
-        controller._viewer_keys[dashboard_id] = f"key-{dashboard_id}"
+        _add_cast(controller, dashboard_id, owner_id=owner_id, viewer_key=f"key-{dashboard_id}")
     users = {
-        "user-1": _owner_user("user-1", {"visualizer_preset": "one"}),
-        "user-2": _owner_user("user-2", {"visualizer_preset": "two"}),
+        "user-1": _owner_user("user-1", {PARTY_KEY: True}),
+        "user-2": _owner_user("user-2", {PARTY_KEY: False}),
     }
     controller.mass.webserver.auth.get_user = AsyncMock(  # type: ignore[method-assign]
         side_effect=lambda uid: users.get(uid)
@@ -1227,52 +1320,43 @@ async def test_viewer_preferences_resolve_each_display_by_dashboard_id() -> None
     prefs1 = await controller.get_viewer_preferences(dashboard_id="dash1", viewer_key="key-dash1")
     prefs2 = await controller.get_viewer_preferences(dashboard_id="dash2", viewer_key="key-dash2")
 
-    assert prefs1 == {"visualizer_preset": "one"}
-    assert prefs2 == {"visualizer_preset": "two"}
+    assert prefs1 == {PARTY_KEY: True}
+    assert prefs2 == {PARTY_KEY: False}
 
 
 async def test_viewer_preferences_require_the_sessions_viewer_key() -> None:
-    """A wrong or unissued key is rejected, even for a real dashboard_id."""
+    """A wrong key is rejected, even for a real dashboard_id."""
     controller = _make_controller()
-    controller._sessions["dash1"] = DashboardSession(
-        dashboard_id="dash1", name="Living Room", dashboard=DashboardType.PARTY
-    )
-    controller._session_owners["dash1"] = "user-1"
+    controller.register_settings_provider(DashboardType.PARTY, frozenset({PARTY_KEY}))
+    _add_cast(controller, owner_id="user-1")
     controller.mass.webserver.auth.get_user = AsyncMock(  # type: ignore[method-assign]
-        return_value=_owner_user("user-1", {"visualizer_preset": "one"})
+        return_value=_owner_user("user-1", {PARTY_KEY: True})
     )
 
-    # no key issued for the session yet
-    with pytest.raises(InsufficientPermissions):
-        await controller.get_viewer_preferences("dash1", "x")
-
-    controller._viewer_keys["dash1"] = VIEWER_KEY
     with pytest.raises(InsufficientPermissions):
         await controller.get_viewer_preferences("dash1", "x")
     right = await controller.get_viewer_preferences("dash1", VIEWER_KEY)
-    assert right == {"visualizer_preset": "one"}
+    assert right == {PARTY_KEY: True}
 
 
 async def test_dashboard_sessions_do_not_expose_the_viewer_key() -> None:
     """dashboard/sessions is readable by guests, so the key must not appear in it."""
     controller = _make_controller()
-    controller._sessions["dash1"] = DashboardSession(
-        dashboard_id="dash1", name="Living Room", dashboard=DashboardType.PARTY
-    )
-    controller._viewer_keys["dash1"] = VIEWER_KEY
+    _add_cast(controller, owner_id="user-1")
 
     sessions = await controller.get_dashboard_sessions()
 
     assert VIEWER_KEY not in str([session.to_dict() for session in sessions])
+    assert "user-1" not in str([session.to_dict() for session in sessions])
 
 
 async def test_viewer_preferences_with_a_valid_key_but_no_owner_are_empty() -> None:
     """A valid key whose session has no owner, or whose owner is gone, yields empty preferences."""
     controller = _make_controller()
-    controller._viewer_keys["dash1"] = VIEWER_KEY
+    _add_cast(controller)
     assert await controller.get_viewer_preferences("dash1", VIEWER_KEY) == {}
 
-    controller._session_owners["dash1"] = "user-gone"
+    _add_cast(controller, owner_id="user-gone")
     controller.mass.webserver.auth.get_user = AsyncMock(return_value=None)  # type: ignore[method-assign]
     assert await controller.get_viewer_preferences("dash1", VIEWER_KEY) == {}
 
@@ -1284,49 +1368,106 @@ async def test_viewer_preferences_for_an_unknown_dashboard_are_rejected() -> Non
         await controller.get_viewer_preferences("dash1", VIEWER_KEY)
 
 
+async def test_settings_provider_registration_reaches_showing_viewers() -> None:
+    """Registering and unregistering keys pings casts of that type and changes what they read."""
+    controller = _make_controller()
+    session = _add_cast(controller, owner_id="user-1")
+    controller.mass.webserver.auth.get_user = AsyncMock(  # type: ignore[method-assign]
+        return_value=_owner_user("user-1", {PARTY_KEY: True})
+    )
+
+    controller.register_settings_provider(DashboardType.MUSIC_QUIZ, frozenset({"other"}))
+    controller.mass.signal_event.assert_not_called()  # type: ignore[attr-defined]
+
+    unregister = controller.register_settings_provider(DashboardType.PARTY, frozenset({PARTY_KEY}))
+    assert await controller.get_viewer_preferences("dash1", VIEWER_KEY) == {PARTY_KEY: True}
+    unregister()
+    assert await controller.get_viewer_preferences("dash1", VIEWER_KEY) == {}
+    assert controller.mass.signal_event.call_args_list == [  # type: ignore[attr-defined]
+        call(EventType.DASHBOARD_SESSIONS_UPDATED, data=[session]),
+        call(EventType.DASHBOARD_SESSIONS_UPDATED, data=[session]),
+    ]
+
+
+async def test_waveform_setting_outlives_a_plugin_unregistering() -> None:
+    """The built-in waveform key stays readable after a plugin drops its Now Playing keys."""
+    controller = _make_controller()
+    _add_cast(controller, dashboard=DashboardType.NOW_PLAYING, owner_id="user-1", player_id="p1")
+    controller.mass.webserver.auth.get_user = AsyncMock(  # type: ignore[method-assign]
+        return_value=_owner_user("user-1", {NOW_PLAYING_WAVEFORM_KEY: False, "plugin_key": 1})
+    )
+
+    unregister = controller.register_settings_provider(
+        DashboardType.NOW_PLAYING, frozenset({"plugin_key"})
+    )
+    unregister()
+
+    prefs = await controller.get_viewer_preferences("dash1", VIEWER_KEY)
+    assert prefs == {NOW_PLAYING_WAVEFORM_KEY: False}
+
+
 async def test_preferences_change_signals_only_for_session_owners() -> None:
     """A preference change pings sessions of that owner and nobody else."""
     controller = _make_controller()
-    controller._session_owners["dash1"] = "user-1"
-    before = {"visualizer_preset": "one"}
-    after = {"visualizer_preset": "two"}
+    controller.register_settings_provider(DashboardType.PARTY, frozenset({PARTY_KEY}))
+    session = _add_cast(controller, owner_id="user-1")
+    before = {PARTY_KEY: False}
+    after = {PARTY_KEY: True}
 
     controller.notify_user_preferences_changed("someone-else", before, after)
     controller.mass.signal_event.assert_not_called()  # type: ignore[attr-defined]
 
     controller.notify_user_preferences_changed("user-1", before, after)
     controller.mass.signal_event.assert_called_once_with(  # type: ignore[attr-defined]
-        EventType.DASHBOARD_SESSIONS_UPDATED, data=[]
+        EventType.DASHBOARD_SESSIONS_UPDATED, data=[session]
     )
 
 
 async def test_preferences_change_ignores_settings_a_viewer_never_sees() -> None:
-    """Preferences are written whole, so only a change to the visualizer keys is worth a ping."""
+    """Preferences are written whole, so only a change to the cast type's keys is worth a ping."""
     controller = _make_controller()
-    controller._session_owners["dash1"] = "user-1"
+    controller.register_settings_provider(DashboardType.PARTY, frozenset({PARTY_KEY}))
+    session = _add_cast(controller, owner_id="user-1")
 
     controller.notify_user_preferences_changed(
         "user-1",
-        {"visualizer_preset": "one", "theme": "light"},
-        {"visualizer_preset": "one", "theme": "dark"},
+        {PARTY_KEY: True, "theme": "light", NOW_PLAYING_WAVEFORM_KEY: True},
+        {PARTY_KEY: True, "theme": "dark", NOW_PLAYING_WAVEFORM_KEY: False},
     )
     controller.mass.signal_event.assert_not_called()  # type: ignore[attr-defined]
 
-    controller.notify_user_preferences_changed(
-        "user-1", None, {"visualizer_preset": "one", "theme": "dark"}
-    )
+    controller.notify_user_preferences_changed("user-1", None, {PARTY_KEY: True, "theme": "dark"})
     controller.mass.signal_event.assert_called_once_with(  # type: ignore[attr-defined]
-        EventType.DASHBOARD_SESSIONS_UPDATED, data=[]
+        EventType.DASHBOARD_SESSIONS_UPDATED, data=[session]
     )
 
 
 async def test_preferences_change_signals_a_revert_and_a_removal() -> None:
-    """Reverting a visualizer key, or dropping it from the replacement, each signal."""
+    """Reverting a registered key, or dropping it from the replacement, each signal."""
     controller = _make_controller()
-    controller._session_owners["dash1"] = "user-1"
+    controller.register_settings_provider(DashboardType.PARTY, frozenset({PARTY_KEY}))
+    _add_cast(controller, owner_id="user-1")
 
-    controller.notify_user_preferences_changed(
-        "user-1", {"visualizer_preset": "two"}, {"visualizer_preset": "one"}
-    )
-    controller.notify_user_preferences_changed("user-1", {"visualizer_preset": "one"}, {})
+    controller.notify_user_preferences_changed("user-1", {PARTY_KEY: True}, {PARTY_KEY: False})
+    controller.notify_user_preferences_changed("user-1", {PARTY_KEY: False}, {})
+    assert controller.mass.signal_event.call_count == 2  # type: ignore[attr-defined]
+
+
+async def test_preferences_change_reaches_a_launch_in_flight() -> None:
+    """A viewer already up with a pending launch's key hears about its caster's changes."""
+    controller = _make_controller()
+    controller.register_settings_provider(DashboardType.PARTY, frozenset({PARTY_KEY}))
+
+    async def on_show(_dashboard: DashboardType, _player_id: str | None) -> None:
+        controller.notify_user_preferences_changed("user-1", {}, {PARTY_KEY: True})
+
+    _register_endpoint(controller, on_show)
+
+    with patch(
+        "music_assistant.controllers.dashboard.controller.get_current_user",
+        return_value=_owner_user("user-1", None),
+    ):
+        await controller.show_dashboard("dash1", DashboardType.PARTY)
+
+    # one ping from the change during the launch, one for the launch itself
     assert controller.mass.signal_event.call_count == 2  # type: ignore[attr-defined]

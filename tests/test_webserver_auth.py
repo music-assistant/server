@@ -551,11 +551,11 @@ async def test_update_user_profile(auth_manager: AuthenticationManager) -> None:
     assert updated_user.username == user.username
 
 
-async def test_update_user_profile_notifies_dashboard_viewers(
+async def test_update_user_profile_notifies_preference_listeners(
     auth_manager: AuthenticationManager,
 ) -> None:
     """
-    Test that a preferences update reaches the dashboard controller.
+    Test that subscribers receive the old and new values until they unsubscribe.
 
     :param auth_manager: AuthenticationManager instance.
     """
@@ -565,13 +565,15 @@ async def test_update_user_profile_notifies_dashboard_viewers(
         preferences={"visualizer_preset": "one"},
     )
     set_current_user(user)
-    dashboard = MagicMock()
-    auth_manager.mass.dashboard = dashboard
+    listener = MagicMock()
+    unsubscribe = auth_manager.subscribe_user_preferences_changed(listener)
 
     await auth_manager.update_user_profile(preferences={"visualizer_preset": "two"})
+    await auth_manager.update_user_preferences(user, {"visualizer_preset": "two"})
+    unsubscribe()
+    await auth_manager.update_user_preferences(user, {})
 
-    # the preferences as they were, so the controller can tell a real change from a rewrite
-    dashboard.notify_user_preferences_changed.assert_called_once_with(
+    listener.assert_called_once_with(
         user.user_id, {"visualizer_preset": "one"}, {"visualizer_preset": "two"}
     )
 
@@ -590,20 +592,20 @@ async def test_update_user_profile_diffs_against_stored_preferences(
         preferences={"visualizer_preset": "one"},
     )
     set_current_user(user)
-    dashboard = MagicMock()
-    auth_manager.mass.dashboard = dashboard
+    listener = MagicMock()
+    auth_manager.subscribe_user_preferences_changed(listener)
 
     await auth_manager.update_user_profile(preferences={"visualizer_preset": "two"})
     await auth_manager.update_user_profile(preferences={"visualizer_preset": "one"})
 
-    assert dashboard.notify_user_preferences_changed.call_args_list[-1].args == (
+    assert listener.call_args_list[-1].args == (
         user.user_id,
         {"visualizer_preset": "two"},
         {"visualizer_preset": "one"},
     )
 
 
-async def test_update_user_profile_leaves_dashboards_alone_without_preferences(
+async def test_update_user_profile_skips_listeners_without_preferences(
     auth_manager: AuthenticationManager,
 ) -> None:
     """
@@ -613,12 +615,12 @@ async def test_update_user_profile_leaves_dashboards_alone_without_preferences(
     """
     user = await auth_manager.create_user(username="nameonlyuser", role=UserRole.USER)
     set_current_user(user)
-    dashboard = MagicMock()
-    auth_manager.mass.dashboard = dashboard
+    listener = MagicMock()
+    auth_manager.subscribe_user_preferences_changed(listener)
 
     await auth_manager.update_user_profile(display_name="New Name")
 
-    dashboard.notify_user_preferences_changed.assert_not_called()
+    listener.assert_not_called()
 
 
 async def test_change_password(auth_manager: AuthenticationManager) -> None:
