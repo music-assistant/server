@@ -742,7 +742,7 @@ async def test_failing_stream_details_are_logged_once_the_source_is_released() -
 
 
 async def test_an_unexpected_error_of_the_plugin_at_select_is_a_404_logged_once() -> None:
-    """A plugin that fails at select in a way it does not refuse with gets a 404, not a 500."""
+    """A plugin that fails at select with an error that is no refusal gets a 404, not a 500."""
     session = _session()
     ctrl, provider, player, _store = _controller(session)
     player.display_name = "Kitchen"

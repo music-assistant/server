@@ -133,7 +133,11 @@ class AudioSourceStream:
         )
 
     def mark_served(self) -> None:
-        """Record that the consumer started to stream: ``aclose`` then leaves the source on."""
+        """
+        Record that the consumer started to stream the source.
+
+        ``aclose`` then leaves the source on its player.
+        """
         self._serving = True
 
     def stream(self, pcm_format: AudioFormat) -> AsyncGenerator[bytes]:
