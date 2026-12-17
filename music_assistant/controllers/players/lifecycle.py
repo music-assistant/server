@@ -36,7 +36,6 @@ from music_assistant.constants import (
     ATTR_FAKE_POWER,
     CONF_CACHED_ARP_MAC,
     CONF_PLAYER_DSP,
-    CONF_PLAYER_QUEUES,
     CONF_PLAYERS,
     CONF_REPORTED_MAC,
     CONF_SESSION_ONLY,
@@ -824,6 +823,8 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         if self._players.get(player_id) is not player:
             # removed while the awaits above ran
             return
+        # the first state of the player is calculated with the id of its queue
+        self.mass.player_queues.ensure_queue_id(player_id)
         player.set_config(config)
         player.update_state(signal_event=False)
         # now we're ready to signal the player is added
@@ -851,9 +852,7 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
             await self._unregister_player(player)
             self.mass.player_queues.on_player_remove(player_id, permanent=True)
         else:
-            self.mass.player_queues.purge_saved_queue(
-                self.mass.player_queues.queue_id_for(player_id)
-            )
+            self.mass.player_queues.purge_saved_queue_of_player(player_id)
         # a live player nobody was told about yet goes unannounced
         if (player is None or player.initialized.is_set()) and not self.mass.closing:
             self.mass.signal_event(EventType.PLAYER_REMOVED, player_id)
@@ -982,12 +981,9 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         self._update_group_memberships(player_id)
         for protocol_id in protocol_ids:
             self.mass.config.remove_protocol_record(protocol_id)
-        for key in (
-            f"{CONF_PLAYERS}/{player_id}",
-            f"{CONF_PLAYER_DSP}/{player_id}",
-            f"{CONF_PLAYER_QUEUES}/{self.mass.player_queues.queue_id_for(player_id)}",
-        ):
+        for key in (f"{CONF_PLAYERS}/{player_id}", f"{CONF_PLAYER_DSP}/{player_id}"):
             self.mass.config.remove(key)
+        self.mass.player_queues.forget_queue_config(player_id)
         self._build_legacy_id_index()
         # a user access filter is an allow-list of player ids, so it must not be left
         # pointing at a player whose config was just wiped

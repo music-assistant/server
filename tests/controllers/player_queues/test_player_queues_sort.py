@@ -29,6 +29,7 @@ from music_assistant_models.media_items import (
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver
 from music_assistant.models.music_provider import MusicProvider
+from tests.common import bare_queue_controller
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -408,7 +409,7 @@ async def test_a_sort_the_album_does_not_offer_is_rejected_before_it_is_fetched(
 
 def _controller() -> Any:
     """Build a bare controller with a queue, whose play requests stop at the queue loader."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player.return_value.offline_by_power_control = False
     ctrl.mass.players.get_player.return_value.type = PlayerType.PLAYER

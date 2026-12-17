@@ -38,6 +38,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 from tests.common import (
     MockProtocol,
     MockProvider,
+    UnlinkedQueueIds,
     as_user,
     attach_mock,
     record_lock_waits,
@@ -538,7 +539,7 @@ def _spy_on_lock_order(controller: PlayerController) -> list[str]:
     return lock_keys
 
 
-class _PlayingQueues:
+class _PlayingQueues(UnlinkedQueueIds):
     """Queue controller stand-in exposing what handle_play_action touches."""
 
     mass: MusicAssistant
@@ -569,8 +570,6 @@ class _PlayingQueues:
     def _drop_pending_step(self, queue_id: str) -> None:
         """Hold no step to drop."""
 
-    queue_id_for = PlayerQueuesController.queue_id_for
-    player_id_for = PlayerQueuesController.player_id_for
     _show_play_action = PlayerQueuesController._show_play_action
 
 

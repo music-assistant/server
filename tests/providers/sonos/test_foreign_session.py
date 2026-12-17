@@ -16,14 +16,13 @@ from music_assistant_models.player import PlayerMedia
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.constants import CONF_PAUSE_TIMEOUT
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.players.controller import PlayerController
 from music_assistant.models.player import Player
 from music_assistant.providers.sonos.const import SOURCE_AIRPLAY, SOURCE_MUSIC_ASSISTANT
 from music_assistant.providers.sonos.player import SUPPORTED_FEATURES, SonosPlayer
-from tests.common import MockProvider, mock_player_mass
+from tests.common import MockProvider, bare_queue_controller, mock_player_mass
 
 if TYPE_CHECKING:
     from aiosonos.api.models import (
@@ -56,7 +55,7 @@ def _mass() -> MagicMock:
     mass.streams.serves_in_parts = MagicMock(return_value=False)
     mass.streams.pauses_in_place = MagicMock(return_value=False)
     mass.players = PlayerController(mass)
-    queues = PlayerQueuesController.__new__(PlayerQueuesController)
+    queues = bare_queue_controller()
     queues.mass = mass
     queues.logger = MagicMock()
     queues._queue_data = {}

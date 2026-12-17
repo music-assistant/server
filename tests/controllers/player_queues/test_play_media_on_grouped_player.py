@@ -51,7 +51,6 @@ from music_assistant.constants import (
     CONF_POWER_CONTROL,
     CONF_POWER_CONTROL_CUTS_POWER,
 )
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.players import PlayerController
@@ -61,6 +60,7 @@ from tests.common import (
     MockProvider,
     as_user,
     attach_mock,
+    bare_queue_controller,
 )
 
 ADDING_OPTIONS = [QueueOption.ADD, QueueOption.NEXT, QueueOption.REPLACE_NEXT]
@@ -200,7 +200,7 @@ class _Setup:
 
     def _queue_controller(self, mass: MagicMock, track_default: str, radio_default: str) -> Any:
         """Build the queue controller over the players, its play_index starting the player."""
-        ctrl: Any = PlayerQueuesController.__new__(PlayerQueuesController)
+        ctrl: Any = bare_queue_controller()
         ctrl.logger = Mock()
         ctrl.mass = mass
         ctrl._queue_data = {
