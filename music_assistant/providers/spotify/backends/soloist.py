@@ -69,6 +69,7 @@ from music_assistant.providers.spotify_connect.soloist.runtime import (
     EXIT_CODE_BUILD_EXPIRED,
     KNOWN_ENGINE_MESSAGES,
     LOGIN_FAILED_MARKER,
+    NO_STORED_LOGIN_MARKER,
     UNPAIRED_MARKER,
     WS_ADDR_FILE,
     WS_PORT_FILE,
@@ -1319,6 +1320,9 @@ class _SingleTrackRun:
                 for message in KNOWN_ENGINE_MESSAGES
                 if message in text and message not in self._engine_messages
             )
+            if NO_STORED_LOGIN_MARKER in text and not self._unpaired:
+                # nothing left to log in with, so no check against the stored session
+                self._lose_pairing()
             if UNPAIRED_MARKER in text and not self._unpaired:
                 await self._check_pairing_lost()
             if LOGIN_FAILED_MARKER in text and not self._started.is_set():
@@ -1341,6 +1345,10 @@ class _SingleTrackRun:
         """
         if await asyncio.to_thread(self.backend._has_stored_session):
             return
+        self._lose_pairing()
+
+    def _lose_pairing(self) -> None:
+        """Fail the run as one whose pairing is gone, which sends the user back through setup."""
         self._unpaired = True
         self._fail("Spotify is no longer signed in and has to be paired again")
 
