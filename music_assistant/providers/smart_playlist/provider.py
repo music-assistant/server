@@ -412,7 +412,9 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
         library_item = await self.mass.music.playlists.get_library_item_by_prov_id(
             prov_id, self.instance_id
         )
-        if not self._visible_to_caller(library_item):
+        if (library_item is None and get_current_user() is not None) or not self._visible_to_caller(
+            library_item
+        ):
             return None
         visible_rules = await self._for_current_user(rules)
         if (rules.source_uris or rules.source_folder_paths) and not (
@@ -442,6 +444,8 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
             library_item = await self.mass.music.playlists.get_library_item_by_prov_id(
                 prov_id, self.instance_id
             )
+            if library_item is None and get_current_user() is not None:
+                raise MediaNotFoundError(f"Smart playlist {playlist_id} not found")
             if library_item:
                 self.mass.music.playlists.check_edit_allowed(library_item)
             existing = self._rules_store.get(prov_id)
@@ -518,11 +522,20 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
     async def list_smart_playlists(self) -> list[dict[str, Any]]:
         """Return list of all smart playlist IDs and their rule summaries."""
         result = []
+        visible_ids: set[str] | None = None
+        if get_current_user() is not None:
+            visible_ids = set()
+            async for playlist in self.mass.music.playlists.iter_library_items_by_prov_id(
+                self.instance_id
+            ):
+                if self.mass.music.playlists.visible_to_caller(playlist):
+                    visible_ids.update(
+                        mapping.item_id
+                        for mapping in playlist.provider_mappings
+                        if mapping.provider_instance == self.instance_id
+                    )
         for playlist_id, rules in list(self._rules_store.items()):
-            library_item = await self.mass.music.playlists.get_library_item_by_prov_id(
-                playlist_id, self.instance_id
-            )
-            if not self._visible_to_caller(library_item):
+            if visible_ids is not None and playlist_id not in visible_ids:
                 continue
             visible_rules = await self._for_current_user(rules)
             result.append(
