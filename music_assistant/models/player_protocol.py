@@ -1470,6 +1470,17 @@ class PlayerProtocol(ABC):
         """
         raise NotImplementedError("poll needs to be implemented when needs_poll is True")
 
+    async def refresh_volume(self) -> None:  # noqa: B027
+        """
+        Read the level and mute of the device afresh, before another protocol acts on them.
+
+        Called right before an AirPlay session of the same device starts at the level of this
+        protocol, so a protocol that only learns a change made on the device itself (with its
+        remote or its app) at its next poll can read it first. A device that does not answer
+        keeps the level this protocol holds; that is handled here, nothing is raised. The
+        default keeps the level as it is.
+        """
+
     async def get_config_entries(self) -> list[ConfigEntry]:
         """
         Return all (provider/player specific) Config Entries for the player.

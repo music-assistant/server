@@ -1369,22 +1369,33 @@ def test_owns_volume_is_what_its_player_says_of_this_output(
 
 
 @pytest.mark.parametrize(
-    ("domain", "level", "airplay_volume"),
+    ("domain", "role", "level", "airplay_volume"),
     [
         # a whole percent can land a WiiM on its next level up, so its level goes out below it
-        ("wiim", 7, -27.975),
-        ("wiim", 1, -29.775),
-        ("bose_soundtouch", 7, -27.9),
+        ("wiim", ProtocolRole.NATIVE, 7, -27.975),
+        ("wiim", ProtocolRole.NATIVE, 1, -29.775),
+        ("bose_soundtouch", ProtocolRole.NATIVE, 7, -27.9),
+        # a generic LinkPlay speaker (an Edifier) the wiim provider only controls returns to
+        # its last AirPlay level, 100 after a power cut, and has the steps of a WiiM
+        ("wiim", ProtocolRole.CONTROL, 7, -27.975),
+        ("wiim", ProtocolRole.CONTROL, 20, -24.075),
         # below the AirPlay scale there is only mute
-        ("wiim", 0, -144.0),
-        ("bose_soundtouch", 0, -144.0),
+        ("wiim", ProtocolRole.NATIVE, 0, -144.0),
+        ("wiim", ProtocolRole.CONTROL, 0, -144.0),
+        ("bose_soundtouch", ProtocolRole.NATIVE, 0, -144.0),
     ],
 )
 def test_native_start_volume_is_the_level_of_a_device_that_sets_its_own(
-    airplay_player: AirPlayPlayer, domain: str, level: int, airplay_volume: float
+    airplay_player: AirPlayPlayer,
+    domain: str,
+    role: ProtocolRole,
+    level: int,
+    airplay_volume: float,
 ) -> None:
-    """A WiiM or Bose SoundTouch whose native protocol owns the volume starts at that level."""
-    player = _attach_to_player(airplay_player, own=_native_protocol(domain, volume_level=level))
+    """A WiiM, Edifier or Bose SoundTouch whose own protocol owns the volume starts at its level."""
+    player = _attach_to_player(
+        airplay_player, own=_native_protocol(domain, volume_level=level, role=role)
+    )
     player.volume_control_for_output.return_value = PLAYER_CONTROL_NATIVE
     player.volume_muted = False
 
@@ -1403,12 +1414,12 @@ def test_native_start_volume_is_none_for_a_device_that_keeps_its_own_level(
     assert airplay_player.native_start_volume is None
 
 
-def test_native_start_volume_is_none_for_a_device_its_provider_only_controls(
+def test_native_start_volume_is_none_for_a_device_another_provider_only_controls(
     airplay_player: AirPlayPlayer,
 ) -> None:
-    """A device the wiim provider only controls (a generic LinkPlay device) gets none."""
+    """A device only controlled by a provider not known to set a level of its own gets none."""
     player = _attach_to_player(
-        airplay_player, own=_native_protocol("wiim", role=ProtocolRole.CONTROL)
+        airplay_player, own=_native_protocol("musiccast", role=ProtocolRole.CONTROL)
     )
     player.volume_control_for_output.return_value = PLAYER_CONTROL_NATIVE
     player.volume_muted = False
@@ -1446,6 +1457,130 @@ def test_native_start_volume_is_none_while_the_player_is_muted(
 def test_native_start_volume_is_none_while_not_attached(airplay_player: AirPlayPlayer) -> None:
     """A protocol without a player has no native protocol to take a level from."""
     assert airplay_player.native_start_volume is None
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        # a level commanded after the moment, on the native scale of the device
+        ((1, 101.0), (-29.775, 101.0)),
+        ((0, 101.0), (-144.0, 101.0)),
+        # a level commanded before the moment, or none at all
+        ((1, 99.0), None),
+        (None, None),
+    ],
+)
+def test_commanded_start_volume_is_the_level_of_a_volume_command_given_since(
+    airplay_player: AirPlayPlayer,
+    target: tuple[int, float] | None,
+    expected: tuple[float, float] | None,
+) -> None:
+    """A volume command given after the native level was read is the level to start at."""
+    player = _attach_to_player(
+        airplay_player, own=_native_protocol("wiim", volume_level=75, role=ProtocolRole.CONTROL)
+    )
+    player.volume_control_for_output.return_value = PLAYER_CONTROL_NATIVE
+    player.extra_data = {} if target is None else {ATTR_VOLUME_TARGET: target}
+
+    commanded = airplay_player.commanded_start_volume(100.0)
+
+    if expected is None:
+        assert commanded is None
+    else:
+        assert commanded is not None
+        assert commanded[0] == pytest.approx(expected[0])
+        assert commanded[1] == expected[1]
+
+
+def test_commanded_start_volume_keeps_to_the_volume_limits_of_the_player(
+    airplay_player: AirPlayPlayer,
+) -> None:
+    """
+    The commanded level is logical, so it goes out within the limits of the player.
+
+    With a maximum of 40, a command of 50 sets the device to 20, as the command itself does.
+    """
+    _stub_volume_scaling(cast("MagicMock", airplay_player.provider), max_volume=40)
+    player = _attach_to_player(
+        airplay_player, own=_native_protocol("wiim", volume_level=75, role=ProtocolRole.CONTROL)
+    )
+    player.volume_control_for_output.return_value = PLAYER_CONTROL_NATIVE
+    player.extra_data = {ATTR_VOLUME_TARGET: (50, 101.0)}
+
+    commanded = airplay_player.commanded_start_volume(100.0)
+
+    assert commanded is not None
+    assert commanded[0] == pytest.approx(-24.075)
+
+
+def test_commanded_start_volume_is_none_without_a_native_start_level(
+    airplay_player: AirPlayPlayer,
+) -> None:
+    """A device not known to set a level of its own gets no commanded start level either."""
+    player = _attach_to_player(airplay_player, own=_native_protocol("musiccast"))
+    player.volume_control_for_output.return_value = PLAYER_CONTROL_NATIVE
+    player.extra_data = {ATTR_VOLUME_TARGET: (1, 101.0)}
+
+    assert airplay_player.commanded_start_volume(100.0) is None
+
+
+async def test_refresh_native_start_volume_reads_the_level_of_the_device_afresh(
+    airplay_player: AirPlayPlayer,
+) -> None:
+    """The protocol a session starts at the level of reads it from the device first."""
+    native = _native_protocol("wiim", role=ProtocolRole.CONTROL)
+    native.refresh_volume = AsyncMock()
+    player = _attach_to_player(airplay_player, own=native)
+    player.volume_control_for_output.return_value = PLAYER_CONTROL_NATIVE
+
+    await airplay_player.refresh_native_start_volume()
+
+    native.refresh_volume.assert_awaited_once_with()
+
+
+@pytest.mark.parametrize(
+    ("domain", "control"),
+    [
+        # a device not known to set a level of its own does not start at the native level
+        ("musiccast", PLAYER_CONTROL_NATIVE),
+        # nor does one whose native protocol does not own the volume of this output
+        ("wiim", "dlna_player"),
+    ],
+)
+async def test_refresh_native_start_volume_reads_nothing_without_a_native_start_level(
+    airplay_player: AirPlayPlayer, domain: str, control: str
+) -> None:
+    """Without a native level to start at, no protocol is asked for its level."""
+    native = _native_protocol(domain)
+    native.refresh_volume = AsyncMock()
+    player = _attach_to_player(airplay_player, own=native)
+    player.volume_control_for_output.return_value = control
+
+    await airplay_player.refresh_native_start_volume()
+
+    native.refresh_volume.assert_not_awaited()
+
+
+async def test_refresh_native_start_volume_keeps_the_known_level_of_a_slow_device(
+    airplay_player: AirPlayPlayer,
+) -> None:
+    """A device that does not answer in time holds up its session start no longer."""
+    native = _native_protocol("wiim", volume_level=7, role=ProtocolRole.CONTROL)
+
+    async def no_answer() -> None:
+        await asyncio.sleep(10)
+
+    native.refresh_volume = AsyncMock(side_effect=no_answer)
+    player = _attach_to_player(airplay_player, own=native)
+    player.volume_control_for_output.return_value = PLAYER_CONTROL_NATIVE
+    player.volume_muted = False
+
+    with patch(
+        "music_assistant.providers.airplay.player.AIRPLAY_NATIVE_VOLUME_REFRESH_TIMEOUT_S", 0.01
+    ):
+        await airplay_player.refresh_native_start_volume()
+
+    assert airplay_player.native_start_volume == pytest.approx(-27.975)
 
 
 @pytest.mark.parametrize(
