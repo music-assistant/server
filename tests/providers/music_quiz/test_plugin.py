@@ -87,6 +87,7 @@ from music_assistant.providers.music_quiz.models import (
 )
 from music_assistant.providers.music_quiz.quiz_types.guess_the_song import GuessTheSongQuizType
 from music_assistant.providers.music_quiz.quiz_types.trivia import TriviaQuizType
+from tests.common import use_queue_id_binding
 
 INSTANCE_ID = "music_quiz--test"
 
@@ -332,6 +333,7 @@ def _create_plugin(
     """Create a minimally configured Music Quiz plugin for unit tests."""
     plugin = MusicQuizPlugin.__new__(MusicQuizPlugin)
     plugin.mass = MagicMock()
+    use_queue_id_binding(plugin.mass.player_queues)
     plugin.logger = MagicMock()
     plugin.config = MagicMock()
     plugin.config.instance_id = INSTANCE_ID
