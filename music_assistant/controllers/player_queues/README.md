@@ -497,7 +497,8 @@ Two refill paths share the same "running low" trigger:
   from none); when its fetch fails (its service throttled, unreachable or not loaded) it stays and
   is fetched again on the next top-up. A used-up item stays listed in `sources`, behind
   the others, while the current or an upcoming item comes from it; the queue persists these items
-  (`retired_source_items`) and a snapshot or transfer takes them along with its sources.
+  (`retired_source_items`) and a snapshot or transfer takes them along with its sources. Adding a
+  used-up item again meanwhile counts as adding it more than once.
 - **Autoplay** is the single "keep going" switch; what it appends is dispatched on the media type of
   the queue's last item, since that is the item the appended ones follow. Music continues with the
   configured mode: similar tracks (seeded from the enqueued items), an infinite library mix

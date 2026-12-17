@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from music_assistant_models.enums import QueueOption
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import Playlist, ProviderMapping
 
@@ -95,6 +96,21 @@ async def test_a_playlist_added_twice_starts_over_once_played_through() -> None:
 
     assert sorted(_ids(ctrl)[7:]) == sorted(played[:2])
     assert queue_data.source_items == [TOP_40, TOP_40]
+
+
+async def test_a_playlist_added_again_once_used_up_counts_as_added_twice() -> None:
+    """A playlist added again while the songs of its first add are still to play is added twice."""
+    ctrl = _mix([STATION])
+    queue_data = ctrl._queue_data["q1"]
+    # the first add hands out all of its songs, so it is used up
+    await ctrl._handle_play_media("q1", TOP_40, QueueOption.ADD)
+    assert queue_data.source_items == [STATION]
+    assert queue_data.retired_source_items == [TOP_40]
+
+    await ctrl._handle_play_media("q1", TOP_40, QueueOption.ADD)
+
+    assert queue_data.source_items == [STATION, TOP_40, TOP_40]
+    assert queue_data.retired_source_items == []
 
 
 async def test_a_playlist_that_starts_over_plays_its_tracks_as_they_are_now() -> None:
