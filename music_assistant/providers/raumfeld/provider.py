@@ -1282,10 +1282,13 @@ class RaumfeldPlayerProvider(PlayerProvider):
         cast id, returns under a new protocol id. The output under the old id stays attached
         to the room's player, unavailable, and holds the one slot its domain has there, so
         the output under the new id can neither attach to the room nor be merged into it and
-        becomes a standalone duplicate. When the speaker is plainly back under a new id - a
-        reachable output of the same domain that belongs to the room's current renderer
-        exists on another player - the stale output is removed and that player is merged into
-        the room, so the room absorbs the renderer again.
+        becomes a standalone duplicate. When the speaker is plainly back under a new id - the
+        unavailable output still matches the room's current renderer (a renderer that only
+        changed its id keeps its IP), and a reachable output of the same domain that belongs
+        to that renderer exists on another player - the stale output is removed and that
+        player is merged into the room, so the room absorbs the renderer again. An unavailable
+        output that does not match the renderer belongs to another speaker of the room that is
+        only switched off, so it is left in place.
 
         :param ids: The protocol id of each room the host lists now, by room name.
         """
@@ -1302,6 +1305,9 @@ class RaumfeldPlayerProvider(PlayerProvider):
             stale: list[PlayerProtocol] = []
             for output in self._room_outputs(protocol):
                 if output.available:
+                    continue
+                if not identifiers_match(self._output_identity(output), speaker):
+                    # belongs to another speaker of the room that is only switched off
                     continue
                 fresh = self._superseding_output(output, player_id, speaker)
                 if fresh is None:

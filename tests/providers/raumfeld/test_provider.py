@@ -3292,3 +3292,36 @@ async def test_a_stale_output_stays_while_its_device_is_only_offline() -> None:
 
     mass.players.remove_protocol.assert_not_awaited()
     mass.players.merge_players.assert_not_awaited()
+
+
+async def test_the_output_of_another_switched_off_speaker_is_not_dropped() -> None:
+    """A room keeps a second speaker's output while it is off, even as its renderer changes id."""
+    renderer = "7210fba1-0000-0000-0000-000000000040"
+    room_ip = "192.168.1.40"
+    # the room holds the DLNA of a second speaker that is simply switched off (other IP)
+    other_speaker = _output(
+        "uuid:aaaa1111-0000-0000-0000-0000000000ff",
+        "dlna",
+        {
+            (IdentifierType.UUID, "aaaa1111-0000-0000-0000-0000000000ff"),
+            (IdentifierType.IP_ADDRESS, "192.168.1.99"),
+        },
+        available=False,
+        player_id=None,
+    )
+    # the room's own renderer is reachable under a new id elsewhere (shares the room's IP)
+    fresh = _output(
+        f"uuid:{renderer}",
+        "dlna",
+        {(IdentifierType.UUID, renderer), (IdentifierType.IP_ADDRESS, room_ip)},
+        available=True,
+        player_id="pl_bank_dlna",
+    )
+    provider, room_player, mass = _superseded_provider(
+        "Bank", f"uuid:{renderer}", room_ip, [other_speaker], [fresh]
+    )
+
+    await provider._drop_superseded_outputs({"Bank": room_player.protocol_id})
+
+    mass.players.remove_protocol.assert_not_awaited()
+    mass.players.merge_players.assert_not_awaited()
