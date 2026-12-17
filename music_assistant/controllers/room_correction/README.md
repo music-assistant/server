@@ -204,7 +204,7 @@ Every finding is an issue (`RoomCorrectionIssue`) with a code and a severity, an
 | `too_noisy` | Spot | repeat, info for `weak_speaker` | More than a quarter of 63 Hz to 5 kHz has an SNR under 10 dB. The `cause` is `sudden_sounds` when impulse noise hit those frequencies, `weak_speaker` when the speaker plays them 15 dB or more below its level from 200 Hz to 2 kHz (a repeat would not help), else `steady_noise`, with the frequency range in `ranges_hz`. |
 | `same_spot` | Spot | repeat | The spot matches an earlier one (`spot`): arrival within 5 µs, shape within 0.12 dB RMS from 200 Hz to 8 kHz, and early reflections correlating 0.9 or more. The phone did not move. |
 
-The level step's **gain control self-test** (`checks.self_test`) is not an issue. It fails (`ok` is false) when a step reads more than 3 dB off its played level beyond what the room noise explains, a step drifts by over 1.5 dB within itself, or the falling steps differ from the rising ones by over 1.5 dB. It stays unchecked when every quieter step is buried in the room noise.
+The level step's **gain control self-test** (`checks.self_test`) is not an issue. It fails (`ok` is false) when a step reads more than 3 dB off its played level beyond what the room noise explains, a step drifts by over 1.5 dB within itself, or the falling steps differ from the rising ones by over 1.5 dB. It stays unchecked, with `checks.self_test` left empty, when every quieter step is buried in the room noise or the level step could not be judged.
 
 ### Supported players
 

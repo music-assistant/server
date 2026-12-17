@@ -248,7 +248,9 @@ class RoomCorrectionEngine(Engine):
             sweep_level_dbfs=data["sweep_level_dbfs"],
             sweep_level_offset_db=data["sweep_level_offset_db"],
             # only the pilots of a spot recording show whether gain control was undone
-            self_test=RoomCorrectionSelfTest(ok=not check.gain_control_detected),
+            self_test=RoomCorrectionSelfTest(ok=not check.gain_control_detected)
+            if check.gain_control_checked
+            else None,
             marker_offset_s=check.marker_offset_s,
         )
 
