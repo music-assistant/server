@@ -544,6 +544,9 @@ async def test_a_member_of_a_speaker_group_of_its_own_shows_what_the_group_plays
             assert den.elapsed_time_last_updated == position_at
         else:
             assert (den.playback_state, den.elapsed_time) == (PlaybackState.IDLE, None)
+        sent = scenario.player_as_sent(den_id)
+        assert sent is not None
+        assert sent.active_source == group_id
 
 
 async def _sync_group(scenario: Scenario, *member_ids: str) -> str:
@@ -659,6 +662,11 @@ async def test_a_sync_group_groups_its_members_on_a_leader_when_it_plays(
     assert _state(scenario, office_id).synced_to == kitchen_id
     assert _state(scenario, kitchen_id).active_group == group_id
     assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    # a client sees both members play the queue of the group, by the id of the group
+    for member_id in (kitchen_id, office_id):
+        sent = scenario.player_as_sent(member_id)
+        assert sent is not None
+        assert sent.active_source == group_id
     await _stop(scenario, group_id)
 
 
