@@ -9,6 +9,7 @@ then. The switch is set by each test, so they run the same with and without the 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import hashlib
 import json
@@ -1296,7 +1297,8 @@ async def _restart_on(
     if rows:
 
         def write() -> None:
-            with sqlite3.connect(_cache_file(scene)) as connection:
+            # closed before the server starts, which opens the database for itself alone
+            with contextlib.closing(sqlite3.connect(_cache_file(scene))) as connection, connection:
                 for (key, category), data in rows.items():
                     connection.execute(
                         f"DELETE FROM {DB_TABLE_CACHE} "
@@ -1327,7 +1329,8 @@ async def _restart_from(scene: Scenario, durable: _Durable) -> None:
     scene._settings_file.write_text(durable.settings)
 
     def write() -> None:
-        with sqlite3.connect(_cache_file(scene)) as connection:
+        # closed before the server starts, which opens the database for itself alone
+        with contextlib.closing(sqlite3.connect(_cache_file(scene))) as connection, connection:
             connection.execute(f"DELETE FROM {DB_TABLE_CACHE} WHERE provider = ?", (QUEUES,))
             for row in durable.rows:
                 connection.execute(
