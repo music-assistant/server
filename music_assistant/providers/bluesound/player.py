@@ -19,6 +19,7 @@ from music_assistant.constants import (
     CONF_ENTRY_ICY_METADATA_DEFAULT_FULL,
     MAIN_ZONE,
     PlaybackMethod,
+    PlaybackQuality,
     create_sample_rates_config_entry,
 )
 from music_assistant.helpers.player import served_duration
@@ -130,6 +131,11 @@ class BluesoundPlayer(PlayerProtocol):
     def default_playback_method(self) -> PlaybackMethod:
         """Return track by track, which hands the player each track with its exact length."""
         return PlaybackMethod.TRACK_BY_TRACK
+
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return lossless compressed (FLAC), as not every BluOS player plays WAV."""
+        return PlaybackQuality.LOSSLESS_COMPRESSED
 
     @property
     def playable_formats(self) -> list[PlayableFormat]:
