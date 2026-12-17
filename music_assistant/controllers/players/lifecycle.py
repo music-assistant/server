@@ -149,7 +149,12 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
             (player := protocol.player) is not None
             and player.session_only
             and player.attached_protocols.keys() == {protocol_id}
-            and (queue := self.mass.player_queues.get(player.player_id)) is not None
+            and (
+                queue := self.mass.player_queues.get(
+                    self.mass.player_queues.queue_id_for(player.player_id)
+                )
+            )
+            is not None
             and queue.items
         ):
             # a player that was played on is kept like one the user changed, before its
@@ -846,7 +851,9 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
             await self._unregister_player(player)
             self.mass.player_queues.on_player_remove(player_id, permanent=True)
         else:
-            self.mass.player_queues.purge_saved_queue(player_id)
+            self.mass.player_queues.purge_saved_queue(
+                self.mass.player_queues.queue_id_for(player_id)
+            )
         # a live player nobody was told about yet goes unannounced
         if (player is None or player.initialized.is_set()) and not self.mass.closing:
             self.mass.signal_event(EventType.PLAYER_REMOVED, player_id)
@@ -978,7 +985,7 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         for key in (
             f"{CONF_PLAYERS}/{player_id}",
             f"{CONF_PLAYER_DSP}/{player_id}",
-            f"{CONF_PLAYER_QUEUES}/{player_id}",
+            f"{CONF_PLAYER_QUEUES}/{self.mass.player_queues.queue_id_for(player_id)}",
         ):
             self.mass.config.remove(key)
         self._build_legacy_id_index()

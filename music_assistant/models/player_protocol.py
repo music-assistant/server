@@ -2235,7 +2235,11 @@ class PlayerProtocol(ABC):
     @final
     def _universal_group_protocol(self, media: PlayerMedia) -> PlayerProtocol | None:
         """Return the protocol of the group that handed over the stream of a universal group."""
-        group = self.mass.players.get_player(media.source_id) if media.source_id else None
+        group = (
+            self.mass.players.get_player(self.mass.player_queues.player_id_for(media.source_id))
+            if media.source_id
+            else None
+        )
         return group.own_protocol if group is not None else None
 
 

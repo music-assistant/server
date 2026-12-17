@@ -328,7 +328,8 @@ def mock_player_mass() -> MagicMock:
 
     Nothing is stored in its config, no queue or player control exists, a stream shows
     only its own metadata, and its players controller looks players and protocols up for
-    real, in what ``attach_mock()`` registers for a provider of it.
+    real, in what ``attach_mock()`` registers for a provider of it. Queue and player ids
+    map onto each other as in the server.
     """
     mass = MagicMock()
     mass.closing = False
@@ -447,6 +448,7 @@ def grouping_player_controller(*player_ids: str) -> PlayerController:
         side_effect=lambda _player_id, _key, default=None: default
     )
     mass.config.get_raw_core_config_value = MagicMock(return_value="GLOBAL")
+    use_queue_id_binding(mass.player_queues)
     controller = PlayerController(mass)
     mass.players = controller
     provider = MockProvider("test", instance_id="test", mass=mass)

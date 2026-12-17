@@ -206,11 +206,18 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
             source_name = self.get_audio_source_name(entry, player.player_id)
             msg = f"No access to the player that {source_name} belongs to"
             raise InsufficientPermissions(msg)
-        is_queue = self.mass.player_queues.get(self.resolve_player_id(source)) is not None
+        is_queue = (
+            self.mass.player_queues.get(
+                self.mass.player_queues.queue_id_for(self.resolve_player_id(source))
+            )
+            is not None
+        )
         if not is_queue:
             # a source that plays takes the place of a step (next, previous) that has not
             # played yet within the queue the player plays
-            self.mass.player_queues._drop_pending_step(player.active_source or player_id)
+            self.mass.player_queues._drop_pending_step(
+                self.queue_id_for_source(player_id, player.active_source)
+            )
         # no lock while a player starts up: a switched-off player is powered on first,
         # and so are the switched-off members of a group player for a source that plays.
         # A queue that is selected only becomes the source: that starts nothing
@@ -470,8 +477,11 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
             the one playing.
         """
         active_source_id = player.active_source or player.player_id
-        # a queue can be named by a legacy id of its player
-        if source_id is not None and self.resolve_player_id(source_id) != active_source_id:
+        queue_id_for = self.mass.player_queues.queue_id_for
+        # a queue can be named by the id of its player, also by a legacy one
+        if source_id is not None and queue_id_for(
+            self.resolve_player_id(source_id)
+        ) != queue_id_for(active_source_id):
             msg = f"The source this was meant for is no longer playing on {player.name}."
             raise PlayerCommandFailed(
                 msg,
@@ -743,7 +753,7 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
         await self._release_audio_source(player_id)
         # check if source is a mass queue
         # this can be used to restore the queue after a source switch
-        if self.mass.player_queues.get(source):
+        if self.mass.player_queues.get(self.mass.player_queues.queue_id_for(source)):
             player.set_active_mass_source(source)
             return
         # A plugin's instance_id as the source plays its only AudioSource via
@@ -761,7 +771,9 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
                     source,
                     sources[0].uri,
                 )
-                await self.mass.player_queues.play_media(player_id, str(sources[0].uri))
+                await self.mass.player_queues.play_media(
+                    self.mass.player_queues.queue_id_for(player_id), str(sources[0].uri)
+                )
                 return
             raise UnsupportedFeaturedException(
                 f"Provider {source} exposes {len(sources)} AudioSources; the legacy "

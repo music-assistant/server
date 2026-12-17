@@ -2549,7 +2549,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         """Signal the players of every queue that plays a radio station to update."""
         for streamdetails in radio.buffers.values():
             if streamdetails.queue_id:
-                self.mass.players.trigger_player_update(streamdetails.queue_id)
+                self.mass.players.trigger_player_update(
+                    self.mass.player_queues.player_id_for(streamdetails.queue_id)
+                )
 
     def _withdraw_source_metadata(self, live: _LiveSourceAnalysis) -> None:
         """Withdraw what the analysis of a live source reported, if the source still shows it."""
