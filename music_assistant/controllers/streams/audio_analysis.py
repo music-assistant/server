@@ -2551,17 +2551,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
     async def _get_tracks_analysis(
         self, tracks: Sequence[Track], priority: tuple[str, ...]
     ) -> list[list[AudioAnalysisData]]:
-        """
-        Return the stored scalar analysis of many tracks at once.
-
-        Only the scalars are read from the stored headers, in a few queries instead of one per
-        track; per field the first-listed AA provider wins, as in get_audio_analysis.
-
-        :param tracks: The tracks to look up stored analysis data for.
-        :param priority: The AA provider domains to read, the preferred one first.
-        :returns: One list per given track, in the same order, with the analysis of each of its
-            copies that has one, in the order playback would pick them.
-        """
+        """Return the stored scalar analysis of each track's copies, in playback order."""
         results: list[list[AudioAnalysisData]] = [[] for _ in tracks]
         if not self._database_ready or not tracks:
             return results

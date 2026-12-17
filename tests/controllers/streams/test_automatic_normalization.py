@@ -7,6 +7,7 @@ import gc
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
 
 import numpy as np
 import pytest
@@ -17,6 +18,7 @@ from music_assistant_models.streamdetails import StreamDetails
 
 import music_assistant.controllers.streams.audio as audio_mod
 from music_assistant.constants import (
+    ATTR_MIXED_IN,
     CONF_VALUE_DISABLED,
     CONF_VALUE_ENABLED,
     CONF_VOLUME_NORMALIZATION_FIXED_GAIN_RADIO,
@@ -54,6 +56,9 @@ FIXED_GAIN_RADIO = -3.5
 # the album of the item measures -10 LUFS: -14 - (-10) = -4 dB
 RELATED = RelatedLoudness(-10.0, RelatedLoudnessBasis.ALBUM, 9)
 ALBUM = ItemMapping(media_type=MediaType.ALBUM, item_id="album_a", provider="library", name="A")
+OTHER_ALBUM = ItemMapping(
+    media_type=MediaType.ALBUM, item_id="album_b", provider="library", name="B"
+)
 ALBUM_TRACKS = [
     Track(
         item_id="track_a",
@@ -87,8 +92,6 @@ class _Harness:
         self.while_streaming: Callable[[], Awaitable[None]] | None = None
         self.related = AsyncMock(return_value=RELATED)
         self.mass.streams.audio_analysis.get_related_loudness = self.related
-        self.album_tracks = AsyncMock(return_value=ALBUM_TRACKS)
-        self.mass.music.albums.tracks = self.album_tracks
         self.album_loudness = AsyncMock(return_value=ALBUM_LOUDNESS)
         self.mass.streams.audio_analysis.get_album_loudness = self.album_loudness
         self.mass.streams.audio_analysis.get_audio_analysis = AsyncMock(return_value=None)
@@ -96,6 +99,10 @@ class _Harness:
         self.mass.streams.get_config_value.side_effect = self._config_value
         self.mass.config.get_effective_player_queue_config_value.return_value = CONF_VALUE_ENABLED
         self.mass.player_queues.queue_data_or_none.return_value = None
+        # the items of the queue, as index_by_id and get_item see them
+        self.queue: list[MagicMock] = []
+        self.mass.player_queues.index_by_id.side_effect = self._index_by_id
+        self.mass.player_queues.get_item.side_effect = self._get_item
         # an unknown player has no DSP, so a positive gain gets the limiter
         self.mass.players.get_player.return_value = None
 
@@ -106,6 +113,19 @@ class _Harness:
             CONF_VOLUME_NORMALIZATION_FIXED_GAIN_TRACKS: FIXED_GAIN_TRACKS,
             CONF_VOLUME_NORMALIZATION_FIXED_GAIN_RADIO: FIXED_GAIN_RADIO,
         }[key]
+
+    def _index_by_id(self, queue_id: str, queue_item_id: str) -> int | None:
+        if queue_id != QUEUE_ID:
+            return None
+        return next(
+            (i for i, item in enumerate(self.queue) if item.queue_item_id == queue_item_id), None
+        )
+
+    def _get_item(self, queue_id: str, index: int) -> MagicMock | None:
+        # as the queue controller does: a negative index counts from the end
+        if queue_id != QUEUE_ID or len(self.queue) <= index:
+            return None
+        return self.queue[index]
 
     def item(
         self, media_type: MediaType = MediaType.TRACK, loudness: float | None = None
@@ -118,10 +138,9 @@ class _Harness:
         return queue_item
 
     def album_item(self, loudness: float | None = None) -> MagicMock:
-        """Return a queue item played as part of an album, resolved as get_stream_details does."""
-        queue_item = self.item(loudness=loudness)
-        queue_item.origin = QueueItemOrigin(container=ALBUM)
-        queue_item.extra_attributes = {}
+        """Return the only item of the queue, played from an album, resolved for streaming."""
+        queue_item = _played_from(self.item(loudness=loudness), ALBUM_TRACKS[0], ALBUM)
+        self.queue = [queue_item]
         streamdetails = queue_item.streamdetails
         streamdetails.prefer_album_loudness = True
         streamdetails.volume_normalization_mode = self.controller._resolve_normalization_mode(
@@ -677,6 +696,23 @@ def _running_tasks() -> list[asyncio.Task[Any]]:
     return [task for task in asyncio.all_tasks() if task is not current and not task.done()]
 
 
+def _track(item_id: str) -> Track:
+    """Return a library track."""
+    return Track(item_id=item_id, provider="library", name=item_id, provider_mappings=set())
+
+
+def _played_from(
+    queue_item: MagicMock, track: Track, album: ItemMapping, mixed_in: bool = False
+) -> MagicMock:
+    """Make a queue item one of the track, played from the album or mixed in from it."""
+    queue_item.queue_id = QUEUE_ID
+    queue_item.queue_item_id = uuid4().hex
+    queue_item.media_item = track
+    queue_item.origin = QueueItemOrigin(container=album)
+    queue_item.extra_attributes = {ATTR_MIXED_IN: True} if mixed_in else {}
+    return queue_item
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("preference", "loudness"),
@@ -703,32 +739,61 @@ async def test_a_track_of_an_album_plays_at_the_loudness_of_the_album(
     assert streamdetails.loudness_album == ALBUM_LOUDNESS
     assert streamdetails.volume_normalization_gain_correct == -2.0
     assert harness.controller.item_gains.get(streamdetails) is None
-    harness.album_tracks.assert_awaited_once_with("album_a", "library", limit=0)
     harness.album_loudness.assert_awaited_once_with(ALBUM_TRACKS)
 
 
 @pytest.mark.asyncio
-async def test_the_loudness_of_an_album_is_worked_out_from_the_tracks_the_queue_plays(
+@pytest.mark.parametrize(
+    ("queue", "expected"),
+    [
+        # * marks the item that plays, b an item of another album, ~ an item a mix picked
+        pytest.param(["a1", "*a2", "a3"], ["a1", "a2", "a3"], id="on both sides"),
+        pytest.param(
+            ["a4", "b1", "a1", "*a2", "a3", "b2", "a4"],
+            ["a1", "a2", "a3"],
+            id="another album ends it",
+        ),
+        pytest.param(
+            ["a3", "~a4", "a1", "*a2", "~a3", "a4"], ["a1", "a2"], id="a mixed-in item ends it"
+        ),
+        pytest.param(["*a1", "a2", "b1", "a3"], ["a1", "a2"], id="the start of the queue ends it"),
+        pytest.param(["a1", "a2", "a1", "*a2"], ["a1", "a2"], id="an album enqueued twice"),
+    ],
+)
+async def test_the_loudness_of_an_album_is_worked_out_from_what_the_queue_plays_of_it(
+    harness: _Harness, queue: list[str], expected: list[str]
+) -> None:
+    """The album's value comes from the run of queue items around the track played from it."""
+    queue_item = harness.album_item()
+
+    def _entry(name: str) -> MagicMock:
+        if name.startswith("*"):
+            return _played_from(queue_item, _track(name[1:]), ALBUM)
+        album = OTHER_ALBUM if name.startswith("b") else ALBUM
+        return _played_from(MagicMock(), _track(name.lstrip("~")), album, name.startswith("~"))
+
+    harness.queue = [_entry(name) for name in queue]
+
+    assert await harness.stream_filters(queue_item) == ["volume=-2.0dB"]
+    harness.album_loudness.assert_awaited_once()
+    tracks = harness.album_loudness.await_args_list[0].args[0]
+    assert sorted(track.item_id for track in tracks) == expected
+    # the queue alone tells what plays of the album
+    assert harness.mass.music.albums.mock_calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_track_its_queue_no_longer_holds_gets_no_loudness_of_its_album(
     harness: _Harness,
 ) -> None:
-    """A track of the album that is not available does not count, as the queue skips it."""
-    unavailable = Track(
-        item_id="track_b",
-        provider="library",
-        name="B",
-        provider_mappings={
-            ProviderMapping(
-                item_id="track_b",
-                provider_domain="filesystem_local",
-                provider_instance="filesystem_local--a",
-                available=False,
-            )
-        },
-    )
-    harness.album_tracks.return_value = [*ALBUM_TRACKS, unavailable]
+    """Without the track in its queue there is no run of the album to take a value from."""
+    harness.preference = VolumeNormalizationMode.MEASUREMENT_ONLY
+    queue_item = harness.album_item()
+    harness.queue = [_played_from(MagicMock(), _track("a1"), ALBUM)]
 
-    assert await harness.stream_filters(harness.album_item()) == ["volume=-2.0dB"]
-    harness.album_loudness.assert_awaited_once_with(ALBUM_TRACKS)
+    assert await harness.stream_filters(queue_item) == []
+    assert queue_item.streamdetails.loudness_album is None
+    harness.album_loudness.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -782,7 +847,7 @@ async def test_a_track_of_an_album_without_its_loudness_follows_the_method(
     if lookup == "no value":
         harness.album_loudness.return_value = None
     elif lookup == "lookup fails":
-        harness.album_tracks.side_effect = RuntimeError("provider gone")
+        harness.album_loudness.side_effect = RuntimeError("database gone")
     else:
         harness.album_loudness.side_effect = _never_answers(cancelled)
     harness.preference = preference
@@ -813,6 +878,28 @@ async def test_the_loudness_of_the_album_within_the_bound_after_the_buffer_is_re
     harness.album_loudness.side_effect = _slow
 
     assert await harness.stream_filters(harness.album_item()) == ["volume=-2.0dB"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("virtual_clock")
+async def test_the_loudness_of_the_album_and_the_estimate_share_one_wait(
+    harness: _Harness,
+) -> None:
+    """With neither lookup in time, the first audio waits no longer than for one of them."""
+    album_cancelled = asyncio.Event()
+    estimate_cancelled = asyncio.Event()
+    harness.album_loudness.side_effect = _never_answers(album_cancelled)
+    harness.related.side_effect = _never_answers(estimate_cancelled)
+    queue_item = harness.album_item()
+    # measured on the loop's clock, which only the waits of the code move
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+
+    assert await harness.stream_filters(queue_item) == [LIMITER]
+    assert harness.estimated_gain(queue_item) == FIXED_GAIN_TRACKS
+    assert loop.time() - started <= LOUDNESS_ESTIMATE_WAIT_SECONDS + 0.01
+    assert album_cancelled.is_set()
+    assert estimate_cancelled.is_set()
 
 
 @pytest.mark.asyncio
@@ -864,7 +951,6 @@ async def test_the_loudness_of_the_album_is_only_looked_up_when_it_would_set_the
 
     await harness.stream_filters(queue_item)
 
-    harness.album_tracks.assert_not_awaited()
     harness.album_loudness.assert_not_awaited()
 
 

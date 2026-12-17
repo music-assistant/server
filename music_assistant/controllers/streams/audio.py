@@ -60,7 +60,7 @@ from music_assistant_models.errors import (
     ResourceTemporarilyUnavailable,
     RetriesExhausted,
 )
-from music_assistant_models.media_items import Album, AudioFormat, Playlist, Track
+from music_assistant_models.media_items import Album, AudioFormat, ItemMapping, Playlist, Track
 from music_assistant_models.player_queue import PlayLogEntry
 
 from music_assistant.constants import (
@@ -3715,7 +3715,11 @@ class StreamsAudio:
             applies the gain instead of a filter, and the gain correction in dB.
         """
         filter_params: list[str] = []
-        album_loudness_applied = await self._apply_album_loudness(streamdetails, album_loudness)
+        # the album's loudness and the estimate share one wait for the first audio
+        deadline = asyncio.get_running_loop().time() + LOUDNESS_ESTIMATE_WAIT_SECONDS
+        album_loudness_applied = await self._apply_album_loudness(
+            streamdetails, album_loudness, deadline
+        )
         if streamdetails.queue_id and (
             album_loudness_applied
             or streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC
@@ -3738,7 +3742,7 @@ class StreamsAudio:
         if streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC:
             if (item_gain := self.item_gains.get(streamdetails)) is None:
                 start_gain = await self._estimate_start_gain(
-                    queue_item, streamdetails, loudness_estimate
+                    queue_item, streamdetails, loudness_estimate, deadline
                 )
                 item_gain = self.item_gains.get_or_create(streamdetails, start_gain)
             if GainStage.supports(audio_buffer.pcm_format):
@@ -3814,11 +3818,7 @@ class StreamsAudio:
         return mode
 
     def _album_loudness_would_apply(self, streamdetails: StreamDetails) -> bool:
-        """
-        Return whether the loudness of the album an item plays as part of would set its gain.
-
-        :param streamdetails: The stream details of the item.
-        """
+        """Return whether the loudness of the album an item plays as part of would set its gain."""
         if (
             not streamdetails.prefer_album_loudness
             or streamdetails.loudness_album is not None
@@ -3834,42 +3834,45 @@ class StreamsAudio:
         )
 
     async def _get_album_loudness(self, queue_item: QueueItem) -> float | None:
-        """
-        Return the loudness of the album a queue item plays as part of.
-
-        Never raises: None when the album has no value or the lookup fails.
-
-        :param queue_item: The queue item.
-        """
+        """Return the loudness of the album run an item plays in, or None; never raises."""
         if (album := played_as_part_of_album(queue_item)) is None:
             return None
         try:
-            # the album as the queue plays it, its available tracks: one listing, served from
-            # the cache while the album plays
-            tracks = [
-                track
-                for track in await self.mass.music.albums.tracks(
-                    album.item_id, album.provider, limit=0
-                )
-                if track.available
-            ]
+            if not (tracks := self._get_album_run_tracks(queue_item, album)):
+                return None
             return await self.mass.streams.audio_analysis.get_album_loudness(tracks)
         except Exception as err:  # noqa: BLE001 - it must never fail a stream start
             self.logger.debug("Loudness lookup of album %s failed: %s", album.uri, err)
             return None
 
+    def _get_album_run_tracks(self, queue_item: QueueItem, album: ItemMapping) -> list[Track]:
+        """Return the tracks of the queue items around an item that play as part of its album."""
+        queues = self.mass.player_queues
+        queue_id = queue_item.queue_id
+        if (index := queues.index_by_id(queue_id, queue_item.queue_item_id)) is None:
+            return []
+        tracks: set[Track] = set()
+        for start, step in ((index, -1), (index + 1, 1)):
+            position = start
+            # get_item counts a negative index from the end of the queue
+            while position >= 0 and (item := queues.get_item(queue_id, position)):
+                # a mixed-in item or one of another album ends the run
+                played_from = played_as_part_of_album(item)
+                if played_from is None or played_from.uri != album.uri:
+                    break
+                if isinstance(item.media_item, Track):
+                    # an album enqueued twice in a row counts once
+                    tracks.add(item.media_item)
+                position += step
+        return list(tracks)
+
     async def _apply_album_loudness(
-        self, streamdetails: StreamDetails, lookup: asyncio.Task[float | None] | None
+        self,
+        streamdetails: StreamDetails,
+        lookup: asyncio.Task[float | None] | None,
+        deadline: float,
     ) -> bool:
-        """
-        Give an item the loudness of the album it plays as part of, once its lookup is in.
-
-        Waits at most LOUDNESS_ESTIMATE_WAIT_SECONDS for the lookup.
-
-        :param streamdetails: The stream details of the item.
-        :param lookup: The lookup of the album's loudness, if one was started.
-        :returns: Whether the item got the album's loudness.
-        """
+        """Give an item its album's loudness if the lookup is in by the deadline (loop time)."""
         if (
             lookup is None
             or not streamdetails.prefer_album_loudness
@@ -3877,7 +3880,8 @@ class StreamsAudio:
         ):
             return False
         try:
-            loudness = await asyncio.wait_for(lookup, LOUDNESS_ESTIMATE_WAIT_SECONDS)
+            async with asyncio.timeout_at(deadline):
+                loudness = await lookup
         except TimeoutError:
             self.logger.debug("Loudness of the album of %s is late", streamdetails.uri)
             return False
@@ -3920,16 +3924,18 @@ class StreamsAudio:
         queue_item: QueueItem,
         streamdetails: StreamDetails,
         loudness_estimate: tuple[StreamDetails, asyncio.Task[RelatedLoudness | None]] | None,
+        deadline: float,
     ) -> float:
         """
         Return the gain an item without a loudness value of its own starts at.
 
-        Waits at most LOUDNESS_ESTIMATE_WAIT_SECONDS for the estimate.
+        Waits for the estimate until the deadline.
 
         :param queue_item: The queue item.
         :param streamdetails: The stream details of the item.
         :param loudness_estimate: The lookup of its related loudness, if one was started, with
             the stream details it was started for.
+        :param deadline: The loop time to wait for the estimate until.
         """
         if loudness_estimate is not None and loudness_estimate[0] is streamdetails:
             lookup = loudness_estimate[1]
@@ -3942,7 +3948,8 @@ class StreamsAudio:
             )
         related: RelatedLoudness | None = None
         try:
-            related = await asyncio.wait_for(lookup, LOUDNESS_ESTIMATE_WAIT_SECONDS)
+            async with asyncio.timeout_at(deadline):
+                related = await lookup
         except TimeoutError:
             self.logger.debug("Loudness estimate for %s is late", streamdetails.uri)
         if related is None or streamdetails.target_loudness is None:

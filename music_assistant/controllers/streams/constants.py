@@ -38,8 +38,9 @@ OUTCOME_ONLY_NORMALIZATION_MODES: Final = (
 # Ceiling of the limiter that catches peaks a positive normalization gain pushes past full scale.
 NORMALIZATION_LIMITER_CEILING_DB: Final = -2.0
 
-# Seconds the first audio of an item waits at most for its loudness estimate once its buffer is
-# ready. Without the estimate by then, the item starts at the fixed gain.
+# Seconds the first audio of an item waits at most, once its buffer is ready, for the loudness of
+# its album and its loudness estimate together. Without the estimate by then, the item starts at
+# the fixed gain.
 LOUDNESS_ESTIMATE_WAIT_SECONDS: Final = 0.25
 # Part of an album's playing time its tracks with a loudness value must cover for the album to
 # get a loudness value. Below 1, so an unplayable track, an interlude too short to measure or a
