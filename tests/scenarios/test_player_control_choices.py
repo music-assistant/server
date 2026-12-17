@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pytest
-from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import IdentifierType, PlayerFeature
 from music_assistant_models.errors import InvalidDataError
 
@@ -21,10 +20,6 @@ LIVING = {
 }
 
 
-@pytest.mark.skipif(
-    not hasattr(ConfigEntry, "check_offered"),
-    reason="needs a models release that checks offered config options",
-)
 async def test_a_player_with_native_volume_takes_no_dlna_volume_control(
     scenario: Scenario,
 ) -> None:
