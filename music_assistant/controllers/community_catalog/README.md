@@ -39,13 +39,14 @@ The state and the kept copy are read when the controller is set up, also in safe
 
 At start (a background task after the server's own providers, never in safe mode):
 
-1. While the switch is on, anything is installed or a moved provider waits, the index is fetched; the daily check is scheduled.
-2. Each moved provider that waits is installed (see Moved Providers).
-3. A pending version becomes live when its staged folder still has the content hash the index lists for it; otherwise it is dropped and the installed version stays.
-4. Every installed provider gets the content hash of its live folder and a verdict from `evaluate()`. A changed folder is installed again at the same version, which keeps the previous version; if that fails, it does not load.
-5. Where the verdict is a switch, and with automatic updates on also where an update is on offer, the new version is staged and made live (see Updates). A switch that fails does not load; an update that fails leaves the installed version loading.
-6. The requirements of everything that may load, together with those of the providers of the development folder, are resolved in one pass and synced. A provider whose requirements clash is left out and the rest is resolved again.
-7. Each remaining provider is registered and its enabled settings entries load; a version that never loaded here before is judged (see Going Back).
+1. An installed provider that the server now ships itself, such as one promoted into the server, is removed as below. Its settings entries stay, and the server's own provider loads them; one that cannot be removed does not load.
+2. While the switch is on, anything is installed or a moved provider waits, the index is fetched; the daily check is scheduled.
+3. Each moved provider that waits is installed (see Moved Providers).
+4. A pending version becomes live when its staged folder still has the content hash the index lists for it; otherwise it is dropped and the installed version stays.
+5. Every installed provider gets the content hash of its live folder and a verdict from `evaluate()`. A changed folder is installed again at the same version, which keeps the previous version; if that fails, it does not load.
+6. Where the verdict is a switch, and with automatic updates on also where an update is on offer, the new version is staged and made live (see Updates). A switch that fails does not load; an update that fails leaves the installed version loading.
+7. The requirements of everything that may load, together with those of the providers of the development folder, are resolved in one pass and synced. A provider whose requirements clash is left out and the rest is resolved again.
+8. Each remaining provider is registered and its enabled settings entries load; a version that never loaded here before is judged (see Going Back).
 
 `evaluate()` decides in this order: without any kept copy nothing loads; a blocked provider or blocked version does not load, and a blocked version switches to the latest version when the provider is listed and the latest version is not one this server went back from; with only a copy of another channel, a provider loads when its folder is unchanged; a provider that is no longer listed does not load; an installed version that is not listed for this channel, or listed with other content, switches to the latest version when the provider is listed and the latest version is not one this server went back from, and does not load otherwise; a changed folder is installed again; everything else loads, including a withdrawn provider, with an update on offer when the provider is listed and its latest version is another one that this server did not go back from.
 
@@ -53,7 +54,7 @@ After a fetch that changed the index (the daily check or a refresh), `evaluate()
 
 ## Install and Remove
 
-Install downloads the latest version the index offers, resolves its requirements together with those of every loaded community provider, installs them, makes the version live, writes the state and registers the provider. A clash, a download that does not match the index, or a requirement change to a package that is already imported refuses the install before anything goes live. No settings entry is created: the provider appears among the manifests and is added the usual way.
+Install downloads the latest version the index offers, resolves its requirements together with those of every loaded community provider, installs them, makes the version live, writes the state and registers the provider. A clash, a download that does not match the index, or a requirement change to a package that is already imported refuses the install before anything goes live. No settings entry is created: the provider appears among the manifests and is added the usual way. A provider whose domain the server already has, its own or one from the development folder, cannot be installed, so the list leaves it out.
 
 Remove drops the provider from the state, stops it and deletes its folders. Its settings entries stay; while the catalog is enabled and offers the provider, they say it can be installed again. Its requirements stay in the dependency folder until the next start resolves without them.
 
