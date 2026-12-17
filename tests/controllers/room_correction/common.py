@@ -78,11 +78,11 @@ OFF, PARAMETRIC, DETAILED, BASS_TIMING, FULL_TIMING = (
 
 
 FULL_RANGE, DIP_LIFT, PAIR_CANCEL, RINGING_CORRECTION, IGNORE_MIC_LIMITS = (
-    RoomCorrectionOption.FULL_RANGE,
-    RoomCorrectionOption.DIP_LIFT,
-    RoomCorrectionOption.PAIR_CANCEL,
-    RoomCorrectionOption.RINGING_CORRECTION,
-    RoomCorrectionOption.IGNORE_MIC_LIMITS,
+    RoomCorrectionOption.FULL_RANGE.value,
+    RoomCorrectionOption.DIP_LIFT.value,
+    RoomCorrectionOption.PAIR_CANCEL.value,
+    RoomCorrectionOption.RINGING_CORRECTION.value,
+    RoomCorrectionOption.IGNORE_MIC_LIMITS.value,
 )
 
 

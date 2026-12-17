@@ -39,7 +39,6 @@ from music_assistant_models.room_correction import (
     RoomCorrectionIssueCode,
     RoomCorrectionIssueSeverity,
     RoomCorrectionMode,
-    RoomCorrectionOption,
     RoomCorrectionRingingMode,
     RoomCorrectionSetting,
     RoomCorrectionSound,
@@ -64,6 +63,7 @@ from music_assistant.controllers.room_correction.constants import (
 from music_assistant.controllers.room_correction.engine import DesignOptions, VersionDesign
 from music_assistant.controllers.streams.audio import LiveDspAnswer
 from music_assistant.controllers.webserver.helpers.ws_handshake import REJECTED_CLOSE_CODE
+from music_assistant.helpers.api import APICommandHandler, parse_arguments
 from music_assistant.helpers.dsp import ComplexFilter, RoomCorrectionPreview
 from music_assistant.helpers.room_correction.analysis import smooth_power
 from music_assistant.helpers.room_correction.models import FREQ_HZ
@@ -1394,15 +1394,17 @@ async def test_command_refuses_an_option_it_does_not_know(
     """A design option this server does not know is refused and changes nothing."""
     session = await start_session(controller)
     await measure_to_result(session)
-    # the API reads a name it does not know as the unknown option
-    options = {RoomCorrectionOption.UNKNOWN: True, DIP_LIFT: True}
+    handler = APICommandHandler.parse("room_correction/session/design", controller.design)
+    message = {"session_id": session.session_id, "options": {"room_eq": True, DIP_LIFT: True}}
+    # the options as the API hands them to a command
+    options = parse_arguments(handler.signature, handler.type_hints, message)["options"]
     sends: dict[str, Callable[[], Coroutine[Any, Any, Any]]] = {
         "design": lambda: controller.design(session.session_id, options=options),
         "preview": lambda: controller.preview(session.session_id, PARAMETRIC, options),
         "save": lambda: controller.save_profile(session.session_id, PARAMETRIC, "Sofa", options),
     }
 
-    with pytest.raises(InvalidDataError):
+    with pytest.raises(InvalidDataError, match="room_eq"):
         await sends[command]()
 
     assert session.result is not None

@@ -255,7 +255,7 @@ class Result(Measuring):
     async def set_design(
         self,
         sound: RoomCorrectionSound | None = None,
-        options: dict[RoomCorrectionOption, bool] | None = None,
+        options: dict[str, bool] | None = None,
     ) -> None:
         """
         Change the sound setting and design options the result is designed for.
@@ -280,7 +280,7 @@ class Result(Measuring):
     async def set_preview(
         self,
         variant: RoomCorrectionVariant | None,
-        options: dict[RoomCorrectionOption, bool] | None = None,
+        options: dict[str, bool] | None = None,
     ) -> None:
         """
         Let the player play a version in place of its room correction, or end the preview.
@@ -330,7 +330,7 @@ class Result(Measuring):
     async def profile(
         self,
         variant: RoomCorrectionVariant,
-        options: dict[RoomCorrectionOption, bool] | None = None,
+        options: dict[str, bool] | None = None,
     ) -> tuple[ProfileDetails, bytes, StoredRoom]:
         """
         Return what a profile of a version stores: details, taps as WAV and the room to redesign.
@@ -889,10 +889,10 @@ class Result(Measuring):
             return replace(sound, preset=RoomCorrectionSoundPreset.NEUTRAL)
         return sound
 
-    def _overrides(self, options: dict[RoomCorrectionOption, bool] | None) -> dict[str, bool]:
+    def _overrides(self, options: dict[str, bool] | None) -> dict[str, bool]:
         """Return the design options a command gives by name, refusing one it does not know."""
         overrides = _option_overrides(options)
-        if options is not None and (unknown := {str(name) for name in options} - set(overrides)):
+        if options is not None and (unknown := set(options) - set(overrides)):
             raise InvalidDataError(f"Unknown design options: {sorted(unknown)}")
         return overrides
 
@@ -921,7 +921,7 @@ class Result(Measuring):
             return ErrorCode.PHASE_UNUSABLE
         return None
 
-    def _available_options(self) -> list[RoomCorrectionOption]:
+    def _available_options(self) -> list[str]:
         """Return the design options that can change the design of the result now."""
         assert self._data is not None
         spread = self._data.spots >= SPREAD_MIN_SPOTS
@@ -934,7 +934,7 @@ class Result(Measuring):
             RoomCorrectionOption.PAIR_CANCEL: self._pair_cancel_refusal() is None,
             RoomCorrectionOption.RESPECT_SPEAKER_BASS: self._data.speaker_bass,
         }
-        return [option for option, shown in available.items() if shown]
+        return [option.value for option, shown in available.items() if shown]
 
     def _pair_cancel_refusal(self) -> ErrorCode | None:
         """Return why the stereo pair cannot cancel modes, None when it can."""
@@ -1006,7 +1006,7 @@ class Result(Measuring):
         )
 
 
-def _option_overrides(options: dict[RoomCorrectionOption, bool] | None) -> dict[str, bool]:
+def _option_overrides(options: dict[str, bool] | None) -> dict[str, bool]:
     """Return the known design options by name, raising when one is not a bool."""
     if options is None:
         return {}
@@ -1015,7 +1015,7 @@ def _option_overrides(options: dict[RoomCorrectionOption, bool] | None) -> dict[
     ):
         raise InvalidDataError(f"Invalid design options: {options}")
     names = DesignOptions.names()
-    return {str(key): value for key, value in options.items() if key in names}
+    return {key: value for key, value in options.items() if key in names}
 
 
 def _checked_sound(sound: RoomCorrectionSound) -> Sound:

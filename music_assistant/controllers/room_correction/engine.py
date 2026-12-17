@@ -17,7 +17,6 @@ from music_assistant_models.room_correction import (
     RoomCorrectionIssueCode,
     RoomCorrectionIssueSeverity,
     RoomCorrectionNoiseCause,
-    RoomCorrectionOption,
     RoomCorrectionReflection,
     RoomCorrectionRingingMode,
     RoomCorrectionSelfTest,
@@ -224,9 +223,9 @@ class DesignOptions:
         """Return the names of the options."""
         return [option.name for option in fields(cls)]
 
-    def by_option(self) -> dict[RoomCorrectionOption, bool]:
+    def by_option(self) -> dict[str, bool]:
         """Return the value of every option as the API names it."""
-        return {RoomCorrectionOption(name): value for name, value in asdict(self).items()}
+        return asdict(self)
 
 
 @dataclass
