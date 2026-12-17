@@ -144,10 +144,10 @@ class MusicMeProvider(MusicProvider):
             if MediaType.TRACK in media_types:
                 tracks = res.get("tracks", [])
                 if isinstance(tracks, list):
+                    # a search reports every track as not streamable, whether it is or not:
+                    # get_stream_details checks it once the track is played
                     result.tracks = [
-                        self._parse_track(t)
-                        for t in tracks
-                        if t.get("barcode") and t.get("streamable") == 2
+                        self._parse_track(t, available=True) for t in tracks if t.get("barcode")
                     ]
 
         if not result.artists and not result.albums and not result.tracks:
@@ -415,6 +415,12 @@ class MusicMeProvider(MusicProvider):
         if media_type == MediaType.RADIO:
             track_barcode = await self._get_radio_track(item_id)
         else:
+            # MusicMe hands out a stream for any track, also for one the site only
+            # plays a sample of
+            track = await self.get_track(item_id)
+            if not track.available:
+                msg = f"{track.name} can not be streamed in full from MusicMe"
+                raise MediaNotFoundError(msg)
             track_barcode = item_id
 
         stream_url = await self._get_stream_url(track_barcode)
@@ -612,9 +618,16 @@ class MusicMeProvider(MusicProvider):
                 album.year = int(streetdate[:4])
         return album
 
-    def _parse_track(self, track_obj: dict[str, Any]) -> Track:
-        """Parse a MusicMe track object to a Music Assistant Track."""
+    def _parse_track(self, track_obj: dict[str, Any], available: bool | None = None) -> Track:
+        """
+        Parse a MusicMe track object to a Music Assistant Track.
+
+        :param track_obj: The track object from the MusicMe API.
+        :param available: Whether the track can be played, None to read it from the object.
+        """
         barcode = str(track_obj.get("barcode", ""))
+        if available is None:
+            available = track_obj.get("streamable", 0) == 2
         track = Track(
             item_id=barcode,
             provider=self.instance_id,
@@ -625,7 +638,7 @@ class MusicMeProvider(MusicProvider):
                     item_id=barcode,
                     provider_domain=self.domain,
                     provider_instance=self.instance_id,
-                    available=track_obj.get("streamable", 0) == 2,
+                    available=available,
                     audio_format=AudioFormat(
                         content_type=ContentType.MP4,
                         codec_type=ContentType.AAC,
