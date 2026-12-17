@@ -291,14 +291,14 @@ class TestTransitionTier:
         bar = 4 * 60.0 / 120.0
         assert round(plan.crossfade_duration / bar) == 8
 
-    def test_incompatible_key_is_tempo_blend_8_bars(self) -> None:
-        """Clashing keys demote a same-tempo pair to the shorter 8-bar tempo blend."""
+    def test_clashing_keys_shorten_a_loud_tempo_blend(self) -> None:
+        """A steady pair in distant keys keeps the beatmatch for four bars."""
         plan = _plan(
             _analysis(120.0, key="A", mode="minor"), _analysis(120.0, key="F#", mode="major")
         )
         assert plan.tier is TransitionTier.TEMPO_BLEND
         bar = 4 * 60.0 / 120.0
-        assert round(plan.crossfade_duration / bar) == 8
+        assert round(plan.crossfade_duration / bar) == 4
 
     def test_missing_key_is_tempo_blend(self) -> None:
         """An unknown key can never earn the full blend; it demotes to a tempo blend."""

@@ -25,6 +25,9 @@ MIX_OUT_ENERGY_FRACTION = 0.70
 # quiet: a segue overlaps only material below it
 SEGUE_ENERGY_FRACTION = 10 ** (-8 / 20)
 
+# The lowest grade on the Camelot wheel, distinct from an unknown key.
+CLASH_AFFINITY = 0.1
+
 # Four bars: fewer beats cannot pin a tempo against the tracker's 20 ms quantization
 _LOCAL_BPM_MIN_BEATS = 16
 # Beats further than this off the fitted grid are mistracked, two tracker frames
@@ -492,12 +495,12 @@ def camelot_affinity(
             return 0.9
         if steps == 2:
             return 0.55
-        return 0.1
+        return CLASH_AFFINITY
     if steps == 0:
         return 0.9
     if steps == 1:
         return 0.45
-    return 0.1
+    return CLASH_AFFINITY
 
 
 def keys_compatible(

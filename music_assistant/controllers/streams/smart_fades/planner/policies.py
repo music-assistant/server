@@ -14,6 +14,7 @@ import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
+from music_assistant.controllers.streams.smart_fades.helpers import CLASH_AFFINITY, camelot_affinity
 from music_assistant.controllers.streams.smart_fades.models import (
     DRESSED_STYLES,
     TransitionPlan,
@@ -26,7 +27,13 @@ from music_assistant.controllers.streams.smart_fades.vocal import (
     WEIGHTED_COLLISION_LIMIT,
 )
 
-from .candidates import RUNG_LADDER, Candidate, VocalOnsetEntryGenerator, _covered_seconds
+from .candidates import (
+    RUNG_LADDER,
+    Candidate,
+    VocalOnsetEntryGenerator,
+    _choose_fadeout_curve,
+    _covered_seconds,
+)
 from .context import TransitionContext
 
 # Ambition ordering of the transition tiers, most ambitious first
@@ -35,6 +42,20 @@ _TIER_ORDER: tuple[TransitionTier, ...] = (
     TransitionTier.TEMPO_BLEND,
     TransitionTier.QUICK_FADE,
 )
+
+# A step down the blend ladder costs 10 points. A couple of loud, clashing
+# bars can outweigh that step, while a brief pickup still fits in the fade.
+_BLEND_CLASH_BARS = 4
+_BLEND_PENALTY_PER_BAR = 6.0
+_SEGUE_CLASH_BARS = 2
+_SEGUE_PENALTY_PER_BAR = 4.0
+_FILTER_CLASH_BARS = 0.5
+_FILTER_PENALTY_PER_BAR = 8.0
+_TRIM_GRACE_S = 1.0
+_TRIM_PENALTY_PER_SECOND = 4.0
+_VOCAL_PENALTY_PER_SECOND = 6.0
+_SKIPPED_VOCAL_PENALTY_PER_SECOND = 2 * _VOCAL_PENALTY_PER_SECOND
+VOCAL_PICKUP_SECONDS = 0.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,3 +279,70 @@ def default_policies() -> tuple[Policy, ...]:
         OverlapPreferencePolicy(),
         AnchorAlignmentPolicy(),
     )
+
+
+def overlap_penalty(candidate: Candidate, ctx: TransitionContext) -> float:
+    """Weigh lost phrases and crowded overlaps against length within the winning style."""
+    plan = candidate.plan
+    if ctx.segue is None or plan.style is TransitionStyle.ECHO_OUT:
+        return 0.0
+    duration = plan.crossfade_duration
+    entry = plan.fadein_trim_start or 0.0
+    ratio = plan.tempo_plan.steps[-1][1] if plan.tempo_plan else 1.0
+    trim = candidate.metrics.audible_outgoing_trim - ctx.segue.quiet_tail
+    penalty = 0.0
+    if plan.style in (TransitionStyle.BLEND, TransitionStyle.SEGUE):
+        outgoing, incoming = ctx.outgoing.analysis, ctx.incoming.analysis
+        affinity = camelot_affinity(outgoing.key, outgoing.mode, incoming.key, incoming.mode)
+        if affinity == CLASH_AFFINITY:
+            tail = max(0.0, -trim)
+            head = max(0.0, ctx.segue.quiet_head - entry)
+            bar = ctx.outgoing.beats_per_bar * 60.0 / ctx.outgoing.bpm
+            loud_bars = ((duration - head) * ratio - tail) / bar
+            if plan.style is TransitionStyle.SEGUE:
+                return _SEGUE_PENALTY_PER_BAR * max(0.0, loud_bars - _SEGUE_CLASH_BARS)
+            penalty = _BLEND_PENALTY_PER_BAR * max(0.0, loud_bars - _BLEND_CLASH_BARS)
+    elif plan.style is TransitionStyle.FILTER_OUT:
+        penalty = _FILTER_PENALTY_PER_BAR * max(
+            0.0, candidate.metrics.rhythm_clash_bars - _FILTER_CLASH_BARS
+        )
+    if plan.style is TransitionStyle.SEGUE:
+        return 0.0
+    # A clash and a vocal at low gain can be the same phrase. Count missing
+    # music separately so a shared trim cannot hide a difference in the mix.
+    if ctx.vocal_collision_reliable:
+        penalty = max(penalty, _vocal_penalty(plan, ctx, ratio, entry))
+        penalty += _SKIPPED_VOCAL_PENALTY_PER_SECOND * skipped_opening_vocals(ctx, 0.0, entry)
+    if plan.style in (TransitionStyle.BLEND, TransitionStyle.CUT):
+        penalty += _TRIM_PENALTY_PER_SECOND * max(0.0, trim - _TRIM_GRACE_S)
+    return penalty
+
+
+def skipped_opening_vocals(ctx: TransitionContext, start: float, cue: float) -> float:
+    """Count skipped vocal seconds in phrases that reach beyond the quiet intro."""
+    assert ctx.segue is not None
+    quiet = ctx.segue.quiet_head
+    if cue <= quiet or not ctx.vocal_in_scoring:
+        return 0.0
+    phrases = (run for run in ctx.vocal_in_scoring.windows if run[1] > quiet)
+    return _covered_seconds(phrases, start, cue)
+
+
+def _vocal_penalty(
+    plan: TransitionPlan, ctx: TransitionContext, ratio: float, entry: float
+) -> float:
+    """Penalize vocal seconds that play below half gain."""
+    assert ctx.segue is not None
+    duration = plan.crossfade_duration
+    # Equal power puts the first and last thirds below half gain on the respective decks.
+    masked = 0.0
+    if ctx.vocal_out_scoring and _choose_fadeout_curve(ctx, plan) != "nofade":
+        end = plan.outgoing_end
+        masked += (
+            _covered_seconds(ctx.vocal_out_scoring.windows, end - duration * ratio / 3, end) / ratio
+        )
+    if ctx.vocal_in_scoring:
+        masked += _covered_seconds(
+            ctx.vocal_in_scoring.windows, max(ctx.segue.quiet_head, entry), entry + duration / 3
+        )
+    return _VOCAL_PENALTY_PER_SECOND * max(0.0, masked - VOCAL_PICKUP_SECONDS)
