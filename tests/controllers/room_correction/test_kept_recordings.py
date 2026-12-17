@@ -22,7 +22,11 @@ from music_assistant_models.room_correction import (
 )
 
 from music_assistant.controllers.room_correction import controller as controller_module
-from music_assistant.controllers.room_correction.constants import ErrorCode, SessionState
+from music_assistant.controllers.room_correction.constants import (
+    PLAYING_SIGNAL_FILENAME,
+    ErrorCode,
+    SessionState,
+)
 from music_assistant.controllers.room_correction.session_base import StepError
 from tests.controllers.room_correction.common import (
     PARAMETRIC,
@@ -184,6 +188,34 @@ async def test_recordings_go_with_the_result_unless_the_player_keeps_them(
 
     assert Path(session.session_dir).is_dir() is (keep and ending == "save")
     assert session.session_dir.startswith(controller.mass.storage_path) is keep
+
+
+async def test_test_signal_goes_also_when_giving_the_player_back_fails(
+    controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A kept session folder keeps no test signal after a step that failed to end."""
+    session = await start_session(controller, keep_recordings=True)
+    monkeypatch.setattr(session, "_restore_player", AsyncMock(side_effect=RuntimeError))
+
+    await measure_step(session)
+
+    assert session.state == SessionState.FAILED
+    assert not Path(session.session_dir, PLAYING_SIGNAL_FILENAME).exists()
+
+
+async def test_saved_kept_recordings_hold_no_test_signal(
+    controller: RoomCorrectionController,
+) -> None:
+    """A test signal left in a kept session folder goes when its result is saved."""
+    session = await start_session(controller, keep_recordings=True)
+    await measure_to_result(session)
+    signal = Path(session.session_dir, PLAYING_SIGNAL_FILENAME)
+    signal.write_bytes(b"")
+
+    await controller.save_profile(session.session_id, PARAMETRIC, "Sofa")
+
+    assert not signal.exists()
+    assert Path(session.session_dir, "pos0.flac").is_file()
 
 
 async def test_kept_recordings_go_with_the_profile_saved_from_them(

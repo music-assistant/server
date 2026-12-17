@@ -29,6 +29,7 @@ from music_assistant_models.player import PlayerMedia
 from . import audio_utils
 from .constants import (
     PLAYER_STOP_TIMEOUT_SECONDS,
+    PLAYING_SIGNAL_FILENAME,
     SIGNAL_FETCH_WAIT_SECONDS,
     SIGNAL_LEAD_IN_SECONDS,
     SIGNAL_TITLE,
@@ -43,8 +44,6 @@ if TYPE_CHECKING:
     from music_assistant_models.event import MassEvent
 
     from .engine import StimulusSignal
-
-PLAYING_SIGNAL_FILENAME = "playing.wav"
 
 
 class Expected(Enum):
@@ -176,8 +175,10 @@ class PlayerControl(SessionBase):
                 yield start
         finally:
             self.controller.unpublish_signal(signal)
-            await self._restore_player()
-            await asyncio.to_thread(os.remove, path)
+            try:
+                await self._restore_player()
+            finally:
+                await asyncio.to_thread(os.remove, path)
 
     @asynccontextmanager
     async def _while_signal_plays(self) -> AsyncIterator[None]:
