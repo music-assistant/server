@@ -6,6 +6,7 @@ import threading
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from music_assistant_models.enums import EventType
 from music_assistant_models.errors import InvalidCommand, InvalidDataError
 from music_assistant_models.room_correction import RoomCorrectionCalibration
 
@@ -20,6 +21,7 @@ from tests.controllers.room_correction.common import measure_step, measure_to_re
 
 if TYPE_CHECKING:
     from music_assistant.controllers.room_correction.controller import RoomCorrectionController
+    from music_assistant.mass import MusicAssistant
 
 CALIBRATION = [(20.0 * 2**k, 0.5 * k) for k in range(10)]
 
@@ -43,6 +45,22 @@ async def test_measurement_uses_the_session_copy_of_the_calibration(
         calibration_id=added.calibration_id, name="7023270_90deg.txt"
     )
     assert controller.engine.calibrations == [CALIBRATION]  # type: ignore[union-attr]
+
+
+async def test_every_client_hears_of_an_added_or_removed_calibration(
+    mass: MusicAssistant, controller: RoomCorrectionController
+) -> None:
+    """Adding or removing a calibration sends the stored list, removing an unknown one nothing."""
+    sent: list[list[RoomCorrectionCalibration]] = []
+    mass.subscribe(
+        lambda event: sent.append(event.data), EventType.ROOM_CORRECTION_CALIBRATIONS_UPDATED
+    )
+
+    added = await controller.add_calibration("mic.txt", CALIBRATION_TEXT)
+    await controller.remove_calibration(added.calibration_id)
+    await controller.remove_calibration(added.calibration_id)
+
+    assert sent == [[added], []]
 
 
 async def test_unusable_calibration_file_is_refused_with_its_code(

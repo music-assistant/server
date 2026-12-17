@@ -410,6 +410,7 @@ class RoomCorrectionController(CoreController):
         path = self._calibration_path(calibration.calibration_id)
         await asyncio.to_thread(os.makedirs, path.parent, exist_ok=True)
         await asyncio.to_thread(write_json, str(path), calibration.to_dict())
+        await self._signal_calibrations()
         return calibration.to_model()
 
     @api_command("room_correction/calibration/list", required_scope=Scope.CONFIG_PLAYERS_READ)
@@ -422,7 +423,11 @@ class RoomCorrectionController(CoreController):
     @api_command("room_correction/calibration/remove", required_scope=Scope.CONFIG_PLAYERS_WRITE)
     async def remove_calibration(self, calibration_id: str) -> None:
         """Remove a stored microphone calibration, the sessions that used it keep their copy."""
-        await asyncio.to_thread(self._calibration_path(calibration_id).unlink, missing_ok=True)
+        try:
+            await asyncio.to_thread(self._calibration_path(calibration_id).unlink)
+        except FileNotFoundError:
+            return
+        await self._signal_calibrations()
 
     @api_command("room_correction/session/level/start", required_scope=Scope.CONFIG_PLAYERS_WRITE)
     def start_level(self, session_id: str) -> SessionModel:
@@ -1084,6 +1089,12 @@ class RoomCorrectionController(CoreController):
         if not calibration_id.isalnum():
             raise api_error(InvalidDataError, ErrorCode.INVALID_CALIBRATION)
         return Path(self._storage_dir(), CALIBRATIONS_DIRNAME, f"{calibration_id}.json")
+
+    async def _signal_calibrations(self) -> None:
+        """Send the stored calibrations to every client."""
+        self.mass.signal_event(
+            EventType.ROOM_CORRECTION_CALIBRATIONS_UPDATED, data=await self.list_calibrations()
+        )
 
     async def _load_calibration(self, calibration_id: str) -> StoredCalibration:
         """Return a stored calibration with its curve, raising when it is unknown."""
