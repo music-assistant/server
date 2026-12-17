@@ -18,6 +18,7 @@ from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamMetadata
 
 from music_assistant.controllers.streams import controller as controller_mod
+from tests.common import pass_live_dsp_through
 from tests.controllers.streams.test_audio_source_route import _controller, _session
 
 if TYPE_CHECKING:
@@ -66,6 +67,7 @@ async def _serve(
     ctrl.audio.select_pcm_format = AsyncMock(return_value=PCM_FORMAT)
     ctrl.audio.get_output_format = AsyncMock(return_value=MP3_FORMAT)
     ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
+    pass_live_dsp_through(ctrl.audio)
     response = MagicMock()
     response.prepare = AsyncMock()
     stream_response = MagicMock(return_value=response)
