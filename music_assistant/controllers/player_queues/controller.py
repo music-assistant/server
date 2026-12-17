@@ -1403,7 +1403,7 @@ class PlayerQueuesController(
         queue = self._require_active_queue(queue_id)
         queue_player = self.mass.players.get_player(self.player_id_for(queue_id), True)
         if queue_player is None:
-            raise PlayerUnavailableError(f"Player {queue_id} is not available")
+            raise PlayerUnavailableError(f"Player {self.player_id_for(queue_id)} is not available")
         if not queue.current_item:
             raise InvalidCommand(
                 f"Queue {queue_player.name} has no item(s) loaded.",
@@ -1493,7 +1493,9 @@ class PlayerQueuesController(
 
         if resume_item is not None:
             if queue_player is None:
-                raise PlayerUnavailableError(f"Player {queue_id} is not available")
+                raise PlayerUnavailableError(
+                    f"Player {self.player_id_for(queue_id)} is not available"
+                )
             if (
                 fade_in is None
                 and queue_player.playback_state == PlaybackState.IDLE
@@ -1879,7 +1881,7 @@ class PlayerQueuesController(
         :param player_id: The player whose playback path is gone.
         """
         queue_id = self.queue_id_for(player_id)
-        self.mass.streams.audio_processing.clear(player_id)
+        self.mass.streams.audio_processing.clear(queue_id)
         self._cancel_pending_playback(queue_id)
         if (queue_data := self._queue_data.get(queue_id)) is not None:
             self._release_queue_audio(queue_id, queue_data)
@@ -1892,7 +1894,7 @@ class PlayerQueuesController(
         :param permanent: Also delete the queue's persisted state and items.
         """
         queue_id = self.queue_id_for(player_id)
-        self.mass.streams.audio_processing.clear(player_id)
+        self.mass.streams.audio_processing.clear(queue_id)
         self._cancel_pending_playback(queue_id)
         # cancel a pending debounced cache write AND an already-started one, so neither can
         # recreate a deleted entry after the player is gone (the timer becomes a task once it fires)
@@ -2610,7 +2612,10 @@ class PlayerQueuesController(
         :raises InsufficientPermissions: If the user lacks access.
         """
         if (current_user := get_current_user()) and not self._has_player_permission(queue_id):
-            msg = f"{current_user.username} does not have access to player {queue_id}"
+            msg = (
+                f"{current_user.username} does not have access to player "
+                f"{self.player_id_for(queue_id)}"
+            )
             raise InsufficientPermissions(msg)
 
     def _check_plays_audio(self, player_id: str) -> None:
@@ -2955,7 +2960,7 @@ class PlayerQueuesController(
         """Handle play under the player's playback lock, skipping the caller's permission check."""
         queue_player = self.mass.players.get_player(self.player_id_for(queue_id), True)
         if queue_player is None:
-            raise PlayerUnavailableError(f"Player {queue_id} is not available")
+            raise PlayerUnavailableError(f"Player {self.player_id_for(queue_id)} is not available")
         if (
             (queue := self.get(queue_id))
             and queue.active
@@ -3443,7 +3448,9 @@ class PlayerQueuesController(
             self._reset_load_state(queue_id, queue_data, index, seek_position)
             target_player = self.mass.players.get_player(self.player_id_for(queue_id))
             if target_player is None:
-                raise PlayerUnavailableError(f"Player {queue_id} is not available")
+                raise PlayerUnavailableError(
+                    f"Player {self.player_id_for(queue_id)} is not available"
+                )
             session_id = self._open_session(queue_id, queue_data)
             # handle resume point of audiobook(chapter) or podcast(episode)
             if seek_position is None:
@@ -3885,7 +3892,9 @@ class PlayerQueuesController(
         """Refuse a target that can not take the transfer, and free it from its group."""
         target_player = self.mass.players.get_player(self.player_id_for(target_queue_id))
         if target_player is None:
-            raise PlayerUnavailableError(f"Player {target_queue_id} is not available")
+            raise PlayerUnavailableError(
+                f"Player {self.player_id_for(target_queue_id)} is not available"
+            )
         # refuse targets that can never render audio (display/visualizer/lighting clients)
         # before anything is mutated, so a bad target does not destroy the source queue
         if target_player.type not in PLAYBACK_TARGET_TYPES:
