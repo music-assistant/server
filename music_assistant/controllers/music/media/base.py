@@ -1233,6 +1233,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         external_id_type: ExternalID,
         external_ids: Iterable[str],
         in_library_only: bool = False,
+        in_library_or_available: bool = False,
     ) -> dict[str, ItemCls]:
         """
         Return the library items on the user's sources that carry one of the external ids.
@@ -1243,6 +1244,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         :param external_ids: The external ids to look up.
         :param in_library_only: Only an item with a provider mapping that is in that
             provider's library counts.
+        :param in_library_or_available: Only an item in the library, or one with a copy
+            available on the user's sources (such as an item stored under one of the
+            stored_external_id_types), counts.
         :returns: The items by (canonical) external id; an id that several items carry names
             the first.
         """
@@ -1274,6 +1278,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         )
         found: dict[str, ItemCls] = {}
         for item in items:
+            if in_library_or_available and not self._in_library_or_available(item):
+                continue
             for id_type, value in item.external_ids:
                 if id_type == external_id_type:
                     found.setdefault(normalize_external_id(id_type, value), item)
