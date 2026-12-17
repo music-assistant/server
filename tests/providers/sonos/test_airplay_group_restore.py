@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from aiosonos.client import SonosLocalApiClient
 from aiosonos.const import EventType as SonosEventType
-from aiosonos.const import GroupEvent
+from aiosonos.const import GroupEvent, PlayerEvent
 from aiosonos.exceptions import FailedCommand
 from aiosonos.group import SonosGroup as AiosonosGroup
 from aiosonos.player import SonosPlayer as AiosonosPlayer
@@ -149,6 +149,12 @@ class _Household:
         self.member.connected = False
         self.member_known = False
         self.report(GONE)
+
+    def report_from_member(self) -> None:
+        """Let the member's own connection report a change, as it does when it left the group."""
+        self.member.client.signal_event(
+            PlayerEvent(SonosEventType.PLAYER_UPDATED, MEMBER, self.member.client.player),
+        )
 
     def reconnect_member(self) -> None:
         """Let the connection of the member come back, and its client report its group."""
@@ -566,6 +572,8 @@ async def test_a_derived_transport_leaves_the_session_and_keeps_the_members(
         await asyncio.sleep(1)
         restoring = RESTORE_TASK in timer_mass._tracked_tasks
         # the bridge started AirPlay, and Sonos dropped the member
+        assert home.airplay is not None
+        home.airplay.playback_state = PlaybackState.PLAYING
         home.report(DROPPED)
         await asyncio.sleep(1)
 
@@ -575,6 +583,59 @@ async def test_a_derived_transport_leaves_the_session_and_keeps_the_members(
     assert restoring
     assert len(home.adds) == 1
     assert home.grouped == [LEADER, MEMBER]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plays_after_drop", [-0.2, 4.0])
+async def test_a_member_dropped_as_a_derived_transport_starts_airplay_is_restored(
+    timer_mass: MusicAssistant, plays_after_drop: float
+) -> None:
+    """
+    Over a derived transport a member Sonos drops as AirPlay starts rejoins right away.
+
+    Sonos drops the member when the AirPlay session is set up, and the session reports that
+    it plays once its audio starts, seconds later.
+    """
+    home = _Household(timer_mass)
+    leader_player = home.leader.player
+    assert leader_player is not None
+    assert home.airplay is not None
+    leader_player.active_output_protocol = "sendspin_kantoor"  # type: ignore[misc]
+    loop = asyncio.get_running_loop()
+    stale_until = loop.time() + 0.3
+
+    async def _get_groups(*_args: object) -> dict[str, Any]:
+        # right after the member joined, the leader still answers without it
+        return copy.deepcopy(DROPPED if loop.time() < stale_until else home.current)
+
+    home.apis[LEADER].groups.get_groups.side_effect = _get_groups
+
+    with virtual_loop_clock():
+        await home.start_airplay()
+        # the bridge starts AirPlay about a second after the start returned; the leader
+        # sends no groups event about the dropped member yet
+        await asyncio.sleep(0.9)
+        if plays_after_drop < 0:
+            home.airplay.playback_state = PlaybackState.PLAYING
+            await asyncio.sleep(-plays_after_drop)
+        dropped_at = loop.time()
+        home.current = DROPPED
+        await asyncio.sleep(0.6)
+        home.report_from_member()
+        if plays_after_drop > 0:
+            await asyncio.sleep(plays_after_drop - 0.6)
+            home.airplay.playback_state = PlaybackState.PLAYING
+        # the leader's own groups event follows seconds later
+        await asyncio.sleep(5)
+        home.report(home.current)
+        await asyncio.sleep(5)
+
+    assert home.grouped == [LEADER, MEMBER]
+    assert home.current == SYNCED
+    # the stale answers right after the join may rejoin a member that never left
+    rejoins_after_drop = [added for added in home.adds if added >= dropped_at]
+    assert len(rejoins_after_drop) == 1
+    assert rejoins_after_drop[0] - dropped_at < 1
 
 
 @pytest.mark.asyncio
