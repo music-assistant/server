@@ -582,6 +582,26 @@ async def test_a_member_of_a_fixed_group_that_drops_off_the_network_is_taken_bac
     await _stop(scenario, group_id)
 
 
+async def test_a_member_that_reconnects_before_the_fixed_group_reforms_rejoins(
+    scenario: Scenario,
+) -> None:
+    """A Sendspin speaker that restarts quickly rejoins while the group plays on."""
+    kitchen, office, den, group_id = await _playing_group(scenario, "sendspin", dynamic=False)
+    office_id = _player_id(scenario, office)
+    kitchen.commands.clear()
+
+    await scenario.report(kitchen, group_members=[kitchen.protocol_id, den.protocol_id])
+    await scenario.unregister(office)
+    await scenario.advance(1)
+    await scenario.register(office)
+    await scenario.advance(5)
+    await scenario.idle()
+
+    assert _state(scenario, office_id).synced_to == _player_id(scenario, kitchen)
+    assert ("set_members", [office.protocol_id], None) in kitchen.commands
+    await _stop(scenario, group_id)
+
+
 async def test_a_member_taken_out_of_a_fixed_group_stays_out_when_another_member_leads(
     scenario: Scenario,
 ) -> None:
