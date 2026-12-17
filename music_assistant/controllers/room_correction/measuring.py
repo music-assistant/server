@@ -9,7 +9,6 @@ from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from music_assistant_models.dsp import AudioChannel
 from music_assistant_models.errors import ActionUnavailable, InvalidCommand, MusicAssistantError
 from music_assistant_models.room_correction import (
     RoomCorrectionChecks,
@@ -162,7 +161,7 @@ class Measuring(PlayerControl):
         """Return the session as the API sends it."""
         return replace(
             super().snapshot(),
-            channels=[AudioChannel(channel) for channel in self.channels],
+            channels=list(self.channels),
             next_spot=self.next_spot,
             spots_recommended=self.spots_recommended,
             spots_max=self.spots_max,
@@ -615,7 +614,7 @@ class Measuring(PlayerControl):
             heard_at = signal_start + (self._start_delay_s or 0.0) + sweep.start_s
             await asyncio.sleep(max(0.0, heard_at - loop.time()))
             self.sweep = RoomCorrectionSweep(
-                channel=AudioChannel(sweep.channel),
+                channel=sweep.channel,
                 repeat=sweep.repeat,
                 repeats=test_signal.repeats,
                 level_check=sweep.level_check,

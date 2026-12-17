@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, override
 
 import numpy as np
-from music_assistant_models.dsp import AudioChannel
 from music_assistant_models.room_correction import (
     RoomCorrectionIssue,
     RoomCorrectionIssueCode,
@@ -290,7 +289,7 @@ def _issues(issues: list[Issue]) -> list[RoomCorrectionIssue]:
             RoomCorrectionIssue(
                 code=RoomCorrectionIssueCode(issue.code),
                 severity=RoomCorrectionIssueSeverity(issue.severity),
-                channel=None if issue.channel is None else AudioChannel(issue.channel),
+                channel=issue.channel,
                 spot=None if spot is None else int(spot),
                 cause=None if cause is None else RoomCorrectionNoiseCause(cause),
                 ranges_hz=(
