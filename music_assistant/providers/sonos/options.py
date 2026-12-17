@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
+from aiosonos.api.models import SonosCapability
 from async_upnp_client.exceptions import UpnpActionError, UpnpError
 from music_assistant_models.player import PlayerOption, PlayerOptionType, PlayerOptionValueType
 
@@ -50,6 +51,7 @@ class SonosDevice:
     client: SonosLocalApiClient
     upnp: SonosSpeakerUpnp
     model: str
+    capabilities: Sequence[SonosCapability]
 
     def setting(self, *path: str) -> Any:
         """Return a value from the player's settings, None when the speaker does not report it."""
@@ -62,8 +64,8 @@ class SonosDevice:
 
     @property
     def is_home_theater(self) -> bool:
-        """Return if the speaker reports home theater options."""
-        return self.setting("homeTheater") is not None
+        """Return if the speaker plays a TV (a soundbar or Amp)."""
+        return SonosCapability.HT_PLAYBACK in self.capabilities
 
     @property
     def has_subwoofer(self) -> bool:
@@ -98,6 +100,7 @@ def _setting_option(
     option_type: PlayerOptionType,
     path: tuple[str, ...],
     write: OptionWriter | None = None,
+    available: Callable[[SonosDevice], bool] = lambda _: True,
     value_range: OptionRange | None = None,
 ) -> SonosOption:
     """Return an option read from the player's (websocket) settings at path."""
@@ -112,6 +115,7 @@ def _setting_option(
         option_type=option_type,
         read=_read,
         write=write,
+        available=available,
         value_range=value_range,
         read_over_upnp=False,
     )
@@ -280,16 +284,13 @@ SONOS_OPTIONS: tuple[SonosOption, ...] = (
         ),
         sends_events=False,
     ),
-    _setting_option("mono_mode", "Mono", PlayerOptionType.BOOLEAN, ("monoMode",)),
-    _setting_option(
-        "spatial_audio", "Spatial audio", PlayerOptionType.BOOLEAN, ("enableSpatialAudio",)
-    ),
     _setting_option(
         "night_mode",
         "Night mode",
         PlayerOptionType.BOOLEAN,
         ("homeTheater", "nightMode"),
         write=_home_theater_option("nightMode"),
+        available=lambda device: device.is_home_theater,
     ),
     _setting_option(
         "speech_enhancement",
@@ -297,6 +298,7 @@ SONOS_OPTIONS: tuple[SonosOption, ...] = (
         PlayerOptionType.BOOLEAN,
         ("homeTheater", "enhanceDialog"),
         write=_home_theater_option("enhanceDialog"),
+        available=lambda device: device.is_home_theater,
     ),
     _eq_option(
         "dialogue_level",

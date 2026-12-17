@@ -16,6 +16,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from music_assistant_models.enums import MediaType
 from music_assistant_models.media_items import (
     ItemMapping,
     MediaItemType,
@@ -24,7 +25,11 @@ from music_assistant_models.media_items import (
 from music_assistant_models.player_queue import PlayerQueue, PlayLogEntry
 from music_assistant_models.queue_item import QueueItem
 
-from music_assistant.constants import ATTR_PLAY_ACTION_IN_PROGRESS, MASS_LOGGER_NAME
+from music_assistant.constants import (
+    ATTR_ANNOUNCEMENT_IN_PROGRESS,
+    ATTR_PLAY_ACTION_IN_PROGRESS,
+    MASS_LOGGER_NAME,
+)
 from music_assistant.controllers.player_queues.constants import CACHE_FORMAT_VERSION
 from music_assistant.controllers.player_queues.helpers import has_dynamic_source
 
@@ -60,6 +65,9 @@ class PlayerQueueData:
     # the full media items behind the queue's dynamic `sources`; mutated as finite sources are
     # added and retired, projected onto the lighter `queue.sources` for the wire
     source_items: list[MediaItemType] = field(default_factory=list)
+    # the finite sources the managed pool used up, listed behind `source_items` on the wire while
+    # the current or an upcoming item still comes from them. Persisted.
+    retired_source_items: list[MediaItemType] = field(default_factory=list)
     # the parent media items the user enqueued; the seed for autoplay's "similar" mode.
     # Persisted so autoplay survives a restart.
     enqueued_media_items: list[MediaItemType] = field(default_factory=list)
@@ -72,12 +80,20 @@ class PlayerQueueData:
     # pinned autoplay/crossfade toggle overrides; None = follow the global default. Persisted.
     autoplay_override: bool | None = None
     crossfade_override: bool | None = None
+    # queue_item_id of the last upcoming item placed by Smart Fades ordering; playback orders the
+    # next batch behind it. Persisted.
+    fade_ordered_until: str | None = None
+    # queue_item_ids a "play next" placed right behind what the player holds; what an add mixes in,
+    # or a dynamic queue rebuilds, goes behind those still upcoming. May name items that went or
+    # played. Persisted.
+    play_next_item_ids: set[str] = field(default_factory=set)
 
     # runtime-only fields below; not persisted, reset to these defaults on restart
     prev_state: CompareState | None = None
     transitioning: bool = False
-    # the queue's own play action runs (a skip, a seek, a resume, a replace): it goes on to the
-    # track that action plays, though its player can still report a pause until that track plays
+    # the queue's own play action runs (a skip, a seek, a resume, a replace, a play now): it
+    # goes on to the track that action plays, though its player can still report a pause until
+    # that track plays
     own_play_action: bool = False
     # a command (a pause, a stop) halted the playback of the queue's items and it has not played
     # since: the queue keeps its place, and its player going idle is not the end of the queue
@@ -97,6 +113,9 @@ class PlayerQueueData:
     # session_id whose flow stream ended because the queue ran out of items, as opposed
     # to ending early to restart on a format change or a live item
     flow_queue_exhausted: str | None = None
+    # session_id whose fully streamed flow the player started over from 0 s: its position
+    # reports no longer move the queue
+    flow_started_over: str | None = None
     # session_id whose lost flow stream the queue restarted, and when (monotonic) it restarted
     # lost flow streams, for the rate limit
     flow_restarted_session_id: str | None = None
@@ -105,17 +124,18 @@ class PlayerQueueData:
     session_id: str | None = None
     # per-item play log for the active flow-mode stream
     flow_mode_stream_log: list[PlayLogEntry] = field(default_factory=list)
+    # the play log entry the player's flow stream position was last found in; each pass of a
+    # repeating item has an entry of its own
+    flow_log_entry_playing: PlayLogEntry | None = None
     # queue_item_id most recently handed to the player as the next item
     next_item_id_enqueued: str | None = None
+    # the player can still replace the next item it was handed, until shortly before it plays
+    next_item_replaceable: bool = False
     # queue_item_id whose audio was most recently asked to be prepared ahead of its playback
     next_item_id_preparing: str | None = None
-    # the audio buffers made for items of this queue, each with the item it was made for: an
-    # item that left the queue keeps its buffer here. The entry of a buffer that was cleared
-    # goes the next time the record is read
-    audio_buffers: list[tuple[QueueItem, AudioBuffer]] = field(default_factory=list)
-    # queue_item_id of the last upcoming item placed by Smart Fades ordering; playback orders the
-    # next batch behind it
-    fade_ordered_until: str | None = None
+    # the audio buffers made for items of this queue: an item that left the queue keeps its
+    # buffer here. A buffer that was cleared goes the next time the record is read
+    audio_buffers: list[AudioBuffer] = field(default_factory=list)
     # queue_item_id whose audio the player last started fetching. Unlike index_in_buffer,
     # which the crossfade preload raises to a track the player was never given, this only
     # moves when audio actually goes out
@@ -126,6 +146,9 @@ class PlayerQueueData:
     # cached copy of the queue that the stream server then refused), and nothing of it has played.
     # Maps each to the stream session that served it
     served_item_ids: dict[str, str | None] = field(default_factory=dict)
+    # queue_item_ids whose source failed to deliver audio since audio of an item last reached the
+    # player
+    failed_source_items: set[str] = field(default_factory=set)
     # the point an END_OF_ITEM/END_OF_CHAPTER sleep timer stops the queue at; while set, the
     # queue does not advance past that item on its own
     sleep_timer_target: SleepTimerTarget | None = None
@@ -138,6 +161,9 @@ class PlayerQueueData:
     # the significant part of the state last written to cache (volatile playback-progress fields
     # stripped); lets the debounced saver skip a redundant write when nothing meaningful changed
     last_saved_state: dict[str, Any] | None = None
+    # the position an announcement that stopped the queue holds it at, until the queue plays
+    # again or the announcement is over
+    announcement_position: float | None = None
 
     def to_cache(self) -> dict[str, Any]:
         """
@@ -154,19 +180,27 @@ class PlayerQueueData:
             "current_item",
             "next_item",
             "index_in_buffer",
+            "last_locked_index",
             "smart_fades_active",
             "smart_shuffle_active",
+            "crossfade_available",
         ):
             queue.pop(key, None)
+        # the hold of an announcement ends with the restart, so it is not worth a cache write
+        if isinstance(extra_attributes := queue.get("extra_attributes"), dict):
+            extra_attributes.pop(ATTR_ANNOUNCEMENT_IN_PROGRESS, None)
         return {
             "cache_format_version": CACHE_FORMAT_VERSION,
             "queue": queue,
             "enqueued_media_items": [item.to_dict() for item in self.enqueued_media_items],
             "credited_albums": sorted(self.credited_albums),
             "source_items": [item.to_dict() for item in self.source_items],
+            "retired_source_items": [item.to_dict() for item in self.retired_source_items],
             "userid": self.userid,
             "autoplay_override": self.autoplay_override,
             "crossfade_override": self.crossfade_override,
+            "fade_ordered_until": self.fade_ordered_until,
+            "play_next_item_ids": sorted(self.play_next_item_ids),
         }
 
     @staticmethod
@@ -202,8 +236,8 @@ class PlayerQueueData:
                 f"incompatible queue cache format {stored_version} "
                 f"(expected {CACHE_FORMAT_VERSION})"
             )
-        # the nested layout keeps the wire snapshot under `queue`; caches written before this
-        # refactor stored the wire fields at the top level, so fall back to the whole dict for them
+        # the nested layout keeps the wire snapshot under `queue`; a cache in the flat layout holds
+        # the wire fields at the top level, so fall back to the whole dict for it
         queue_data = state_data.get("queue", state_data)
         # The scalar settings (shuffle/repeat/crossfade/autoplay/...) live on the wire queue and are
         # the part that must survive a restart; deserialize them first and independently of the
@@ -218,6 +252,8 @@ class PlayerQueueData:
         queue = PlayerQueue.from_dict(wire)
         # reset the play-action-in-progress flag on restore (MA may have been killed mid-action)
         queue.extra_attributes[ATTR_PLAY_ACTION_IN_PROGRESS] = False
+        # the hold of an announcement ended with the restart, also in a cache that still has it
+        queue.extra_attributes.pop(ATTR_ANNOUNCEMENT_IN_PROGRESS, None)
         queue.sources = [
             item
             for item in cls._deserialize_media(raw_sources, queue.queue_id, "queue source")
@@ -231,25 +267,46 @@ class PlayerQueueData:
             if not isinstance(item, ItemMapping)
         ]
         source_items = cls._source_items_from_cache(state_data, queue, enqueued_media_items)
+        retired_source_items = [
+            item
+            for item in cls._deserialize_media(
+                state_data.get("retired_source_items"), queue.queue_id, "retired source item"
+            )
+            if not isinstance(item, ItemMapping)
+        ]
         queue.is_dynamic = has_dynamic_source(source_items)
         items: list[QueueItem] = []
         for item_data in items_data:
             try:
-                items.append(QueueItem.from_cache(item_data))
-            except Exception as err:
+                # items cached before they carried their user played for the queue's owner
+                cached_without_user = "userid" not in item_data
+                item = QueueItem.from_cache(item_data)
+            except Exception as err:  # noqa: BLE001 - one unreadable item must not drop the queue
                 LOGGER.warning("Skipping unreadable queue item for %s: %s", queue.queue_id, err)
+                continue
+            if cached_without_user:
+                item.userid = state_data.get("userid")
+            if item.media_type == MediaType.AUDIO_SOURCE:
+                # a live source plays when it is selected on a player, never from a queue: one
+                # that a stored queue still holds stays in its place as an unavailable item
+                item.available = False
+            items.append(item)
         # keep the wire-facing count consistent with the items actually restored (some may have been
         # skipped above), so refill / "running low" logic reads the right number
         queue.items = len(items)
+        fade_ordered_until = state_data.get("fade_ordered_until")
         return cls(
             queue=queue,
             items=items,
             source_items=source_items,
+            retired_source_items=retired_source_items,
             enqueued_media_items=enqueued_media_items,
             credited_albums=set(state_data.get("credited_albums") or []),
             userid=state_data.get("userid"),
             autoplay_override=state_data.get("autoplay_override"),
             crossfade_override=state_data.get("crossfade_override"),
+            fade_ordered_until=fade_ordered_until if isinstance(fade_ordered_until, str) else None,
+            play_next_item_ids=cls._item_ids_from_cache(state_data.get("play_next_item_ids")),
         )
 
     @staticmethod
@@ -263,9 +320,16 @@ class PlayerQueueData:
                 continue
             try:
                 result.append(media_from_dict(x))
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - one unreadable item must not drop the queue
                 LOGGER.warning("Skipping unreadable %s for %s: %s", label, queue_id, err)
         return result
+
+    @staticmethod
+    def _item_ids_from_cache(raw: Any) -> set[str]:
+        """Return the cached queue item ids, or none when the value is not a list of ids."""
+        if isinstance(raw, list) and all(isinstance(item_id, str) for item_id in raw):
+            return set(raw)
+        return set()
 
     @staticmethod
     def _source_items_from_cache(

@@ -67,7 +67,7 @@ if TYPE_CHECKING:
 class AppleMusicProvider(RecommendationPayloadMixin, MusicProvider):
     """Implementation of an Apple Music MusicProvider."""
 
-    recommendation_payload_version = "1"  # stations are radios
+    recommendation_payload_version = "2"  # albums and playlists next to the stations
     _music_user_token: str | None = None
     _music_app_token: str | None = None
     _storefront: str | None = None
@@ -97,6 +97,11 @@ class AppleMusicProvider(RecommendationPayloadMixin, MusicProvider):
     def music_user_token(self) -> str | None:
         """Return the music user token of this account."""
         return self._music_user_token
+
+    @property
+    def music_app_token(self) -> str | None:
+        """Return the music app token used for API requests."""
+        return self._music_app_token
 
     @property
     def max_concurrent_streams(self) -> int:
@@ -191,6 +196,14 @@ class AppleMusicProvider(RecommendationPayloadMixin, MusicProvider):
         :param item_id: The item_id of the row, as returned by get_recommendations.
         """
         return await self._recommendation_items_from_payload(item_id)
+
+    async def get_recommendation_payload(self) -> list[RecommendationFolder]:
+        """Return the cached full recommendations payload."""
+        return await self._recommendation_payload()
+
+    async def refresh_recommendation_payload(self) -> list[RecommendationFolder]:
+        """Force-fetch and return a fresh recommendations payload."""
+        return await self._refresh_recommendation_payload()
 
     # ------------------------------------------------------------------
     # Media item getters

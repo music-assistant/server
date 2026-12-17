@@ -16,7 +16,9 @@ from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import ConfigEntryType, EventType
 from zeroconf import (  # type: ignore[attr-defined]  # these DNS classes are missing in __all__
     AddressResolver,
+    DNSIncoming,
     DNSOutgoing,
+    DNSPointer,
     DNSQuestion,
     IPVersion,
     NonUniqueNameException,
@@ -32,6 +34,8 @@ from zeroconf.const import (
     _DNS_PACKET_HEADER_LEN,
     _FLAGS_QR_QUERY,
     _MAX_MSG_TYPICAL,
+    _MDNS_PORT,
+    _TYPE_PTR,
     _TYPE_SRV,
 )
 
@@ -41,6 +45,7 @@ from music_assistant.constants import (
     INGRESS_SERVER_PORT,
     VERBOSE_LOG_LEVEL,
 )
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.helpers.build_info import release_channel
 from music_assistant.helpers.hassio import SupervisorError, supervisor_request
 from music_assistant.helpers.util import get_ip_pton, get_zeroconf_args
@@ -285,6 +290,43 @@ class DiscoveryController(CoreController):
         finally:
             self._mdns_waiters.remove(event)
 
+    async def async_confirm_mdns_service(self, service_type: str, name: str, address: str) -> bool:
+        """
+        Ask a device at its own address whether it still offers an mDNS service.
+
+        Its answer goes into the mDNS cache, so a service the browser had removed is reported as
+        added again.
+
+        :param service_type: The mDNS service type, e.g. "_raop._tcp.local.".
+        :param name: The service instance name.
+        :param address: The IP address of the device.
+        """
+        # Asked from a port of our own, the device answers to that port (RFC 6762, section 6.7).
+        # An answer to port 5353 could go to another mDNS stack on this host instead, such as
+        # Home Assistant next to the add-on.
+        query = DNSOutgoing(_FLAGS_QR_QUERY, multicast=False)
+        # the browser follows a service by its pointer record, so ask that back as well
+        query.add_question(DNSQuestion(service_type, _TYPE_PTR, _CLASS_IN))
+        query.add_question(DNSQuestion(name, _TYPE_SRV, _CLASS_IN))
+        try:
+            transport, protocol = await self.mass.loop.create_datagram_endpoint(
+                lambda: _DirectMdnsAnswerProtocol(self.aiozc.zeroconf, name),
+                remote_addr=(address, _MDNS_PORT),
+            )
+        except OSError as err:
+            self.logger.debug("Cannot ask %s at %s: %s", name, address, err)
+            return False
+        try:
+            for timeout in (MDNS_CONFIRM_RESEND, MDNS_CONFIRM_TIMEOUT - MDNS_CONFIRM_RESEND):
+                for packet in query.packets():
+                    transport.sendto(packet)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(protocol.answered.wait(), timeout)
+                    return True
+        finally:
+            transport.close()
+        return False
+
     def is_seen_on_mdns(self, manifest: ProviderManifest, *, identifying: bool = False) -> bool:
         """
         Return whether a service of one of the provider's mDNS types was seen on the network.
@@ -305,7 +347,9 @@ class DiscoveryController(CoreController):
     def _configure_library_loggers(self) -> None:
         """Align third-party discovery logging with the discovery controller log level."""
         library_log_level = (
-            logging.DEBUG if self.logger.isEnabledFor(VERBOSE_LOG_LEVEL) else self.logger.level + 10
+            logging.DEBUG
+            if self.logger.isEnabledFor(VERBOSE_LOG_LEVEL)
+            else self.logger.getEffectiveLevel() + 10
         )
         for logger_name in ("async_upnp_client", "zeroconf"):
             logging.getLogger(logger_name).setLevel(library_log_level)
@@ -432,7 +476,10 @@ class DiscoveryController(CoreController):
                 info = AsyncServiceInfo(service_type, name)
                 await info.async_request(zeroconf, 3000)
             async with lock:
-                await provider.on_mdns_service_state_change(name, state_change, info)
+                # providers handle discovery as the server: the browser keeps the context it
+                # was created in, which can be that of a user's call
+                with system_auth_context():
+                    await provider.on_mdns_service_state_change(name, state_change, info)
 
         self.logger.log(
             VERBOSE_LOG_LEVEL,
@@ -456,13 +503,18 @@ class DiscoveryController(CoreController):
     async def _replay_mdns_discovery(self, provider: ProviderInstanceType) -> None:
         """Replay the cached mDNS services of a provider that are still on the network."""
         zeroconf = self.aiozc.zeroconf
+        now = current_time_millis()
+        # the browser keeps the pointers fresh, a service's own records can expire before them
         services = [
             (mdns_type, mdns_name)
             for mdns_type in provider.manifest.mdns_discovery or []
-            for mdns_name in set(zeroconf.cache.cache)
-            if mdns_type in mdns_name and mdns_type != mdns_name
+            for mdns_name in {
+                record.alias_key
+                for record in zeroconf.cache.async_all_by_details(mdns_type, _TYPE_PTR, _CLASS_IN)
+                if isinstance(record, DNSPointer) and not record.is_expired(now)
+            }
         ]
-        trusted_since = current_time_millis() - MDNS_REPLAY_TRUSTED_AGE * 1000
+        trusted_since = now - MDNS_REPLAY_TRUSTED_AGE * 1000
         unconfirmed = {
             mdns_name
             for _, mdns_name in services
@@ -481,9 +533,11 @@ class DiscoveryController(CoreController):
                     continue
                 info = AsyncServiceInfo(mdns_type, mdns_name)
                 if await info.async_request(zeroconf, 3000):
-                    await provider.on_mdns_service_state_change(
-                        mdns_name, ServiceStateChange.Added, info
-                    )
+                    # as the server, also when a user's action asked for this discovery
+                    with system_auth_context():
+                        await provider.on_mdns_service_state_change(
+                            mdns_name, ServiceStateChange.Added, info
+                        )
 
     async def _async_confirm_mdns_services(self, names: set[str]) -> set[str]:
         """
@@ -617,7 +671,10 @@ class DiscoveryController(CoreController):
         lock = self._upnp_locks.setdefault(provider.instance_id, asyncio.Lock())
         async with lock:
             try:
-                await provider.on_upnp_service_discovered(search_target, discovery_info)
+                # as the server: the periodic search keeps the context it was first armed in,
+                # which can be that of a user's call
+                with system_auth_context():
+                    await provider.on_upnp_service_discovered(search_target, discovery_info)
             except Exception as err:
                 self.logger.warning(
                     "Error handling UPnP discovery for %s: %s",
@@ -646,7 +703,7 @@ class DiscoveryController(CoreController):
                 "Successfully announced to Home Assistant. Discovery UUID: %s",
                 result.get("uuid") if isinstance(result, dict) else None,
             )
-        except Exception as err:
+        except (SupervisorError, ValueError) as err:
             self.logger.warning("Failed to announce to Home Assistant: %s", err)
         await self._announce_mcp_server()
 
@@ -713,6 +770,32 @@ class _MdnsAnswerListener(RecordUpdateListener):
                 self.answered.add(name)
         if self.answered == self._names:
             self.all_answered.set()
+
+
+class _DirectMdnsAnswerProtocol(asyncio.DatagramProtocol):
+    """Hand zeroconf the answer of a device that was asked for an mDNS service directly."""
+
+    def __init__(self, zeroconf: Zeroconf, name: str) -> None:
+        """
+        Initialize the protocol.
+
+        :param zeroconf: The zeroconf instance that takes the answer.
+        :param name: The mDNS service instance name that was asked for.
+        """
+        self._zeroconf = zeroconf
+        self._name = name.lower()
+        self.answered = asyncio.Event()
+
+    def datagram_received(self, data: bytes, addr: tuple[str | Any, int]) -> None:
+        """Take the first answer that names the service."""
+        msg = DNSIncoming(data)
+        if self.answered.is_set() or not msg.valid or msg.is_query():
+            return
+        if any(record.key == self._name for record in msg.answers()):
+            # an answer to a port of our own carries a TTL of 10 s, but zeroconf keeps a
+            # pointer record for at least 1125 s, and the browser follows the service by it
+            self._zeroconf.record_manager.async_updates_from_response(msg)
+            self.answered.set()
 
 
 def _mdns_srv_queries(names: set[str]) -> list[DNSOutgoing]:

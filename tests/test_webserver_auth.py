@@ -9,7 +9,7 @@ from collections.abc import AsyncGenerator, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from functools import partial
-from sqlite3 import IntegrityError
+from sqlite3 import IntegrityError, OperationalError
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
 
@@ -19,11 +19,12 @@ from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.api import SuccessResultMessage
 from music_assistant_models.auth import AuthProviderType, Scope, User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
-from music_assistant_models.enums import ProviderSharing
+from music_assistant_models.enums import EventType, ProviderSharing
 from music_assistant_models.errors import (
     AuthenticationFailed,
     InsufficientPermissions,
     InvalidDataError,
+    SetupFailedError,
     UserNotFoundError,
 )
 from music_assistant_models.translations import TRANSLATION_RESOLVER
@@ -38,6 +39,7 @@ from music_assistant.constants import (
 from music_assistant.controllers.config import ConfigController
 from music_assistant.controllers.translations import TranslationController
 from music_assistant.controllers.webserver.auth import (
+    DB_SCHEMA_VERSION,
     JOIN_CODE_GLOBAL_FAILURE_CEILING,
     JOIN_CODE_GLOBAL_RATE_LIMIT_KEY,
     JOIN_CODE_LENGTH,
@@ -80,6 +82,9 @@ from music_assistant.helpers.pkce import pkce_challenge
 from music_assistant.mass import MusicAssistant
 from tests.common import set_music_source_access
 
+# the port of every stub websocket connection, so that one from the address the stub gateway
+# dials from is the gateway's own connection
+CLIENT_PORT = 54321
 # a client's PKCE pair, and the arguments of a valid sign-in for the remote app
 CLIENT_VERIFIER = "client-verifier-" + "v" * 40
 CLIENT_CHALLENGE = pkce_challenge(CLIENT_VERIFIER)
@@ -173,6 +178,76 @@ async def test_has_users_initially_empty(auth_manager: AuthenticationManager) ->
     """
     has_users = auth_manager.has_users
     assert has_users is False
+
+
+async def test_setup_database_stops_when_the_schema_version_can_not_be_read(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """
+    Test that a failing read of the stored schema version stops the setup and keeps the users.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    user = await auth_manager.create_user(username="keepme")
+
+    with (
+        patch.object(
+            auth_manager.database,
+            "get_row",
+            AsyncMock(side_effect=OperationalError("database is locked")),
+        ),
+        pytest.raises(SetupFailedError, match="database is locked"),
+    ):
+        await auth_manager._setup_database()
+
+    assert await auth_manager.get_user(user.user_id) is not None
+
+
+@pytest.mark.parametrize("stored_version", ["not-a-number", None])
+async def test_setup_database_stops_on_an_invalid_schema_version(
+    auth_manager: AuthenticationManager, stored_version: str | None
+) -> None:
+    """
+    Test that a stored schema version that is not a number stops the setup and changes nothing.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param stored_version: The invalid value stored as schema version.
+    """
+    user = await auth_manager.create_user(username="keepme")
+    await _store_auth_schema_version(auth_manager, stored_version)
+
+    with pytest.raises(SetupFailedError, match="schema version"):
+        await auth_manager._setup_database()
+
+    assert await auth_manager.get_user(user.user_id) is not None
+    row = await auth_manager.database.get_row("settings", {"key": "schema_version"})
+    assert row is not None
+    assert row["value"] == stored_version
+
+
+@pytest.mark.parametrize("stored_version", [*range(2, DB_SCHEMA_VERSION + 1), "missing"])
+async def test_setup_database_keeps_the_users_of_a_valid_schema_version(
+    auth_manager: AuthenticationManager, stored_version: int | str
+) -> None:
+    """
+    Test that the setup migrates from every valid stored schema version and keeps the users.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param stored_version: The stored schema version, or "missing" when none is stored.
+    """
+    user = await auth_manager.create_user(username="keepme")
+    if stored_version == "missing":
+        await auth_manager.database.delete("settings", {"key": "schema_version"})
+        await auth_manager.database.commit()
+    else:
+        await _store_auth_schema_version(auth_manager, str(stored_version))
+
+    await auth_manager._setup_database()
+
+    assert await auth_manager.get_user(user.user_id) is not None
+    row = await auth_manager.database.get_row("settings", {"key": "schema_version"})
+    assert row is not None
+    assert row["value"] == str(DB_SCHEMA_VERSION)
 
 
 async def test_create_user(auth_manager: AuthenticationManager) -> None:
@@ -715,6 +790,42 @@ async def test_cannot_disable_own_account(auth_manager: AuthenticationManager) -
         await auth_manager.disable_user(admin.user_id)
 
 
+@pytest.mark.parametrize("operation", ["disable", "delete"])
+async def test_admins_removing_each_other_at_once_keep_one_enabled_admin(
+    auth_manager: AuthenticationManager, operation: str
+) -> None:
+    """
+    Test that two admins disabling or deleting each other at once leave one enabled admin.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param operation: Whether the admins disable or delete each other.
+    """
+    first = await auth_manager.create_user(username="firstadmin", role=UserRole.ADMIN)
+    second = await auth_manager.create_user(username="secondadmin", role=UserRole.ADMIN)
+
+    async def remove(acting_admin: User, target: User) -> None:
+        set_current_user(acting_admin)
+        if operation == "disable":
+            await auth_manager.disable_user(target.user_id)
+        else:
+            await auth_manager.delete_user(target.user_id)
+
+    results = await asyncio.gather(
+        remove(first, second), remove(second, first), return_exceptions=True
+    )
+
+    refused = [result for result in results if isinstance(result, InvalidDataError)]
+    assert len(refused) == 1
+    assert refused[0].translation_key == "last_admin"
+    assert (
+        await auth_manager.database.get_count_from_query(
+            "SELECT user_id FROM users WHERE role = :role AND enabled = 1",
+            {"role": UserRole.ADMIN.value},
+        )
+        == 1
+    )
+
+
 async def test_user_preferences(auth_manager: AuthenticationManager) -> None:
     """
     Test updating user preferences.
@@ -729,6 +840,25 @@ async def test_user_preferences(auth_manager: AuthenticationManager) -> None:
 
     assert updated_user is not None
     assert updated_user.preferences == preferences
+
+
+async def test_user_preferences_update_is_announced(
+    auth_manager: AuthenticationManager, mass_minimal: MusicAssistant
+) -> None:
+    """
+    Test that a preferences update tells the clients of that user that the user changed.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param mass_minimal: Minimal MusicAssistant instance.
+    """
+    user = await auth_manager.create_user(username="prefuser", role=UserRole.USER)
+    announced: list[str | None] = []
+    mass_minimal.subscribe(lambda event: announced.append(event.object_id), EventType.USER_UPDATED)
+
+    await auth_manager.update_user_preferences(user, {"theme": "dark"})
+    await asyncio.sleep(0)
+
+    assert announced == [user.user_id]
 
 
 async def test_link_user_to_provider(auth_manager: AuthenticationManager) -> None:
@@ -1066,17 +1196,20 @@ async def test_delete_user_releases_its_music_sources(auth_manager: Authenticati
         "owner": None,
         "sharing": "members",
         "shared_users": [],
+        "shared_playback": "without_own",
     }
     # which leaves a private source visible to nobody until an admin sets its access
     assert auth_manager.mass.config.get(f"{CONF_PROVIDERS}/qobuz--private/access") == {
         "owner": None,
         "sharing": "private",
         "shared_users": [],
+        "shared_playback": "without_own",
     }
     assert auth_manager.mass.config.get(f"{CONF_PROVIDERS}/tidal--shared/access") == {
         "owner": admin.user_id,
         "sharing": "selected",
         "shared_users": [admin.user_id],
+        "shared_playback": "without_own",
     }
     assert auth_manager.mass.config.get(f"{CONF_PROVIDERS}/jellyfin--household/access") is None
 
@@ -2105,6 +2238,16 @@ def _as_sent(result: dict[str, Any] | AuthFailure) -> dict[str, Any]:
     return result.to_dict() if isinstance(result, AuthFailure) else result
 
 
+async def _store_auth_schema_version(
+    auth_manager: AuthenticationManager, version: str | None
+) -> None:
+    """Store the given value as schema version of the auth database."""
+    await auth_manager.database.insert_or_replace(
+        "settings", {"key": "schema_version", "value": version, "type": "int"}
+    )
+    await auth_manager.database.commit()
+
+
 @contextmanager
 def _client_locale(translations: TranslationController, locale: str) -> Iterator[None]:
     """
@@ -2180,10 +2323,12 @@ def _remote_access_gateway(
     Run a stub remote access gateway that connects from the given address.
 
     :param auth_manager: The authentication manager whose webserver runs the gateway.
-    :param connect_ip: The address the gateway connects to the local websocket on.
+    :param connect_ip: The address the gateway dials its connections from.
     :param sessions: The ids of the live gateway sessions.
     """
-    gateway = MagicMock(local_ws_url=f"ws://{connect_ip}:8095/ws", sessions=dict.fromkeys(sessions))
+    local_ws = MagicMock()
+    local_ws.get_extra_info.side_effect = {"sockname": (connect_ip, CLIENT_PORT)}.get
+    gateway = MagicMock(sessions=dict.fromkeys(sessions, MagicMock(local_ws=local_ws)))
     with patch.object(auth_manager.webserver.remote_access, "gateway", gateway):
         yield
 
@@ -2201,7 +2346,7 @@ def _calling_client(
     :param peer_ip: The address the connection came from.
     """
     transport = MagicMock()
-    transport.get_extra_info.side_effect = {"peername": (peer_ip, 54321)}.get
+    transport.get_extra_info.side_effect = {"peername": (peer_ip, CLIENT_PORT)}.get
     request = make_mocked_request(
         "GET", path, headers=headers, app=web.Application(), transport=transport
     )
@@ -4171,3 +4316,61 @@ async def test_replace_player_in_user_filters_updates_live_sessions(
 
     assert session.authenticated_user is not None
     assert session.authenticated_user.player_filter == ["sonos_1"]
+
+
+async def test_update_user_profile_updates_own_live_session(
+    auth_manager: AuthenticationManager, mass_minimal: MusicAssistant
+) -> None:
+    """
+    Test that auth/me on a live session returns the profile the user just saved.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param mass_minimal: Minimal MusicAssistant instance.
+    """
+    user = await auth_manager.create_user(username="selfeditor")
+    session = await _create_ws_client(mass_minimal, user.user_id)
+    set_current_user(session.authenticated_user)
+
+    await auth_manager.update_user_profile(
+        display_name="Self Editor", preferences={"onboarding": {"intent": "listen"}}
+    )
+
+    set_current_user(session.authenticated_user)
+    me = await auth_manager.get_current_user_info()
+    assert me.display_name == "Self Editor"
+    assert me.preferences == {"onboarding": {"intent": "listen"}}
+
+
+async def test_update_user_profile_by_admin_updates_the_users_live_session(
+    auth_manager: AuthenticationManager, mass_minimal: MusicAssistant
+) -> None:
+    """
+    Test that an admin editing another user reaches the live session of that user.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param mass_minimal: Minimal MusicAssistant instance.
+    """
+    admin = await auth_manager.create_user(username="editadmin", role=UserRole.ADMIN)
+    user = await auth_manager.create_user(username="edited")
+    admin_session = await _create_ws_client(mass_minimal, admin.user_id)
+    user_session = await _create_ws_client(mass_minimal, user.user_id)
+    set_current_user(admin_session.authenticated_user)
+
+    await auth_manager.update_user_profile(
+        user_id=user.user_id,
+        username="renamed",
+        display_name="Edited User",
+        avatar_url="https://example.com/avatar.png",
+        preferences={"theme": "dark"},
+    )
+
+    set_current_user(user_session.authenticated_user)
+    me = await auth_manager.get_current_user_info()
+    assert me.username == "renamed"
+    assert me.display_name == "Edited User"
+    assert me.avatar_url == "https://example.com/avatar.png"
+    assert me.preferences == {"theme": "dark"}
+    # the session of the admin keeps its own profile
+    assert admin_session.authenticated_user is not None
+    assert admin_session.authenticated_user.username == "editadmin"
+    assert admin_session.authenticated_user.preferences == {}

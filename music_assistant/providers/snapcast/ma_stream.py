@@ -16,7 +16,7 @@ import random
 import time
 import urllib.parse
 from contextlib import aclosing, suppress
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items import AudioFormat
@@ -757,7 +757,7 @@ class SnapcastMAStream:
         for snap_group in self._provider._snapserver.groups:
             if snap_group.stream != self.snap_stream.identifier:
                 continue
-            self._logger.debug(f"Set stream of group {snap_group.name} to default.")
+            self._logger.debug("Set stream of group %s to default.", snap_group.name)
             await snap_group.set_stream("default")
 
         with suppress(KeyError, AttributeError):
@@ -808,8 +808,8 @@ class SnapcastMAStream:
             mass=self._mass,
             queue_id=self._cntrl_queue_id,
             socket_path=socket_path,
-            streamserver_ip=str(self._mass.streams.publish_ip),
-            streamserver_port=cast("int", self._mass.streams.publish_port),
+            streamserver_ip=self._mass.streams.publish_ip,
+            streamserver_port=self._mass.streams.publish_port,
         )
         await socket_server.start()
         self._socket_server = socket_server

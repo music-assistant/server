@@ -75,6 +75,17 @@ def _nfo(folder: Path, mbid: str | None = None, bio: str = "A bio") -> None:
     )
 
 
+def _skip_unless_case_sensitive(folder: Path) -> None:
+    """
+    Skip the test when the filesystem holding the folder matches names ignoring case.
+
+    Such a filesystem finds a folder whose name differs in case by itself, so the test can not
+    show that the provider does.
+    """
+    if folder.with_name(folder.name.swapcase()).is_dir():
+        pytest.skip("needs a case-sensitive filesystem")
+
+
 @pytest.mark.parametrize(
     ("name", "expected"),
     [
@@ -95,6 +106,7 @@ async def test_reads_nfo_and_artwork_from_a_folder_matched_ignoring_case(tmp_pat
     """The bio, genres and artwork of the artist's folder are returned, whatever its case."""
     folder = tmp_path / "the beatles"
     _nfo(folder, bio="Fab four")
+    _skip_unless_case_sensitive(folder)
     for file_name in ("folder.jpg", "Fanart.PNG", "clearlogo.png", "banner.gif", "notes.txt"):
         (folder / file_name).write_bytes(JPEG)
     provider = await _provider(tmp_path)
@@ -326,6 +338,7 @@ async def test_new_folder_is_found_when_the_root_mtime_is_stale(tmp_path: Path) 
 async def test_folder_list_is_read_again_once_it_is_too_old(tmp_path: Path) -> None:
     """A new folder that differs in case is found once the folder list expires, mtime or not."""
     _nfo(tmp_path / "Radiohead")
+    _skip_unless_case_sensitive(tmp_path / "Radiohead")
     provider = await _provider(tmp_path)
     clock = MagicMock()
     clock.monotonic.return_value = 1000.0

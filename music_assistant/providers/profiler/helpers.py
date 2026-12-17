@@ -40,6 +40,7 @@ RECORDER_FIELDS = (
     "cpu_pct",
     "loop_lag_avg_ms",
     "loop_lag_max_ms",
+    "gc_pause_max_ms",
     "asyncio_tasks",
     "tracked_tasks",
     "tracked_timers",
@@ -51,6 +52,79 @@ RECORDER_FIELDS = (
 )
 
 MAX_CSV_SIZE = 4 * 1024 * 1024
+
+# a garbage collection at least this long is listed in the report with its time
+GC_LONG_PAUSE_MS = 50
+GC_LONG_PAUSES_KEPT = 50
+
+
+class GarbageCollectionTimer:
+    """
+    Time every garbage collection of the process.
+
+    A collection holds the GIL, so a long one holds the event loop whichever thread runs it,
+    and the loop watchdog then names the code that happened to run. The long pauses are kept
+    with their time, to tell such a stall from code that holds the loop itself.
+    """
+
+    def __init__(self) -> None:
+        """Initialize the timer; add `on_collection` to `gc.callbacks` to start timing."""
+        generations = len(gc.get_count())
+        self._started_at = 0.0
+        self._window_max_ms = 0.0
+        self._collections = [0] * generations
+        self._total_ms = [0.0] * generations
+        self._max_ms = [0.0] * generations
+        self._long_pauses: collections.deque[dict[str, Any]] = collections.deque(
+            maxlen=GC_LONG_PAUSES_KEPT
+        )
+
+    def on_collection(self, phase: str, info: dict[str, int]) -> None:
+        """
+        Time a collection; the garbage collector calls this in the thread that collects.
+
+        :param phase: "start" before the collection, "stop" after it.
+        :param info: The details the garbage collector passes, such as the generation.
+        """
+        if phase == "start":
+            self._started_at = time.perf_counter()
+            return
+        pause_ms = (time.perf_counter() - self._started_at) * 1000
+        generation = info["generation"]
+        self._collections[generation] += 1
+        self._total_ms[generation] += pause_ms
+        self._max_ms[generation] = max(self._max_ms[generation], pause_ms)
+        self._window_max_ms = max(self._window_max_ms, pause_ms)
+        if pause_ms >= GC_LONG_PAUSE_MS:
+            self._long_pauses.append(
+                {
+                    "at": utc().isoformat(timespec="milliseconds"),
+                    "generation": generation,
+                    "pause_ms": round(pause_ms, 1),
+                    "collected": info["collected"],
+                }
+            )
+
+    def take_window_max_ms(self) -> float:
+        """Return the longest pause since the previous call, and start a new window."""
+        window_max_ms, self._window_max_ms = self._window_max_ms, 0.0
+        return round(window_max_ms, 1)
+
+    def summarize(self) -> dict[str, Any]:
+        """Return the collections per generation since the timer started, and the long pauses."""
+        return {
+            "per_generation": [
+                {
+                    "generation": generation,
+                    "collections": count,
+                    "total_ms": round(self._total_ms[generation], 1),
+                    "max_ms": round(self._max_ms[generation], 1),
+                }
+                for generation, count in enumerate(self._collections)
+            ],
+            "long_pause_threshold_ms": GC_LONG_PAUSE_MS,
+            "long_pauses": list(self._long_pauses),
+        }
 
 
 class LogErrorCounter(logging.Handler):
@@ -176,13 +250,16 @@ def collect_memory_stats(proc: psutil.Process) -> dict[str, Any]:
         "gc_enabled": gc.isenabled(),
         "gc_counts": list(gc.get_count()),
         "gc_thresholds": list(gc.get_threshold()),
+        # the objects the server left out of garbage collection once it had started
+        "gc_frozen_objects": gc.get_freeze_count(),
     }
 
 
 def collect_object_census(top_n: int = 30) -> list[dict[str, Any]]:
     """
-    Count all live Python objects by type, largest counts first.
+    Count the live Python objects by type, largest counts first.
 
+    The objects left out of garbage collection at the start of the server are not counted.
     This walks the entire object heap and can stall the process for multiple
     seconds on large installations; run it in an executor and only on request.
     """

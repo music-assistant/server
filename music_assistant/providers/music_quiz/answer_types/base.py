@@ -26,6 +26,17 @@ class QuizAnswerSubmission(ABC):
     answer_type: ClassVar[MusicQuizAnswerType]
 
 
+@dataclass(frozen=True, slots=True)
+class QuizAnswerOutcome:
+    """A player's main answer in one round, used for the game statistics."""
+
+    correct: bool
+    # seconds from the moment the answer type's scoring counts from
+    seconds: float
+    # seconds left before the round's answer window closed
+    seconds_to_spare: float
+
+
 class QuizAnswerType(ABC):
     """Strategy for a reusable Music Quiz answer type."""
 
@@ -68,6 +79,35 @@ class QuizAnswerType(ABC):
         :param submitted_at: Server timestamp of the submission.
         """
 
+    def open_round(
+        self,
+        state: QuizRoundAnswerState,
+        audio_started_at: float,
+        deadline: float,
+    ) -> list[float]:
+        """
+        Open a started round and return the timestamps at which its hints are due.
+
+        :param state: Answer state of the round that started.
+        :param audio_started_at: Expected timestamp at which the round's track became audible.
+        :param deadline: Timestamp at which the round stops accepting answers.
+        """
+        return []
+
+    def reveal_hint(
+        self,
+        state: QuizRoundAnswerState,
+        hint_index: int,
+    ) -> bool:
+        """
+        Reveal one scheduled hint of an answering round.
+
+        :param state: Current round answer state.
+        :param hint_index: Index of the hint in the list returned by open_round.
+        :return: Whether the state changed.
+        """
+        return False
+
     @abstractmethod
     def remove_player(self, state: QuizRoundAnswerState, player_id: str) -> None:
         """
@@ -107,6 +147,22 @@ class QuizAnswerType(ABC):
         :param game: Game being revealed.
         :param state: Round answer state being revealed.
         :return: Timestamp of the latest submitted answer, if any.
+        """
+
+    @abstractmethod
+    def answer_outcomes(
+        self,
+        state: QuizRoundAnswerState,
+        started_at: float,
+        deadline: float,
+    ) -> dict[str, QuizAnswerOutcome]:
+        """
+        Return the main-answer outcome of every player who answered a round.
+
+        :param state: Answer state of a revealed round.
+        :param started_at: Timestamp at which the round started.
+        :param deadline: Timestamp at which the round stopped accepting answers.
+        :return: Outcomes keyed by player_id.
         """
 
     @abstractmethod

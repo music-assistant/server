@@ -16,7 +16,11 @@ from typing import TYPE_CHECKING, Any, cast
 
 from music_assistant_models.auth import Scope
 from music_assistant_models.constants import PLAYER_CONTROL_NONE
-from music_assistant_models.enums import PlaybackState, PlayerType, ProviderFeature
+from music_assistant_models.enums import (
+    PlaybackState,
+    PlayerType,
+    ProviderFeature,
+)
 from music_assistant_models.errors import (
     PlayerUnavailableError,
     ProviderUnavailableError,
@@ -168,8 +172,9 @@ class GroupCommandsMixin(_PlayerControllerBase):
         Handle GROUP command for given player.
 
         Join/add the given player(id) to the given (leader) player/sync group.
-        If the target player itself is already synced to another player, this may fail.
-        If the player can not be synced with the given target player, this may fail.
+        A player that is synced to another player is released from it first. So is a synced
+        target player, unless it plays in a group player: that group player then takes the join.
+        If the player can not be grouped with the target player, it is left out with a warning.
 
         NOTE: This is a convenience helper for cmd_set_members.
 
@@ -177,9 +182,8 @@ class GroupCommandsMixin(_PlayerControllerBase):
         :param target_player: player_id of the syncgroup leader or group player.
 
         :raises UnsupportedFeaturedException: if the target player does not support grouping.
-        :raises PlayerCommandFailed: if the target player is already synced to another player.
         :raises PlayerUnavailableError: if the target player is not available.
-        :raises PlayerCommandFailed: if the player is already grouped to another player.
+        :raises PlayerCommandFailed: if the join moves a playing group to a protocol a member lacks.
         :raises InsufficientPermissions: if the user may not use the player or target player.
         """
         self.check_grouping_access(target_player, player_ids_to_add=[player_id])
@@ -205,6 +209,8 @@ class GroupCommandsMixin(_PlayerControllerBase):
         Handle UNGROUP command for given player.
 
         Remove the given player from any (sync)groups it currently is synced to.
+        On a group player, or a static member of the group player it plays in, this ends the
+        session of that group: the group player is powered off, or stopped without power control.
         If the player is not currently grouped to any other player,
         this will silently be ignored.
         """
@@ -397,14 +403,18 @@ class GroupCommandsMixin(_PlayerControllerBase):
         # is the server's choice, so these steps run as the server.
         with system_auth_context():
             await self.mass.player_queues.transfer_queue(
-                leader.player_id, new_leader_id, auto_play=False
+                self.mass.player_queues.queue_id_for(leader.player_id),
+                self.mass.player_queues.queue_id_for(new_leader_id),
+                auto_play=False,
             )
             # regroup the other remaining members under the new leader
             other_members = [m for m in remaining_members if m != new_leader_id]
             if other_members:
                 await self.cmd_set_members(new_leader_id, player_ids_to_add=other_members)
             if was_playing:
-                await self.mass.player_queues.resume(new_leader_id)
+                await self.mass.player_queues.resume(
+                    self.mass.player_queues.queue_id_for(new_leader_id)
+                )
 
     async def _release_group_session(self, group_id: str) -> None:
         """

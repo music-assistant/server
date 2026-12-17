@@ -5,13 +5,15 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 from dataclasses import replace
 from itertools import zip_longest
 from typing import TYPE_CHECKING, cast
+from urllib.parse import unquote
 
 from music_assistant_models.auth import Scope
 from music_assistant_models.enums import ProviderFeature
-from music_assistant_models.media_items import BrowseFolder, UniqueList
+from music_assistant_models.media_items import Audiobook, BrowseFolder, PodcastEpisode, UniqueList
 
 from music_assistant.constants import MASS_LOGGER_NAME
 from music_assistant.controllers.music.constants import (
@@ -33,6 +35,11 @@ if TYPE_CHECKING:
 
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.media_capabilities import RecommendationsMixin
+
+
+# the filters a row's browse path may end in, after a "?"
+_ROW_FILTER = r"(?:providers=[^?&]*|hide_played=true)"
+_ROW_FILTERS_SUFFIX = re.compile(rf"\?({_ROW_FILTER}(?:&{_ROW_FILTER})*)\Z")
 
 
 class RecommendationsController:
@@ -72,7 +79,11 @@ class RecommendationsController:
         return [item for sublist in zip_longest(*rows_per_source) for item in sublist if item]
 
     async def get_recommendation_items(
-        self, provider: str, item_id: str, providers: list[str] | None = None
+        self,
+        provider: str,
+        item_id: str,
+        providers: list[str] | None = None,
+        hide_played: bool = False,
     ) -> UniqueList[MediaItemType | ItemMapping | BrowseFolder]:
         """
         Get the items for a single recommendation row.
@@ -82,8 +93,10 @@ class RecommendationsController:
         :param providers: Restrict items to those reachable through one of these provider
             instance ids (OR semantics). Only honored on rows that advertise
             `supports_provider_filter`; ignored on other rows for backwards compatibility.
+        :param hide_played: Leave out the podcast episodes and audiobooks that are fully played.
+            Rows that advertise `supports_hide_played` are the ones to offer this on.
         """
-        return await self._get_row_items(provider, item_id, providers)
+        return await self._get_row_items(provider, item_id, providers, hide_played=hide_played)
 
     async def browse(
         self, sub_path: str, random_seed: int | None = None
@@ -93,11 +106,14 @@ class RecommendationsController:
 
         :param sub_path: The path after discover://: empty for the providers owning rows,
             "<provider>" for the rows of that provider, "<provider>/<item_id>" for all
-            items of that row.
+            items of that row. A row path may end in the filters of its Discover row, as
+            "?providers=<id>,<id>&hide_played=true" (each id percent-encoded), with the same
+            meaning as the `providers` and `hide_played` arguments of the row items command.
         :param random_seed: Keep the order of a random row stable across pages.
         """
         provider, _, item_id = sub_path.partition("/")
         if item_id:
+            item_id, providers, hide_played = _split_row_filters(item_id)
             # the browse view pages through the row, so a random row needs a seed even
             # when the caller does not ask for one: its own identity keeps it stable
             seed = random_seed if random_seed is not None else _row_seed(provider, item_id)
@@ -105,8 +121,10 @@ class RecommendationsController:
                 await self._get_row_items(
                     provider,
                     item_id,
+                    providers,
                     limit=RECOMMENDATIONS_BROWSE_LIMIT,
                     random_seed=seed,
+                    hide_played=hide_played,
                 )
             )
         rows = await self.get_recommendations()
@@ -142,6 +160,7 @@ class RecommendationsController:
         providers: list[str] | None = None,
         limit: int | None = None,
         random_seed: int | None = None,
+        hide_played: bool = False,
     ) -> UniqueList[MediaItemType | ItemMapping | BrowseFolder]:
         """
         Get the items for a single recommendation row, empty when it can not be fetched.
@@ -152,6 +171,7 @@ class RecommendationsController:
             instance ids, on rows that support it.
         :param limit: The maximum number of items a library row returns, None for its default.
         :param random_seed: Keep the order of a random row stable across pages.
+        :param hide_played: Leave out the podcast episodes and audiobooks that are fully played.
         """
         # the rows listing leaves out the music sources the user may not see, and only lists
         # providers declaring the feature; a row of any other provider does not exist, nor
@@ -168,15 +188,18 @@ class RecommendationsController:
             async with asyncio.timeout(RECOMMENDATIONS_ITEMS_TIMEOUT):
                 if isinstance(prov, LibraryRecommendationsProvider):
                     if limit is None:
-                        return await prov.get_recommendation_items(item_id, providers=providers)
-                    return await prov.get_recommendation_items(
-                        item_id, providers=providers, limit=limit, random_seed=random_seed
-                    )
+                        items = await prov.get_recommendation_items(item_id, providers=providers)
+                    else:
+                        items = await prov.get_recommendation_items(
+                            item_id, providers=providers, limit=limit, random_seed=random_seed
+                        )
+                    return _without_played(items) if hide_played else items
                 # external provider rows don't support provider filtering, a limit or a
                 # seed: their SPI signature is unchanged, so those are ignored here
                 items = await cast("RecommendationsMixin", prov).get_recommendation_items(item_id)
             # a plugin or metadata row can list items on any music source
-            return UniqueList(visible_items(self.mass, items, get_current_user()))
+            items = UniqueList(visible_items(self.mass, items, get_current_user()))
+            return _without_played(items) if hide_played else items
         except TimeoutError:
             self.logger.warning(
                 "Timeout while fetching recommendation items for %s/%s; skipping",
@@ -224,3 +247,38 @@ def _row_seed(provider: str, item_id: str) -> int:
     """
     digest = hashlib.blake2s(f"{provider}/{item_id}".encode(), digest_size=4).digest()
     return int.from_bytes(digest, "big")
+
+
+def _split_row_filters(row_path: str) -> tuple[str, list[str] | None, bool]:
+    """
+    Split a row's browse path into its row id and the filters of its Discover row.
+
+    :param row_path: The part of a discover:// path after the provider.
+    :returns: The row id, the provider instance ids to keep items of (None for all) and
+        whether to leave out fully played items.
+    """
+    # only a suffix made of these filters counts, so a row id with a question mark of
+    # its own stays whole
+    if not (match := _ROW_FILTERS_SUFFIX.search(row_path)):
+        return row_path, None, False
+    providers = None
+    hide_played = False
+    for row_filter in match.group(1).split("&"):
+        if row_filter == "hide_played=true":
+            hide_played = True
+        else:
+            # an empty list hides every source, as on the Discover row
+            ids = row_filter.removeprefix("providers=").split(",")
+            providers = [unquote(prov) for prov in ids if prov]
+    return row_path[: match.start()], providers, hide_played
+
+
+def _without_played(
+    items: UniqueList[MediaItemType | ItemMapping | BrowseFolder],
+) -> UniqueList[MediaItemType | ItemMapping | BrowseFolder]:
+    """Return the items without the podcast episodes and audiobooks that are fully played."""
+    return UniqueList(
+        item
+        for item in items
+        if not (isinstance(item, PodcastEpisode | Audiobook) and item.fully_played)
+    )

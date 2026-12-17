@@ -26,6 +26,7 @@ from music_assistant.providers.raumfeld.constants import (
 from music_assistant.providers.raumfeld.host import Devices, RaumfeldHost, Room, ZoneConfig
 from music_assistant.providers.raumfeld.player import RaumfeldPlayer
 from music_assistant.providers.raumfeld.provider import RaumfeldPlayerProvider
+from tests.common import use_queue_id_binding
 
 _LOCATION = "http://192.168.1.42:54730/renderer.xml"
 _ZONE_LOCATION = "http://192.168.1.41:56766/zone-1.xml"
@@ -485,6 +486,7 @@ def _zone_provider(
     _host_mock(provider).location.return_value = None
     mass = MagicMock()
     mass.players.get_protocol.side_effect = by_id.get
+    use_queue_id_binding(mass.player_queues)
     # a task a player starts (a rate check after a join) is not run unless a test runs it
     mass.create_task.side_effect = lambda coro: coro.close()
     provider.mass = mass
@@ -1353,12 +1355,11 @@ def test_a_group_plays_the_rates_every_room_plays() -> None:
     bar, sofa = players["Bar"], players["Sofa"]
     _allow(bar, 192000)
     _allow(sofa, 96000)
-    rates = bar.supported_sample_rates
-    assert rates is not None
+    rates = bar.get_supported_sample_rates()
     assert max(rate for rate, _ in rates) == 96000
     assert (96000, 24) in rates
     # a room on its own plays what its own setting allows
-    assert sofa.supported_sample_rates is None
+    assert sofa.declares_supported_sample_rates is False
 
 
 def _allow_16_bit(player: RaumfeldPlayer, max_rate: int) -> None:
@@ -2991,11 +2992,57 @@ async def test_only_a_room_in_the_leaders_zone_is_taken_out_of_it() -> None:
     for player in players.values():
         player._provider = provider
     provider._group_changes = 0
-    provider.drop_room = AsyncMock()  # type: ignore[method-assign]
+
+    async def drop(_room: str) -> None:
+        _host_mock(provider).get_zones.return_value = [["Bar"], ["Kitchen"]]
+
+    provider.drop_room = AsyncMock(side_effect=drop)  # type: ignore[method-assign]
     _host_mock(provider).zone_udn.return_value = "uuid:zone"
     with patch.object(bar, "update_state"):
         await bar.set_members(player_ids_to_remove=[sofa.protocol_id, kitchen.protocol_id])
     provider.drop_room.assert_awaited_once_with("Sofa")
+
+
+async def test_a_room_taken_out_is_waited_for_until_the_host_lists_it_out() -> None:
+    """Ungrouping returns once the host lists the room out, so the next command finds it gone."""
+    provider, players = _zone_provider([["Bar", "Sofa"]])
+    bar, sofa = players["Bar"], players["Sofa"]
+    bar._attr_group_members = [bar.protocol_id, sofa.protocol_id]
+    provider._group_changes = 0
+    provider.drop_room = AsyncMock()  # type: ignore[method-assign]
+    _host_mock(provider).zone_udn.return_value = "uuid:zone"
+    # the host still lists the old zone on the first looks after the drop
+    _host_mock(provider).get_zones.side_effect = [
+        [["Bar", "Sofa"]],
+        [["Bar", "Sofa"]],
+        [["Bar", "Sofa"]],
+        [["Bar"]],
+    ]
+    with (
+        patch.object(bar, "update_state"),
+        patch.object(sofa, "update_state"),
+        patch("music_assistant.providers.raumfeld.player.ZONE_WAIT_INTERVAL", 0),
+    ):
+        await bar.set_members(player_ids_to_remove=[sofa.protocol_id])
+    provider.drop_room.assert_awaited_once_with("Sofa")
+    assert _host_mock(provider).get_zones.call_count == 4
+    assert bar._attr_group_members == []
+
+
+async def test_a_room_the_host_keeps_in_the_zone_fails_the_ungroup() -> None:
+    """A room the host does not take out fails the group change, rather than silently."""
+    provider, players = _zone_provider([["Bar", "Sofa"]])
+    bar, sofa = players["Bar"], players["Sofa"]
+    bar._attr_group_members = [bar.protocol_id, sofa.protocol_id]
+    provider._group_changes = 0
+    provider.drop_room = AsyncMock()  # type: ignore[method-assign]
+    _host_mock(provider).zone_udn.return_value = "uuid:zone"
+    with (
+        patch("music_assistant.providers.raumfeld.player.ZONE_WAIT_TIMEOUT", 0),
+        pytest.raises(PlayerCommandFailed, match="did not take Sofa out of the zone of Bar"),
+    ):
+        await bar.set_members(player_ids_to_remove=[sofa.protocol_id])
+    assert bar._attr_group_members == [bar.protocol_id, sofa.protocol_id]
 
 
 def _versioned_provider() -> RaumfeldPlayerProvider:

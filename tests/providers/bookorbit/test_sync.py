@@ -44,7 +44,7 @@ def provider(book_audiobook: dict[str, Any], book_multifile: dict[str, Any]) -> 
     mass.cache.set = AsyncMock()
     mass.music.audiobooks.get_library_items_by_prov_id = AsyncMock(return_value=[])
     mass.music.get_playlog_provider_item_ids = AsyncMock(return_value=[])
-    manifest = Mock(features=set())
+    manifest = Mock()
     manifest.domain = "bookorbit"
     config = Mock()
     config.instance_id = "bookorbit--test"
@@ -610,6 +610,7 @@ def _sync_details_without_mapping_details(provider: BookOrbitProvider) -> Audiob
     return AudiobookSyncDetails(
         item_id=1,
         date_added=datetime(2026, 1, 1, tzinfo=UTC),
+        images=[],
         provider_mappings={
             ProviderMapping(
                 item_id="1",
@@ -789,6 +790,7 @@ async def test_sync_library_keeps_fingerprint_when_library_write_fails(
     sync_details = AudiobookSyncDetails(
         item_id=10,
         date_added=datetime(2026, 1, 1, tzinfo=UTC),
+        images=[],
         provider_mappings={
             ProviderMapping(
                 item_id=book_id,

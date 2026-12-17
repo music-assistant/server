@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from music_assistant_models.enums import MediaType
 
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
 from music_assistant.models.audio_analysis_provider import (
@@ -228,6 +229,32 @@ async def test_start_analysis_no_duration_cap_by_default() -> None:
     streamdetails.duration = 99999
 
     assert await provider.start_analysis("s", streamdetails, MagicMock()) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("media_type", "accepted"),
+    [
+        pytest.param(MediaType.RADIO, True, id="station"),
+        pytest.param(MediaType.TRACK, False, id="track"),
+    ],
+)
+async def test_start_analysis_analyses_a_station_again_despite_a_stored_analysis(
+    media_type: MediaType, accepted: bool
+) -> None:
+    """A station is analysed on every play; another item with an up-to-date analysis is not."""
+    provider = _make_provider()
+    cast(
+        "AsyncMock", provider.mass.streams.audio_analysis.get_audio_analysis_version
+    ).return_value = provider.analysis_version
+    start = AsyncMock(return_value=True)
+    provider._start_analysis = start  # type: ignore[method-assign]
+    streamdetails = MagicMock()
+    streamdetails.media_type = media_type
+    streamdetails.duration = None
+
+    assert await provider.start_analysis("s", streamdetails, MagicMock()) is accepted
+    assert start.await_count == int(accepted)
 
 
 @pytest.mark.asyncio

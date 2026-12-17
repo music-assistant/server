@@ -1,9 +1,18 @@
-"""Context manager using asyncio_throttle that catches and re-raises RetriesExhausted."""
+"""
+Rate limiting and retries for calls to external services.
+
+Holds the request priorities, the Throttler that rate limits by priority, the
+ThrottlerManager that adds a server-imposed cooldown and retry settings to it, the
+throttle_with_retries decorator that runs a method through a ThrottlerManager and retries
+it, a context in which calls do not wait out a rate limit, and helpers for Retry-After
+headers and rate limit messages.
+"""
 
 import asyncio
 import functools
 import itertools
 import logging
+import math
 import random
 import time
 from bisect import insort
@@ -18,6 +27,7 @@ from types import TracebackType
 from typing import Any, Concatenate, Protocol
 
 from music_assistant_models.errors import (
+    MusicAssistantError,
     RateLimited,
     ResourceTemporarilyUnavailable,
     RetriesExhausted,
@@ -27,6 +37,11 @@ from music_assistant.constants import MASS_LOGGER_NAME
 from music_assistant.helpers.datetime import utc
 
 LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.throttle_retry")
+
+# the keys of the rate limit messages, see rate_limit_translation
+RATE_LIMIT_TRANSLATION_KEYS = frozenset(
+    {RateLimited.translation_key, "rate_limited_minutes", "rate_limited_hours"}
+)
 
 
 class RequestPriority(IntEnum):
@@ -41,6 +56,9 @@ class RequestPriority(IntEnum):
 REQUEST_PRIORITY: ContextVar[RequestPriority] = ContextVar(
     "REQUEST_PRIORITY", default=RequestPriority.NORMAL
 )
+
+# set by without_rate_limit_waits
+_SKIP_RATE_LIMIT_WAITS: ContextVar[bool] = ContextVar("SKIP_RATE_LIMIT_WAITS", default=False)
 
 # share of the rate limit low priority requests may use,
 # the rest is headroom for user actions and playback
@@ -109,6 +127,21 @@ def with_request_priority[**P, R](
     return decorator
 
 
+@contextmanager
+def without_rate_limit_waits() -> Generator[None]:
+    """
+    Fail the calls of the block on a server rate limit instead of waiting it out.
+
+    For work a listener waits on, such as the start of a play. A rate limit a call runs into
+    still holds back the other callers, and background work (low priority) waits as usual.
+    """
+    token = _SKIP_RATE_LIMIT_WAITS.set(True)
+    try:
+        yield
+    finally:
+        _SKIP_RATE_LIMIT_WAITS.reset(token)
+
+
 def parse_retry_after(value: str | None) -> int:
     """
     Parse a Retry-After header value per RFC 9110 Section 10.2.3.
@@ -132,6 +165,35 @@ def parse_retry_after(value: str | None) -> int:
         return max(0, int(delta))
     except ValueError, TypeError:
         return 0
+
+
+def is_rate_limit_error(error: BaseException) -> bool:
+    """
+    Return whether a failed call was rate limited by the server.
+
+    :param error: The error the call failed with.
+    """
+    # a rate limit the retry helper gave up on arrives as RetriesExhausted, which carries
+    # the limit over as its translation key alone
+    return isinstance(error, RateLimited) or (
+        isinstance(error, MusicAssistantError)
+        and error.translation_key in RATE_LIMIT_TRANSLATION_KEYS
+    )
+
+
+def rate_limit_translation(wait: float) -> tuple[str, list[int]]:
+    """
+    Return the translation key and arguments of a rate limit message that names the wait.
+
+    A wait of a minute or less gets the generic message, which does not name it.
+
+    :param wait: Seconds until the rate limit is lifted.
+    """
+    if wait <= 60:
+        return "rate_limited", []
+    if wait < 7200:
+        return "rate_limited_minutes", [math.ceil(wait / 60)]
+    return "rate_limited_hours", [round(wait / 3600)]
 
 
 class Throttler:
@@ -214,7 +276,14 @@ class Throttler:
 
 
 class ThrottlerManager:
-    """Throttler manager that extends asyncio Throttle by retrying."""
+    """
+    Rate limiter with a shared cooldown and the retry settings of throttle_with_retries.
+
+    Take a slot with acquire(), or decorate a method with throttle_with_retries to also
+    retry it. A cooldown, set when the server rate limits a call, makes the calls that
+    follow wait or fail; playback does not wait out one of up to MAX_WAIT_TIME, and a
+    call within without_rate_limit_waits fails on any.
+    """
 
     def __init__(
         self,
@@ -226,8 +295,14 @@ class ThrottlerManager:
         foreground_waits_out_cooldown: bool = True,
     ):
         """
-        Initialize the AsyncThrottledContextManager.
+        Initialize the ThrottlerManager.
 
+        :param rate_limit: Number of requests allowed per period.
+        :param period: Length of the period in seconds.
+        :param retry_attempts: Attempts a call gets, the first one included.
+        :param initial_backoff: Seconds before the first retry, doubled for each next one
+            up to MAX_BACKOFF. A wait the server asks for takes its place, a rate limited
+            call waits the longer of the two.
         :param low_priority_retry_attempts: Attempts a low priority call gets, None for
             retry_attempts.
         :param foreground_waits_out_cooldown: Whether a call that is not background work
@@ -304,7 +379,8 @@ class ThrottlerManager:
         """
         longest_wait = (
             MAX_WAIT_TIME
-            if priority is RequestPriority.LOW or self._foreground_waits_out_cooldown
+            if priority is RequestPriority.LOW
+            or (self._foreground_waits_out_cooldown and not _SKIP_RATE_LIMIT_WAITS.get())
             else 0
         )
         if (remaining := self.cooldown_remaining) > longest_wait:
@@ -346,6 +422,7 @@ def throttle_with_retries[ProviderT: _Throttleable, **P, R](
         )
         exp_backoff = throttler.initial_backoff
         honored_until = 0.0
+        last_error: ResourceTemporarilyUnavailable | None = None
         for attempt in range(attempts):
             # every attempt goes through the gate: a cooldown another caller armed while
             # we were backing off must hold this retry too, and a retry is a request like
@@ -359,6 +436,7 @@ def throttle_with_retries[ProviderT: _Throttleable, **P, R](
                     try:
                         return await func(self, *args, **kwargs)
                     except ResourceTemporarilyUnavailable as e:
+                        last_error = e
                         self.logger.info("Attempt %s/%s failed: %s", attempt + 1, attempts, e)
                         server_wait = min(max(float(e.backoff_time), 0.0), MAX_RETRY_AFTER)
                         if server_wait > MAX_WAIT_TIME:
@@ -370,6 +448,12 @@ def throttle_with_retries[ProviderT: _Throttleable, **P, R](
                                 server_wait,
                             )
                             raise _give_up(e, server_wait) from e
+                        if is_rate_limit_error(e) and _skips_rate_limit_waits():
+                            self.logger.info(
+                                "Not retrying %s, its caller does not wait out a rate limit",
+                                func.__name__,
+                            )
+                            raise _give_up_unretried(throttler, e, server_wait, exp_backoff) from e
                         if attempt < attempts - 1:
                             if isinstance(e, RateLimited):
                                 # Retry-After is a floor, not a target: escalate above it,
@@ -401,9 +485,46 @@ def throttle_with_retries[ProviderT: _Throttleable, **P, R](
                 self.logger.debug("%s skipped during a rate limit cooldown: %s", func.__name__, e)
                 raise _give_up(e, e.backoff_time) from e
         msg = f"Retries exhausted, failed after {attempts} attempts"
+        if last_error is not None and is_rate_limit_error(last_error):
+            # still rate limited on the last attempt, so the user gets the rate limit message
+            raise RetriesExhausted(
+                msg,
+                translation_key=last_error.translation_key,
+                translation_args=last_error.translation_args,
+                translation_owner=last_error.translation_owner,
+            )
         raise RetriesExhausted(msg)
 
     return wrapper
+
+
+def _skips_rate_limit_waits() -> bool:
+    """Return whether a call of the current context fails on a rate limit instead of waiting."""
+    return _SKIP_RATE_LIMIT_WAITS.get() and current_priority() is not RequestPriority.LOW
+
+
+def _give_up_unretried(
+    throttler: ThrottlerManager,
+    err: ResourceTemporarilyUnavailable,
+    server_wait: float,
+    backoff: float,
+) -> RetriesExhausted:
+    """
+    Return the error of a rate limited call that is not retried.
+
+    A RateLimited holds back the other callers of the throttler for as long as a retry
+    would have waited.
+
+    :param throttler: The throttler the call went through.
+    :param err: The rate limit the call ran into.
+    :param server_wait: Seconds the server asked to wait, 0 when it named no wait.
+    :param backoff: Seconds a retry would have backed off at least.
+    """
+    wait = server_wait
+    if isinstance(err, RateLimited):
+        wait = max(server_wait, min(backoff, MAX_BACKOFF))
+        throttler.set_cooldown(wait)
+    return _give_up(err, wait)
 
 
 def _give_up(err: ResourceTemporarilyUnavailable, wait: float) -> RetriesExhausted:
@@ -411,12 +532,20 @@ def _give_up(err: ResourceTemporarilyUnavailable, wait: float) -> RetriesExhaust
     Return the error of a call that does not sit out the wait asked of it.
 
     :param err: The error that asked for the wait, its localization is carried over.
+        A generic rate limit message gets the variant that names the wait.
     :param wait: The wait that was asked for, in seconds.
     """
+    translation_key, translation_args = err.translation_key, err.translation_args
+    if (
+        translation_key == RateLimited.translation_key
+        and not translation_args
+        and err.translation_owner is None
+    ):
+        translation_key, translation_args = rate_limit_translation(wait)
     return RetriesExhausted(
         f"Not retrying, asked to wait {wait:.0f} seconds",
-        translation_key=err.translation_key,
-        translation_args=err.translation_args,
+        translation_key=translation_key,
+        translation_args=translation_args,
         translation_owner=err.translation_owner,
     )
 

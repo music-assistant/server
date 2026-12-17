@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from contextlib import aclosing
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -16,16 +17,19 @@ from music_assistant_models.config_entries import (
 from music_assistant_models.enums import (
     ConfigEntryType,
     ContentType,
-    ImageType,
     MediaType,
     StreamType,
 )
 from music_assistant_models.errors import (
+    AudioError,
     InvalidDataError,
     LoginFailed,
     MediaNotFoundError,
     MusicAssistantError,
+    ProviderPermissionDenied,
     ProviderUnavailableError,
+    RateLimited,
+    ResourceTemporarilyUnavailable,
 )
 from music_assistant_models.media_items import (
     Album,
@@ -33,15 +37,12 @@ from music_assistant_models.media_items import (
     AudioFormat,
     BrowseFolder,
     ItemMapping,
-    MediaItemImage,
     MediaItemType,
-    ProviderMapping,
     Radio,
     SearchResults,
     Track,
 )
 from music_assistant_models.streamdetails import StreamDetails
-from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.constants import (
     CONF_ENTRY_UNOFFICIAL_PROVIDER,
@@ -49,30 +50,41 @@ from music_assistant.constants import (
     CONF_SOCKS_URL,
     CONF_USERNAME,
 )
+from music_assistant.controllers.cache import use_cache
 from music_assistant.helpers.aiohttp_client import create_clientsession, get_socks5_url
-from music_assistant.helpers.throttle_retry import ThrottlerManager
-from music_assistant.helpers.util import parse_title_and_version
+from music_assistant.helpers.throttle_retry import ThrottlerManager, parse_retry_after
 from music_assistant.models.music_provider import MusicProvider
 
 from .constants import (
     ACCOUNT_FLAG_HIGH_QUALITY,
+    ACCOUNT_FLAG_ON_DEMAND,
     ADD_FEEDBACK_ENDPOINT,
+    ANNOTATE_TIMEOUT,
     API_RATE_LIMIT,
     API_RATE_PERIOD,
     CACHE_CATEGORY_FEEDBACK,
+    CATALOG_ANNOTATE_ENDPOINT,
+    CATALOG_CACHE_EXPIRATION,
+    CATALOG_DETAILS_ENDPOINT,
     CONF_QUALITY,
     CONF_TAKEOVER_ACTION,
     DELETE_FEEDBACK_ENDPOINT,
     FEEDBACK_CACHE_EXPIRATION,
     FEEDBACK_NOT_FOUND_ERROR,
     LOGIN_ENDPOINT,
+    NO_ON_DEMAND_MESSAGE,
+    NO_STREAM_TAKEOVER,
     PLAYBACK_RESUMED_ENDPOINT,
     PLAYLIST_FRAGMENT_ENDPOINT,
     QUALITY_HIGH,
     QUALITY_STANDARD,
+    RATE_LIMIT_COOLDOWN,
     RETRY_REASON_AUTH,
     RETRY_REASON_STREAM_VIOLATION,
+    SEARCH_CACHE_EXPIRATION,
+    SOD_SEARCH_ENDPOINT,
     STATIONS_ENDPOINT,
+    STREAM_IN_USE_MESSAGE,
 )
 from .fragments import (
     MAX_ACTIVE_SESSIONS,
@@ -86,6 +98,16 @@ from .helpers import (
     handle_pandora_error,
     read_account_flags,
 )
+from .parsers import (
+    parse_album,
+    parse_album_record,
+    parse_artist,
+    parse_artist_record,
+    parse_station,
+    parse_track,
+    parse_track_record,
+)
+from .streaming import PandoraStreamingManager
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Sequence
@@ -100,11 +122,17 @@ class PandoraProvider(MusicProvider):
 
     _auth_token: str | None = None
     _csrf_token: str | None = None
+    _listener_id: str | None = None
     _sessions: dict[str, PandoraStationSession]
     _socks_proxy: bool = False
-    _high_quality_available: bool = False
+    # None until a login has told, and when Pandora reports no flags for the account
+    _high_quality_available: bool | None = None
+    _on_demand_available: bool = False
+    # whether any login of this instance had it, as a later one can come back without
+    _had_on_demand: bool = False
     # per instance: Pandora limits the account, and each instance logs in to its own
     throttler: ThrottlerManager
+    streaming_manager: PandoraStreamingManager
     # held across a whole rating or clear, see set_favorite
     _feedback_lock: asyncio.Lock
 
@@ -124,7 +152,7 @@ class PandoraProvider(MusicProvider):
                 default_value=QUALITY_STANDARD,
                 options=[
                     ConfigValueOption(QUALITY_STANDARD),
-                    ConfigValueOption(QUALITY_HIGH),
+                    ConfigValueOption(QUALITY_HIGH, disabled=self._high_quality_available is False),
                 ],
             ),
             ConfigEntry(
@@ -156,6 +184,7 @@ class PandoraProvider(MusicProvider):
         self._sessions = {}
         # every request takes a slot, the login included
         self.throttler = ThrottlerManager(rate_limit=API_RATE_LIMIT, period=API_RATE_PERIOD)
+        self.streaming_manager = PandoraStreamingManager(self)
         self._feedback_lock = asyncio.Lock()
 
         # Authenticate with Pandora
@@ -209,26 +238,32 @@ class PandoraProvider(MusicProvider):
         media_types: list[MediaType],
         limit: int = 25,
     ) -> SearchResults:
-        """Search the user's stations by name."""
-        # search is limited to the user's own stations: the API's catalogue search
-        # requires the legacy endpoints this provider does not speak
-        if MediaType.RADIO not in media_types:
-            return SearchResults()
-        # substring rather than compare_strings: that helper answers "are these the same
-        # entity", and its fuzzy mode rejects a length difference over four characters, so a
-        # short query like "rock" could never reach a station called "Classic Rock Radio"
-        query = search_query.lower().strip()
+        """
+        Search the user's stations and, for an on-demand account, Pandora's catalogue.
+
+        :param search_query: The text to search for.
+        :param media_types: The media types to search for.
+        :param limit: Maximum number of results.
+        """
+        query = search_query.strip()
         if not query:
             # every name contains the empty string, so an empty query would match the whole
             # library rather than nothing
             return SearchResults()
-        results: list[Radio] = []
-        async for station in self._get_stations():
-            if query in station.name.lower():
-                results.append(station)
-                if len(results) >= limit:
-                    break
-        return SearchResults(radio=results)
+        stations = (
+            await self._search_stations(query, limit) if MediaType.RADIO in media_types else []
+        )
+        types = [
+            prefix
+            for media_type, prefix in ((MediaType.TRACK, "TR"), (MediaType.ALBUM, "AL"))
+            if media_type in media_types
+        ]
+        if not types or not self._on_demand_available:
+            return SearchResults(radio=stations)
+        # raises when the catalogue fails: core keeps a returned result for a day, and one without
+        # tracks would hide them all that time
+        tracks, albums = await self._search_catalogue(query, types, limit)
+        return SearchResults(radio=stations, tracks=tracks, albums=albums)
 
     async def get_library_radios(self) -> AsyncGenerator[Radio]:
         """Retrieve the user's stations as dynamic radio stations."""
@@ -237,7 +272,7 @@ class PandoraProvider(MusicProvider):
 
     async def get_radio(self, prov_radio_id: str) -> Radio:
         """Get full station details by id."""
-        async for station in self._get_stations():
+        async for station in self._get_stations(take_stream_over=True):
             if station.item_id == prov_radio_id:
                 return station
         raise MediaNotFoundError(f"Station {prov_radio_id} not found")
@@ -249,50 +284,82 @@ class PandoraProvider(MusicProvider):
         :param prov_radio_id: The Pandora station id.
         """
         session = self._get_or_create_session(prov_radio_id)
-        fragment = session.current
-        if fragment is None or should_fetch_fragment(fragment, time.time()):
-            fragment = await self._fetch_fragment(session)
+        # a concurrent call waits for the fragment, so it gets the same tracks with the same ids
+        async with session.fetch_lock:
+            fragment = session.current
+            if fragment is None or should_fetch_fragment(fragment, time.time()):
+                fragment = await self._fetch_fragment(session)
         # always serve the live fragment: an empty list would read as "this station has
         # ended" to the queue controller, which stops playback instead of continuing it.
         # Already-served tracks are withheld: the queue controller only de-duplicates refill
         # candidates against its unplayed tail, so a served track that scrolls out of that
         # tail would otherwise be re-added here and then fail once the fragment has moved on.
-        return [self._parse_track(track) for track in fragment.pending]
+        return [parse_track(self, track, fragment.annotations) for track in fragment.pending]
 
     async def get_track(self, prov_track_id: str) -> Track:
         """Get full track details by id."""
-        if (track := self._find_track(prov_track_id)) is None:
+        if (found := self._find_track_with_fragment(prov_track_id)) is not None:
+            track, fragment = found
+            return parse_track(self, track, fragment.annotations)
+        if not self._on_demand_available and self._find_annotations(prov_track_id) is None:
             raise MediaNotFoundError(f"Track {prov_track_id} not found")
-        return self._parse_track(track)
+        records = await self._get_catalogue_records(prov_track_id)
+        return parse_track_record(self, records[prov_track_id], prov_track_id, records)
 
     async def get_album(self, prov_album_id: str) -> Album:
         """
-        Get the album a station track belongs to.
+        Get an album by its catalogue id, or by the id of a station track it holds.
 
-        Fragments carry no album identifier of their own, so an album is addressed by the id of
-        one of its tracks - see `_parse_album`, which mints the album that way.
+        :param prov_album_id: A catalogue album id (`AL:…`), or the id of a station track whose
+            album has no known catalogue id.
         """
+        if prov_album_id.startswith("AL:"):
+            records = await self._get_catalogue_records(prov_album_id)
+            return parse_album_record(self, records[prov_album_id], prov_album_id, records)
         if (track := self._find_track(prov_album_id)) and (
-            album := self._parse_album(track, prov_album_id)
+            album := parse_album(self, track, prov_album_id)
         ):
             return album
         raise MediaNotFoundError(f"Album {prov_album_id} not found")
 
     async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
         """
-        Get the tracks of an album, listed but not playable.
+        Get an album's tracks, in the order Pandora lists them.
 
-        :param prov_album_id: The Pandora album id.
+        :param prov_album_id: A catalogue album id (`AL:…`), or the track id a station album is
+            keyed by.
+        :raises MediaNotFoundError: If the album is unknown.
+        :raises ProviderPermissionDenied: If it is a catalogue album and the account has no
+            on-demand playback.
         """
-        if (track := self._find_track(prov_album_id)) is None:
-            raise MediaNotFoundError(f"Album {prov_album_id} not found")
-        # Pandora has no album catalogue, so the album only holds the station track it was
-        # created from. Playing a chosen station track on demand is a paid Pandora feature.
-        return [self._parse_track(track, available=False)]
+        if not prov_album_id.startswith("AL:"):
+            if (found := self._find_track_with_fragment(prov_album_id)) is None:
+                raise MediaNotFoundError(f"Album {prov_album_id} not found")
+            track, fragment = found
+            # a station album only holds the track it is keyed by. Playing a chosen station
+            # track on demand requires an on-demand entitlement.
+            return [
+                parse_track(self, track, fragment.annotations, available=self._on_demand_available)
+            ]
+        self._require_on_demand()
+        records = await self._fetch_album_records(prov_album_id)
+        tracks: list[Track] = []
+        for track_id in records[prov_album_id].get("tracks") or []:
+            record = records.get(track_id)
+            if isinstance(record, dict) and (record.get("rightsInfo") or {}).get("hasInteractive"):
+                tracks.append(parse_track_record(self, record, track_id, records))
+        return tracks
 
     async def get_artist(self, prov_artist_id: str) -> Artist:
-        """Get artist details; Pandora identifies station artists by name only."""
-        return self._parse_artist(prov_artist_id)
+        """
+        Get an artist by its catalogue id, or by name for a station artist.
+
+        :param prov_artist_id: A catalogue artist id (`AR:…`) or an artist name.
+        """
+        if prov_artist_id.startswith("AR:"):
+            records = await self._get_catalogue_records(prov_artist_id)
+            return parse_artist_record(self, records[prov_artist_id], prov_artist_id)
+        return parse_artist(self, prov_artist_id)
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Get streamdetails for a station track."""
@@ -310,6 +377,11 @@ class PandoraProvider(MusicProvider):
         ]
         playable = [holder for holder in holders if not holder[0].urls_expired(now)]
         if not playable:
+            if self._on_demand_available:
+                try:
+                    return await self.streaming_manager.get_stream_details(item_id)
+                except StreamViolationError as err:
+                    raise AudioError(STREAM_IN_USE_MESSAGE) from err
             if holders:
                 # the signed URLs have outlived their TTL, which is what a long pause looks
                 # like from here. Refusing keeps the failure named rather than an opaque
@@ -317,6 +389,12 @@ class PandoraProvider(MusicProvider):
                 # can be idle long enough to be worth replacing while its URLs are still
                 # perfectly playable, and refusing those would break resuming after a pause.
                 raise MediaNotFoundError(f"Track {item_id} expired while playback was stopped")
+            if self._had_on_demand:
+                # a login that lost the entitlement: the track still exists and may play again,
+                # and a MediaNotFoundError would mark it unavailable in the library
+                raise AudioError(NO_ON_DEMAND_MESSAGE)
+            # the queue skips an item refused with this one for good, which is what gets a
+            # station going again when more tracks have expired than it tries in one start
             raise MediaNotFoundError(f"Track {item_id} is no longer available from Pandora")
         # stations overlap, so the same song can sit in several sessions at once. Serve the
         # freshest copy, not the one from whichever session happens to be oldest: an older
@@ -329,7 +407,7 @@ class PandoraProvider(MusicProvider):
         return StreamDetails(
             provider=self.instance_id,
             item_id=item_id,
-            audio_format=self._audio_format(),
+            audio_format=self.audio_format(),
             media_type=MediaType.TRACK,
             stream_type=StreamType.HTTP,
             path=track["audioURL"],
@@ -337,6 +415,25 @@ class PandoraProvider(MusicProvider):
             can_seek=can_seek,
             allow_seek=can_seek,
         )
+
+    async def get_audio_stream(
+        self, streamdetails: StreamDetails, seek_position: int = 0
+    ) -> AsyncGenerator[bytes]:
+        """
+        Stream and decrypt a Pandora on-demand track.
+
+        :param streamdetails: The StreamDetails returned by ``get_stream_details``.
+        :param seek_position: Seek position in seconds (handled by ffmpeg when ``can_seek`` is False).
+        """
+        try:
+            async with aclosing(
+                self.streaming_manager.get_audio_stream(streamdetails, seek_position)
+            ) as stream:
+                async for chunk in stream:
+                    yield chunk
+        except StreamViolationError as err:
+            # another device started while an expired URL was being refreshed
+            raise AudioError(STREAM_IN_USE_MESSAGE) from err
 
     async def set_favorite(
         self, prov_item_id: str, media_type: MediaType, favorite: bool | None
@@ -378,7 +475,10 @@ class PandoraProvider(MusicProvider):
             return
         async with self._feedback_lock:
             result = await self._api_request(
-                "POST", ADD_FEEDBACK_ENDPOINT, data={"trackToken": token, "isPositive": favorite}
+                "POST",
+                ADD_FEEDBACK_ENDPOINT,
+                data={"trackToken": token, "isPositive": favorite},
+                exhausted_retry_reasons=NO_STREAM_TAKEOVER,
             )
             # Pandora removes feedback only by the id it answers with here, and by the time a
             # rating is cleared the fragment that held the track is long gone, so keep the id
@@ -399,7 +499,13 @@ class PandoraProvider(MusicProvider):
             data={"forceActive": True},
             # This is called as part of handling a STREAM_VIOLATION 429, so mark that reason as
             # already exhausted to prevent _api_request from retrying on another 429.
-            exhausted_retry_reasons=frozenset({RETRY_REASON_STREAM_VIOLATION}),
+            exhausted_retry_reasons=NO_STREAM_TAKEOVER,
+        )
+
+    def audio_format(self) -> AudioFormat:
+        """Return the audio format the fragments are requested in."""
+        return AudioFormat(
+            content_type=ContentType.MP3 if self._use_high_quality() else ContentType.AAC
         )
 
     async def _authenticate(self, username: str, password: str) -> None:
@@ -439,12 +545,16 @@ class PandoraProvider(MusicProvider):
                 # What this account is entitled to. Pandora sends config and flags as null
                 # on some accounts, so read through them rather than guarding after the fact.
                 flags = read_account_flags(response_data)
-                self._high_quality_available = ACCOUNT_FLAG_HIGH_QUALITY in flags
+                self._listener_id = str(response_data.get("listenerId") or "") or None
+                self._high_quality_available = ACCOUNT_FLAG_HIGH_QUALITY in flags if flags else None
+                self._on_demand_available = ACCOUNT_FLAG_ON_DEMAND in flags
+                self._had_on_demand = self._had_on_demand or self._on_demand_available
 
                 self.logger.info(
                     "Successfully authenticated with Pandora "
-                    "(high-quality streaming available: %s)",
+                    "(high-quality streaming available: %s, on-demand available: %s)",
                     self._high_quality_available,
+                    self._on_demand_available,
                 )
 
         except aiohttp.ClientError as err:
@@ -502,11 +612,10 @@ class PandoraProvider(MusicProvider):
                     # Another device may already be streaming on this account.
                     # Parse the body to confirm it is a STREAM_VIOLATION.
                     try:
-                        error_body: dict[str, Any] = await response.json()
-                    except (aiohttp.ContentTypeError, json.JSONDecodeError) as err:
-                        raise InvalidDataError(
-                            "Unable to parse error 429 response body from Pandora"
-                        ) from err
+                        body = await response.json()
+                    except aiohttp.ContentTypeError, json.JSONDecodeError:
+                        body = None
+                    error_body = body if isinstance(body, dict) else {}
                     if error_body.get("errorString") == "STREAM_VIOLATION":
                         if RETRY_REASON_STREAM_VIOLATION not in exhausted_retry_reasons:
                             self.logger.warning(
@@ -523,7 +632,12 @@ class PandoraProvider(MusicProvider):
                             )
                         raise StreamViolationError("STREAM_VIOLATION")
                     # This is some other, not concurrent streaming error kind of 429
-                    raise ProviderUnavailableError(f"Pandora rate-limited (HTTP 429): {error_body}")
+                    cooldown = (
+                        parse_retry_after(response.headers.get("Retry-After"))
+                        or RATE_LIMIT_COOLDOWN
+                    )
+                    self.throttler.set_cooldown(cooldown)
+                    raise RateLimited("Pandora rate-limited (HTTP 429)", backoff_time=cooldown)
                 if response.status >= 500:
                     raise ProviderUnavailableError("Pandora server error")
                 if response.status >= 400:
@@ -595,13 +709,165 @@ class PandoraProvider(MusicProvider):
             raise MediaNotFoundError(
                 f"Pandora returned no playable tracks for {session.station_id}"
             )
-        return session.add_fragment(tracks, time.time())
+        fetched_at = time.time()
+        # annotated before it is retained, so a refused login leaves no fragment without ids
+        annotations = await self._hydrate([track["pandoraId"] for track in tracks])
+        return session.add_fragment(tracks, fetched_at, annotations)
 
-    async def _get_stations(self) -> AsyncGenerator[Radio]:
-        """Retrieve the user's stations from the provider."""
-        response = await self._api_request("POST", STATIONS_ENDPOINT, data={"pageSize": 250})
+    async def _hydrate(self, track_ids: list[str]) -> dict[str, Any]:
+        """
+        Return catalogue records that enrich the given tracks, keyed by Pandora id.
+
+        Empty when the account has no on-demand playback or the lookup fails.
+
+        :param track_ids: The catalogue ids of the tracks.
+        """
+        if not self._on_demand_available:
+            return {}
+        try:
+            async with asyncio.timeout(ANNOTATE_TIMEOUT):
+                return await self._annotate_objects(track_ids)
+        except (
+            InvalidDataError,
+            MediaNotFoundError,
+            ProviderUnavailableError,
+            ResourceTemporarilyUnavailable,
+            TimeoutError,
+        ) as err:
+            self.logger.warning("Could not annotate Pandora tracks: %s", err)
+            return {}
+
+    async def _annotate_objects(self, pandora_ids: list[str]) -> dict[str, Any]:
+        """
+        Return catalogue records for the given ids in one request, keyed by Pandora id.
+
+        :param pandora_ids: Catalogue ids of any type (`TR:…`, `AL:…`, `AR:…`).
+        """
+        response = await self._api_request(
+            "POST",
+            CATALOG_ANNOTATE_ENDPOINT,
+            data={"pandoraIds": pandora_ids, "annotateAlbumTracks": False},
+            # a metadata lookup never takes the stream over from another device
+            exhausted_retry_reasons=NO_STREAM_TAKEOVER,
+        )
+        return {key: value for key, value in response.items() if isinstance(value, dict)}
+
+    async def _get_catalogue_records(self, pandora_id: str) -> dict[str, Any]:
+        """
+        Return the record of one id along with those of its album and artist, keyed by id.
+
+        :param pandora_id: Catalogue id to look up.
+        :raises MediaNotFoundError: If Pandora holds no record for the id.
+        :raises ProviderPermissionDenied: If no retained fragment holds the record and the account
+            has no on-demand playback.
+        """
+        if (annotations := self._find_annotations(pandora_id)) is not None:
+            return annotations
+        self._require_on_demand()
+        return await self._fetch_catalogue_records(pandora_id)
+
+    @use_cache(CATALOG_CACHE_EXPIRATION)
+    async def _fetch_catalogue_records(self, pandora_id: str) -> dict[str, Any]:
+        """Fetch the records Pandora answers one id with; raise if its own is missing."""
+        records = await self._annotate_objects([pandora_id])
+        if pandora_id not in records:
+            raise MediaNotFoundError(f"Pandora has no record for {pandora_id}")
+        return records
+
+    @use_cache(CATALOG_CACHE_EXPIRATION)
+    async def _fetch_album_records(self, album_id: str) -> dict[str, Any]:
+        """Fetch the records of an album and its tracks; raise if the album's own is missing."""
+        response = await self._api_request(
+            "POST",
+            CATALOG_DETAILS_ENDPOINT,
+            data={"pandoraId": album_id},
+            exhausted_retry_reasons=NO_STREAM_TAKEOVER,
+        )
+        records: dict[str, Any] = response.get("annotations") or {}
+        if not isinstance(album := records.get(album_id), dict):
+            raise MediaNotFoundError(f"Pandora has no record for {album_id}")
+        track_ids = album.get("tracks") or []
+        missing = [
+            track_id for track_id in track_ids if not isinstance(records.get(track_id), dict)
+        ]
+        if missing:
+            records = {**records, **await self._annotate_objects(missing), album_id: album}
+        return records
+
+    def _require_on_demand(self) -> None:
+        """Raise ProviderPermissionDenied if the account has no on-demand playback."""
+        # not a MediaNotFoundError, which would mark a library item unavailable for good
+        if not self._on_demand_available:
+            raise ProviderPermissionDenied(NO_ON_DEMAND_MESSAGE)
+
+    async def _get_stations(self, *, take_stream_over: bool = False) -> AsyncGenerator[Radio]:
+        """
+        Retrieve the user's stations from the provider.
+
+        :param take_stream_over: Take the stream over from another device when Pandora refuses
+            the listing with a stream violation, instead of raising.
+        """
+        response = await self._api_request(
+            "POST",
+            STATIONS_ENDPOINT,
+            data={"pageSize": 250},
+            exhausted_retry_reasons=frozenset() if take_stream_over else NO_STREAM_TAKEOVER,
+        )
         for station in response.get("stations", []):
-            yield self._parse_station(station)
+            yield parse_station(self, station)
+
+    async def _search_stations(self, query: str, limit: int) -> list[Radio]:
+        """Return the user's stations whose name contains the query."""
+        # substring rather than compare_strings: that helper answers "are these the same
+        # entity", and its fuzzy mode rejects a length difference over four characters, so a
+        # short query like "rock" could never reach a station called "Classic Rock Radio"
+        query = query.lower()
+        results: list[Radio] = []
+        async for station in self._get_stations():
+            if query in station.name.lower():
+                results.append(station)
+                if len(results) >= limit:
+                    break
+        return results
+
+    async def _search_catalogue(
+        self, query: str, types: list[str], limit: int
+    ) -> tuple[list[Track], list[Album]]:
+        """
+        Search Pandora's catalogue for tracks and albums.
+
+        :param query: The text to search for.
+        :param types: Type prefixes to search for, as Pandora spells them: `TR`, `AL`.
+        :param limit: Maximum number of results to request.
+        """
+        response = await self._fetch_search_results(query, ",".join(types), limit)
+        annotations: dict[str, Any] = response.get("annotations") or {}
+        tracks: list[Track] = []
+        albums: list[Album] = []
+        # Pandora answers with other types than the requested ones too
+        for result_id in response.get("results") or []:
+            if not isinstance(record := annotations.get(result_id), dict):
+                continue
+            rights = record.get("rightsInfo") or {}
+            if "TR" in types and result_id.startswith("TR:") and rights.get("hasInteractive"):
+                tracks.append(parse_track_record(self, record, result_id, annotations))
+            elif (
+                "AL" in types
+                and result_id.startswith("AL:")
+                and rights.get("hasInteractive") is not False
+            ):
+                albums.append(parse_album_record(self, record, result_id, annotations))
+        return tracks, albums
+
+    @use_cache(SEARCH_CACHE_EXPIRATION)
+    async def _fetch_search_results(self, query: str, types: str, limit: int) -> dict[str, Any]:
+        """Fetch Pandora's answer to a catalogue search for the comma-separated type prefixes."""
+        return await self._api_request(
+            "POST",
+            SOD_SEARCH_ENDPOINT,
+            data={"query": query, "types": types.split(","), "count": limit, "annotate": True},
+            exhausted_retry_reasons=NO_STREAM_TAKEOVER,
+        )
 
     def _get_or_create_session(self, station_id: str) -> PandoraStationSession:
         """Get or create a station session, with LRU eviction if needed."""
@@ -616,8 +882,15 @@ class PandoraProvider(MusicProvider):
         return session
 
     def _find_track(self, prov_track_id: str) -> dict[str, Any] | None:
+        """Return raw track data from the freshest retained fragment holding it, or None."""
+        found = self._find_track_with_fragment(prov_track_id)
+        return found[0] if found is not None else None
+
+    def _find_track_with_fragment(
+        self, prov_track_id: str
+    ) -> tuple[dict[str, Any], PandoraFragment] | None:
         """
-        Return raw track data from the freshest retained fragment holding it, or None.
+        Return raw track data and the freshest retained fragment holding it, or None.
 
         The id no longer names a station, so every retained session is searched. At most
         `MAX_ACTIVE_SESSIONS` sessions hold at most `MAX_RETAINED_FRAGMENTS` fragments of about
@@ -627,13 +900,23 @@ class PandoraProvider(MusicProvider):
         song resolve differently from one lookup to the next.
         """
         holders = [
-            (fragment, track)
+            (track, fragment)
             for session in self._sessions.values()
             for fragment in session.fragments
             if (track := fragment.find(prov_track_id)) is not None
         ]
-        freshest = max(holders, key=lambda holder: holder[0].fetched_at, default=None)
-        return freshest[1] if freshest is not None else None
+        return max(holders, key=lambda holder: holder[1].fetched_at, default=None)
+
+    def _find_annotations(self, pandora_id: str) -> dict[str, Any] | None:
+        """Return the annotations of the freshest retained fragment holding the id, or None."""
+        holders = [
+            fragment
+            for session in self._sessions.values()
+            for fragment in session.fragments
+            if pandora_id in fragment.annotations
+        ]
+        freshest = max(holders, key=lambda fragment: fragment.fetched_at, default=None)
+        return freshest.annotations if freshest is not None else None
 
     def _find_rated_track(self, prov_track_id: str) -> dict[str, Any] | None:
         """Return raw track data from the retained fragment that last served it, or None."""
@@ -719,6 +1002,7 @@ class PandoraProvider(MusicProvider):
                     "POST",
                     DELETE_FEEDBACK_ENDPOINT,
                     data={"feedbackId": entry["feedbackId"], "isPositive": entry["isPositive"]},
+                    exhausted_retry_reasons=NO_STREAM_TAKEOVER,
                 )
             except MediaNotFoundError:
                 # removed outside Music Assistant (in the Pandora app, or with its station), so
@@ -757,122 +1041,6 @@ class PandoraProvider(MusicProvider):
             persistent=True,
         )
 
-    def _parse_station(self, station: dict[str, Any]) -> Radio:
-        """Parse a station object into a dynamic radio station."""
-        radio = Radio(
-            item_id=station["stationId"],
-            provider=self.instance_id,
-            name=station["name"],
-            is_dynamic=True,
-            provider_mappings={
-                ProviderMapping(
-                    item_id=station["stationId"],
-                    provider_domain=self.domain,
-                    provider_instance=self.instance_id,
-                )
-            },
-        )
-        if art := station.get("art"):
-            art_url = next(
-                (item.get("url") for item in art if item.get("size") == 500), art[-1].get("url")
-            )
-            if art_url:
-                radio.metadata.add_image(
-                    MediaItemImage(
-                        type=ImageType.THUMB,
-                        path=art_url,
-                        provider=self.instance_id,
-                        remotely_accessible=True,
-                    )
-                )
-        return radio
-
-    def _parse_track(self, obj: dict[str, Any], available: bool = True) -> Track:
-        """
-        Parse a raw fragment track into a Track.
-
-        :param obj: The raw fragment track.
-        :param available: Whether the track can be played from this listing.
-        """
-        name, version = parse_title_and_version(obj.get("songTitle") or "Unknown Song")
-        track_id = obj["pandoraId"]
-        track = Track(
-            item_id=track_id,
-            provider=self.instance_id,
-            name=name,
-            version=version,
-            duration=int(obj.get("trackLength") or 0),
-            provider_mappings={
-                ProviderMapping(
-                    item_id=track_id,
-                    provider_domain=self.domain,
-                    provider_instance=self.instance_id,
-                    audio_format=self._audio_format(),
-                    url=obj.get("songDetailURL"),
-                    available=available,
-                )
-            },
-        )
-        if album_art := obj.get("albumArt"):
-            art_url = next(
-                (art.get("url") for art in album_art if art.get("size") == 500),
-                album_art[-1].get("url"),
-            )
-            if art_url:
-                track.metadata.add_image(
-                    MediaItemImage(
-                        provider=self.instance_id,
-                        type=ImageType.THUMB,
-                        path=art_url,
-                        remotely_accessible=True,
-                    )
-                )
-        if artist_name := obj.get("artistName"):
-            track.artists = UniqueList([self._parse_artist(artist_name)])
-        track.album = self._parse_album(obj, track_id)
-        return track
-
-    def _parse_album(self, obj: dict[str, Any], track_id: str) -> Album | None:
-        """Parse the album a fragment track belongs to, if the API named one."""
-        if not (url := obj.get("albumDetailURL")):
-            return None
-        name, version = parse_title_and_version(obj.get("albumTitle") or "Unknown Album")
-        return Album(
-            item_id=track_id,
-            provider=self.instance_id,
-            name=name,
-            version=version,
-            provider_mappings={
-                ProviderMapping(
-                    item_id=track_id,
-                    provider_domain=self.domain,
-                    provider_instance=self.instance_id,
-                    url=url,
-                )
-            },
-        )
-
-    def _parse_artist(self, artist_name: str) -> Artist:
-        """Parse an artist; Pandora fragments identify artists by name only."""
-        return Artist(
-            item_id=artist_name,
-            name=artist_name,
-            provider=self.instance_id,
-            provider_mappings={
-                ProviderMapping(
-                    item_id=artist_name,
-                    provider_domain=self.domain,
-                    provider_instance=self.instance_id,
-                )
-            },
-        )
-
-    def _audio_format(self) -> AudioFormat:
-        """Return the audio format the fragments are requested in."""
-        return AudioFormat(
-            content_type=ContentType.MP3 if self._use_high_quality() else ContentType.AAC
-        )
-
     def _use_high_quality(self) -> bool:
         """
         Whether high quality audio should be requested from Pandora.
@@ -880,4 +1048,7 @@ class PandoraProvider(MusicProvider):
         This allows a graceful fallback to standard quality if the account is not eligible for
         high-quality streaming, while still respecting the user's preference if they are eligible.
         """
-        return self._high_quality_available and self.config.get_value(CONF_QUALITY) == QUALITY_HIGH
+        return (
+            self._high_quality_available is True
+            and self.config.get_value(CONF_QUALITY) == QUALITY_HIGH
+        )

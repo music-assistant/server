@@ -34,7 +34,7 @@ def provider(book_audiobook: dict[str, Any], book_multifile: dict[str, Any]) -> 
     mass.cache.get = AsyncMock(return_value=None)
     mass.cache.set = AsyncMock()
     mass.music.audiobooks.get_library_items_by_prov_id = AsyncMock(return_value=[])
-    manifest = Mock(features=set())
+    manifest = Mock()
     manifest.domain = "bookorbit"
     config = Mock()
     config.instance_id = INSTANCE
@@ -372,3 +372,33 @@ async def test_resolve_image_fetches_bookorbit_covers(provider: BookOrbitProvide
     assert await provider.resolve_image("https://elsewhere/x.png") == "https://elsewhere/x.png"
     client.get_cover = AsyncMock(side_effect=ClientResponseError(Mock(), (), status=500))
     assert await provider.resolve_image(cover) is None
+
+
+@pytest.mark.asyncio
+async def test_resolve_image_fetches_author_photos(provider: BookOrbitProvider) -> None:
+    """Author photos on the server are fetched through the authenticated client."""
+    client = cast("Mock", provider._client)
+    client.get_cover = AsyncMock(return_value=b"img")
+    photo = "http://bo/api/v1/authors/6/thumbnail?t=1"
+    assert await provider.resolve_image(photo) == b"img"
+    client.get_cover.assert_awaited_once_with(photo)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "http://bo/api/v1/books/42",
+        "http://bo/api/v1/books/42/cover/../../../users",
+        "http://bo/api/v1/admin/settings?x=/api/v1/books/1/cover",
+        "http://bo/api/v1/authors/6/thumbnail2",
+    ],
+)
+async def test_resolve_image_refuses_other_server_paths(
+    provider: BookOrbitProvider, path: str
+) -> None:
+    """Any other path on the server resolves to no image and is never requested."""
+    client = cast("Mock", provider._client)
+    client.get_cover = AsyncMock(return_value=b"img")
+    assert await provider.resolve_image(path) is None
+    client.get_cover.assert_not_awaited()

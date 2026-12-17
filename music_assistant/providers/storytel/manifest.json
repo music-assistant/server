@@ -1,10 +1,11 @@
 {
   "type": "music",
   "domain": "storytel",
-  "stage": "beta",
+  "stage": "stable",
   "name": "Storytel",
   "description": "Storytel, an audiobook and podcast streaming service. Storytel is also known as Mofibo in some regions.",
   "codeowners": ["@jonasbp2011"],
+  "provides": ["audiobook", "podcast"],
   "requirements": ["pycryptodome==3.24.0"],
   "documentation": "https://music-assistant.io/music-providers/storytel/"
 }

@@ -79,7 +79,7 @@ class VolumeMixin(_PlayerControllerBase):
         """
         Send VOLUME_UP command to given player.
 
-        - player_id: player_id of the player to handle the command.
+        :param player_id: player_id of the player to handle the command.
         """
         if not (player := self.get_player(player_id)):
             return
@@ -96,7 +96,7 @@ class VolumeMixin(_PlayerControllerBase):
         """
         Send VOLUME_DOWN command to given player.
 
-        - player_id: player_id of the player to handle the command.
+        :param player_id: player_id of the player to handle the command.
         """
         if not (player := self.get_player(player_id)):
             return
@@ -138,7 +138,7 @@ class VolumeMixin(_PlayerControllerBase):
         """
         Send VOLUME_UP command to given playergroup.
 
-        - player_id: player_id of the player to handle the command.
+        :param player_id: player_id of the player to handle the command.
         """
         player = self.get_player(player_id, True)
         assert player is not None  # for type checker
@@ -158,7 +158,7 @@ class VolumeMixin(_PlayerControllerBase):
         """
         Send VOLUME_DOWN command to given playergroup.
 
-        - player_id: player_id of the player to handle the command.
+        :param player_id: player_id of the player to handle the command.
         """
         player = self.get_player(player_id, True)
         assert player is not None  # for type checker
@@ -201,8 +201,8 @@ class VolumeMixin(_PlayerControllerBase):
         """
         Send VOLUME_MUTE command to given player.
 
-        - player_id: player_id of the player to handle the command.
-        - muted: bool if player should be muted.
+        :param player_id: player_id of the player to handle the command.
+        :param muted: bool if player should be muted.
         """
         player = self.get_player(player_id, True)
         assert player
@@ -712,7 +712,7 @@ class VolumeMixin(_PlayerControllerBase):
                 await protocol.volume_set(
                     self.scale_volume_to_device(player.player_id, volume_level)
                 )
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - provider code, the hand-over goes on
                 self.logger.warning(
                     "Could not give %s the volume of %s: %s",
                     protocol.protocol_id,
@@ -726,7 +726,7 @@ class VolumeMixin(_PlayerControllerBase):
         ):
             try:
                 await protocol.volume_mute(volume_muted)
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - provider code, the hand-over goes on
                 self.logger.warning(
                     "Could not give %s the mute of %s: %s",
                     protocol.protocol_id,

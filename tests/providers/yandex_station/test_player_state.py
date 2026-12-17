@@ -31,6 +31,7 @@ from music_assistant.providers.yandex_station.player import (
 )
 from music_assistant.providers.yandex_station.protobuf import loads
 from music_assistant.providers.yandex_station.voice import VoiceRecovery, VoiceRecoveryPhase
+from tests.common import use_queue_id_binding
 
 if TYPE_CHECKING:
     from music_assistant.models.player import PlayerMedia
@@ -72,6 +73,7 @@ def _make_player() -> YandexStationPlayer:
     player._attr_active_source = None
     player._attr_supported_features = {PlayerFeature.PAUSE}
     player.mass = MagicMock()
+    use_queue_id_binding(player.mass.player_queues)
     _disable_voice_control(player)
     object.__setattr__(player, "set_current_media", lambda **_kwargs: None)
     object.__setattr__(player, "update_state", lambda: None)
@@ -157,6 +159,21 @@ def test_invalid_feature_update_preserves_learned_capability() -> None:
     player._on_glagol_update({"supported_features": None, "state": {}})
 
     assert vars(player)["_audio_client"] is True
+
+
+def test_glagol_update_accepts_null_player_state() -> None:
+    """Firmware that reports a null playerState keeps the player available."""
+    player = _make_player()
+    player._provider = cast(
+        "PlayerProvider", SimpleNamespace(config=_StubConfig(), linked_music_instance=None)
+    )
+
+    player._on_glagol_update(
+        {"state": {"playing": False, "aliceState": "IDLE", "playerState": None}}
+    )
+
+    assert player._attr_available is True
+    assert player._attr_playback_state == PlaybackState.IDLE
 
 
 async def test_play_media_uses_audio_play_without_preliminary_stop() -> None:

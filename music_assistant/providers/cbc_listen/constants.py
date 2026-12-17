@@ -1,5 +1,7 @@
 """Constants for the CBC Listen provider."""
 
+import re
+
 import aiohttp
 
 from music_assistant.constants import APPLICATION_NAME
@@ -11,10 +13,21 @@ SHOWS_URL = f"{API_URL}/shows/all"
 SHOW_URL = f"{API_URL}/shows/1"
 CLIPS_URL = f"{API_URL}/clips"
 
+# CBC Listen decides server-side (from the client address) whether a listener is in Canada
+# and hands the verdict to its web player in the page state. The web player then marks its
+# API requests with it, and the API only lists Canada-only shows and episodes for requests
+# marked as coming from Canada.
+GEOFENCE_URL = "https://www.cbc.ca/listen/live-radio"
+GEOFENCE_PATTERN = re.compile(r'"geofence"\s*:\s*\{[^{}]*"isInCanada"\s*:\s*(true|false)')
+GEOFENCE_CACHE_SECONDS = 12 * 3600
+GEOFENCE_RETRY_SECONDS = 300
+COUNTRY_PARAM = "xcountry"
+COUNTRY_CANADA = "CA"
+
 # CBC's Akamai WAF drops requests whose User-Agent contains a URL (such as MASS_USER_AGENT),
 # so identify with the plain application name instead.
 API_HEADERS = {"Accept": "application/json", "User-Agent": APPLICATION_NAME}
-IMAGE_HEADERS = {"User-Agent": APPLICATION_NAME}
+DEFAULT_HEADERS = {"User-Agent": APPLICATION_NAME}
 API_TIMEOUT = aiohttp.ClientTimeout(total=15)
 API_RATE_LIMIT = 5
 API_RATE_PERIOD = 1.0

@@ -49,6 +49,8 @@ class AudioOutputPlan:
     input_format: AudioFormat
     handoff_format: AudioFormat | None = None
     dsp_config_id: str | None = None
+    # an intentionally hidden transform alters the samples
+    alters_audio: bool = False
 
 
 @dataclass(slots=True)
@@ -68,6 +70,7 @@ class _AudioOutputEntry:
     input_format: AudioFormat
     handoff_format: AudioFormat | None = None
     dsp_config_id: str | None = None
+    alters_audio: bool = False
 
 
 @dataclass(slots=True)
@@ -285,6 +288,7 @@ class AudioProcessingManager:
                 input_format=deepcopy(output_plan.input_format),
                 handoff_format=deepcopy(output_plan.handoff_format),
                 dsp_config_id=output_plan.dsp_config_id,
+                alters_audio=output_plan.alters_audio,
             )
             entry.details.player_ids = [destination_player_id]
             entries[destination_player_id] = entry
@@ -325,16 +329,18 @@ class AudioProcessingManager:
         :param player_ids: Player identifiers that belong to the output.
         :return: Whether reconciliation published an updated current chain.
         """
+        # the outputs are those of the queue's player, and so is a live source it holds
+        owner_player_id = self.mass.player_queues.player_id_for(queue_id)
         queue_session = self._sessions.get(queue_id)
         queue_changed = queue_session is not None and self._retain_session_outputs(
             queue_session,
-            queue_id,
+            owner_player_id,
             player_ids,
         )
-        source_session = self._source_sessions.get(queue_id)
+        source_session = self._source_sessions.get(owner_player_id)
         source_changed = source_session is not None and self._retain_session_outputs(
             source_session,
-            queue_id,
+            owner_player_id,
             player_ids,
         )
         current_changed = False
@@ -345,7 +351,7 @@ class AudioProcessingManager:
                 self.mass.player_queues.signal_update(queue_id)
         if source_changed:
             assert source_session is not None
-            self._publish_source(queue_id, source_session)
+            self._publish_source(owner_player_id, source_session)
         return current_changed
 
     def clear_source(
@@ -368,7 +374,7 @@ class AudioProcessingManager:
         del self._source_sessions[player_id]
         if preserve_details:
             return
-        source_session = self.mass.players.get_audio_source_session(player_id)
+        source_session = self.mass.players.audio_sources.get(player_id)
         if (
             source_session is None
             or source_session.active_source_audio is None
@@ -435,7 +441,7 @@ class AudioProcessingManager:
         create: bool,
     ) -> _AudioSourceProcessingSession | None:
         """Return processing state only when the producer owns the source selection."""
-        source_session = self.mass.players.get_audio_source_session(player_id)
+        source_session = self.mass.players.audio_sources.get(player_id)
         if source_session is None or source_session.playback_session_id != session_id:
             return None
         processing = self._source_sessions.get(player_id)
@@ -513,7 +519,7 @@ class AudioProcessingManager:
         processing: _AudioSourceProcessingSession,
     ) -> bool:
         """Attach live source audio details to the active source session."""
-        source_session = self.mass.players.get_audio_source_session(player_id)
+        source_session = self.mass.players.audio_sources.get(player_id)
         if (
             source_session is None
             or source_session.playback_session_id != processing.session_id
@@ -690,9 +696,8 @@ def get_normalization_details(
         return AudioNormalizationDetails(mode=mode)
     measurement_source = AudioNormalizationMeasurementSource.UNKNOWN
     measured_lufs: float | None = None
-    if mode == VolumeNormalizationMode.DYNAMIC:
-        measurement_source = AudioNormalizationMeasurementSource.LIVE
-    elif mode == VolumeNormalizationMode.FIXED_GAIN:
+    if mode in (VolumeNormalizationMode.DYNAMIC, VolumeNormalizationMode.FIXED_GAIN):
+        # a fixed gain, or Automatic's gain from an estimate: no measurement of the item
         measurement_source = AudioNormalizationMeasurementSource.FALLBACK
     elif streamdetails.prefer_album_loudness and streamdetails.loudness_album is not None:
         measurement_source = AudioNormalizationMeasurementSource.ALBUM
@@ -819,7 +824,7 @@ def _is_bit_perfect(
     output_format = output.details.output_format
     if output_format is None or queue_processing is None or queue_processing.pcm_format is None:
         return None
-    if item.alters_audio:
+    if item.alters_audio or output.alters_audio:
         return False
     if get_audio_quality(output_format) not in (AudioQuality.LOSSLESS, AudioQuality.HI_RES):
         return False

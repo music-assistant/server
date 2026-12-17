@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,9 +13,11 @@ import aiofiles
 import pytest
 from aiohttp import ClientConnectionError, ClientResponseError, ClientSession
 from aiojellyfin import Connection
-from aiojellyfin.session import SessionConfiguration
+from aiojellyfin.session import NotFound as SessionNotFound
+from aiojellyfin.session import Session, SessionConfiguration
 from aiojellyfin.testing import FixtureBuilder
-from music_assistant_models.enums import MediaType
+from aiojellyfin.testing import Session as FixtureSession
+from music_assistant_models.enums import MediaType, ProviderFeature
 from music_assistant_models.errors import LoginFailed, ProviderUnavailableError
 
 from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME
@@ -33,10 +35,12 @@ from tests.common import get_fixtures_dir, wait_for_sync_completion
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ProviderConfig
+    from music_assistant_models.media_items import Track
     from music_assistant_models.streamdetails import StreamDetails
 
 TRACK_FIXTURE = Path(__file__).parent / "fixtures" / "tracks" / "do_i_wanna_know.json"
 TRACK_ID = "da9c458e425584680765ddc3a89cbc0c"
+SERVER_INFO = {"ProductName": "Jellyfin Server", "Version": "10.11.11"}
 
 
 @pytest.fixture
@@ -65,7 +69,7 @@ async def test_get_artist_albums(mass: MusicAssistant) -> None:
     albums = await mass.music.artists.get_provider_artist_albums(
         prov_mapping.item_id, prov_mapping.provider_instance
     )
-    assert any(album.name == "Nu-Clear Sounds" for album in albums)
+    assert any(album.name == "Nu-Clear Sounds" for album in albums.items)
 
 
 @pytest.mark.usefixtures("jellyfin_provider")
@@ -128,7 +132,10 @@ async def test_saved_token_is_verified_on_start() -> None:
     provider = _token_provider()
     get_media_folders = mock.AsyncMock(return_value={"Items": []})
 
-    with mock.patch.object(Connection, "get_media_folders", get_media_folders):
+    with (
+        mock.patch.object(Connection, "get_media_folders", get_media_folders),
+        mock.patch.object(Session, "get_json", mock.AsyncMock(return_value=SERVER_INFO)),
+    ):
         await provider.handle_async_init()
 
     get_media_folders.assert_awaited_once()
@@ -155,6 +162,63 @@ async def test_saved_token_check_failure(
 
     with (
         mock.patch.object(Connection, "get_media_folders", mock.AsyncMock(side_effect=error())),
+        pytest.raises(expected),
+    ):
+        await provider.handle_async_init()
+
+
+async def test_password_sign_in_on_start() -> None:
+    """Test a provider set up with a password signs in with it when it starts."""
+    provider = _password_provider()
+    client = mock.MagicMock()
+    client._session.get_json = mock.AsyncMock(return_value=SERVER_INFO)
+    authenticate = mock.AsyncMock(return_value=client)
+
+    with mock.patch("music_assistant.providers.jellyfin.authenticate_by_name", authenticate):
+        await provider.handle_async_init()
+
+    authenticate.assert_awaited_once_with(mock.ANY, "username", "password")
+    assert provider._client is client
+
+
+@pytest.mark.parametrize(("version", "supported"), [("10.10.7", False), ("10.11.0", True)])
+async def test_playlist_move_needs_jellyfin_10_11(version: str, supported: bool) -> None:
+    """Test reordering is only offered on servers that place moved tracks correctly."""
+    provider = _password_provider()
+    client = mock.MagicMock()
+    client._session.get_json = mock.AsyncMock(return_value={"Version": version})
+
+    with mock.patch(
+        "music_assistant.providers.jellyfin.authenticate_by_name",
+        mock.AsyncMock(return_value=client),
+    ):
+        await provider.handle_async_init()
+
+    assert (ProviderFeature.PLAYLIST_TRACKS_MOVE in provider.supported_features) is supported
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (lambda: _response_error(401), LoginFailed),
+        (lambda: _response_error(403), LoginFailed),
+        (lambda: _response_error(503), ProviderUnavailableError),
+        (lambda: ClientConnectionError("connection refused"), ProviderUnavailableError),
+        (TimeoutError, ProviderUnavailableError),
+    ],
+    ids=["unauthorized", "forbidden", "server-error", "connection-refused", "timeout"],
+)
+async def test_password_sign_in_failure(
+    error: Callable[[], Exception], expected: type[Exception]
+) -> None:
+    """Test rejected credentials ask for a new sign-in and an unreachable server is retried."""
+    provider = _password_provider()
+
+    with (
+        mock.patch(
+            "music_assistant.providers.jellyfin.authenticate_by_name",
+            mock.AsyncMock(side_effect=error()),
+        ),
         pytest.raises(expected),
     ):
         await provider.handle_async_init()
@@ -282,6 +346,47 @@ async def test_get_stream_details_album_loudness(mass: MusicAssistant) -> None:
     )
 
 
+async def test_get_track_lyrics(mass: MusicAssistant, jellyfin_provider: ProviderConfig) -> None:
+    """Test get_track fills in plain and synced lyrics from Jellyfin's lyrics endpoint."""
+    response = {
+        "Lyrics": [
+            {"Text": "Hello", "Start": 10_000_000},
+            {"Text": "World", "Start": 25_000_000},
+        ]
+    }
+
+    track = await _get_track_with_lyrics_response(mass, jellyfin_provider, response)
+
+    assert track.metadata.lyrics == "Hello\nWorld"
+    assert track.metadata.lrc_lyrics == "[00:01.00]Hello\n[00:02.50]World"
+
+
+@pytest.mark.parametrize(
+    ("error", "logged"),
+    [
+        (SessionNotFound("Resource not found"), False),
+        (ClientResponseError(mock.MagicMock(), (), status=401), True),
+        (ClientResponseError(mock.MagicMock(), (), status=503), True),
+        (ClientConnectionError("connection refused"), True),
+    ],
+    ids=["no-lyrics", "unauthorized", "server-error", "connection-refused"],
+)
+async def test_get_track_lyrics_unavailable(
+    mass: MusicAssistant, jellyfin_provider: ProviderConfig, error: Exception, logged: bool
+) -> None:
+    """Test a failing lyrics request never breaks get_track, and only real errors are logged."""
+    provider = mass.get_provider(jellyfin_provider.instance_id)
+    assert isinstance(provider, JellyfinProvider)
+
+    with mock.patch.object(provider.logger, "debug") as debug:
+        track = await _get_track_with_lyrics_response(mass, jellyfin_provider, error)
+
+    assert track.item_id == TRACK_ID
+    assert track.metadata.lyrics is None
+    assert track.metadata.lrc_lyrics is None
+    assert debug.called is logged
+
+
 @pytest.mark.parametrize(
     ("error", "slug"),
     [
@@ -339,6 +444,25 @@ def _token_provider() -> JellyfinProvider:
     return provider
 
 
+def _password_provider() -> JellyfinProvider:
+    """Create a Jellyfin provider whose setup data holds a username and password."""
+    setup_values = {
+        "url": "https://jellyfin.example",
+        "verify_ssl": True,
+        CONF_USERNAME: "username",
+        CONF_PASSWORD: "password",
+        "device_id": "saved-device",
+    }
+    mass = mock.MagicMock()
+    mass.version = "1.0"
+    manifest = mock.MagicMock(domain="jellyfin")
+    config = mock.MagicMock()
+    config.get_value.return_value = "GLOBAL"
+    provider = JellyfinProvider(mass, manifest, config)
+    provider.get_setup_value = setup_values.get  # type: ignore[method-assign,assignment]
+    return provider
+
+
 def _setup_flow_session(
     setup_data: dict[str, Any], form_values: list[dict[str, Any]], collected: dict[str, Any]
 ) -> SetupSession:
@@ -369,9 +493,19 @@ async def _setup_provider(
     mass: MusicAssistant, fixture: FixtureBuilder
 ) -> AsyncIterator[ProviderConfig]:
     """Add a Jellyfin provider backed by the given aiojellyfin fixture and sync it."""
-    with mock.patch(
-        "music_assistant.providers.jellyfin.authenticate_by_name",
-        fixture.to_authenticate_by_name(),
+    original_get_json = FixtureSession.get_json
+
+    async def get_json(session: FixtureSession, url: str, params: Mapping[str, str]) -> Any:
+        if url == "/System/Info/Public":
+            return SERVER_INFO
+        return await original_get_json(session, url, params)
+
+    with (
+        mock.patch(
+            "music_assistant.providers.jellyfin.authenticate_by_name",
+            fixture.to_authenticate_by_name(),
+        ),
+        mock.patch.object(FixtureSession, "get_json", get_json),
     ):
         async with wait_for_sync_completion(mass):
             config = await mass.config._create_provider_instance(
@@ -389,6 +523,26 @@ async def _setup_provider(
             await mass.music.start_sync()
 
         yield config
+
+
+async def _get_track_with_lyrics_response(
+    mass: MusicAssistant, config: ProviderConfig, response: dict[str, Any] | Exception
+) -> Track:
+    """Get a track while Jellyfin's lyrics endpoint returns the given response or raises it."""
+    provider = mass.get_provider(config.instance_id)
+    assert isinstance(provider, JellyfinProvider)
+    session = provider._client._session
+    original_get_json = session.get_json
+
+    async def get_json(url: str, params: Mapping[str, str]) -> dict[str, Any]:
+        if url.endswith("/Lyrics"):
+            if isinstance(response, Exception):
+                raise response
+            return response
+        return await original_get_json(url, params)
+
+    with mock.patch.object(session, "get_json", get_json):
+        return await provider.get_track(TRACK_ID)
 
 
 async def _get_stream_details_with_loudness(

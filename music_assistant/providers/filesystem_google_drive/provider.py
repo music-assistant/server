@@ -28,18 +28,6 @@ from music_assistant.providers.filesystem_cloud.base import (
     CloudFileSystemProvider,
     read_setup_value,
 )
-from music_assistant.providers.filesystem_local.constants import (
-    CONF_CONTENT_TYPE,
-    CONF_ENTRY_CONTENT_TYPE,
-    CONF_ENTRY_IGNORE_ALBUM_PLAYLISTS,
-    CONF_ENTRY_LIBRARY_SYNC_AUDIOBOOKS,
-    CONF_ENTRY_LIBRARY_SYNC_PLAYLISTS,
-    CONF_ENTRY_LIBRARY_SYNC_PODCASTS,
-    CONF_ENTRY_LIBRARY_SYNC_TRACKS,
-    CONF_ENTRY_MISSING_ALBUM_ARTIST,
-    CONF_ENTRY_PROPAGATE_GENRES,
-    content_type_config_entry,
-)
 
 from .auth import MAGoogleDriveAuth
 from .constants import FOLDER_MIME_TYPE
@@ -48,7 +36,7 @@ if TYPE_CHECKING:
     from collections.abc import Generator
 
     from aiohttp import ClientResponse
-    from music_assistant_models.config_entries import ConfigEntry, ProviderConfig
+    from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.provider import ProviderManifest
 
     from music_assistant.mass import MusicAssistant
@@ -84,29 +72,6 @@ class GoogleDriveFileSystemProvider(CloudFileSystemProvider):
         )
         self.api = GoogleDriveApi(self.auth)
         self._root_folder_name: str | None = None
-
-    async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
-        """
-        Return Config entries to setup this provider.
-
-        Credentials, the content type and root folder are collected by the setup flow (see
-        setup_flow.py); only the genuine sync options are configurable here.
-        """
-        # the content type is set by the setup flow; surface it read-only so the sync
-        # options' depends_on chains still resolve
-        content_type = str(
-            self.get_setup_value(CONF_CONTENT_TYPE, CONF_ENTRY_CONTENT_TYPE.default_value)
-        )
-        return (
-            content_type_config_entry(content_type),
-            CONF_ENTRY_MISSING_ALBUM_ARTIST,
-            CONF_ENTRY_IGNORE_ALBUM_PLAYLISTS,
-            CONF_ENTRY_LIBRARY_SYNC_TRACKS,
-            CONF_ENTRY_LIBRARY_SYNC_PLAYLISTS,
-            CONF_ENTRY_LIBRARY_SYNC_PODCASTS,
-            CONF_ENTRY_LIBRARY_SYNC_AUDIOBOOKS,
-            CONF_ENTRY_PROPAGATE_GENRES,
-        )
 
     @property
     def instance_name_postfix(self) -> str | None:

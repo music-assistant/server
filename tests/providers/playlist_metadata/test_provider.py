@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import os
 from collections.abc import AsyncGenerator
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.enums import ImageType
+from music_assistant_models.errors import MusicAssistantError
 from music_assistant_models.media_items import MediaItemImage, Playlist, ProviderMapping, Track
 from music_assistant_models.media_items.metadata import MediaItemMetadata
 from music_assistant_models.unique_list import UniqueList
+from PIL import Image, UnidentifiedImageError
 
 from music_assistant.constants import CONF_LOG_LEVEL
 from music_assistant.providers.playlist_metadata import PlaylistMetadataProvider
@@ -283,11 +286,41 @@ async def test_get_playlist_metadata_handles_exception(
 
     # Mock _render to raise an exception
     with patch.object(provider, "_render", new_callable=AsyncMock) as mock_render:
-        mock_render.side_effect = RuntimeError("Rendering failed")
+        mock_render.side_effect = UnidentifiedImageError("Invalid cover image")
 
         result = await provider.get_playlist_metadata(playlist)
 
         assert result is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [FileNotFoundError, MusicAssistantError])
+async def test_album_grid_uses_remaining_cover_when_one_fails(
+    tmp_path: Path, error_type: type[Exception]
+) -> None:
+    """A missing image or provider error does not prevent rendering the other cover."""
+    provider = _make_provider(tmp_path)
+    with BytesIO() as source:
+        Image.new("RGB", (16, 16), "white").save(source, "PNG")
+        cover = source.getvalue()
+    images = [
+        MediaItemImage(type=ImageType.THUMB, path=path, provider="library")
+        for path in ("missing.jpg", "available.png")
+    ]
+
+    async def fetch_image(_mass: Any, path: str, _provider: str) -> bytes:
+        if path == "missing.jpg":
+            raise error_type(path)
+        return cover
+
+    with patch(
+        "music_assistant.providers.playlist_metadata.get_image_data", side_effect=fetch_image
+    ) as fetch:
+        result = await provider._render("album_grid", images)
+
+    assert fetch.await_count == 2
+    with Image.open(BytesIO(result)) as rendered:
+        assert rendered.getpixel((0, 0)) == (255, 255, 255)
 
 
 @pytest.mark.asyncio
@@ -320,6 +353,43 @@ async def test_get_playlist_metadata_skips_builtin_system_playlists(
         result = await provider.get_playlist_metadata(playlist)
 
     assert (result is not None) is is_editable
+
+
+@pytest.mark.parametrize("served", [True, False])
+@pytest.mark.asyncio
+async def test_get_playlist_metadata_drops_unservable_builtin_artwork(
+    tmp_path: Any, served: bool
+) -> None:
+    """A builtin image the server refuses to serve is taken off the playlist."""
+    provider = _make_provider(tmp_path)
+    await provider.handle_async_init()
+    builtin = MagicMock()
+    builtin.domain = "builtin"
+    if served:
+        builtin.resolve_image = AsyncMock(return_value=b"image_data")
+    else:
+        builtin.resolve_image = AsyncMock(side_effect=FileNotFoundError("Invalid image reference"))
+    provider.mass.get_provider = MagicMock(return_value=builtin)  # type: ignore[method-assign]
+
+    # artwork an older version wrote to a directory of its own, kept as a builtin image
+    playlist = _make_playlist("smart_playlist")
+    legacy = MediaItemImage(
+        type=ImageType.THUMB,
+        path="/data/playlist_art/1_1234567890.jpg",
+        provider="builtin",
+        remotely_accessible=False,
+    )
+    playlist.metadata.images = UniqueList([legacy])
+
+    with (
+        patch.object(provider._ai, "cover", AsyncMock(return_value=None)),
+        patch.object(provider, "_generate_and_write", AsyncMock(return_value=None)),
+        patch.object(provider, "_analyze_playlist_genres", AsyncMock(return_value=None)),
+    ):
+        await provider.get_playlist_metadata(playlist)
+
+    # a servable builtin image stays, as it is real artwork
+    assert (legacy in (playlist.metadata.images or [])) is served
 
 
 @pytest.mark.asyncio

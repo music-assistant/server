@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import inspect
-from typing import TYPE_CHECKING, final
+from typing import TYPE_CHECKING, ClassVar, Final, final
 
 from music_assistant_models.enums import ProviderFeature
 from music_assistant_models.errors import PlayerUnavailableError
@@ -11,8 +11,13 @@ from music_assistant_models.errors import PlayerUnavailableError
 from .provider import Provider
 
 if TYPE_CHECKING:
+    from music_assistant_models.enums import ChannelLayout, SpeakerChannel
+
     from music_assistant.models.player import Player
     from music_assistant.models.player_protocol import PlayerProtocol
+
+# the rank of a protocol whose provider declares no protocol_priority
+DEFAULT_PROTOCOL_PRIORITY: Final[int] = 100
 
 
 class PlayerProvider(Provider):
@@ -24,15 +29,17 @@ class PlayerProvider(Provider):
     Player Provider implementations should inherit from this base model.
     """
 
+    # the rank of this provider among the output protocols of a player (lower is preferred).
+    # A provider without one ranks at DEFAULT_PROTOCOL_PRIORITY, and its own protocol only
+    # counts as an output of the player when it plays media itself.
+    protocol_priority: ClassVar[int | None] = None
+
     @property
     @final
     def supported_features(self) -> set[ProviderFeature]:
         """Return the features supported by this Provider."""
         # every player can be removed, which the players controller handles itself
         return {*self._supported_features, ProviderFeature.REMOVE_PLAYER}
-
-    async def loaded_in_mass(self) -> None:
-        """Call after the provider has been loaded."""
 
     def get_protocol(
         self, protocol_id: str, raise_unavailable: bool = False
@@ -90,6 +97,61 @@ class PlayerProvider(Provider):
         """
         raise NotImplementedError
 
+    async def create_multi_channel_player(
+        self, name: str, speakers: dict[str, SpeakerChannel]
+    ) -> Player:
+        """
+        Combine speakers into one new multi-channel player.
+
+        Only called for providers that support the CREATE_MULTI_CHANNEL_PLAYER feature.
+
+        :param name: Name of the new player.
+        :param speakers: The channel each speaker plays, by the id of this provider's
+            protocol of that speaker.
+        """
+        raise NotImplementedError
+
+    async def add_multi_channel_speaker(
+        self, protocol_id: str, speaker: str, channel: SpeakerChannel
+    ) -> None:
+        """
+        Add a speaker to a multi-channel player of this provider, on a channel of its own.
+
+        Only called for providers that support the CREATE_MULTI_CHANNEL_PLAYER feature.
+
+        :param protocol_id: Id of this provider's protocol of the multi-channel player.
+        :param speaker: Id of this provider's protocol of the speaker.
+        :param channel: The channel the speaker plays.
+        """
+        raise NotImplementedError
+
+    async def remove_multi_channel_speaker(self, protocol_id: str, number: int) -> None:
+        """
+        Remove a speaker from a multi-channel player of this provider.
+
+        Only called for providers that support the CREATE_MULTI_CHANNEL_PLAYER feature.
+
+        :param protocol_id: Id of this provider's protocol of the multi-channel player.
+        :param number: The number of the speaker, as the settings of the player name it.
+        """
+        raise NotImplementedError
+
+    def get_multi_channel_layouts(self) -> dict[ChannelLayout, tuple[SpeakerChannel, ...]]:
+        """
+        Return the layouts this provider combines speakers into, each with its channels in order.
+
+        Only called for providers that support the CREATE_MULTI_CHANNEL_PLAYER feature.
+        """
+        raise NotImplementedError
+
+    def get_multi_channel_candidates(self) -> list[str]:
+        """
+        Return the ids of this provider's protocols that can be a speaker of a new multi-channel player.
+
+        Only called for providers that support the CREATE_MULTI_CHANNEL_PLAYER feature.
+        """
+        raise NotImplementedError
+
     async def discover_players(self) -> None:
         """
         Register every device this provider knows of that has no attached protocol.
@@ -99,6 +161,18 @@ class PlayerProvider(Provider):
         when one of its protocols that is not attached moves to another player (in a merge, or
         when it is taken off its player) or is switched on again as an output. A provider that discovers its devices through mdns only does not need to
         implement this.
+        """
+
+    async def on_protocol_removed(self, protocol_id: str) -> None:
+        """
+        Handle a protocol of this provider whose player was removed for good.
+
+        Called after the config of the protocol was deleted, also when this provider holds
+        no object for it, such as for a device that has not connected since the server started.
+        Override this to forget what the provider stores about the device outside the
+        config of the protocol.
+
+        :param protocol_id: ID of the removed protocol.
         """
 
     @property

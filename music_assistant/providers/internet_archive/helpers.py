@@ -35,42 +35,6 @@ class InternetArchiveClient:
         """Initialize the Internet Archive client."""
         self.mass = mass
 
-    async def _get_json(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Make a GET request and return JSON response with proper error handling."""
-        try:
-            async with self.mass.http_session.get(
-                url, params=params, timeout=aiohttp.ClientTimeout(total=30)
-            ) as response:
-                if response.status == 429:
-                    # Rate limited - let throttler handle this
-                    backoff_time = int(response.headers.get("Retry-After", 60))
-                    raise RateLimited(
-                        "Internet Archive rate limit exceeded", backoff_time=backoff_time
-                    )
-
-                if response.status == 404:
-                    raise MediaNotFoundError("Item not found on Internet Archive")
-
-                if response.status >= 500:
-                    raise ResourceTemporarilyUnavailable(
-                        "Internet Archive server error", backoff_time=30
-                    )
-
-                response.raise_for_status()
-                json_data = await response.json()
-
-                if not isinstance(json_data, dict):
-                    raise InvalidDataError(f"Expected JSON object, got {type(json_data).__name__}")
-
-                return json_data
-
-        except aiohttp.ClientError as err:
-            raise ResourceTemporarilyUnavailable(f"Network error: {err}") from err
-        except TimeoutError as err:
-            raise ResourceTemporarilyUnavailable(f"Request timeout: {err}") from err
-        except json.JSONDecodeError as err:
-            raise InvalidDataError(f"Invalid JSON response: {err}") from err
-
     async def search(
         self,
         query: str,
@@ -153,6 +117,67 @@ class InternetArchiveClient:
 
         return sorted(preferred_files, key=lambda x: x.get("name", ""))
 
+    def get_download_url(self, identifier: str, filename: str) -> str:
+        """
+        Get download URL for a specific file.
+
+        Args:
+            identifier: Internet Archive item identifier
+            filename: Name of the file to download
+
+        Returns:
+            Full download URL for the file
+        """
+        return f"{IA_DOWNLOAD_URL}/{identifier}/{quote(filename)}"
+
+    def get_item_url(self, identifier: str) -> str:
+        """
+        Get the details page URL for an Internet Archive item.
+
+        Args:
+            identifier: Internet Archive item identifier
+
+        Returns:
+            Full URL to the item's details page
+        """
+        return f"{IA_DETAILS_URL}/{identifier}"
+
+    async def _get_json(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Make a GET request and return JSON response with proper error handling."""
+        try:
+            async with self.mass.http_session.get(
+                url, params=params, timeout=aiohttp.ClientTimeout(total=30)
+            ) as response:
+                if response.status == 429:
+                    # Rate limited - let throttler handle this
+                    backoff_time = int(response.headers.get("Retry-After", 60))
+                    raise RateLimited(
+                        "Internet Archive rate limit exceeded", backoff_time=backoff_time
+                    )
+
+                if response.status == 404:
+                    raise MediaNotFoundError("Item not found on Internet Archive")
+
+                if response.status >= 500:
+                    raise ResourceTemporarilyUnavailable(
+                        "Internet Archive server error", backoff_time=30
+                    )
+
+                response.raise_for_status()
+                json_data = await response.json()
+
+                if not isinstance(json_data, dict):
+                    raise InvalidDataError(f"Expected JSON object, got {type(json_data).__name__}")
+
+                return json_data
+
+        except aiohttp.ClientError as err:
+            raise ResourceTemporarilyUnavailable(f"Network error: {err}") from err
+        except TimeoutError as err:
+            raise ResourceTemporarilyUnavailable(f"Request timeout: {err}") from err
+        except json.JSONDecodeError as err:
+            raise InvalidDataError(f"Invalid JSON response: {err}") from err
+
     def _is_supported_audio_format(self, file_format: str) -> bool:
         """Check if the file format is a supported audio format."""
         return any(fmt in file_format for fmt in SUPPORTED_AUDIO_FORMATS)
@@ -206,31 +231,6 @@ class InternetArchiveClient:
                 if preferred_format in file_info.get("format", "").lower():
                     return file_info
         return format_versions[0] if format_versions else None
-
-    def get_download_url(self, identifier: str, filename: str) -> str:
-        """
-        Get download URL for a specific file.
-
-        Args:
-            identifier: Internet Archive item identifier
-            filename: Name of the file to download
-
-        Returns:
-            Full download URL for the file
-        """
-        return f"{IA_DOWNLOAD_URL}/{identifier}/{quote(filename)}"
-
-    def get_item_url(self, identifier: str) -> str:
-        """
-        Get the details page URL for an Internet Archive item.
-
-        Args:
-            identifier: Internet Archive item identifier
-
-        Returns:
-            Full URL to the item's details page
-        """
-        return f"{IA_DETAILS_URL}/{identifier}"
 
 
 def parse_duration(duration_str: str) -> int | None:

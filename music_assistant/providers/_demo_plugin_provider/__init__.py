@@ -21,7 +21,8 @@ To add a new plugin provider to Music Assistant, you need to create a new folder
 in the providers folder with the name of your provider (e.g. 'my_plugin_provider').
 In that folder you should create (at least) a __init__.py file and a manifest.json file.
 
-Optional is an icon.svg file that will be used as the icon for the provider in the UI,
+Optional is an icon.svg file that will be used as the icon for the provider in the UI
+(plus icon_monochrome.svg, and icon_dark.svg when icon.svg does not read on a dark background),
 but we also support that you specify a material design icon in the manifest.json file.
 
 Optional is a strings.json file with the texts of the provider in English, which are
@@ -34,7 +35,8 @@ IMPORTANT NOTE:
 We strongly recommend developing on either macOS or Linux and start your development
 environment by running the setup.sh scripts in the scripts folder of the repository.
 This will create a virtual environment and install all dependencies needed for development.
-See also our general DEVELOPMENT.md guide in the repository for more information.
+See also our guide for more information:
+https://contributors.music-assistant.io/providers/other-providers/#plugin-providers
 
 """
 
@@ -95,15 +97,12 @@ SUPPORTED_FEATURES = {
     # this constant should contain a set of provider-level features
     # that your provider supports or an empty set if none.
     # see the ProviderFeature enum for all available features.
-    # a feature your provider offers whatever its config belongs in the 'features' list of
-    # manifest.json instead: it is merged into the supported features automatically and the
-    # app uses it to decide where the provider is listed, also before it is loaded
-    # (a plugin with 'audio_source' is shown under Music sources).
-    # this demo declares 'AUDIO_SOURCE' in its manifest, which means the provider exposes
-    # a (live) audio source to Music Assistant.
-    # features that depend on the config of the instance are passed here at setup;
-    # this demo passes 'SCROBBLE' to demonstrate the concept, which means the provider
-    # receives a report of every media item that is played.
+    # this demo declares two of the plugin-specific features to demonstrate the concept:
+    # 'AUDIO_SOURCE' means the provider exposes a (live) audio source to Music Assistant
+    # and 'SCROBBLE' means it receives a report of every media item that is played.
+    # the 'provides' of manifest.json lists them as 'audio_source' and 'scrobble', for
+    # discovery only, before the provider is loaded; these features decide what it does.
+    ProviderFeature.AUDIO_SOURCE,
     ProviderFeature.SCROBBLE,
 }
 
@@ -135,9 +134,9 @@ class MyDemoPluginprovider(PluginProvider):
     implement the abc methods with your actual implementation.
     """
 
-    # tracks which queue currently owns the exclusive AudioSource. Set in
-    # on_source_selected (NOT in get_stream_details — that path also runs from
-    # queue preload, where claiming would block a later cross-queue handoff).
+    # tracks which player currently owns the exclusive AudioSource. Set in
+    # on_source_selected (NOT in get_stream_details, which MA calls once per
+    # session rather than for every stream request).
     _in_use_by_player: str | None = None
     # tracks the active stream_session_id for the current stream request.
     # Paired with _in_use_by_player: same-queue reconnects refresh this token
@@ -311,17 +310,16 @@ class MyDemoPluginprovider(PluginProvider):
         # which kind. This demo only has an AudioSource.
         #
         # MUST be side-effect-free — no exclusivity claim, no busy raise.
-        # MA calls this from both the streaming path AND from queue preload, so
-        # mutating provider state here would let a preload accidentally claim
-        # the source and block a subsequent cross-queue handoff. Ownership is
-        # claimed in on_source_selected (which fires only on the actual stream
-        # request, not on preload) — see the example below.
+        # MA calls this once per session, after the first on_source_selected,
+        # and reuses the result for every later stream request of the session.
+        # Ownership is claimed in on_source_selected (which fires on every
+        # stream request) — see the example below.
         #
         # Return a StreamDetails with stream_type=CUSTOM when audio comes from
         # an async generator (get_audio_stream below), or stream_type=NAMED_PIPE
         # plus a path when audio comes from a named pipe / file. stream_metadata
         # carries the initial track info; update it at runtime via
-        # mass.players.update_source_metadata(owner_player_id, ...), with the
+        # mass.players.audio_sources.update_metadata(owner_player_id, ...), with the
         # owner_player_id that on_source_selected received.
         #
         # Silence-during-pause contract:
@@ -390,7 +388,7 @@ class MyDemoPluginprovider(PluginProvider):
     ) -> None:
         """Handle a playback control command for the active AudioSource."""
         # OPTIONAL
-        # Called when the AudioSource is the active queue item and the user
+        # Called when the AudioSource plays on a player and the user
         # invokes a control whose capability flag (can_play_pause, can_seek,
         # can_next_previous) is True. value carries SEEK position in seconds
         # and is unused for other actions.
@@ -425,11 +423,11 @@ class MyDemoPluginprovider(PluginProvider):
         self, source_id: str, player_id: str, owner_player_id: str, stream_session_id: str
     ) -> None:
         """React to an AudioSource being selected for playback on a player."""
-        # OPTIONAL — fires only on the actual stream request (not on queue
-        # preload). This is the single point where exclusive AudioSources
-        # claim ownership: doing it here (instead of in get_stream_details)
-        # keeps the preload path side-effect-free so a player-switch handoff
-        # is not blocked at queue prep time.
+        # OPTIONAL — fires on every stream request, before get_stream_details.
+        # This is the single point where exclusive AudioSources claim
+        # ownership: doing it here (instead of in get_stream_details, which
+        # runs once per session) lets every new stream request, such as a
+        # player-switch handoff, take the source over.
         #
         # Plugins MUST store stream_session_id so the matching
         # on_source_unselected callback can reject stale teardowns from
@@ -447,18 +445,19 @@ class MyDemoPluginprovider(PluginProvider):
         #     self._active_session_id = stream_session_id
         #
         # If allow_player_switch is False and the requesting player is not the
-        # configured target, redirect via mass.player_queues.play_media(target,
-        # uri) and then RAISE so the original (disallowed) request does not
-        # continue into get_stream_details and stream to the wrong player.
+        # configured target, redirect via mass.player_queues.play_media(
+        # mass.player_queues.queue_id_for(target), uri) and then RAISE so the
+        # original (disallowed) request does not continue into get_stream_details
+        # and stream to the wrong player.
         # A player id stored in the config can be a legacy id of a player that was
         # merged into another one: resolve it with mass.players.resolve_player_id()
-        # where you read it (see DEVELOPMENT.md, "Building your own Plugin Provider").
+        # where you read it (see "Legacy Ids" in the players controller README.md).
 
     async def on_source_unselected(
         self, source_id: str, owner_player_id: str, stream_session_id: str
     ) -> None:
-        """React to MA tearing down this AudioSource's stream from a queue."""
-        # OPTIONAL — fires in the queue-item stream handler's finally block, so
+        """React to MA tearing down a stream of this AudioSource."""
+        # OPTIONAL — fires when a stream on_source_selected was fired for ends, so
         # it runs regardless of how streaming ended (normal completion, client
         # disconnect, exception). Lets NAMED_PIPE plugins release ownership
         # without depending on an external session event.
@@ -508,6 +507,8 @@ class MyDemoPluginprovider(PluginProvider):
         # the row shells and the recommendations settings page.
         # Keep each row's item_id stable across calls and restarts: the user's
         # per-row preferences (enabled/hidden, order) are keyed on it.
+        # A row is off by default: turning a row on for every user needs the
+        # core team's agreement, so a new row stays off (enabled_by_default=False).
         return []
 
     async def get_recommendation_items(

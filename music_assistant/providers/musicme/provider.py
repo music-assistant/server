@@ -221,6 +221,7 @@ class MusicMeProvider(MusicProvider):
                 item_id=f"{self.instance_id}_home",
                 provider=self.instance_id,
                 icon="mdi-star",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 name="New releases",
@@ -228,6 +229,7 @@ class MusicMeProvider(MusicProvider):
                 item_id=f"{self.instance_id}_news",
                 provider=self.instance_id,
                 icon="mdi-new-box",
+                enabled_by_default=True,
             ),
             RecommendationFolder(
                 name="Top artists",
@@ -235,6 +237,7 @@ class MusicMeProvider(MusicProvider):
                 item_id=f"{self.instance_id}_tops",
                 provider=self.instance_id,
                 icon="mdi-trending-up",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 name="Radios",
@@ -242,6 +245,7 @@ class MusicMeProvider(MusicProvider):
                 item_id=f"{self.instance_id}_radios",
                 provider=self.instance_id,
                 icon="mdi-radio",
+                enabled_by_default=False,
             ),
         ]
 
@@ -265,97 +269,6 @@ class MusicMeProvider(MusicProvider):
         if folder is None:
             return UniqueList()
         return folder.items
-
-    @use_cache(3600)
-    async def _browse_home(self) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
-        """Browse the MusicMe homepage."""
-        data = await self._api_get("/home")
-        if not data:
-            return []
-        items: list[MediaItemType | ItemMapping | BrowseFolder] = []
-        for entry in data.get("results", {}).get("items", []):
-            if entry.get("id"):
-                items.append(self._parse_radio(entry))
-        return items
-
-    @use_cache(3600)
-    async def _browse_news(
-        self, style_id: str | None = None
-    ) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
-        """Browse new releases, optionally filtered by style."""
-        sid = style_id or "0"
-        data = await self._api_get(
-            f"/news/{sid}?filters={{style:{sid}}}"
-            f"&resources=albums{{maxResults:20}},focus-albums,styles"
-        )
-        if not data:
-            return []
-        results: list[MediaItemType | ItemMapping | BrowseFolder] = []
-
-        if not style_id:
-            for style in data.get("results", {}).get("styles", []):
-                s_id = str(style.get("id", ""))
-                s_name = style.get("name", "")
-                if s_id and s_name and s_id != "0":
-                    results.append(
-                        BrowseFolder(
-                            item_id=f"news_{s_id}",
-                            provider=self.instance_id,
-                            path=f"{self.instance_id}://news/{s_id}",
-                            name=s_name,
-                        )
-                    )
-
-        for album_obj in data.get("results", {}).get("albums", []):
-            if album_obj.get("barcode") and album_obj.get("streamable", 0) == 2:
-                results.append(self._parse_album(album_obj))
-        return results
-
-    @use_cache(3600)
-    async def _browse_tops(self) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
-        """Browse top artists."""
-        data = await self._api_get(
-            "/tops?filters={style:0}&resources=styles,artists{maxResults:20},videos{maxResults:0}"
-        )
-        if not data:
-            return []
-        results: list[MediaItemType | ItemMapping | BrowseFolder] = []
-        for artist_obj in data.get("results", {}).get("artists", []):
-            if artist_obj.get("id"):
-                results.append(self._parse_artist(artist_obj))
-        return results
-
-    @use_cache(3600)
-    async def _browse_radio_themes(
-        self, theme_id: str | None = None
-    ) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
-        """Browse radios grouped by theme."""
-        tid = theme_id or "0"
-        data = await self._api_get(
-            f"/radios?filters={{theme:{tid}}}&resources=themes,theme-airplays{{maxResults:50}},home"
-        )
-        if not data:
-            return []
-        results: list[MediaItemType | ItemMapping | BrowseFolder] = []
-
-        if not theme_id:
-            for theme in data.get("results", {}).get("themes", []):
-                t_id = str(theme.get("id", ""))
-                t_name = theme.get("name", "")
-                if t_id and t_name and t_id != "0":
-                    results.append(
-                        BrowseFolder(
-                            item_id=f"radios_{t_id}",
-                            provider=self.instance_id,
-                            path=f"{self.instance_id}://radios/{t_id}",
-                            name=f"{t_name} ({theme.get('radiocount', '')})",
-                        )
-                    )
-
-        for item in data.get("results", {}).get("theme-airplays", []):
-            if item.get("id"):
-                results.append(self._parse_radio(item))
-        return results
 
     # ---- library ----
 
@@ -515,6 +428,101 @@ class MusicMeProvider(MusicProvider):
             can_seek=True,
             allow_seek=True,
         )
+
+    # ---- browse ----
+
+    @use_cache(3600)
+    async def _browse_home(self) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
+        """Browse the MusicMe homepage."""
+        data = await self._api_get("/home")
+        if not data:
+            return []
+        items: list[MediaItemType | ItemMapping | BrowseFolder] = []
+        for entry in data.get("results", {}).get("items", []):
+            if entry.get("id"):
+                items.append(self._parse_radio(entry))
+        return items
+
+    @use_cache(3600)
+    async def _browse_news(
+        self, style_id: str | None = None
+    ) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
+        """Browse new releases, optionally filtered by style."""
+        sid = style_id or "0"
+        data = await self._api_get(
+            f"/news/{sid}?filters={{style:{sid}}}"
+            f"&resources=albums{{maxResults:20}},focus-albums,styles"
+        )
+        if not data:
+            return []
+        results: list[MediaItemType | ItemMapping | BrowseFolder] = []
+
+        if not style_id:
+            for style in data.get("results", {}).get("styles", []):
+                s_id = str(style.get("id", ""))
+                s_name = style.get("name", "")
+                if s_id and s_name and s_id != "0":
+                    results.append(
+                        BrowseFolder(
+                            item_id=f"news_{s_id}",
+                            provider=self.instance_id,
+                            path=f"{self.instance_id}://news/{s_id}",
+                            name=s_name,
+                        )
+                    )
+
+        for album_obj in data.get("results", {}).get("albums", []):
+            if album_obj.get("barcode") and album_obj.get("streamable", 0) == 2:
+                results.append(self._parse_album(album_obj))
+        return results
+
+    @use_cache(3600)
+    async def _browse_tops(self) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
+        """Browse top artists."""
+        data = await self._api_get(
+            "/tops?filters={style:0}&resources=styles,artists{maxResults:20},videos{maxResults:0}"
+        )
+        if not data:
+            return []
+        results: list[MediaItemType | ItemMapping | BrowseFolder] = []
+        for artist_obj in data.get("results", {}).get("artists", []):
+            if artist_obj.get("id"):
+                results.append(self._parse_artist(artist_obj))
+        return results
+
+    @use_cache(3600)
+    async def _browse_radio_themes(
+        self, theme_id: str | None = None
+    ) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
+        """Browse radios grouped by theme."""
+        tid = theme_id or "0"
+        data = await self._api_get(
+            f"/radios?filters={{theme:{tid}}}&resources=themes,theme-airplays{{maxResults:50}},home"
+        )
+        if not data:
+            return []
+        results: list[MediaItemType | ItemMapping | BrowseFolder] = []
+
+        if not theme_id:
+            for theme in data.get("results", {}).get("themes", []):
+                t_id = str(theme.get("id", ""))
+                t_name = theme.get("name", "")
+                if t_id and t_name and t_id != "0":
+                    results.append(
+                        BrowseFolder(
+                            item_id=f"radios_{t_id}",
+                            provider=self.instance_id,
+                            path=f"{self.instance_id}://radios/{t_id}",
+                            name=f"{t_name} ({theme.get('radiocount', '')})",
+                        )
+                    )
+
+        for item in data.get("results", {}).get("theme-airplays", []):
+            if item.get("id"):
+                results.append(self._parse_radio(item))
+        return results
+
+    # ---- streaming ----
 
     async def _get_radio_track(self, radio_id: str) -> str:
         """Get a streamable track barcode from a MusicMe radio/airplay."""

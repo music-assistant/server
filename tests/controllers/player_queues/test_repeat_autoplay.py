@@ -17,11 +17,13 @@ from music_assistant_models.errors import InvalidCommand
 from music_assistant_models.media_items import Podcast, PodcastEpisode, Track
 from music_assistant_models.media_items.provider_mapping import ProviderMapping
 from music_assistant_models.player_queue import PlayerQueue
+from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.autoplay import AutoplayMode
 from music_assistant.controllers.player_queues.queue_loader import QueueLoaderMixin
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import use_queue_id_binding
 
 
 def _mappings(item_id: str, provider: str) -> set[ProviderMapping]:
@@ -73,10 +75,10 @@ def _episode(
     )
 
 
-def _queue_item(media_item: Any) -> Any:
+def _queue_item(media_item: Any, userid: str | None = None) -> Any:
     """Build a queue item stand-in for the given media item."""
     return SimpleNamespace(
-        media_item=media_item, media_type=media_item.media_type, name=media_item.name
+        media_item=media_item, media_type=media_item.media_type, name=media_item.name, userid=userid
     )
 
 
@@ -106,6 +108,15 @@ def _controller(*, global_autoplay: bool = True) -> tuple[Any, dict[str, bool]]:
     queues._resolve_default_toggles = lambda queue_data: (
         PlayerQueuesController._resolve_default_toggles(queues, queue_data)
     )
+    # the private steps of a transfer run for real
+    for name in (
+        "_prepare_transfer_target",
+        "_hand_over_queue",
+        "_position_to_keep",
+        "_put_content_state",
+    ):
+        setattr(queues, name, getattr(PlayerQueuesController, name).__get__(queues))
+    use_queue_id_binding(queues)
     return queues, defaults
 
 
@@ -329,14 +340,17 @@ async def test_repeating_queue_is_transferred_with_locked_autoplay_override() ->
     )
     target_queue.sources = []
     queues._queue_data = {
-        "src": PlayerQueueData(queue=source_queue, autoplay_override=True),
+        "src": PlayerQueueData(
+            queue=source_queue,
+            items=[QueueItem.from_media_item("src", _track())],
+            autoplay_override=True,
+        ),
         "tgt": PlayerQueueData(queue=target_queue, autoplay_override=False),
     }
     queues.load = AsyncMock()
     queues.resume = AsyncMock()
     queues.update_items = MagicMock()
     queues._clear = MagicMock()
-    queues._notify_audio_source_transferred = AsyncMock()
 
     await PlayerQueuesController.transfer_queue(queues, "src", "tgt", auto_play=False)
 
@@ -383,11 +397,15 @@ async def test_autoplay_dispatch_rechecks_lock_after_user_context_restore_for_mu
 
 
 async def test_autoplay_dispatch_rechecks_lock_after_user_context_restore_for_series() -> None:
-    """A repeat lock acquired during auth restore prevents a series refill from dispatching."""
+    """
+    A repeat lock acquired during auth restore prevents a series refill from dispatching.
+
+    The series refill restores the user of the episode it follows, not the queue owner.
+    """
     queue = SimpleNamespace(queue_id="q1", display_name="Queue", autoplay_enabled=True)
     podcast = _podcast()
-    last_item = _queue_item(_episode("ep1", 1, podcast))
-    loader = _loader(queue, last_item, userid="u1")
+    last_item = _queue_item(_episode("ep1", 1, podcast), userid="u1")
+    loader = _loader(queue, last_item, userid="owner")
 
     async def _disable_autoplay(*_args: Any, **_kwargs: Any) -> Any:
         queue.autoplay_enabled = False

@@ -41,6 +41,7 @@ from music_assistant.constants import (
     CONF_REPORTED_MAC,
     CONF_SESSION_ONLY,
 )
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.util import enrich_device_mac_address, is_valid_mac_address
 from music_assistant.models.player import Player
@@ -104,9 +105,13 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         if self._teardown_in_progress(protocol):
             return
         protocol_id = protocol.protocol_id
+        token = self._registration_tokens.setdefault(protocol_id, object())
         # the lock ensures a replacement is never swapped in while an attach of the
         # same protocol is still setting it up
         async with self._register_lock:
+            if self._registration_tokens.get(protocol_id) is not token:
+                # an unregister of the protocol called it off while it waited for the lock
+                return
             # a teardown may have started while this waited for the lock
             if self._teardown_in_progress(protocol):
                 return
@@ -136,13 +141,20 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         """
         # an attach that is still setting this protocol up stops at its next step
         self._attaching.pop(protocol_id, None)
+        # and a registration of it that waits for the register lock does not start one
+        self._registration_tokens.pop(protocol_id, None)
         if (protocol := self._protocols.get(protocol_id)) is None:
             return
         if (
             (player := protocol.player) is not None
             and player.session_only
             and player.attached_protocols.keys() == {protocol_id}
-            and (queue := self.mass.player_queues.get(player.player_id)) is not None
+            and (
+                queue := self.mass.player_queues.get(
+                    self.mass.player_queues.queue_id_for(player.player_id)
+                )
+            )
+            is not None
             and queue.items
         ):
             # a player that was played on is kept like one the user changed, before its
@@ -481,11 +493,13 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         player.add_protocol(protocol, role)
         protocol.set_player(player)
         protocol.set_config(await self._get_protocol_config(protocol))
-        # call hooks after the protocol is bound and its config is set
-        if not self._attach_aborted(protocol, attach):
-            await protocol.on_config_updated()
-        if not self._attach_aborted(protocol, attach):
-            await protocol.on_attach(player)
+        # call hooks after the protocol is bound and its config is set, as the server: what a
+        # provider starts in them outlives the call that attaches the protocol
+        with system_auth_context():
+            if not self._attach_aborted(protocol, attach):
+                await protocol.on_config_updated()
+            if not self._attach_aborted(protocol, attach):
+                await protocol.on_attach(player)
         if self._attach_aborted(protocol, attach):
             # a hook may have finished after the detach that stopped this attach, which
             # also left a player nobody saw yet to it
@@ -837,7 +851,9 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
             await self._unregister_player(player)
             self.mass.player_queues.on_player_remove(player_id, permanent=True)
         else:
-            self.mass.player_queues.purge_saved_queue(player_id)
+            self.mass.player_queues.purge_saved_queue(
+                self.mass.player_queues.queue_id_for(player_id)
+            )
         # a live player nobody was told about yet goes unannounced
         if (player is None or player.initialized.is_set()) and not self.mass.closing:
             self.mass.signal_event(EventType.PLAYER_REMOVED, player_id)
@@ -860,6 +876,7 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         self._clear_sleep_timer(player)
         self._drop_power_state(player)
         self.mass.cancel_timer(f"player_update_state_{player_id}")
+        self.mass.cancel_timer(f"player_grouping_update_{player_id}")
         # once the player is gone its id can be a legacy id of another player, whose queue
         # this update must not reach
         self.mass.cancel_timer(f"queue_on_player_update_{player_id}")
@@ -913,9 +930,13 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
             if player is not None or stored is not None:
                 await self._drop_player(player_id, player)
             # a protocol found again during the awaits above belongs to another player now
-            self._delete_player_config(
-                player_id, set(self.mass.config.get_protocol_ids_of_player(player_id))
-            )
+            deleted_protocol_ids = set(self.mass.config.get_protocol_ids_of_player(player_id))
+            protocol_provider_ids = {
+                protocol_id: str(record.get("provider"))
+                for protocol_id in deleted_protocol_ids
+                if (record := self.mass.config.get_protocol_record(protocol_id))
+            }
+            self._delete_player_config(player_id, deleted_protocol_ids)
         finally:
             self._removing.discard(player_id)
         self.logger.info("Player removed: %s", player.name if player else player_id)
@@ -923,12 +944,21 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
             if protocol.protocol_id in self._protocols or protocol.protocol_id in self._unattached:
                 # its device was found again meanwhile, so its provider still needs it
                 continue
+            # a protocol that only exists while connected has no record to name its provider
+            protocol_provider_ids.setdefault(protocol.protocol_id, protocol.provider_id)
             # the provider only cleans up what it keeps about the device itself.
             # Best-effort: the player is gone by now, whatever happens to that
             try:
                 await protocol.on_remove()
             except Exception:
                 self.logger.exception("Error removing protocol %s", protocol.protocol_id)
+        for protocol_id, provider_id in protocol_provider_ids.items():
+            if not isinstance(provider := self.mass.get_provider(provider_id), PlayerProvider):
+                continue
+            try:
+                await provider.on_protocol_removed(protocol_id)
+            except Exception:
+                self.logger.exception("Error removing protocol %s", protocol_id)
         if not rediscover or is_group:
             # a group is no device on the network: with its config gone there is nothing
             # left for its provider to find
@@ -955,7 +985,7 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         for key in (
             f"{CONF_PLAYERS}/{player_id}",
             f"{CONF_PLAYER_DSP}/{player_id}",
-            f"{CONF_PLAYER_QUEUES}/{player_id}",
+            f"{CONF_PLAYER_QUEUES}/{self.mass.player_queues.queue_id_for(player_id)}",
         ):
             self.mass.config.remove(key)
         self._build_legacy_id_index()
@@ -1047,7 +1077,7 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         :param player: The player that is removed.
         """
         try:
-            if self._resolve_playback_owner(player) is player:
+            if self.get_playback_owner(player) is player:
                 if player.available_for_playback and player.playback_state != PlaybackState.IDLE:
                     await self._handle_cmd_stop(player.player_id)
                 return

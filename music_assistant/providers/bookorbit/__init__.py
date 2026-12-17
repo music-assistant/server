@@ -42,6 +42,7 @@ from music_assistant.models.music_provider import SYNC_RUN_STATE, MusicProvider
 from .client import BookOrbitClient, BookOrbitIncompleteError
 from .constants import (
     AIOHTTP_TIMEOUT,
+    ARTWORK_PATH_PATTERN,
     BROWSE_ITEMS_TO_PATH,
     BROWSE_LIBRARY_BATCH_SIZE,
     CACHE_CATEGORY_BOOK,
@@ -287,7 +288,7 @@ class BookOrbitProvider(MusicProvider):
         except LoginFailed:
             await self._client.close()
             raise
-        except Exception as err:
+        except (ClientError, TimeoutError) as err:
             await self._client.close()
             _reraise_bookorbit_error(err, base_url=self.base_url)
         except asyncio.CancelledError:
@@ -330,6 +331,8 @@ class BookOrbitProvider(MusicProvider):
         """Fetch a BookOrbit image using the provider credentials when needed."""
         if not path.startswith(f"{self.base_url}/"):
             return path
+        if not ARTWORK_PATH_PATTERN.fullmatch(path[len(self.base_url) :].split("?", 1)[0]):
+            return None
         try:
             return await self._client.get_cover(path)
         except (ClientError, TimeoutError, LoginFailed) as err:
@@ -429,7 +432,7 @@ class BookOrbitProvider(MusicProvider):
             raise MediaNotFoundError(
                 f"BookOrbit book {prov_audiobook_id} has an unusable audio file list"
             ) from err
-        except Exception as err:
+        except (ClientError, TimeoutError) as err:
             _reraise_bookorbit_error(err, base_url=self.base_url)
         return parse_audiobook(book, provider_instance_id=self.instance_id, base_url=self.base_url)
 
@@ -448,7 +451,7 @@ class BookOrbitProvider(MusicProvider):
             raise MediaNotFoundError(f"Invalid BookOrbit book id {item_id}") from err
         try:
             manifest = await self._client.get_audiobook_manifest(book_id)
-        except Exception as err:
+        except (ClientError, TimeoutError) as err:
             _reraise_bookorbit_error(
                 err,
                 base_url=self.base_url,
@@ -758,8 +761,8 @@ class BookOrbitProvider(MusicProvider):
                 concurrency=PLAYLOG_SYNC_CONCURRENCY,
             )
             await self._save_playlog_progress_memory()
-        except Exception as err:
-            self.logger.warning("BookOrbit playlog sync failed: %s", err)
+        except Exception:
+            self.logger.warning("BookOrbit playlog sync failed", exc_info=True)
 
     async def _playlog_poll_loop(self) -> None:
         """Periodically refresh continue-listening progress from BookOrbit."""
@@ -771,8 +774,8 @@ class BookOrbitProvider(MusicProvider):
                 )
             except asyncio.CancelledError:
                 raise
-            except Exception as err:
-                self.logger.debug("BookOrbit playlog poll failed: %s", err)
+            except Exception:
+                self.logger.debug("BookOrbit playlog poll failed", exc_info=True)
 
     def _commit_applied_mapping_details(self, skipped_ids: set[str]) -> None:
         """Record fingerprints for books that synced; keep prior values for failures."""
@@ -925,7 +928,7 @@ class BookOrbitProvider(MusicProvider):
             return await self._client.get_book(int(item_id))
         except ValueError as err:
             raise MediaNotFoundError(f"Invalid BookOrbit book id {item_id}") from err
-        except Exception as err:
+        except (ClientError, TimeoutError) as err:
             _reraise_bookorbit_error(
                 err,
                 base_url=self.base_url,
@@ -1062,7 +1065,7 @@ class BookOrbitProvider(MusicProvider):
         manifest: dict[str, Any],
         assets: list[dict[str, Any]],
         item_id: str,
-    ) -> int | None:
+    ) -> float | None:
         """Return audiobook duration only when every part (or a book total) is known."""
         if all(asset.get("durationMs") is not None for asset in assets):
             total_ms = manifest.get("totalDurationMs")
@@ -1131,7 +1134,7 @@ class BookOrbitProvider(MusicProvider):
         except BookOrbitIncompleteError as err:
             # Partial catalog/author lists must not drive sync deletions or bio clears.
             raise ProviderUnavailableError(str(err)) from err
-        except Exception as err:
+        except (ClientError, TimeoutError) as err:
             _reraise_bookorbit_error(err, base_url=self.base_url)
         self._catalog = catalog
         self._catalog_detail_failed_ids = failed_ids

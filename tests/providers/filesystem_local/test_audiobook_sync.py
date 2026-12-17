@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from music_assistant_models.enums import MediaType
+from music_assistant_models.media_items import Audiobook, ProviderMapping
 
 from music_assistant.constants import CONF_PROVIDERS, DB_TABLE_PROVIDER_MAPPINGS
 from music_assistant.helpers.tags import AudioTags
@@ -17,6 +18,9 @@ from music_assistant.providers.filesystem_local import LocalFileSystemProvider
 from music_assistant.providers.filesystem_local.constants import (
     CONF_AUTHOR_NARRATOR_REPARSE_DONE,
     CONF_CHAPTER_FOLDER_REPARSE_DONE,
+    CONF_FILE_NAME_ORDER_REPARSE_DONE,
+    CONF_MULTI_BOOK_FOLDER_REPARSE_DONE,
+    CONF_REREAD_ALL_FILES_DUE,
     CONF_STALE_REFS_PRUNE_DONE,
 )
 
@@ -138,6 +142,37 @@ async def _library_mappings(mass: MusicAssistant) -> list[str]:
         mapping.item_id
         for audiobook in await mass.music.audiobooks.library_items()
         for mapping in audiobook.provider_mappings
+    )
+
+
+async def _store_book_for_chapter_file(
+    mass: MusicAssistant, book_file: str, chapter_file: str
+) -> None:
+    """
+    Store a book for a chapter file of a multi-file book, next to the book of its first file.
+
+    :param mass: The server that holds the library.
+    :param book_file: The file the multi-file book is stored for.
+    :param chapter_file: The chapter file to store a book for.
+    """
+    audiobook = await mass.music.audiobooks.get_library_item_by_prov_id(book_file, INSTANCE_ID)
+    assert audiobook is not None
+    folder_signature = next(iter(audiobook.provider_mappings)).details
+    await mass.music.audiobooks.add_item_to_library(
+        Audiobook(
+            item_id=chapter_file,
+            provider=INSTANCE_ID,
+            name=f"{audiobook.name} part 2",
+            provider_mappings={
+                ProviderMapping(
+                    item_id=chapter_file,
+                    provider_domain="filesystem_local",
+                    provider_instance=INSTANCE_ID,
+                    details=folder_signature,
+                    in_library=True,
+                )
+            },
+        )
     )
 
 
@@ -299,6 +334,80 @@ async def test_a_multi_file_book_from_an_earlier_version_is_read_once(
     assert added == []
 
 
+async def test_the_books_stored_for_chapter_files_are_removed_once(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """The one-time cleanup reads a folder with several books again and keeps only its book."""
+    _write_files(tmp_path / "Author" / "Book", "part1.mp3", "part2.mp3", "part3.mp3")
+    _write_files(tmp_path / "Author" / "Other", "part1.mp3", "part2.mp3")
+    provider = await _load_provider(mass, tmp_path)
+    await _sync(provider)
+    # what an earlier version could store for a book whose track numbers restart per part
+    await _store_book_for_chapter_file(mass, "Author/Book/part1.mp3", "Author/Book/part2.mp3")
+
+    read, _ = await _sync(provider)
+    assert read == []
+    assert await _library_mappings(mass) == [
+        "Author/Book/part1.mp3",
+        "Author/Book/part2.mp3",
+        "Author/Other/part1.mp3",
+    ]
+
+    mass.config.set_raw_provider_config_value(
+        INSTANCE_ID, CONF_MULTI_BOOK_FOLDER_REPARSE_DONE, False
+    )
+    read, added = await _sync(provider)
+    assert read == ["Author/Book/part1.mp3", "Author/Book/part2.mp3", "Author/Book/part3.mp3"]
+    assert added == ["Author/Book/part1.mp3"]
+    assert await _library_mappings(mass) == ["Author/Book/part1.mp3", "Author/Other/part1.mp3"]
+    assert len(await mass.music.audiobooks.library_items()) == 2
+
+    read, _ = await _sync(provider)
+    assert read == []
+
+
+async def test_books_in_plain_file_name_order_are_reordered_once(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """The one-time reorder reads a book whose file names sort differently by number again."""
+    _write_files(tmp_path / "Author" / "Book", "Chapter 1.mp3", "Chapter 2.mp3", "Chapter 10.mp3")
+    _write_files(tmp_path / "Author" / "Other", "a.mp3", "b.mp3")
+    provider = await _load_provider(mass, tmp_path)
+    # what an earlier version stored, which ordered the files by their plain names
+    with patch("music_assistant.providers.filesystem_local.natural_sort_key", new=str.lower):
+        await _sync(provider)
+    audiobook = await mass.music.audiobooks.get_library_item_by_prov_id(
+        "Author/Book/Chapter 1.mp3", INSTANCE_ID
+    )
+    assert audiobook is not None
+    assert [chapter.name for chapter in audiobook.metadata.chapters or []] == [
+        "Chapter 1",
+        "Chapter 10",
+        "Chapter 2",
+    ]
+
+    mass.config.set_raw_provider_config_value(INSTANCE_ID, CONF_FILE_NAME_ORDER_REPARSE_DONE, False)
+    read, added = await _sync(provider)
+    assert read == [
+        "Author/Book/Chapter 1.mp3",
+        "Author/Book/Chapter 10.mp3",
+        "Author/Book/Chapter 2.mp3",
+    ]
+    assert added == ["Author/Book/Chapter 1.mp3"]
+    audiobook = await mass.music.audiobooks.get_library_item_by_prov_id(
+        "Author/Book/Chapter 1.mp3", INSTANCE_ID
+    )
+    assert audiobook is not None
+    assert [chapter.name for chapter in audiobook.metadata.chapters or []] == [
+        "Chapter 1",
+        "Chapter 2",
+        "Chapter 10",
+    ]
+
+    read, _ = await _sync(provider)
+    assert read == []
+
+
 async def test_a_forced_reparse_reads_every_book_again(
     mass: MusicAssistant, tmp_path: Path
 ) -> None:
@@ -312,6 +421,24 @@ async def test_a_forced_reparse_reads_every_book_again(
     _, added = await _sync(provider)
 
     assert added == ["Author/Book/part1.mp3", "Author/Single.m4b"]
+
+
+async def test_reading_all_files_again_reads_every_book_once(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """A sync that has to read all files again reads every unchanged book, the next one none."""
+    _write_files(tmp_path / "Author" / "Book", "part1.mp3", "part2.mp3")
+    _write_files(tmp_path / "Author", "Single.m4b")
+    provider = await _load_provider(mass, tmp_path)
+    await _sync(provider)
+    mass.config.set_raw_provider_config_value(INSTANCE_ID, CONF_REREAD_ALL_FILES_DUE, True)
+
+    read, added = await _sync(provider)
+    assert read == ["Author/Book/part1.mp3", "Author/Book/part2.mp3", "Author/Single.m4b"]
+    assert added == ["Author/Book/part1.mp3", "Author/Single.m4b"]
+
+    _, added = await _sync(provider)
+    assert added == []
 
 
 async def test_the_stale_refs_prune_runs_once(mass: MusicAssistant, tmp_path: Path) -> None:

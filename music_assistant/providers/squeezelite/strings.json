@@ -2,11 +2,11 @@
   "config_entries": {
     "cli_telnet_port": {
       "label": "Classic Squeezebox CLI Port",
-      "description": "Some slimproto based players require the presence of the telnet CLI to request more information. \n\nBy default this CLI is hosted on port 9090 but some players also accept a different port. Set to 0 to disable this functionality.\n\nCommands allowed on this interface are very limited and just enough to satisfy player compatibility, so security risks are minimized to practically zero. You may safely disable this option if you have no players that rely on this feature or you don't care about the additional metadata."
+      "description": "Some players use this port to get extra information, such as track details, from Music Assistant. The default is 9090. Set it to 0 to turn this off if none of your players need it."
     },
     "cli_json_port": {
       "label": "JSON-RPC CLI/API Port",
-      "description": "Some slimproto based players require the presence of the JSON-RPC API from LMS to request more information. For example to fetch the album cover and other metadata. \n\nThis JSON-RPC API is compatible with Logitech Media Server but not all commands are implemented. Just enough to satisfy player compatibility. \n\nBy default this JSON CLI is hosted on port 9000 but most players also accept it on a different port. Set to 0 to disable this functionality.\n\nYou may safely disable this option if you have no players that rely on this feature or you don't care about the additional metadata."
+      "description": "Some players use this port to get extra information, such as cover art and track details, from Music Assistant. The default is 9000. Set it to 0 to turn this off if none of your players need it."
     },
     "discovery": {
       "label": "Enable Discovery server",
@@ -27,6 +27,9 @@
     "preset": {
       "label": "Preset {0}",
       "description": "Assign a playable item to the player's preset. Only supported on real squeezebox hardware or jive(lite) based emulators."
+    },
+    "troubleshoot_out_of_sync": {
+      "label": "Shift when this player plays, in milliseconds. A positive value makes it play earlier, a negative value later. A player connected to a TV, AV receiver or amplifier usually plays behind the rest: set the delay of that device, such as 100, and adjust it until the player plays in sync."
     }
   },
   "manifest": {

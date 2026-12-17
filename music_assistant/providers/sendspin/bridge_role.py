@@ -69,8 +69,12 @@ class BridgePlayerRole(Role):
         self._on_volume_change_cb: Callable[[int], None] | None = None
         self._on_mute_change_cb: Callable[[bool], None] | None = None
         self._on_stream_start_cb: Callable[[], None] | None = None
+        self._on_stream_clear_cb: Callable[[], None] | None = None
+        self._on_stream_clear_from_cb: Callable[[int], None] | None = None
+        self._replace_lead_ms_cb: Callable[[], int] | None = None
         self._on_stream_end_cb: Callable[[], None] | None = None
         self._on_explicit_stop_cb: Callable[[], None] | None = None
+        self._on_hold_cb: Callable[[], None] | None = None
         self._audio_requirements: AudioRequirements | None = None
         self._volume: int = 100
         self._muted: bool = False
@@ -87,7 +91,9 @@ class BridgePlayerRole(Role):
         on_mute_change: Callable[[bool], None],
         on_stream_start: Callable[[], None],
         on_stream_end: Callable[[], None],
+        on_stream_clear: Callable[[], None] | None = None,
         on_explicit_stop: Callable[[], None] | None = None,
+        on_hold: Callable[[], None] | None = None,
         initial_volume: int = 100,
         initial_muted: bool = False,
     ) -> None:
@@ -99,9 +105,14 @@ class BridgePlayerRole(Role):
         :param on_mute_change: Callback when mute state changes.
         :param on_stream_start: Callback when the stream starts.
         :param on_stream_end: Callback when the stream ends.
+        :param on_stream_clear: Callback when the audio delivered so far is cleared while the
+            stream goes on (a seek or track change), so the bridge drops what it still holds.
         :param on_explicit_stop: Callback when playback was ended by an explicit
             user command (stop, or removal from the group), so the bridge can
             silence its player at once instead of keeping its transport warm.
+        :param on_hold: Callback when playback was paused by ending the stream, so the
+            bridge can silence its player while keeping its transport for the resume.
+            Without it, the bridge gets on_explicit_stop instead.
         :param initial_volume: Initial volume level (0-100).
         :param initial_muted: Initial mute state.
         """
@@ -110,8 +121,28 @@ class BridgePlayerRole(Role):
         self._on_mute_change_cb = on_mute_change
         self._on_stream_start_cb = on_stream_start
         self._on_stream_end_cb = on_stream_end
+        self._on_stream_clear_cb = on_stream_clear
         self._on_explicit_stop_cb = on_explicit_stop
+        self._on_hold_cb = on_hold
         self.update_player_state(volume=initial_volume, muted=initial_muted)
+
+    def take_timed_clears(
+        self, on_stream_clear_from: Callable[[int], None], replace_lead_ms: Callable[[], int]
+    ) -> None:
+        """
+        Have the role take a clear of the audio from a server-clock time on.
+
+        Such a clear keeps the audio before that time and delivers the audio again from
+        it on: an announcement is mixed in, or the items coming up changed. A bridge that
+        does not take it has its group clear all of its audio instead.
+
+        :param on_stream_clear_from: Callback for such a clear, with the server-clock
+            time the audio is delivered again from.
+        :param replace_lead_ms: Returns how far ahead of now (ms) such a clear has to be
+            for the player to play the audio delivered again from its start.
+        """
+        self._on_stream_clear_from_cb = on_stream_clear_from
+        self._replace_lead_ms_cb = replace_lead_ms
 
     @property
     def role_id(self) -> str:
@@ -179,6 +210,15 @@ class BridgePlayerRole(Role):
     def get_min_buffer_us(self) -> int:
         """Return bridge minimum ongoing buffer duration in microseconds."""
         return self._min_buffer_ms * 1_000
+
+    def get_replace_lead_us(self) -> int:
+        """
+        Return how far ahead of now a clear of the audio from a time on has to be, in µs.
+
+        Closer than this, the player plays audio it was handed before the clear on
+        past that time.
+        """
+        return max(0, self._replace_lead_ms_cb()) * 1_000 if self._replace_lead_ms_cb else 0
 
     def get_player_volume(self) -> int | None:
         """Return current volume level."""
@@ -256,6 +296,27 @@ class BridgePlayerRole(Role):
         if self._on_stream_start_cb:
             self._on_stream_start_cb()
 
+    def on_stream_clear(self) -> None:
+        """Log a stream clear and invoke the stream-clear callback."""
+        LOGGER.debug("BridgePlayerRole stream cleared for client %s", self._client.client_id)
+        if self._on_stream_clear_cb:
+            self._on_stream_clear_cb()
+
+    def supports_timestamped_clear(self) -> bool:
+        """Return whether the bridge keeps the audio before a clear from a time on."""
+        return self._on_stream_clear_from_cb is not None
+
+    def on_stream_clear_from(self, cut_us: int, chunk_start_us: int) -> None:
+        """Log a stream clear from a time on and invoke its callback."""
+        LOGGER.debug(
+            "BridgePlayerRole stream cleared from %d for client %s",
+            chunk_start_us,
+            self._client.client_id,
+        )
+        if self._on_stream_clear_from_cb:
+            # the audio comes again from the start of the chunk that holds the cut
+            self._on_stream_clear_from_cb(chunk_start_us)
+
     def on_stream_end(self) -> None:
         """Log stream end and invoke the stream-end callback."""
         LOGGER.debug("BridgePlayerRole stream ended for client %s", self._client.client_id)
@@ -273,6 +334,19 @@ class BridgePlayerRole(Role):
         LOGGER.debug("BridgePlayerRole explicit stop for client %s", self._client.client_id)
         if self._on_explicit_stop_cb:
             self._on_explicit_stop_cb()
+
+    def notify_hold(self) -> None:
+        """
+        Notify the bridge that playback was paused by ending the stream.
+
+        Call this after the hold has ended the stream. A bridge without a hold
+        callback is notified of an explicit stop instead.
+        """
+        if self._on_hold_cb is None:
+            self.notify_explicit_stop()
+            return
+        LOGGER.debug("BridgePlayerRole hold for client %s", self._client.client_id)
+        self._on_hold_cb()
 
     def _emit_volume_changed(self) -> None:
         """Emit VolumeChangedEvent so the SendspinPlayer stays in sync."""

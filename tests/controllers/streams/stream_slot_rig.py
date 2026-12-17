@@ -36,10 +36,13 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
-from music_assistant.controllers.streams.audio import StreamsAudio, _ItemClaim
+from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.controllers.streams.item_claims import ItemClaim
+from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
+from tests.controllers.streams.transition_rig import install_lossless_mixer
 
 if TYPE_CHECKING:
     import pytest
@@ -213,7 +216,8 @@ class SlotRig:
         mass.get_provider.side_effect = lambda instance, **_kwargs: (
             self.provider if instance == INSTANCE else None
         )
-        mass.providers = []
+        mass.metadata.musicbrainz = None
+        mass.providers = [self.provider]
         mass.music.providers = []
         mass.config.get_raw_core_config_value.side_effect = lambda _core, _key, default: default
         mass.create_task.side_effect = self._create_task
@@ -223,6 +227,7 @@ class SlotRig:
         mass.streams.audio_analysis.start_analysis = AsyncMock()
         mass.streams.audio_analysis.get_audio_analysis = AsyncMock(return_value=None)
         mass.streams.source_normalizes_audio.return_value = False
+        mass.players.get_player.return_value.fake_paused = False
         self.queues = PlayerQueuesController.__new__(PlayerQueuesController)
         self.queues.mass = mass
         self.queues.logger = MagicMock()
@@ -331,14 +336,16 @@ class SlotRig:
         :param item: The queue item the speaker asks for.
         :param wait: Seconds the request may wait for a source slot.
         """
-        claim = _ItemClaim(f"request for {item.name}", self.audio._playback_session(item))
-        self.audio._claim_item(claim, item)
+        claim = ItemClaim(
+            f"request for {item.name}", self.audio._item_claims.playback_session(item)
+        )
+        self.audio._item_claims.move_claim(claim, item)
         try:
             return await self.audio.get_audio_buffer(
                 item, reason="streaming", capacity_wait_timeout=wait
             )
         finally:
-            self.audio._claim_item(claim, None)
+            self.audio._item_claims.move_claim(claim, None)
 
     def buffer(self, item: QueueItem) -> AudioBuffer:
         """
@@ -399,6 +406,7 @@ class SlotRig:
             synced_to=None,
             active_group=None,
             offline_by_power_control=False,
+            fake_paused=False,
             extra_data={},
         )
         self.mass.players.get_playback_locks = lambda *_player_ids: nullcontext()
@@ -505,29 +513,20 @@ def install_mixer(
     """
     rig.mass.streams.get_crossfade_mode.return_value = CrossfadeMode.STANDARD_CROSSFADE
     rig.audio.setup()
+    install_lossless_mixer(
+        monkeypatch,
+        rig.audio,
+        CrossfadeTimingInfo(crossfade_duration=crossfade_duration),
+        while_building,
+    )
 
-    async def _build(**_kwargs: Any) -> SimpleNamespace:
-        if while_building is not None:
-            await while_building()
-        return SimpleNamespace(
-            timing_info=SimpleNamespace(
-                fadein_trimmed_duration=0.0,
-                crossfade_duration=crossfade_duration,
-                pre_crossfade_duration=0.0,
-                post_crossfade_duration=0.0,
-            )
-        )
 
-    async def _concat_mix(
-        _smart_fade: object, *, fade_in_part: AsyncGenerator[bytes], fade_out_part: bytes, **_: Any
-    ) -> AsyncGenerator[bytes]:
-        # every byte of both tracks stays countable
-        yield fade_out_part
-        async for chunk in fade_in_part:
-            yield chunk
-
-    monkeypatch.setattr(rig.audio.smart_fades_mixer, "build", AsyncMock(side_effect=_build))
-    monkeypatch.setattr(rig.audio.smart_fades_mixer, "mix", _concat_mix)
+async def given_up(buffer: AudioBuffer) -> bool:
+    """Return whether the buffer gave its audio up, once that release has run."""
+    if (release := buffer._release_task) is None:
+        return False
+    await release
+    return buffer.cancelled and buffer.seconds_available == 0
 
 
 async def drain(stream: AsyncGenerator[bytes]) -> int:

@@ -6,5 +6,8 @@
     "client_id": {
       "label": "[%key:common::config_entries::client_id::label%]"
     }
+  },
+  "manifest": {
+    "description": "Stream music, audiobooks, or podcasts, purchased from the Yoto store or provided free by the service."
   }
 }

@@ -7,12 +7,14 @@ from pathlib import Path
 from typing import Any, Self, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from music_assistant_models.enums import ExternalID, ImageType, MediaType, PlaylistMatchPolicy
 from music_assistant_models.errors import (
     InvalidDataError,
     InvalidProviderID,
     MediaNotFoundError,
     ResourceTemporarilyUnavailable,
+    RetriesExhausted,
 )
 from music_assistant_models.media_items import (
     AudioFormat,
@@ -31,6 +33,7 @@ from music_assistant.controllers.music.media.tracks import (
 )
 from music_assistant.helpers.compare import TrackMatchConfidence
 from music_assistant.helpers.playlists import (
+    AlbumInfo,
     ArtistInfo,
     PlaylistItem,
     ProviderMappingInfo,
@@ -38,6 +41,7 @@ from music_assistant.helpers.playlists import (
     sanitize_playlist_filename,
 )
 from music_assistant.providers.builtin import BuiltinProvider
+from music_assistant.providers.builtin.constants import CONF_KEY_ALBUM_YEARS_FILLED
 
 
 def _make_provider(
@@ -458,9 +462,16 @@ async def test_transient_stream_failure_retains_original_without_confirmation() 
     assert "| Retained | 1 |" in report_markdown
 
 
-async def test_transient_source_failure_is_not_reprobed_per_entry() -> None:
+@pytest.mark.parametrize(
+    "error",
+    [
+        ResourceTemporarilyUnavailable("Timed out"),
+        RetriesExhausted("Not retrying, asked to wait 3600 seconds"),
+    ],
+)
+async def test_transient_source_failure_is_not_reprobed_per_entry(error: Exception) -> None:
     """A transient source-provider error is remembered, not retried once per entry."""
-    get_provider_item = AsyncMock(side_effect=ResourceTemporarilyUnavailable("Timed out"))
+    get_provider_item = AsyncMock(side_effect=error)
     prov = _make_provider(
         loaded_provider_domains={"builtin"},
         provider_entries=[("spotify", "spotify_1", True)],
@@ -1910,6 +1921,131 @@ async def test_startup_migration_waits_for_per_playlist_lock() -> None:
     prov_any._read_m3u_file.assert_awaited_once_with("playlist_1")
 
 
+def _make_album_entry(
+    album_name: str = "Abbey Road",
+    media_type: str = "track",
+    album_year: str | None = None,
+) -> PlaylistItem:
+    """Build a complete playlist entry with an album, as Music Assistant writes it."""
+    metadata = {"media_type": media_type, "name": "Something"}
+    if album_year:
+        metadata["album_year"] = album_year
+    return PlaylistItem(
+        path="spotify--x://track/abc",
+        title="The Beatles - Something",
+        providers=[ProviderMappingInfo(domain="spotify", item_id="abc", instance_id="spotify--x")],
+        metadata=metadata,
+        album=AlbumInfo(
+            name=album_name,
+            provider_domain="spotify",
+            item_id="alb1",
+            provider_instance="spotify--x",
+        ),
+    )
+
+
+def _make_library_track(album_name: str = "Abbey Road", year: int | None = 1969) -> Track:
+    """Build a library track whose album carries the given name and year."""
+    track = _make_track("Something")
+    track.album = ItemMapping(
+        item_id="1", provider="library", name=album_name, year=year, media_type=MediaType.ALBUM
+    )
+    return track
+
+
+async def _run_migration(
+    entry: PlaylistItem, library_lookup: AsyncMock, config: dict[str, Any] | None = None
+) -> Any:
+    """Run the startup repair pass over one playlist holding the given entry."""
+    prov = _make_provider()
+    prov_any = cast("Any", prov)
+    prov_any._playlists_dir = "stubbed-playlists-dir"
+    prov_any.manifest = MagicMock(domain="builtin")
+    stored = config or {}
+    prov_any.mass.config.get = MagicMock(
+        side_effect=lambda key, default=None: stored.get(key, default)
+    )
+    prov_any.mass.config.set = MagicMock()
+    prov_any.mass.music.tracks.get_library_item_by_prov_id = library_lookup
+    prov_any._read_m3u_file = AsyncMock(return_value=generate_m3u("Mine", [entry]))
+    prov_any.get_playlist = AsyncMock(return_value=_make_playlist("Mine"))
+    prov_any._write_m3u_file = AsyncMock()
+    with patch("music_assistant.providers.builtin.os.listdir", return_value=["playlist_1.m3u"]):
+        await prov._migrate_playlists()
+    return prov_any
+
+
+async def test_startup_migration_fills_album_year_from_library() -> None:
+    """An entry without an album year gets it from the library track it maps to."""
+    library_lookup = AsyncMock(side_effect=[None, _make_library_track()])
+
+    prov_any = await _run_migration(_make_album_entry(), library_lookup)
+
+    # the entry's own instance is tried before its domain
+    assert [c.args for c in library_lookup.await_args_list] == [
+        ("abc", "spotify--x"),
+        ("abc", "spotify"),
+    ]
+    prov_any._write_m3u_file.assert_awaited_once()
+    written_entries = prov_any._write_m3u_file.await_args.args[2]
+    assert written_entries[0].metadata["album_year"] == "1969"
+
+
+async def test_startup_migration_skips_write_when_track_not_in_library() -> None:
+    """A playlist is not rewritten when none of its entries is found in the library."""
+    library_lookup = AsyncMock(return_value=None)
+
+    prov_any = await _run_migration(_make_album_entry(), library_lookup)
+
+    assert library_lookup.await_count == 2
+    prov_any._write_m3u_file.assert_not_awaited()
+
+
+async def test_startup_migration_fills_album_years_in_one_clean_run_only() -> None:
+    """A clean run records that the album years were filled in, so later runs skip it."""
+    library_lookup = AsyncMock(return_value=None)
+
+    prov_any = await _run_migration(_make_album_entry(), library_lookup)
+
+    prov_any.mass.config.set.assert_called_once_with(CONF_KEY_ALBUM_YEARS_FILLED, True)
+
+    library_lookup.reset_mock()
+    prov_any = await _run_migration(
+        _make_album_entry(), library_lookup, config={CONF_KEY_ALBUM_YEARS_FILLED: True}
+    )
+
+    library_lookup.assert_not_awaited()
+    prov_any._write_m3u_file.assert_not_awaited()
+    prov_any.mass.config.set.assert_not_called()
+
+
+async def test_startup_migration_ignores_year_of_another_album() -> None:
+    """The library year is not taken when the library track is on another album."""
+    library_lookup = AsyncMock(return_value=_make_library_track(album_name="1"))
+
+    prov_any = await _run_migration(_make_album_entry(), library_lookup)
+
+    library_lookup.assert_awaited_once()
+    prov_any._write_m3u_file.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param(_make_album_entry(media_type="radio"), id="non-track entry"),
+        pytest.param(_make_album_entry(album_year="1969"), id="entry with a year"),
+    ],
+)
+async def test_startup_migration_skips_album_year_lookup(entry: PlaylistItem) -> None:
+    """Non-track entries and entries that already have an album year are left alone."""
+    library_lookup = AsyncMock(return_value=_make_library_track(year=2019))
+
+    prov_any = await _run_migration(entry, library_lookup)
+
+    library_lookup.assert_not_awaited()
+    prov_any._write_m3u_file.assert_not_awaited()
+
+
 async def test_matched_entry_is_enriched_and_reported_as_exact() -> None:
     """A structured-artist entry matched at EXACT confidence is substituted and reported."""
     prov = _make_provider()
@@ -2018,6 +2154,36 @@ async def test_no_acceptable_match_is_reported_as_unmatched() -> None:
     report_markdown = set_report.call_args.args[0]
     assert "| Unmatched | 1 |" in report_markdown
     assert "No acceptable match" in report_markdown
+
+
+async def test_rate_limited_entry_is_reported_with_the_rate_limit() -> None:
+    """An entry a rate limited provider was not asked about is not reported as unmatchable."""
+    prov = _make_provider()
+    item = _make_playlist_item(
+        artists=[ArtistInfo(name="Artist", provider_domain="", item_id="", provider_instance="")]
+    )
+    prov_any = _prepare(prov, generate_m3u("Imported", [item]))
+    enrichment = TrackProviderEnrichment(
+        track=_make_track("Song", artists=["Artist"]),
+        matches=(),
+        ambiguous_providers=(),
+        failed_providers=(),
+        used_library_item=False,
+        rate_limited_providers=("Qobuz",),
+    )
+    prov_any.mass.music.tracks.enrich_provider_mappings = AsyncMock(return_value=enrichment)
+
+    with patch("music_assistant.providers.builtin.set_current_task_report") as set_report:
+        await prov.match_imported_playlist_tracks(
+            "playlist_1", 1, PlaylistMatchPolicy.BEST_EFFORT, _allowed(prov, "qobuz--1")
+        )
+
+    prov_any._write_m3u_file.assert_not_awaited()
+    report_markdown = set_report.call_args.args[0]
+    assert "| Unmatched | 1 |" in report_markdown
+    # the reason of the unmatched entry and its provider lookup issue
+    assert report_markdown.count("Rate limited on Qobuz") == 2
+    assert "No acceptable match" not in report_markdown
 
 
 async def test_provider_error_is_reported_as_unmatched_with_issue() -> None:

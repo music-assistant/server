@@ -11,21 +11,24 @@ output underrun and state updates.
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import math
 import random
 import struct
+import time
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import replace
 from functools import partial
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock, call, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
 
+import av
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from aiosendspin.clock import ManualClock, RawMonotonicClock
+from aiosendspin.clock import ManualClock
 from aiosendspin.models.types import AudioCodec, PlayerCommand
 from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
 from aiosendspin.server.events import ClientGroupChangedEvent
@@ -40,7 +43,8 @@ from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 
-from music_assistant.constants import CONF_OUTPUT_CODEC, CONF_SYNC_ADJUST, VERBOSE_LOG_LEVEL
+from music_assistant.constants import CONF_SYNC_ADJUST, VERBOSE_LOG_LEVEL
+from music_assistant.helpers.timeline_clock import TimelineClock
 from music_assistant.providers.sendspin.bridge_role import BRIDGE_SAMPLE_RATE
 from music_assistant.providers.squeezelite.bridge_flac import BLOCK_FRAMES, HELD_BACK_BYTES
 from music_assistant.providers.squeezelite.bridge_role import (
@@ -239,12 +243,18 @@ def _chunk_24(origin_us: int, first: int, count: int) -> AudioChunk:
     )
 
 
-def _frames_24(pcm: bytes) -> list[int]:
-    """Return the source frame number of every frame of 24-bit stereo PCM, -1 for silence."""
-    assert len(pcm) % 6 == 0
+def _frames_24(pcm: bytes, channels: int = 2) -> list[int]:
+    """
+    Return the source frame number of every frame of 24-bit PCM, -1 for silence.
+
+    :param pcm: The PCM, with the same sample in every channel of a frame.
+    :param channels: The channels of the PCM.
+    """
+    frame_size = 3 * channels
+    assert len(pcm) % frame_size == 0
     frames = []
-    for at in range(0, len(pcm), 6):
-        assert pcm[at : at + 3] == pcm[at + 3 : at + 6]
+    for at in range(0, len(pcm), frame_size):
+        assert pcm[at : at + frame_size] == pcm[at : at + 3] * channels
         frames.append(int.from_bytes(pcm[at : at + 3], "little") - 1)
     return frames
 
@@ -297,9 +307,19 @@ def _real_client(rig: _Rig) -> tuple[asyncio.StreamReader, list[tuple[bytes, byt
     return reader, sent
 
 
-async def _player_reports(reader: asyncio.StreamReader, event: bytes) -> None:
-    """Let a player report a stream event to its real slimproto client."""
-    payload = event + bytes(47)
+async def _player_reports(
+    reader: asyncio.StreamReader, event: bytes, *, elapsed_ms: int = 0
+) -> None:
+    """
+    Let a player report a stream event to its real slimproto client.
+
+    :param reader: The reader of the client.
+    :param event: The stream event, such as STMs.
+    :param elapsed_ms: The elapsed time of its stream, as its decoder counts it.
+    """
+    # a status of the player that is all zero but its elapsed seconds and milliseconds
+    status = struct.pack("!BBBLLLLHLLLLHLL", *[0] * 11, elapsed_ms // 1000, 0, elapsed_ms, 0)
+    payload = event + status
     reader.feed_data(b"STAT" + struct.pack("!I", len(payload)) + payload)
     await _settle()
 
@@ -524,7 +544,7 @@ class _BufferedPlayer(_Response):
 class _Rig:
     """A bridge of a player, with everything around it mocked."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0915
         self,
         *,
         sync_adjust: int = 0,
@@ -536,8 +556,8 @@ class _Rig:
 
         :param sync_adjust: The sync delay setting of the player.
         :param device_type: The device type the player reports.
-        :param output_codec: The output codec setting of the player. Most tests are about
-            the stream of a session whatever it is sent as, which PCM shows as it is.
+        :param output_codec: The codec of the playback quality of the player. Most tests are
+            about the stream of a session whatever it is sent as, which PCM shows as it is.
         """
         self.clock = ManualClock(now_us_value=EPOCH_US)
         self.mass = mass = MagicMock()
@@ -576,9 +596,18 @@ class _Rig:
         protocol.available = True
         protocol.client = self.client
         protocol.provider = provider
-        self.config = {CONF_SYNC_ADJUST: sync_adjust, CONF_OUTPUT_CODEC: output_codec}
+        self.config = {CONF_SYNC_ADJUST: sync_adjust}
         protocol.config.get_value = MagicMock(
             side_effect=lambda key, default=None: self.config.get(key, default)
+        )
+        self.output_codec = output_codec
+        type(protocol).output_codec = PropertyMock(
+            side_effect=lambda: ContentType(self.output_codec)
+        )
+        # the output channels setting of the player
+        self.output_channels = "stereo"
+        mass.streams.audio.get_output_channels.side_effect = lambda _player, _protocol_id: (
+            self.output_channels
         )
         # the Sendspin protocol of the bridge client, which knows no source yet
         self.sendspin_player = mass.players.get_protocol.return_value
@@ -903,6 +932,8 @@ class _Rig:
 async def rig() -> AsyncGenerator[_Rig]:
     """Return a bridge of a player that is not registered with Sendspin yet."""
     rig = _Rig()
+    # the conversion the player offers for an artwork URL; a test may swap in the real one
+    rig.protocol.player_artwork_url = MagicMock(side_effect=lambda url: url)
     yield rig
     await rig.close()
 
@@ -913,6 +944,13 @@ async def flac_rig() -> AsyncGenerator[_Rig]:
     rig = _Rig(output_codec="flac")
     yield rig
     await rig.close()
+
+
+@pytest.fixture
+def pinned_time_of_day() -> Any:
+    """Stop the time of day, by which a playing client and its track count their position on."""
+    with patch("time.time", return_value=time.time()):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -1120,14 +1158,23 @@ async def test_no_bridge_on_another_clock_than_that_of_sendspin(rig: _Rig) -> No
     assert rig.protocol.sendspin_bridge is None
 
 
-async def test_two_raw_monotonic_clocks_are_one_clock(rig: _Rig) -> None:
-    """The squeezelite provider and Sendspin each make their own clock of the same kind."""
-    rig.server.clock = RawMonotonicClock()
-    rig.bridge._clock = RawMonotonicClock()
+async def test_the_timeline_clock_of_the_server_is_one_clock(rig: _Rig) -> None:
+    """The squeezelite provider and Sendspin both run on the timeline clock of the server."""
+    rig.server.clock = rig.bridge._clock = TimelineClock()
 
     await rig.bridge.start()
 
     assert rig.bridge.is_registered
+
+
+async def test_two_timeline_clocks_are_not_one_clock(rig: _Rig) -> None:
+    """A timeline clock has a rate of its own, so only the very same one will do."""
+    rig.server.clock = TimelineClock()
+    rig.bridge._clock = TimelineClock()
+
+    await rig.bridge.start()
+
+    assert not rig.bridge.is_registered
 
 
 async def test_a_volume_from_sendspin_goes_to_the_protocol_itself(rig: _Rig) -> None:
@@ -1479,9 +1526,9 @@ PCM_16 = "audio/pcm;rate=44100;bitrate=16;channels=2"
 PCM_24 = "audio/pcm;rate=44100;bitrate=24;channels=2"
 FLAC = "audio/flac"
 
-# The output codec setting of a player, the codecs it says it plays, the bit depth of the
-# audio of the playback session and the bit depths the player plays, with what the player
-# is sent.
+# The codec of the playback quality of a player, the codecs it says it plays, the bit depth
+# of the audio of the playback session and the bit depths the player plays, with what the
+# player is sent.
 SENT = [
     # FLAC for a player that plays it, in the bit depth of the session
     ("flac", FLAC_PLAYER, 16, (16, 24), FLAC, 16),
@@ -1635,7 +1682,7 @@ async def test_a_pcm_stream_that_fails_before_it_played_is_restarted_as_it_was(
         assert rig.session.mime_type == first.mime_type == MIME_TYPE
         assert "instead of FLAC" not in caplog.text
         # a FLAC stream is still what it gets once it is set to it and plays it
-        rig.config[CONF_OUTPUT_CODEC] = "flac"
+        rig.output_codec = "flac"
         rig.client.supported_codecs = FLAC_PLAYER
         assert (await rig.start_playing()).mime_type == "audio/flac"
     finally:
@@ -1680,7 +1727,7 @@ async def test_a_stream_keeps_its_codec_and_bit_depth_while_it_plays(flac_rig: _
     session = await rig.start_playing()
 
     rig.sendspin_player.session_bit_depth = 24
-    rig.config[CONF_OUTPUT_CODEC] = "wav"
+    rig.output_codec = "wav"
     rig.bridge._on_audio_chunk(_chunk(rig.origin_us, 4 * SECOND, SECOND))
     rig.bridge.update_now_playing()
     await _settle()
@@ -2097,12 +2144,17 @@ async def test_the_stream_request_tells_the_player_the_format(
     assert len(session.preroll) == sample_rate // 4 * session.frame_size
 
 
-async def test_24_bit_audio_reaches_the_player_in_3_bytes_per_sample(rig: _Rig) -> None:
+@pytest.mark.parametrize(("output_channels", "channels"), [("stereo", 2), ("mono", 1)])
+async def test_24_bit_audio_reaches_the_player_in_3_bytes_per_sample(
+    rig: _Rig, output_channels: str, channels: int
+) -> None:
     """Sendspin delivers a 24-bit sample in 32 bits, of which a slimproto player takes 24."""
+    rig.output_channels = output_channels
     await rig.start_hires()
 
     session = await rig.start_playing(frames=4 * 48000, chunk=_chunk_24)
 
+    assert session.frame_size == 3 * channels
     # on the timeline as any stream: its first frame a lead-in after its start
     assert session.start_us == rig.origin_us - LEAD_IN_US
     assert session.loop is not None
@@ -2110,14 +2162,18 @@ async def test_24_bit_audio_reaches_the_player_in_3_bytes_per_sample(rig: _Rig) 
     # the lead-in of 1.45 seconds in frames of this stream, less the preroll, and then the
     # lead of a second and a half ahead of the 300 ms it played
     lead = rig.align(session) + rig.drain(session)
-    assert _frames_24(lead) == [-1] * (69600 - 12000) + list(range(14400 + 72000 - 69600))
+    assert _frames_24(lead, channels) == [-1] * (69600 - 12000) + list(range(14400 + 72000 - 69600))
     # and a second more for every second that it plays
     rig.clock.advance_us(1_000_000)
-    assert _frames_24(rig.drain(session)) == list(range(16800, 64800))
+    assert _frames_24(rig.drain(session), channels) == list(range(16800, 64800))
 
 
-async def test_corrections_are_frames_of_the_format_of_the_stream(rig: _Rig) -> None:
+@pytest.mark.parametrize("output_channels", ["stereo", "mono"])
+async def test_corrections_are_frames_of_the_format_of_the_stream(
+    rig: _Rig, output_channels: str
+) -> None:
     """The sync loop counts in frames of the stream: a start error is that many of them."""
+    rig.output_channels = output_channels
     await rig.start_hires()
     session = await rig.start_playing(frames=4 * 48000, chunk=_chunk_24)
     rig.clock.advance_us(session.start_us - rig.now_us + 1_000_000)
@@ -2126,7 +2182,7 @@ async def test_corrections_are_frames_of_the_format_of_the_stream(rig: _Rig) -> 
 
     assert session.loop is not None
     assert session.loop.start_error_ms == pytest.approx(49.5)
-    session.loop.process(bytes(48000 * 6))
+    session.loop.process(bytes(48000 * session.frame_size))
     assert session.loop.frames_consumed - session.loop.frames_sent == round(49.5 * 48)
     assert session.loop.frames_sent == 12000 + 48000 - round(49.5 * 48)
 
@@ -2236,6 +2292,79 @@ async def test_another_format_before_the_first_audio_starts_the_stream_again(rig
     assert rig.client.play_url.await_args.kwargs["mime_type"] == (
         "audio/pcm;rate=44100;bitrate=24;channels=2"
     )
+
+
+@pytest.mark.parametrize(
+    ("output_channels", "channels"),
+    [("stereo", 2), ("mono", 1), ("left", 1), ("right", 1)],
+)
+async def test_a_player_set_to_one_channel_is_sent_one(
+    rig: _Rig, output_channels: str, channels: int
+) -> None:
+    """A player set to play mono, its left or its right channel gets a stream of one channel."""
+    rig.output_channels = output_channels
+    await rig.bridge.start()
+
+    session = await rig.start_stream()
+
+    assert session.audio_format.channels == channels
+    assert rig.client.play_url.await_args.kwargs["mime_type"] == (
+        f"audio/pcm;rate=44100;bitrate=16;channels={channels}"
+    )
+    rig.mass.streams.audio.get_output_channels.assert_called_with(rig.protocol, PLAYER_ID)
+    # Sendspin delivers stereo all the same
+    requirements = rig.role.get_audio_requirements()
+    assert requirements is not None
+    assert requirements.channels == 2
+
+
+@pytest.mark.parametrize(
+    ("content_type", "bit_depth", "frame_size"),
+    [
+        (ContentType.PCM_S16LE, 16, 2),
+        (ContentType.PCM_S24LE, 24, 3),
+        # the encoder takes the samples as Sendspin delivers them
+        (ContentType.FLAC, 16, 2),
+        (ContentType.FLAC, 24, 4),
+    ],
+)
+def test_a_stream_of_one_channel_is_the_average_of_the_two_sendspin_delivers(
+    content_type: ContentType, bit_depth: int, frame_size: int
+) -> None:
+    """Both channels mix into one, which is the same sample where they are the same."""
+    session = BridgeSession(
+        AudioFormat(content_type=content_type, sample_rate=48000, bit_depth=bit_depth, channels=1),
+        0,
+    )
+    session.start_us = EPOCH_US
+    peak = (1 << (bit_depth - 1)) - 1
+    # 50 ms of stereo, in the samples Sendspin delivers
+    pairs = [(peak, peak), (-peak - 1, peak), (1000, 3000), (-5, 6), (-7, -8), (1234, 1234)] * 400
+    shift, sample_type = (8, "i") if bit_depth == 24 else (0, "h")
+    delivered = struct.pack(
+        f"<{2 * len(pairs)}{sample_type}", *(sample << shift for pair in pairs for sample in pair)
+    )
+    session.add(
+        AudioChunk(
+            data=delivered, timestamp_us=EPOCH_US, duration_us=50_000, byte_count=len(delivered)
+        )
+    )
+    mono = [(left + right) // 2 for left, right in pairs]
+
+    pcm = session.take(0, len(pairs))
+
+    assert session.frame_size == frame_size
+    assert len(session.preroll) % frame_size == 0
+    if content_type == ContentType.FLAC:
+        assert session.mime_type == "audio/flac"
+        stream = session.encode(session.preroll) + session.encode(pcm) + session.flush()
+        with av.open(io.BytesIO(stream), mode="r", format="flac") as container:
+            assert container.streams.audio[0].codec_context.channels == 1
+        decoded = decode_flac(stream)[0][len(session.preroll) :]
+        assert decoded == struct.pack(f"<{len(mono)}{sample_type}", *(s << shift for s in mono))
+    else:
+        assert session.mime_type == f"audio/pcm;rate=48000;bitrate={bit_depth};channels=1"
+        assert pcm == b"".join(s.to_bytes(bit_depth // 8, "little", signed=True) for s in mono)
 
 
 # ---------------------------------------------------------------- chunk placement
@@ -2977,6 +3106,7 @@ async def test_positions_of_before_the_start_do_not_count_for_it(
     first, late_us = rig.first_audio(session, sent, late_ms=20)
     assert first == 0
     assert late_us == pytest.approx(500, abs=25)
+    rig.play(session, 1.5, late_ms=20)
     assert rig.manager.get_start_offset_us(PLAYER_ID) == 180_000 + 19_500 // 8
     told = "Kitchen reports 5568 ms played +200 ms after its start instant: -5368.5 ms off, not counted"
     assert told in caplog.text
@@ -3863,6 +3993,35 @@ async def test_a_start_that_is_corrected_in_a_jump_is_no_reason_to_restart(rig: 
     assert session.loop.error_ms == pytest.approx(0.0, abs=1.0)
 
 
+async def test_a_player_that_steps_after_its_start_was_measured_is_corrected_without_a_restart(
+    rig: _Rig, caplog: pytest.LogCaptureFixture
+) -> None:
+    """As logged on a WiiM Amp: it counts 234 ms too much until a second after its start instant."""
+    caplog.set_level(logging.DEBUG, logger="test.squeezelite")
+    rig.knows_start_offset(163_000)
+    session = await rig.start_playing()
+    loop = session.loop
+    assert loop is not None
+    reports = [(0, -161), (0, -110), (0, -59), (0, -59), (0, -6), (172, 42), (222, 92)]
+    reports += [(275, 145), (326, 196), (576, 446), (826, 696)]
+    # from here on it is 103.5 ms late, for six seconds
+    reports += [(at_ms - 104, at_ms) for at_ms in range(946, 7000, 250)]
+
+    for elapsed_ms, at_ms in reports:
+        rig.clock.advance_us(session.start_us + at_ms * 1000 - rig.now_us)
+        rig.bridge.handle_slim_event(rig.status(elapsed_ms=elapsed_ms))
+        rig.drain(session)
+    await _settle()
+
+    assert rig.session is session
+    assert rig.client.play_url.await_count == 1
+    assert loop.start_error_ms == pytest.approx(103.5)
+    assert loop.error_ms == pytest.approx(0.0, abs=0.5)
+    # learned from where it plays, not from the start it showed first
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == 163_000 + 103_500 // 8
+    assert "Kitchen moved its start from -130.5 ms to +103.5 ms off its timeline" in caplog.text
+
+
 async def test_reports_that_are_off_now_and_then_are_no_reason_to_restart(rig: _Rig) -> None:
     """Only a player that is off its timeline in every report for seconds is restarted."""
     session = await rig.start_playing()
@@ -4088,6 +4247,20 @@ async def test_the_stream_starts_with_what_the_group_plays(rig: _Rig) -> None:
     assert rig.client.play_url.await_args.kwargs["metadata"] == _metadata("One")
 
 
+@pytest.mark.parametrize(("duration", "told"), [(240.0, 240), (240.6, 241)])
+async def test_the_duration_of_what_plays_is_told_in_whole_seconds(
+    rig: _Rig, duration: float, told: int
+) -> None:
+    """A slimproto player gets whole seconds: a fraction as the nearest one."""
+    rig.protocol.player.current_media = replace(_media("One"), duration=duration)
+
+    await rig.start_stream()
+
+    sent = rig.client.play_url.await_args.kwargs["metadata"]["duration"]
+    assert sent == told
+    assert type(sent) is int
+
+
 async def test_a_track_change_reaches_the_player(rig: _Rig) -> None:
     """The stream plays on from track to track: the player is told what it plays now."""
     rig.protocol.player.current_media = _media("One")
@@ -4120,6 +4293,34 @@ async def test_a_track_change_while_the_stream_is_requested_reaches_the_player(r
 
     assert rig.client.play_url.await_args.kwargs["metadata"] == _metadata("One")
     rig.client.update_metadata.assert_awaited_once_with(_metadata("Two"))
+
+
+async def test_the_cover_of_the_bridge_goes_through_the_player_conversion(rig: _Rig) -> None:
+    """An https cover is fetched by no SqueezePlay: the bridge asks the player for a URL it can."""
+    rig.protocol.player_artwork_url = MagicMock(
+        side_effect=lambda url: f"http://streams:8097/imageproxy/converted?from={url}"
+    )
+    media = _media("One")
+    media.image_url = "https://cdn.example/cover.jpg"
+    rig.protocol.player.current_media = media
+
+    await rig.start_stream()
+
+    assert rig.client.play_url.await_args.kwargs["metadata"]["image_url"] == (
+        "http://streams:8097/imageproxy/converted?from=https://cdn.example/cover.jpg"
+    )
+    # called for the start and for the current media the player reports
+    assert rig.protocol.player_artwork_url.call_args_list[0] == call(
+        "https://cdn.example/cover.jpg"
+    )
+    # and the same on a change while the stream plays
+    rig.protocol.player.current_media = _media("Two")
+    rig.protocol.player.current_media.image_url = "https://cdn.example/two.jpg"
+    rig.bridge.update_now_playing()
+    await _settle()
+    assert rig.client.update_metadata.await_args.args[0]["image_url"] == (
+        "http://streams:8097/imageproxy/converted?from=https://cdn.example/two.jpg"
+    )
 
 
 async def test_the_player_shows_the_format_of_the_stream_of_the_bridge(rig: _Rig) -> None:
@@ -4233,8 +4434,8 @@ async def test_the_player_shows_the_track_of_the_group_and_keeps_it_on_a_stop(ri
         rig.protocol.player.current_media = _media("One")
         session = await rig.start_playing()
         url = f"{BASE_URL}{BRIDGE_STREAM_PATH}?player_id={PLAYER_ID}&sid={session.session_id}"
-        # nothing of the stream shows before the player started it
-        assert shown() is None
+        # as in LMS, the stream shows as soon as it is sent to the player
+        assert shown() == (url, _metadata("One"))
         await _player_reports(reader, b"STMs")
         assert shown() == (url, _metadata("One"))
 
@@ -4347,6 +4548,203 @@ async def test_a_player_keeps_a_track_of_its_own_when_its_bridge_moves_on(
         await _settle()
 
         assert client.current_media is media
+    finally:
+        client._reader_task.cancel()
+
+
+# ---------------------------------------------------------------- position
+
+
+def _media_at(title: str, position_s: int, *, seconds_ago: float = 0) -> PlayerMedia:
+    """
+    Return that media at a position in its track, as Music Assistant shows it.
+
+    :param title: The title of the media.
+    :param position_s: The position in the track.
+    :param seconds_ago: How long ago that position was taken.
+    """
+    return replace(
+        _media(title),
+        elapsed_time=position_s,
+        elapsed_time_last_updated=time.time() - seconds_ago,
+    )
+
+
+def _cli_client(rig: _Rig, player_id: str) -> tuple[asyncio.StreamReader, SlimClient]:
+    """
+    Give the player of a rig a real slimproto client, with the id the CLI knows it by.
+
+    Its heartbeats do not reach the bridge: they are on the clock of the real client, and
+    the bridge of a rig runs on a manual one.
+
+    :param rig: The rig whose player gets the client.
+    :param player_id: The slimproto id of the player.
+    :return: The reader to feed what the player sends, and the client.
+    """
+    reader, _sent = _real_client(rig)
+    client: SlimClient = rig.client
+    client._player_id = player_id
+    report = client.callback
+
+    def _report(_client: SlimClient, event_type: SlimEventType, data: Any = None) -> None:
+        if event_type != SlimEventType.PLAYER_HEARTBEAT:
+            report(_client, event_type, data)
+
+    client.callback = _report
+    return reader, client
+
+
+def _cli(*rigs: _Rig) -> SlimProtoCLI:
+    """
+    Return the CLI of aioslimproto for the clients of rigs, with the elapsed lookup of the provider.
+
+    :param rigs: The rigs whose players the CLI answers for.
+    """
+    server = MagicMock(logger=logging.getLogger("test.aioslimproto"))
+    server.get_player.side_effect = {rig.client.player_id: rig.client for rig in rigs}.get
+    provider = MagicMock()
+    provider.bridge_manager.get_bridge.side_effect = {
+        rig.client.player_id: rig.bridge for rig in rigs
+    }.get
+    cli = SlimProtoCLI(server, cli_port=None, cli_port_json=None)
+    cli.elapsed_lookup = partial(SqueezelitePlayerProvider._lookup_elapsed, provider)
+    return cli
+
+
+async def _reported_position(cli: SlimProtoCLI, client: SlimClient) -> tuple[int, int | None]:
+    """Return the position the CLI reports for a player: to `time ?`, and in its status."""
+    answer = await cli._handle_command((client.player_id, ["time", "?"]))
+    status = await cli._handle_command((client.player_id, ["status", "-", 1, "tags:d"]))
+    # a status without a track has no time
+    return answer["_time"], status.get("time")
+
+
+@pytest.mark.usefixtures("pinned_time_of_day")
+async def test_the_players_of_a_group_report_its_position_in_the_track() -> None:
+    """
+    A player reports the position Music Assistant shows, whenever its stream started.
+
+    The group plays the track at 2:10. One player started its stream with the track, the
+    other joined the group 30 s later: its stream has played 1:40.
+    """
+    first, late = _Rig(), _Rig()
+    first_reader, first_client = _cli_client(first, "aa:bb:cc:dd:ee:01")
+    late_reader, late_client = _cli_client(late, "aa:bb:cc:dd:ee:02")
+    try:
+        for rig, reader in ((first, first_reader), (late, late_reader)):
+            rig.protocol.player.current_media = _media("One")
+            await rig.start_playing()
+            await _player_reports(reader, b"STMs")
+        # the members of a group show the media of the player that leads it
+        media = _media_at("One", 130)
+        first.protocol.player.current_media = late.protocol.player.current_media = media
+        await _player_reports(first_reader, b"STMt", elapsed_ms=130_000)
+        await _player_reports(late_reader, b"STMt", elapsed_ms=100_000)
+        cli = _cli(first, late)
+
+        assert await _reported_position(cli, first_client) == (130, 130)
+        assert await _reported_position(cli, late_client) == (130, 130)
+        # the bridge syncs a stream by the elapsed time the player counts
+        assert (int(first_client.elapsed_seconds), int(late_client.elapsed_seconds)) == (130, 100)
+    finally:
+        for rig in (first, late):
+            rig.client._reader_task.cancel()
+            await rig.close()
+
+
+@pytest.mark.usefixtures("pinned_time_of_day")
+async def test_a_player_reports_its_position_in_the_next_track_of_its_stream(rig: _Rig) -> None:
+    """The stream of the bridge plays on into the next track: the position is in that track."""
+    reader, client = _cli_client(rig, PLAYER_ID)
+    try:
+        rig.protocol.player.current_media = _media("One")
+        await rig.start_playing()
+        await _player_reports(reader, b"STMs")
+
+        # 20 s into Two, which follows the 4:00 of One in the same stream
+        rig.protocol.player.current_media = _media_at("Two", 20)
+        rig.bridge.update_now_playing()
+        await _settle()
+        await _player_reports(reader, b"STMt", elapsed_ms=260_000)
+
+        assert await _reported_position(_cli(rig), client) == (20, 20)
+        assert int(client.elapsed_seconds) == 260
+    finally:
+        client._reader_task.cancel()
+
+
+async def test_a_player_of_a_stopped_group_reports_where_the_group_stopped(rig: _Rig) -> None:
+    """
+    A pause of a Sendspin group stops it: its players report the position it stopped at.
+
+    The stream of the player played One and 20 s of Two before the group stopped, a
+    minute ago.
+    """
+    reader, client = _cli_client(rig, PLAYER_ID)
+    try:
+        rig.protocol.player.current_media = _media("One")
+        await rig.start_playing()
+        await _player_reports(reader, b"STMs")
+        rig.protocol.player.current_media = _media_at("Two", 20)
+        rig.bridge.update_now_playing()
+        await _settle()
+        await _player_reports(reader, b"STMt", elapsed_ms=260_000)
+
+        rig.bridge._on_stream_end()
+        rig.bridge._on_explicit_stop()
+        await _settle()
+        await _player_reports(reader, b"STMf")
+        rig.protocol.player.current_media = _media_at("Two", 20, seconds_ago=60)
+
+        assert not rig.owns_stream()
+        assert await _reported_position(_cli(rig), client) == (20, 20)
+    finally:
+        client._reader_task.cancel()
+
+
+@pytest.mark.parametrize(
+    ("plays", "reported"),
+    [
+        pytest.param("a stream of its own", (100, 100), id="a stream of its own"),
+        pytest.param("nothing", (100, None), id="nothing, out of the group it stopped with"),
+    ],
+)
+@pytest.mark.usefixtures("pinned_time_of_day")
+async def test_a_player_reports_its_own_elapsed_time_without_a_track_of_its_bridge(
+    rig: _Rig, plays: str, reported: tuple[int, int | None]
+) -> None:
+    """
+    A player that plays a track of its own, or has no track of its bridge, reports its own time.
+
+    :param plays: What the player plays: a stream of its own, or nothing after it left the
+        group it stopped with.
+    :param reported: What it reports to `time ?`, and in its status.
+    """
+    reader, client = _cli_client(rig, PLAYER_ID)
+    try:
+        if plays == "a stream of its own":
+            await client.play_url(f"{BASE_URL}/track.flac")
+            await _player_reports(reader, b"STMs")
+            await _player_reports(reader, b"STMt", elapsed_ms=100_000)
+        else:
+            rig.protocol.player.current_media = _media("One")
+            sendspin_client = rig.grouped()
+            await rig.start_playing()
+            await _player_reports(reader, b"STMs")
+            await _player_reports(reader, b"STMt", elapsed_ms=100_000)
+            rig.bridge._on_stream_end()
+            rig.bridge._on_explicit_stop()
+            await _settle()
+            await _player_reports(reader, b"STMf")
+            # as the group removes a member, with no stream left to end or stop
+            rig.bridge._on_stream_end()
+            sendspin_client.moved_to(MagicMock(clients=[sendspin_client], has_active_stream=False))
+            rig.bridge._on_explicit_stop()
+            await _settle()
+        rig.protocol.player.current_media = _media_at("One", 130)
+
+        assert not rig.owns_stream()
+        assert await _reported_position(_cli(rig), client) == reported
     finally:
         client._reader_task.cancel()
 
@@ -4561,7 +4959,7 @@ async def test_a_player_that_ran_dry_carries_on_with_what_it_did_not_play(
         assert -22 - later // 2000 <= player.left_out() <= 0
         assert len(first.chunks) == 8 - (plays_s - 3) // 3
         # a setting that changed meanwhile is for the stream after this one
-        rig.config[CONF_OUTPUT_CODEC] = "mp3"
+        rig.output_codec = "mp3"
         rig.event(SlimEventType.PLAYER_OUTPUT_UNDERRUN)
         # it answers its status requests all along: its clock is known
         rig.map_clock()
@@ -5164,12 +5562,17 @@ async def test_a_group_is_only_returned_to_after_a_reconnect(rig: _Rig, case: st
     if case != "attached":
         rig.protocol.player = None
 
+    removed_at = rig.mass.loop.time()
     await rig.manager.remove_bridge(PLAYER_ID)
     if case == "removed for good":
         await rig.manager.remove_bridge(PLAYER_ID, permanent=True)
     if case == "too late":
         _group, until = rig.manager._groups_to_return_to[PLAYER_ID]
-        assert until == pytest.approx(rig.mass.loop.time() + RECONNECT_REJOIN_WINDOW, abs=1)
+        assert (
+            removed_at + RECONNECT_REJOIN_WINDOW
+            <= until
+            <= rig.mass.loop.time() + RECONNECT_REJOIN_WINDOW
+        )
         rig.manager._groups_to_return_to[PLAYER_ID] = (group, rig.mass.loop.time() - 1)
     # the bridge that follows has a client of its own, in a group of its own
     new_client = MagicMock()

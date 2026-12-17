@@ -19,6 +19,7 @@ on:
       - "pyproject.toml"
     branches:
       - stable
+      - rc
       - dev
 
 permissions:
@@ -35,7 +36,7 @@ jobs:
       contents: read
     steps:
       - name: Check out code from GitHub
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0 # Need full history for diff
@@ -85,7 +86,7 @@ jobs:
       - name: Detect dependency changes
         id: deps_check
         run: |
-          # Get base branch (dev or stable)
+          # Get base branch (dev, rc or stable)
           BASE_BRANCH="${{ github.base_ref }}"
 
           # Check for changes in requirements_all.txt

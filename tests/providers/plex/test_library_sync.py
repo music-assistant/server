@@ -316,8 +316,8 @@ async def test_playlist_tracks_skips_unparsable_track() -> None:
     """
     An unusable track no longer makes the whole playlist unplayable.
 
-    The remaining tracks keep consecutive positions, so the skip does not leave a hole in
-    the queue built from this playlist.
+    The remaining tracks keep their position in the Plex playlist, which is the position a
+    playlist edit acts on.
     """
     provider = _make_provider()
     tracks = [_FakePlexTrack(key="/1"), _FakePlexTrack(key="/2"), _FakePlexTrack(key="/3")]
@@ -341,7 +341,7 @@ async def test_playlist_tracks_skips_unparsable_track() -> None:
     result = await get_playlist_tracks(provider, "/playlists/1")
 
     assert [track.item_id for track in result] == ["/2", "/3"]
-    assert [track.position for track in result] == [1, 2]
+    assert [track.position for track in result] == [2, 3]
 
 
 async def test_skipped_track_is_reported_with_its_item_id() -> None:

@@ -23,6 +23,7 @@ from music_assistant.constants import (
     CONF_POWER_CONTROL,
     CONF_POWER_CONTROL_CUTS_POWER,
 )
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.models.player import Player
 from music_assistant.models.player_provider import PlayerProvider
 
@@ -77,7 +78,9 @@ class ConfigChangesMixin(_PlayerControllerBase):
         if (own := player.own_protocol) is not None:
             # the settings of its own protocol are part of the config of the player
             own.set_config(await self._get_protocol_config(own))
-            await own.on_config_updated()
+            # as the server, as at attach: what the provider starts there outlives this save
+            with system_auth_context():
+                await own.on_config_updated()
         player.update_state()
         await self._restart_playback_after_config_change(
             player,
@@ -124,7 +127,8 @@ class ConfigChangesMixin(_PlayerControllerBase):
             return
         config = await self._get_protocol_config(protocol)
         protocol.set_config(config)
-        await protocol.on_config_updated()
+        with system_auth_context():
+            await protocol.on_config_updated()
         player.update_state()
         await self._restart_playback_after_config_change(
             player,
@@ -196,7 +200,9 @@ class ConfigChangesMixin(_PlayerControllerBase):
         """
         if not requires_restart or not player.active_source:
             return
-        resume_queue = self.mass.player_queues.get(player.active_source)
+        resume_queue = self.mass.player_queues.get(
+            self.queue_id_for_source(player.player_id, player.active_source)
+        )
         # if the PlayerQueue was playing, restart playback
         if resume_queue and resume_queue.state == PlaybackState.PLAYING:
             # always stop first to ensure the player uses the new config
@@ -271,7 +277,7 @@ class ConfigChangesMixin(_PlayerControllerBase):
     async def _resume_queue_after_dsp_change(self, queue_id: str) -> None:
         """Resume a queue to apply a DSP change, unless it was emptied while waiting for the lock."""
         # a running command (e.g. a leadership transfer) may move the queue away meanwhile
-        async with self.get_group_and_player_lock(queue_id):
+        async with self.get_group_and_player_lock(self.mass.player_queues.player_id_for(queue_id)):
             queue = self.mass.player_queues.get(queue_id)
             if queue is None or not queue.items:
                 self.logger.debug("Not restarting queue %s after DSP change: it is empty", queue_id)

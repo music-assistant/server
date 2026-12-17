@@ -206,6 +206,9 @@ class MusicDatabaseSetupMixin:
             await self.database.delete_where_query(
                 table, f"{column} not in (SELECT item_id from {parent_table})"
             )
+        # a sync can grow the library far beyond what the query planner statistics describe
+        update_current_task_progress_text("Updating database statistics")
+        await self.database.optimize()
         update_current_task_progress_text("Database cleanup finished")
         self.logger.debug("Database cleanup done")
 
@@ -287,8 +290,13 @@ class MusicDatabaseSetupMixin:
                 )
                 await self._database.vacuum()
                 self.logger.debug("Compacting database done")
-        except Exception as err:
+        except sqlite3.Error as err:
             self.logger.warning("Database vacuum failed: %s", str(err))
+        # a crash or a killed shutdown leaves the query planner statistics missing or stale
+        try:
+            await self._database.optimize()
+        except sqlite3.Error as err:
+            self.logger.warning("Updating the database statistics failed: %s", str(err))
 
     async def _reset_database(self) -> None:
         """Reset the database."""
@@ -543,6 +551,7 @@ class MusicDatabaseSetupMixin:
             [track_id] INTEGER NOT NULL,
             [album_id] INTEGER NOT NULL,
             [disc_number] INTEGER NOT NULL,
+            [disc_subtitle] TEXT,
             [track_number] INTEGER NOT NULL,
             FOREIGN KEY([track_id]) REFERENCES [tracks]([item_id]),
             FOREIGN KEY([album_id]) REFERENCES [albums]([item_id]),
@@ -575,6 +584,15 @@ class MusicDatabaseSetupMixin:
             [item_id] INTEGER NOT NULL,
             UNIQUE(media_type, external_id, external_id_type, item_id)
             );"""
+        )
+        # index for the lookups by item (library listings, the MusicBrainz link run, the
+        # per-item delete/rewrite path). Queries name it, so it is created with its table and
+        # exists before an upgrade step reads the library. The typed and untyped external id
+        # lookups are served by the table's unique index, which is deliberately ordered
+        # (media_type,external_id,...) for that
+        await self.database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_EXTERNAL_ID_LOOKUP}_item_id_idx "
+            f"on {DB_TABLE_EXTERNAL_ID_LOOKUP}(media_type,item_id);"
         )
         await self.database.execute(
             f"""CREATE TABLE IF NOT EXISTS {DB_TABLE_TRACK_ARTISTS}(
@@ -696,14 +714,6 @@ class MusicDatabaseSetupMixin:
             "CREATE INDEX IF NOT EXISTS "
             f"{DB_TABLE_PROVIDER_MAPPINGS}_media_type_provider_instance_library_idx "
             f"on {DB_TABLE_PROVIDER_MAPPINGS}(media_type,provider_instance,in_library);"
-        )
-
-        # index on external_id_lookup table to serve the per-item delete/rewrite path;
-        # the typed and untyped external id lookups are served by the table's unique
-        # index, which is deliberately ordered (media_type,external_id,...) for that
-        await self.database.execute(
-            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_EXTERNAL_ID_LOOKUP}_item_id_idx "
-            f"on {DB_TABLE_EXTERNAL_ID_LOOKUP}(media_type,item_id);"
         )
 
         # indexes on track_artists table

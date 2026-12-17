@@ -11,7 +11,6 @@ from music_assistant_models.media_items import Artist, ItemMapping, Track, Uniqu
 
 from music_assistant.controllers.music.constants import (
     DYNAMIC_RADIO_BASE_SAMPLE_SIZE,
-    DYNAMIC_RADIO_DYNAMIC_TARGET,
     SIMILAR_ITEMS_LIMIT,
 )
 from music_assistant.providers.lastfm_recommendations import (
@@ -110,7 +109,7 @@ def _mass(in_library: set[int], on_service: set[int]) -> Mock:
 
     mass = Mock()
     mass.cache = _FakeCache()
-    mass.get_provider = Mock(return_value=None)
+    mass.metadata.musicbrainz = None
     mass.music.providers = [service]
     mass.config.get_provider_configs = AsyncMock(return_value=[Mock(status=ProviderStatus.LOADED)])
     for ctrl in (mass.music.tracks, mass.music.artists):
@@ -125,7 +124,7 @@ def _mass(in_library: set[int], on_service: set[int]) -> Mock:
 
 async def _provider(mass: Mock) -> LastFMRecommendationsProvider:
     """Return a provider on the given mass, with a mocked Last.fm API client."""
-    manifest = Mock(domain="lastfm_recommendations", features=set())
+    manifest = Mock(domain="lastfm_recommendations")
     config = Mock(instance_id=INSTANCE_ID)
     config.name = "Last.fm Test"
     config.get_value.side_effect = lambda key, default=None: {"log_level": "INFO"}.get(key, default)
@@ -306,8 +305,8 @@ async def test_similar_artists_stop_once_enough_are_found() -> None:
 @pytest.mark.parametrize(
     ("on_service", "max_searches"),
     [
-        # every title found: the top-up stops once it collected its tracks
-        (set(range(1000)), DYNAMIC_RADIO_DYNAMIC_TARGET),
+        # every title found: each base track resolves one similar list
+        (set(range(1000)), DYNAMIC_RADIO_BASE_SAMPLE_SIZE * SIMILAR_ITEMS_LIMIT),
         # nothing found: each base track is asked twice, the second time with a lookup
         (set(), DYNAMIC_RADIO_BASE_SAMPLE_SIZE * 2 * SIMILAR_ITEMS_MISS_LIMIT),
     ],

@@ -37,22 +37,6 @@ class PlaybackMixin:
             self, player_id: str, keys: list[str] | None = None
         ) -> list[str]: ...
 
-    async def _seek_to_offset_after_playback(self, player_id: str, offset: int) -> None:
-        """
-        Seek to the specified offset after playback starts.
-
-        :param player_id: The player ID to seek on.
-        :param offset: The offset in milliseconds.
-        """
-        queue = self.provider.mass.player_queues.get(player_id)
-        if queue and queue.current_item:
-            try:
-                await self.provider.mass.players.cmd_seek(player_id, offset // 1000)
-            except Exception as e:
-                LOGGER.debug("Could not seek to offset %sms: %s", offset, e)
-        else:
-            LOGGER.warning("Queue not ready for seeking after timeout")
-
     async def handle_pause(self, request: web.Request) -> web.Response:
         """Handle pause command."""
         self._updating_from_plex = True
@@ -80,7 +64,9 @@ class PlaybackMixin:
         self._updating_from_plex = True
         try:
             if self._ma_player_id:
-                self.provider.mass.player_queues.clear(self._ma_player_id)
+                self.provider.mass.player_queues.clear(
+                    self.provider.mass.player_queues.queue_id_for(self._ma_player_id)
+                )
                 self.play_queue_id = None
                 self.play_queue_item_ids = {}
             await self._broadcast_timeline()
@@ -93,7 +79,7 @@ class PlaybackMixin:
         self._updating_from_plex = True
         try:
             if self._ma_player_id:
-                await self.provider.mass.player_queues.next(self._ma_player_id)
+                await self.provider.mass.players.cmd_next_track(self._ma_player_id)
             await self._broadcast_timeline()
             return web.Response(status=200)
         finally:
@@ -104,7 +90,7 @@ class PlaybackMixin:
         self._updating_from_plex = True
         try:
             if self._ma_player_id:
-                await self.provider.mass.player_queues.previous(self._ma_player_id)
+                await self.provider.mass.players.cmd_previous_track(self._ma_player_id)
             await self._broadcast_timeline()
             return web.Response(status=200)
         finally:
@@ -115,7 +101,9 @@ class PlaybackMixin:
         self._updating_from_plex = True
         try:
             if self._ma_player_id:
-                queue = self.provider.mass.player_queues.get(self._ma_player_id)
+                queue = self.provider.mass.player_queues.get(
+                    self.provider.mass.player_queues.queue_id_for(self._ma_player_id)
+                )
                 if queue:
                     new_position = queue.corrected_elapsed_time + 30
                     if queue.current_item and queue.current_item.media_item:
@@ -133,7 +121,9 @@ class PlaybackMixin:
         self._updating_from_plex = True
         try:
             if self._ma_player_id:
-                queue = self.provider.mass.player_queues.get(self._ma_player_id)
+                queue = self.provider.mass.player_queues.get(
+                    self.provider.mass.player_queues.queue_id_for(self._ma_player_id)
+                )
                 if queue:
                     new_position = max(0, queue.corrected_elapsed_time - 10)
                     await self.provider.mass.players.cmd_seek(self._ma_player_id, int(new_position))
@@ -188,7 +178,9 @@ class PlaybackMixin:
                 )
             else:
                 # Key is a library path — find track in MA queue by Plex key
-                queue_items = self.provider.mass.player_queues.items(self._ma_player_id)
+                queue_items = self.provider.mass.player_queues.items(
+                    self.provider.mass.player_queues.queue_id_for(self._ma_player_id)
+                )
                 if not queue_items:
                     return web.Response(status=404, text="Queue is empty")
 
@@ -203,7 +195,9 @@ class PlaybackMixin:
 
                 LOGGER.info("Skipping to queue index %s (track key: %s)", ma_index, key)
 
-            await self.provider.mass.player_queues.play_index(self._ma_player_id, ma_index)
+            await self.provider.mass.player_queues.play_index(
+                self.provider.mass.player_queues.queue_id_for(self._ma_player_id), ma_index
+            )
             await self._broadcast_timeline()
             return web.Response(status=200)
 
@@ -218,6 +212,7 @@ class PlaybackMixin:
         if not self._ma_player_id:
             return web.Response(status=200)
 
+        ma_queue_id = self.provider.mass.player_queues.queue_id_for(self._ma_player_id)
         self._updating_from_plex = True
         shuffle_changed = False
         try:
@@ -230,23 +225,17 @@ class PlaybackMixin:
 
             if "shuffle" in request.query:
                 shuffle = request.query["shuffle"] == "1"
-                await self.provider.mass.player_queues.set_shuffle(self._ma_player_id, shuffle)
+                await self.provider.mass.player_queues.set_shuffle(ma_queue_id, shuffle)
                 shuffle_changed = True
 
             if "repeat" in request.query:
                 repeat_value = int(request.query["repeat"])
                 if repeat_value == 0:
-                    await self.provider.mass.player_queues.set_repeat(
-                        self._ma_player_id, RepeatMode.OFF
-                    )
+                    await self.provider.mass.player_queues.set_repeat(ma_queue_id, RepeatMode.OFF)
                 elif repeat_value == 1:
-                    await self.provider.mass.player_queues.set_repeat(
-                        self._ma_player_id, RepeatMode.ONE
-                    )
+                    await self.provider.mass.player_queues.set_repeat(ma_queue_id, RepeatMode.ONE)
                 elif repeat_value == 2:
-                    await self.provider.mass.player_queues.set_repeat(
-                        self._ma_player_id, RepeatMode.ALL
-                    )
+                    await self.provider.mass.player_queues.set_repeat(ma_queue_id, RepeatMode.ALL)
 
             await self._broadcast_timeline()
         finally:
@@ -260,3 +249,21 @@ class PlaybackMixin:
             self._remember_synced_queue(self._ma_player_id)
 
         return web.Response(status=200)
+
+    async def _seek_to_offset_after_playback(self, player_id: str, offset: int) -> None:
+        """
+        Seek to the specified offset after playback starts.
+
+        :param player_id: The player ID to seek on.
+        :param offset: The offset in milliseconds.
+        """
+        queue = self.provider.mass.player_queues.get(
+            self.provider.mass.player_queues.queue_id_for(player_id)
+        )
+        if queue and queue.current_item:
+            try:
+                await self.provider.mass.players.cmd_seek(player_id, offset // 1000)
+            except Exception as e:  # noqa: BLE001 - player provider code, seeking is best effort
+                LOGGER.debug("Could not seek to offset %sms: %s", offset, e)
+        else:
+            LOGGER.warning("Queue not ready for seeking after timeout")

@@ -9,6 +9,7 @@ settles that same way; only a live source, which has no end, is left exactly as 
 from __future__ import annotations
 
 import time
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -318,6 +319,15 @@ def _tracker(*items: Any) -> Any:
         )
     }
     tracker.mass.players.get_player.return_value.offline_by_power_control = False
+    # the end of queue handling runs its steps as methods of the tracker
+    for name in (
+        "_handle_idle_with_next_item",
+        "_settle_or_resume_delayed",
+        "_continue_from_dynamic_source",
+        "_still_at_its_end",
+        "_switched_off",
+    ):
+        setattr(tracker, name, partial(getattr(PlaybackTrackerMixin, name), tracker))
     return tracker
 
 

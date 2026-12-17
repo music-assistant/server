@@ -87,6 +87,27 @@ async def test_overwrite_update_replaces_artists(mass: MusicAssistant) -> None:
     assert [artist.name for artist in refreshed.artists] == ["Other Artist"]
 
 
+async def test_overwrite_update_keeps_artists_when_lookup_fails(mass: MusicAssistant) -> None:
+    """A failing artist lookup during an overwrite update must not clear the stored artists."""
+    db_album = await mass.music.albums.add_item_to_library(create_album("spotify_1", "album1"))
+
+    update = create_album(
+        "spotify_1", "album1", artist_name="Other Artist", artist_item_id="other_artist"
+    )
+    with (
+        patch.object(
+            mass.music.artists,
+            "get_or_add_library_artist_id",
+            AsyncMock(side_effect=MediaNotFoundError("lookup failed")),
+        ),
+        pytest.raises(MediaNotFoundError),
+    ):
+        await mass.music.albums.update_item_in_library(db_album.item_id, update, overwrite=True)
+
+    refreshed = await mass.music.albums.get_library_item(db_album.item_id)
+    assert [artist.name for artist in refreshed.artists] == ["Test Artist"]
+
+
 async def test_track_overwrite_keeps_album_artists(mass: MusicAssistant) -> None:
     """A track update carrying an artist-less album must not clear that album's artists."""
     db_album = await mass.music.albums.add_item_to_library(create_album("spotify_1", "album1"))
@@ -398,7 +419,7 @@ async def test_album_tracks_fetch_a_listing_once_per_answering_provider(
     provider_tracks = [create_track("qobuz_1", "t1", name="One"), create_track("qobuz_1", "t2")]
     for number, track in enumerate(provider_tracks, start=1):
         track.track_number = number
-    qobuz = SimpleNamespace(instance_id="qobuz_1")
+    qobuz = SimpleNamespace(instance_id="qobuz_1", domain="qobuz", is_streaming_provider=True)
     get_provider = mass.get_provider
 
     def _resolve(provider_id: str, *args: Any, **kwargs: Any) -> Any:
@@ -470,7 +491,13 @@ async def test_album_tracks_follow_the_listing_contract(mass: MusicAssistant) ->
         return [track.item_id for track in tracks]
 
     with (
-        patch.object(mass, "get_provider", return_value=SimpleNamespace(instance_id="qobuz_1")),
+        patch.object(
+            mass,
+            "get_provider",
+            return_value=SimpleNamespace(
+                instance_id="qobuz_1", domain="qobuz", is_streaming_provider=True
+            ),
+        ),
         patch.object(mass.music.albums, "_get_provider_album_tracks", fetch),
     ):
         assert await _tracks() == ["t1", "t2", "t3"]

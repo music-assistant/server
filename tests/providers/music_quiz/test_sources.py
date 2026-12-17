@@ -516,7 +516,7 @@ async def test_guess_the_song_can_select_an_expanded_track() -> None:
     assert len(game_round.answer_state.suggestions) == 2
     assert {suggestion.uri for suggestion in game_round.answer_state.suggestions} == {
         expanded.uri,
-        distractor.uri,
+        exact.uri,
     }
 
 

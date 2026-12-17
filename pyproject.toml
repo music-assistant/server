@@ -12,25 +12,29 @@ dependencies = [
   "aiodns>=4.0.4",
   "aiohttp_asyncmdnsresolver==0.2.0",
   "Brotli>=1.0.9",
-  "aiohttp==3.14.4",
+  "aiohttp==3.14.5",
   "aiohttp-fast-zlib==0.3.0",
   "aiohttp-socks==0.12.0",
-  "aiofiles==24.1.0",
+  "aiofiles==25.1.0",
   "aiosqlite==0.22.1",
   "awesomeversion>=24.6.0",
   "certifi==2026.10.19",
   "colorlog==6.12.0",
   "modern_colorthief==0.3.0",
   "cryptography==50.0.0",
-  "chardet==7.6.0",
+  "chardet==7.7.0",
   "ifaddr==0.2.0",
   "getmac==0.9.6",
   "hass-client==1.4.1",
-  "mashumaro==3.22",
-  "music-assistant-models==1.1.245",
-  "music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.374/music_assistant_frontend-2.17.374-py3-none-any.whl#sha256=540c8534fa44ee42a9e624885f266fefac7f18e2048f7b775f13217ec8268e60",
+  "mashumaro==3.23",
+  "music-assistant-models==1.1.264",
+  "music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.406/music_assistant_frontend-2.17.406-py3-none-any.whl#sha256=9d4161db90d250e52bb301fb3ab6c89916b44bdd6e249a1487c1cf63918afe00",
   "mutagen==1.48.1",
   "orjson==3.11.6",
+  # orjson has unpatched vulnerabilities; meteorjson-orjson redirects every `import orjson`
+  # (ours and our dependencies') to the patched meteorjson fork, maintained until 2027-05-31
+  "meteorjson==3.13.0",
+  "meteorjson-orjson==0.1.0",
   "pillow==13.0.0",
   "podcastparser==0.6.11",
   "propcache>=0.2.1",
@@ -44,10 +48,10 @@ dependencies = [
   "librosa==1.0.0",
   "numpy==2.3.5", # numpy 2.4.0+ uses X86_V2 CPU baseline (requires SSE4.2) which breaks older CPUs https://github.com/music-assistant/support/issues/5005#issuecomment-3972476728
   "torch==2.13.0",
-  "torchaudio==2.11.0",
-  "gql[all]==4.0.0",
-  # TEMPORARY test-drive pin — replace with PyPI release before merge (see webrtc_aiolibdatachannel_plan.md Phase C)
-  "aiolibdatachannel @ git+https://github.com/music-assistant/aiolibdatachannel@feat/certpem-testdrive",
+  "torchaudio==2.11.1",
+  "gql[all]==4.4.0",
+  # our fork adds certificate_pem/key_pem (persistent DTLS identity), which upstream has not released yet
+  "aiolibdatachannel @ git+https://github.com/music-assistant/aiolibdatachannel@950e7f0fef33000e701bae48e4872913cebbcc9a",
   "pyjwt[crypto]>=2.10.1",
 ]
 description = "Music Assistant"
@@ -59,18 +63,17 @@ version = "0.0.0"
 [project.optional-dependencies]
 test = [
   "codespell==2.4.3",
-  "mypy==2.3.0",
+  "mypy==2.4.1",
   "pre-commit==4.6.2",
   "pre-commit-hooks==6.0.0",
   "psutil==7.2.2",
   "pytest==9.1.1",
   "pytest-aiohttp==1.1.1",
-  "pytest-codspeed==5.0.3",
   "pytest-cov==7.1.0",
   "pytest-timeout==2.4.0",
   "pytest-xdist==3.8.0",
   "syrupy==6.1.1",
-  "tomli==2.4.1",
+  "tomli==2.5.0",
   "ruff==0.16.5",
   # v1.7.7 fixes a coroutine reference leak while profiling; its PyPI upload failed upstream
   "yappi @ git+https://github.com/sumerc/yappi@d6593ea0bce0a13c65bd44511c3cee858b5985e8",
@@ -238,7 +241,6 @@ ignore = [
   "CPY001", # Just annoying, not really useful
   "LOG004", # Just annoying, not really useful
   "FURB110", # Just annoying, not really useful  # TEMPORARY DISABLED rules  # The below rules must be enabled later one-by-one !
-  "BLE001",
   "FBT001",
   "FBT002",
   "FBT003",
@@ -247,7 +249,6 @@ ignore = [
   "PTH118",
   "PTH120",
   "PTH123",
-  "G004",
   "S106",
   "SLF001",
   "SIM102",

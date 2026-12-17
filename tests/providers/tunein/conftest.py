@@ -13,7 +13,9 @@ from music_assistant.providers.tunein import SUPPORTED_FEATURES, TuneInProvider
 def provider() -> TuneInProvider:
     """Create a real TuneInProvider with mocked dependencies."""
     mass = Mock()
-    manifest = Mock(features=set())
+    mass.config.get.return_value = {"username": "tunein_user"}
+    mass.config.decrypt_string.side_effect = lambda value: value
+    manifest = Mock()
     manifest.domain = "tunein"
     config = Mock()
     config.instance_id = "tunein--test123"

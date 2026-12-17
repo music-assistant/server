@@ -1,5 +1,6 @@
 """Test we can parse Open Subsonic models into Music Assistant models."""
 
+import json
 import logging
 import pathlib
 from typing import TYPE_CHECKING
@@ -211,3 +212,18 @@ async def test_structured_lyrics(example: pathlib.Path, snapshot: SnapshotAssert
 
     parsed, _ = parse_structured_lyrics(lyrics)
     assert snapshot == parsed
+
+
+async def test_parse_track_with_bracketed_album_name() -> None:
+    """Test a track on Navidrome's "[Unknown Album]" keeps its plain title."""
+    async with aiofiles.open(FIXTURES_DIR / "tracks/no-version.album.json", encoding="utf-8") as fp:
+        album_data = json.loads(await fp.read())
+    album_data["name"] = "[Unknown Album]"
+    album = parse_album(_LOGGER, "xx-instance-id-xx", AlbumID3.from_dict(album_data))
+
+    async with aiofiles.open(FIXTURES_DIR / "tracks/no-version.track.json", encoding="utf-8") as fp:
+        song = Child.from_json(await fp.read())
+    track = parse_track(_LOGGER, "xx-instance-id-xx", song, album)
+
+    assert (album.name, album.version) == ("[Unknown Album]", "")
+    assert (track.name, track.version) == ('"polar expedition"', "")

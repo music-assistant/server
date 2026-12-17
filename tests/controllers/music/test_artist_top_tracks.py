@@ -190,6 +190,29 @@ async def _add_track(
     )
 
 
+async def _store_track(
+    mass: MusicAssistant, artist: Artist, name: str, available: bool = True
+) -> Track:
+    """Store a track of the artist found on Spotify by its recording id, outside the library."""
+    return await mass.music.tracks.add_item_to_library(
+        Track(
+            item_id=name,
+            provider=SPOTIFY,
+            name=name,
+            artists=UniqueList([artist]),
+            external_ids={(ExternalID.MB_RECORDING, _recording(name)["recording_mbid"])},
+            provider_mappings={
+                ProviderMapping(
+                    item_id=name,
+                    provider_domain="spotify",
+                    provider_instance=SPOTIFY,
+                    available=available,
+                )
+            },
+        )
+    )
+
+
 def _external_item_id(name: str) -> str:
     return external_item_id(ExternalID.MB_RECORDING, _recording(name)["recording_mbid"])
 
@@ -371,6 +394,26 @@ async def test_library_track_on_a_hidden_source_does_not_count(mass: MusicAssist
     assert owner_listing.items[2].uri == hidden.uri
     assert user_listing.items[2].item_id == _external_item_id("No Surprises")
     assert user_listing.items[2].provider == EXTERNAL_ID_PROVIDER
+
+
+async def test_a_track_found_before_takes_the_place_of_its_recording(
+    mass: MusicAssistant,
+) -> None:
+    """A track found on a music service before is listed as that track while a copy is available."""
+    artist = await _add_artist(mass)
+    found_before = await _store_track(mass, artist, "No Surprises")
+    await _store_track(mass, artist, "Creep", available=False)
+    _load_providers(mass, _source(FILES), _source(SPOTIFY))
+    answer_listenbrainz(mass)
+
+    listing = await mass.music.artists.get_library_artist_toptracks(artist.item_id)
+
+    by_name = {track.name: track for track in listing.items}
+    assert by_name["No Surprises"].uri == found_before.uri
+    # once its copies are gone, the recording is listed to be looked up again
+    assert by_name["Creep"].item_id == _external_item_id("Creep")
+    assert by_name["Creep"].provider == EXTERNAL_ID_PROVIDER
+    assert len(listing.items) == 50
 
 
 @pytest.mark.parametrize(
