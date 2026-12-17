@@ -2310,6 +2310,9 @@ async def test_an_engine_without_a_stored_login_sends_the_user_back_through_setu
         await run.stop()
     assert err.value.translation_key == "soloist_pairing_required"
     backend.provider.unload_with_error.assert_called_once()
+    # setup then pairs again instead of offering to keep a pairing that is gone
+    assert backend._has_stored_session() is False
+    assert (backend._data_dir / "settings").is_dir()
 
 
 async def test_an_expired_build_is_named_in_the_warning_not_its_replacement(

@@ -56,10 +56,12 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   prints `login failed` and fails only its item (below). Every later run prints
   `--single-track requires stored credentials` and exits at once, and that line raises
   `LoginFailed(soloist_pairing_required)` like a lost pairing, without the check against
-  the stored session: the engine has nothing left to log in with. `auth_state` cannot
-  carry that decision on its own: `logged_in=false` is also what a healthy daemon reports
-  before it finishes restoring, and nothing tells it apart from a daemon that simply
-  cannot reach Spotify. A sign-in that never arrives prints neither line, so the queue
+  the stored session: the engine has nothing left to log in with. The per-user directory
+  the engine left behind is removed then, so setup pairs again instead of offering to keep
+  a pairing that is gone. `auth_state` cannot carry that decision on its own:
+  `logged_in=false` is also what a healthy daemon reports before it finishes restoring,
+  and nothing tells it apart from a daemon that simply cannot reach Spotify. A sign-in
+  that never arrives prints neither line, so the queue
   fails the item with a plain `Timeout waiting for audio data`, next to the run's own
   warning of how far it got (below): the queue's readiness budget (`BUFFER_READY_TIMEOUT`,
   plus any capacity wait) starts before the session's own `_STARTUP_TIMEOUT_S` and runs

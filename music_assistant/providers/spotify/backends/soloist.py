@@ -53,7 +53,10 @@ from music_assistant.providers.spotify.constants import (
     SOLOIST_DATA_DIR_NAME,
     SOLOIST_DEVICE_NAME,
 )
-from music_assistant.providers.spotify.helpers import soloist_session_present
+from music_assistant.providers.spotify.helpers import (
+    forget_soloist_session,
+    soloist_session_present,
+)
 from music_assistant.providers.spotify_connect.base import (
     AUDIO_QUALITY_LOSSLESS,
     spotify_source_audio_format,
@@ -1321,8 +1324,10 @@ class _SingleTrackRun:
                 if message in text and message not in self._engine_messages
             )
             if NO_STORED_LOGIN_MARKER in text and not self._unpaired:
-                # nothing left to log in with, so no check against the stored session
+                # nothing left to log in with, so no check against the stored session;
+                # the per-user folder the engine left would still read as a pairing
                 self._lose_pairing()
+                await asyncio.to_thread(forget_soloist_session, self.backend._data_dir)
             if UNPAIRED_MARKER in text and not self._unpaired:
                 await self._check_pairing_lost()
             if LOGIN_FAILED_MARKER in text and not self._started.is_set():
