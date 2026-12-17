@@ -29,6 +29,7 @@ from music_assistant_models.enums import (
     PlayerType,
     ProtocolRole,
 )
+from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.constants import (
     CONF_CREATED_AT,
@@ -1982,14 +1983,26 @@ class PlayerConfigMixin:
             resolve = self.mass.players.resolve_player_id
             if enabled == any(resolve(x) == player_id for x in connected_players):
                 continue
-            if enabled:
-                connected_players = [*connected_players, player_id]
-            else:
-                connected_players = [x for x in connected_players if resolve(x) != player_id]
             # the provider's config is the canonical store; updating it also
             # reloads the provider so it picks up the new player set
+            if not enabled:
+                connected_players = [x for x in connected_players if resolve(x) != player_id]
+                await self.mass.config._update_provider_config(
+                    instance_id, {CONF_CONNECTED_PLAYERS: connected_players}
+                )
+                continue
+            player = self.mass.players.get_player(player_id)
+            if player is None or key not in {
+                entry.key for entry in self._create_audio_source_config_entries(player)
+            }:
+                msg = f"{instance_id} offers no audio source to player {player_id}"
+                raise InvalidDataError(msg)
+            # the player picker of the provider leaves browser and offline players out
+            option = ConfigValueOption(player_id, title=player.name)
             await self.mass.config._update_provider_config(
-                instance_id, {CONF_CONNECTED_PLAYERS: connected_players}
+                instance_id,
+                {CONF_CONNECTED_PLAYERS: [*connected_players, player_id]},
+                also_offer={CONF_CONNECTED_PLAYERS: option},
             )
         return values
 
