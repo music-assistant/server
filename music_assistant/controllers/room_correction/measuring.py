@@ -193,6 +193,7 @@ class Measuring(PlayerControl):
             sweep=self.sweep,
             live_level=self.live_level,
             progress=self._progress(),
+            recordings_kept=self.keep_recordings,
         )
 
     def measure(self) -> None:

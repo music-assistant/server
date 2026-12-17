@@ -64,6 +64,7 @@ from .constants import (
     CAPTURE_ROUTE,
     CORRECTION_FILENAME,
     EDITS_DIRNAME,
+    ENDED_FILENAME,
     ENDED_STATES,
     EQUALIZER_APO_FILENAME,
     IDLE_CLOSE_SECONDS,
@@ -81,12 +82,15 @@ from .constants import (
     SIGNAL_ROUTE_PREFIX,
     SPOTS_MAX,
     TEST_VOLUME_CAP,
+    UNSAVED_RECORDINGS_SECONDS,
     ErrorCode,
     SessionState,
     api_error,
 )
 from .models import StoredCalibration, StoredRoom
 from .profiles import PROFILE_ID_RE, ProfileStore, equalizer_apo, write_json
+
+PRUNE_UNSAVED_TASK_ID = "room_correction_prune_unsaved"
 
 if TYPE_CHECKING:
     from collections.abc import Buffer, Callable, Collection, Coroutine
@@ -171,6 +175,7 @@ class RoomCorrectionController(CoreController):
                 self.profiles.session_ids(),
             )
         self._kept_sessions = await asyncio.to_thread(_folder_names, self._sessions_dir(kept=True))
+        await self._prune_unsaved()
         self._unregister = [
             self.mass.webserver.register_dynamic_route(CAPTURE_ROUTE, self._handle_capture, "GET"),
             self.mass.webserver.register_dynamic_route(
@@ -211,6 +216,7 @@ class RoomCorrectionController(CoreController):
                 )
         if self._file_tasks:
             await asyncio.wait(self._file_tasks)
+        self.mass.cancel_timer(PRUNE_UNSAVED_TASK_ID)
 
     @api_command("room_correction/session/start", required_scope=Scope.CONFIG_PLAYERS_WRITE)
     async def start_session(
@@ -230,8 +236,8 @@ class RoomCorrectionController(CoreController):
             The volume step can raise it further.
         :param replace: End the session the player has, which is refused with `session_exists`
             otherwise.
-        :param keep_recordings: Keep the recordings of the measurement once its result is saved
-            as a profile, to download them as a zip.
+        :param keep_recordings: Keep the recordings of the measurement once the session ends,
+            to download them as a zip.
         """
         # scipy and the engine stay off the startup import graph and load off the event loop
         session_class: type[RoomCorrectionSession] = (
@@ -929,7 +935,7 @@ class RoomCorrectionController(CoreController):
         resume_music: bool = True,
     ) -> None:
         """
-        Cancel a session and delete its folder, with the recordings of its measurement.
+        Cancel a session and delete its folder, unless it keeps the recordings of its measurement.
 
         :param reason: Error code the cancelled session reports to its clients.
         :param resume_music: Resume the music that measuring stopped.
@@ -939,12 +945,26 @@ class RoomCorrectionController(CoreController):
             if self.sessions.pop(session.session_id, None) is None:
                 return
             self.mass.cancel_timer(_idle_task_id(session.session_id))
+            kept = session.keep_recordings and session.profile_id is None
+            if kept:
+                # marked first, so a player that is not given back in time at shutdown costs
+                # no recordings
+                await asyncio.to_thread(
+                    _mark_ended, session.session_dir, session.player_id, utc_timestamp()
+                )
             if session.state not in ENDED_STATES:
                 session.error = reason
                 await session.cancel(resume_music)
             await session.remove_previews()
             if session.profile_id is not None:
                 await asyncio.to_thread(shutil.rmtree, session.session_dir, ignore_errors=True)
+                return
+            if kept:
+                # a test signal whose removal failed is no recording
+                await asyncio.to_thread(
+                    Path(session.session_dir, PLAYING_SIGNAL_FILENAME).unlink, missing_ok=True
+                )
+                await self._prune_unsaved()
                 return
             self._kept_sessions.discard(session.session_id)
             await session.delete_folder()
@@ -959,6 +979,7 @@ class RoomCorrectionController(CoreController):
         for session in [s for s in self.sessions.values() if s.player_id == player_id]:
             await self._end_session(session, resume_music=False)
         await self._delete_kept_sessions(session_ids)
+        await self._prune_unsaved(removed_player_id=player_id)
 
     async def _delete_kept_sessions(self, session_ids: set[str]) -> None:
         """Delete the kept folders of measurements that no profile uses."""
@@ -966,6 +987,28 @@ class RoomCorrectionController(CoreController):
             self._kept_sessions.discard(session_id)
             await asyncio.to_thread(
                 shutil.rmtree, Path(self._sessions_dir(kept=True), session_id), ignore_errors=True
+            )
+
+    async def _prune_unsaved(self, removed_player_id: str | None = None) -> None:
+        """
+        Delete the kept measurements that ended without a saved profile, but the newest per player.
+
+        Each goes after `UNSAVED_RECORDINGS_SECONDS`, checked again when the next one expires.
+
+        :param removed_player_id: A removed player, whose measurements all go.
+        """
+        now = utc_timestamp()
+        deleted, next_expiry = await asyncio.to_thread(
+            _prune_unsaved_folders,
+            self._sessions_dir(kept=True),
+            self.profiles.session_ids() | set(self.sessions),
+            now,
+            removed_player_id,
+        )
+        self._kept_sessions -= deleted
+        if next_expiry is not None:
+            self.mass.call_later(
+                next_expiry - now, self._prune_unsaved, task_id=PRUNE_UNSAVED_TASK_ID
             )
 
     async def _replace_results(self, player_id: str) -> None:
@@ -1239,6 +1282,8 @@ def _delete_folders_without_profile(sessions_dir: str, saved: Collection[str]) -
     """
     Delete the kept session folders of measurements no profile was saved from (blocking).
 
+    A measurement that ended without a saved profile stays, `_prune_unsaved_folders` handles it.
+
     :param sessions_dir: The folder of the session folders.
     :param saved: The measurements a profile was saved from, whose folders stay.
     """
@@ -1246,8 +1291,62 @@ def _delete_folders_without_profile(sessions_dir: str, saved: Collection[str]) -
     if not folder.is_dir():
         return
     for child in folder.iterdir():
-        if child.is_dir() and child.name not in saved:
+        if child.is_dir() and child.name not in saved and _read_ended(child) is None:
             shutil.rmtree(child, ignore_errors=True)
+
+
+def _mark_ended(session_dir: str, player_id: str, ended_at: float) -> None:
+    """Mark a kept measurement that ended without a saved profile (blocking)."""
+    write_json(
+        os.path.join(session_dir, ENDED_FILENAME), {"player_id": player_id, "ended_at": ended_at}
+    )
+
+
+def _read_ended(session_dir: Path) -> tuple[str, float] | None:
+    """Return the player and end time of a kept measurement that ended unsaved (blocking)."""
+    try:
+        ended = json_loads(Path(session_dir, ENDED_FILENAME).read_text())
+    except OSError, ValueError:
+        return None
+    if not isinstance(ended, dict):
+        return None
+    player_id, ended_at = ended.get("player_id"), ended.get("ended_at")
+    if not isinstance(player_id, str) or not isinstance(ended_at, int | float):
+        return None
+    return player_id, float(ended_at)
+
+
+def _prune_unsaved_folders(
+    sessions_dir: str, in_use: Collection[str], now: float, removed_player_id: str | None
+) -> tuple[set[str], float | None]:
+    """
+    Delete the kept measurements that ended unsaved, but the newest per player (blocking).
+
+    :param sessions_dir: The folder of the session folders.
+    :param in_use: The sessions that are open or that a profile was saved from.
+    :param now: The current time, epoch seconds.
+    :param removed_player_id: A removed player, whose measurements all go.
+    :return: The deleted sessions and when the next one that stays expires.
+    """
+    folder = Path(sessions_dir)
+    if not folder.is_dir():
+        return set(), None
+    unsaved: list[tuple[float, str, Path]] = []
+    for child in folder.iterdir():
+        if child.is_dir() and child.name not in in_use and (ended := _read_ended(child)):
+            unsaved.append((ended[1], ended[0], child))
+    deleted: set[str] = set()
+    next_expiry: float | None = None
+    players_kept: set[str] = set()
+    for ended_at, player_id, child in sorted(unsaved, reverse=True):
+        expires = ended_at + UNSAVED_RECORDINGS_SECONDS
+        if player_id in players_kept or player_id == removed_player_id or expires <= now:
+            shutil.rmtree(child, ignore_errors=True)
+            deleted.add(child.name)
+            continue
+        players_kept.add(player_id)
+        next_expiry = expires if next_expiry is None else min(next_expiry, expires)
+    return deleted, next_expiry
 
 
 def _files_in(folder: Path) -> list[Path]:
