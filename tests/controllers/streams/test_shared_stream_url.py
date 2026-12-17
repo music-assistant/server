@@ -8,6 +8,7 @@ from music_assistant_models.enums import MediaType
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.controllers.streams import StreamsController
+from tests.common import use_queue_id_binding
 
 MEMBER_URL = "http://mass:8097/ugp/ugp_1.mp3?player_id=member-1"
 
@@ -23,6 +24,7 @@ def _controller(
     """
     controller = StreamsController.__new__(StreamsController)
     controller.mass = mass = MagicMock()
+    use_queue_id_binding(mass.player_queues)
     mass.players.get_output_protocol.return_value = member_protocol
     group_protocol = MagicMock()
     group_protocol.get_shared_stream_url.return_value = shared_stream_url

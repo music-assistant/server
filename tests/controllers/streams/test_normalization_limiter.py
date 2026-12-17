@@ -21,6 +21,7 @@ from music_assistant_models.streamdetails import StreamDetails
 
 import music_assistant.controllers.streams.audio as audio_mod
 from music_assistant.controllers.streams.audio import StreamsAudio
+from tests.common import use_queue_id_binding
 
 PCM_FORMAT = AudioFormat(
     content_type=ContentType.PCM_F32LE,
@@ -149,6 +150,7 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> _Harness:
     test_harness.mass.streams.audio_analysis.get_audio_analysis = AsyncMock(return_value=None)
     test_harness.mass.config.get_player_config = AsyncMock(return_value=MagicMock())
     test_harness.mass.player_queues.queue_data_or_none.return_value = None
+    use_queue_id_binding(test_harness.mass.player_queues)
     return test_harness
 
 

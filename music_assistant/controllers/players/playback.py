@@ -120,7 +120,11 @@ class PlaybackMixin(_PlayerControllerBase):
             # a player that is not paused resumes its queue, and so does one paused on a
             # stream its queue has since ended; any other paused player is unpaused
             source = player.active_source
-            if (active_queue := self.mass.player_queues.get(source or player_id)) and (
+            if (
+                active_queue := self.mass.player_queues.get(
+                    self.queue_id_for_source(player_id, source)
+                )
+            ) and (
                 player.playback_state != PlaybackState.PAUSED
                 or self.mass.player_queues.has_lost_paused_stream(active_queue.queue_id)
             ):
@@ -752,8 +756,10 @@ class PlaybackMixin(_PlayerControllerBase):
         # the server or has already checked that the user can address the player.
         if (
             active_queue := self.get_active_queue(player)
-        ) and active_queue.queue_id == player.player_id:
-            await self.mass.player_queues._handle_stop(player.player_id, pause=pause)
+        ) and active_queue.queue_id == self.mass.player_queues.queue_id_for(player.player_id):
+            await self.mass.player_queues._handle_stop(
+                self.mass.player_queues.queue_id_for(player.player_id), pause=pause
+            )
             return
         await self._handle_cmd_stop(player.player_id)
 
@@ -774,7 +780,7 @@ class PlaybackMixin(_PlayerControllerBase):
         # skip auto-play since we're about to start playback
         await self._power_on_for_playback(player, skip_auto_play=True)
         # Redirect to queue controller if it is active
-        if active_queue := self.mass.player_queues.get(source or player_id):
+        if active_queue := self.mass.player_queues.get(self.queue_id_for_source(player_id, source)):
             await self.mass.player_queues.resume(active_queue.queue_id)
             return
         # try to handle command on player directly
@@ -796,7 +802,7 @@ class PlaybackMixin(_PlayerControllerBase):
             await self._handle_play_media(player.player_id, media)
             return
         # fallback: just try to resume queue playback
-        await self.mass.player_queues.resume(player.player_id)
+        await self.mass.player_queues.resume(self.mass.player_queues.queue_id_for(player.player_id))
 
     async def _handle_play_media(self, player_id: str, media: PlayerMedia) -> None:
         """

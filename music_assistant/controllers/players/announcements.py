@@ -466,9 +466,11 @@ class AnnouncementsMixin(_PlayerControllerBase):
         held_queue_id = player.extra_data.pop(ATTR_ANNOUNCEMENT_HELD_QUEUE, None)
         if held_queue_id is not None:
             self._release_held_queue(player, held_queue_id)
-        if held_queue_id != player.player_id:
+        if held_queue_id != self.mass.player_queues.queue_id_for(player.player_id):
             # the queue of the player followed its player again too, held or not
-            self.mass.player_queues.release_after_announcement(player.player_id)
+            self.mass.player_queues.release_after_announcement(
+                self.mass.player_queues.queue_id_for(player.player_id)
+            )
         # the idle power off counts from here, also after a native announcement that
         # leaves the playback state as it was
         player.extra_data.pop(ATTR_IDLE_SINCE, None)

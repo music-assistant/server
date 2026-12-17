@@ -149,7 +149,12 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
             (player := protocol.player) is not None
             and player.session_only
             and player.attached_protocols.keys() == {protocol_id}
-            and (queue := self.mass.player_queues.get(player.player_id)) is not None
+            and (
+                queue := self.mass.player_queues.get(
+                    self.mass.player_queues.queue_id_for(player.player_id)
+                )
+            )
+            is not None
             and queue.items
         ):
             # a player that was played on is kept like one the user changed, before its

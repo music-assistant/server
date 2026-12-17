@@ -116,12 +116,13 @@ class PlayerMergingMixin(_PlayerControllerBase):
         player_id = player.player_id
         if (
             self.get_playback_owner(player) is not player
-            or player.active_source != player_id
+            or player.active_source
+            not in (player_id, self.mass.player_queues.queue_id_for(player_id))
             or player.playback_state == PlaybackState.IDLE
         ):
             return
         try:
-            await self.mass.player_queues.stop(player_id)
+            await self.mass.player_queues.stop(self.mass.player_queues.queue_id_for(player_id))
         except Exception:
             self.logger.exception("Error stopping %s before it is merged", player.name)
 
@@ -641,7 +642,9 @@ class PlayerMergingMixin(_PlayerControllerBase):
             )
             or (isinstance(dsp, dict) and dsp.get("enabled"))
             or config.get(f"{CONF_PLAYER_QUEUES}/{player_id}") is not None
-            or self.mass.player_queues.items(player_id, limit=1)
+            or self.mass.player_queues.items(
+                self.mass.player_queues.queue_id_for(player_id), limit=1
+            )
             or state.playback_state != PlaybackState.IDLE
             or self._is_group_member(player_id)
             or state.synced_to
