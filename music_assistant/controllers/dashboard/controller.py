@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
+from weakref import WeakValueDictionary
 
 from music_assistant_models.auth import Scope
 from music_assistant_models.dashboard import DashboardDevice, DashboardSession
@@ -83,6 +85,7 @@ class DashboardController(CoreController):
         self.manifest.description = "Casts Music Assistant dashboards to display devices."
         self.manifest.documentation = CORE_DOCS_URL
         self._dashboards: dict[str, _RegisteredDashboard] = {}
+        self._operation_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         # casts on screen, listed as sessions
         self._casts: dict[str, _Cast] = {}
         # launches in flight; each one suspends the key of the cast it replaces
@@ -199,53 +202,16 @@ class DashboardController(CoreController):
         :raises InvalidCommand: If dashboard_id is unknown, doesn't support this dashboard,
             or the dashboard/player_id combination isn't routable.
         """
-        registration = self._dashboards.get(dashboard_id)
-        if registration is None:
-            msg = f"Unknown dashboard: {dashboard_id}"
-            raise InvalidCommand(msg)
-        if dashboard not in registration.device.supported_types:
-            msg = f"Dashboard {dashboard_id} does not support {dashboard}"
-            raise InvalidCommand(msg)
-        # validate intent up-front so both branches below reject it identically
-        self._dashboard_route(dashboard, player_id)
-
-        session = DashboardSession(
-            dashboard_id=dashboard_id,
-            name=registration.device.name,
-            dashboard=dashboard,
-            player_id=player_id,
-        )
-        user = get_current_user()
-        # a fresh key per show, so a replaced cast's url stops working; the viewer can be up
-        # with it before the launch returns, and must read this caster's preferences
-        cast = _Cast(
-            session=session,
-            viewer_key=secrets.token_urlsafe(VIEWER_KEY_BYTES),
-            owner_id=user.user_id if user else None,
-        )
-        self._pending_casts[dashboard_id] = cast
-
-        try:
-            if registration.on_show is not None:
-                # the consumer resolves its own url if needed; raises before showing on failure
-                await registration.on_show(dashboard, player_id)
-            else:
-                # API registration: url-based clients resolve their own url via `dashboard/get_url`
-                self.mass.signal_event(
-                    EventType.DASHBOARD_SHOW, object_id=dashboard_id, data=session
-                )
-        except BaseException:
-            # the previous cast is still on screen and gets its key back
-            if self._pending_casts.get(dashboard_id) is cast:
-                del self._pending_casts[dashboard_id]
-            raise
-
-        # a hide or a newer show during the launch took the slot
-        if self._pending_casts.get(dashboard_id) is not cast:
-            return
-        del self._pending_casts[dashboard_id]
-        self._casts[dashboard_id] = cast
-        self._signal_sessions_updated()
+        async with self._operation_locks.setdefault(dashboard_id, asyncio.Lock()):
+            registration = self._dashboards.get(dashboard_id)
+            if registration is None:
+                msg = f"Unknown dashboard: {dashboard_id}"
+                raise InvalidCommand(msg)
+            if dashboard not in registration.device.supported_types:
+                msg = f"Dashboard {dashboard_id} does not support {dashboard}"
+                raise InvalidCommand(msg)
+            self._dashboard_route(dashboard, player_id)
+            await self._launch_cast(registration, dashboard, player_id)
 
     @api_command("dashboard/hide", required_scope=Scope.USERS_INVITE)
     async def hide_dashboard(self, dashboard_id: str) -> None:
@@ -255,9 +221,9 @@ class DashboardController(CoreController):
         :param dashboard_id: Id of a registered dashboard endpoint, as returned
             by `dashboard/dashboards`.
         """
-        registration = self._dashboards.get(dashboard_id)
-        if registration is not None:
-            if registration.on_hide is not None:
+        async with self._operation_locks.setdefault(dashboard_id, asyncio.Lock()):
+            registration = self._dashboards.get(dashboard_id)
+            if registration is not None and registration.on_hide is not None:
                 try:
                     await registration.on_hide()
                 except MusicAssistantError:
@@ -265,11 +231,11 @@ class DashboardController(CoreController):
                     self.logger.debug(
                         "Dashboard %s could not hide its dashboard", dashboard_id, exc_info=True
                     )
-            else:
+            elif registration is not None:
                 self.mass.signal_event(EventType.DASHBOARD_HIDE, object_id=dashboard_id)
 
-        self._forget_session(dashboard_id)
-        self._signal_sessions_updated()
+            self._forget_session(dashboard_id)
+            self._signal_sessions_updated()
 
     @api_command("dashboard/viewer_preferences", required_scope=Scope.PROVIDERS_READ)
     async def get_viewer_preferences(
@@ -497,6 +463,37 @@ class DashboardController(CoreController):
         channel = self._frontend_channel()
         return f"{APP_MA_HOST}/{channel}/?{urlencode(query)}"
 
+    async def _launch_cast(
+        self, registration: _RegisteredDashboard, dashboard: DashboardType, player_id: str | None
+    ) -> None:
+        """Launch a cast and publish its session only after the device accepts it."""
+        dashboard_id = registration.device.dashboard_id
+        session = DashboardSession(
+            dashboard_id=dashboard_id,
+            name=registration.device.name,
+            dashboard=dashboard,
+            player_id=player_id,
+        )
+        user = get_current_user()
+        cast = _Cast(
+            session=session,
+            viewer_key=secrets.token_urlsafe(VIEWER_KEY_BYTES),
+            owner_id=user.user_id if user else None,
+        )
+        if registration.on_show is not None:
+            # The viewer can request preferences before the device finishes launching.
+            self._pending_casts[dashboard_id] = cast
+            try:
+                await registration.on_show(dashboard, player_id)
+            finally:
+                pending = self._pending_casts.pop(dashboard_id, None)
+            if pending is None:  # the device unregistered during launch
+                return
+        else:
+            self.mass.signal_event(EventType.DASHBOARD_SHOW, object_id=dashboard_id, data=session)
+        self._casts[dashboard_id] = cast
+        self._signal_sessions_updated()
+
     def _can_resolve_url_for_caller(
         self, dashboard: DashboardType, player_id: str | None
     ) -> tuple[bool, str | None]:
@@ -510,6 +507,7 @@ class DashboardController(CoreController):
         """
         client_id = get_current_client_id()
         if client_id is not None:
+            match_id = None
             for dashboard_id, registration in self._dashboards.items():
                 if registration.client_id != client_id:
                     continue
@@ -521,7 +519,12 @@ class DashboardController(CoreController):
                     continue
                 if dashboard == DashboardType.NOW_PLAYING and session.player_id != player_id:
                     continue
-                return True, dashboard_id
+                if match_id is not None:
+                    # The connection may show this dashboard, but we cannot tell which display.
+                    return True, None
+                match_id = dashboard_id
+            if match_id is not None:
+                return True, match_id
 
         user = get_current_user()
         if user is not None and has_scope(user, Scope.USERS_INVITE):

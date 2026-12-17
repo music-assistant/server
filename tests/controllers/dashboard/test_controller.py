@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -811,56 +812,95 @@ async def test_failed_show_leaves_the_previous_cast_its_key_and_owner() -> None:
     assert not await _viewer_prefs_allowed(controller, keys[1])
 
 
-async def test_failed_show_after_a_hide_mid_launch_restores_nothing() -> None:
-    """A dashboard hidden while the launch ran stays cleared when the launch then fails."""
+@pytest.mark.parametrize("fail", [False, True])
+async def test_hide_during_launch_stays_hidden(fail: bool) -> None:
+    """A hide waits for the device to finish launching, even when the launch fails."""
+    controller = _make_controller()
+    _add_cast(controller)
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def on_show(_dashboard: DashboardType, _player_id: str | None) -> None:
+        started.set()
+        await finish.wait()
+        if fail:
+            raise MusicAssistantError("launch failed")
+
+    _register_endpoint(controller, on_show)
+    launch = asyncio.create_task(controller.show_dashboard("dash1", DashboardType.PARTY))
+    await started.wait()
+    hide = asyncio.create_task(controller.hide_dashboard("dash1"))
+    await asyncio.sleep(0)
+    finish.set()
+    assert not hide.done()
+    if fail:
+        with pytest.raises(MusicAssistantError):
+            await launch
+    else:
+        await launch
+    await hide
+
+    assert "dash1" not in controller._casts
+    assert "dash1" not in controller._pending_casts
+
+
+async def test_slow_hide_cannot_clear_a_new_cast() -> None:
+    """A show queued behind a slow hide keeps its session and viewer key."""
     controller = _make_controller()
     keys: list[str] = []
     _register_resolving_endpoint(controller, keys)
     await controller.show_dashboard("dash1", DashboardType.PARTY)
+    started = asyncio.Event()
+    finish = asyncio.Event()
 
-    async def hidden_then_failing_on_show(
-        _dashboard: DashboardType, _player_id: str | None
-    ) -> None:
-        await _resolve_key(controller)
-        await controller.hide_dashboard("dash1")
-        raise MusicAssistantError("launch failed")
+    async def on_hide() -> None:
+        started.set()
+        await finish.wait()
 
-    controller._dashboards["dash1"].on_show = hidden_then_failing_on_show
-    with pytest.raises(MusicAssistantError):
-        await controller.show_dashboard("dash1", DashboardType.PARTY)
+    controller._dashboards["dash1"].on_hide = on_hide
+    hide = asyncio.create_task(controller.hide_dashboard("dash1"))
+    await started.wait()
+    launch = asyncio.create_task(controller.show_dashboard("dash1", DashboardType.PARTY))
+    await asyncio.sleep(0)
+    finish.set()
+    await asyncio.gather(hide, launch)
+    assert await _viewer_prefs_allowed(controller, keys[1])
+    assert not await _viewer_prefs_allowed(controller, keys[0])
 
-    assert "dash1" not in controller._casts
-    assert "dash1" not in controller._pending_casts
 
-
-async def test_a_launch_completing_after_a_hide_stays_hidden() -> None:
-    """A launch that succeeds after a hide during it does not bring the cast back."""
+@pytest.mark.parametrize("fail", [False, True])
+async def test_overlapping_shows_keep_the_last_successful_cast(fail: bool) -> None:
+    """The first launch stays active if the queued replacement fails."""
     controller = _make_controller()
-
-    async def hidden_on_show(_dashboard: DashboardType, _player_id: str | None) -> None:
-        await controller.hide_dashboard("dash1")
-
-    _register_endpoint(controller, hidden_on_show)
-
-    await controller.show_dashboard("dash1", DashboardType.PARTY)
-
-    assert "dash1" not in controller._casts
-    assert "dash1" not in controller._pending_casts
-
-
-async def test_a_launch_completing_after_a_newer_show_keeps_the_newer_cast() -> None:
-    """A stale launch completion never overwrites the cast that replaced it."""
-    controller = _make_controller()
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    shown: list[DashboardType] = []
 
     async def on_show(dashboard: DashboardType, _player_id: str | None) -> None:
         if dashboard == DashboardType.PARTY:
-            await controller.show_dashboard("dash1", DashboardType.MUSIC_QUIZ)
+            started.set()
+            await finish.wait()
+        elif fail:
+            raise MusicAssistantError("launch failed")
+        shown.append(dashboard)
 
     _register_endpoint(controller, on_show)
 
-    await controller.show_dashboard("dash1", DashboardType.PARTY)
-
-    assert controller._casts["dash1"].session.dashboard == DashboardType.MUSIC_QUIZ
+    first = asyncio.create_task(controller.show_dashboard("dash1", DashboardType.PARTY))
+    await started.wait()
+    second = asyncio.create_task(controller.show_dashboard("dash1", DashboardType.MUSIC_QUIZ))
+    await asyncio.sleep(0)
+    finish.set()
+    await first
+    if fail:
+        with pytest.raises(MusicAssistantError):
+            await second
+    else:
+        await second
+    assert shown == (
+        [DashboardType.PARTY] if fail else [DashboardType.PARTY, DashboardType.MUSIC_QUIZ]
+    )
+    assert controller._casts["dash1"].session.dashboard == shown[-1]
     assert "dash1" not in controller._pending_casts
 
 
@@ -1130,6 +1170,23 @@ async def test_get_url_for_dashboard_allows_owner_with_matching_session() -> Non
     route_query = _route_query(url)
     assert route_query["dashboard_id"] == "dash1"
     assert route_query[VIEWER_KEY_PARAM] == VIEWER_KEY
+
+
+async def test_get_url_omits_preferences_for_ambiguous_display() -> None:
+    """Two matching displays on one connection cannot be told apart by get_url."""
+    controller = _make_controller()
+    with (
+        patch(
+            "music_assistant.controllers.dashboard.controller.get_current_client_id",
+            return_value="bridge",
+        ),
+        patch.object(DashboardController, "_get_dashboard_code", AsyncMock(return_value="code")),
+    ):
+        for name in ("left", "right"):
+            await controller.register_dashboard(name, name)
+            _add_cast(controller, name, owner_id=name, viewer_key=name)
+        url = await controller.get_url_for_dashboard(DashboardType.PARTY, prefer_local=True)
+    assert _query(url) == {"dashboard": "code", "path": "/party"}
 
 
 async def test_get_url_for_dashboard_rejects_owner_without_session() -> None:
