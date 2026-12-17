@@ -787,11 +787,14 @@ async def test_other_media_started_during_a_test_signal_keeps_playing(
     mass: MusicAssistant,
     controller: RoomCorrectionController,
     player: PlayerDouble,
+    overrides: list[Any],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A player that plays other media ends the step, and the session leaves it as it is."""
+    """A player that plays other media ends the step, and the session leaves it with its DSP."""
     queue = music_queue(PlaybackState.PLAYING)
     monkeypatch.setattr(mass.player_queues, "get_active_queue", lambda _player_id: queue)
+    follow_dsp_change = AsyncMock()
+    monkeypatch.setattr(mass.config, "follow_dsp_change", follow_dsp_change)
     capture = FakeCapture()
     session = await start_session(controller, capture, volume=35)
     await measure_step(session)
@@ -813,6 +816,8 @@ async def test_other_media_started_during_a_test_signal_keeps_playing(
     assert cast("AsyncMock", mass.players.cmd_stop).await_count == stops
     cast("AsyncMock", mass.player_queues.play_index).assert_not_awaited()
     assert player.state.volume_level == 35
+    assert overrides[-1] is False
+    follow_dsp_change.assert_awaited_once_with(PLAYER_ID)
 
 
 async def test_player_that_joins_a_group_during_a_test_signal_ends_the_step_as_grouped(
