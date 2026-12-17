@@ -911,7 +911,8 @@ too.
 An AirPlay receiver that reports only the address of its host joined the Kitchen speaker's
 player. The user takes it off: it gets a new player, Studio, available with its AirPlay output,
 and clients are told about it and its queue. Kitchen keeps its id, name and own output, and an
-output choice that named the receiver falls back to its default. Found again, also after a
+output choice that named the receiver falls back to its default. Kitchen also keeps its queue with
+what is in it, and Studio starts with an empty queue of its own. Found again, also after a
 restart, the receiver goes to its new player. When the user merges the two players, the receiver
 is back on Kitchen.
 
@@ -919,6 +920,7 @@ is back on Kitchen.
   shairport-sync next to Squeezelite.
 - Proven by:
   - `tests/controllers/players/test_unlink.py::test_unlinked_protocol_gets_a_player_of_its_own`
+  - `tests/controllers/players/test_unlink.py::test_unlinked_protocol_leaves_the_queue_with_its_player`
   - `tests/controllers/players/test_unlink.py::test_unlinked_protocol_stays_on_its_player`
   - `tests/controllers/players/test_unlink.py::test_unlink_then_merge_back_puts_the_protocol_back`
 
