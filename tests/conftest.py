@@ -27,13 +27,31 @@ from music_assistant.helpers.compare import set_keep_remasters_apart
 from music_assistant.mass import MusicAssistant
 from music_assistant.testing import full_mass_context
 from tests.common import utf8_safe
+from tests.distinct_queue_ids import DistinctQueueIdsPlugin
 
 NUMBA_CACHE_DIR = pytest.StashKey[tempfile.TemporaryDirectory[str]]()
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    """Add the options of this test suite."""
+    parser.addoption(
+        "--distinct-queue-ids",
+        action="store_true",
+        default=False,
+        help=(
+            "Check that queue and player ids cross through the binding of the queue controller "
+            "(queue_id_for, player_id_for): give the queue of player X the id 'queueof_X', fail "
+            "a test in which a queue id reaches the player registry or the player locks of the "
+            "players controller, and list at the end where a queue was looked up by a player "
+            "id. Tests that use one id for both fail in this mode for that reason alone. See "
+            "music_assistant/controllers/player_queues/README.md."
+        ),
+    )
+
+
 def pytest_configure(config: pytest.Config) -> None:
     """
-    Give this test process its own numba kernel cache.
+    Give this test process its own numba kernel cache, and start the queue id mode if asked.
 
     librosa compiles its numba kernels with ``cache=True`` into a directory shared by
     every process on the machine. numba updates that cache's index non-atomically, so
@@ -45,6 +63,9 @@ def pytest_configure(config: pytest.Config) -> None:
     config.stash[NUMBA_CACHE_DIR] = cache_dir
     # numba reads this once, when it is imported; nothing here imports it that early.
     os.environ["NUMBA_CACHE_DIR"] = cache_dir.name
+    # before collection, so the stand-ins that copy the binding at import get the mode's too
+    if config.getoption("distinct_queue_ids"):
+        config.pluginmanager.register(DistinctQueueIdsPlugin(), "distinct-queue-ids")
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
