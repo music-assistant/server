@@ -786,33 +786,57 @@ async def test_the_loudness_of_an_album_is_worked_out_from_what_the_queue_plays_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("album", "previous_started", "previous_loudness_album", "expected"),
+    "preference",
     [
-        pytest.param(ALBUM, True, None, [], id="it started without the album's value"),
-        pytest.param(ALBUM, True, ALBUM_LOUDNESS, ["volume=-2.0dB"], id="it started with it"),
-        pytest.param(ALBUM, False, None, ["volume=-2.0dB"], id="it was skipped before it started"),
-        pytest.param(OTHER_ALBUM, True, None, ["volume=-2.0dB"], id="it is of another album"),
+        pytest.param(VolumeNormalizationMode.FALLBACK_DYNAMIC, id="automatic"),
+        pytest.param(VolumeNormalizationMode.MEASUREMENT_ONLY, id="measured loudness"),
+        pytest.param(VolumeNormalizationMode.FALLBACK_FIXED_GAIN, id="fallback fixed gain"),
     ],
 )
-async def test_an_album_run_plays_on_as_it_started(
+async def test_an_album_run_that_started_without_its_loudness_plays_on_without_it(
+    harness: _Harness, preference: VolumeNormalizationMode
+) -> None:
+    """The album's value, known once its earlier tracks are measured, waits for the next play."""
+    harness.preference = preference
+    previous = harness.album_item()
+    queue_item = harness.album_item()
+    harness.queue = [previous, queue_item]
+    harness.album_loudness.return_value = None
+    started_with = await harness.stream_filters(previous)
+    harness.album_loudness.return_value = ALBUM_LOUDNESS
+
+    assert await harness.stream_filters(queue_item) == started_with
+    assert queue_item.streamdetails.loudness_album is None
+    harness.album_loudness.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("album", "previous_plays", "previous_loudness_album"),
+    [
+        pytest.param(ALBUM, True, ALBUM_LOUDNESS, id="it started with the album's value"),
+        pytest.param(ALBUM, False, None, id="it was skipped before it started"),
+        pytest.param(OTHER_ALBUM, True, None, id="it is of another album"),
+    ],
+)
+async def test_a_track_plays_at_the_loudness_of_its_album_after_an_item_that_did_not_hold_it_back(
     harness: _Harness,
     album: ItemMapping,
-    previous_started: bool,
+    previous_plays: bool,
     previous_loudness_album: float | None,
-    expected: list[str],
 ) -> None:
-    """A track plays without the album's value when the item before it in the run did."""
+    """Only an item of the run before it that started without the album's value holds it back."""
     harness.preference = VolumeNormalizationMode.MEASUREMENT_ONLY
+    previous = _played_from(harness.album_item(), _track("a0"), album)
     queue_item = harness.album_item()
-    previous = _played_from(MagicMock(), _track("a0"), album)
-    previous.streamdetails = harness.stream_details()
-    previous.streamdetails.loudness_album = previous_loudness_album
-    if previous_started:
-        previous.streamdetails.volume_normalization_gain_correct = 0.0
     harness.queue = [previous, queue_item]
+    harness.album_loudness.return_value = previous_loudness_album
+    if previous_plays:
+        await harness.stream_filters(previous)
+    harness.album_loudness.return_value = ALBUM_LOUDNESS
 
-    assert await harness.stream_filters(queue_item) == expected
-    assert harness.album_loudness.await_count == (1 if expected else 0)
+    assert await harness.stream_filters(queue_item) == ["volume=-2.0dB"]
+    assert queue_item.streamdetails.loudness_album == ALBUM_LOUDNESS
 
 
 @pytest.mark.asyncio

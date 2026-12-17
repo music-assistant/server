@@ -12,6 +12,7 @@ import asyncio
 import logging
 import os
 import time
+import weakref
 from collections import OrderedDict, deque
 from collections.abc import AsyncGenerator, Callable, Iterable, Iterator, Sequence
 from contextlib import aclosing, nullcontext, suppress
@@ -972,6 +973,9 @@ class StreamsAudio:
         self.logger = logging.getLogger(f"{MASS_LOGGER_NAME}.streams.audio")
         # the gains of the items that play with Automatic normalization on an estimate
         self.item_gains = ItemGains()
+        # the ids of the stream details of the items played as part of an album that started
+        # playing; an id leaves with its stream details
+        self._album_items_started: set[int] = set()
         self._crossfade_handover: dict[str, CrossfadeHandover] = {}
         # queue_id -> (item the fade is being built for, set once its data is stored).
         # The speaker asks for the next item's url before the outgoing stream is done,
@@ -3729,6 +3733,12 @@ class StreamsAudio:
             streamdetails.volume_normalization_mode = self._resolve_normalization_mode(
                 streamdetails, streamdetails.queue_id
             )
+        if streamdetails.prefer_album_loudness and (key := id(streamdetails)) not in (
+            self._album_items_started
+        ):
+            # the next item of its album run plays as this one started
+            self._album_items_started.add(key)
+            weakref.finalize(streamdetails, self._album_items_started.discard, key)
         if (
             loudness_estimate is not None
             and streamdetails.volume_normalization_mode != VolumeNormalizationMode.DYNAMIC
@@ -3848,8 +3858,7 @@ class StreamsAudio:
                 and (played_from := played_as_part_of_album(previous)) is not None
                 and played_from.uri == album.uri
                 and (details := previous.streamdetails) is not None
-                # the gain is set once the item starts playing
-                and details.volume_normalization_gain_correct is not None
+                and id(details) in self._album_items_started
                 and details.loudness_album is None
             ):
                 # the rest of an album run plays as the run started, so it keeps its balance
