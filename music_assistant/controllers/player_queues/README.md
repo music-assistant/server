@@ -97,21 +97,25 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
 - **Ids cross through the binding.** A `PlayerQueue` belongs to one player (a leaf player, a
   group player, or a sync leader). Wherever code goes from a queue to its player or back, it maps
   the id with `queue_id_for(player_id)` or `player_id_for(queue_id)`, so provider and transport
-  commands for a queue target the correct player. The binding returns the id it is given: a
-  queue has its player's id, and every per-queue record on the controller and the cache entries
-  are keyed by that id.
+  commands for a queue target the correct player. Both take an exact id and return an id they do
+  not know as it is; a legacy id of a player is not resolved. Every per-queue record on the
+  controller, the saved queue in the cache and the queue settings are keyed by the queue id.
 
-  So a crossing that skips the binding still works. To check one, run the tests that reach it
-  with `pytest --distinct-queue-ids`: the queue of player `X` then has the id `queueof_X`. A test
-  fails when a queue id reaches the player registry or a player lock of the players controller,
-  and the summary at the end of the run lists each place that looked up a queue by a player id.
-  A few places take a player id on purpose (`queue_data_or_none`, `_resolve_queue_id` and the
-  play action), and tests that use one id for both fail in this mode for that reason alone, so
-  read a failure before you take it for a miss. The ids differ for a player that the binding
-  finds in the registry of the players controller: on a real server, and in a stand-in that
-  holds a players controller with a registry of its own. A mocked players controller keeps them
-  equal. So the mode checks a crossing only when a test reaches it with an id that came from the
-  binding, not one that is tested with mocks or with ids the test wrote out itself.
+  A queue has its player's id, unless it has an id of its own (`mq_` and 16 hex characters),
+  linked to its player as described under [State and Persistence](#state-and-persistence). The
+  switch that gives a queue such an id (`_mint_queue_ids`) is off, so on a server today every
+  queue has its player's id and a crossing that skips the binding still works.
+
+  To check one, run the tests that reach it with `pytest --distinct-queue-ids`. That turns the
+  switch on: a player that registers gets a queue id of its own, and a test that builds a queue
+  by hand gives it one with `bind_queue_id` (`tests/common.py`). A test fails when a key shaped
+  like a queue id reaches the player registry or a player lock of the players controller, and
+  the summary at the end of the run lists each place that looked up a queue by a player id. A
+  few places take a player id on purpose (`queue_data_or_none`, `_resolve_queue_id` and the play
+  action), and tests that use one id for both fail in this mode for that reason alone, so read a
+  failure before you take it for a miss. A mocked queue controller, or a stand-in that only
+  copies the lookups (`UnlinkedQueueIds` in `tests/common.py`), keeps the ids equal, so the mode
+  checks a crossing only when a test reaches it with an id that came from the binding.
 
   An API client knows a queue only by the id of its player: the webserver names each queue that
   way when it serializes a result or an event for a client (see "What a Client Receives" in the
@@ -201,8 +205,56 @@ still holds is restored in its place as an unavailable item, which playback skip
 player registration `PlayerQueueData.from_cache` restores both, recomputes the dynamic-source flag,
 resets the play-action-in-progress flag in case the server was killed mid-action and drops the
 hold of an announcement (the runtime-only fields reset to their defaults); a queue without a
-pinned override then follows the global Autoplay and crossfade defaults. On permanent player
-removal the whole record and both cache entries are dropped.
+pinned override then follows the global Autoplay and crossfade defaults.
+
+**The link between a player and a queue id of its own.** The config tree `player_queue_ids`
+stores `{player_id: queue_id}` for each queue with an id of its own; the controller loads it at
+setup into two maps, one per direction. Only a string of the right shape that no other player
+uses is kept; any other entry is dropped with a warning, and the player gets a new id at its next
+registration. While the switch is off, no queue gets an id of its own and nothing is written to
+the tree, so `settings.json` and the cache hold exactly what they held before the link existed; a
+link loaded from disk is still honoured.
+
+With the switch on, the players controller calls `ensure_queue_id` before the first state of a
+player is calculated, so the player has its queue id from its first update on. A player without a
+link gets a new id there, which is no stored player id and no id in the live or dropped links,
+and the link is written to disk at once: the queue may save rows under the new id within seconds,
+and a crash must never leave rows that no stored link points at.
+
+An older server, or one that ran before the link existed, keeps a queue under its player's id.
+`on_player_register` moves that to the queue id before it restores the queue, and setup does the
+same for the settings of a player that already has a link:
+
+- the queue settings `player_queues/<player id>` replace those under the queue id, with
+  `queue_id` set to it; settings that are no mapping are dropped;
+- the saved queue moves only when there is a state row under the player id. When the player id
+  has a state but no items and the queue id has items, an older server only started the queue
+  empty after a downgrade, so that state row is deleted and the queue keeps what it had.
+  Otherwise the config is saved first (awaited), and then the cache controller's `move_entries`
+  replaces the rows under the queue id by those under the player id in two committed statements,
+  a `DELETE` and an `UPDATE` of the key, without decoding the rows; their expiry and persistent
+  flag stay. An items row without a state row stays under the player id until the player goes;
+- `PlayerQueueData.from_cache` then writes the queue id into the queue and each of its items as it
+  builds them.
+
+Each step is idempotent and a crash at any point converges at the next start: the link and the
+settings are on disk before a row moves, and a move cut off after its `DELETE` finds the rows
+still under the player id. A broken settings node gives the default settings, a broken saved
+queue an empty queue, one without the other, and neither keeps the player from registering.
+The cost is one `get_expiration` per registering player with nothing under its player id, and
+one awaited save of `settings.json` per player whose saved queue moves, once.
+
+**Removal.** A player removed for good loses its saved queue under its queue id and its player id
+(`purge_saved_queue_of_player`), and its queue settings under both ids and its link
+(`forget_queue_config`). A merge saves the config change before it deletes the absorbed queue's
+rows; a removal by the user drops the live queue and its rows before the config. Both take the
+exact player id, never a legacy id, so a removal that runs after the legacy id index was rebuilt
+never touches the queue of the player that now answers to the removed id. A dropped link stays
+known in memory until the server stops (a retired map per direction), so late events and the
+removal steps that run after the config change still find the other id. A browser or app player
+that is dropped when it disconnects loses its saved queue, and also its link when its queue has no
+stored settings; with settings, the link stays and the player gets them back when it returns. A
+disabled player keeps its link, its settings and its saved queue.
 
 `snapshot` returns a copy of a queue's content (its items and position, shuffle, sources,
 Autoplay seeds, credited albums, play-next picks and user; not its settings), detached from the
