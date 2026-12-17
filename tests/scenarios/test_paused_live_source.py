@@ -419,7 +419,7 @@ async def test_other_media_takes_the_place_of_a_paused_live_source(
     live_source.provider.on_source_released.assert_awaited_once_with(SOURCE_ID, player_id)
     state = _state(scenario, player_id)
     assert state.playback_state == PlaybackState.PLAYING
-    assert state.active_source == player_id
+    assert state.active_source == scenario.mass.player_queues.queue_id_for(player_id)
     # past the pause timeout, which no longer counts
     await scenario.advance(DEFAULT_PAUSE_TIMEOUT)
     assert _state(scenario, player_id).playback_state == PlaybackState.PLAYING
