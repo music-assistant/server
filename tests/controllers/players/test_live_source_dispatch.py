@@ -32,7 +32,7 @@ from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
 from music_assistant.models.player import PlayerMedia
 from music_assistant.models.plugin import PluginProvider
-from tests.common import MockProtocol, MockProvider, attach_mock
+from tests.common import MockProtocol, MockProvider, attach_mock, use_queue_id_binding
 
 PLAYER_ID = "player_1"
 PROVIDER_INSTANCE = "spotify_connect--abc"
@@ -67,6 +67,7 @@ def _controller(source: AudioSource | None) -> tuple[Any, MagicMock]:
     """Build a controller with (or without) a live source on PLAYER_ID."""
     mass = MagicMock()
     mass.config.get_raw_core_config_value.return_value = "INFO"
+    use_queue_id_binding(mass.player_queues)
     controller = PlayerController(mass)
     provider = MagicMock(spec=PluginProvider)
     provider.instance_id = PROVIDER_INSTANCE
@@ -385,6 +386,7 @@ def _native_source_controller(
     controller = PlayerController(mass)
     mass.players = controller
     mass.player_queues = MagicMock()
+    use_queue_id_binding(mass.player_queues)
     mass.player_queues.get = MagicMock(return_value=queue)
     provider = MockProvider("test_provider", instance_id="test", mass=mass)
     player, protocol = attach_mock(

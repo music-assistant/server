@@ -103,6 +103,7 @@ from tests.common import (
     MockProvider,
     attach_mock,
     record_lock_waits,
+    use_queue_id_binding,
     use_real_create_task,
     use_real_timers,
     virtual_loop_clock,
@@ -276,6 +277,7 @@ def mock_mass() -> Iterator[MagicMock]:
     mass.config.set = MagicMock()
     mass.signal_event = MagicMock()
     mass.get_providers = MagicMock(return_value=[])
+    use_queue_id_binding(mass.player_queues)
     yield mass
     # a mocked create_task never runs what it is handed, so close what no test started
     for scheduled in create_task.call_args_list:
@@ -3048,6 +3050,7 @@ class TestProtocolOutputPlayPause:
         audio._attr_playback_state = playback_state
 
         mock_mass.player_queues = MagicMock()
+        use_queue_id_binding(mock_mass.player_queues)
         # a non-empty queue, so the MA queue source advertises play/pause support
         queue = MagicMock()
         queue.items = [MagicMock()]

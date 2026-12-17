@@ -2188,10 +2188,17 @@ class Player:
         standing_sources = self._collect_standing_sources()
         input_sources = self._collect_input_sources()
         source_ids = {self._active_mass_source, own.active_source}
+        # the own queue is kept under the player's own id, which stands for it as a source
+        own_queue_id = self.mass.player_queues.queue_id_for(self.player_id)
         queues = {
-            queue_id: QueueSnapshot(queue=queue)
-            for queue_id in {self.player_id, *source_ids}
-            if queue_id is not None and (queue := self.mass.player_queues.get(queue_id))
+            source_id: QueueSnapshot(queue=queue)
+            for source_id in {self.player_id, *source_ids}
+            if source_id is not None
+            and (
+                queue := self.mass.player_queues.get(
+                    own_queue_id if source_id == self.player_id else source_id
+                )
+            )
         }
         source_ids.update(group.state.active_source for group in groups)
         if session is not None:

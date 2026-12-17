@@ -233,8 +233,11 @@ that supersedes it. A published mutable release is also never adopted by this wo
 
 The add-on changelog update removes duplicate entries for the same version, prepends one
 canonical entry using the GitHub publication date, and retains three distinct releases.
-The add-on repository's default branch is resolved through GitHub, and non-fast-forward
-updates retry a bounded pull/rebase/push sequence.
+It links the server pull request numbers, which Home Assistant's update dialog leaves as
+plain text. A stable `X.Y.0` with a release blog post gets only its important notes and
+breaking changes, followed by links to the blog post and the full release notes; without
+a blog post it gets the full notes. The add-on repository's default branch is resolved
+through GitHub, and non-fast-forward updates retry a bounded pull/rebase/push sequence.
 
 The `music_assistant_dev` add-on is not updated by a release. It has no prebuilt image:
 the Supervisor builds it locally from `ghcr.io/music-assistant/server:dev`, which the

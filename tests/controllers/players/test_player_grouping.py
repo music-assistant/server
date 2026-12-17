@@ -41,6 +41,7 @@ from tests.common import (
     as_user,
     attach_mock,
     record_lock_waits,
+    use_queue_id_binding,
     use_real_create_task,
 )
 
@@ -75,6 +76,7 @@ def mock_mass() -> MagicMock:
     mass.config.set = MagicMock()
     mass.signal_event = MagicMock()
     mass.get_providers = MagicMock(return_value=[])
+    use_queue_id_binding(mass.player_queues)
     return mass
 
 

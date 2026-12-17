@@ -65,7 +65,13 @@ from music_assistant.controllers.streams.audio_processing import (
 from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
 from music_assistant.helpers.dsp import ComplexFilter
 from music_assistant.models.player_protocol import PlayableFormat
-from tests.common import MockProtocol, MockProvider, attach_mock, mock_player_mass
+from tests.common import (
+    MockProtocol,
+    MockProvider,
+    attach_mock,
+    mock_player_mass,
+    use_queue_id_binding,
+)
 from tests.controllers.streams.route_rig import (
     OutputPlanRequested,
     codec_audio_format,
@@ -3112,6 +3118,7 @@ def _manager_context(
 ]:
     """Return one prepared queue item and two output plan templates."""
     mass = MagicMock()
+    use_queue_id_binding(mass.player_queues)
     streamdetails = hi_res_stream_details()
     queue_item = SimpleNamespace(queue_item_id="item-1", streamdetails=streamdetails)
     queue = SimpleNamespace(
@@ -3162,6 +3169,7 @@ def _source_manager_context() -> tuple[
 ]:
     """Return one active live source and a lossless output plan for it."""
     mass = MagicMock()
+    use_queue_id_binding(mass.player_queues)
     streamdetails = StreamDetails(
         provider="source-provider",
         item_id="main",
