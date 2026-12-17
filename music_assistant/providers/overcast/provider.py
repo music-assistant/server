@@ -228,6 +228,7 @@ class OvercastProvider(MusicProvider):
             if episode_key == guid_or_stream_url:
                 await self._enrich_episode_chapters(podcast_id, guid_or_stream_url, mass_episode)
                 return mass_episode
+            await asyncio.sleep(0)  # yield to eventloop
         raise MediaNotFoundError("Did not find episode.")
 
     async def get_podcast_episode_transcript(

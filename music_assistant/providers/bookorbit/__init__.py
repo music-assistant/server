@@ -42,6 +42,7 @@ from music_assistant.models.music_provider import SYNC_RUN_STATE, MusicProvider
 from .client import BookOrbitClient, BookOrbitIncompleteError
 from .constants import (
     AIOHTTP_TIMEOUT,
+    ARTWORK_PATH_PATTERN,
     BROWSE_ITEMS_TO_PATH,
     BROWSE_LIBRARY_BATCH_SIZE,
     CACHE_CATEGORY_BOOK,
@@ -330,6 +331,8 @@ class BookOrbitProvider(MusicProvider):
         """Fetch a BookOrbit image using the provider credentials when needed."""
         if not path.startswith(f"{self.base_url}/"):
             return path
+        if not ARTWORK_PATH_PATTERN.fullmatch(path[len(self.base_url) :].split("?", 1)[0]):
+            return None
         try:
             return await self._client.get_cover(path)
         except (ClientError, TimeoutError, LoginFailed) as err:
@@ -1062,7 +1065,7 @@ class BookOrbitProvider(MusicProvider):
         manifest: dict[str, Any],
         assets: list[dict[str, Any]],
         item_id: str,
-    ) -> int | None:
+    ) -> float | None:
         """Return audiobook duration only when every part (or a book total) is known."""
         if all(asset.get("durationMs") is not None for asset in assets):
             total_ms = manifest.get("totalDurationMs")

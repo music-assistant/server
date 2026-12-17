@@ -17,7 +17,11 @@ from music_assistant_models.errors import (
 )
 
 from music_assistant.helpers.json import json_loads
-from music_assistant.helpers.throttle_retry import ThrottlerManager, throttle_with_retries
+from music_assistant.helpers.throttle_retry import (
+    ThrottlerManager,
+    is_rate_limit_error,
+    throttle_with_retries,
+)
 
 from .helpers.request_counter import RequestCounter, endpoint_family
 from .helpers.utils import is_library_id, translate_media_type_to_apple_type
@@ -28,6 +32,9 @@ if TYPE_CHECKING:
 _APPLE_API_BASE = "https://api.music.apple.com/v1"
 
 _LIBRARY_PAGE_SIZE = 100
+
+# A page Apple keeps failing on is fetched again in these slices, down to single items.
+_PAGE_SLICE_SIZES = (25, 5, 1)
 
 _PAGE_TRUNCATION_RETRIES = 3
 
@@ -280,19 +287,38 @@ class AppleMusicAPIClient:
             return cast("dict[str, Any]", await response.json(loads=json_loads))
 
     async def iter_all_items(
-        self, endpoint: str, key: str = "data", page_size: int = _LIBRARY_PAGE_SIZE, **kwargs: Any
+        self,
+        endpoint: str,
+        key: str = "data",
+        page_size: int = _LIBRARY_PAGE_SIZE,
+        media_type: MediaType | None = None,
+        **kwargs: Any,
     ) -> AsyncGenerator[dict[str, Any]]:
         """
         Yield items from a paged list one page at a time.
 
         Unlike :meth:`get_all_items`, this never holds the full result set in memory, so it is
         safe for very large listings (e.g. a 100k-track Apple Music library).
+
+        :param endpoint: The paged endpoint to list.
+        :param key: The key of the items in each page.
+        :param page_size: The number of items to request per page.
+        :param media_type: The media type of a library sync listing. When given, a page Apple
+            keeps failing on only loses the items Apple cannot serve, each reported as skipped
+            to the sync, instead of aborting the listing.
         """
         offset = 0
         while True:
             kwargs["limit"] = page_size
             kwargs["offset"] = offset
-            result = await self._get_page(endpoint, key, offset, kwargs)
+            try:
+                result = await self._get_page(endpoint, key, offset, kwargs)
+            except RetriesExhausted as err:
+                if media_type is None:
+                    raise
+                result = await self._get_page_in_slices(
+                    endpoint, key, offset, page_size, media_type, kwargs, err
+                )
             if key not in result:
                 # offset 0 only: empty collection or 404. _get_page raises on mid-list truncation.
                 break
@@ -375,6 +401,80 @@ class AppleMusicAPIClient:
         raise ResourceTemporarilyUnavailable(
             f"Incomplete paged listing for {endpoint} at offset {offset}"
         )
+
+    async def _get_page_in_slices(
+        self,
+        endpoint: str,
+        key: str,
+        offset: int,
+        page_size: int,
+        media_type: MediaType,
+        kwargs: dict[str, Any],
+        page_error: RetriesExhausted,
+    ) -> dict[str, Any]:
+        """Fetch a page Apple keeps failing on in slices, skipping the items it cannot serve."""
+        self.logger.warning(
+            "Apple Music keeps failing on %s at offset %s, fetching that page in smaller slices",
+            endpoint,
+            offset,
+        )
+        # a lean request fails too during an outage or a lasting rate limit, which should
+        # abort the listing instead
+        total = int((await self.get_data(endpoint, limit=1))["meta"]["total"])
+        end = min(offset + page_size, total)
+        # a full page without a single servable slice points to a wider problem than a few songs
+        full_page_error = page_error if end - offset == page_size else None
+        items = await self._get_slices(
+            endpoint, key, offset, end, media_type, kwargs, full_page_error
+        )
+        return {key: items, "next": end < total}
+
+    async def _get_slices(
+        self,
+        endpoint: str,
+        key: str,
+        start: int,
+        end: int,
+        media_type: MediaType,
+        kwargs: dict[str, Any],
+        all_failed_error: RetriesExhausted | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return the items from start to end in smaller slices, skipping those Apple cannot serve."""
+        size = next((size for size in _PAGE_SLICE_SIZES if size < end - start), 1)
+        bounds = [(s, min(s + size, end)) for s in range(start, end, size)]
+        results = [await self._get_slice(endpoint, key, s, e, kwargs) for s, e in bounds]
+        if all_failed_error and not any(key in result for result in results):
+            raise all_failed_error
+        items: list[dict[str, Any]] = []
+        for (slice_start, slice_end), result in zip(bounds, results, strict=True):
+            if key in result:
+                items += result[key]
+            elif slice_end - slice_start > 1:
+                items += await self._get_slices(
+                    endpoint, key, slice_start, slice_end, media_type, kwargs
+                )
+            else:
+                self.provider.report_skipped_sync_item(
+                    media_type,
+                    None,
+                    ResourceTemporarilyUnavailable(
+                        f"Apple Music cannot serve {endpoint} at offset {slice_start}"
+                    ),
+                )
+        return items
+
+    async def _get_slice(
+        self, endpoint: str, key: str, start: int, end: int, kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Return one slice of a paged listing, or an empty dict when Apple keeps failing on it."""
+        try:
+            return await self._get_page(
+                endpoint, key, start, {**kwargs, "limit": end - start, "offset": start}
+            )
+        except RetriesExhausted as err:
+            if is_rate_limit_error(err):
+                raise
+            return {}
 
     def _headers_for(self, endpoint: str) -> dict[str, str]:
         """Return the auth headers for a request to the given endpoint."""

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock
+import logging
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.enums import MediaType
@@ -12,9 +14,11 @@ from music_assistant_models.errors import (
 )
 from music_assistant_models.media_items import ItemMapping
 
+from music_assistant.providers.vrt_max.api_client import VrtMaxClient
 from music_assistant.providers.vrt_max.constants import TRACKLIST_EPISODES
 from music_assistant.providers.vrt_max.models import (
     VrtApiError,
+    VrtAuthError,
     VrtChapter,
     VrtEpisode,
     VrtNotFoundError,
@@ -23,7 +27,7 @@ from music_assistant.providers.vrt_max.models import (
 )
 from music_assistant.providers.vrt_max.provider import VrtMaxProvider
 
-from .conftest import async_gen, async_gen_then_raise
+from .conftest import _set_credentials, async_gen, async_gen_then_raise
 
 RADIO_PROGRAM_ID = "/vrtmax/luister/radio/s/show~1-2/"
 PODCAST_PROGRAM_ID = "/vrtmax/podcasts/radio-1/h/pod/"
@@ -293,3 +297,144 @@ def test_episode_item_does_not_duplicate_date_label_already_in_title(
     item = provider._episode_item(episode, mapping, 1)
 
     assert item.name == "Zondag 9 augustus - Sweet summer sundays"
+
+
+def _song_tile(title: str, start: str, end: str | None) -> dict[str, Any]:
+    """Return a SongTile node as the playlist component returns it."""
+    return {
+        "__typename": "SongTile",
+        "title": title,
+        "description": "Artist",
+        "startDate": start,
+        "endDate": end,
+    }
+
+
+async def _chapters_from_tiles(tiles: list[dict[str, Any]]) -> list[VrtChapter]:
+    """Run get_episode_chapters over a fixed set of SongTile nodes."""
+    client = VrtMaxClient(MagicMock(), logging.getLogger("test"))
+    client._graphql = AsyncMock(  # type: ignore[method-assign]
+        side_effect=[
+            {
+                "page": {
+                    "player": {
+                        "modes": [
+                            {
+                                "__typename": "AudioPlayerMode",
+                                "broadcastStartDate": "2026-12-05T20:00:00.000Z",
+                            }
+                        ]
+                    },
+                    "menu": {"items": [{"title": "Playlist", "componentId": "tab"}]},
+                }
+            },
+            {
+                "component": {
+                    "components": [
+                        {
+                            "__typename": "PaginatedTileList",
+                            "tileContentType": "song",
+                            "componentId": "songs",
+                        }
+                    ]
+                }
+            },
+        ]
+    )
+    client._iter_component_nodes = async_gen(tiles)  # type: ignore[method-assign]
+    return await client.get_episode_chapters("/episode/")
+
+
+async def test_chapter_end_is_held_to_the_next_song() -> None:
+    """VRT ends a song after the next one starts; the chapter stops at that next start."""
+    chapters = await _chapters_from_tiles(
+        [
+            _song_tile("A", "2026-12-05T20:01:00.000Z", "2026-12-05T20:04:10.000Z"),
+            _song_tile("B", "2026-12-05T20:04:00.000Z", "2026-12-05T20:07:00.000Z"),
+        ]
+    )
+
+    # without the clamp A would end at 250.0, so seeking to B at 240.0 lands inside A
+    assert [(chapter.start, chapter.end) for chapter in chapters] == [
+        (60.0, 240.0),
+        (240.0, 420.0),
+    ]
+
+
+async def test_chapter_end_keeps_a_talk_break_as_a_gap() -> None:
+    """An end before the next song's start is VRT's own, so the break stays a gap."""
+    chapters = await _chapters_from_tiles(
+        [
+            _song_tile("A", "2026-12-05T20:01:00.000Z", "2026-12-05T20:03:00.000Z"),
+            _song_tile("B", "2026-12-05T20:05:00.000Z", "2026-12-05T20:07:00.000Z"),
+        ]
+    )
+
+    assert [(chapter.start, chapter.end) for chapter in chapters] == [
+        (60.0, 180.0),
+        (300.0, 420.0),
+    ]
+
+
+async def test_chapter_without_an_end_runs_to_the_next_song() -> None:
+    """A song VRT gives no end to still reaches the song after it."""
+    chapters = await _chapters_from_tiles(
+        [
+            _song_tile("A", "2026-12-05T20:01:00.000Z", None),
+            _song_tile("B", "2026-12-05T20:05:00.000Z", None),
+        ]
+    )
+
+    assert [(chapter.start, chapter.end) for chapter in chapters] == [
+        (60.0, 300.0),
+        (300.0, None),
+    ]
+
+
+async def test_a_transient_token_failure_is_not_cached_as_a_tracklist(
+    provider: VrtMaxProvider,
+) -> None:
+    """A tracklist that could not be aligned must raise rather than be cached for hours."""
+    _set_credentials(provider)
+    provider._auth.get_player_token = AsyncMock(  # type: ignore[method-assign]
+        side_effect=VrtApiError("VRT is down")
+    )
+    provider._client.get_episode_chapters = AsyncMock()  # type: ignore[method-assign]
+
+    with pytest.raises(VrtApiError):
+        await provider._fetch_chapters(f"{RADIO_PROGRAM_ID}show~1-3-0/")
+
+    provider._client.get_episode_chapters.assert_not_called()
+
+
+async def test_a_refused_account_still_shows_the_unaligned_tracklist(
+    provider: VrtMaxProvider,
+) -> None:
+    """VRT rejecting the credentials is not transient, so the tracklist is shown as timed."""
+    _set_credentials(provider)
+    provider._auth.get_player_token = AsyncMock(  # type: ignore[method-assign]
+        side_effect=VrtAuthError("bad password")
+    )
+    provider._client.get_episode_chapters = AsyncMock(  # type: ignore[method-assign]
+        return_value=[VrtChapter(1, "Song A", 0.0)]
+    )
+
+    chapters = await provider._fetch_chapters(f"{RADIO_PROGRAM_ID}show~1-3-0/")
+
+    assert [chapter.name for chapter in chapters] == ["Song A"]
+    # no token to align with, so the client is asked for the broadcast-timed tracklist
+    call = provider._client.get_episode_chapters.await_args
+    assert call is not None
+    assert call.args[1] is None
+
+
+async def test_an_unalignable_tracklist_is_retried_rather_than_shown_wrong(
+    provider: VrtMaxProvider,
+) -> None:
+    """The caller turns the raised failure into no tracklist, leaving nothing cached."""
+    _set_credentials(provider)
+    provider._auth.get_player_token = AsyncMock(  # type: ignore[method-assign]
+        side_effect=VrtApiError("VRT is down")
+    )
+
+    assert await provider._episode_chapters(f"{RADIO_PROGRAM_ID}show~1-3-0/") is None

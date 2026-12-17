@@ -4,7 +4,7 @@ import asyncio
 import time
 from dataclasses import replace
 from ipaddress import AddressValueError, IPv4Address
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, ClassVar, cast
 from urllib.parse import urlsplit
 
 from aiohttp import ClientError
@@ -34,6 +34,7 @@ MANUAL_RESCAN_INTERVAL = 60
 class DLNAPlayerProvider(PlayerProvider):
     """DLNA Player provider."""
 
+    protocol_priority: ClassVar[int | None] = 50
     _ignored_udns: set[str]
     _manual_udns: dict[str, str]
     _manual_rescan_task_id: str
@@ -97,6 +98,7 @@ class DLNAPlayerProvider(PlayerProvider):
                 "available": player.available,
                 "eventing": not player.force_poll,
                 "last_seen_age_sec": round(now - player.last_seen),
+                "listed_formats": player.listed_formats,
             }
             for player in self.protocols
             if isinstance(player, DLNAPlayer)

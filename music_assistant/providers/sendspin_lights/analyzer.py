@@ -12,6 +12,7 @@ from __future__ import annotations
 import colorsys
 import itertools
 import math
+import random
 from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -119,6 +120,10 @@ class _ModePreset:
     # Scales the bass-driven saturation swing: 1.0 is the full swing, 0.0 holds
     # saturation at its floor (no bass reactivity).
     bass_saturation_scale: float = 1.0
+    # Party mode: ignore the album palette and hop randomly between vivid fixed
+    # colours, changing every ``party_beats_per_change`` beats.
+    party: bool = False
+    party_beats_per_change: int = 2
 
 
 # Modes selectable from the UI. ``DEFAULT_MODE`` is used when the configured
@@ -175,8 +180,43 @@ _MODES: dict[str, _ModePreset] = {
         channel_floor=0.30,
         channel_max=1.00,
     ),
+    "party": _ModePreset(
+        # Vivid random colours from a fixed palette, hopping every 8 beats with a
+        # long eased fade, a different colour per light, and a punchy pulse on the beat.
+        pulse_peak=1.2,
+        downbeat_pulse_peak=1.45,
+        beat_animation_fraction=0.7,
+        channel_transient_scale=4.0,
+        color_gradient_spread=1.0,
+        palette_advance=1.0,
+        spatial_drift_per_second=0.0,
+        channel_floor=0.55,
+        channel_max=1.00,
+        bass_saturation_scale=0.0,
+        party=True,
+        party_beats_per_change=8,
+    ),
 }
 COLOR_MODES: tuple[str, ...] = tuple(_MODES)
+
+# Hues of the fixed party palette (fully saturated); they are rotated by a random
+# amount on every track so two tracks never look the same.
+_PARTY_HUES: tuple[float, ...] = (
+    0.0,
+    0.07,
+    0.15,
+    0.25,
+    0.33,
+    0.42,
+    0.5,
+    0.56,
+    0.62,
+    0.7,
+    0.76,
+    0.88,
+)
+# Fraction of the gap to the peak-driven party position closed per render frame.
+_PARTY_PEAK_EASE = 0.1
 
 # Brightness pulse on the beat. Triangle window with this half-width fraction
 # of the surrounding beat interval. ~8% of segment ≈ ±40 ms at 120 BPM. The
@@ -196,17 +236,19 @@ _PULSE_HALF_FRACTION = 0.08
 # cymbal/air and excluded to keep top lights musical, not hissy.
 _CHANNEL_BIN_MAX = 10
 _SPECTRUM_GAMMA = 0.5
+# Weight of the newest frame in the per-bin spectrum EMA, as visualizer frames arrive unsmoothed.
+_SPECTRUM_SMOOTHING = 0.4
 _CHANNEL_RISE = 0.75
-# Server already EMA-smooths spectrum bins. A heavy bridge decay on top stacks
+# The spectrum EMA already smooths the bins. A heavy bridge decay on top stacks
 # the smoothing chain and reads as sluggish tails on snare/hi-hat.
 _CHANNEL_DECAY = 0.10
 _CHANNEL_BASELINE_RISE = 0.013
 _CHANNEL_BASELINE_DECAY = 0.013
 # Transient scaling, beat animation fraction, pulse peak and color gradient
 # spread are all selected by the active mode (see _MODES). _SPECTRUM_BIN_NOISE_GATE
-# stays as a flat threshold across modes. Raised above the server's soft-floor
-# emission band (db -60..-54 maps to ~0.025) so quiet passages stay quiet.
-_SPECTRUM_BIN_NOISE_GATE = 0.02
+# stays as a flat threshold across modes. Bins below -57 dB count as silence, so
+# faint bass in quiet passages does not flicker the saturation.
+_SPECTRUM_BIN_NOISE_GATE = 0.05
 
 # Lights need at least this much spread (in the bridge's normalised position
 # units, typically [-1, 1]) along an axis for spatial effects to be enabled.
@@ -228,7 +270,7 @@ _BASS_SAT_MAX = 0.85
 _BASS_BASELINE_SMOOTHING = 0.005  # ~10 s baseline at 20 Hz — lags more
 _BASS_TRANSIENT_SCALE = 10.0
 _BASS_SAT_RISE = 0.8
-# Server EMA already softens the saturation drop; lower bridge decay to avoid
+# The spectrum EMA already softens the saturation drop; lower bridge decay to avoid
 # saturation crawling back to floor too slowly.
 _BASS_SAT_DECAY = 0.08
 
@@ -239,7 +281,7 @@ _PEAK_BOOST_DECAY_US = 250_000
 _PEAK_BOOST_SCALE = 0.3
 # Ignore onsets below this normalized strength so low-confidence peaks don't
 # scroll the palette or lift brightness. Tunable.
-_PEAK_MIN_STRENGTH = 0.2
+_PEAK_MIN_STRENGTH = 0.25
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,12 +318,14 @@ class AudioAnalyzer:
         brightness: int = 100,
         *,
         palette_ceiling: float = 1.0,
+        seed: int | None = None,
     ) -> None:
         """
         Initialize the analyzer.
 
         ``palette_ceiling`` (0-1] caps the brightest channel of every palette color;
         lights that misrender at the edge of their gamut set it below 1.0.
+        ``seed`` makes the random colour choices of the party mode reproducible.
 
         ``color_mode`` selects a preset bundle from `_MODES` (defaults to
         `DEFAULT_MODE` when unknown); reactivity is governed by that preset.
@@ -309,6 +353,8 @@ class AudioAnalyzer:
         # Latest active spectrum (normalized 0-1, perceptually lifted) after
         # draining the pending queue up to the current render time.
         self._spectrum: list[float] = []
+        # Per-bin EMA of the normalized spectrum, before the noise gate.
+        self._smoothed_bins: list[float] = []
         # Spectrum frames keyed by server-clock ts. Drained inside render() so
         # spectrum-driven color reacts on audio time, not network arrival time.
         self._pending_spectrum: deque[tuple[int, list[int]]] = deque()
@@ -331,6 +377,14 @@ class AudioAnalyzer:
         # advance step so colours scroll on onsets instead of holding static.
         self._peak_palette_position: float = 0.0
 
+        # Party mode: random colour sequence (palette indices), the hue rotation of the
+        # current track and the eased peak position used without a beat schedule.
+        self._rng = random.Random(seed)  # noqa: S311
+        self._party_sequence: list[int] = []
+        self._party_hue_shift = self._rng.random()
+        self._party_palette_cache: tuple[float, list[tuple[float, float, float]]] | None = None
+        self._party_peak_position: float = 0.0
+
         # Spatial layout — cached once because channel positions don't change
         # for the lifetime of an analyzer.
         self._z_valid, self._z_norm, self._z_spread = _normalise_axis(channels, axis_index=2)
@@ -345,6 +399,9 @@ class AudioAnalyzer:
         if color_mode is not None:
             self._color_mode = color_mode
             self._mode = _MODES.get(color_mode, _MODES[DEFAULT_MODE])
+            # Switching to party mid-stream: start the no-beat fallback where the
+            # peak walker already is instead of racing to catch up.
+            self._party_peak_position = self._party_peak_target()
         if brightness is not None:
             self._brightness = max(0, min(100, brightness)) / 100.0
 
@@ -405,6 +462,12 @@ class AudioAnalyzer:
         """Drop only the beat schedule (a track change re-pushes it; spectrum keeps flowing)."""
         self._beats.clear()
         self._last_beat_in_bar = -1
+        # New track: draw a fresh colour sequence and hue rotation.
+        self._party_sequence = []
+        self._party_hue_shift = self._rng.random()
+        # The peak walker keeps counting onsets while beats drive the colours: start
+        # the no-beat fallback from there instead of racing to catch up.
+        self._party_peak_position = self._party_peak_target()
 
     def clear_beats(self) -> None:
         """Drop the entire beat schedule + pending peaks (seek / stream end)."""
@@ -413,8 +476,10 @@ class AudioAnalyzer:
         self._peak_boost = 0.0
         self._peak_set_at_us = None
         self._peak_palette_position = 0.0
+        self._party_peak_position = 0.0
         self._pending_spectrum.clear()
         self._spectrum = []
+        self._smoothed_bins = []
 
     # -- Rendering --
 
@@ -422,9 +487,9 @@ class AudioAnalyzer:
         """Render every channel at server-clock time ``now_us``."""
         self._prune(now_us)
         self._advance_spectrum(now_us)
-        palette = self._active_palette()
         if not self._channels:
             return []
+        palette = [] if self._mode.party else self._active_palette()
         channel_mults = self._combined_channel_multipliers()
         # `_consume_peaks` always runs (it advances the peak palette walker);
         # `onset_boost` gates only the brightness flash, so ambient still cycles
@@ -439,11 +504,18 @@ class AudioAnalyzer:
         # interpolate, so fall back to a peak-driven palette scroll.
         prior, next_beat, segment, _prior_bib = self._current_segment(now_us)
         if next_beat is None or segment is None or segment <= 0 or prior is None:
-            colors = self._peak_walk_colors(palette, now_us)
+            if self._mode.party:
+                colors = self._party_peak_colors()
+            else:
+                colors = self._peak_walk_colors(palette, now_us)
             return self._fill_per_channel(colors, base_brightness, channel_mults)
 
         pulse = self._compute_pulse(now_us, prior, next_beat, segment)
-        colors = self._per_channel_colors(palette, prior, next_beat, now_us, segment)
+        if self._mode.party:
+            colors = self._party_beat_colors(prior, next_beat, now_us, segment)
+            self._party_peak_position = self._party_peak_target()
+        else:
+            colors = self._per_channel_colors(palette, prior, next_beat, now_us, segment)
         return self._fill_per_channel(colors, base_brightness * pulse, channel_mults)
 
     def _advance_spectrum(self, now_us: int) -> None:
@@ -457,9 +529,15 @@ class AudioAnalyzer:
         if not bins:
             self._spectrum = []
             return
+        normalized = [max(0, min(65535, b)) / 65535.0 for b in bins]
+        if len(self._smoothed_bins) == len(normalized):
+            normalized = [
+                previous + (norm - previous) * _SPECTRUM_SMOOTHING
+                for previous, norm in zip(self._smoothed_bins, normalized, strict=True)
+            ]
+        self._smoothed_bins = normalized
         spectrum: list[float] = []
-        for b in bins:
-            norm = max(0, min(65535, b)) / 65535.0
+        for norm in normalized:
             if norm < _SPECTRUM_BIN_NOISE_GATE:
                 spectrum.append(0.0)
                 continue
@@ -576,6 +654,71 @@ class AudioAnalyzer:
                 color = _scale_saturation(color, sat_factor)
             result.append(color)
         return result
+
+    def _party_palette(self) -> list[tuple[float, float, float]]:
+        """Return the fixed vivid palette, hue-rotated for the current track."""
+        shift = self._party_hue_shift
+        if self._party_palette_cache is None or self._party_palette_cache[0] != shift:
+            colors = [colorsys.hsv_to_rgb((hue + shift) % 1.0, 1.0, 1.0) for hue in _PARTY_HUES]
+            # Same headroom and ceiling as the album palette, so the beat pulse
+            # brightens the colour instead of clipping it towards another hue.
+            max_pulse = max(self._mode.pulse_peak, self._mode.downbeat_pulse_peak)
+            colors = _equalize_palette(colors, max_pulse, self._palette_ceiling)
+            self._party_palette_cache = (shift, colors)
+        return self._party_palette_cache[1]
+
+    def _party_index(self, position: int) -> int:
+        """Palette index at ``position`` of the random sequence, extended on demand."""
+        size = len(_PARTY_HUES)
+        position = max(0, position)
+        while len(self._party_sequence) <= position:
+            if self._party_sequence:
+                previous = self._party_sequence[-1]
+                # Skip the previous colour and its two neighbours on the hue wheel.
+                choices = [
+                    i for i in range(size) if min((i - previous) % size, (previous - i) % size) > 1
+                ]
+            else:
+                choices = list(range(size))
+            self._party_sequence.append(self._rng.choice(choices))
+        return self._party_sequence[position]
+
+    def _party_color(self, step: float, channel_index: int) -> tuple[float, float, float]:
+        """Return a light's colour at a fractional step (neighbouring lights ripple)."""
+        palette = self._party_palette()
+        base = int(step) + channel_index
+        low = palette[self._party_index(base)]
+        high = palette[self._party_index(base + 1)]
+        return _lerp(low, high, step - int(step))
+
+    def _party_beat_colors(
+        self,
+        prior: _ScheduledBeat,
+        next_beat: _ScheduledBeat,
+        now_us: int,
+        segment: int,
+    ) -> list[tuple[float, float, float]]:
+        """Hold each colour, then ease into the next one over the end of the step."""
+        interval = max(1, self._mode.party_beats_per_change)
+        step = prior.beat_in_bar // interval
+        t_norm = max(0.0, min(1.0, (now_us - prior.timestamp_us) / segment))
+        progress = (prior.beat_in_bar % interval + t_norm) / interval
+        hold_until = 1.0 - self._mode.beat_animation_fraction
+        blend = 0.0
+        if progress > hold_until:
+            linear = min(1.0, (progress - hold_until) / (1.0 - hold_until))
+            blend = linear * linear * (3.0 - 2.0 * linear)  # smoothstep
+        return [self._party_color(step + blend, i) for i in range(len(self._channels))]
+
+    def _party_peak_target(self) -> float:
+        """Party step reached by the onsets: one colour per ``party_beats_per_change`` onsets."""
+        return self._peak_palette_position / max(1, self._mode.party_beats_per_change)
+
+    def _party_peak_colors(self) -> list[tuple[float, float, float]]:
+        """Without beats, move on bass peaks as calmly as on beats, easing into each colour."""
+        target = self._party_peak_target()
+        self._party_peak_position += (target - self._party_peak_position) * _PARTY_PEAK_EASE
+        return [self._party_color(self._party_peak_position, i) for i in range(len(self._channels))]
 
     def _peak_walk_colors(
         self, palette: list[tuple[float, float, float]], now_us: int

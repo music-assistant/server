@@ -6,7 +6,7 @@
     },
     "intercept_feature_enabled": {
       "label": "Experimental: Enable intercept feature",
-      "description": "Master switch for the intercept feature. When ON, individual stations can be configured (in their player settings) to redirect Alice-initiated playback to another Music Assistant player. When OFF, intercept is fully disabled regardless of per-player settings. Requires the 'yandex_music' music provider to be configured to actually resolve tracks."
+      "description": "Lets a Station play the music it starts itself, such as when you ask Alice, on another Music Assistant player instead. Turn this on, then choose the player in the settings of each Station. Yandex Music must be set up as well."
     },
     "alice_text_commands": {
       "label": "Allow text requests to Alice through the API",
@@ -30,15 +30,15 @@
     },
     "intercept_enabled": {
       "label": "Experimental: Intercept native Station playback",
-      "description": "When the Station starts native Yandex Music playback (typically triggered by an Alice voice command, but also a touch on the Station UI), silence the Station (setVolume 0; the Station keeps playing its own queue in the background so we see every next track) and play the same track on the chosen target player. Requires the provider-level intercept feature to be enabled and a configured 'yandex_music' music provider."
+      "description": "When this Station starts playing music itself, such as when you ask Alice, mute the Station and play the same tracks on the player chosen below. Needs the intercept feature turned on in the provider settings, and Yandex Music set up as well."
     },
     "intercept_target_player_id": {
       "label": "Intercept target player",
-      "description": "Music Assistant player that receives intercepted playback. Lists every registered player except this Station; pause / volume_set / seek mirrors gracefully no-op on players that don't support them."
+      "description": "The player that plays the music instead of this Station. Pausing and seeking on the Station also apply to it, if it supports that."
     },
     "intercept_mirror_volume": {
-      "label": "Mirror Station volume to intercept target",
-      "description": "When ON, volume changes on the Station (buttons, the Yandex app, 'Алиса, громче') are copied to the intercept target player. Turn OFF to manage the target's volume independently in Music Assistant; the Station is still muted during intercept and its volume is restored afterwards."
+      "label": "Copy the Station volume to the intercept target",
+      "description": "Copy volume changes on the Station (its buttons, the Yandex app or 'Алиса, громче') to the intercept target player. With this off, you set the volume of the target player in Music Assistant. Either way, the Station is muted during the intercept and gets its volume back afterwards."
     },
     "ym_instance": {
       "label": "Yandex account source",

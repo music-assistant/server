@@ -300,7 +300,7 @@ async def test_no_match_after_a_failed_provider_is_incomplete() -> None:
 def _mass_with_musicbrainz(musicbrainz: Mock) -> Mock:
     """Return a mass stand-in with all providers settled and the given MusicBrainz provider."""
     mass = _mass(ProviderStatus.LOADED)
-    mass.get_provider = Mock(return_value=musicbrainz)
+    mass.metadata.musicbrainz = musicbrainz
     # the link route is the tracks controller's own, so a real one runs on the stand-ins
     tracks = TracksController.__new__(TracksController)
     vars(tracks).update(

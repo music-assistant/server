@@ -324,13 +324,6 @@ def _ambient_unblendable_ctx() -> tuple[AudioAnalysisData, AudioAnalysisData]:
     return aa_out, aa_in
 
 
-def _clean_full_blend_ctx() -> TransitionContext:
-    """Build a context with a full, evenly-spaced grid: earns the ordinary full-blend tier."""
-    aa_out = _analysis(bpm=124.0, duration=200.0)
-    aa_in = _analysis(bpm=124.0, duration=200.0)
-    return build_transition_context(aa_out, aa_in, 45.0, logging.getLogger("test"))
-
-
 def test_segue_wins_for_a_quiet_tail_on_an_unblendable_grid() -> None:
     """A quiet tail behind a dead grid segues over that tail instead of a short rescue."""
     aa_out, aa_in = _ambient_unblendable_ctx()

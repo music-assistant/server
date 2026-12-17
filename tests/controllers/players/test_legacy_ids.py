@@ -11,7 +11,7 @@ from music_assistant_models.enums import IdentifierType, PlayerFeature
 from music_assistant.constants import CONF_LEGACY_IDS, CONF_PLAYERS
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players.constants import PlayerLockPurpose
-from tests.common import MockProvider, attach_mock
+from tests.common import MockProvider, attach_mock, use_queue_id_binding
 from tests.scenarios.harness import DEFAULT_FEATURES
 
 if TYPE_CHECKING:
@@ -39,6 +39,7 @@ def _controller(stored_configs: Any) -> PlayerController:
     mass = MagicMock()
     mass.closing = False
     mass.config.get_raw_core_config_value.return_value = "GLOBAL"
+    use_queue_id_binding(mass.player_queues)
 
     def _get(key: str, default: Any = None) -> Any:
         if key == CONF_PLAYERS:

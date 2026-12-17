@@ -33,7 +33,7 @@ async def test_resume_position_reads_live_episode() -> None:
     result = await provider.get_resume_position("episode1", MediaType.PODCAST_EPISODE)
 
     assert result == (False, 15000, None)
-    get_data.assert_awaited_once_with("episodes/episode1", market="from_token")
+    get_data.assert_awaited_once_with("episodes/episode1")
 
 
 @pytest.mark.parametrize(

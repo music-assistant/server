@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 from music_assistant_models.enums import MediaType, ProviderFeature
@@ -10,6 +12,10 @@ from music_assistant.controllers.music.media.albums import AlbumsController
 from music_assistant.models.music_provider import MusicProvider
 
 from .helpers import create_album
+
+if TYPE_CHECKING:
+    import pytest
+    from music_assistant_models.media_items import Album
 
 
 def _make_provider(
@@ -55,6 +61,7 @@ def _make_controller(providers: list[MusicProvider]) -> AlbumsController:
     mass.music.get_visible_provider = mass.get_provider
     ctrl = AlbumsController.__new__(AlbumsController)
     ctrl.mass = mass
+    ctrl.logger = logging.getLogger(__name__)
     return ctrl
 
 
@@ -192,3 +199,36 @@ async def test_versions_returns_variants_from_both_search_and_specialized_versio
 
     assert len(versions) == 2
     assert {v.item_id for v in versions} == {"ytm_deluxe", "ytm_remaster"}
+
+
+async def test_versions_leave_out_a_failing_provider(caplog: pytest.LogCaptureFixture) -> None:
+    """
+    A provider whose search fails is left out, while the other providers still list theirs.
+
+    The incomplete listing is not cached, so the next request asks the providers again.
+    """
+    failing_provider = _make_provider("qqmusic_1", features={ProviderFeature.SEARCH})
+    failing_provider.name = "QQ Music"
+    spotify_provider = _make_provider("spotify_1", features={ProviderFeature.SEARCH})
+    ctrl = _make_controller([failing_provider, spotify_provider])
+
+    base_album = create_album("spotify_1", "album_1", name="Test Album", artist_name="Test Artist")
+    other_version = create_album(
+        "spotify_1", "album_2", name="Test Album (Deluxe)", artist_name="Test Artist"
+    )
+
+    async def _search(_search_query: str, provider_instance_id: str) -> list[Album]:
+        if provider_instance_id == "qqmusic_1":
+            # such as a validation error on a search response the service changed
+            raise ValueError("unexpected search response")
+        return [base_album, other_version]
+
+    with (
+        patch.object(ctrl, "get_provider_item", AsyncMock(return_value=base_album)),
+        patch.object(ctrl, "search", AsyncMock(side_effect=_search)),
+    ):
+        versions = await ctrl.versions("album_1", "spotify_1")
+
+    assert [version.item_id for version in versions] == ["album_2"]
+    assert "Unable to find album versions on QQ Music" in caplog.text
+    cast("AsyncMock", ctrl.mass.cache.set).assert_not_awaited()

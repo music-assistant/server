@@ -38,7 +38,7 @@ _MODEL_TYPE_CACHE: dict[str, Any] = {}
 _MAX_TYPE_HINT_RESOLVE_ATTEMPTS = 32
 
 # the arguments, by name, that hold the id of a player (or of several) in the commands
-# that have them; a queue shares the id of its player
+# that have them; a client names a queue by the id of its player
 PLAYER_ID_ARGUMENTS: Final[frozenset[str]] = frozenset(
     {
         "player_id",
@@ -55,6 +55,11 @@ PLAYER_ID_ARGUMENTS: Final[frozenset[str]] = frozenset(
         "members",
         "player_filter",
     }
+)
+# the arguments, by name, that hold the id of a queue in the commands that have them; a client
+# sends the id of the queue's player there
+QUEUE_ID_ARGUMENTS: Final[frozenset[str]] = frozenset(
+    {"queue_id", "source_queue_id", "target_queue_id"}
 )
 
 _REDACTED = "<redacted>"
@@ -276,14 +281,17 @@ def run_api_command(
     mass: MusicAssistant, handler: APICommandHandler, args: Mapping[str, Any]
 ) -> Any:
     """
-    Call the handler of an API command, with the legacy player ids in its arguments resolved.
+    Call the handler of an API command, with the ids in its arguments resolved.
+
+    The legacy player ids are resolved, and each queue that is named by its player gets the
+    id of its own.
 
     :param mass: The MusicAssistant instance.
     :param handler: The handler of the command.
     :param args: The arguments of the command, by name.
     :return: What the handler returns, which may be a coroutine or an async generator.
     """
-    return handler.target(**resolve_player_ids(mass, args))
+    return handler.target(**resolve_queue_ids(mass, resolve_player_ids(mass, args)))
 
 
 def api_error_message(message_id: str, error: MusicAssistantError) -> ErrorResultMessage:
@@ -324,6 +332,23 @@ def resolve_player_ids(mass: MusicAssistant, args: Mapping[str, Any]) -> dict[st
                 mass.players.resolve_player_id(item) if isinstance(item, str) else item
                 for item in value
             ]
+    return resolved
+
+
+def resolve_queue_ids(mass: MusicAssistant, args: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    Return the arguments of an API command with each queue in them named by its own id.
+
+    A client names a queue by the id of its player: in the arguments named in
+    QUEUE_ID_ARGUMENTS, each such player id is replaced by the id of that player's queue.
+
+    :param mass: The MusicAssistant instance.
+    :param args: The arguments of the command, by name, with their legacy player ids resolved.
+    """
+    resolved = dict(args)
+    for name in QUEUE_ID_ARGUMENTS.intersection(args):
+        if isinstance(value := args[name], str):
+            resolved[name] = mass.player_queues.queue_id_for(value)
     return resolved
 
 

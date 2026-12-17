@@ -28,7 +28,7 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import ActionUnavailable
 from music_assistant_models.player import DeviceInfo, PlayerMedia
 
-from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME
+from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME, PlaybackMethod
 from music_assistant.helpers.util import lock
 from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.models.player_provider import PlayerProvider
@@ -55,7 +55,7 @@ ALEXA_LANGUAGE_COMMANDS = {
     "play_audio_en-US": "ask music assistant to play audio",
     "play_audio_es-ES": "pídele a music assistant que reproduzca audio",
     "play_audio_fr-CA": "music assistant",
-    "play_audio_fr-FR": "music assistant",
+    "play_audio_fr-FR": "demande à music assistant de démarrer",
     "play_audio_it-IT": "chiedi a music assistant di riprodurre audio",
     "play_audio_pt-BR": "peça ao music assistant para reproduzir áudio",
     "play_audio_nl-NL": "speel music assistant",
@@ -133,31 +133,6 @@ async def delete_cookie(cookiefile: str) -> None:
         _LOGGER.debug("Cookie file %s does not exist, nothing to delete.", cookiefile)
 
 
-async def load_cookie(login: AlexaLogin) -> dict[str, str] | None:
-    """
-    Restore a previously saved Alexa session into the login's aiohttp session.
-
-    :param login: The AlexaLogin whose session cookie jar should be populated.
-    """
-    cookiefile = login._cookiefile[0] if login._cookiefile else None
-    if not cookiefile or not await asyncio.to_thread(os.path.exists, cookiefile):
-        return None
-    if login._session is None:
-        login._create_session()
-    # aiohttp 3.14 saves the cookie jar as JSON, which alexapy's own load_cookie()
-    # cannot parse. Load it with aiohttp's loader into the session jar (preserving
-    # the cookie domains required for auth) and return the cookies for login().
-    cookie_jar = login._session.cookie_jar
-    assert isinstance(cookie_jar, aiohttp.CookieJar)
-    try:
-        await asyncio.to_thread(cookie_jar.load, cookiefile)
-    except (OSError, EOFError, TypeError, ValueError, AttributeError) as ex:
-        _LOGGER.debug("Error loading cookie from %s: %s", cookiefile, ex)
-        return None
-    cookies = login._get_cookies_from_session()
-    return cast("dict[str, str]", cookies) if cookies else None
-
-
 async def _request_with_session(
     session: aiohttp.ClientSession,
     method: str,
@@ -217,9 +192,16 @@ async def api_request(
     Returns the response text on success or raises `ActionUnavailable` on failure.
     """
     url, auth = _api_target(provider, endpoint)
-    return await _request_with_session(
-        provider.mass.http_session, method, url, json_data, timeout, auth
-    )
+    session = provider.mass.http_session
+    try:
+        return await _request_with_session(session, method, url, json_data, timeout, auth)
+    except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError) as err:
+        if isinstance(err, aiohttp.ClientConnectorError):
+            raise
+        # the skill server may close a pooled keep-alive connection while it is idle,
+        # and aiohttp does not retry a POST on a fresh one by itself
+        _LOGGER.debug("Retrying request to %s on a fresh connection: %s", url, err)
+        return await _request_with_session(session, method, url, json_data, timeout, auth)
 
 
 def _api_target(provider: PlayerProvider, endpoint: str) -> tuple[str, BasicAuth | None]:
@@ -331,15 +313,15 @@ class AlexaPlayer(PlayerProtocol):
         self._skill_request_lock = asyncio.Lock()
 
     @property
-    def requires_flow_mode(self) -> bool:
-        """Return if the player requires flow mode."""
-        return True
-
-    @property
     def api(self) -> AlexaAPI:
         """Get the AlexaAPI instance for this player."""
         provider = cast("AlexaProvider", self.provider)
         return AlexaAPI(self.device, provider.login)
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return the playback methods, without track by track: it reports no end of a track."""
+        return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
 
     async def stop(self) -> None:
         """Handle STOP command on the player."""
@@ -434,6 +416,7 @@ class AlexaPlayer(PlayerProtocol):
             "artist": media.artist,
             "album": media.album,
             "imageUrl": media.image_url,
+            **self._track_timing(media),
         }
 
         async with self._skill_request_lock:
@@ -506,7 +489,9 @@ class AlexaPlayer(PlayerProtocol):
             else:
                 return
 
-            meta_checksum = f"{stream_url}-{album}-{artist}-{title}-{image_url}"
+            meta_checksum = (
+                f"{stream_url}-{album}-{artist}-{title}-{image_url}-{media.queue_item_id}"
+            )
             if meta_checksum == self._last_meta_checksum:
                 return
 
@@ -516,6 +501,9 @@ class AlexaPlayer(PlayerProtocol):
                 "artist": artist,
                 "album": album,
                 "imageUrl": image_url,
+                # Lets a skill driving several Echos update the right one.
+                "playerId": self._skill_player_id,
+                **self._track_timing(media),
             }
 
             await api_request(
@@ -698,6 +686,31 @@ class AlexaPlayer(PlayerProtocol):
         self._attr_volume_level = volume
         self.update_state()
 
+    def _track_timing(self, media: PlayerMedia) -> dict[str, Any]:
+        """
+        Return the queue item, duration and elapsed time of the media, for the skill to show.
+
+        :param media: The media the skill is told about.
+        """
+        # In flow mode the Echo plays one endless stream: the skill can't read a track's
+        # duration or position from it, so MA tells it.
+        timing: dict[str, Any] = {}
+        if media.queue_item_id:
+            timing["queueItemId"] = media.queue_item_id
+        if media.duration:
+            timing["durationMs"] = int(media.duration * 1000)
+        # The media's own position: for a radio song with a duration it is the position in
+        # that song, not how long the station has played (which the queue's elapsed time is).
+        if media.elapsed_time is not None:
+            elapsed: float = media.elapsed_time
+            if (
+                self.playback_state == PlaybackState.PLAYING
+                and (corrected := media.corrected_elapsed_time) is not None
+            ):
+                elapsed = corrected
+            timing["elapsedMs"] = int(elapsed * 1000)
+        return timing
+
     @property
     def _skill_player_id(self) -> str:
         """Return the id the skill knows this Echo by: its Music Assistant player id."""
@@ -764,7 +777,11 @@ class AlexaProvider(PlayerProvider):
         )
         self.login._cookiefile = [self.login._outputpath(cookie_path)]
 
-        await self.login.login(cookies=await load_cookie(self.login))
+        # alexapy reads the saved session itself: the file is either the one the setup
+        # flow wrote or the one alexapy rewrites after each successful login, and
+        # alexapy keeps the cookies of each Amazon domain apart.
+        await self.login.load_cookie()
+        await self.login.login()
 
         devices = await AlexaAPI.get_devices(self.login)
 

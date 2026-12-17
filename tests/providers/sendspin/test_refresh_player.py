@@ -40,6 +40,7 @@ def _make_provider(player: SendspinBasePlayer | None) -> SendspinProvider:
             loop=asyncio.get_running_loop(),
             players=SimpleNamespace(get_protocol=lambda _client_id: player),
             create_task=Mock(side_effect=AssertionError("refresh must not spawn tasks")),
+            call_later=Mock(),
         ),
     )
     provider.server_api = cast(
@@ -47,6 +48,7 @@ def _make_provider(player: SendspinBasePlayer | None) -> SendspinProvider:
     )
     provider._held_elsewhere = set()
     provider._multi_channel_speakers = {}
+    provider._sent_groups = {}
     provider._held_unapproved = set()
     provider._held_paired = set()
     provider._refused_here = {}
@@ -54,6 +56,7 @@ def _make_provider(player: SendspinBasePlayer | None) -> SendspinProvider:
     provider._announced_clients = set()
     provider._hass_auto_pairer = Mock()
     provider._local_auto_pairer = Mock()
+    provider._bridge_receiver_pairer = Mock()
     return provider
 
 
@@ -218,7 +221,7 @@ def test_create_player_never_makes_an_audio_player_without_the_player_role(
     assert isinstance(player, SendspinVisualizerPlayer)
     assert player.type not in PLAYBACK_TARGET_TYPES
     assert PlayerFeature.PLAY_MEDIA not in player.supported_features
-    assert player.hidden_by_default is True
+    assert player.hidden_by_default is False
     assert player.session_only is True
     assert player.expose_to_ha_by_default is False
 
@@ -227,10 +230,10 @@ def test_player_classes_declare_their_visibility() -> None:
     """
     Sendspin device players are shared devices, so none of them are private.
 
-    Visualizers and lights stay hidden by default but keep offering themselves as
-    group members. Source clients are listed as audio inputs, hidden by default.
+    Visualizers and lights are shown by default, so they can be added to a group.
+    Source clients are listed as audio inputs, hidden by default.
     """
-    assert SendspinVisualizerPlayer._attr_hidden_by_default is True
+    assert SendspinVisualizerPlayer._attr_hidden_by_default is False
     assert SendspinVisualizerPlayer._attr_private is False
     assert SendspinSourcePlayer._attr_private is False
     assert SendspinSourcePlayer._attr_hidden_by_default is True

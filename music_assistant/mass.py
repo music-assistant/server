@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import inspect
 import logging
 import os
@@ -22,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Self, TypeGuard, TypeVar, cast, overload
 from uuid import uuid4
 
 import aiofiles
+import aiohttp
 from aiofiles.os import wrap
 from music_assistant_models.api import ServerInfoMessage
 from music_assistant_models.auth import Scope
@@ -77,6 +79,10 @@ from music_assistant.controllers.config import ConfigController
 from music_assistant.controllers.config.filesystem_consolidation import (
     consolidate_filesystem_sources,
 )
+from music_assistant.controllers.config.playback_method_migration import (
+    migrate_bluesound_playback_method,
+    migrate_crossfade_overlay_playback_method,
+)
 from music_assistant.controllers.config.provider_access_migration import (
     migrate_provider_access,
 )
@@ -90,6 +96,7 @@ from music_assistant.controllers.metadata import MetaDataController
 from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.players import PlayerController
+from music_assistant.controllers.provider_proxy import ProviderProxyController
 from music_assistant.controllers.statistics import StatisticsController
 from music_assistant.controllers.storage import StorageController
 from music_assistant.controllers.streams import StreamsController
@@ -99,6 +106,7 @@ from music_assistant.controllers.webserver import WebserverController
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     has_scope,
+    system_auth_context,
 )
 from music_assistant.helpers.action_result import without_insecure_open_url
 from music_assistant.helpers.aiohttp_client import create_clientsession
@@ -113,6 +121,7 @@ from music_assistant.helpers.catalog import (
 from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.diagnostics import install_diagnostics_log_handler
 from music_assistant.helpers.images import detect_provider_icons
+from music_assistant.helpers.loop_watchdog import LoopWatchdog
 from music_assistant.helpers.provider_access import visible_music_sources
 from music_assistant.helpers.provider_manifest import read_manifest_file
 from music_assistant.helpers.runtime_dir import prepare_runtime_dir
@@ -120,10 +129,11 @@ from music_assistant.helpers.timeline_clock import TimelineClock, TimelineRateKe
 from music_assistant.helpers.uri import parse_uri
 from music_assistant.helpers.util import (
     TaskManager,
+    cpu_lacks_x86_64_v2,
     is_hass_supervisor,
     load_provider_module,
+    log_cpu_deprecation_warning,
     set_provider_tier,
-    warn_if_missing_x86_64_v2,
 )
 from music_assistant.models import ProviderInstanceType
 from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
@@ -219,6 +229,8 @@ def _provider_error_traceback(exc: BaseException) -> BaseException | None:
     # a handled condition (auth required, unsupported system, ...) explains itself, but anything
     # unexpected - or a setup failure wrapping an underlying error - can only be diagnosed from a
     # traceback, and by the time it is reported the user rarely still has verbose logging on
+    if isinstance(exc, aiohttp.ClientConnectionError):
+        return exc if LOGGER.isEnabledFor(VERBOSE_LOG_LEVEL) else None
     if not isinstance(exc, MusicAssistantError) or exc.__cause__ is not None:
         return exc
     return exc if LOGGER.isEnabledFor(VERBOSE_LOG_LEVEL) else None
@@ -285,6 +297,7 @@ class MusicAssistant:
     storage: StorageController
     community_catalog: CommunityCatalogController
     ai: AIController
+    provider_proxy: ProviderProxyController
     # the clock every audio timeline runs on (Sendspin, slimproto and AirPlay)
     timeline_clock: TimelineClock
 
@@ -312,10 +325,13 @@ class MusicAssistant:
         self._catalog_new_domains: frozenset[str] = frozenset()
         self._provider_icons: dict[str, dict[ProviderIconVariant, tuple[str, bytes]]] = {}
         self._providers: dict[str, ProviderInstanceType] = {}
+        # the providers among the startup objects that are left out of garbage collection
+        self._frozen_provider_ids: set[str] = set()
         self._tracked_tasks: dict[str, asyncio.Task[Any]] = {}
         self._tracked_timers: dict[str, asyncio.TimerHandle] = {}
         self._provider_ready_events: dict[str, asyncio.Event] = {}
         self.running_as_hass_addon: bool = False
+        self.unsupported_cpu: bool = False
         self.version: str = "0.0.0"
         self.build_info: dict[str, str] | None = None
         self.logger = LOGGER
@@ -326,6 +342,7 @@ class MusicAssistant:
         self._http_session: ClientSession | None = None
         self._http_session_no_ssl: ClientSession | None = None
         self.timeline_clock = TimelineClock()
+        self._loop_watchdog = LoopWatchdog(self)
 
     async def start(self) -> None:  # noqa: PLR0915
         """Start running the Music Assistant server."""
@@ -364,7 +381,9 @@ class MusicAssistant:
                 "(see https://music-assistant.io/installation/). Some features may not work as "
                 "expected, and issues reported from it may be closed without support."
             )
-        await warn_if_missing_x86_64_v2(LOGGER)
+        self.unsupported_cpu = await cpu_lacks_x86_64_v2()
+        if self.unsupported_cpu:
+            log_cpu_deprecation_warning(LOGGER)
         # setup other core controllers
         await self._load_core_controllers()
 
@@ -394,6 +413,7 @@ class MusicAssistant:
             tg.create_task(setup_controller(self.storage))
             tg.create_task(setup_controller(self.community_catalog))
             tg.create_task(setup_controller(self.ai))
+            tg.create_task(setup_controller(self.provider_proxy))
 
         for controller_name in (
             "cache",
@@ -429,6 +449,12 @@ class MusicAssistant:
         # provider load so no provider is served a record that is still to be written.
         # TODO: remove after 2.11 release
         await migrate_provider_access(self)
+        # one-off: store the continuous stream as playback method of the players that played one
+        # for crossfade or the audio overlay. Needs the cached queues, so it cannot run with the
+        # settings migrations, and must precede the provider load so the players start with it.
+        # TODO: remove after 2.13 release
+        await migrate_crossfade_overlay_playback_method(self)
+        await migrate_bluesound_playback_method(self)
         # one-off: hand the favorites the library migration parked to their users. Needs the
         # owners of the music sources (migrated just above) and the users from the auth
         # database, neither of which is there while the library migrates.
@@ -453,15 +479,18 @@ class MusicAssistant:
         if not self.safe_mode:
             await self._load_providers()
             self.create_task(self.community_catalog.start(), task_name="community_catalog_start")
+        self._freeze_startup_objects()
         # at this point we are fully up and running,
         # set state to running to signal we're ready
         self._set_state(CoreState.RUNNING)
+        self._loop_watchdog.start()
 
     async def stop(self) -> None:
         """Stop running the music assistant server."""
         LOGGER.info("Stop called, cleaning up...")
         # set state to stopping to signal we're shutting down
         self._set_state(CoreState.STOPPING)
+        self._loop_watchdog.stop()
         # the queues are closed first: unloading a player provider removes the queues of its
         # players (and their pending state to persist), while stopping their playback still
         # needs the providers' running tasks and the pending player updates
@@ -551,7 +580,9 @@ class MusicAssistant:
         NOTE: May only be called from the event loop.
         """
         if self._http_session is None:
-            self._http_session = create_clientsession(self, verify_ssl=True)
+            self._http_session = create_clientsession(
+                self, verify_ssl=True, middlewares=self.provider_proxy.session_middlewares
+            )
         return self._http_session
 
     @property
@@ -562,7 +593,9 @@ class MusicAssistant:
         NOTE: May only be called from the event loop thread.
         """
         if self._http_session_no_ssl is None:
-            self._http_session_no_ssl = create_clientsession(self, verify_ssl=False)
+            self._http_session_no_ssl = create_clientsession(
+                self, verify_ssl=False, middlewares=self.provider_proxy.session_middlewares
+            )
         return self._http_session_no_ssl
 
     @api_command("info")
@@ -579,6 +612,7 @@ class MusicAssistant:
             external_url=self.webserver.external_url,
             has_remote_access=self.webserver.remote_access.is_enabled,
             unsupported_install=self.unsupported_install,
+            unsupported_cpu=self.unsupported_cpu,
             homeassistant_addon=self.running_as_hass_addon,
             onboard_done=self.config.onboard_done,
             status=self._state,
@@ -931,19 +965,22 @@ class MusicAssistant:
             LOGGER.getChild("event").log(VERBOSE_LOG_LEVEL, "%s %s", event.value, object_id or "")
 
         event_obj = MassEvent(event=event, object_id=object_id, data=data)
-        for cb_func, event_filter, id_filter, is_coro in list(self._subscribers):
-            if not (event_filter is None or event in event_filter):
-                continue
-            if not (id_filter is None or object_id in id_filter):
-                continue
-            if is_coro:
-                if TYPE_CHECKING:
-                    cb_func = cast("Callable[[MassEvent], Coroutine[Any, Any, None]]", cb_func)
-                self.create_task(cb_func(event_obj))
-            else:
-                if TYPE_CHECKING:
-                    cb_func = cast("Callable[[MassEvent], None]", cb_func)
-                self.loop.call_soon(cb_func, event_obj)
+        # subscribers act as the server, not as the user whose action signalled the event: a
+        # task or callback keeps the context it is created in, and so does what it starts
+        with system_auth_context():
+            for cb_func, event_filter, id_filter, is_coro in list(self._subscribers):
+                if not (event_filter is None or event in event_filter):
+                    continue
+                if not (id_filter is None or object_id in id_filter):
+                    continue
+                if is_coro:
+                    if TYPE_CHECKING:
+                        cb_func = cast("Callable[[MassEvent], Coroutine[Any, Any, None]]", cb_func)
+                    self.create_task(cb_func(event_obj))
+                else:
+                    if TYPE_CHECKING:
+                        cb_func = cast("Callable[[MassEvent], None]", cb_func)
+                    self.loop.call_soon(cb_func, event_obj)
 
     def subscribe(
         self,
@@ -1237,7 +1274,10 @@ class MusicAssistant:
             existing.cancel()
 
         try:
-            await self._load_provider(prov_conf, auto_setup=auto_setup)
+            # a provider loads as the server, also when a user (re)loads it: what it starts
+            # here (listeners, servers, discovery) outlives that user's call
+            with system_auth_context():
+                await self._load_provider(prov_conf, auto_setup=auto_setup)
         except Exception as exc:
             # persist the failure so the provider surfaces a clear status (e.g. auth_required)
             # to the UI instead of appearing stuck loading, then propagate to the caller
@@ -1282,7 +1322,8 @@ class MusicAssistant:
                 # config was removed while we were scanning
                 continue
             try:
-                await self._load_provider(dep_conf)
+                with system_auth_context():
+                    await self._load_provider(dep_conf)
             except Exception as exc:
                 # record the failure against the provider that hit it: attributing it to the
                 # provider we just loaded (which is fine) flags the wrong one in the UI
@@ -1363,7 +1404,7 @@ class MusicAssistant:
             # unhandled exceptions (e.g. ValueError) are likely bugs that won't resolve themselves
             will_retry = (
                 allow_retry
-                and isinstance(exc, MusicAssistantError)
+                and isinstance(exc, MusicAssistantError | aiohttp.ClientConnectionError)
                 and not isinstance(
                     exc,
                     (AuthenticationRequired, AuthenticationFailed, LoginFailed, InvalidToken),
@@ -1447,6 +1488,11 @@ class MusicAssistant:
                 self._providers.pop(instance_id, None)
                 self.discovery.on_provider_unload(instance_id)
                 self.webserver.provider_pages.drop_instance(instance_id)
+                if instance_id in self._frozen_provider_ids:
+                    # give the frozen startup objects back, so the cycles of this provider
+                    # are collected
+                    self._frozen_provider_ids.clear()
+                    gc.unfreeze()
                 await self._update_available_providers_cache()
                 self.signal_event(EventType.PROVIDERS_UPDATED, data=self.providers)
 
@@ -1476,7 +1522,10 @@ class MusicAssistant:
             raise KeyError(f"Provider with instance ID {instance_id} not found")
         await self.discovery.run_provider_discovery(provider)
         if isinstance(provider, PlayerProvider):
-            await provider.discover_players()
+            # a provider looks for its devices as the server, also when a user's action asked
+            # for it: the players and listeners it sets up outlive that action
+            with system_auth_context():
+                await provider.discover_players()
 
     def verify_event_loop_thread(self, what: str) -> None:
         """Report and raise if we are not running in the event loop thread."""
@@ -1546,6 +1595,8 @@ class MusicAssistant:
 
     async def _load_core_controllers(self) -> None:
         """Instantiate the core controllers and register their manifests and icons."""
+        # first, as the shared http sessions take their middlewares from it
+        self.provider_proxy = ProviderProxyController(self)
         self.cache = CacheController(self)
         self.tasks = TasksController(self)
         self.webserver = WebserverController(self)
@@ -1988,6 +2039,17 @@ class MusicAssistant:
         for timer in self._tracked_timers.values():
             timer.cancel()
         self._tracked_timers.clear()
+
+    def _freeze_startup_objects(self) -> None:
+        """Leave the objects that exist once the server has started out of garbage collection."""
+        # A full garbage collection holds the GIL, and so the event loop, while it walks every
+        # object it tracks: several hundred milliseconds on a slow host for the modules, classes
+        # and providers of the start. Frozen objects are skipped, but their cycles are not
+        # collected until the unload of a frozen provider gives them back.
+        gc.collect()
+        gc.freeze()
+        self._frozen_provider_ids = set(self._providers)
+        LOGGER.debug("Left %s startup objects out of garbage collection", gc.get_freeze_count())
 
     def _set_state(self, new_state: CoreState) -> None:
         """Set new state and signal state change."""

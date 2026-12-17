@@ -13,7 +13,12 @@ from aiosendspin.server.roles.player.v1 import PlayerPersistentState
 from music_assistant_models.config_entries import ConfigEntry, PlayerConfig
 from music_assistant_models.enums import ConfigEntryType, ProtocolRole
 
-from music_assistant.providers.sendspin.constants import CONF_SENDSPIN_STATIC_DELAY
+from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC
+from music_assistant.providers.sendspin.calibration_session import CalibrationPlayer
+from music_assistant.providers.sendspin.constants import (
+    CONF_SENDSPIN_STATIC_DELAY,
+    TROUBLESHOOT_SENDSPIN_SYNC_STEP_ID,
+)
 from music_assistant.providers.sendspin.player import SendspinBasePlayer, SendspinPlayer
 
 if TYPE_CHECKING:
@@ -76,20 +81,31 @@ def _create_record(mass: MusicAssistant) -> None:
     )
 
 
-async def _run_config_hook(player: SendspinPlayer) -> MagicMock:
+def _delay_role(delay_ms: int) -> MagicMock:
     """
-    Run the hook registration calls once the config is loaded, returning the player role.
+    Return the player role of a native client that accepts a static delay and reports one.
+
+    :param delay_ms: The delay the client reports.
+    """
+    return MagicMock(
+        state_supported_commands=[PlayerCommand.SET_OUTPUT_DELAY],
+        get_output_delay_ms=MagicMock(return_value=delay_ms),
+    )
+
+
+async def _run_config_hook(player: SendspinPlayer, player_role: MagicMock) -> None:
+    """
+    Run the hook registration calls once the config is loaded.
 
     :param player: The player to run the hook on.
+    :param player_role: The player role of its client.
     """
-    player_role = MagicMock()
     with (
         patch.object(SendspinPlayer, "_apply_preferred_format", AsyncMock()),
         patch.object(SendspinPlayer, "_player_role", new_callable=PropertyMock) as role,
     ):
         role.return_value = player_role
         await player.on_config_updated()
-    return player_role
 
 
 def _entries_player() -> SendspinPlayer:
@@ -97,6 +113,7 @@ def _entries_player() -> SendspinPlayer:
     player = object.__new__(SendspinPlayer)
     player._protocol_id = "p1"
     player._provider = MagicMock(is_virtual_player=lambda _client_id: False)
+    player.mass = MagicMock()
     return player
 
 
@@ -111,50 +128,123 @@ def test_device_reported_delay_is_stored() -> None:
     )
 
 
-async def test_delay_reported_before_registration_is_stored_and_applied(
-    mass_minimal: MusicAssistant,
+@pytest.mark.parametrize(
+    ("saved_delay", "reported_delay"),
+    [(None, 180), (120, 180), (180, 0)],
+    ids=["nothing_saved", "older_delay_saved", "calibration_restore_saved"],
+)
+async def test_a_client_registers_with_the_delay_it_keeps(
+    mass_minimal: MusicAssistant, saved_delay: int | None, reported_delay: int
 ) -> None:
-    """A delay reported before the protocol config exists is stored and pushed on attach."""
+    """
+    A native client keeps its delay, also one another server set, and gets no delay sent.
+
+    Music Assistant takes the delay it reports in place of the default or what it saved,
+    also a zero over the delay a calibration stored while the client was away.
+    """
     player = _unregistered_player(mass_minimal)
-
-    SendspinPlayer.event_cb(player, MagicMock(), OutputDelayChangedEvent(output_delay_ms=120))
-    assert mass_minimal.config.get_protocol_record("p1") is None
-
     _create_record(mass_minimal)
+    if saved_delay is not None:
+        mass_minimal.config.set_protocol_value("p1", CONF_SENDSPIN_STATIC_DELAY, saved_delay)
     player._config = _load_config(mass_minimal, player)
-    player_role = await _run_config_hook(player)
+    player_role = _delay_role(reported_delay)
 
-    assert mass_minimal.config.get_protocol_value("p1", CONF_SENDSPIN_STATIC_DELAY) == 120
-    player_role.set_output_delay.assert_called_once_with(120)
+    await _run_config_hook(player, player_role)
+
+    assert (
+        mass_minimal.config.get_protocol_value("p1", CONF_SENDSPIN_STATIC_DELAY) == reported_delay
+    )
+    player_role.set_output_delay.assert_not_called()
 
 
-async def test_delay_reported_while_registration_loads_the_config_is_applied(
+async def test_a_bridge_registers_with_the_delay_music_assistant_keeps(
     mass_minimal: MusicAssistant,
 ) -> None:
-    """A delay reported after the config was created but before it is loaded is not lost."""
+    """The delay of a bridge belongs to Music Assistant, which sends it what it saved."""
     player = _unregistered_player(mass_minimal)
+    player._attr_underlying_protocol_id = "airplay_carrier"
     _create_record(mass_minimal)
-    # registration read the stored config before the report came in
-    loaded_config = _load_config(mass_minimal, player)
+    mass_minimal.config.set_protocol_value("p1", CONF_SENDSPIN_STATIC_DELAY, 120)
+    player._config = _load_config(mass_minimal, player)
+    player_role = _delay_role(0)
 
-    SendspinPlayer.event_cb(player, MagicMock(), OutputDelayChangedEvent(output_delay_ms=120))
-    assert mass_minimal.config.get_protocol_value("p1", CONF_SENDSPIN_STATIC_DELAY) is None
-
-    player._config = loaded_config
-    player_role = await _run_config_hook(player)
+    await _run_config_hook(player, player_role)
 
     assert mass_minimal.config.get_protocol_value("p1", CONF_SENDSPIN_STATIC_DELAY) == 120
     player_role.set_output_delay.assert_called_once_with(120)
 
 
-def test_report_with_a_loaded_config_drops_an_older_kept_report() -> None:
-    """A report once the config is loaded supersedes one kept from before."""
-    player = _player(configured_delay=0)
-    player._reported_static_delay = 80
+async def test_a_client_that_accepts_no_delay_keeps_what_music_assistant_saved(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """A client without the delay command has no delay of its own for the config to take."""
+    player = _unregistered_player(mass_minimal)
+    _create_record(mass_minimal)
+    mass_minimal.config.set_protocol_value("p1", CONF_SENDSPIN_STATIC_DELAY, 120)
+    player._config = _load_config(mass_minimal, player)
+    player_role = _delay_role(180)
+    player_role.state_supported_commands = []
 
-    SendspinPlayer.event_cb(player, MagicMock(), OutputDelayChangedEvent(output_delay_ms=120))
+    await _run_config_hook(player, player_role)
 
-    assert player._reported_static_delay is None
+    assert mass_minimal.config.get_protocol_value("p1", CONF_SENDSPIN_STATIC_DELAY) == 120
+
+
+async def test_a_bridge_gets_its_delay_when_the_entry_is_loaded_late(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """A bridge that accepts a delay only after it registered still gets what was saved."""
+    player = _unregistered_player(mass_minimal)
+    player._attr_underlying_protocol_id = "airplay_carrier"
+    _create_record(mass_minimal)
+    mass_minimal.config.set_protocol_value("p1", CONF_SENDSPIN_STATIC_DELAY, 120)
+    player._config = _load_config(mass_minimal, player)
+    player._agreed_static_delay = 120
+    player_role = _delay_role(0)
+
+    await _run_config_hook(player, player_role)
+
+    assert mass_minimal.config.get_protocol_value("p1", CONF_SENDSPIN_STATIC_DELAY) == 120
+    player_role.set_output_delay.assert_called_once_with(120)
+
+
+async def test_a_delay_the_user_sets_reaches_the_client(mass_minimal: MusicAssistant) -> None:
+    """Once registered, a delay the user sets is sent to the client, also a zero."""
+    player = _unregistered_player(mass_minimal)
+    _create_record(mass_minimal)
+    mass_minimal.config.set_protocol_value("p1", CONF_SENDSPIN_STATIC_DELAY, 0)
+    player._config = _load_config(mass_minimal, player)
+    # registration took the 180 ms the client reported
+    player._agreed_static_delay = 180
+    player_role = _delay_role(180)
+
+    await _run_config_hook(player, player_role)
+
+    player_role.set_output_delay.assert_called_once_with(0)
+    assert player._agreed_static_delay == 0
+
+
+async def test_a_config_load_that_leaves_the_delay_alone_takes_the_clients(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """
+    A pairing, or a save of another setting, loads the config again and sends no delay.
+
+    The client keeps a delay it moved to while Music Assistant did not follow it, such as
+    one another server set before a pairing recreated its roles.
+    """
+    player = _unregistered_player(mass_minimal)
+    _create_record(mass_minimal)
+    mass_minimal.config.set_protocol_value("p1", CONF_SENDSPIN_STATIC_DELAY, 180)
+    player._config = _load_config(mass_minimal, player)
+    player.unsub_event_cb = MagicMock()
+    player._agreed_static_delay = 180
+    player_role = _delay_role(240)
+
+    await _run_config_hook(player, player_role)
+
+    assert mass_minimal.config.get_protocol_value("p1", CONF_SENDSPIN_STATIC_DELAY) == 240
+    player_role.set_output_delay.assert_not_called()
 
 
 def test_unchanged_delay_is_not_stored_again() -> None:
@@ -191,6 +281,52 @@ async def test_delay_setting_follows_the_declared_commands(
         entries = await player.get_config_entries()
 
     assert (CONF_SENDSPIN_STATIC_DELAY in {entry.key for entry in entries}) is offered
+
+
+@pytest.mark.parametrize(
+    ("eligible", "handover_step_id"),
+    [
+        (["own", "other"], TROUBLESHOOT_SENDSPIN_SYNC_STEP_ID),
+        # nothing to measure it against
+        (["own"], None),
+        # it can not take part itself
+        (["other", "third"], None),
+    ],
+)
+async def test_out_of_sync_hands_over_to_sendspin_sync_when_it_can_measure(
+    eligible: list[str], handover_step_id: str | None
+) -> None:
+    """Measuring is offered for a player Sendspin Sync lists, next to another speaker."""
+    player = _entries_player()
+    player._player = MagicMock(player_id="own")
+    cast("MagicMock", player._provider).calibration.get_eligible_players = AsyncMock(
+        return_value=[
+            CalibrationPlayer(player_id, player_id, busy=False, adjustable=True, silent=False)
+            for player_id in eligible
+        ]
+    )
+    player_role = MagicMock(state_supported_commands=[PlayerCommand.SET_STATIC_DELAY])
+
+    with patch.object(SendspinPlayer, "_player_role", new_callable=PropertyMock) as role:
+        role.return_value = player_role
+        (problem,) = await player.get_troubleshoot_problems()
+
+    assert problem.id == PROBLEM_OUT_OF_SYNC
+    assert problem.settings == {CONF_SENDSPIN_STATIC_DELAY: None}
+    assert problem.handover_step_id == handover_step_id
+
+
+async def test_out_of_sync_is_not_declared_for_a_device_that_takes_no_delay() -> None:
+    """A device without a delay command gets no out of sync problem, so no hand-over either."""
+    player = _entries_player()
+    player_role = MagicMock(state_supported_commands=[PlayerCommand.VOLUME])
+
+    with patch.object(SendspinPlayer, "_player_role", new_callable=PropertyMock) as role:
+        role.return_value = player_role
+        problems = await player.get_troubleshoot_problems()
+
+    assert problems == []
+    cast("MagicMock", player._provider).calibration.get_eligible_players.assert_not_called()
 
 
 @pytest.mark.parametrize(

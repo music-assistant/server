@@ -17,11 +17,19 @@ from music_assistant.constants import (
     CONF_UNDERLYING_PLAYER_ID,
 )
 from music_assistant.controllers.config.migrations import _migrate_sendspin_one_output
+from music_assistant.providers.airplay.sendspin_bridge import (
+    SendspinBridgeManager as AirPlaySendspinBridgeManager,
+)
 from music_assistant.providers.chromecast.constants import SENDSPIN_CAST_EXPERIMENTAL_NOTE
-from music_assistant.providers.sendspin.bridge_manager import BRIDGE_ORDER
+from music_assistant.providers.chromecast.sendspin_bridge import (
+    SendspinBridgeManager as CastSendspinBridgeManager,
+)
 from music_assistant.providers.sendspin.constants import (
     CONF_SENDSPIN_BRIDGE_STATIC_DELAYS,
     CONF_SENDSPIN_STATIC_DELAY,
+)
+from music_assistant.providers.squeezelite.sendspin_bridge import (
+    SendspinBridgeManager as SqueezeliteSendspinBridgeManager,
 )
 
 from .bridge_harness import (
@@ -39,6 +47,11 @@ from .bridge_harness import (
 Event = tuple[str, str]
 SUBSETS = [subset for size in (1, 2, 3) for subset in itertools.combinations(DOMAINS, size)]
 PAIRS_AND_TRIPLE = [subset for subset in SUBSETS if len(subset) > 1]
+BRIDGE_PRIORITIES = {
+    "airplay": AirPlaySendspinBridgeManager.bridge_priority,
+    "squeezelite": SqueezeliteSendspinBridgeManager.bridge_priority,
+    "chromecast": CastSendspinBridgeManager.bridge_priority,
+}
 
 # the devices of a test, which are closed after it
 _DEVICES: list[BridgedDevice] = []
@@ -81,8 +94,8 @@ async def _done(device: BridgedDevice) -> None:
 
 
 def _first(domains: tuple[str, ...] | list[str]) -> str:
-    """Return the provider whose bridge comes first in the order, among the given ones."""
-    return min(domains, key=BRIDGE_ORDER.index)
+    """Return the provider whose bridge has the best priority, among the given ones."""
+    return min(domains, key=BRIDGE_PRIORITIES.__getitem__)
 
 
 def _schedules(domains: tuple[str, ...], attached: tuple[str, ...]) -> Iterator[list[Event]]:

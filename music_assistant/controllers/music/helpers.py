@@ -8,7 +8,7 @@ from dataclasses import fields, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
-from music_assistant_models.enums import ExternalID, ImageType
+from music_assistant_models.enums import ExternalID, ImageType, ProviderFeature
 from music_assistant_models.errors import InvalidProviderID, InvalidProviderURI
 from music_assistant_models.helpers import create_safe_string, get_global_cache_value
 from music_assistant_models.media_items import (
@@ -32,7 +32,7 @@ from music_assistant.helpers.uri import canonical_provider_url, discogs_id_from_
 from music_assistant.helpers.util import parse_optional_bool
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
+    from collections.abc import AsyncGenerator, Collection, Iterable, Mapping, Sequence
     from collections.abc import Set as AbstractSet
 
     from music_assistant_models.enums import MediaType
@@ -128,6 +128,42 @@ def search_name_match_clause(
         f"{db_table}.item_id IN "
         f"(SELECT rowid FROM {db_table}_fts WHERE {db_table}_fts MATCH :{param_name})"
     )
+
+
+def copy_search_providers(
+    providers: Iterable[MusicProvider],
+    media_type: MediaType,
+    mappings: Iterable[ProviderMapping],
+    allowed: Collection[str] | None,
+    preferred: Collection[str],
+) -> list[MusicProvider]:
+    """
+    Return the streaming services to search for a copy of an item, in search order.
+
+    One account of each service the item has no copy on, the playback user's own accounts first.
+
+    :param providers: The music providers to choose from.
+    :param media_type: The media type of the item.
+    :param mappings: The copies the item has.
+    :param allowed: The provider instances that may serve the playback, None for all.
+    :param preferred: The provider instances the playback user owns.
+    """
+    known_domains = {mapping.provider_domain for mapping in mappings}
+    candidates: dict[str, MusicProvider] = {}
+    # one account per service: a copy found on it widens to its other accounts anyway
+    for provider in sorted(providers, key=lambda provider: provider.instance_id not in preferred):
+        if (
+            provider.domain in known_domains
+            or provider.domain in candidates
+            or (allowed is not None and provider.instance_id not in allowed)
+            or not provider.available
+            or not provider.is_streaming_provider
+            or ProviderFeature.SEARCH not in provider.supported_features
+            or media_type not in provider.supported_media_types
+        ):
+            continue
+        candidates[provider.domain] = provider
+    return list(candidates.values())
 
 
 @asynccontextmanager

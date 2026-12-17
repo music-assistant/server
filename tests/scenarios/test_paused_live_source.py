@@ -85,13 +85,13 @@ class LiveSource:
         """
         players = self.scenario.mass.players
         await players.select_source(player_id, SOURCE_URI)
-        session = players.get_audio_source_session(player_id)
+        session = players.audio_sources.get(player_id)
         assert session is not None
         # no fake device fetches the stream, which is what claims the source
-        assert players.claim_audio_source_session(
+        assert players.audio_sources.claim(
             session, session.playback_session_id, f"stream-{session.playback_session_id}"
         )
-        players.update_source_metadata(
+        players.audio_sources.update_metadata(
             player_id, SOURCE_ID, INSTANCE_ID, StreamMetadata(title="Song", artist="Artist")
         )
         await self.scenario.advance(1)
@@ -189,15 +189,27 @@ def _seen_states(scenario: Scenario, player_id: str) -> list[PlaybackState]:
     return states
 
 
+@pytest.mark.parametrize("paused_in", ["app", "player"])
 async def test_a_paused_live_source_leaves_its_player_paused(
-    scenario: Scenario, live_source: LiveSource
+    scenario: Scenario, live_source: LiveSource, paused_in: str
 ) -> None:
-    """The speaker is silent at once, and clients go from playing to paused."""
+    """
+    The speaker is silent at once, and clients go from playing to paused.
+
+    :param paused_in: Where the user pauses: in the app of the source, or on the player, which
+        hands the pause to the source.
+    """
     speaker, player_id = await _speaker(scenario)
     await live_source.play(player_id)
     speaker.commands.clear()
     scenario.clear_events()
 
+    if paused_in == "player":
+        await scenario.mass.players.cmd_pause(player_id)
+        live_source.provider.on_source_control.assert_awaited_once_with(
+            SOURCE_ID, SourceControl.PAUSE
+        )
+        assert _names(speaker) == []
     await live_source.pause(player_id)
     await scenario.advance(5)
 
@@ -289,6 +301,8 @@ async def test_a_paused_live_source_goes_idle_at_the_pause_timeout(
     state = _state(scenario, player_id)
     assert state.playback_state == PlaybackState.IDLE
     assert state.active_source == SOURCE_URI
+    assert state.current_media is not None
+    assert state.current_media.title == "Song"
     live_source.provider.on_source_released.assert_not_awaited()
 
     await scenario.mass.players.cmd_play(player_id)
@@ -328,7 +342,7 @@ async def test_a_source_that_ends_while_paused_leaves_its_player_idle(
     await live_source.play(player_id)
     await live_source.pause(player_id)
     await scenario.advance(5)
-    session = scenario.mass.players.get_audio_source_session(player_id)
+    session = scenario.mass.players.audio_sources.get(player_id)
     assert session is not None
 
     await scenario.mass.players.deselect_source(
@@ -340,7 +354,9 @@ async def test_a_source_that_ends_while_paused_leaves_its_player_idle(
     )
     await scenario.advance(1)
 
-    assert _state(scenario, player_id).playback_state == PlaybackState.IDLE
+    state = _state(scenario, player_id)
+    assert state.playback_state == PlaybackState.IDLE
+    assert state.active_source == player_id
 
 
 async def test_a_paused_live_source_that_moves_leaves_its_player_idle(
@@ -439,6 +455,9 @@ async def test_an_announcement_on_a_paused_live_source_leaves_the_source(
     assert state.active_source == SOURCE_URI
     live_source.provider.on_source_released.assert_not_awaited()
 
+    await scenario.mass.players.cmd_play(player_id)
+    live_source.provider.on_source_control.assert_awaited_once_with(SOURCE_ID, SourceControl.PLAY)
+
 
 async def test_a_source_that_pauses_because_of_a_stop_leaves_its_player_idle(
     scenario: Scenario, live_source: LiveSource
@@ -528,7 +547,10 @@ async def test_a_resume_that_never_plays_leaves_its_player_idle(
     await live_source.play(player_id)
     assert _state(scenario, player_id).playback_state == PlaybackState.PAUSED
 
-    await scenario.advance(DEFAULT_PAUSE_TIMEOUT)
+    # counted from the resume, which LiveSource.play() sends a second before it returns
+    await scenario.advance(DEFAULT_PAUSE_TIMEOUT - 2)
+    assert _state(scenario, player_id).playback_state == PlaybackState.PAUSED
+    await scenario.advance(2)
 
     assert _state(scenario, player_id).playback_state == PlaybackState.IDLE
     # it can still get to play
@@ -786,7 +808,7 @@ async def test_a_sync_group_whose_source_ends_while_paused_goes_idle(
     """A session that ends upstream leaves the group and its speakers idle at once."""
     _, player_ids, group_id = await _paused_sync_group(scenario, live_source)
     await scenario.advance(5)
-    session = scenario.mass.players.get_audio_source_session(group_id)
+    session = scenario.mass.players.audio_sources.get(group_id)
     assert session is not None
 
     await scenario.mass.players.deselect_source(

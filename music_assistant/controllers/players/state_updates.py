@@ -23,6 +23,7 @@ from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant.constants import (
     ATTR_ACTIVE_SOURCE,
     ATTR_AVAILABLE,
+    ATTR_DEVICE_PLAYBACK_STATE,
     ATTR_ENABLED,
     ATTR_GROUP_MEMBERS,
     ATTR_MUTE_CONTROL,
@@ -125,8 +126,6 @@ class StateUpdatesMixin(_PlayerControllerBase):
         self,
         player: Player,
         changed_values: dict[str, tuple[Any, Any]],
-        force_update: bool = False,
-        skip_forward: bool = False,
         media_position_jumped: bool = False,
     ) -> None:
         """
@@ -152,7 +151,7 @@ class StateUpdatesMixin(_PlayerControllerBase):
         # only anchor keys represents a position correction rather than a regular
         # state change.
         non_anchor_keys = changed_values.keys() - POSITION_ANCHOR_KEYS
-        if len(non_anchor_keys) == 0 and not force_update:
+        if len(non_anchor_keys) == 0:
             if not media_position_jumped:
                 # anchor adoption without a significant corrected-position change
                 return
@@ -203,8 +202,8 @@ class StateUpdatesMixin(_PlayerControllerBase):
                 if removed_player := self.get_player(_removed_player_id):
                     removed_player.refresh_state()
 
-        # detect when active_source changes to
-        # something external while we have a grouped protocol active
+        # detect when a player that renders over an output protocol takes on an external
+        # source, such as a member whose native sync leader switches to its TV input
         if ATTR_ACTIVE_SOURCE in changed_values:
             task_id = f"external_source_takeover_{player_id}"
             self.mass.call_later(
@@ -258,8 +257,7 @@ class StateUpdatesMixin(_PlayerControllerBase):
                 EventType.PLAYER_CONFIG_UPDATED, object_id=player_id, data=player.config
             )
 
-        if not skip_forward or force_update:
-            self._forward_state_update(player, changed_values)
+        self._forward_state_update(player, changed_values)
 
         # trigger update of all players in a provider if group related fields changed
         # this ensures that calculated fields like can_group_with are updated on all players
@@ -345,7 +343,8 @@ class StateUpdatesMixin(_PlayerControllerBase):
             attribute_name is not None
             and attribute_value is not _SENTINEL
             and (player := self.get_player(player_id)) is not None
-            and getattr(player.state, attribute_name, _SENTINEL) == attribute_value
+            and getattr(player.state, attribute_name, getattr(player, attribute_name, _SENTINEL))
+            == attribute_value
         )
 
         unsub = self.subscribe_player_state_update(_on_state_update)
@@ -478,9 +477,7 @@ class StateUpdatesMixin(_PlayerControllerBase):
         for protocol in player.attached_protocols.values():
             for related in self.iter_protocols(protocol.provider.instance_id):
                 if related.player is not None and related.player is not player:
-                    self.trigger_player_update(
-                        related.player.player_id, debounce_delay=GROUPING_UPDATE_DELAY
-                    )
+                    self._schedule_grouping_update(related.player)
 
     def _dispatch_state_update_subscribers(
         self, player: Player, changed_values: dict[str, tuple[Any, Any]]
@@ -501,11 +498,11 @@ class StateUpdatesMixin(_PlayerControllerBase):
         timeout: float,
         minimal_time: float = 0,
     ) -> None:
-        """Wait for a player to reach a playback state, with optional minimum wait time."""
+        """Wait for the device of a player to reach a playback state, with optional minimum time."""
         start_timestamp = time.time()
         async with self.wait_for_player_update(
             player.player_id,
-            attribute_name="playback_state",
+            attribute_name=ATTR_DEVICE_PLAYBACK_STATE,
             attribute_value=wanted_state,
             timeout=timeout,
         ):
@@ -567,4 +564,17 @@ class StateUpdatesMixin(_PlayerControllerBase):
             return
 
         for player in self.iter_players(return_unavailable=True, return_disabled=False):
-            self.trigger_player_update(player.player_id, debounce_delay=GROUPING_UPDATE_DELAY)
+            self._schedule_grouping_update(player)
+
+    def _schedule_grouping_update(self, player: Player) -> None:
+        """Recalculate the state of a player once a burst of grouping changes is over."""
+        if self.mass.closing:
+            return
+        # a timer of its own, so a pending quick update of the player still runs on time;
+        # a quick update in between clears the dirty mark, hence the refresh when it runs
+        player.mark_state_dirty()
+        self.mass.call_later(
+            GROUPING_UPDATE_DELAY,
+            player.refresh_state,
+            task_id=f"player_grouping_update_{player.player_id}",
+        )

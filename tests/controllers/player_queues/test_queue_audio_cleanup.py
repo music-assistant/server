@@ -1,10 +1,9 @@
 """
 Tests for which buffers a queue's audio cleanup is allowed to clear.
 
-A stop tears down the audio of the session it was issued for. When playback restarts
-before that teardown gets to run - only possible once the playback lock gives up on a
-wedged holder - the replacement session's producers must survive it, while the stopped
-session's producers still have to be killed.
+A stop tears down the audio of the session it was issued for, in a task of its own. When
+playback restarts before that teardown gets to run, the replacement session's producers must
+survive it, while the stopped session's producers still have to be killed.
 """
 
 from __future__ import annotations

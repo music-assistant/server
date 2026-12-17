@@ -120,8 +120,8 @@ class TestLoudnessToSample:
         assert loudness_to_sample(0) == 0.0
 
     def test_full_scale_loudness_maps_to_top_of_range(self) -> None:
-        """Loudness of 65535 (0dBFS) should map to the top of the 0-255 scale."""
-        assert loudness_to_sample(65535) == pytest.approx(255.0, rel=1e-3)
+        """Loudness of 65535 (0dBFS) at the default gain should map to the top of the 0-255 scale."""
+        assert loudness_to_sample(65535, DEFAULT_GAIN_DB) == pytest.approx(255.0, rel=1e-3)
 
     def test_moderate_loudness_is_not_pinned_near_max(self) -> None:
         """A -20dBFS-ish loudness value must not read as near-max on a linear rescale."""
@@ -188,9 +188,8 @@ class TestSpectrumToFftResult:
         """
         A bin at the -60dBFS floor must convert to 0 for a band with little compensation.
 
-        Band 9 sits in the ~1kHz region where A-weighting is roughly neutral and the
-        pink-noise table adds only a modest boost (see _A_WEIGHT_COMPENSATION_DB /
-        _PINK_NOISE_COMPENSATION_DB), so the noise gate still holds there.
+        Band 9 sits in the ~1kHz region where the pink-noise table adds only a modest
+        boost (see _PINK_NOISE_COMPENSATION_DB), so the noise gate still holds there.
         """
         bins = [0] * 16
         result = spectrum_to_fft_result(bins)
@@ -198,16 +197,16 @@ class TestSpectrumToFftResult:
 
     def test_silent_bin_is_zero_even_under_heavy_compensation(self) -> None:
         """
-        A silent band 0 must stay zero despite its own heavy compensation.
+        A silent band 15 must stay zero despite its own heavy compensation.
 
-        Band 0 needs ~35dB of compensation (A-weighting + pink noise combined), which is
+        Band 15 carries ~23dB of compensation (pink noise + spectrum offset combined), which is
         enough to lift a merely-quiet value above the noise gate, but the -60dBFS floor
         (bin value 0) is treated as exact silence before any per-band gain is applied, so
         it must stay 0 regardless of how much compensation that band carries.
         """
         bins = [0] * 16
-        result = spectrum_to_fft_result(bins)
-        assert result[0] == 0
+        result = spectrum_to_fft_result(bins, gain_db=DEFAULT_GAIN_DB)
+        assert result[15] == 0
 
     def test_full_scale_bin_reaches_near_max(self) -> None:
         """A full-scale band 0 lands below 255 because its per-band multiplier is 0.85."""
@@ -221,9 +220,9 @@ class TestSpectrumToFftResult:
         assert result[4] == 255
 
     def test_mid_range_bin_is_far_below_naive_bitshift_value(self) -> None:
-        """A bin at -30dBFS reads well below the 128/255 a naive bit-shift would give."""
+        """A bin at -33dBFS reads well below the 128/255 a naive bit-shift would give."""
         bins = [0] * 16
-        bins[9] = 32768
+        bins[9] = 29491
         result = spectrum_to_fft_result(bins)
         assert result[9] < 180
 
@@ -253,15 +252,15 @@ class TestSpectrumToFftResult:
         """
         A band with a higher index must read louder than a lower one for the same input.
 
-        Bands 9 and 10 have almost identical pre-curve A-weighting/pink compensation
+        Bands 0 and 1 have almost identical pre-curve pink compensation
         (within 0.1dB of each other), isolating the per-mode post-curve _band_multiplier
         this is meant to test.
         """
         bins = [0] * 16
-        bins[9] = 30000
-        bins[10] = 30000
+        bins[0] = 30000
+        bins[1] = 30000
         result = spectrum_to_fft_result(bins, scaling_mode=ScalingMode.SQUARE_ROOT)
-        assert result[10] > result[9]
+        assert result[1] > result[0]
 
 
 class TestScalingModes:
@@ -278,9 +277,9 @@ class TestScalingModes:
     def test_all_modes_agree_at_full_scale(self) -> None:
         """Every curve maps amplitude 1.0 to 1.0, so full-scale input should match across modes."""
         assert (
-            loudness_to_sample(65535, scaling_mode=ScalingMode.LINEAR)
-            == loudness_to_sample(65535, scaling_mode=ScalingMode.SQUARE_ROOT)
-            == loudness_to_sample(65535, scaling_mode=ScalingMode.LOGARITHMIC)
+            loudness_to_sample(65535, DEFAULT_GAIN_DB, ScalingMode.LINEAR)
+            == loudness_to_sample(65535, DEFAULT_GAIN_DB, ScalingMode.SQUARE_ROOT)
+            == loudness_to_sample(65535, DEFAULT_GAIN_DB, ScalingMode.LOGARITHMIC)
             == pytest.approx(255.0)
         )
 

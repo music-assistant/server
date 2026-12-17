@@ -124,6 +124,4 @@ async def test_audiobook_chapters_take_one_request() -> None:
     chapters = await provider._get_audiobook_chapters_data("book1")
 
     assert [chapter["id"] for chapter in chapters] == [f"i{i}" for i in range(30)]
-    assert get_data.await_args_list == [
-        call("audiobooks/book1/chapters", limit=50, offset=0, market="from_token")
-    ]
+    assert get_data.await_args_list == [call("audiobooks/book1/chapters", limit=50, offset=0)]

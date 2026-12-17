@@ -138,7 +138,7 @@ class SpotifyConnectBackend(ABC):
         """
         Return how the streams controller should consume this backend's audio.
 
-        Called on every stream request — including queue preload, so this must
+        Called when the stream details of a session are resolved, so this must
         be side-effect-free. The result describes the live audio delivery
         (stream type, optional pipe path and extra ffmpeg input arguments).
         The delivered PCM is in ``decoded_audio_format``.
@@ -152,6 +152,14 @@ class SpotifyConnectBackend(ABC):
         The reader yields raw PCM in ``decoded_audio_format`` and returns an
         empty bytes object once that pipe closes (it does not follow a backend
         restart). None is returned when no audio pipe is available.
+        """
+
+    async def discard_unread_audio(self) -> None:  # noqa: B027
+        """
+        Throw away audio the backend delivered while no stream read it.
+
+        Called when a player claims the source, before its stream starts reading, so the
+        stream does not open with audio from before it.
         """
 
     @abstractmethod

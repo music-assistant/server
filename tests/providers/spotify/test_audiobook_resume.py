@@ -70,7 +70,7 @@ def _chapter(
 
 def _page_request(offset: int) -> Any:
     """Return the expected live request for the chapters page at the given offset."""
-    return call(ENDPOINT, limit=50, offset=offset, market="from_token")
+    return call(ENDPOINT, limit=50, offset=offset)
 
 
 async def test_resume_position_reads_live_chapter_pages() -> None:

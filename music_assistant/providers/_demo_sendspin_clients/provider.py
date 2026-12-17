@@ -145,8 +145,8 @@ class DemoSendspinClientsProvider(PlayerProvider):
             except ValueError:
                 # not connected, so the device cannot be told to forget its own credential
                 await store.remove_record(client_id)
-        if await store.trusted_unpaired(client_id) is not None:
-            await provider.set_trusted_unpaired(client_id, enabled=False)
+        if await store.unpaired_approval(client_id) is not None:
+            await provider.set_unpaired_approval(client_id, enabled=False)
 
     def _selected_scenarios(self) -> list[Scenario]:
         """Return the scenarios the user picked, in their declared order."""

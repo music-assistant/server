@@ -222,7 +222,7 @@ class LiveAnnouncementManager:
             async for chunk in audio:
                 try:
                     await resp.write(chunk)
-                except ConnectionResetError, BrokenPipeError:
+                except ConnectionError:
                     break
         return resp
 

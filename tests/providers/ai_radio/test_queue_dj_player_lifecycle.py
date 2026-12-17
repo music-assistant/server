@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from music_assistant_models.enums import EventType, IdentifierType
+from music_assistant_models.enums import EventType, IdentifierType, PlayerFeature, QueueOption
+
+from music_assistant.providers.ai_radio.constants import ATTR_AIRED_AT, ATTR_QUEUE_DJ
+from tests.scenarios.harness import DEFAULT_FEATURES, MUSIC_PROVIDER
 
 from .test_queue_dj import DummyQueueDJ
 
@@ -159,3 +162,36 @@ async def test_a_dj_goes_with_a_disabled_player_that_goes_in_a_merge(
     await scenario.idle()
 
     assert absorb_id not in dj._dj_queues
+
+
+async def test_a_clip_that_starts_playing_keeps_its_aired_time_over_a_restart(
+    scenario: Scenario, tmp_path: Path
+) -> None:
+    """The clip a queue starts playing gets its aired time, which the saved queue holds."""
+    wiim = await scenario.add_provider("wiim")
+    living = wiim.protocol(
+        "wiim_living",
+        "Living",
+        identifiers=LIVING,
+        supported_features={*DEFAULT_FEATURES, PlayerFeature.ENQUEUE},
+    )
+    await scenario.register(living)
+    player_id = scenario.single_player(living).player_id
+    dj = _queue_dj(scenario, tmp_path)
+    await scenario.play(player_id)
+    await dj.set_queue_dj(player_id, "rick")
+    queues = scenario.mass.player_queues
+    await scenario.command(
+        queues.play_media(player_id, f"{MUSIC_PROVIDER}://track/0_0_1", option=QueueOption.ADD)
+    )
+    await scenario.idle()
+    clip = queues.items(player_id)[1]
+    clip.extra_attributes[ATTR_QUEUE_DJ] = True
+
+    await scenario.command(queues.next(player_id))
+    await scenario.idle()
+
+    aired_at = clip.extra_attributes[ATTR_AIRED_AT]
+    await scenario.restart()
+    restored = scenario.mass.player_queues.items(player_id)[1]
+    assert restored.extra_attributes[ATTR_AIRED_AT] == aired_at

@@ -27,6 +27,7 @@ from music_assistant.constants import (
 from music_assistant.controllers.players.protocol_linking import PLAYER_ID_PREFIX
 from music_assistant.models.player import Player
 from music_assistant.models.player_provider import PlayerProvider
+from music_assistant.providers.universal_group.constants import UGP_STREAM_CODECS
 from music_assistant.providers.universal_group.player import UniversalGroupPlayer
 from music_assistant.providers.universal_group.ugp_stream import UGPStream
 from tests.scenarios.harness import Scenario
@@ -111,10 +112,9 @@ async def test_a_new_group_gets_a_player_of_its_own(scenario: Scenario) -> None:
         members
     )
     assert group.static_group_members == members
-    # the stream of the group is served under the id of its protocol
+    # the stream of the group is served under the id of its protocol, in every codec
     assert _routes(scenario) == {
-        f"/ugp/{protocol.protocol_id}.flac",
-        f"/ugp/{protocol.protocol_id}.mp3",
+        f"/ugp/{protocol.protocol_id}.{codec.value}" for codec in UGP_STREAM_CODECS
     }
 
 
@@ -198,9 +198,9 @@ async def test_a_group_stored_after_another_one_comes_back_when_enabled(
     assert _group_protocol(scenario, first.player_id) is first_protocol
     second_protocol = _group_protocol(scenario, second.player_id)
     assert _routes(scenario) == {
-        f"/ugp/{protocol_id}.{extension}"
+        f"/ugp/{protocol_id}.{codec.value}"
         for protocol_id in (first_protocol.protocol_id, second_protocol.protocol_id)
-        for extension in ("flac", "mp3")
+        for codec in UGP_STREAM_CODECS
     }
 
 
@@ -285,7 +285,9 @@ async def test_a_member_gets_the_stream_of_a_group_with_a_minted_id(scenario: Sc
 
     assert raw is stream.subscribe_raw.return_value
     assert converted is stream.get_stream.return_value
-    stream.get_stream.assert_called_once_with(output_format=other_format)
+    # the stream knows its subscriber by the name of the member
+    stream.subscribe_raw.assert_called_once_with("Player A")
+    stream.get_stream.assert_called_once_with(output_format=other_format, member="Player A")
 
 
 async def test_the_queue_of_a_group_is_no_stream_it_shares(scenario: Scenario) -> None:

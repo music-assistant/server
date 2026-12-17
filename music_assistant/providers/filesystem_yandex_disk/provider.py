@@ -23,18 +23,7 @@ from music_assistant.providers.filesystem_cloud.base import (
     CloudFileSystemProvider,
     read_setup_value,
 )
-from music_assistant.providers.filesystem_local.constants import (
-    CONF_CONTENT_TYPE,
-    CONF_ENTRY_CONTENT_TYPE,
-    CONF_ENTRY_IGNORE_ALBUM_PLAYLISTS,
-    CONF_ENTRY_LIBRARY_SYNC_AUDIOBOOKS,
-    CONF_ENTRY_LIBRARY_SYNC_PLAYLISTS,
-    CONF_ENTRY_LIBRARY_SYNC_PODCASTS,
-    CONF_ENTRY_LIBRARY_SYNC_TRACKS,
-    CONF_ENTRY_MISSING_ALBUM_ARTIST,
-    CONF_ENTRY_PROPAGATE_GENRES,
-    content_type_config_entry,
-)
+from music_assistant.providers.filesystem_local.constants import CONF_CONTENT_TYPE
 
 from .api_client import YandexDiskApi
 from .auth import MAYandexDiskAuth
@@ -82,28 +71,13 @@ class YandexDiskFileSystemProvider(CloudFileSystemProvider):
         self.api = YandexDiskApi(mass, auth)
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
-        """
-        Return the options entries for this provider instance.
-
-        Credentials, the content type and the root folder are collected by the setup
-        flow; only the sync options are configurable here.
-        """
-        # surfaced read-only so the sync options' depends_on chains still resolve
-        content_type = str(
-            self.get_setup_value(CONF_CONTENT_TYPE, CONF_ENTRY_CONTENT_TYPE.default_value)
-        )
-        return (
-            replace(
-                content_type_config_entry(content_type),
-                options=[ConfigValueOption(value) for value in SUPPORTED_CONTENT_TYPES],
-            ),
-            CONF_ENTRY_MISSING_ALBUM_ARTIST,
-            CONF_ENTRY_IGNORE_ALBUM_PLAYLISTS,
-            CONF_ENTRY_LIBRARY_SYNC_TRACKS,
-            CONF_ENTRY_LIBRARY_SYNC_PLAYLISTS,
-            CONF_ENTRY_LIBRARY_SYNC_PODCASTS,
-            CONF_ENTRY_LIBRARY_SYNC_AUDIOBOOKS,
-            CONF_ENTRY_PROPAGATE_GENRES,
+        """Return the options entries for this provider instance."""
+        # the content type mirror only lists the content Yandex Disk supports
+        return tuple(
+            replace(entry, options=[ConfigValueOption(value) for value in SUPPORTED_CONTENT_TYPES])
+            if entry.key == CONF_CONTENT_TYPE
+            else entry
+            for entry in await super().get_config_entries()
         )
 
     async def handle_async_init(self) -> None:

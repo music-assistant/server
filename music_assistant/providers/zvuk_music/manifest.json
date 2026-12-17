@@ -7,6 +7,6 @@
   "codeowners": ["@trudenboy"],
   "provides": ["artist", "album", "track", "playlist"],
   "documentation": "https://music-assistant.io/music-providers/zvuk/",
-  "requirements": ["zvuk-music[async]==0.6.3"],
+  "requirements": ["zvuk-music[async]==0.6.6"],
   "multi_instance": true
 }

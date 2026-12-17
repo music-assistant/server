@@ -175,6 +175,12 @@ def mock_mass() -> Iterator[MagicMock]:
             target.close()
 
 
+@pytest.fixture(autouse=True)
+def _frozen_volume_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stop the clock of the volume commands, so a slow runner can't age out the level last set."""
+    monkeypatch.setattr(players_volume, "time", SimpleNamespace(monotonic=lambda: 1_000.0))
+
+
 @pytest.fixture
 def controller(mock_mass: MagicMock) -> PlayerController:
     """Create a PlayerController instance."""
@@ -241,7 +247,6 @@ class TestVolumeScalingOnRedirect:
         _refresh(player)
         return controller, player, audio
 
-    @pytest.mark.asyncio
     async def test_protocol_redirect_forwards_scaled_volume(self, mock_mass: MagicMock) -> None:
         """A volume command redirected to an audio protocol honors the user-facing max_volume."""
 
@@ -263,7 +268,6 @@ class TestVolumeScalingOnRedirect:
         # logical 100 with a max_volume of 50 must reach the audio protocol as 50, not 100
         cast("AsyncMock", audio.volume_set).assert_awaited_once_with(50)
 
-    @pytest.mark.asyncio
     async def test_protocol_redirect_applies_the_limits_only_once(
         self, mock_mass: MagicMock
     ) -> None:
@@ -285,7 +289,6 @@ class TestVolumeScalingOnRedirect:
 
         cast("AsyncMock", audio.volume_set).assert_awaited_once_with(50)
 
-    @pytest.mark.asyncio
     async def test_external_control_redirect_forwards_scaled_volume(
         self, mock_mass: MagicMock
     ) -> None:
@@ -311,7 +314,6 @@ class TestVolumeScalingOnRedirect:
         volume_set.assert_awaited_once_with(50)
         cast("AsyncMock", audio.volume_set).assert_not_awaited()
 
-    @pytest.mark.asyncio
     async def test_external_control_without_volume_support_raises(
         self, mock_mass: MagicMock
     ) -> None:

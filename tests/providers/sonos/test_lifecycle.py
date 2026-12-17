@@ -183,7 +183,12 @@ async def test_a_speaker_on_mains_power_has_no_power_control_of_its_own(
     """A speaker that cannot sleep offers no power control, whatever was stored before."""
     protocol = await _attach_speaker(scenario, portable=False)
     assert protocol.player is not None
-    if setting is not None:
+    if setting == PLAYER_CONTROL_NATIVE:
+        # Native can be stored in an older config but cannot be selected on this speaker.
+        scenario.mass.config.set_player_value(
+            protocol.player.player_id, CONF_POWER_CONTROL, setting
+        )
+    elif setting is not None:
         await scenario.configure_player(protocol.player.player_id, **{CONF_POWER_CONTROL: setting})
 
     assert PlayerFeature.POWER not in protocol.supported_features

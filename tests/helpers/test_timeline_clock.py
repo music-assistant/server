@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any, cast
@@ -102,8 +101,9 @@ def test_clock_without_a_rate_is_the_raw_clock() -> None:
 
 def test_clock_starts_at_unix_time() -> None:
     """The timeline plus its unix offset reads as unix time when the clock is created."""
-    clock = TimelineClock()
-    assert abs(clock.now_ns() + clock.unix_offset_ns - time.time_ns()) < 100_000_000
+    with _raw_at(5 * HOUR_NS), patch("time.time_ns", return_value=1_700_000_000 * NS):
+        clock = TimelineClock()
+        assert clock.now_ns() + clock.unix_offset_ns == 1_700_000_000 * NS
 
 
 @pytest.mark.parametrize("rate_ppb", [857_000, -857_000, 18_257, MAX_RATE_PPB, -MAX_RATE_PPB])

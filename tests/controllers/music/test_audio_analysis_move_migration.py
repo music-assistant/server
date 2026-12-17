@@ -61,7 +61,6 @@ def mass(tmp_path: pathlib.Path) -> MagicMock:
     """Return a stand-in MusicAssistant whose storage path is the test directory."""
     mass = MagicMock()
     mass.storage_path = str(tmp_path)
-    mass.cache.clear = AsyncMock()
     return mass
 
 

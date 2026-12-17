@@ -69,3 +69,14 @@ class TestMenuLoading:
 
         provider.browse_manager.refresh_menu_from_api.assert_not_called()
         assert result == uk_menu.sub_items  # type: ignore[comparison-overlap]
+
+
+async def test_schedule_menu_is_hidden(provider: BBCSoundsProvider, uk_menu: Menu) -> None:
+    """Test that the schedule menu is hidden temporarily for the 2.11 release."""
+    provider.browse_manager.menu = uk_menu
+
+    result = await provider.browse_manager._convert_menu()
+
+    item_ids = [item.item_id for item in result]
+    expected = [item.id for item in uk_menu.sub_items if item.id != "schedules"]
+    assert item_ids == expected

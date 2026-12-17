@@ -30,6 +30,7 @@ from music_assistant_models.errors import (
     InsufficientPermissions,
     InvalidDataError,
     RateLimited,
+    SetupFailedError,
 )
 
 from music_assistant.constants import (
@@ -87,7 +88,7 @@ LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.auth")
 PREF_SIDEBAR_SHORTCUTS = "sidebar.shortcuts"
 
 # Database schema version
-DB_SCHEMA_VERSION = 5
+DB_SCHEMA_VERSION = 6
 
 # Token expiration constants (in days)
 TOKEN_SHORT_LIVED_EXPIRATION = 30  # Short-lived tokens (auto-renewing on use)
@@ -132,6 +133,9 @@ JOIN_CODE_GLOBAL_FAILURE_CEILING = 1000
 JOIN_CODE_GLOBAL_COOLDOWN_SECONDS = 60
 
 
+type PreferencesChangedCallback = Callable[[str, dict[str, Any] | None, dict[str, Any]], None]
+
+
 class AuthenticationManager:
     """Manager for authentication and user management (part of webserver controller)."""
 
@@ -161,8 +165,12 @@ class AuthenticationManager:
         self._auth_exchange_rate_limiter = LoginRateLimiter(subject="client")
         # Serialises the read-modify-write of the user access filters
         self._user_filter_lock = asyncio.Lock()
+        # Holds the last-admin check and the write that takes admin access away together, so
+        # two admins removing each other at once cannot both pass the check
+        self._last_admin_lock = asyncio.Lock()
         self._custom_roles: dict[str, Role] = {}
         self._access_revoked_callbacks: list[Callable[[User], None]] = []
+        self._preferences_changed_callbacks: list[PreferencesChangedCallback] = []
 
     async def setup(self) -> None:
         """Initialize the authentication manager."""
@@ -627,6 +635,23 @@ class AuthenticationManager:
         self.webserver.update_active_user(updated_user)
         return updated_user
 
+    def subscribe_user_preferences_changed(
+        self, callback: PreferencesChangedCallback
+    ) -> Callable[[], None]:
+        """
+        Subscribe to changes in stored user preferences.
+
+        :param callback: Called with the user ID, previous preferences and saved preferences.
+        :return: Callable that removes the subscription.
+        """
+        self._preferences_changed_callbacks.append(callback)
+
+        def _unsubscribe() -> None:
+            with contextlib.suppress(ValueError):
+                self._preferences_changed_callbacks.remove(callback)
+
+        return _unsubscribe
+
     async def update_user_preferences(
         self,
         user: User,
@@ -654,6 +679,9 @@ class AuthenticationManager:
         updated_user = await self.get_user(user.user_id)
         assert updated_user is not None  # User exists, so get_user must return it
         self.webserver.update_active_user(updated_user)
+        if current_user.preferences != preferences:
+            for callback in tuple(self._preferences_changed_callbacks):
+                callback(user.user_id, current_user.preferences, preferences)
         return updated_user
 
     async def update_provider_link(
@@ -920,12 +948,13 @@ class AuthenticationManager:
                 "This role can not own a music source.",
                 translation_key="role_can_not_own_music_sources",
             )
-        await self._ensure_not_last_admin(user_row)
-        await self.database.update(
-            "users",
-            {"user_id": user_id},
-            {"role": new_role},
-        )
+        async with self._last_admin_lock:
+            await self._ensure_not_last_admin(user_row)
+            await self.database.update(
+                "users",
+                {"user_id": user_id},
+                {"role": new_role},
+            )
 
         # a session holds the User it authenticated with, so it must reconnect to get the new role
         self.webserver.disconnect_websockets_for_user(user_id)
@@ -960,6 +989,7 @@ class AuthenticationManager:
         The Home Assistant system user can not be disabled.
 
         :param user_id: The user ID.
+        :raises InvalidDataError: If the user is the last enabled administrator.
         """
         admin_user = get_current_user()
         if not admin_user:
@@ -969,17 +999,19 @@ class AuthenticationManager:
         if user_id == admin_user.user_id:
             raise InvalidDataError("Cannot disable your own account")
 
-        # Look up the user before disabling (get_user hides disabled accounts)
-        user_row = await self.database.get_row("users", {"user_id": user_id})
-        if not user_row:
-            raise InvalidDataError("User not found")
-        _refuse_system_user(user_row["username"])
+        async with self._last_admin_lock:
+            # Look up the user before disabling (get_user hides disabled accounts)
+            user_row = await self.database.get_row("users", {"user_id": user_id})
+            if not user_row:
+                raise InvalidDataError("User not found")
+            _refuse_system_user(user_row["username"])
+            await self._ensure_not_last_admin(user_row)
 
-        await self.database.update(
-            "users",
-            {"user_id": user_id},
-            {"enabled": 0},
-        )
+            await self.database.update(
+                "users",
+                {"user_id": user_id},
+                {"enabled": 0},
+            )
 
         # Disconnect all WebSocket connections for this user
         self.webserver.disconnect_websockets_for_user(user_id)
@@ -1415,6 +1447,7 @@ class AuthenticationManager:
         The Home Assistant system user can not be deleted.
 
         :param user_id: The user ID.
+        :raises InvalidDataError: If the user is the last enabled administrator.
         """
         admin_user = get_current_user()
         if not admin_user:
@@ -1424,21 +1457,23 @@ class AuthenticationManager:
         if user_id == admin_user.user_id:
             raise InvalidDataError("Cannot delete your own account")
 
-        # Look up the username before deleting
-        user_row = await self.database.get_row("users", {"user_id": user_id})
-        if not user_row:
-            raise InvalidDataError("User not found")
-        _refuse_system_user(user_row["username"])
+        async with self._last_admin_lock:
+            # Look up the username before deleting
+            user_row = await self.database.get_row("users", {"user_id": user_id})
+            if not user_row:
+                raise InvalidDataError("User not found")
+            _refuse_system_user(user_row["username"])
+            await self._ensure_not_last_admin(user_row)
 
-        # The ON DELETE CASCADE clauses on the dependent tables never fire, since foreign
-        # key enforcement is off on our connections, so remove those rows here.
-        for table in ("auth_tokens", "join_codes", "user_auth_providers"):
-            await self.database.delete(table, {"user_id": user_id})
-        await self.mass.music.database.delete(DB_TABLE_MEDIA_PROGRESS, {"userid": user_id})
-        await self.mass.music.database.delete(DB_TABLE_PLAY_HISTORY, {"userid": user_id})
-        await self.mass.music.database.delete(DB_TABLE_BOOKMARKS, {"user_id": user_id})
-        await self.database.delete("users", {"user_id": user_id})
-        await self.database.commit()
+            # The ON DELETE CASCADE clauses on the dependent tables never fire, since foreign
+            # key enforcement is off on our connections, so remove those rows here.
+            for table in ("auth_tokens", "join_codes", "user_auth_providers"):
+                await self.database.delete(table, {"user_id": user_id})
+            await self.mass.music.database.delete(DB_TABLE_MEDIA_PROGRESS, {"userid": user_id})
+            await self.mass.music.database.delete(DB_TABLE_PLAY_HISTORY, {"userid": user_id})
+            await self.mass.music.database.delete(DB_TABLE_BOOKMARKS, {"user_id": user_id})
+            await self.database.delete("users", {"user_id": user_id})
+            await self.database.commit()
 
         # the music sources this user owned or was given access to outlive it
         self.mass.config.release_user_sources(user_id)
@@ -1495,8 +1530,9 @@ class AuthenticationManager:
         """
         Create a custom user role (requires the users.manage scope).
 
-        A custom role holds the scopes of a guest and those a granted scope is of no use
-        without as well, and is never granted the scopes that stay with the admin role.
+        A custom role always browses, plays and controls players and queues, holds the scopes
+        a granted scope is of no use without as well, and is never granted the scopes that
+        stay with the admin role.
 
         :param name: The name of the role, unique among all roles.
         :param scopes: The scopes the role grants.
@@ -1704,6 +1740,7 @@ class AuthenticationManager:
 
         Users can update their own profile. Admins can update any user including role and password.
         The username, role and password of the Home Assistant system user can not be changed.
+        A guest can not change its own username or password.
 
         :param user_id: User ID to update (optional, defaults to current user).
         :param username: New username (optional, minimum 2 characters, must not be in use).
@@ -1736,6 +1773,15 @@ class AuthenticationManager:
 
         if username is not None or password or role:
             _refuse_system_user(target_user.username)
+        # Guest access is temporary by design, deny a guest credentials that would outlive it
+        if (
+            (username is not None or password)
+            and target_user.role == UserRole.GUEST
+            and not may_manage_users
+        ):
+            raise InsufficientPermissions(
+                "A guest account can not change its own username or password"
+            )
         if username is not None:
             await self._ensure_valid_username(username, target_user.user_id)
 
@@ -2057,9 +2103,13 @@ class AuthenticationManager:
                 prev_version = int(db_row["value"])
             else:
                 prev_version = DB_SCHEMA_VERSION
-        except KeyError, TypeError, ValueError, sqlite3.Error:
-            # settings table doesn't exist yet or other error
-            prev_version = 0
+        except (TypeError, ValueError, sqlite3.Error) as err:
+            # migrating from an unknown version could delete all users, so stop instead
+            msg = (
+                "Could not read the schema version of the auth database "
+                f"({self.database.db_path}): {err}. Nothing was changed."
+            )
+            raise SetupFailedError(msg) from err
 
         # Perform migration if needed
         if prev_version < DB_SCHEMA_VERSION:
@@ -2244,6 +2294,18 @@ class AuthenticationManager:
                     FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
                 )
                 """
+            )
+            await self.database.commit()
+
+        # Migration to version 6: the shared guest accounts of party, music quiz and the
+        # dashboard viewer only sign in with a join code. Their builtin login link holds the
+        # password hash (provider_user_id), so deleting the link removes the password.
+        if from_version < 6:
+            await self.database.execute(
+                "DELETE FROM user_auth_providers WHERE provider_type = :provider_type "
+                "AND user_id IN (SELECT user_id FROM users WHERE role = :role AND username IN "
+                "('party_guest', 'music_quiz_guest', 'dashboard_viewer'))",
+                {"provider_type": AuthProviderType.BUILTIN.value, "role": UserRole.GUEST.value},
             )
             await self.database.commit()
 

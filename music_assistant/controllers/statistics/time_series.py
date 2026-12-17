@@ -319,7 +319,7 @@ class TimeSeriesMixin(_StatisticsBase):
                 )
             )
 
-        await self._set_library_item_availability(
+        await self._refresh_item_references(
             [entry.item for entry in result if entry.item is not None]
         )
         return result

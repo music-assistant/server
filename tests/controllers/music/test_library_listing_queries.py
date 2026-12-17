@@ -677,6 +677,22 @@ async def test_audiobook_listing_resume_info(seeded_mass: MusicAssistant) -> Non
     assert books[0].resume_position_ms == 120 * 1000
 
 
+async def test_audiobook_search_matching_title_and_author_lists_book_once(
+    seeded_mass: MusicAssistant,
+) -> None:
+    """A search that matches both an audiobook's title and its author returns the book once."""
+    audiobook = Audiobook(
+        item_id="0",
+        provider="library",
+        name="The George Orwell Fiction Collection",
+        authors=UniqueList(["George Orwell"]),
+        provider_mappings={_mapping()},
+    )
+    db_book = await seeded_mass.music.audiobooks.add_item_to_library(audiobook)
+    items = await seeded_mass.music.audiobooks.library_items(search="orwell")
+    assert [x.item_id for x in items].count(db_book.item_id) == 1
+
+
 async def test_audiobook_collections_collapse_and_preserve_order(
     mass: MusicAssistant,
 ) -> None:

@@ -275,66 +275,6 @@ class EmbyProvider(MusicProvider):
         )
         return fully_played, position_ms, timestamp
 
-    async def _get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        url = urljoin(self._base_url, path.lstrip("/"))
-        try:
-            async with self._session.get(url, headers=self._headers, params=params) as resp:
-                resp.raise_for_status()
-                return await resp.json()  # type: ignore[no-any-return]
-        except ClientResponseError as err:
-            if err.status == 401:
-                raise LoginFailed("Unauthorized: invalid credentials") from err
-            if err.status == 403:
-                raise ProviderPermissionDenied("Forbidden: insufficient permissions") from err
-            if err.status == 404:
-                raise MediaNotFoundError(f"Item {path} not found") from err
-            raise
-
-    async def _post(self, path: str, json: dict[str, Any] | None = None) -> None:
-        url = urljoin(self._base_url, path.lstrip("/"))
-        try:
-            async with self._session.post(url, headers=self._headers, json=json) as resp:
-                resp.raise_for_status()
-        except ClientResponseError as err:
-            if err.status == 401:
-                raise LoginFailed("Unauthorized: invalid credentials") from err
-            if err.status == 403:
-                raise ProviderPermissionDenied("Forbidden: insufficient permissions") from err
-            if err.status == 404:
-                raise MediaNotFoundError(f"Item {path} not found") from err
-            raise
-
-    async def _search_items(
-        self, search_query: str, include_types: str, fields: list[str], limit: int
-    ) -> list[dict[str, Any]]:
-        params = {
-            "SearchTerm": search_query,
-            "IncludeItemTypes": include_types,
-            "EnableUserData": "true",
-            "Fields": ",".join(fields or []),
-            "Limit": str(limit),
-            "Recursive": "true",
-        }
-        resp = await self._get(f"Users/{self._user_id}/Items", params=params)
-        return resp.get(ITEMS, [])  # type: ignore[no-any-return]
-
-    async def _search_track(self, search_query: str, limit: int) -> list[Track]:
-        items = await self._search_items(search_query, "Audio", TRACK_FIELDS, limit)
-        return [parse_track(self.instance_id, self, item) for item in items]
-
-    async def _search_album(self, search_query: str, limit: int) -> list[Album]:
-        albumname = search_query.split(" - ", 1)[1] if " - " in search_query else search_query
-        items = await self._search_items(albumname, "MusicAlbum", ALBUM_FIELDS, limit)
-        return [parse_album(self.instance_id, self, item) for item in items]
-
-    async def _search_artist(self, search_query: str, limit: int) -> list[Artist]:
-        items = await self._search_items(search_query, "MusicArtist", ARTIST_FIELDS, limit)
-        return [parse_artist(self.instance_id, self, item) for item in items]
-
-    async def _search_playlist(self, search_query: str, limit: int) -> list[Playlist]:
-        items = await self._search_items(search_query, "Playlist", ["ImageTags"], limit)
-        return [parse_playlist(self.instance_id, self, item) for item in items]
-
     @use_cache(60 * 15)
     async def search(
         self,
@@ -678,6 +618,92 @@ class EmbyProvider(MusicProvider):
 
         return [parse_track(self.instance_id, self, t) for t in resp.get(ITEMS, [])]
 
+    async def on_played(
+        self,
+        media_type: MediaType,
+        prov_item_id: str,
+        fully_played: bool,
+        position: int,
+        media_item: MediaItemType,
+        is_playing: bool = False,
+    ) -> None:
+        """Handle media item played event."""
+        if media_type not in (MediaType.TRACK, MediaType.AUDIOBOOK):
+            return
+        if fully_played:
+            await self._post(f"Users/{self._user_id}/PlayedItems/{prov_item_id}")
+        if is_playing or (media_type == MediaType.AUDIOBOOK and position > 0 and not fully_played):
+            # audiobooks also report their stop position when playback ends,
+            # which is the last position Emby gets if the 30s heartbeats never fired.
+            # A finished book is reported at its very end, which is no position to
+            # resume from and would undo the played mark posted just above.
+            await self._post(
+                f"/Users/{self._user_id}/Items/{prov_item_id}/UserData",
+                json={"PlaybackPositionTicks": position * 10000000},
+            )
+        if not fully_played and position == 0:
+            await self._post(f"/Users/{self._user_id}/PlayedItems/{prov_item_id}/Delete")
+
+    async def _get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        url = urljoin(self._base_url, path.lstrip("/"))
+        try:
+            async with self._session.get(url, headers=self._headers, params=params) as resp:
+                resp.raise_for_status()
+                return await resp.json()  # type: ignore[no-any-return]
+        except ClientResponseError as err:
+            if err.status == 401:
+                raise LoginFailed("Unauthorized: invalid credentials") from err
+            if err.status == 403:
+                raise ProviderPermissionDenied("Forbidden: insufficient permissions") from err
+            if err.status == 404:
+                raise MediaNotFoundError(f"Item {path} not found") from err
+            raise
+
+    async def _post(self, path: str, json: dict[str, Any] | None = None) -> None:
+        url = urljoin(self._base_url, path.lstrip("/"))
+        try:
+            async with self._session.post(url, headers=self._headers, json=json) as resp:
+                resp.raise_for_status()
+        except ClientResponseError as err:
+            if err.status == 401:
+                raise LoginFailed("Unauthorized: invalid credentials") from err
+            if err.status == 403:
+                raise ProviderPermissionDenied("Forbidden: insufficient permissions") from err
+            if err.status == 404:
+                raise MediaNotFoundError(f"Item {path} not found") from err
+            raise
+
+    async def _search_items(
+        self, search_query: str, include_types: str, fields: list[str], limit: int
+    ) -> list[dict[str, Any]]:
+        params = {
+            "SearchTerm": search_query,
+            "IncludeItemTypes": include_types,
+            "EnableUserData": "true",
+            "Fields": ",".join(fields or []),
+            "Limit": str(limit),
+            "Recursive": "true",
+        }
+        resp = await self._get(f"Users/{self._user_id}/Items", params=params)
+        return resp.get(ITEMS, [])  # type: ignore[no-any-return]
+
+    async def _search_track(self, search_query: str, limit: int) -> list[Track]:
+        items = await self._search_items(search_query, "Audio", TRACK_FIELDS, limit)
+        return [parse_track(self.instance_id, self, item) for item in items]
+
+    async def _search_album(self, search_query: str, limit: int) -> list[Album]:
+        albumname = search_query.split(" - ", 1)[1] if " - " in search_query else search_query
+        items = await self._search_items(albumname, "MusicAlbum", ALBUM_FIELDS, limit)
+        return [parse_album(self.instance_id, self, item) for item in items]
+
+    async def _search_artist(self, search_query: str, limit: int) -> list[Artist]:
+        items = await self._search_items(search_query, "MusicArtist", ARTIST_FIELDS, limit)
+        return [parse_artist(self.instance_id, self, item) for item in items]
+
+    async def _search_playlist(self, search_query: str, limit: int) -> list[Playlist]:
+        items = await self._search_items(search_query, "Playlist", ["ImageTags"], limit)
+        return [parse_playlist(self.instance_id, self, item) for item in items]
+
     async def _get_music_libraries(self) -> list[dict[str, Any]]:
         return await self._get_libraries_by_collection_type("music")
 
@@ -714,32 +740,6 @@ class EmbyProvider(MusicProvider):
                 if isinstance(item, dict)
             )
         return [parse_audiobook(self.instance_id, self, item) for item in items]
-
-    async def on_played(
-        self,
-        media_type: MediaType,
-        prov_item_id: str,
-        fully_played: bool,
-        position: int,
-        media_item: MediaItemType,
-        is_playing: bool = False,
-    ) -> None:
-        """Handle media item played event."""
-        if media_type not in (MediaType.TRACK, MediaType.AUDIOBOOK):
-            return
-        if fully_played:
-            await self._post(f"Users/{self._user_id}/PlayedItems/{prov_item_id}")
-        if is_playing or (media_type == MediaType.AUDIOBOOK and position > 0 and not fully_played):
-            # audiobooks also report their stop position when playback ends,
-            # which is the last position Emby gets if the 30s heartbeats never fired.
-            # A finished book is reported at its very end, which is no position to
-            # resume from and would undo the played mark posted just above.
-            await self._post(
-                f"/Users/{self._user_id}/Items/{prov_item_id}/UserData",
-                json={"PlaybackPositionTicks": position * 10000000},
-            )
-        if not fully_played and position == 0:
-            await self._post(f"/Users/{self._user_id}/PlayedItems/{prov_item_id}/Delete")
 
     def _audio_url(self, item_id: str, audio_format: AudioFormat) -> str:
         """Build the (static) Emby audio stream url for the given item."""

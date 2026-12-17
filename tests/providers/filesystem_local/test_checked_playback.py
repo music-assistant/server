@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import psutil
 import pytest
 from music_assistant_models.enums import ContentType, MediaType, StreamType
 from music_assistant_models.errors import AudioError, MediaNotFoundError
@@ -250,9 +251,10 @@ async def test_opening_parts_stops_at_a_refused_one_without_leaking(tree: Path) 
     (tree / "elsewhere.flac").symlink_to(tree.parent / "outside" / "track.flac")
     audio = _make_audio(_make_provider(tree))
     paths = [str(tree / "part1.flac"), str(tree / "elsewhere.flac")]
-    open_before = len(list(Path("/proc/self/fd").iterdir()))
+    process = psutil.Process()
+    open_before = process.num_fds()
 
     with pytest.raises(AudioError):
         await audio.open_local_files(_local_stream(paths[0]), paths)
 
-    assert len(list(Path("/proc/self/fd").iterdir())) == open_before
+    assert process.num_fds() == open_before

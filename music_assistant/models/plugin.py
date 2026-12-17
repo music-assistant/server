@@ -91,6 +91,17 @@ class PluginProvider(
         if ProviderFeature.SCROBBLE in self.supported_features:
             raise NotImplementedError
 
+    async def on_queue_start(self, queue_id: str, start_index: int) -> None:
+        """
+        Prepare a queue right before newly enqueued media starts playing.
+
+        The items from ``start_index`` on are not handed to the player yet, so they may
+        still be changed. Playback starts at ``start_index`` once every plugin returned.
+
+        :param queue_id: The queue that is about to start playing.
+        :param start_index: The queue index playback starts at.
+        """
+
     async def get_tts_engines(self) -> list[TTSEngine]:
         """
         Return the TTS engines this plugin exposes.

@@ -54,6 +54,7 @@ from music_assistant.controllers.music.favorites import with_user_favorites
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     set_current_user,
+    system_auth_context,
 )
 from music_assistant.helpers.plugin_engines import (
     EngineKind,
@@ -235,7 +236,11 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
         """Browse smart playlists."""
         playlists = []
         for pid, rules in self._rules_store.items():
-            playlists.append(await self._build_playlist(pid, rules))
+            library_item = await self.mass.music.playlists.get_library_item_by_prov_id(
+                pid, self.instance_id
+            )
+            if self._visible_to_caller(library_item):
+                playlists.append(await self._build_playlist(pid, rules, library_item))
         return playlists
 
     async def get_recommendations(self) -> list[RecommendationFolder]:
@@ -248,6 +253,7 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
                 provider=self.instance_id,
                 name="Smart Playlists",
                 translation_key="smart_playlists",
+                enabled_by_default=True,
             )
         ]
 
@@ -266,6 +272,8 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
             library_item = await self.mass.music.playlists.get_library_item_by_prov_id(
                 pid, self.instance_id
             )
+            if not self._visible_to_caller(library_item):
+                continue
             if library_item:
                 items.append(ItemMapping.from_item(library_item))
             else:
@@ -276,12 +284,15 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
     async def get_playlist(self, prov_playlist_id: str) -> Playlist:
         """Get playlist details by provider id."""
         resolved_id, rules = await self._resolve_rules_for_playlist_id(prov_playlist_id)
-        if rules is None:
+        library_item = await self.mass.music.playlists.get_library_item_by_prov_id(
+            resolved_id, self.instance_id
+        )
+        if rules is None or not self._visible_to_caller(library_item):
             msg = f"Smart playlist {prov_playlist_id} not found"
             raise MediaNotFoundError(msg)
 
         # Build playlist from rules
-        return await self._build_playlist(resolved_id, rules)
+        return await self._build_playlist(resolved_id, rules, library_item)
 
     async def get_playlist_tracks(self, prov_playlist_id: str, page: int = 0) -> list[Track]:
         """
@@ -334,6 +345,7 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
         await self._save_rules(playlist_id, parsed_rules)
 
         playlist = await self._build_playlist(playlist_id, parsed_rules)
+        playlist.access = self.mass.music.playlists.new_playlist_access(get_current_user())
         library_playlist = await self.mass.music.playlists.add_item_to_library(playlist)
         self.mass.metadata.schedule_update_metadata(library_playlist)
         self._schedule_ai_description_refresh(playlist_id)
@@ -397,6 +409,11 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
         rules = self._rules_store.get(prov_id)
         if rules is None:
             return None
+        library_item = await self.mass.music.playlists.get_library_item_by_prov_id(
+            prov_id, self.instance_id
+        )
+        if not self._visible_to_caller(library_item):
+            return None
         visible_rules = await self._for_current_user(rules)
         if (rules.source_uris or rules.source_folder_paths) and not (
             visible_rules.source_uris or visible_rules.source_folder_paths
@@ -414,12 +431,19 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
 
         :param playlist_id: Provider playlist id (UUID) or library DB id (integer string).
         :param rules: Updated SmartPlaylistRules fields as dict.
+        :raises MediaNotFoundError: The playlist does not exist, or the caller may not see it.
+        :raises InsufficientPermissions: The caller may not edit the playlist.
         """
         async with self._rules_update_lock:
             prov_id = await self._resolve_to_provider_id(playlist_id)
             if prov_id is None:
                 msg = f"Smart playlist {playlist_id} not found"
                 raise MediaNotFoundError(msg)
+            library_item = await self.mass.music.playlists.get_library_item_by_prov_id(
+                prov_id, self.instance_id
+            )
+            if library_item:
+                self.mass.music.playlists.check_edit_allowed(library_item)
             existing = self._rules_store.get(prov_id)
             parsed_rules = SmartPlaylistRules.from_dict(rules)
             hidden_sources: list[str] = []
@@ -494,7 +518,12 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
     async def list_smart_playlists(self) -> list[dict[str, Any]]:
         """Return list of all smart playlist IDs and their rule summaries."""
         result = []
-        for playlist_id, rules in self._rules_store.items():
+        for playlist_id, rules in list(self._rules_store.items()):
+            library_item = await self.mass.music.playlists.get_library_item_by_prov_id(
+                playlist_id, self.instance_id
+            )
+            if not self._visible_to_caller(library_item):
+                continue
             visible_rules = await self._for_current_user(rules)
             result.append(
                 {
@@ -518,7 +547,7 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
         # Override limit so count reflects all matching tracks, not just the playback limit.
         parsed_rules.limit = FETCH_LIMIT
         tracks = await self._evaluate_rules(parsed_rules)
-        duration = sum(t.duration or 0 for t in tracks)
+        duration = round(sum(t.duration or 0 for t in tracks))
         return {"count": len(tracks), "duration_seconds": duration}
 
     async def preview_tracks(
@@ -703,6 +732,9 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
         except (ValueError, MediaNotFoundError) as err:
             self.logger.debug("Could not resolve playlist id %s: %s", playlist_id, err)
             return None
+        if not self._visible_to_caller(library_item):
+            # a library id of a playlist the caller may not see resolves like an unknown id
+            return None
         for mapping in library_item.provider_mappings:
             if mapping.provider_instance == self.instance_id:
                 return mapping.item_id
@@ -786,13 +818,19 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
             updated.metadata.description = description
             if is_dynamic is not None:
                 updated.is_dynamic = is_dynamic
-            await self.mass.music.playlists.update_item_in_library(
-                library_item_id, updated, overwrite=True
-            )
+            # a collaborator may change the rules, the description follows from that change
+            with system_auth_context():
+                await self.mass.music.playlists.update_item_in_library(
+                    library_item_id, updated, overwrite=True
+                )
         except (MusicAssistantError, OperationalError, IntegrityError) as exc:
             if is_dynamic is not None:
                 raise
             self.logger.debug("Could not update description for %s: %s", library_item_id, exc)
+
+    def _visible_to_caller(self, library_item: Playlist | None) -> bool:
+        """Return whether the calling user may see the smart playlist of this library item."""
+        return library_item is None or self.mass.music.playlists.visible_to_caller(library_item)
 
     async def _for_current_user(self, rules: SmartPlaylistRules) -> SmartPlaylistRules:
         """Return rules without sources and folders hidden from the current user."""

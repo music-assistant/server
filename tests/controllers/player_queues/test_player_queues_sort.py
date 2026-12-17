@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from music_assistant_models.enums import MediaType, SortDirection, SortField
+from music_assistant_models.enums import MediaType, PlayerType, SortDirection, SortField
 from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.media_items import (
     Album,
@@ -334,6 +334,7 @@ def _streaming_resolver(tracks: list[Track]) -> tuple[MediaResolver, list[str], 
     """
     mass = MagicMock()
     mass.players.get_player.return_value.offline_by_power_control = False
+    mass.players.get_player.return_value.type = PlayerType.PLAYER
     streamed: list[str] = []
 
     async def _iter_tracks(*_args: Any, **_kwargs: Any) -> AsyncIterator[Track]:
@@ -410,8 +411,9 @@ def _controller() -> Any:
     ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player.return_value.offline_by_power_control = False
+    ctrl.mass.players.get_player.return_value.type = PlayerType.PLAYER
     ctrl.logger = MagicMock()
-    ctrl.mass.players._resolve_playback_owner = lambda player: player  # plays on its own
+    ctrl.mass.players.get_playback_owner = lambda player: player  # plays on its own
     ctrl._check_player_permission = MagicMock()  # type: ignore[method-assign]
     ctrl.get = MagicMock()  # type: ignore[method-assign]
     ctrl._handle_play_media = AsyncMock()  # type: ignore[method-assign]

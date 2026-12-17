@@ -226,7 +226,7 @@ class ShareProvider(PluginProvider):
         if item.media_type == MediaType.TRACK:
             version_str = getattr(item, "version", None) or None
             if isinstance(item, Track):
-                duration = item.duration
+                duration = None if item.duration is None else round(item.duration)
                 artist_credits = [artist.name for artist in item.artists] or None
                 artist_str = ", ".join(artist_credits) if artist_credits else None
             isrc = item.get_external_id(ExternalID.ISRC)

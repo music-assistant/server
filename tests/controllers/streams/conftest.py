@@ -17,6 +17,7 @@ from music_assistant.constants import (
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.tasks import TasksController
 from music_assistant.helpers.ffmpeg import LOGGER as FFMPEG_LOGGER
+from music_assistant.helpers.ffmpeg import check_ffmpeg_version
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterator
@@ -48,7 +49,11 @@ async def setup_streams(
     :param bind_port: Port to configure as bind port (None picks a free one, 0 lets the OS assign one).
     :return: The port the streamserver bound to and publishes on.
     """
-    config = await mass.config.get_core_config(controller.domain)
+    with patch(
+        "music_assistant.controllers.streams.controller.get_ip_addresses",
+        AsyncMock(return_value={bind_ip}),
+    ):
+        config = await mass.config.get_core_config(controller.domain)
     config.update(
         {
             CONF_BIND_IP: bind_ip,
@@ -124,3 +129,19 @@ def streamserver_fallback(
 
     with patch.object(server, "setup", AsyncMock(side_effect=setup)) as setup_mock:
         yield setup_mock
+
+
+@pytest.fixture
+async def ffmpeg_version_checked() -> None:
+    """Check ffmpeg before an encode is started."""
+    await check_ffmpeg_version()
+
+
+@pytest.fixture
+def encoder_bypassed() -> Iterator[None]:
+    """Hand the item audio to the player as it comes, without an encoder in between."""
+    with patch(
+        "music_assistant.controllers.streams.controller.get_ffmpeg_stream",
+        side_effect=lambda audio_input, **_kwargs: audio_input,
+    ):
+        yield

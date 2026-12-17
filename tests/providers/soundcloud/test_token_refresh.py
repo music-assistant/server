@@ -10,12 +10,14 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from aiohttp import ClientError, ClientResponseError
+from multidict import CIMultiDict
 from music_assistant_models.errors import LoginFailed
 
 from music_assistant.providers.soundcloud import (
     CONF_AUTHORIZATION,
     CONF_REFRESH_TOKEN,
     TOKEN_REFRESH_BUFFER,
+    TOKEN_REFRESH_MAX_RETRY_DELAY,
     TOKEN_URL,
     _SoundcloudAPI,
     _token_claims,
@@ -36,13 +38,21 @@ def _jwt(**claims: Any) -> str:
     return f"{_part({'alg': 'none'})}.{_part(claims)}.signature"
 
 
-def _token_response(status: int = 200, payload: dict[str, Any] | None = None) -> MagicMock:
+def _token_response(
+    status: int = 200,
+    payload: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+) -> MagicMock:
     """Build the async context manager returned by http_session.post."""
     response = Mock()
     response.status = status
     response.json = AsyncMock(return_value=payload or {})
     if status >= 400:
-        response.raise_for_status = Mock(side_effect=ClientResponseError(Mock(), (), status=status))
+        response.raise_for_status = Mock(
+            side_effect=ClientResponseError(
+                Mock(), (), status=status, headers=CIMultiDict(headers or {})
+            )
+        )
     context = MagicMock()
     context.__aenter__ = AsyncMock(return_value=response)
     context.__aexit__ = AsyncMock(return_value=False)
@@ -380,3 +390,140 @@ async def test_scheduled_refresh_unloads_on_login_failure(
         await provider._scheduled_token_refresh()
 
     unload.assert_called_once_with(error)
+
+
+async def test_failed_refreshes_back_off_exponentially(provider: SoundcloudMusicProvider) -> None:
+    """Consecutive failed refreshes wait twice as long each time, up to the maximum delay."""
+    _setup_values(provider, refresh_token="still-valid")
+    provider._soundcloud = _api_with_token(f"OAuth {_jwt(exp=NOW)}")
+    post = Mock(side_effect=lambda *_args, **_kwargs: _token_response(status=503))
+    delays: list[float] = []
+
+    with (
+        patch.object(provider.mass.http_session, "post", post),
+        patch("music_assistant.providers.soundcloud.time.time", return_value=NOW),
+    ):
+        for _ in range(6):
+            with pytest.raises(ClientResponseError):
+                await provider._refresh_access_token()
+            delays.append(provider._token_retry_at - NOW)
+
+    assert delays == [
+        60,
+        120,
+        240,
+        480,
+        TOKEN_REFRESH_MAX_RETRY_DELAY,
+        TOKEN_REFRESH_MAX_RETRY_DELAY,
+    ]
+
+
+async def test_failed_refresh_honours_retry_after(provider: SoundcloudMusicProvider) -> None:
+    """A 429 asking to wait longer than the backoff is waited out."""
+    _setup_values(provider, refresh_token="still-valid")
+    provider._soundcloud = _api_with_token(f"OAuth {_jwt(exp=NOW)}")
+    post = Mock(return_value=_token_response(status=429, headers={"Retry-After": "1200"}))
+
+    with (
+        patch.object(provider.mass.http_session, "post", post),
+        patch("music_assistant.providers.soundcloud.time.time", return_value=NOW),
+        pytest.raises(ClientResponseError),
+    ):
+        await provider._refresh_access_token()
+
+    assert provider._token_retry_at == NOW + 1200
+
+
+async def test_ensure_valid_token_waits_out_backoff(provider: SoundcloudMusicProvider) -> None:
+    """While backing off, requests go out with the current token without a token request."""
+    _setup_values(provider, refresh_token="still-valid")
+    provider._soundcloud = _api_with_token(f"OAuth {_jwt(exp=NOW - 60)}")
+    provider._token_expires_at = NOW - 60
+    provider._token_retry_at = NOW + 30
+    provider._token_lock = asyncio.Lock()
+    post = Mock(return_value=_token_response(status=503))
+
+    with (
+        patch.object(provider.mass.http_session, "post", post),
+        patch("music_assistant.providers.soundcloud.time.time", return_value=NOW),
+    ):
+        await provider._ensure_valid_token()
+
+    post.assert_not_called()
+
+
+async def test_ensure_valid_token_remembers_failed_refresh(
+    provider: SoundcloudMusicProvider,
+) -> None:
+    """A failed refresh lets the request proceed and is not retried by the next request."""
+    _setup_values(provider, refresh_token="still-valid")
+    provider._soundcloud = _api_with_token(f"OAuth {_jwt(exp=NOW - 60)}")
+    provider._token_expires_at = NOW - 60
+    provider._token_lock = asyncio.Lock()
+    post = Mock(return_value=_token_response(status=503))
+
+    with (
+        patch.object(provider.mass.http_session, "post", post),
+        patch("music_assistant.providers.soundcloud.time.time", return_value=NOW),
+    ):
+        await provider._ensure_valid_token()
+        await provider._ensure_valid_token()
+
+    post.assert_called_once()
+    assert provider._token_retry_at == NOW + 60
+
+
+@pytest.mark.usefixtures("stored")
+async def test_successful_refresh_clears_backoff(provider: SoundcloudMusicProvider) -> None:
+    """After a successful refresh the next failure starts the backoff from the beginning."""
+    _setup_values(provider, refresh_token="old-refresh")
+    provider._soundcloud = _api_with_token(f"OAuth {_jwt(exp=NOW)}")
+    provider._token_refresh_failures = 3
+    provider._token_retry_at = NOW + 480
+    post = Mock(return_value=_token_response(payload={"access_token": _jwt(exp=NOW + 3600)}))
+
+    with (
+        patch.object(provider.mass.http_session, "post", post),
+        patch.object(provider, "_schedule_token_refresh"),
+    ):
+        await provider._refresh_access_token()
+
+    assert provider._token_refresh_failures == 0
+    assert provider._token_retry_at == 0
+
+
+async def test_scheduled_refresh_retries_with_backoff(
+    provider: SoundcloudMusicProvider,
+) -> None:
+    """The timer retries a failed refresh after the backoff delay."""
+    _setup_values(provider, refresh_token="still-valid")
+    provider._soundcloud = _api_with_token(f"OAuth {_jwt(exp=NOW)}")
+    provider._token_lock = asyncio.Lock()
+    provider._token_refresh_failures = 1
+    post = Mock(return_value=_token_response(status=503))
+
+    with (
+        patch.object(provider.mass.http_session, "post", post),
+        patch("music_assistant.providers.soundcloud.time.time", return_value=NOW),
+        patch.object(provider.mass, "call_later") as call_later,
+    ):
+        await provider._scheduled_token_refresh()
+
+    assert call_later.call_args.args[0] == 120
+
+
+async def test_scheduled_refresh_waits_out_backoff(provider: SoundcloudMusicProvider) -> None:
+    """The timer sends no token request while backing off and comes back when it ends."""
+    provider._token_lock = asyncio.Lock()
+    provider._token_retry_at = NOW + 1200
+    post = Mock(return_value=_token_response(status=503))
+
+    with (
+        patch.object(provider.mass.http_session, "post", post),
+        patch("music_assistant.providers.soundcloud.time.time", return_value=NOW),
+        patch.object(provider.mass, "call_later") as call_later,
+    ):
+        await provider._scheduled_token_refresh()
+
+    post.assert_not_called()
+    assert call_later.call_args.args[0] == 1200

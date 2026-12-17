@@ -9,11 +9,12 @@ import time
 from collections.abc import AsyncGenerator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
-from unittest.mock import ANY, AsyncMock, MagicMock, PropertyMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, PropertyMock, call, patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
-from aiohttp import web
+from aiohttp import ClientConnectorError, web
+from aiohttp.client_reqrep import ConnectionKey
 from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.api import CommandMessage
 from music_assistant_models.auth import AuthProviderType, Scope, User, UserRole
@@ -57,6 +58,8 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
 
 INGRESS_IP = "172.30.32.1"
+INTERNAL_HA_URL = "http://192.168.1.5:8123"
+EXTERNAL_HA_URL = "https://ha.example.com"
 
 
 @pytest.fixture
@@ -1086,6 +1089,68 @@ async def test_ha_login_exchange_refuses_a_user_that_may_not_sign_in(
     assert len(await auth_manager.list_users()) == user_count
 
 
+@pytest.mark.parametrize(
+    ("internal_url_reachable", "tried_ha_urls"),
+    [(True, [INTERNAL_HA_URL]), (False, [INTERNAL_HA_URL, EXTERNAL_HA_URL])],
+    ids=["internal_url", "internal_url_unreachable"],
+)
+async def test_ha_login_as_add_on_exchanges_the_code_on_the_first_reachable_ha_url(
+    auth_manager: AuthenticationManager, internal_url_reachable: bool, tried_ha_urls: list[str]
+) -> None:
+    """
+    As add-on, the HA login exchanges its code on the internal URL, else on the next reachable one.
+
+    :param internal_url_reachable: Whether the server can connect to the internal URL.
+    :param tried_ha_urls: The Home Assistant URLs the code is exchanged on, in order.
+    """
+    token_details = {"access_token": "ha_token"}
+    get_token = AsyncMock(
+        side_effect=[token_details]
+        if internal_url_reachable
+        else [_ha_unreachable(), token_details]
+    )
+    fetch_ha_user_id = AsyncMock(return_value="ha_alice")
+
+    result = await _add_on_ha_login_callback(auth_manager, get_token, fetch_ha_user_id)
+
+    assert get_token.await_args_list == [
+        call(ha_url, "ha_code", client_id="http://ma.local:8095", code_verifier="login_verifier")
+        for ha_url in tried_ha_urls
+    ]
+    fetch_ha_user_id.assert_awaited_once_with(tried_ha_urls[-1], "ha_token")
+    assert result.success
+
+
+@pytest.mark.parametrize(
+    ("code_refused", "tried_ha_urls"),
+    [(True, [INTERNAL_HA_URL]), (False, [INTERNAL_HA_URL, EXTERNAL_HA_URL])],
+    ids=["code_refused", "ha_unreachable"],
+)
+async def test_ha_login_as_add_on_fails_on_a_refused_code_or_without_a_reachable_ha_url(
+    auth_manager: AuthenticationManager, code_refused: bool, tried_ha_urls: list[str]
+) -> None:
+    """
+    As add-on, the HA login fails when Home Assistant refuses the code or is not reachable.
+
+    A refused code is not exchanged on another URL.
+
+    :param code_refused: Whether HA refuses the code, else none of its URLs is reachable.
+    :param tried_ha_urls: The Home Assistant URLs the code is exchanged on, in order.
+    """
+    get_token = AsyncMock(
+        side_effect=RuntimeError("invalid_request")
+        if code_refused
+        else [_ha_unreachable(), _ha_unreachable()]
+    )
+    fetch_ha_user_id = AsyncMock(return_value="ha_alice")
+
+    result = await _add_on_ha_login_callback(auth_manager, get_token, fetch_ha_user_id)
+
+    assert [ha_call.args[0] for ha_call in get_token.await_args_list] == tried_ha_urls
+    assert result == AuthResult(success=False, error="Home Assistant did not accept the sign-in")
+    fetch_ha_user_id.assert_not_awaited()
+
+
 async def test_a_refused_ha_login_start_returns_429(auth_manager: AuthenticationManager) -> None:
     """Starting a HA login over HTTP while too many are pending answers with a 429."""
     webserver = auth_manager.mass.webserver
@@ -1096,6 +1161,138 @@ async def test_a_refused_ha_login_start_returns_429(auth_manager: Authentication
         response = await webserver._handle_auth_authorize(request)
 
     assert response.status == 429
+
+
+async def _link_by_username(
+    auth_manager: AuthenticationManager, ha_user_id: str, username: str, *, ha_admin: bool
+) -> User | None:
+    """
+    Sign in the given Home Assistant user through get_or_create_ha_user.
+
+    :param auth_manager: The authentication manager the user signs in with.
+    :param ha_user_id: The Home Assistant user id signing in.
+    :param username: The Home Assistant username.
+    :param ha_admin: Whether Home Assistant reports the user as an admin.
+    """
+    mass = auth_manager.mass
+    hass_provider = _ready_hass_provider(mass, ha_user_id, admin=ha_admin)
+    with patch.object(mass, "get_provider", return_value=hass_provider):
+        return await auth_providers.get_or_create_ha_user(
+            mass, ha_user_id, username, None, None, allow_create=True
+        )
+
+
+@pytest.mark.parametrize(
+    ("ha_admin", "ma_role", "allowed"),
+    [
+        (False, UserRole.ADMIN, False),
+        (True, UserRole.ADMIN, True),
+        (False, UserRole.USER, True),
+    ],
+    ids=["non_admin_to_admin", "admin_to_admin", "non_admin_to_user"],
+)
+async def test_ha_username_link_needs_ha_admin_for_an_admin_account(
+    auth_manager: AuthenticationManager, ha_admin: bool, ma_role: UserRole, allowed: bool
+) -> None:
+    """
+    Only a Home Assistant admin is linked by username to an admin account.
+
+    :param ha_admin: Whether Home Assistant reports the user as an admin.
+    :param ma_role: The role of the account with the same username.
+    :param allowed: Whether the link is expected to be made.
+    """
+    existing = await auth_manager.create_user(username="alice", role=ma_role)
+
+    if allowed:
+        user = await _link_by_username(auth_manager, "ha_alice", "Alice", ha_admin=ha_admin)
+        assert user is not None
+        assert user.user_id == existing.user_id
+        assert user.role == ma_role
+    else:
+        with pytest.raises(auth_providers.HomeAssistantLinkRefused):
+            await _link_by_username(auth_manager, "ha_alice", "Alice", ha_admin=ha_admin)
+    assert (await _get_ha_link(auth_manager, "ha_alice") is not None) is allowed
+    assert len(await auth_manager.database.get_rows("users")) == 1
+
+
+@pytest.mark.parametrize("exists", [True, False], ids=["system_user", "reserved_name_only"])
+async def test_ha_username_link_refuses_the_system_account(
+    auth_manager: AuthenticationManager, exists: bool
+) -> None:
+    """
+    A Home Assistant user named like the system account is neither linked nor created.
+
+    :param exists: Whether the Home Assistant system user exists already.
+    """
+    if exists:
+        await auth_manager.get_homeassistant_system_user()
+
+    with pytest.raises(auth_providers.HomeAssistantLinkRefused) as err:
+        await _link_by_username(auth_manager, "ha_sys", HOMEASSISTANT_SYSTEM_USER, ha_admin=True)
+
+    assert err.value.translation_key == "home_assistant_link_refused"
+
+    assert await _get_ha_link(auth_manager, "ha_sys") is None
+    assert len(await auth_manager.database.get_rows("users")) == int(exists)
+
+
+async def test_ha_username_link_refuses_an_account_linked_to_another_ha_user(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """An account already linked to one Home Assistant user is not linked to another."""
+    await _create_user(auth_manager, "alice", ha_user_id="ha_alice")
+
+    with pytest.raises(auth_providers.HomeAssistantLinkRefused):
+        await _link_by_username(auth_manager, "ha_other", "alice", ha_admin=True)
+
+    assert await _get_ha_link(auth_manager, "ha_other") is None
+
+
+async def test_ha_username_link_leaves_an_already_linked_admin_signing_in(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """An admin already linked to a non-admin Home Assistant user signs in as before."""
+    existing = await auth_manager.create_user(username="alice", role=UserRole.ADMIN)
+    await auth_manager.link_user_to_provider(existing, AuthProviderType.HOME_ASSISTANT, "ha_alice")
+
+    user = await _link_by_username(auth_manager, "ha_alice", "renamed", ha_admin=False)
+
+    assert user is not None
+    assert user.user_id == existing.user_id
+    assert user.role == UserRole.ADMIN
+
+
+async def test_ha_username_link_returns_a_disabled_match_unlinked(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """A disabled account matched by username is returned for the caller to refuse."""
+    existing = await _create_user(auth_manager, "alice", disabled=True)
+
+    user = await _link_by_username(auth_manager, "ha_alice", "alice", ha_admin=False)
+
+    assert user is not None
+    assert user.user_id == existing.user_id
+    assert not user.enabled
+    assert await _get_ha_link(auth_manager, "ha_alice") is None
+
+
+async def test_ingress_refuses_a_non_admin_matching_an_admin_account(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """An Ingress sign-in of a non-admin named like an admin account authenticates nobody."""
+    mass = auth_manager.mass
+    await auth_manager.create_user(username="alice", role=UserRole.ADMIN)
+    hass_provider = _ready_hass_provider(
+        mass, "ha_alice", admin=False, details=("alice", None, None)
+    )
+    headers = {"X-Remote-User-ID": "ha_alice", "X-Remote-User-Name": "alice"}
+
+    with _ingress_request(mass, headers, hass_provider=hass_provider) as request:
+        user = await get_authenticated_user(request)
+
+    assert user is None
+    assert await _get_ha_link(auth_manager, "ha_alice") is None
+    assert len(await auth_manager.database.get_rows("users")) == 1
 
 
 def _connected_hass_provider(network_urls: dict[str, str | None] | None) -> MagicMock:
@@ -1119,6 +1316,54 @@ def _register_oauth_provider(auth_manager: AuthenticationManager) -> HomeAssista
     provider = _oauth_provider(auth_manager.mass)
     auth_manager.login_providers["homeassistant"] = provider
     return provider
+
+
+async def _add_on_ha_login_callback(
+    auth_manager: AuthenticationManager, get_token: AsyncMock, fetch_ha_user_id: AsyncMock
+) -> AuthResult:
+    """
+    Complete a HA login as add-on, with Home Assistant on an internal and an external URL.
+
+    :param auth_manager: The authentication manager the user signs in with.
+    :param get_token: The mock that exchanges the code for Home Assistant tokens.
+    :param fetch_ha_user_id: The mock that looks up the Home Assistant user of the tokens.
+    """
+    mass = auth_manager.mass
+    ha_config: HomeAssistantProviderConfig = {"ha_url": "http://supervisor/core/api"}
+    provider = HomeAssistantOAuthProvider(mass, "homeassistant", ha_config)
+    auth_manager.login_providers["homeassistant"] = provider
+    pending = auth_manager.pending_logins.start(
+        "homeassistant",
+        AuthTransport.DIRECT,
+        "http://ma.local:8095/auth/callback",
+        idp_code_verifier="login_verifier",
+    )
+    network_urls = {"internal": INTERNAL_HA_URL, "external": EXTERNAL_HA_URL, "cloud": None}
+    hass_provider = _ready_hass_provider(
+        mass, "ha_alice", admin=False, details=("alice", None, None)
+    )
+    with (
+        patch.object(mass, "get_provider", return_value=hass_provider),
+        patch.object(provider, "_get_network_urls", AsyncMock(return_value=network_urls)),
+        patch.object(auth_providers, "get_token", get_token),
+        patch.object(provider, "_fetch_ha_user_id_via_websocket", fetch_ha_user_id),
+    ):
+        return await auth_manager.handle_oauth_callback("homeassistant", "ha_code", pending.state)
+
+
+def _ha_unreachable() -> ClientConnectorError:
+    """Return the error of a connection to Home Assistant that could not be made."""
+    connection_key = ConnectionKey(
+        host="homeassistant.example.ts.net",
+        port=443,
+        is_ssl=True,
+        ssl=True,
+        proxy=None,
+        proxy_auth=None,
+        proxy_headers_hash=None,
+        server_hostname=None,
+    )
+    return ClientConnectorError(connection_key, OSError(101, "Network is unreachable"))
 
 
 async def _start_ha_login(auth_manager: AuthenticationManager) -> str:

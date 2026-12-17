@@ -73,6 +73,7 @@ class NicovideoMusicProviderExplorerMixin(NicovideoMusicProviderMixinBase):
                 translation_key="recommended_tracks",
                 provider=self.instance_id,
                 icon="mdi-star-circle-outline",
+                enabled_by_default=True,
             ),
             RecommendationFolder(
                 item_id="nicovideo_history",
@@ -80,6 +81,7 @@ class NicovideoMusicProviderExplorerMixin(NicovideoMusicProviderMixinBase):
                 translation_key="recently_played",
                 provider=self.instance_id,
                 icon="mdi-history",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 item_id="nicovideo_following_activities",
@@ -87,6 +89,7 @@ class NicovideoMusicProviderExplorerMixin(NicovideoMusicProviderMixinBase):
                 translation_key="nicovideo_following_activities",
                 provider=self.instance_id,
                 icon="mdi-account-plus-outline",
+                enabled_by_default=True,
             ),
             RecommendationFolder(
                 item_id="nicovideo_like_history",
@@ -94,6 +97,7 @@ class NicovideoMusicProviderExplorerMixin(NicovideoMusicProviderMixinBase):
                 translation_key="recent_favorite_tracks",
                 provider=self.instance_id,
                 icon="mdi-heart-outline",
+                enabled_by_default=False,
             ),
         ]
 

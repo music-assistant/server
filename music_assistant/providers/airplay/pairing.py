@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from music_assistant_models.errors import PlayerCommandFailed
 
+from music_assistant.constants import APPLICATION_NAME
 from music_assistant.helpers.process import AsyncProcess
 from music_assistant.helpers.util import format_ip_for_url
 
@@ -41,7 +42,7 @@ PAIR_PIN_START_HEADERS = {
     "User-Agent": "AirPlay/670.6.2",
     "X-Apple-HKP": "3",
     "Content-Type": "application/octet-stream",
-    "X-Apple-Client-Name": "Music Assistant",
+    "X-Apple-Client-Name": APPLICATION_NAME,
 }
 
 # HAP error tag in the binary's pair-setup stderr lines ("... error tag: 3 (backoff ...)")
@@ -216,6 +217,8 @@ class AirPlayPairing:
         args = [
             self._cli_binary,
             "--pair-setup",
+            "--client-name",
+            APPLICATION_NAME,
             "--port",
             str(self.port),
             "--dacp",

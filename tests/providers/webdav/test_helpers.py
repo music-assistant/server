@@ -166,3 +166,30 @@ async def test_webdav_propfind_merges_split_propstat_blocks() -> None:
     assert items[0].is_dir is True  # resourcetype must not be lost to the failed propstat
     assert items[0].last_modified == "Mon, 01 Jan 2024 00:00:00 GMT"
     assert items[0].etag is None  # genuinely unsupported by this server
+
+
+async def test_webdav_propfind_parses_server_root_without_displayname() -> None:
+    """A share served at the server root, with an empty displayname, parses without error."""
+    body = """<?xml version="1.0" encoding="UTF-8"?>
+<D:multistatus xmlns:D="DAV:">
+    <D:response>
+        <D:href>/</D:href>
+        <D:propstat>
+            <D:prop>
+                <D:getlastmodified>Mon, 01 Jan 0001 00:00:00 GMT</D:getlastmodified>
+                <D:resourcetype><D:collection/></D:resourcetype>
+                <D:displayname></D:displayname>
+            </D:prop>
+            <D:status>HTTP/1.1 200 OK</D:status>
+        </D:propstat>
+    </D:response>
+</D:multistatus>"""
+    session = _FakeSession(_FakeResponse(207, body))
+
+    items = await webdav_propfind(
+        cast("aiohttp.ClientSession", session), "https://host.example:8080/", depth=0
+    )
+
+    assert len(items) == 1
+    assert items[0].name == ""
+    assert items[0].is_dir is True

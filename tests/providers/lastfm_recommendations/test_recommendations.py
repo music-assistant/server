@@ -99,6 +99,7 @@ def _make_folders() -> list[RecommendationFolder]:
             ),
             subtitle="Based on your top 5 artists",
             icon="mdi-account-music-outline",
+            enabled_by_default=True,
         ),
         RecommendationFolder(
             item_id=f"{INSTANCE_ID}_chart_top_tracks",
@@ -117,6 +118,7 @@ def _make_folders() -> list[RecommendationFolder]:
             ),
             subtitle="Most popular tracks worldwide",
             icon="mdi-chart-box",
+            enabled_by_default=False,
         ),
     ]
 
@@ -142,6 +144,7 @@ async def test_get_recommendations_returns_rows_without_items(
     assert similar_artists.translation_params == ["5"]
     assert similar_artists.icon == "mdi-account-music-outline"
     assert similar_artists.subtitle == "Based on your top 5 artists"
+    assert [row.enabled_by_default for row in rows] == [True, False]
     # stripping produced fresh copies: the in-memory folders keep their items
     assert similar_artists is not folders[0]
     assert len(folders[0].items) == 1
@@ -293,6 +296,7 @@ async def test_artist_toptracks_rank_library_tracks_with_one_lastfm_request(
     # one library read, no search on a music provider and no MusicBrainz lookup
     assert mass_mock.music.mock_calls == [call.artists.get_library_artist_tracks("1")]
     mass_mock.get_provider.assert_not_called()
+    assert not mass_mock.metadata.musicbrainz.mock_calls
     # the second "Nude" lists the remaining (live) version, "Lucky" falls outside the limit
     assert [track.item_id for track in tracks] == ["2", "4", "5", "3"]
 
@@ -394,6 +398,7 @@ async def test_artist_toptracks_are_matched_off_the_event_loop(
         (503, ""),
         (200, ""),
         (502, "[]"),
+        (503, '{"error": "Upstream request failed"}'),
         TimeoutError(),
     ],
     ids=[
@@ -402,6 +407,7 @@ async def test_artist_toptracks_are_matched_off_the_event_loop(
         "empty_error_body",
         "empty_body",
         "not_an_object",
+        "proxy_error_body",
         "timeout",
     ],
 )

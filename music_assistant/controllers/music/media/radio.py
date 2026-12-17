@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
@@ -20,6 +19,7 @@ from music_assistant_models.helpers import create_safe_string
 from music_assistant_models.media_items import ProviderMapping, Radio, RadioSummary, Track
 
 from music_assistant.constants import DB_TABLE_RADIOS
+from music_assistant.controllers.music.listing_cache import Listing
 from music_assistant.controllers.tasks.context import (
     report_current_task_failure,
     update_current_task_progress_from_index,
@@ -292,31 +292,25 @@ class RadioController(MediaControllerBase[Radio]):
 
     async def _assemble_versions(
         self, item_id: str, provider_instance_id_or_domain: str
-    ) -> list[Radio]:
+    ) -> Listing[Radio]:
         """Return all versions of a radio station we can find on all providers."""
         radio = await self.get(item_id, provider_instance_id_or_domain)
         if radio.is_dynamic or not radio.is_endless:
             # a tracklisted station (dynamic or finite) is its provider's own, so a
             # same-named station is a different one
-            return []
-        # perform a search on all provider(types) to collect all versions/variants
-        all_versions = {
-            prov_item.item_id: prov_item
-            for prov_items in await asyncio.gather(
-                *[
-                    self.search(radio.name, provider_domain)
-                    for provider_domain in self.mass.music.get_unique_providers()
-                ]
-            )
-            for prov_item in prov_items
-            if loose_compare_strings(radio.name, prov_item.name)
-        }
-        # make sure that the 'base' version is NOT included
-        for prov_version in radio.provider_mappings:
-            all_versions.pop(prov_version.item_id, None)
+            return Listing([])
+        base_item_ids = {prov_mapping.item_id for prov_mapping in radio.provider_mappings}
 
-        # return the aggregated result
-        return list(all_versions.values())
+        async def _find_versions(provider: MusicProvider) -> list[Radio]:
+            return [
+                prov_item
+                for prov_item in await self.search(radio.name, provider.instance_id)
+                if loose_compare_strings(radio.name, prov_item.name)
+                # make sure that the 'base' version is NOT included
+                and prov_item.item_id not in base_item_ids
+            ]
+
+        return await self._gather_provider_versions(_find_versions)
 
     async def _add_library_item(self, item: Radio, overwrite_existing: bool = False) -> int:
         """Add a new item record to the database."""

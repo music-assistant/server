@@ -1,13 +1,15 @@
-"""Tests for the identifier backfill of TheAudioDB metadata provider."""
+"""Tests for TheAudioDB metadata provider."""
 
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.enums import AlbumType, ExternalID
 from music_assistant_models.media_items import Album, Artist, ProviderMapping, Track, UniqueList
 
+from music_assistant.providers import theaudiodb
 from music_assistant.providers.theaudiodb import (
+    API_BASE_URL,
     CONF_ENABLE_ALBUM_METADATA,
     CONF_ENABLE_IMAGES,
     CONF_ENABLE_TRACK_METADATA,
@@ -18,6 +20,8 @@ from music_assistant.providers.theaudiodb import (
 ARTIST_MBID = "7cf0ea9d-86b9-4dad-ba9e-2355a64899ea"
 RELEASEGROUP_MBID = "1b022e01-4da6-387b-8658-8678046e4cef"
 RECORDING_MBID = "b1a9c0e9-d987-4042-ae91-78d6a3267d69"
+OTHER_RELEASEGROUP_MBID = "2c2f3a8e-0e0d-4d06-a1a3-3d0b5d1c6f0a"
+OTHER_ARTIST_MBID = "a74b1b7f-71a5-4011-9441-d0b5e4122711"
 
 
 async def test_album_backfill_runs_with_images_disabled() -> None:
@@ -33,7 +37,7 @@ async def test_album_backfill_runs_with_images_disabled() -> None:
         provider_mappings=_mappings("1"),
     )
     provider._get_data = AsyncMock(  # type: ignore[method-assign]
-        return_value={"album": [_adb_album()]}
+        return_value={"lookup": [_adb_album()]}
     )
 
     metadata = await provider.get_album_metadata(album)
@@ -60,7 +64,7 @@ async def test_track_release_group_written_when_album_matches(library_album: str
     provider = _provider(images_enabled=False)
     track = _track(library_album)
     provider._get_data = AsyncMock(  # type: ignore[method-assign]
-        return_value={"track": [_adb_track()]}
+        return_value={"lookup": [_adb_track()]}
     )
 
     await provider.get_track_metadata(track)
@@ -85,7 +89,7 @@ async def test_track_release_group_skipped_for_another_release(
     provider = _provider()
     track = _track(library_album)
     provider._get_data = AsyncMock(  # type: ignore[method-assign]
-        return_value={"track": [_adb_track(adb_album)]}
+        return_value={"lookup": [_adb_track(adb_album)]}
     )
 
     await provider.get_track_metadata(track)
@@ -93,6 +97,166 @@ async def test_track_release_group_skipped_for_another_release(
     cast("AsyncMock", provider.mass.music.albums.set_release_group).assert_not_awaited()
     # the artist backfill is independent of the album, so it still happens
     assert track.artists[0].mbid == ARTIST_MBID
+
+
+@pytest.mark.parametrize(
+    ("library_album", "release_group"),
+    [
+        ("Nevermind", None),
+        # an album named differently is still found by its release group id
+        ("Nevermind (Deluxe Edition)", RELEASEGROUP_MBID),
+    ],
+)
+async def test_track_lookup_uses_the_release_of_its_album(
+    library_album: str, release_group: str | None
+) -> None:
+    """The record of the track's own release is used, not the first one."""
+    provider = _provider(images_enabled=False)
+    track = _track(library_album, release_group)
+    compilation = _adb_track("Nirvana: The Best Of") | {
+        "strMusicBrainzAlbumID": OTHER_RELEASEGROUP_MBID,
+        "strMood": "Other",
+    }
+    own_release = _adb_track() | {"strMood": "Own"}
+    provider._get_data = AsyncMock(  # type: ignore[method-assign]
+        return_value={"lookup": [compilation, own_release]}
+    )
+
+    metadata = await provider.get_track_metadata(track)
+
+    assert metadata is not None
+    assert metadata.mood == "Own"
+    provider._get_data.assert_awaited_once_with(f"lookup/track_mb/{RECORDING_MBID}")
+
+
+async def test_track_lookup_prefers_the_release_group_over_the_album_name() -> None:
+    """A record of the album's release group wins over an earlier one that only shares its name."""
+    provider = _provider(images_enabled=False)
+    track = _track("Nevermind", RELEASEGROUP_MBID)
+    same_name = _adb_track() | {
+        "strMusicBrainzAlbumID": OTHER_RELEASEGROUP_MBID,
+        "strMood": "Other",
+    }
+    own_release = _adb_track() | {"strMood": "Own"}
+    provider._get_data = AsyncMock(  # type: ignore[method-assign]
+        return_value={"lookup": [same_name, own_release]}
+    )
+
+    metadata = await provider.get_track_metadata(track)
+
+    assert metadata is not None
+    assert metadata.mood == "Own"
+
+
+async def test_track_lookup_falls_back_to_first_release() -> None:
+    """Without a record for the track's own album, the first record is used."""
+    provider = _provider()
+    track = _track("Some Playlist Album")
+    provider._get_data = AsyncMock(  # type: ignore[method-assign]
+        return_value={
+            "lookup": [_adb_track("Nevermind") | {"strMood": "First"}, _adb_track("Live")]
+        }
+    )
+
+    metadata = await provider.get_track_metadata(track)
+
+    assert metadata is not None
+    assert metadata.mood == "First"
+    cast("AsyncMock", provider.mass.music.albums.set_release_group).assert_not_awaited()
+
+
+@pytest.mark.parametrize("artist_mbid", [None, ARTIST_MBID], ids=["by-name", "by-mbid"])
+async def test_album_search_fetches_full_record_of_matching_artist(
+    artist_mbid: str | None,
+) -> None:
+    """A search result of another artist is skipped and the match is looked up in full."""
+    provider = _provider(images_enabled=False)
+    album = Album(
+        item_id="1",
+        provider="library",
+        name="Nevermind/Live",
+        artists=UniqueList([_artist("Nirvana", artist_mbid)]),
+        provider_mappings=_mappings("1"),
+    )
+    search_results = [
+        {
+            "idAlbum": "1",
+            "strArtist": "Someone Else",
+            "strAlbum": "Nevermind/Live",
+            "strMusicBrainzArtistID": OTHER_ARTIST_MBID,
+        },
+        {
+            "idAlbum": "2",
+            "strArtist": "Nirvana",
+            "strAlbum": "Nevermind/Live",
+            "strMusicBrainzArtistID": ARTIST_MBID,
+        },
+    ]
+    responses = {
+        "search/album/Nevermind%2FLive": {"search": search_results},
+        "lookup/album/2": {"lookup": [_adb_album() | {"strMood": "Full"}]},
+    }
+    provider._get_data = AsyncMock(side_effect=responses.get)  # type: ignore[method-assign]
+
+    metadata = await provider.get_album_metadata(album)
+
+    assert metadata is not None
+    assert metadata.mood == "Full"
+    assert [c.args[0] for c in provider._get_data.await_args_list] == list(responses)
+
+
+async def test_track_search_fetches_full_record_of_matching_track() -> None:
+    """A track found by name is looked up in full by its TheAudioDB id."""
+    provider = _provider(images_enabled=False)
+    track = _track("Nevermind")
+    track.external_ids = set()
+    search_results = [
+        _adb_track("Nevermind") | {"idTrack": "9", "strArtist": "Someone Else"},
+        _adb_track("Nevermind") | {"idTrack": "7"},
+    ]
+    responses = {
+        "search/track/Come%20as%20You%20Are": {"search": search_results},
+        "lookup/track/7": {"lookup": [_adb_track() | {"strMood": "Full"}]},
+    }
+    provider._get_data = AsyncMock(side_effect=responses.get)  # type: ignore[method-assign]
+
+    metadata = await provider.get_track_metadata(track)
+
+    assert metadata is not None
+    assert metadata.mood == "Full"
+    assert [c.args[0] for c in provider._get_data.await_args_list] == list(responses)
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "expected"),
+    [
+        (200, {"lookup": [{"strAlbum": "Nevermind"}]}, {"lookup": [{"strAlbum": "Nevermind"}]}),
+        # a miss is a regular answer, so it is cached like one
+        (200, {"Message": "No data found"}, {"Message": "No data found"}),
+        # a failed request returns None, which is not cached
+        (400, {"Message": "Missing API key in header"}, None),
+    ],
+)
+async def test_get_data_tells_a_miss_from_a_failure(
+    status: int, body: dict[str, Any], expected: dict[str, Any] | None
+) -> None:
+    """A miss returns TheAudioDB's answer, a failed request returns None."""
+    provider = _provider()
+    provider.throttler = MagicMock()
+    response = MagicMock(status=status)
+    response.json = AsyncMock(return_value=body)
+    response.text = AsyncMock(return_value=str(body))
+    request = MagicMock()
+    request.__aenter__.return_value = response
+    http_get = MagicMock(return_value=request)
+    provider.mass.http_session.get = http_get  # type: ignore[method-assign]
+    get_data = cast("Any", AudioDbMetadataProvider._get_data).__wrapped__
+
+    with patch.object(theaudiodb, "app_var", return_value="key"):
+        result = await get_data(provider, "lookup/album/2")
+
+    assert result == expected
+    http_get.assert_called_once_with(f"{API_BASE_URL}/lookup/album/2", headers={"X-API-KEY": "key"})
 
 
 def _provider(*, images_enabled: bool = True) -> AudioDbMetadataProvider:
@@ -120,18 +284,29 @@ def _mappings(item_id: str) -> set[ProviderMapping]:
     return {ProviderMapping(item_id=item_id, provider_domain="test", provider_instance="test")}
 
 
-def _artist(name: str) -> Artist:
-    """Return a library artist without a MusicBrainz id."""
+def _artist(name: str, mbid: str | None = None) -> Artist:
+    """
+    Return a library artist.
+
+    :param name: Name of the artist.
+    :param mbid: MusicBrainz id of the artist, if known.
+    """
     return Artist(
         item_id="artist",
         provider="library",
         name=name,
+        external_ids={(ExternalID.MB_ARTIST, mbid)} if mbid else set(),
         provider_mappings=_mappings("artist"),
     )
 
 
-def _track(album_name: str) -> Track:
-    """Return a library track matched by its MusicBrainz recording id."""
+def _track(album_name: str, release_group: str | None = None) -> Track:
+    """
+    Return a library track matched by its MusicBrainz recording id.
+
+    :param album_name: Name of the track's album.
+    :param release_group: MusicBrainz release group id of the track's album, if known.
+    """
     return Track(
         item_id="track",
         provider="library",
@@ -142,6 +317,7 @@ def _track(album_name: str) -> Track:
             item_id="1",
             provider="library",
             name=album_name,
+            external_ids={(ExternalID.MB_RELEASEGROUP, release_group)} if release_group else set(),
             provider_mappings=_mappings("1"),
         ),
         provider_mappings=_mappings("track"),

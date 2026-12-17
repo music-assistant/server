@@ -15,6 +15,10 @@ from music_assistant_models.enums import IdentifierType
 
 from music_assistant.constants import (
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED,
+    CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED,
+    CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
+    CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
+    CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
     CONF_PLAYER_DSP,
     CONF_PLAYER_PROTOCOLS,
     CONF_PLAYER_QUEUES,
@@ -22,6 +26,7 @@ from music_assistant.constants import (
     CONF_PLAYER_SPLIT_TREE,
     CONF_PLAYERS,
     CONF_SENDSPIN_ONE_OUTPUT_MIGRATED,
+    CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED,
 )
 from music_assistant.controllers.config import player_split
 from music_assistant.controllers.config.controller import ConfigController
@@ -778,7 +783,7 @@ def _without_values(record: dict[str, Any]) -> dict[str, Any]:
             {
                 "session_only": True,
                 "protocol_defaults": {
-                    "hidden_by_default": True,
+                    "hidden_by_default": False,
                     "expose_to_ha_by_default": False,
                     "private": False,
                 },
@@ -800,7 +805,7 @@ def _without_values(record: dict[str, Any]) -> dict[str, Any]:
             {
                 "session_only": True,
                 "protocol_defaults": {
-                    "hidden_by_default": True,
+                    "hidden_by_default": False,
                     "expose_to_ha_by_default": False,
                     "private": False,
                 },
@@ -811,7 +816,7 @@ def _without_values(record: dict[str, Any]) -> dict[str, Any]:
             {
                 "session_only": True,
                 "protocol_defaults": {
-                    "hidden_by_default": True,
+                    "hidden_by_default": False,
                     "expose_to_ha_by_default": False,
                     "private": False,
                 },
@@ -1354,11 +1359,17 @@ async def test_new_installation_gets_no_backup(tmp_path: Path) -> None:
 
     await controller._load()
 
-    # and with the AirPlay sync adjust on its current sign and one Sendspin output per player
+    # and with the AirPlay sync adjust on its current sign, one Sendspin output per player
+    # and Smart Fades only set up automatically on its recommended hardware
     assert controller._data == {
         **FLAGS,
         CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED: True,
         CONF_SENDSPIN_ONE_OUTPUT_MIGRATED: True,
+        CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED: True,
+        CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED: True,
+        CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED: True,
+        CONF_LOCAL_FILES_FILE_NAMES_MIGRATED: True,
+        CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED: True,
     }
     assert list(tmp_path.iterdir()) == []
 

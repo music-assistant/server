@@ -196,6 +196,18 @@ class NicovideoTrackConverter(NicovideoConverterBase):
 
         return track
 
+    def is_video_available(self, video: EssentialVideo | WatchVideo) -> bool:
+        """Check if a video is available for playback."""
+        # Common check: duration must be greater than 0
+        if video.duration <= 0:
+            return False
+
+        # Type-specific availability checks
+        if isinstance(video, EssentialVideo):
+            return not video.is_payment_required and not video.is_muted
+        # WatchVideo
+        return not video.permission.is_deleted
+
     def _create_owner_from_watch_lazy_data(
         self, watch_lazy_data: WatchLazyData | None
     ) -> Owner | None:
@@ -419,15 +431,3 @@ class NicovideoTrackConverter(NicovideoConverterBase):
             )
 
         return images
-
-    def is_video_available(self, video: EssentialVideo | WatchVideo) -> bool:
-        """Check if a video is available for playback."""
-        # Common check: duration must be greater than 0
-        if video.duration <= 0:
-            return False
-
-        # Type-specific availability checks
-        if isinstance(video, EssentialVideo):
-            return not video.is_payment_required and not video.is_muted
-        # WatchVideo
-        return not video.permission.is_deleted

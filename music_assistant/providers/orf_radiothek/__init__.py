@@ -280,6 +280,339 @@ class RadiothekProvider(MusicProvider):
         return LOCAL_LOGO_PATTERN.fullmatch(path) is not None
 
     # ----------------------------
+    # Images
+    # ----------------------------
+
+    async def resolve_image(self, path: str) -> str | bytes:
+        """Resolve provider-local image paths to the image data."""
+        if not path.startswith(LOCAL_IMG_PREFIX):
+            return path
+
+        filename = path.removeprefix(LOCAL_IMG_PREFIX)
+        if "/" in filename or "\\" in filename or ".." in filename:
+            raise MediaNotFoundError("Image not found.")
+
+        fpath = self._media_dir / filename
+        if not fpath.is_file():
+            raise MediaNotFoundError("Image not found.")
+
+        return await asyncio.to_thread(fpath.read_bytes)
+
+    # ----------------------------
+    # Media item constructors
+    # ----------------------------
+
+    @staticmethod
+    def iso_prefix(ts: str | None) -> str:
+        """Create a compact timestamp prefix for titles."""
+        if not ts:
+            return ""
+        ts = ts.strip()
+        if "T" in ts:
+            return ts[:16].replace("T", " ")
+        return ts
+
+    # ----------------------------
+    # MA API: Radios
+    # ----------------------------
+
+    async def browse(self, path: str) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
+        """
+        Browse this provider's radio stations and podcasts.
+
+        :param path: The path to browse, (e.g. provider_id://artists).
+        """
+        subpath = path.split("://", 1)[1] if "://" in path else ""
+
+        if subpath == "radios":
+            return await self._browse_radios()
+        if subpath == "podcasts":
+            return await self._browse_podcasts()
+
+        # top-level: show category folders
+        return [
+            BrowseFolder(
+                item_id="radios",
+                provider=self.instance_id,
+                path=f"{self.instance_id}://radios",
+                name="Radio Stations",
+                translation_key="radio_stations",
+            ),
+            BrowseFolder(
+                item_id="podcasts",
+                provider=self.instance_id,
+                path=f"{self.instance_id}://podcasts",
+                name="Podcasts",
+                translation_key="podcasts",
+            ),
+        ]
+
+    @use_cache(3600 * 24)
+    async def get_podcast(self, prov_podcast_id: str) -> Podcast:
+        """Get one specific Podcast by id."""
+        bundle = await self._get_bundle()
+
+        # catch-up station podcasts: br:<station>
+        if prov_podcast_id.startswith("br:"):
+            station_id = prov_podcast_id.split(":", 1)[1]
+            stations = {s.id: s for s in self._iter_orf_stations(bundle)}
+            st = stations.get(station_id)
+            if not st:
+                raise MediaNotFoundError("Podcast not found.")
+            return self._podcast_from_station(st)
+
+        # actual podcasts: pod:<id>
+        if prov_podcast_id.startswith("pod:"):
+            try:
+                pid = int(prov_podcast_id.split(":", 1)[1])
+            except (ValueError, IndexError) as err:
+                raise MediaNotFoundError("Podcast not found.") from err
+
+            pods = await self._get_orf_podcasts_index()
+            pod = next((p for p in pods if p.id == pid), None)
+            if not pod:
+                detail = await self._get_orf_podcast_detail(pid)
+                if not detail:
+                    raise MediaNotFoundError("Podcast not found.")
+                pod = OrfPodcast.from_index_item(detail) or OrfPodcast(
+                    id=pid, title=str(detail.get("title") or pid)
+                )
+            return self._podcast_from_orf_podcast_obj(pod)
+
+        raise MediaNotFoundError("Podcast not found.")
+
+    async def get_podcast_episodes(self, prov_podcast_id: str) -> AsyncGenerator[PodcastEpisode]:
+        """Get episodes of a specific podcast."""
+        bundle = await self._get_bundle()
+
+        # ----------------------
+        # actual ORF podcasts
+        # ----------------------
+        if prov_podcast_id.startswith("pod:"):
+            pid = int(prov_podcast_id.split(":", 1)[1])
+            pods = await self._get_orf_podcasts_index()
+            pod_obj = next((p for p in pods if p.id == pid), None)
+            if not pod_obj:
+                # allow if index missing but detail exists
+                detail = await self._get_orf_podcast_detail(pid)
+                if not detail:
+                    raise MediaNotFoundError("Podcast not found.")
+                pod_obj = OrfPodcast.from_index_item(detail) or OrfPodcast(
+                    id=pid, title=str(detail.get("title") or pid)
+                )
+
+            podcast = self._podcast_from_orf_podcast_obj(pod_obj)
+
+            detail = await self._get_orf_podcast_detail(pid)
+            for orf_ep in parse_orf_podcast_episodes(detail):
+                if not orf_ep.enclosures or not orf_ep.enclosures[0].url:
+                    continue
+                yield self._episode_from_orf_podcast_episode_obj(orf_ep, podcast)
+            return
+
+        # ----------------------
+        # catch-up station podcasts
+        # ----------------------
+        if not prov_podcast_id.startswith("br:"):
+            raise MediaNotFoundError("Podcast not found.")
+
+        station_id = prov_podcast_id.split(":", 1)[1]
+
+        # enforce station filter
+        if self.catchup_stations:
+            allowed = {s.strip() for s in self.catchup_stations.split(",") if s.strip()}
+            if station_id not in allowed:
+                return
+
+        async for episode in self._get_catchup_episodes(bundle, station_id, prov_podcast_id):
+            yield episode
+
+    async def get_podcast_episode(self, prov_episode_id: str) -> PodcastEpisode:
+        """Get specific episode of specific podcast."""
+        bundle = await self._get_bundle()
+
+        # actual ORF podcasts: pod:<pid>:<guid>
+        if prov_episode_id.startswith("pod:"):
+            pid, guid = self._parse_pod_episode_id(prov_episode_id)
+
+            pods = await self._get_orf_podcasts_index()
+            pod_obj = next((p for p in pods if p.id == pid), None)
+            if not pod_obj:
+                detail = await self._get_orf_podcast_detail(pid)
+                if not detail:
+                    raise MediaNotFoundError("Podcast not found.")
+                pod_obj = OrfPodcast.from_index_item(detail) or OrfPodcast(
+                    id=pid, title=str(detail.get("title") or pid)
+                )
+
+            podcast = self._podcast_from_orf_podcast_obj(pod_obj)
+
+            detail = await self._get_orf_podcast_detail(pid)
+            for orf_ep in parse_orf_podcast_episodes(detail):
+                if orf_ep.guid == guid:
+                    return self._episode_from_orf_podcast_episode_obj(orf_ep, podcast)
+
+            raise MediaNotFoundError("Podcast episode not found.")
+
+        # catch-up episodes: br:<station>:<bid>
+        if prov_episode_id.startswith("br:"):
+            station_id, bid = self._parse_catchup_episode_id(prov_episode_id)
+            stations = {s.id: s for s in self._iter_orf_stations(bundle)}
+            st = stations.get(station_id)
+            if not st:
+                raise MediaNotFoundError("Podcast not found.")
+            podcast_title = st.name or station_id
+            podcast_id = self._catchup_podcast_id(station_id)
+
+            b = await self._get_broadcast_detail(station_id, bid)
+            episode = self._episode_from_broadcast_obj(
+                b=b,
+                station_id=station_id,
+                podcast_title=podcast_title,
+                podcast_id=podcast_id,
+            )
+            if not episode:
+                raise MediaNotFoundError("Podcast episode not found.")
+
+            desc = self._strip_html(b.get("description"))
+            if desc:
+                episode.metadata.description = desc
+
+            # the scheduled duration includes the gaps between stream segments (news etc.)
+            if seconds := self._broadcast_audio_seconds(b):
+                episode.duration = seconds
+
+            return episode
+
+        raise MediaNotFoundError("Podcast episode not found.")
+
+    # ----------------------------
+    # MA API: Search
+    # ----------------------------
+
+    @use_cache(3600 * 24)
+    async def search(
+        self,
+        search_query: str,
+        media_types: list[MediaType],
+        limit: int = 10,
+    ) -> SearchResults:
+        """Search radios, podcasts or podcast episodes."""
+        res = SearchResults()
+        q = search_query.strip().lower()
+        bundle = await self._get_bundle()
+
+        if MediaType.RADIO in media_types:
+            radios: list[Radio] = []
+
+            for st in self._iter_orf_stations(bundle):
+                if q in st.id.lower() or q in (st.name or "").lower():
+                    r = self._radio_item(st.id, st.name or st.id)
+                    img = self._orf_local_icon_image(st.id)
+                    if img:
+                        r.metadata.add_image(img)
+                    radios.append(r)
+                    if len(radios) >= limit:
+                        break
+
+            if len(radios) < limit:
+                for pst in self._iter_privates(bundle):
+                    if q in pst.id.lower() or q in (pst.name or "").lower():
+                        r = self._radio_item(pst.id, pst.name or pst.id)
+                        for url in pst.image_urls:
+                            r.metadata.add_image(
+                                MediaItemImage(
+                                    type=ImageType.THUMB,
+                                    path=url,
+                                    provider=self.domain,
+                                    remotely_accessible=True,
+                                )
+                            )
+                        radios.append(r)
+                        if len(radios) >= limit:
+                            break
+
+            res.radio = radios
+
+        # Optional: podcast search (station catch-up podcasts + actual podcasts)
+        if MediaType.PODCAST in media_types and hasattr(res, "podcasts"):
+            podcasts: list[Podcast] = []
+
+            # catch-up station podcasts
+            stations: dict[str, OrfStation] = {s.id: s for s in self._iter_orf_stations(bundle)}
+            for station_id in self._catchup_station_ids(bundle):
+                if station_id not in stations:
+                    continue
+                st = stations[station_id]
+                if q in station_id.lower() or q in (st.name or "").lower():
+                    podcasts.append(self._podcast_from_station(st))
+                    if len(podcasts) >= limit:
+                        break
+
+            # actual podcasts
+            if len(podcasts) < limit:
+                pods = await self._get_orf_podcasts_index()
+                for pod in pods:
+                    title = (pod.title or "").lower()
+                    author = (pod.author or "").lower()
+                    if q in title or q in author:
+                        podcasts.append(self._podcast_from_orf_podcast_obj(pod))
+                        if len(podcasts) >= limit:
+                            break
+
+            res.podcasts = podcasts
+
+        return res
+
+    # ----------------------------
+    # MA API: Lookup radios
+    # ----------------------------
+
+    @use_cache(3600 * 24)
+    async def get_radio(self, prov_radio_id: str) -> Radio:
+        """Search single radio."""
+        bundle = await self._get_bundle()
+
+        stations = {s.id: s for s in self._iter_orf_stations(bundle)}
+        st = stations.get(prov_radio_id)
+        if st:
+            r = self._radio_item(prov_radio_id, st.name or prov_radio_id)
+            img = self._orf_local_icon_image(prov_radio_id)
+            if img:
+                r.metadata.add_image(img)
+            return r
+
+        priv = self._privates_by_id(bundle).get(prov_radio_id)
+        if priv:
+            r = self._radio_item(prov_radio_id, priv.name or prov_radio_id)
+            for url in priv.image_urls:
+                r.metadata.add_image(
+                    MediaItemImage(
+                        type=ImageType.THUMB,
+                        path=url,
+                        provider=self.domain,
+                        remotely_accessible=True,
+                    )
+                )
+            return r
+
+        raise MediaNotFoundError("Radio not found.")
+
+    # ----------------------------
+    # MA API: Playback
+    # ----------------------------
+
+    async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
+        """Resolve Playable stream."""
+        if media_type == MediaType.RADIO:
+            return await self._get_radio_stream_details(item_id)
+
+        if media_type == MediaType.PODCAST_EPISODE:
+            return await self._get_podcast_episode_stream_details(item_id)
+
+        raise UnplayableMediaError("Unsupported media type")
+
+    # ----------------------------
     # HTTP / caching helpers
     # ----------------------------
 
@@ -489,21 +822,6 @@ class RadiothekProvider(MusicProvider):
                 remotely_accessible=False,
             )
         return None
-
-    async def resolve_image(self, path: str) -> str | bytes:
-        """Resolve provider-local image paths to the image data."""
-        if not path.startswith(LOCAL_IMG_PREFIX):
-            return path
-
-        filename = path.removeprefix(LOCAL_IMG_PREFIX)
-        if "/" in filename or "\\" in filename or ".." in filename:
-            raise MediaNotFoundError("Image not found.")
-
-        fpath = self._media_dir / filename
-        if not fpath.is_file():
-            raise MediaNotFoundError("Image not found.")
-
-        return await asyncio.to_thread(fpath.read_bytes)
 
     # ----------------------------
     # Stream URL helpers (radio)
@@ -796,16 +1114,6 @@ class RadiothekProvider(MusicProvider):
         return p
 
     @staticmethod
-    def iso_prefix(ts: str | None) -> str:
-        """Create a compact timestamp prefix for titles."""
-        if not ts:
-            return ""
-        ts = ts.strip()
-        if "T" in ts:
-            return ts[:16].replace("T", " ")
-        return ts
-
-    @staticmethod
     def _release_date(ts: Any) -> datetime | None:
         """Return the datetime of an ISO timestamp, or None when it cannot be read."""
         if not ts:
@@ -880,37 +1188,6 @@ class RadiothekProvider(MusicProvider):
     # MA API: Radios
     # ----------------------------
 
-    async def browse(self, path: str) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
-        """
-        Browse this provider's radio stations and podcasts.
-
-        :param path: The path to browse, (e.g. provider_id://artists).
-        """
-        subpath = path.split("://", 1)[1] if "://" in path else ""
-
-        if subpath == "radios":
-            return await self._browse_radios()
-        if subpath == "podcasts":
-            return await self._browse_podcasts()
-
-        # top-level: show category folders
-        return [
-            BrowseFolder(
-                item_id="radios",
-                provider=self.instance_id,
-                path=f"{self.instance_id}://radios",
-                name="Radio Stations",
-                translation_key="radio_stations",
-            ),
-            BrowseFolder(
-                item_id="podcasts",
-                provider=self.instance_id,
-                path=f"{self.instance_id}://podcasts",
-                name="Podcasts",
-                translation_key="podcasts",
-            ),
-        ]
-
     async def _browse_radios(self) -> list[Radio]:
         """Return all radio stations for browsing."""
         bundle = await self._get_bundle()
@@ -956,86 +1233,6 @@ class RadiothekProvider(MusicProvider):
             podcasts.append(self._podcast_from_orf_podcast_obj(pod))
 
         return podcasts
-
-    @use_cache(3600 * 24)
-    async def get_podcast(self, prov_podcast_id: str) -> Podcast:
-        """Get one specific Podcast by id."""
-        bundle = await self._get_bundle()
-
-        # catch-up station podcasts: br:<station>
-        if prov_podcast_id.startswith("br:"):
-            station_id = prov_podcast_id.split(":", 1)[1]
-            stations = {s.id: s for s in self._iter_orf_stations(bundle)}
-            st = stations.get(station_id)
-            if not st:
-                raise MediaNotFoundError("Podcast not found.")
-            return self._podcast_from_station(st)
-
-        # actual podcasts: pod:<id>
-        if prov_podcast_id.startswith("pod:"):
-            try:
-                pid = int(prov_podcast_id.split(":", 1)[1])
-            except (ValueError, IndexError) as err:
-                raise MediaNotFoundError("Podcast not found.") from err
-
-            pods = await self._get_orf_podcasts_index()
-            pod = next((p for p in pods if p.id == pid), None)
-            if not pod:
-                detail = await self._get_orf_podcast_detail(pid)
-                if not detail:
-                    raise MediaNotFoundError("Podcast not found.")
-                pod = OrfPodcast.from_index_item(detail) or OrfPodcast(
-                    id=pid, title=str(detail.get("title") or pid)
-                )
-            return self._podcast_from_orf_podcast_obj(pod)
-
-        raise MediaNotFoundError("Podcast not found.")
-
-    async def get_podcast_episodes(self, prov_podcast_id: str) -> AsyncGenerator[PodcastEpisode]:
-        """Get episodes of a specific podcast."""
-        bundle = await self._get_bundle()
-
-        # ----------------------
-        # actual ORF podcasts
-        # ----------------------
-        if prov_podcast_id.startswith("pod:"):
-            pid = int(prov_podcast_id.split(":", 1)[1])
-            pods = await self._get_orf_podcasts_index()
-            pod_obj = next((p for p in pods if p.id == pid), None)
-            if not pod_obj:
-                # allow if index missing but detail exists
-                detail = await self._get_orf_podcast_detail(pid)
-                if not detail:
-                    raise MediaNotFoundError("Podcast not found.")
-                pod_obj = OrfPodcast.from_index_item(detail) or OrfPodcast(
-                    id=pid, title=str(detail.get("title") or pid)
-                )
-
-            podcast = self._podcast_from_orf_podcast_obj(pod_obj)
-
-            detail = await self._get_orf_podcast_detail(pid)
-            for orf_ep in parse_orf_podcast_episodes(detail):
-                if not orf_ep.enclosures or not orf_ep.enclosures[0].url:
-                    continue
-                yield self._episode_from_orf_podcast_episode_obj(orf_ep, podcast)
-            return
-
-        # ----------------------
-        # catch-up station podcasts
-        # ----------------------
-        if not prov_podcast_id.startswith("br:"):
-            raise MediaNotFoundError("Podcast not found.")
-
-        station_id = prov_podcast_id.split(":", 1)[1]
-
-        # enforce station filter
-        if self.catchup_stations:
-            allowed = {s.strip() for s in self.catchup_stations.split(",") if s.strip()}
-            if station_id not in allowed:
-                return
-
-        async for episode in self._get_catchup_episodes(bundle, station_id, prov_podcast_id):
-            yield episode
 
     async def _get_catchup_episodes(
         self, bundle: dict[str, Any], station_id: str, prov_podcast_id: str
@@ -1086,177 +1283,6 @@ class RadiothekProvider(MusicProvider):
                 task_id=f"orf_radiothek.durations.{self.instance_id}.{station_id}",
                 task_name="orf_radiothek_fill_durations",
             )
-
-    async def get_podcast_episode(self, prov_episode_id: str) -> PodcastEpisode:
-        """Get specific episode of specific podcast."""
-        bundle = await self._get_bundle()
-
-        # actual ORF podcasts: pod:<pid>:<guid>
-        if prov_episode_id.startswith("pod:"):
-            pid, guid = self._parse_pod_episode_id(prov_episode_id)
-
-            pods = await self._get_orf_podcasts_index()
-            pod_obj = next((p for p in pods if p.id == pid), None)
-            if not pod_obj:
-                detail = await self._get_orf_podcast_detail(pid)
-                if not detail:
-                    raise MediaNotFoundError("Podcast not found.")
-                pod_obj = OrfPodcast.from_index_item(detail) or OrfPodcast(
-                    id=pid, title=str(detail.get("title") or pid)
-                )
-
-            podcast = self._podcast_from_orf_podcast_obj(pod_obj)
-
-            detail = await self._get_orf_podcast_detail(pid)
-            for orf_ep in parse_orf_podcast_episodes(detail):
-                if orf_ep.guid == guid:
-                    return self._episode_from_orf_podcast_episode_obj(orf_ep, podcast)
-
-            raise MediaNotFoundError("Podcast episode not found.")
-
-        # catch-up episodes: br:<station>:<bid>
-        if prov_episode_id.startswith("br:"):
-            station_id, bid = self._parse_catchup_episode_id(prov_episode_id)
-            stations = {s.id: s for s in self._iter_orf_stations(bundle)}
-            st = stations.get(station_id)
-            if not st:
-                raise MediaNotFoundError("Podcast not found.")
-            podcast_title = st.name or station_id
-            podcast_id = self._catchup_podcast_id(station_id)
-
-            b = await self._get_broadcast_detail(station_id, bid)
-            episode = self._episode_from_broadcast_obj(
-                b=b,
-                station_id=station_id,
-                podcast_title=podcast_title,
-                podcast_id=podcast_id,
-            )
-            if not episode:
-                raise MediaNotFoundError("Podcast episode not found.")
-
-            desc = self._strip_html(b.get("description"))
-            if desc:
-                episode.metadata.description = desc
-
-            # the scheduled duration includes the gaps between stream segments (news etc.)
-            if seconds := self._broadcast_audio_seconds(b):
-                episode.duration = seconds
-
-            return episode
-
-        raise MediaNotFoundError("Podcast episode not found.")
-
-    # ----------------------------
-    # MA API: Search
-    # ----------------------------
-
-    @use_cache(3600 * 24)
-    async def search(
-        self,
-        search_query: str,
-        media_types: list[MediaType],
-        limit: int = 10,
-    ) -> SearchResults:
-        """Search radios, podcasts or podcast episodes."""
-        res = SearchResults()
-        q = search_query.strip().lower()
-        bundle = await self._get_bundle()
-
-        if MediaType.RADIO in media_types:
-            radios: list[Radio] = []
-
-            for st in self._iter_orf_stations(bundle):
-                if q in st.id.lower() or q in (st.name or "").lower():
-                    r = self._radio_item(st.id, st.name or st.id)
-                    img = self._orf_local_icon_image(st.id)
-                    if img:
-                        r.metadata.add_image(img)
-                    radios.append(r)
-                    if len(radios) >= limit:
-                        break
-
-            if len(radios) < limit:
-                for pst in self._iter_privates(bundle):
-                    if q in pst.id.lower() or q in (pst.name or "").lower():
-                        r = self._radio_item(pst.id, pst.name or pst.id)
-                        for url in pst.image_urls:
-                            r.metadata.add_image(
-                                MediaItemImage(
-                                    type=ImageType.THUMB,
-                                    path=url,
-                                    provider=self.domain,
-                                    remotely_accessible=True,
-                                )
-                            )
-                        radios.append(r)
-                        if len(radios) >= limit:
-                            break
-
-            res.radio = radios
-
-        # Optional: podcast search (station catch-up podcasts + actual podcasts)
-        if MediaType.PODCAST in media_types and hasattr(res, "podcasts"):
-            podcasts: list[Podcast] = []
-
-            # catch-up station podcasts
-            stations: dict[str, OrfStation] = {s.id: s for s in self._iter_orf_stations(bundle)}
-            for station_id in self._catchup_station_ids(bundle):
-                if station_id not in stations:
-                    continue
-                st = stations[station_id]
-                if q in station_id.lower() or q in (st.name or "").lower():
-                    podcasts.append(self._podcast_from_station(st))
-                    if len(podcasts) >= limit:
-                        break
-
-            # actual podcasts
-            if len(podcasts) < limit:
-                pods = await self._get_orf_podcasts_index()
-                for pod in pods:
-                    title = (pod.title or "").lower()
-                    author = (pod.author or "").lower()
-                    if q in title or q in author:
-                        podcasts.append(self._podcast_from_orf_podcast_obj(pod))
-                        if len(podcasts) >= limit:
-                            break
-
-            res.podcasts = podcasts
-
-        return res
-
-    # ----------------------------
-    # MA API: Lookup radios
-    # ----------------------------
-
-    @use_cache(3600 * 24)
-    async def get_radio(self, prov_radio_id: str) -> Radio:
-        """Search single radio."""
-        bundle = await self._get_bundle()
-
-        stations = {s.id: s for s in self._iter_orf_stations(bundle)}
-        st = stations.get(prov_radio_id)
-        if st:
-            r = self._radio_item(prov_radio_id, st.name or prov_radio_id)
-            img = self._orf_local_icon_image(prov_radio_id)
-            if img:
-                r.metadata.add_image(img)
-            return r
-
-        priv = self._privates_by_id(bundle).get(prov_radio_id)
-        if priv:
-            r = self._radio_item(prov_radio_id, priv.name or prov_radio_id)
-            for url in priv.image_urls:
-                r.metadata.add_image(
-                    MediaItemImage(
-                        type=ImageType.THUMB,
-                        path=url,
-                        provider=self.domain,
-                        remotely_accessible=True,
-                    )
-                )
-            return r
-
-        raise MediaNotFoundError("Radio not found.")
 
     # ----------------------------
     # MA API: Playback
@@ -1399,13 +1425,3 @@ class RadiothekProvider(MusicProvider):
             can_seek=can_seek,
             allow_seek=True,
         )
-
-    async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
-        """Resolve Playable stream."""
-        if media_type == MediaType.RADIO:
-            return await self._get_radio_stream_details(item_id)
-
-        if media_type == MediaType.PODCAST_EPISODE:
-            return await self._get_podcast_episode_stream_details(item_id)
-
-        raise UnplayableMediaError("Unsupported media type")

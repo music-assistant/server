@@ -13,11 +13,13 @@ from music_assistant_models.enums import (
 )
 from music_assistant_models.player import PlayerOptionValueType, PlayerSource
 
+from music_assistant.constants import PlaybackMethod
 from music_assistant.models.player import PlayerMedia
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 
 if TYPE_CHECKING:
     from music_assistant.models.player import Player
+    from music_assistant.models.troubleshoot import TroubleshootProblem
 
     from .provider import DemoPlayerprovider
 
@@ -52,7 +54,14 @@ class DemoPlayer(PlayerProtocol):
         }
         # demo players can be (sync) grouped with other players of this provider
         self._attr_can_group_with = {provider.instance_id}
-        self._set_attributes()
+        # a real device adds every identifier it really has to self._attr_device_info (a MAC
+        # address checked with is_valid_mac_address, its IP address, a UUID, ...): the players
+        # controller puts the protocols of one device on one player with them, see
+        # "What a Provider Has to Do" in controllers/players/README.md.
+        # the values this demo device starts with; a real provider reads them from the device
+        self._attr_powered = True
+        self._attr_volume_muted = False
+        self._attr_volume_level = 50
 
     async def on_config_updated(self) -> None:
         """Handle logic when the PlayerConfig is first loaded or updated."""
@@ -66,9 +75,11 @@ class DemoPlayer(PlayerProtocol):
     @property
     def needs_poll(self) -> bool:
         """Return if the player needs to be polled for state updates."""
-        # MANDATORY
-        # this should return True if the player needs to be polled for state updates,
-        # If you player does not need to be polled, you can return False.
+        # OPTIONAL
+        # return True (or set _attr_needs_poll) only if the device does not tell you when its
+        # state changes (no callback or event from its native api/library): the players
+        # controller then calls poll() every poll_interval seconds. Polling is a last resort.
+        # This demo device has no events of its own, so it is polled.
         return True
 
     @property
@@ -78,6 +89,52 @@ class DemoPlayer(PlayerProtocol):
         # used in conjunction with the needs_poll property.
         # this should return the interval in seconds to poll the player for state updates.
         return 5 if self._attr_playback_state == PlaybackState.PLAYING else 30
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return the playback methods the player can play a queue with."""
+        # OPTIONAL
+        # Every player is offered track by track (PlaybackMethod.TRACK_BY_TRACK) and the
+        # continuous stream, and the player queue (the next track is handed over ahead of time
+        # with enqueue_next_media) with PlayerFeature.ENQUEUE. Track by track, the queue starts
+        # each next track once the player went idle at the end of the one before, so the
+        # player must report the item it plays, its state and its position while it plays. A
+        # player that asks for each next track itself also overrides requests_next_item.
+        # Override this to leave a method out, such as track by track on a player that gets a
+        # queue as one stream pushed to it or that cannot report the end of a track. The user
+        # picks one of these in the playback method setting; without a choice the player queue
+        # plays when offered, else the continuous stream: override default_playback_method for
+        # another default.
+        # This demo player does not report the end of a track, so it leaves track by track out.
+        return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs the player plays, with their sample rates and bit depths."""
+        # OPTIONAL
+        # The formats the player can be streamed in, in order of preference: each one a codec
+        # with the sample rates and bit depths the player plays it in. The codecs give the
+        # player its playback quality levels (WAV is lossless uncompressed, FLAC lossless
+        # compressed, MP3 compressed); a level without a codec is not offered. A codec can
+        # have more than one entry, for example when it plays 24 bit at some rates only.
+        # The default is WAV, FLAC and MP3 in every sample rate and bit depth the sample rates
+        # setting offers, which the user narrows in that setting (see
+        # declares_supported_sample_rates). A player that plays FLAC up to 96 kHz/24 bit and
+        # MP3 in 16 bit would return:
+        # [
+        #     PlayableFormat(ContentType.FLAC, (44100, 48000, 88200, 96000), (16, 24)),
+        #     PlayableFormat(ContentType.MP3, (44100, 48000), (16,)),
+        # ]
+        return super().playable_formats
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return whether the playable formats hold the sample rates the player plays."""
+        # OPTIONAL
+        # Return True when playable_formats holds what the device plays, for example because
+        # the device reports its formats. Leave it False (the default) to let the user pick
+        # the sample rates in the sample rates setting of the player.
+        return False
 
     @property
     def source_list(self) -> list[PlayerSource]:
@@ -131,6 +188,17 @@ class DemoPlayer(PlayerProtocol):
                 description="This is a demo player setting.",
             ),
         ]
+
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """Return the problems the troubleshooter offers for a player playing through this protocol."""
+        # OPTIONAL
+        # the troubleshooter of a player shows each as a card next to its own playback problems,
+        # and offers the settings of this protocol that it names, see
+        # https://contributors.music-assistant.io/providers/troubleshooter-problems/
+        # A protocol with a delay setting offers it for a player that is out of sync, for the
+        # user to set:
+        # return [TroubleshootProblem(PROBLEM_OUT_OF_SYNC, settings={CONF_SYNC_ADJUST: None})]
+        return []
 
     async def power(self, powered: bool) -> None:
         """Handle POWER command on the player."""
@@ -268,23 +336,29 @@ class DemoPlayer(PlayerProtocol):
         # a single item from the queue on the player and the uri within the media
         # object will then contain the URL to play that single queue item.
 
-        # If your player provider does not support enqueuing of items,
-        # the queue controller will simply call this play_media method for
-        # each item in the queue to play them one by one.
+        # On track by track (PlaybackMethod.TRACK_BY_TRACK, offered unless the player leaves
+        # it out of playback_methods) the queue controller calls this play_media method for
+        # each item in the queue to play them one by one, each one once the player reported
+        # that it stopped at the end of the one before.
 
-        # In order to support true gapless and/or enqueuing, we offer the option of
-        # 'flow_mode' playback. In that case the queue controller will stitch together
-        # all songs in the playbook queue into a single stream and send that to the player.
+        # On the continuous stream (PlaybackMethod.CONTINUOUS, also called 'flow mode') the
+        # queue controller stitches together all songs in the queue into a single stream, for
+        # true gapless playback, and sends that to the player.
         # In that case the URI (and metadata) received here is that of the 'flow mode' stream.
 
         # Examples of player providers that use flow mode for playback by default are AirPlay,
         # SnapCast and Fully Kiosk.
 
-        # Examples of player providers that optionally use 'flow mode' are Google Cast and
-        # Home Assistant. They provide a config entry to enable flow mode playback.
+        # On a player that can do both, such as Google Cast, the user picks 'flow mode' with
+        # the playback method setting ("Continuous stream").
 
-        # Examples of player providers that natively support enqueuing of items are Sonos,
-        # Slimproto and Google Cast.
+        # On the player queue (PlaybackMethod.PLAYER_QUEUE, offered with PlayerFeature.ENQUEUE)
+        # this method starts the first item and enqueue_next_media hands each next one to the
+        # player ahead of time. Examples of player providers that natively support enqueuing
+        # of items are Sonos, Squeezelite and Google Cast.
+
+        # If a command (re)opens a connection or listener to the device, do that inside
+        # system_auth_context(), or what the device sends later runs as the command's user.
 
         # In this demo implementation we just optimistically set the state.
         # In a real implementation you actually send a command to the player
@@ -324,9 +398,10 @@ class DemoPlayer(PlayerProtocol):
         # will take care of setting the volume level for the announcement and resuming etc.
         # Override the announcement_features property to declare how this player behaves during
         # an announcement (see AnnouncementFeature): add COORDINATES_START if it lines up its start
-        # with the other members of a group announcement, APPLIES_VOLUME if it mixes the clip and
-        # sets the level itself, and drop SUPPORTS_VOLUME if its native route ignores the level
-        # (the announcement then uses the builtin path once a level is requested).
+        # with the other members of a group announcement and plays the clip without leaving its
+        # group, APPLIES_VOLUME if it mixes the clip and sets the level itself, and drop
+        # SUPPORTS_VOLUME if its native route ignores the level (the announcement then uses the
+        # builtin path once a level is requested).
 
     async def select_source(self, source: str) -> None:
         """Handle SELECT SOURCE command on the player."""
@@ -410,7 +485,10 @@ class DemoPlayer(PlayerProtocol):
     async def poll(self) -> None:
         """Poll player for state updates."""
         # OPTIONAL - This is called by the players controller if the 'needs_poll' property is True.
-        self._set_attributes()
+        # In a real implementation you read the state of the device here (power, volume,
+        # playback state and, while it plays, its position in _attr_elapsed_time with
+        # _attr_elapsed_time_last_updated = time.time()), set the _attr_* values that changed
+        # and publish them. This demo device only changes by the commands it receives.
         self.update_state()
 
     async def on_attach(self, player: Player) -> None:
@@ -418,6 +496,9 @@ class DemoPlayer(PlayerProtocol):
         # OPTIONAL
         # this method is optional and should be implemented if you need to handle
         # any logic once the player the device belongs to is known (self.player).
+        # Claim per-device resources here and release them in on_detach: the same object
+        # can be detached and attached again, e.g. when the controller moves it to another
+        # player or changes its role, so whatever on_detach ends, on_attach starts again.
         self.logger.info("%s attached to player %s", self.name, player.name)
 
     async def on_detach(self) -> None:
@@ -426,6 +507,8 @@ class DemoPlayer(PlayerProtocol):
         # this method is optional and should be implemented if you need to handle
         # any logic when the protocol is detached: the device went away, the provider
         # unloads or the user disabled the player. Always call the base implementation.
+        # This is where per-device cleanup goes, e.g. disconnecting from the device or
+        # closing connections. self.player is already None when this runs.
         await super().on_detach()
         self.logger.info("%s detached", self.name)
 
@@ -437,9 +520,3 @@ class DemoPlayer(PlayerProtocol):
         # in a list of manually added devices that would otherwise bring it back.
         # The protocol is detached and its config is deleted by the time this is called.
         self.logger.info("%s removed", self.name)
-
-    def _set_attributes(self) -> None:
-        """Update/set (dynamic) properties."""
-        self._attr_powered = True
-        self._attr_volume_muted = False
-        self._attr_volume_level = 50

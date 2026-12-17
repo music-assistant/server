@@ -51,7 +51,8 @@ from music_assistant.controllers.translations import TranslationController
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
-from music_assistant.models.player import Player, _state_fingerprint
+from music_assistant.models.player import Player
+from music_assistant.models.player_inputs import state_fingerprint
 from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.models.setup_flow import (
     AbortFlow,
@@ -2083,7 +2084,7 @@ async def test_player_setup_reason_in_state_fingerprint(flow_mass: MusicAssistan
     player.refresh_state(signal_event=False)
 
     assert player.setup_reason == "pairing_required"
-    assert _state_fingerprint(player.state)["setup_reason"] == "pairing_required"
+    assert state_fingerprint(player.state)["setup_reason"] == "pairing_required"
 
 
 async def test_has_setup_flow_serialized_for_own_flow(flow_mass: MusicAssistant) -> None:
@@ -2100,7 +2101,7 @@ async def test_has_setup_flow_serialized_for_own_flow(flow_mass: MusicAssistant)
     assert player.has_setup_flow is True
     assert player.to_dict()["has_setup_flow"] is True
     # tracked leaf of the fingerprint, so a protocol that attaches late drives an event
-    assert _state_fingerprint(player.state)["has_setup_flow"] is True
+    assert state_fingerprint(player.state)["has_setup_flow"] is True
 
 
 async def test_has_setup_flow_serialized_for_an_audio_protocol(
@@ -2113,7 +2114,7 @@ async def test_has_setup_flow_serialized_for_an_audio_protocol(
 
     assert player._has_setup_flow is True
     assert player.to_dict()["has_setup_flow"] is True
-    assert _state_fingerprint(player.state)["has_setup_flow"] is True
+    assert state_fingerprint(player.state)["has_setup_flow"] is True
 
 
 async def test_secure_values_never_echoed_on_step(flow_mass: MusicAssistant) -> None:

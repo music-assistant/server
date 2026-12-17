@@ -237,22 +237,24 @@ async def test_a_speaker_goes_in_and_out_of_a_set_by_the_ids_of_its_protocols(
 
 
 @pytest.mark.parametrize(
-    ("request_kind", "error"),
+    ("request_kind", "error", "removal_refused"),
     [
-        ("an unknown player", PlayerUnavailableError),
-        ("a player that is no multi-channel player", UnsupportedFeaturedException),
-        ("a set of a provider that can not combine speakers", UnsupportedFeaturedException),
-        ("an unknown speaker", PlayerUnavailableError),
-        ("a speaker without an output of the provider", UnsupportedFeaturedException),
-        ("an unknown channel", InvalidDataError),
+        ("an unknown player", PlayerUnavailableError, True),
+        ("a player that is no multi-channel player", UnsupportedFeaturedException, True),
+        ("a set of a provider that can not combine speakers", UnsupportedFeaturedException, True),
+        ("an unknown speaker", PlayerUnavailableError, False),
+        ("a speaker without an output of the provider", UnsupportedFeaturedException, False),
+        ("an unknown channel", InvalidDataError, False),
     ],
 )
 async def test_a_change_of_a_set_the_controller_can_not_pass_on_is_refused(
-    scenario: Scenario, request_kind: str, error: type[Exception]
+    scenario: Scenario, request_kind: str, error: type[Exception], removal_refused: bool
 ) -> None:
     """A change with a wrong set, speaker or channel never reaches the provider."""
     sendspin, kitchen_id, office_id = await _speakers(scenario)
     airplay = await scenario.add_provider("airplay")
+    airplay.add_multi_channel_speaker = AsyncMock()  # type: ignore[method-assign]
+    airplay.remove_multi_channel_speaker = AsyncMock()  # type: ignore[method-assign]
     await scenario.register(airplay.protocol("ap_den", "Den", identifiers=DEN))
     den_id = next(player.player_id for player in scenario.mass.players if player.name == "Den")
     if request_kind == "a set of a provider that can not combine speakers":
@@ -271,9 +273,11 @@ async def test_a_change_of_a_set_the_controller_can_not_pass_on_is_refused(
 
     with pytest.raises(error):
         await scenario.mass.players.add_multi_channel_speaker(player_id, speaker, channel)
-    if "speaker" not in request_kind and "channel" not in request_kind:
+    # a removal names the speaker by its number, without a channel
+    if removal_refused:
         with pytest.raises(error):
             await scenario.mass.players.remove_multi_channel_speaker(player_id, 3)
 
-    sendspin.add_multi_channel_speaker.assert_not_awaited()  # type: ignore[attr-defined]
-    sendspin.remove_multi_channel_speaker.assert_not_awaited()  # type: ignore[attr-defined]
+    for provider in (sendspin, airplay):
+        provider.add_multi_channel_speaker.assert_not_awaited()  # type: ignore[attr-defined]
+        provider.remove_multi_channel_speaker.assert_not_awaited()  # type: ignore[attr-defined]

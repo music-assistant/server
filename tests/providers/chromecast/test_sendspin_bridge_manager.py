@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import AsyncGenerator
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -603,6 +604,9 @@ class TestCastFatalAudioError:
             order.append("resolve")
 
         bridge._resolve_cast_app_ready = MagicMock(side_effect=resolve)
+        bridge._stop_offering_sendspin = partial(
+            bridge_module.SendspinChromecastBridge._stop_offering_sendspin, bridge
+        )
 
         await bridge_module.SendspinChromecastBridge._handle_fatal_audio_error(bridge)
 

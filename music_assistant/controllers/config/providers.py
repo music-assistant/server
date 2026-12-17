@@ -12,6 +12,7 @@ from music_assistant_models.auth import Scope, UserRole, UserSummary
 from music_assistant_models.config_entries import (
     ConfigActionResult,
     ConfigEntry,
+    ConfigValueOption,
     ConfigValueType,
     ProviderAccess,
     ProviderConfig,
@@ -733,6 +734,22 @@ class ProviderConfigMixin:
             and manifest.self_service
         )
 
+    def can_manage_provider(self, instance_id: str) -> bool:
+        """
+        Return whether the calling user may manage the given provider instance.
+
+        A user who manages every music source may manage every provider; anyone else may
+        manage the music sources they own.
+
+        :param instance_id: The provider instance.
+        """
+        user, manages_all_sources = self._access_caller()
+        return (
+            user is None
+            or manages_all_sources
+            or source_owner(self.mass, instance_id) == user.user_id
+        )
+
     def own_provider_domains(self) -> builtins.set[str]:
         """
         Return the domains of the providers the calling user has set up.
@@ -769,10 +786,18 @@ class ProviderConfigMixin:
         await self.mass.load_provider_config(config)
 
     async def _update_provider_config(
-        self, instance_id: str, values: dict[str, ConfigValueType]
+        self,
+        instance_id: str,
+        values: dict[str, ConfigValueType],
+        also_offer: dict[str, ConfigValueOption] | None = None,
     ) -> ProviderConfig:
-        """Update ProviderConfig."""
+        """Update ProviderConfig, also accepting the choices in also_offer for their entries."""
         config = await self.get_provider_config(instance_id)
+        for key, option in (also_offer or {}).items():
+            entry = config.values.get(key)
+            # an entry without options takes any value already
+            if entry and entry.options and option.value not in {o.value for o in entry.options}:
+                entry.options = [*entry.options, option]
         conf_key = f"{CONF_PROVIDERS}/{config.instance_id}"
         stored_values = (self.get(conf_key) or {}).get("values", {})
         changed_keys = config.update(values)
@@ -985,10 +1010,7 @@ class ProviderConfigMixin:
 
     def _check_provider_manage_permission(self, instance_id: str) -> None:
         """Raise when the calling user may not manage the given provider instance."""
-        user, manages_all_sources = self._access_caller()
-        if user is None or manages_all_sources:
-            return
-        if source_owner(self.mass, instance_id) != user.user_id:
+        if not self.can_manage_provider(instance_id):
             raise InsufficientPermissions(
                 f"The {Scope.CONFIG_PROVIDERS_WRITE.value} scope is required to manage "
                 "a provider you do not own"

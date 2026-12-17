@@ -28,7 +28,6 @@ OGG_SYNC_PATTERN: bytes = b"OggS"
 OGG_HEADER_SIZE: int = 27  # Fixed header size before segment table
 
 # Header type flags (in header_type byte at offset 5)
-OGG_FLAG_CONTINUATION: int = 0x01  # Continuation of previous page
 OGG_FLAG_BOS: int = 0x02  # Beginning of stream
 OGG_FLAG_EOS: int = 0x04  # End of stream
 
@@ -37,6 +36,9 @@ FLAC_METADATA_HEADER_SIZE: int = (
     4  # Size of FLAC metadata block header (1 byte type + 3 bytes length)
 )
 FLAC_METADATA_BLOCK_VORBIS_COMMENT: int = 4  # FLAC metadata block type for Vorbis comments
+
+# Bytes a chained stream may hold without a whole page in them before it skips ahead
+_MAX_BUFFER_SIZE = 65536
 
 
 class OggPage:
@@ -68,11 +70,6 @@ class OggPage:
     def is_eos(self) -> bool:
         """Return True if end of stream flag is set."""
         return bool(self.header_type & OGG_FLAG_EOS)
-
-    @property
-    def is_continuation(self) -> bool:
-        """Return True if continuation flag is set."""
-        return bool(self.header_type & OGG_FLAG_CONTINUATION)
 
     @property
     def is_opus_head(self) -> bool:
@@ -113,7 +110,14 @@ class OggPage:
 
 
 def parse_ogg_page(data: bytes | bytearray, offset: int = 0) -> tuple[OggPage, int] | None:
-    """Parse a single OGG page from buffer. Returns (OggPage, consumed) or None if incomplete."""
+    """
+    Parse a single OGG page from a buffer.
+
+    :param data: The buffer to read the page from.
+    :param offset: Where in the buffer the page starts.
+    :return: The page and the offset right after it, or None when the buffer does not hold a
+        whole page at the offset.
+    """
     if len(data) < offset + OGG_HEADER_SIZE:
         return None
 
@@ -150,24 +154,6 @@ def parse_ogg_page(data: bytes | bytearray, offset: int = 0) -> tuple[OggPage, i
     )
 
     return (page, offset + total_page_size)
-
-
-_OGG_CRC_TABLE: list[int] = []
-
-
-def _build_ogg_crc_table() -> list[int]:
-    """Build OGG CRC32 lookup table (polynomial 0x04c11db7)."""
-    table: list[int] = []
-    poly = 0x04C11DB7
-    for i in range(256):
-        crc = i << 24
-        for _ in range(8):
-            crc = ((crc << 1) ^ poly) & 0xFFFFFFFF if crc & 0x80000000 else (crc << 1) & 0xFFFFFFFF
-        table.append(crc)
-    return table
-
-
-_OGG_CRC_TABLE = _build_ogg_crc_table()
 
 
 def calculate_ogg_crc(data: bytes) -> int:
@@ -257,14 +243,6 @@ def parse_flac_vorbis_comment_block(data: bytes) -> dict[str, str]:
     return parse_vorbis_comments(comment_data)
 
 
-def _is_flac_vorbis_comment_block(data: bytes) -> bool:
-    """Return True if Ogg FLAC packet data contains a FLAC Vorbis comment block."""
-    if len(data) < FLAC_METADATA_HEADER_SIZE:
-        return False
-    block_type = data[0] & 0x7F
-    return block_type == FLAC_METADATA_BLOCK_VORBIS_COMMENT
-
-
 def extract_metadata_from_page(
     page: OggPage, is_ogg_flac_stream: bool = False
 ) -> dict[str, str] | None:
@@ -276,6 +254,75 @@ def extract_metadata_from_page(
     if is_ogg_flac_stream and _is_flac_vorbis_comment_block(page.segment_data):
         return parse_flac_vorbis_comment_block(page.segment_data)
     return None
+
+
+async def get_chained_ogg_stream(
+    mass: MusicAssistant,
+    url: str,
+    metadata_callback: Callable[[dict[str, str]], Any] | None = None,
+) -> AsyncGenerator[bytes]:
+    """
+    Yield continuous OGG data from a chained stream, stitching chain boundaries.
+
+    :param mass: MusicAssistant instance.
+    :param url: URL of the OGG radio stream.
+    :param metadata_callback: Optional callback invoked on metadata changes.
+    """
+    state = _ChainedOggState(metadata_callback)
+    buffer = bytearray()
+
+    LOGGER.debug("Starting chained OGG stream handler for %s", url)
+
+    try:
+        async for chunk in mass.streams.audio.get_reconnecting_radio_stream(url):
+            buffer.extend(chunk)
+
+            while True:
+                result = parse_ogg_page(buffer, 0)
+                if result is None:
+                    if len(buffer) > _MAX_BUFFER_SIZE:
+                        skip = _resync_ogg_buffer(buffer)
+                        if skip > 0:
+                            buffer = buffer[skip:]
+                            continue
+                        discard = len(buffer) // 2
+                        LOGGER.warning("Buffer overflow, discarding %d bytes", discard)
+                        buffer = buffer[discard:]
+                    break
+
+                page, consumed = result
+                buffer = buffer[consumed:]
+
+                output = state.process_page(page)
+                if output is not None:
+                    yield output
+    except aiohttp.ClientError as err:
+        raise ProviderUnavailableError(f"Failed to fetch OGG stream: {err}") from err
+
+    LOGGER.debug("Chained OGG stream handler ended for %s", url)
+
+
+def _build_ogg_crc_table() -> list[int]:
+    """Build OGG CRC32 lookup table (polynomial 0x04c11db7)."""
+    table: list[int] = []
+    poly = 0x04C11DB7
+    for i in range(256):
+        crc = i << 24
+        for _ in range(8):
+            crc = ((crc << 1) ^ poly) & 0xFFFFFFFF if crc & 0x80000000 else (crc << 1) & 0xFFFFFFFF
+        table.append(crc)
+    return table
+
+
+_OGG_CRC_TABLE = _build_ogg_crc_table()
+
+
+def _is_flac_vorbis_comment_block(data: bytes) -> bool:
+    """Return True if Ogg FLAC packet data contains a FLAC Vorbis comment block."""
+    if len(data) < FLAC_METADATA_HEADER_SIZE:
+        return False
+    block_type = data[0] & 0x7F
+    return block_type == FLAC_METADATA_BLOCK_VORBIS_COMMENT
 
 
 class _ChainedOggState:
@@ -399,52 +446,3 @@ def _resync_ogg_buffer(buffer: bytearray) -> int:
         LOGGER.warning("Skipping %d bytes of corrupted OGG data", idx)
         return idx
     return 0
-
-
-_MAX_BUFFER_SIZE = 65536
-
-
-async def get_chained_ogg_stream(
-    mass: MusicAssistant,
-    url: str,
-    metadata_callback: Callable[[dict[str, str]], Any] | None = None,
-) -> AsyncGenerator[bytes]:
-    """
-    Yield continuous OGG data from a chained stream, stitching chain boundaries.
-
-    :param mass: MusicAssistant instance.
-    :param url: URL of the OGG radio stream.
-    :param metadata_callback: Optional callback invoked on metadata changes.
-    """
-    state = _ChainedOggState(metadata_callback)
-    buffer = bytearray()
-
-    LOGGER.debug("Starting chained OGG stream handler for %s", url)
-
-    try:
-        async for chunk in mass.streams.audio.get_reconnecting_radio_stream(url):
-            buffer.extend(chunk)
-
-            while True:
-                result = parse_ogg_page(buffer, 0)
-                if result is None:
-                    if len(buffer) > _MAX_BUFFER_SIZE:
-                        skip = _resync_ogg_buffer(buffer)
-                        if skip > 0:
-                            buffer = buffer[skip:]
-                            continue
-                        discard = len(buffer) // 2
-                        LOGGER.warning("Buffer overflow, discarding %d bytes", discard)
-                        buffer = buffer[discard:]
-                    break
-
-                page, consumed = result
-                buffer = buffer[consumed:]
-
-                output = state.process_page(page)
-                if output is not None:
-                    yield output
-    except aiohttp.ClientError as err:
-        raise ProviderUnavailableError(f"Failed to fetch OGG stream: {err}") from err
-
-    LOGGER.debug("Chained OGG stream handler ended for %s", url)

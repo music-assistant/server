@@ -30,12 +30,6 @@ LEGACY_ANALYSIS_DDL = (
 )
 
 
-def _disk_full_error() -> sqlite3.OperationalError:
-    err = sqlite3.OperationalError("database or disk is full")
-    err.sqlite_errorcode = sqlite3.SQLITE_FULL
-    return err
-
-
 async def _library_at_previous_version(mass: MusicAssistant) -> MusicController:
     """Return a closed music controller whose library.db holds one track at the previous schema."""
     music = MusicController(mass)
@@ -58,19 +52,6 @@ def _library_state(mass: MusicAssistant) -> tuple[str, int]:
         ).fetchone()[0]
         tracks = db.execute("SELECT COUNT(*) FROM tracks").fetchone()[0]
     return version, tracks
-
-
-async def test_cache_clear_failure_after_migration_keeps_library(
-    mass_minimal: MusicAssistant,
-) -> None:
-    """A cache clear that fails after a successful migration leaves the migrated library."""
-    music = await _library_at_previous_version(mass_minimal)
-    mass_minimal.cache.clear = AsyncMock(side_effect=_disk_full_error())  # type: ignore[method-assign]
-
-    await music._setup_database()
-    await music.database.close()
-
-    assert _library_state(mass_minimal) == (str(DB_SCHEMA_VERSION), 1)
 
 
 async def test_analysis_move_waits_for_space_and_retries_on_next_start(
@@ -122,7 +103,6 @@ async def test_failed_analysis_size_probe_keeps_library(
     monkeypatch.setattr(
         migrations, "_tables_size", AsyncMock(side_effect=sqlite3.DatabaseError("malformed"))
     )
-    mass_minimal.cache.clear = AsyncMock()  # type: ignore[method-assign]
 
     await music._setup_database()
     await music.database.close()

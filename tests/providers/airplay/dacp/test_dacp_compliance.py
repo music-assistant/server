@@ -102,6 +102,7 @@ async def test_play_while_connected_stream_awaits_its_start_is_ignored(
     """Play between connecting and START (e.g. awaiting clock readiness) is an echo."""
     player = make_player(mock_mass, playing=False, has_stream=False)
     player.device_info.mac_address = "AA:BB:CC:DD:EE:FF"
+    player.refresh_native_start_volume = AsyncMock()
     stream = AirPlayStream(player)
     process = MagicMock(closed=False, start=AsyncMock())
     with (
@@ -115,6 +116,16 @@ async def test_play_while_connected_stream_awaits_its_start_is_ignored(
     await replay(airplay_provider, build_dacp_request(path, stream.active_remote_id))
 
     getattr(mock_mass.players, cmd).assert_not_called()
+
+
+async def test_stop_while_own_stream_starts_is_dispatched(
+    airplay_provider: AirPlayProvider, mock_mass: MagicMock
+) -> None:
+    """A stop is never taken for an echo, also not while MA's own stream starts."""
+    player = make_player(mock_mass)
+    player.stream.start_pending = True
+    await replay(airplay_provider, build_dacp_request("/ctrl-int/1/stop"))
+    mock_mass.players.cmd_stop.assert_called_once_with(player.player.player_id)
 
 
 async def test_play_after_a_start_that_was_stopped_dispatches_play(

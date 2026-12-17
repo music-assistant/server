@@ -53,7 +53,8 @@ def _mass() -> MagicMock:
     )
     mass.streams.get_announcement_duration = AsyncMock(return_value=3)
     # a speaker as it comes gets no track as a file
-    mass.streams.serves_as_file = MagicMock(return_value=False)
+    mass.streams.serves_in_parts = MagicMock(return_value=False)
+    mass.streams.pauses_in_place = MagicMock(return_value=False)
     mass.players = PlayerController(mass)
     queues = PlayerQueuesController.__new__(PlayerQueuesController)
     queues.mass = mass
@@ -171,6 +172,7 @@ def _report(
     group: SonosGroup,
     container: dict[str, Any],
     state: SonosPlayBackState = SonosPlayBackState.PLAYBACK_STATE_PLAYING,
+    item_id: str = "abc@1",
 ) -> None:
     """Let the speaker report what its group plays, through the library's event handlers."""
     group._handle_playback_status_update(
@@ -187,7 +189,7 @@ def _report(
     group._handle_metadata_status_update(
         cast(
             "MetadataStatus",
-            {"container": container, "currentItem": {"id": "abc@1", "track": {"name": "Shout"}}},
+            {"container": container, "currentItem": {"id": item_id, "track": {"name": "Shout"}}},
         )
     )
 
@@ -237,7 +239,9 @@ async def _play(player: SonosPlayer, media: PlayerMedia, on_load: Callable[[], N
 
     group.play_cloud_queue = AsyncMock(side_effect=_load)  # type: ignore[method-assign]
     group.play_stream_url = AsyncMock(side_effect=_load)  # type: ignore[method-assign]
-    stream_url = "http://192.168.1.20:8097/flow/queue-session/RINCON/abc/RINCON.flac"
+    # the stream controller hands out one compressed stream in flow mode, a track otherwise
+    route = "flow/queue-session/RINCON/abc/RINCON.mp3" if player.flow_mode else "single/abc.wav"
+    stream_url = f"http://192.168.1.20:8097/{route}"
     cast("MagicMock", player.mass).streams.resolve_stream_url = AsyncMock(return_value=stream_url)
     await player.play_media(media)
 
@@ -551,7 +555,8 @@ async def test_play_after_we_stopped_our_queue_resumes_it(
 
 async def _play_a_file(mass: MagicMock, player: SonosPlayer) -> SonosGroup:
     """Start our queue on a speaker that gets its tracks as a file, and let it play."""
-    mass.streams.serves_as_file.return_value = True
+    mass.streams.serves_in_parts.return_value = True
+    mass.streams.pauses_in_place.return_value = True
     group = await _play_our_queue(mass, player)
     _update(mass, player)
     return group
@@ -568,7 +573,12 @@ async def test_a_speaker_paused_in_a_file_reads_as_paused_and_plays_on() -> None
     mass.player_queues.resume = resume
 
     # paused on the speaker itself, in the Sonos app or by Music Assistant
-    _report(group, _cloud_queue_container(), SonosPlayBackState.PLAYBACK_STATE_PAUSED)
+    _report(
+        group,
+        _cloud_queue_container(),
+        SonosPlayBackState.PLAYBACK_STATE_PAUSED,
+        player.wire_item_id("abc") or "",
+    )
     queue = _update(mass, player)
 
     assert _player(player).playback_state == PlaybackState.PAUSED
@@ -613,7 +623,12 @@ async def test_a_stop_ends_a_pause_in_a_file_without_a_report_of_the_speaker() -
     mass = _mass()
     player = _speaker(mass)
     group = await _play_a_file(mass, player)
-    _report(group, _cloud_queue_container(), SonosPlayBackState.PLAYBACK_STATE_PAUSED)
+    _report(
+        group,
+        _cloud_queue_container(),
+        SonosPlayBackState.PLAYBACK_STATE_PAUSED,
+        player.wire_item_id("abc") or "",
+    )
     _update(mass, player)
     assert _player(player).playback_state == PlaybackState.PAUSED
 

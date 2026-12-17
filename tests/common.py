@@ -7,17 +7,19 @@ import inspect
 import logging
 import pathlib
 import weakref
-from collections.abc import AsyncGenerator, Iterator, Mapping
+from collections.abc import AsyncGenerator, Callable, Iterator, Mapping
 from functools import partial
 from types import CoroutineType, MethodType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiofiles.os
+from aiosqlite.core import Connection as SqliteConnection
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import PlayerConfig
 from music_assistant_models.constants import PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
+    ContentType,
     EventType,
     IdentifierType,
     PlaybackState,
@@ -31,8 +33,9 @@ from music_assistant_models.player import DeviceInfo
 from music_assistant_models.player import Player as PlayerState
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.constants import CONF_PROVIDERS
+from music_assistant.constants import CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY, CONF_PROVIDERS
 from music_assistant.controllers.config import ConfigController
+from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
@@ -41,7 +44,11 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import (
+    PlayableFormat,
+    PlayerProtocol,
+    playable_formats_for,
+)
 from music_assistant.models.player_provider import PlayerProvider
 from music_assistant.models.player_state import (
     GroupSnapshot,
@@ -52,9 +59,23 @@ from music_assistant.models.player_state import (
 from music_assistant.providers.sendspin.provider import SendspinProvider
 
 if TYPE_CHECKING:
+    import pytest
     from music_assistant_models.config_entries import ProviderAccess
     from music_assistant_models.event import MassEvent
 
+
+# the codecs the formats a player offers are read for, None for those of any codec
+OFFERED_FORMAT_CODECS: tuple[ContentType | None, ...] = (
+    None,
+    ContentType.WAV,
+    ContentType.FLAC,
+    ContentType.MP3,
+    ContentType.AAC,
+    ContentType.ALAC,
+    ContentType.OPUS,
+    ContentType.PCM,
+    ContentType.PCM_S16LE,
+)
 
 # every value of a published state: its fields and its calculated properties
 _PLAYER_STATE_NAMES = [field.name for field in dataclasses.fields(PlayerState)] + [
@@ -185,6 +206,15 @@ async def wait_for_sync_completion(mass: MusicAssistant) -> AsyncGenerator[None]
             release_cb()
 
 
+async def wait_for_cache_writes(mass: MusicAssistant) -> None:
+    """
+    Wait for the background tasks of the server, so what `@use_cache` fetched is kept.
+
+    :param mass: The server whose background tasks to wait for.
+    """
+    await asyncio.gather(*tuple(mass._tracked_tasks.values()))
+
+
 def scheduled_call(coro: CoroutineType[Any, Any, Any]) -> tuple[str, dict[str, Any]]:
     """
     Return the name and bound arguments of a coroutine handed to mass.create_task.
@@ -298,7 +328,8 @@ def mock_player_mass() -> MagicMock:
 
     Nothing is stored in its config, no queue or player control exists, a stream shows
     only its own metadata, and its players controller looks players and protocols up for
-    real, in what ``attach_mock()`` registers for a provider of it.
+    real, in what ``attach_mock()`` registers for a provider of it. Queue and player ids
+    map onto each other as in the server.
     """
     mass = MagicMock()
     mass.closing = False
@@ -315,6 +346,7 @@ def mock_player_mass() -> MagicMock:
     config.get_protocol_ids_of_player = MagicMock(return_value=[])
     config.get_primary_protocol_id = MagicMock(return_value=None)
     mass.player_queues.get = MagicMock(return_value=None)
+    use_queue_id_binding(mass.player_queues)
     use_player_registry(mass)
     return mass
 
@@ -324,7 +356,8 @@ def use_player_registry(mass: MagicMock | MusicAssistant) -> MagicMock:
     Give a mass a mocked players controller that looks players and protocols up for real.
 
     Its registries are empty: ``attach_mock()`` fills them. No player control or live
-    audio source exists.
+    audio source exists, and every player defaults to the regular announcement volume
+    strategy.
 
     :param mass: The (mocked) MusicAssistant instance.
     """
@@ -343,17 +376,31 @@ def use_player_registry(mass: MagicMock | MusicAssistant) -> MagicMock:
         "iter_players",
         "iter_protocols",
         "get_audio_source_owner",
+        "get_audio_source_shown_owner",
         "get_audio_source_name",
         "may_use_audio_source",
     ):
         setattr(players, lookup, MethodType(getattr(PlayerController, lookup), players))
-    players.get_audio_source_session = MagicMock(return_value=None)
+    players.audio_sources.get = MagicMock(return_value=None)
     players.is_live_audio_source = MagicMock(return_value=False)
     players.get_player_control = MagicMock(return_value=None)
     players.player_controls = MagicMock(return_value=[])
+    players.get_default_announcement_volume_strategy = MagicMock(
+        return_value=CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY.default_value
+    )
     players.scale_volume_from_device = MagicMock(side_effect=lambda _player_id, volume: volume)
     mass.players = players
     return players
+
+
+def use_queue_id_binding(queues: Any) -> None:
+    """
+    Give a stand-in for the queue controller the real binding between queue and player ids.
+
+    :param queues: The stand-in (a mock, a namespace or an instance of a fake class).
+    """
+    queues.queue_id_for = MethodType(PlayerQueuesController.queue_id_for, queues)
+    queues.player_id_for = MethodType(PlayerQueuesController.player_id_for, queues)
 
 
 def use_api_command_registry(mass: MagicMock, *command_owners: object) -> None:
@@ -401,6 +448,7 @@ def grouping_player_controller(*player_ids: str) -> PlayerController:
         side_effect=lambda _player_id, _key, default=None: default
     )
     mass.config.get_raw_core_config_value = MagicMock(return_value="GLOBAL")
+    use_queue_id_binding(mass.player_queues)
     controller = PlayerController(mass)
     mass.players = controller
     provider = MockProvider("test", instance_id="test", mass=mass)
@@ -444,14 +492,55 @@ def record_lock_waits(players: PlayerController) -> list[str]:
 
 
 @contextlib.contextmanager
-def virtual_loop_clock() -> Iterator[None]:
+def track_thread_work() -> Iterator[Callable[[], int]]:
+    """
+    Count the work the running loop runs in a thread: its executor jobs and database queries.
+
+    Yields a function that returns how many jobs run now. A job counts until its thread is done.
+    """
+    loop = asyncio.get_running_loop()
+    run_in_executor = loop.run_in_executor
+    sqlite_execute: Any = SqliteConnection._execute
+    busy = 0
+
+    def _done(_future: asyncio.Future[Any]) -> None:
+        nonlocal busy
+        busy -= 1
+
+    def _track[T](operation: asyncio.Future[T]) -> asyncio.Future[T]:
+        nonlocal busy
+        # a cancelled caller leaves the thread running, so it counts until it is done
+        busy += 1
+        operation.add_done_callback(_done)
+        return asyncio.shield(operation)
+
+    def _run_in_executor(executor: Any, func: Callable[..., Any], *args: Any) -> Any:
+        return _track(run_in_executor(executor, func, *args))
+
+    async def _sqlite_execute(connection: SqliteConnection, *args: Any, **kwargs: Any) -> Any:
+        return await _track(asyncio.ensure_future(sqlite_execute(connection, *args, **kwargs)))
+
+    with (
+        patch.object(loop, "run_in_executor", _run_in_executor),
+        # the database runs its queries on a thread of its own, not on the loop's executor
+        patch.object(SqliteConnection, "_execute", _sqlite_execute),
+    ):
+        yield lambda: busy
+
+
+@contextlib.contextmanager
+def virtual_loop_clock() -> Iterator[Callable[[float], None]]:
     """
     Run the running loop on a clock that moves only while the loop has nothing else to do.
 
-    The clock (loop.time()) stands still while anything is runnable; once the loop would wait,
-    it jumps to the next timer. Sleeps, timers and timeouts then fire in the order they fall due,
-    however fast or busy the machine is. For tests without thread or socket work, as the loop
-    no longer waits for that.
+    The clock (loop.time()) stands still while anything is runnable or work runs in a thread
+    (see track_thread_work); once the loop would only wait for a timer, it jumps to that timer.
+    Sleeps, timers and timeouts then fire in the order they fall due, however fast or busy the
+    machine is. For tests without socket or subprocess work, as the loop no longer waits for that.
+
+    Yields a function that moves the clock on by the given seconds. Called from a loop callback,
+    it stalls the loop as a blocking call does: the timers that fell due meanwhile fire after it,
+    in order.
     """
     loop = asyncio.get_running_loop()
     now = loop.time()
@@ -460,19 +549,50 @@ def virtual_loop_clock() -> Iterator[None]:
     def _time() -> float:
         return now
 
+    def _advance(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
     def _select(timeout: float | None = None) -> Any:
         nonlocal now
-        if timeout:
+        if timeout and not threads_busy():
             # nothing is runnable before the next timer: let the clock jump to it
             now += timeout
             timeout = 0
         return real_select(timeout)
 
     with (
+        track_thread_work() as threads_busy,
         patch.object(loop, "time", _time),
         patch.object(loop._selector, "select", _select),  # type: ignore[attr-defined]
     ):
-        yield
+        yield _advance
+
+
+def hold_loop_clock(monkeypatch: pytest.MonkeyPatch, until: Callable[[], bool]) -> None:
+    """
+    Hold the running loop's clock still until a condition is met, then let it run on from there.
+
+    For tests with socket or subprocess work, which `virtual_loop_clock` does not fit: a bound armed
+    while the clock is held only starts to run once the condition is met, however long the loop
+    stalls before that. No timer fires while the clock is held, the test's own included.
+
+    :param monkeypatch: Pytest monkeypatch fixture, which gives the loop its clock back after the
+        test.
+    :param until: Reports whether the condition is met; asked at every read of the clock.
+    """
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    held_at = real_time()
+    held_for: float | None = None
+
+    def _time() -> float:
+        nonlocal held_for
+        if held_for is None and until():
+            held_for = real_time() - held_at
+        return held_at if held_for is None else real_time() - held_for
+
+    monkeypatch.setattr(loop, "time", _time)
 
 
 @contextlib.contextmanager
@@ -536,13 +656,42 @@ def set_music_source_access(
     )
 
 
+# the protocol priorities of the built-in protocol providers, which MockProvider declares
+_BUILTIN_PROTOCOL_PRIORITIES = {
+    "airplay": 10,
+    "squeezelite": 20,
+    "chromecast": 30,
+    "sendspin": 40,
+    "dlna": 50,
+}
+# what MockProvider takes for a protocol_priority that is not given
+_BUILTIN_PRIORITY = object()
+
+
 class MockProvider:
     """Mock player provider for testing."""
 
     def __init__(
-        self, domain: str, instance_id: str = "test_instance", mass: MagicMock | None = None
+        self,
+        domain: str,
+        instance_id: str = "test_instance",
+        mass: MagicMock | None = None,
+        protocol_priority: int | object | None = _BUILTIN_PRIORITY,
     ) -> None:
-        """Initialize the mock provider."""
+        """
+        Initialize the mock provider.
+
+        :param domain: Domain of the provider.
+        :param instance_id: Instance id of the provider.
+        :param mass: The (mocked) Music Assistant instance.
+        :param protocol_priority: The protocol priority the provider declares; that of the
+            built-in provider of the domain by default.
+        """
+        self.protocol_priority: int | None = (
+            protocol_priority
+            if protocol_priority is None or isinstance(protocol_priority, int)
+            else _BUILTIN_PROTOCOL_PRIORITIES.get(domain)
+        )
         self.domain = domain
         self.instance_id = instance_id
         self.name = f"Mock {domain.title()}"
@@ -565,6 +714,10 @@ class MockProvider:
 
 class MockProtocol(PlayerProtocol):
     """Mock protocol object of a player provider for testing."""
+
+    # the (sample_rate, bit_depth) pairs a test declares the protocol plays WAV, FLAC and MP3
+    # in, None for those of the sample rates setting
+    declared_sample_rates: list[tuple[int, int]] | None = None
 
     def __init__(
         self,
@@ -604,6 +757,20 @@ class MockProtocol(PlayerProtocol):
         if identifiers:
             for conn_type, value in identifiers.items():
                 self._attr_device_info.add_identifier(conn_type, value)
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return WAV, FLAC and MP3 in the declared sample rates, else the default formats."""
+        if self.declared_sample_rates is None:
+            return super().playable_formats
+        return playable_formats_for(
+            (ContentType.WAV, ContentType.FLAC, ContentType.MP3), self.declared_sample_rates
+        )
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return whether the test declared the sample rates of the protocol."""
+        return self.declared_sample_rates is not None
 
     async def set_members(
         self,
@@ -864,13 +1031,44 @@ def make_state_inputs(**values: Any) -> StateInputs:
         "mass_sources": frozenset(),
         "session": None,
         "session_image_url": None,
+        "session_owner_name": None,
         "followed_sessions": {},
-        "followed_source_names": {},
+        "followed_owner_names": {},
         "standing_sources": (),
         "input_sources": (),
-        "source_names": {},
+        "source_owner_ids": {},
     }
     return StateInputs(**(defaults | values))
+
+
+def offered_formats(protocol: PlayerProtocol) -> dict[str, Any]:
+    """
+    Return what a player offers to be streamed in, as the streams and config controllers read it.
+
+    That is the codec of each playback quality level, the default level, whether the player
+    declares its sample rates itself, and the (sample rate, bit depth) pairs per codec.
+
+    :param protocol: The player protocol.
+    """
+    return {
+        "levels": list(protocol.playback_quality_codecs.items()),
+        "default": protocol.default_playback_quality,
+        "declares_rates": protocol.declares_supported_sample_rates,
+        "pairs": {
+            codec: protocol.get_supported_sample_rates(codec) for codec in OFFERED_FORMAT_CODECS
+        },
+    }
+
+
+def pairs_of_every_codec(
+    pairs: list[tuple[int, int]],
+) -> dict[ContentType | None, list[tuple[int, int]]]:
+    """
+    Return the same (sample rate, bit depth) pairs for every codec `offered_formats` reads.
+
+    :param pairs: The pairs.
+    """
+    return dict.fromkeys(OFFERED_FORMAT_CODECS, pairs)
 
 
 class MockMass:

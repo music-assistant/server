@@ -10,5 +10,5 @@
   "builtin": false,
   "allow_disable": true,
   "icon": "fingerprint",
-  "documentation": "https://music-assistant.io/audio-analysis/acoustid-lookup/"
+  "documentation": "https://music-assistant.io/audio-analysis/acoustid/"
 }

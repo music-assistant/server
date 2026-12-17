@@ -8,7 +8,7 @@ from contextlib import suppress
 from typing import TYPE_CHECKING
 
 from aiosendspin.models.types import UndefinedField
-from aiosendspin.models.visualizer import ClientHelloVisualizerSpectrum, VisualizerStatePayload
+from aiosendspin.models.visualizer import VisualizerSpectrum, VisualizerStatePayload
 from lifx_entertainment import EntertainmentSession, LightColorCommand, area_client_id
 
 from music_assistant.providers.sendspin_lights.analyzer import AudioAnalyzer
@@ -82,7 +82,7 @@ class LifxEntertainmentBridge(SendspinLightBridge):
                 rate_max=_VISUALIZER_RATE_HZ,
                 # Peaks drive the lights until the beat schedule has been computed.
                 types=["beat", "peak", "spectrum"],
-                spectrum=ClientHelloVisualizerSpectrum(
+                spectrum=VisualizerSpectrum(
                     n_disp_bins=SPECTRUM_BINS,
                     scale=SPECTRUM_SCALE,
                     f_min=SPECTRUM_F_MIN,

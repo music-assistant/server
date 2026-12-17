@@ -8,11 +8,13 @@ from unittest.mock import AsyncMock
 import pytest
 from music_assistant_models.enums import (
     EventType,
+    IdentifierType,
     PlaybackState,
     PlayerFeature,
     QueueOption,
     SleepTimerMode,
 )
+from music_assistant_models.player_queue import PlayLogEntry
 
 from music_assistant.controllers.player_queues.constants import DEFAULT_PAUSE_TIMEOUT
 from music_assistant.providers.sync_group.constants import IDLE_GRACE_SECONDS
@@ -25,6 +27,7 @@ from .test_paused_live_source import _grouping_commands, _names, _seen_states, _
 from .test_paused_queue import (
     OTHER_TRACK_URI,
     PLAYED_SECONDS,
+    TRACK_SECONDS,
     Position,
     _forget_position,
     _pause_by_stop,
@@ -554,4 +557,66 @@ async def test_a_speaker_that_would_stop_for_a_pause_shows_its_queue_as_paused(
     assert _names(speaker) == ["play_media"]
     playing = _position(scenario, player_id)
     assert (playing.state, playing.current_index) == (PlaybackState.PLAYING, 0)
+    assert playing.elapsed_time == pytest.approx(PLAYED_SECONDS, abs=1)
+
+
+async def test_a_flow_queue_stopped_in_its_second_track_resumes_that_track(
+    scenario: Scenario,
+) -> None:
+    """
+    A report of the native protocol after the pause timeout leaves the queue at its pause.
+
+    A Voice PE plays over Sendspin and reports over its Home Assistant media player, which
+    flickers to playing at 0 s once the pause timeout stopped the speaker. Play plays the track
+    the queue was paused in, from its pause.
+    """
+    hass_players = await scenario.add_provider("hass_players")
+    sendspin = await scenario.add_provider("sendspin")
+    device = {IdentifierType.MAC_ADDRESS: "20:F8:3B:00:11:22"}
+    native = hass_players.protocol("media_player.voice_pe", "Voice PE", identifiers=device)
+    speaker = sendspin.protocol(
+        "sendspin-voice-pe",
+        "Voice PE",
+        role="audio",
+        identifiers=device,
+        supported_features=DEFAULT_FEATURES - {PlayerFeature.PAUSE},
+    )
+    for protocol in (native, speaker):
+        await scenario.register(protocol)
+    await scenario.advance(15)
+    await scenario.idle()
+    player_id = scenario.single_player(native, speaker).player_id
+    await scenario.configure_player(player_id, preferred_output_protocol="sendspin-voice-pe")
+    await scenario.play(player_id)
+    queues = scenario.mass.player_queues
+    await queues.play_media(player_id, OTHER_TRACK_URI, option=QueueOption.ADD)
+    first, second = queues.items(player_id)
+    queue_data = queues.queue_data(player_id)
+    queue_data.queue.flow_mode = True
+    queue_data.flow_mode_stream_log = [
+        PlayLogEntry(first.queue_item_id, duration=TRACK_SECONDS, seconds_streamed=TRACK_SECONDS),
+        PlayLogEntry(second.queue_item_id, duration=TRACK_SECONDS),
+    ]
+    await scenario.report(speaker, elapsed_time=0, elapsed_time_last_updated=scenario.wall_time())
+    await scenario.advance(TRACK_SECONDS + PLAYED_SECONDS)
+    assert _position(scenario, player_id).uri == OTHER_TRACK_URI
+
+    await scenario.mass.players.cmd_pause(player_id)
+    await scenario.advance(DEFAULT_PAUSE_TIMEOUT + 5)
+    await scenario.report(
+        native,
+        playback_state=PlaybackState.PLAYING,
+        elapsed_time=0,
+        elapsed_time_last_updated=scenario.wall_time(),
+    )
+    await scenario.advance(1)
+    await scenario.report(native, playback_state=PlaybackState.IDLE)
+    await scenario.idle()
+
+    paused = _position(scenario, player_id)
+    assert (paused.uri, paused.resume_pos) == (OTHER_TRACK_URI, PLAYED_SECONDS)
+    await scenario.mass.players.cmd_play(player_id)
+    await scenario.settle()
+    playing = _position(scenario, player_id)
+    assert (playing.state, playing.uri) == (PlaybackState.PLAYING, OTHER_TRACK_URI)
     assert playing.elapsed_time == pytest.approx(PLAYED_SECONDS, abs=1)

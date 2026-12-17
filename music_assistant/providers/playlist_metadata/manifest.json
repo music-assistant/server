@@ -1,7 +1,7 @@
 {
   "type": "metadata",
   "domain": "playlist_metadata",
-  "stage": "experimental",
+  "stage": "beta",
   "name": "Playlist Metadata",
   "description": "Generates metadata for library playlists, including custom artwork with configurable layout templates or generated with AI, genres, and AI written descriptions.",
   "codeowners": ["@dmoo500"],

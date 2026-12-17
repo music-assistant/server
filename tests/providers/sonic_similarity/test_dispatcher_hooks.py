@@ -160,6 +160,7 @@ class TestGetRecommendations:
         assert folder.name == "Inspired by recently played"
         assert folder.translation_key == ROW_ID
         assert folder.icon == "mdi-shimmer"
+        assert folder.enabled_by_default is True
         assert len(folder.items) == 0
         # Rows are contractually I/O-free.
         assert mock_mass.music.recently_played.await_count == 0

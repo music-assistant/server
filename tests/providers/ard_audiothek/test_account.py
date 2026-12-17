@@ -6,7 +6,7 @@ import asyncio
 import time
 from datetime import UTC, datetime
 from typing import Any, cast
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
 from music_assistant_models.enums import MediaType, ProviderFeature
@@ -78,8 +78,6 @@ def _setup_provider(setup_data: dict[str, Any]) -> ARDAudiothek:
         side_effect=lambda key, default=None: setup_data.get(key, default)
     )
     provider._update_setup_data = Mock()  # type: ignore[method-assign]
-    provider._client_initialized = False
-    provider._client_token = None
     provider._refresh_retry_at = 0.0
     provider._refresh_lock = asyncio.Lock()
     provider._account_error = None
@@ -119,6 +117,14 @@ async def test_queries_are_not_checked_against_the_schema_of_ard() -> None:
 
     assert client.fetch_schema_from_transport is False
     assert client.schema is None
+
+
+async def test_concurrent_requests_get_their_own_connection() -> None:
+    """Requests that run at the same time do not share, or close, each other's connection."""
+    provider = _setup_provider({})
+
+    async with await provider.get_client() as first, await provider.get_client() as second:
+        assert first is not second
 
 
 async def test_concurrent_requests_refresh_once() -> None:
@@ -225,7 +231,7 @@ async def test_failed_refresh_keeps_the_catalogue(error: Exception, retried: boo
             provider._refresh_retry_at = 0.0
         await provider.get_client()
 
-    transport.assert_called_once_with(None)
+    assert transport.call_args_list == [call(None)] * 3
     assert refresh.await_count == (2 if retried else 1)
     with pytest.raises(type(error)):
         await provider._get_account()

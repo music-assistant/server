@@ -28,8 +28,7 @@ from music_assistant.controllers.streams.smart_fades.planner.context import (
 )
 from music_assistant.controllers.streams.smart_fades.vocal import VocalMask
 from music_assistant.models.audio_analysis import AudioAnalysisData
-
-from .conftest import _analysis_with_bands
+from tests.controllers.streams.smart_fades.planner_rig import analysis_with_bands
 
 LOGGER = logging.getLogger(__name__)
 
@@ -140,8 +139,8 @@ class TestRhythmClashMetric:
     def test_a_blend_never_clashes(self) -> None:
         """A beatmatched blend scores no clash, however many kicks overlap."""
         out, inc = (
-            _analysis_with_bands(0.5, 0.3, 0.3, 0.3),
-            _analysis_with_bands(0.5, 0.3, 0.3, 0.3),
+            analysis_with_bands(0.5, 0.3, 0.3, 0.3),
+            analysis_with_bands(0.5, 0.3, 0.3, 0.3),
         )
         ctx = _ctx(out, inc)
         assert ctx.tier is TransitionTier.FULL_BLEND
@@ -154,8 +153,8 @@ class TestRhythmClashMetric:
     def test_four_bars_of_two_kicks_weigh_two_thirds_of_their_length(self) -> None:
         """Kicks on both decks across a 4-bar cut weigh 2/3 of 4 bars."""
         out, inc = (
-            _analysis_with_bands(0.5, 0.3, 0.3, 0.3),
-            _analysis_with_bands(0.5, 0.3, 0.3, 0.3, bpm=132.0),
+            analysis_with_bands(0.5, 0.3, 0.3, 0.3),
+            analysis_with_bands(0.5, 0.3, 0.3, 0.3, bpm=132.0),
         )
         ctx = _ctx(out, inc)
         assert ctx.tier is TransitionTier.QUICK_FADE
@@ -296,7 +295,7 @@ class TestBuildSegue:
 
 def _kicked(bpm: float) -> AudioAnalysisData:
     """Build a flat track whose low band carries a kick in every bar."""
-    analysis = _analysis_with_bands(0.5, 0.3, 0.3, 0.3)
+    analysis = analysis_with_bands(0.5, 0.3, 0.3, 0.3)
     analysis.bpm = bpm
     beats = np.arange(0.0, 240.0, 60.0 / bpm, dtype=np.float32)
     analysis.beats = beats.tolist()
@@ -457,11 +456,11 @@ class TestCandidateBuildGuards:
 
         t = np.linspace(0, 240.0, 1800)
         low = np.where(t < 60.0, 0.02, 1.0).astype(np.float32)
-        inc = _analysis_with_bands(low, env(0.6), env(0.6), env(0.3))
+        inc = analysis_with_bands(low, env(0.6), env(0.6), env(0.3))
         rms = np.full(1800, 0.2, dtype=np.float32)
         rms[t >= 35.0] = 1.0
         inc.rms_energy = rms.tolist()
-        out = _analysis_with_bands(env(1.0), env(0.5), env(0.5), env(0.3))
+        out = analysis_with_bands(env(1.0), env(0.5), env(0.5), env(0.3))
 
         ctx = _ctx(out, inc)
         candidate = _first_fitting(ctx, CandidateFactory(ctx, LOGGER))

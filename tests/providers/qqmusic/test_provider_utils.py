@@ -7,17 +7,20 @@ from __future__ import annotations
 import asyncio
 from logging import INFO
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 from music_assistant_models.enums import MediaType, ProviderFeature
 from music_assistant_models.errors import (
+    InvalidDataError,
     LoginFailed,
     MediaNotFoundError,
+    RateLimited,
     ResourceTemporarilyUnavailable,
     UnplayableMediaError,
 )
-from music_assistant_models.media_items import Album
+from music_assistant_models.media_items import ItemMapping
+from qqmusic_api import RatelimitedError
 from qqmusic_api.models.lyric import GetLyricResponse
 from qqmusic_api.models.request import Credential
 from qqmusic_api.models.singer import (
@@ -30,12 +33,15 @@ from qqmusic_api.models.song import (
     GetSongDetailResponse,
     GetSongUrlsResponse,
 )
-from qqmusic_api.models.songlist import CreateDeleteSonglistResp
+from qqmusic_api.models.songlist import CreateDeleteSonglistResp, GetSonglistDetailResponse
+from qqmusic_api.modules.search import SearchType
 from qqmusic_api.modules.song import SongFileType
 
 from music_assistant.controllers.cache import BYPASS_CACHE
+from music_assistant.helpers.throttle_retry import ThrottlerManager
 from music_assistant.providers.qqmusic import (
     _CDN_DISPATCH_CACHE_KEY,
+    _QUERY_SONG_BATCH_SIZE,
     SUPPORTED_FEATURES,
     QQMusicProvider,
     _store_credential,
@@ -117,6 +123,7 @@ async def test_run_with_session_translates_sdk_validation_error() -> None:
     """Malformed typed SDK responses become a temporary provider error."""
     provider = QQMusicProvider.__new__(QQMusicProvider)
     provider._api_semaphore = asyncio.Semaphore(1)
+    provider._throttler = ThrottlerManager(rate_limit=2, period=1.0)
     provider._ensure_valid_credential = AsyncMock()
 
     async def _malformed_response() -> None:
@@ -128,6 +135,219 @@ async def test_run_with_session_translates_sdk_validation_error() -> None:
         await provider._run_with_session(_malformed_response())
 
     assert exc.value.backoff_time == 30
+
+
+@pytest.mark.asyncio
+async def test_run_with_session_translates_qq_rate_limit() -> None:
+    """QQ code 2001 becomes a rate-limited error and starts a shared cooldown."""
+    provider = QQMusicProvider.__new__(QQMusicProvider)
+    provider._api_semaphore = asyncio.Semaphore(1)
+    provider._throttler = ThrottlerManager(rate_limit=2, period=1.0)
+    provider._ensure_valid_credential = AsyncMock()
+
+    async def _rate_limited_response() -> None:
+        raise RatelimitedError(code=2001)
+
+    with pytest.raises(RateLimited, match="QQ Music API rate limited") as exc:
+        await provider._run_with_session(_rate_limited_response())
+
+    assert exc.value.backoff_time == 30
+    assert provider._throttler.cooldown_remaining > 0
+
+
+@pytest.mark.asyncio
+async def test_search_returns_requested_types_up_to_limit() -> None:
+    """Search asks QQ Music once per requested media type and returns at most limit items."""
+    provider = QQMusicProvider.__new__(QQMusicProvider)
+    provider.manifest = SimpleNamespace(domain="qqmusic")  # type: ignore[attr-defined]
+    provider.config = SimpleNamespace(  # type: ignore[attr-defined]
+        instance_id="qqmusic_instance",
+        get_value=lambda key: QUALITY_HI_RES if key == CONF_QUALITY else None,
+    )
+    provider.logger = Mock()
+
+    def _items(*payloads: dict) -> list[SimpleNamespace]:
+        return [SimpleNamespace(model_dump=Mock(return_value=payload)) for payload in payloads]
+
+    responses = {
+        SearchType.SONG: SimpleNamespace(
+            song=_items(
+                {"mid": "003aAYrm3GE0Ac", "title": "稻香"},
+                {"mid": "0039MnYb0qxYhV", "title": "晴天"},
+                {"mid": "004Z8Ihr0JIu5s", "title": "七里香"},
+            )
+        ),
+        SearchType.ALBUM: SimpleNamespace(
+            album=_items(
+                {"mid": "001qu4I30eVFYb", "title": "魔杰座"},
+                {"mid": "000MkMni19ClKG", "title": "叶惠美"},
+                {"mid": "003DFRzD192KKD", "title": "七里香"},
+            )
+        ),
+        SearchType.SINGER: SimpleNamespace(
+            singer=_items({"mid": "0025NhlN2yWrP4", "name": "周杰伦"})
+        ),
+    }
+
+    provider._qq_search = SimpleNamespace(
+        search_by_type=AsyncMock(
+            side_effect=lambda _query, search_type, **_kwargs: responses[search_type]
+        )
+    )
+
+    async def _run_with_session(coro):
+        return await coro
+
+    provider._run_with_session = _run_with_session
+
+    result = await QQMusicProvider.search.__wrapped__(  # type: ignore[attr-defined]
+        provider, "周杰伦", [MediaType.TRACK, MediaType.ALBUM, MediaType.ARTIST], limit=2
+    )
+
+    assert [track.name for track in result.tracks] == ["稻香", "晴天"]
+    assert [album.name for album in result.albums] == ["魔杰座", "叶惠美"]
+    assert [artist.name for artist in result.artists] == ["周杰伦"]
+    assert not result.playlists
+    assert provider._qq_search.search_by_type.call_args_list == [
+        call("周杰伦", SearchType.SONG, num=2),
+        call("周杰伦", SearchType.ALBUM, num=2),
+        call("周杰伦", SearchType.SINGER, num=2),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_remove_playlist_tracks_reads_target_page_and_reuses_song_info() -> None:
+    """Removing a later playlist position reads its page and uses the returned song fields."""
+    provider = QQMusicProvider.__new__(QQMusicProvider)
+    page_one = SimpleNamespace(
+        songs=[SimpleNamespace(id=index, type=1) for index in range(1, 201)],
+        hasmore=1,
+    )
+    page_two = SimpleNamespace(songs=[SimpleNamespace(id=999, type=2)], hasmore=0)
+    provider._qq_songlist = SimpleNamespace(
+        get_detail=AsyncMock(side_effect=[page_one, page_two]),
+        del_songs=AsyncMock(return_value=True),
+    )
+
+    async def _run_with_session(coro):
+        return await coro
+
+    provider._run_with_session = _run_with_session
+
+    await provider.remove_playlist_tracks("123:4", (201,))
+
+    assert provider._qq_songlist.get_detail.await_count == 2
+    assert provider._qq_songlist.get_detail.await_args_list[1].kwargs["page"] == 2
+    provider._qq_songlist.del_songs.assert_awaited_once_with(
+        dirid=4,
+        song_info=[(999, 2)],
+        tid=123,
+    )
+
+
+@pytest.mark.asyncio
+async def test_add_playlist_tracks_propagates_transient_errors() -> None:
+    """Adding tracks must not report success when QQ temporarily rejects resolution."""
+    provider = QQMusicProvider.__new__(QQMusicProvider)
+    provider._qq_song = SimpleNamespace(
+        query_song=AsyncMock(
+            side_effect=ResourceTemporarilyUnavailable("temporary", backoff_time=30)
+        )
+    )
+    provider._qq_songlist = SimpleNamespace(add_songs=AsyncMock())
+
+    async def _run_with_session(coro):
+        return await coro
+
+    provider._run_with_session = _run_with_session
+
+    with pytest.raises(ResourceTemporarilyUnavailable, match="temporary"):
+        await provider.add_playlist_tracks("123", ["track-mid"])
+
+    provider._qq_songlist.add_songs.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_add_playlist_tracks_resolves_songs_in_batches() -> None:
+    """Adding tracks looks up their song ids and types in batches, not one request per track."""
+    provider = QQMusicProvider.__new__(QQMusicProvider)
+    provider.logger = Mock()
+    mids = [f"mid{index}" for index in range(_QUERY_SONG_BATCH_SIZE + 1)]
+
+    async def _query_song(song_info):
+        return SimpleNamespace(
+            tracks=[
+                SimpleNamespace(mid=info.mid, id=int(info.mid.removeprefix("mid")) + 1, type=1)
+                for info in song_info
+                if info.mid != "mid1"
+            ]
+        )
+
+    provider._qq_song = SimpleNamespace(query_song=AsyncMock(side_effect=_query_song))
+    provider._qq_songlist = SimpleNamespace(add_songs=AsyncMock(return_value=True))
+
+    async def _run_with_session(coro):
+        return await coro
+
+    provider._run_with_session = _run_with_session
+
+    await provider.add_playlist_tracks("123:4", ["555", *mids])
+
+    assert provider._qq_song.query_song.await_count == 2
+    song_info = provider._qq_songlist.add_songs.await_args.kwargs["song_info"]
+    assert song_info[:3] == [(555, 0), (1, 1), (3, 1)]
+    assert len(song_info) == _QUERY_SONG_BATCH_SIZE + 1
+    provider.logger.warning.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_playlist_edits_raise_when_qq_refuses() -> None:
+    """A playlist edit that QQ Music refuses is not reported as a success."""
+    provider = QQMusicProvider.__new__(QQMusicProvider)
+    provider._qq_songlist = SimpleNamespace(
+        get_detail=AsyncMock(
+            return_value=SimpleNamespace(songs=[SimpleNamespace(id=999, type=0)], hasmore=0)
+        ),
+        add_songs=AsyncMock(return_value=False),
+        del_songs=AsyncMock(return_value=False),
+    )
+
+    async def _run_with_session(coro):
+        return await coro
+
+    provider._run_with_session = _run_with_session
+
+    with pytest.raises(InvalidDataError, match="refused to add tracks"):
+        await provider.add_playlist_tracks("123:4", ["999"])
+    with pytest.raises(InvalidDataError, match="refused to remove tracks"):
+        await provider.remove_playlist_tracks("123:4", (1,))
+
+
+@pytest.mark.asyncio
+async def test_get_playlist_tracks_logs_invalid_track() -> None:
+    """Malformed playlist tracks are logged instead of disappearing silently."""
+    provider = QQMusicProvider.__new__(QQMusicProvider)
+    provider.logger = Mock()
+    provider._qq_songlist = SimpleNamespace(
+        get_detail=AsyncMock(
+            return_value=SimpleNamespace(
+                songs=[SimpleNamespace(model_dump=Mock(return_value={"mid": "bad"}))]
+            )
+        )
+    )
+
+    async def _run_with_session(coro):
+        return await coro
+
+    provider._run_with_session = _run_with_session
+    provider._parse_track = Mock(side_effect=InvalidDataError("bad track"))
+
+    tracks = await QQMusicProvider.get_playlist_tracks.__wrapped__(  # type: ignore[attr-defined]
+        provider, "123", page=0
+    )
+
+    assert tracks == []
+    provider.logger.warning.assert_called_once()
 
 
 def test_get_candidate_file_types_hires_with_fallback_chain() -> None:
@@ -222,6 +442,99 @@ def test_parse_playlist_detail_fields() -> None:
     assert playlist.metadata.images[0].path.startswith("https://")
 
 
+def test_parse_playlist_allows_missing_creator() -> None:
+    """Playlist parsing tolerates a missing creator object."""
+    provider = QQMusicProvider.__new__(QQMusicProvider)
+    provider.manifest = SimpleNamespace(domain="qqmusic")  # type: ignore[attr-defined]
+    provider.config = SimpleNamespace(instance_id="qqmusic_instance")  # type: ignore[attr-defined]
+    playlist = provider._parse_playlist({"id": 123, "title": "No owner", "creator": None})
+
+    assert playlist.name == "No owner"
+    assert not playlist.owner
+
+
+@pytest.mark.asyncio
+async def test_library_playlists_only_created_ones_are_editable() -> None:
+    """Created playlists are editable and unique to the account, favourited ones are not."""
+    provider = QQMusicProvider.__new__(QQMusicProvider)
+    provider.manifest = SimpleNamespace(domain="qqmusic")  # type: ignore[attr-defined]
+    provider.config = SimpleNamespace(instance_id="qqmusic_instance")  # type: ignore[attr-defined]
+    provider._musicid = 123
+    provider._euin = "encrypted-uin"
+    provider._qq_user = SimpleNamespace(
+        get_created_songlist=AsyncMock(
+            return_value=SimpleNamespace(
+                playlists=[
+                    SimpleNamespace(
+                        model_dump=Mock(return_value={"id": 1, "dirid": 10, "title": "Mine"})
+                    )
+                ]
+            )
+        ),
+        get_fav_songlist=AsyncMock(
+            return_value=SimpleNamespace(
+                playlists=[
+                    SimpleNamespace(model_dump=Mock(return_value={"id": 2, "title": "Theirs"}))
+                ]
+            )
+        ),
+    )
+
+    async def _run_with_session(coro):
+        return await coro
+
+    provider._run_with_session = _run_with_session
+
+    playlists = {playlist.name: playlist async for playlist in provider.get_library_playlists()}
+
+    assert playlists["Mine"].is_editable
+    assert next(iter(playlists["Mine"].provider_mappings)).is_unique
+    assert not playlists["Theirs"].is_editable
+    assert not next(iter(playlists["Theirs"].provider_mappings)).is_unique
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("creator_musicid", "is_editable"), [(123, True), (456, False)])
+async def test_get_playlist_is_editable_for_own_playlist(
+    creator_musicid: int, is_editable: bool
+) -> None:
+    """A playlist is editable when the logged-in account created it."""
+    provider = QQMusicProvider.__new__(QQMusicProvider)
+    provider.manifest = SimpleNamespace(domain="qqmusic")  # type: ignore[attr-defined]
+    provider.config = SimpleNamespace(instance_id="qqmusic_instance")  # type: ignore[attr-defined]
+    provider._musicid = 123
+    provider._qq_songlist = SimpleNamespace(
+        get_detail=AsyncMock(
+            return_value=GetSonglistDetailResponse.model_validate(
+                {
+                    "dirinfo": {
+                        "id": 7,
+                        "dirid": 10,
+                        "title": "Playlist",
+                        "creator": {"musicid": creator_musicid, "nick": "Owner"},
+                    },
+                    "songlist_size": 0,
+                    "songlist": [],
+                    "total_song_num": 0,
+                }
+            )
+        )
+    )
+
+    async def _run_with_session(coro):
+        return await coro
+
+    provider._run_with_session = _run_with_session
+
+    playlist = await QQMusicProvider.get_playlist.__wrapped__(  # type: ignore[attr-defined]
+        provider, "7:10"
+    )
+
+    assert playlist.item_id == "7:10"
+    assert playlist.is_editable is is_editable
+    assert bool(next(iter(playlist.provider_mappings)).is_unique) is is_editable
+
+
 def test_parse_track_album_mapping_uses_sdk_album_fields() -> None:
     """Track parser maps a canonical SDK album model dump."""
     provider = QQMusicProvider.__new__(QQMusicProvider)
@@ -237,7 +550,7 @@ def test_parse_track_album_mapping_uses_sdk_album_fields() -> None:
         }
     )
     assert track.album is not None
-    assert isinstance(track.album, Album)
+    assert isinstance(track.album, ItemMapping)
     assert track.album.item_id == "001qu4I30eVFYb"
     assert track.album.name == "魔杰座"
 
@@ -260,6 +573,29 @@ def test_parse_track_sets_version_and_description() -> None:
     assert track.name == "唯一"
     assert track.version == "Live"
     assert track.metadata.description == "热门现场版"
+
+
+@pytest.mark.parametrize(
+    ("index_cd", "index_album", "expected"),
+    [(0, 14, (1, 14)), (1, 3, (2, 3)), (0, 0, (0, 0))],
+)
+def test_parse_track_sets_disc_and_track_number(
+    index_cd: int, index_album: int, expected: tuple[int, int]
+) -> None:
+    """Track parser should number tracks from QQ's 0-based disc and 1-based track index."""
+    provider = QQMusicProvider.__new__(QQMusicProvider)
+    provider.manifest = SimpleNamespace(domain="qqmusic")  # type: ignore[attr-defined]
+    provider.config = SimpleNamespace(instance_id="qqmusic_instance")  # type: ignore[attr-defined]
+
+    track = provider._parse_track(
+        {
+            "mid": "003aAYrm3GE0Ac",
+            "title": "反方向的钟",
+            "index_cd": index_cd,
+            "index_album": index_album,
+        }
+    )
+    assert (track.disc_number, track.track_number) == expected
 
 
 def test_parse_track_sets_max_quality_from_file_info() -> None:

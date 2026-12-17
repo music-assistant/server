@@ -8,7 +8,7 @@ import tempfile
 import threading
 from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, PropertyMock
 
 import pytest
 from music_assistant_models import helpers as models_helpers
@@ -19,6 +19,7 @@ from music_assistant.controllers.config import ConfigController
 from music_assistant.controllers.discovery import DiscoveryController
 from music_assistant.controllers.metadata.images import ImageProxyMixin
 from music_assistant.controllers.music import MusicController
+from music_assistant.controllers.provider_proxy import ProviderProxyController
 from music_assistant.controllers.statistics import StatisticsController
 from music_assistant.controllers.tasks import TasksController
 from music_assistant.controllers.translations import TranslationController
@@ -26,13 +27,31 @@ from music_assistant.helpers.compare import set_keep_remasters_apart
 from music_assistant.mass import MusicAssistant
 from music_assistant.testing import full_mass_context
 from tests.common import utf8_safe
+from tests.distinct_queue_ids import DistinctQueueIdsPlugin
 
 NUMBA_CACHE_DIR = pytest.StashKey[tempfile.TemporaryDirectory[str]]()
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    """Add the options of this test suite."""
+    parser.addoption(
+        "--distinct-queue-ids",
+        action="store_true",
+        default=False,
+        help=(
+            "Check that queue and player ids cross through the binding of the queue controller "
+            "(queue_id_for, player_id_for): give the queue of player X the id 'queueof_X', fail "
+            "a test in which a queue id reaches the player registry or the player locks of the "
+            "players controller, and list at the end where a queue was looked up by a player "
+            "id. Tests that use one id for both fail in this mode for that reason alone. See "
+            "music_assistant/controllers/player_queues/README.md."
+        ),
+    )
+
+
 def pytest_configure(config: pytest.Config) -> None:
     """
-    Give this test process its own numba kernel cache.
+    Give this test process its own numba kernel cache, and start the queue id mode if asked.
 
     librosa compiles its numba kernels with ``cache=True`` into a directory shared by
     every process on the machine. numba updates that cache's index non-atomically, so
@@ -44,6 +63,9 @@ def pytest_configure(config: pytest.Config) -> None:
     config.stash[NUMBA_CACHE_DIR] = cache_dir
     # numba reads this once, when it is imported; nothing here imports it that early.
     os.environ["NUMBA_CACHE_DIR"] = cache_dir.name
+    # before collection, so the stand-ins that copy the binding at import get the mode's too
+    if config.getoption("distinct_queue_ids"):
+        config.pluginmanager.register(DistinctQueueIdsPlugin(), "distinct-queue-ids")
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
@@ -177,6 +199,7 @@ async def _minimal_mass_context(
     mass_instance.loop_thread_id = threading.get_ident()
     mass_instance.config = ConfigController(mass_instance)
     await mass_instance.config.setup()
+    mass_instance.provider_proxy = ProviderProxyController(mass_instance)
     mass_instance.discovery = DiscoveryController(mass_instance)
     mass_instance.cache = CacheController(mass_instance)
     mass_instance.translations = TranslationController(mass_instance)
@@ -202,6 +225,10 @@ async def _music_mass_context(
         mass_instance.metadata = MagicMock()
         mass_instance.metadata.schedule_update_metadata = MagicMock()
         mass_instance.metadata.invalidate_image_cache = AsyncMock()
+        # MusicBrainz as the real controller finds it: on the providers this server loaded
+        type(mass_instance.metadata).musicbrainz = PropertyMock(
+            side_effect=lambda: mass_instance.get_provider("musicbrainz")
+        )
         # real custom image storage on top of the mocked metadata controller
         image_store = ImageProxyMixin()
         image_store.mass = mass_instance

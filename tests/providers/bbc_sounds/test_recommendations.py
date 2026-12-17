@@ -16,6 +16,7 @@ from music_assistant.providers.bbc_sounds import BBCSoundsProvider
 
 MUSIC_ROW_ID = "listen_to_music"
 PODCAST_ROW_ID = "recommended_podcasts"
+NEWS_ROW_ID = "news"
 
 
 def _folder(item_id: str, name: str) -> RecommendationFolder:
@@ -74,6 +75,23 @@ async def test_get_recommendations_returns_rows_without_items(
     client.get_recommendation_folders.assert_awaited_once_with()
     assert [row.item_id for row in rows] == [MUSIC_ROW_ID, PODCAST_ROW_ID]
     assert all(len(row.items) == 0 for row in rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("cache_tasks")
+async def test_only_the_first_two_rows_are_enabled_by_default(
+    provider: BBCSoundsProvider,
+) -> None:
+    """The first two rows of the recommended menu are on by default, later rows off."""
+    _stub_api(provider, [*_make_payload(), _folder(NEWS_ROW_ID, "News")])
+
+    rows = await provider.get_recommendations()
+
+    assert [(row.item_id, row.enabled_by_default) for row in rows] == [
+        (MUSIC_ROW_ID, True),
+        (PODCAST_ROW_ID, True),
+        (NEWS_ROW_ID, False),
+    ]
 
 
 @pytest.mark.asyncio

@@ -29,9 +29,6 @@
       "label": "Network Port",
       "description": "TCP port this player is advertised and reachable on in Plex apps. Leave empty to auto-assign a free port and remember it for this instance."
     },
-    "plextv_divider": {
-      "label": ""
-    },
     "plextv_link_intro": {
       "label": "If this player does not show up in the Plexamp mobile apps (iOS/Android), link it with your Plex account to register it on plex.tv. On some networks the mobile apps only list players registered on plex.tv, while desktop and web apps discover this player on the local network without linking."
     },

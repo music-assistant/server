@@ -18,6 +18,7 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant.controllers.player_queues.constants import CACHE_CATEGORY_PLAYER_QUEUE_STATE
 from music_assistant.controllers.player_queues.controller import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import use_queue_id_binding
 
 
 def _controller(cache_get: AsyncMock) -> Any:
@@ -29,6 +30,7 @@ def _controller(cache_get: AsyncMock) -> Any:
     queues = MagicMock()
     queues._queue_data = {}
     queues.mass.cache.get = cache_get
+    use_queue_id_binding(queues)
     return queues
 
 

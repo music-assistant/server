@@ -113,3 +113,15 @@ async def test_close_cancels_a_running_save_before_the_final_one() -> None:
         "cancel save_queue_cache_reachable",
         "save reachable",
     ]
+
+
+async def test_close_drops_the_subscription_to_player_config_updates() -> None:
+    """A reload subscribes again, so close leaves no subscription behind."""
+    ctrl, _save = _controller()
+    unsubscribe = MagicMock()
+    ctrl._unsub_player_config_updated = unsubscribe
+
+    await ctrl.close()
+
+    unsubscribe.assert_called_once_with()
+    assert ctrl._unsub_player_config_updated is None

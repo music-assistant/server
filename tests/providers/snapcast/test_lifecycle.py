@@ -23,12 +23,14 @@ async def _load(scenario: Scenario) -> None:
     """Load the snapcast provider; its snapserver is not needed to register a client."""
     provider = await scenario.add_provider("snapcast")
     provider.stream_audio_format = DEFAULT_SNAPCAST_FORMAT  # type: ignore[attr-defined]
+    provider.transport_codec = "flac"  # type: ignore[attr-defined]
 
 
 async def _connect(scenario: Scenario, identifier: str, name: str) -> SnapCastPlayer:
     """Register the protocol of a connected snapclient of the host, as the provider does."""
     provider = scenario.provider("snapcast")
     provider.stream_audio_format = DEFAULT_SNAPCAST_FORMAT  # type: ignore[attr-defined]
+    provider.transport_codec = "flac"  # type: ignore[attr-defined]
     snap_client = MagicMock(identifier=identifier, friendly_name=name, connected=True, group=None)
     snap_client._client = {"host": {"ip": HOST_IP, "mac": HOST_MAC, "os": "Linux", "arch": "arm"}}
     protocol_id = "ma_" + identifier.replace(":", "").replace("#", "")

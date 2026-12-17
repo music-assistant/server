@@ -7,13 +7,21 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from music_assistant_models.auth import Scope, User, UserRole
-from music_assistant_models.enums import ArtistType, MediaType
+from music_assistant_models.enums import ArtistType, ImageType, MediaType
 from music_assistant_models.errors import (
     InsufficientPermissions,
     InvalidDataError,
     UserNotFoundError,
 )
-from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.media_items import (
+    Artist,
+    AudioFormat,
+    MediaItemImage,
+    MediaItemMetadata,
+    ProviderMapping,
+    Track,
+)
+from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.constants import (
     DB_TABLE_ALBUM_TRACKS,
@@ -50,6 +58,13 @@ def _frozen_now(timestamp: str) -> Iterator[None]:
         return_value=datetime.fromisoformat(timestamp).replace(tzinfo=UTC).timestamp(),
     ):
         yield
+
+
+def _provider_mapping(item_id: str) -> ProviderMapping:
+    """Create the mapping of a library item to its item on the test music source."""
+    return ProviderMapping(
+        item_id=item_id, provider_domain="test", provider_instance="test-provider", in_library=True
+    )
 
 
 async def _insert_plays(mass: MusicAssistant, user: User, timestamps: tuple[str, ...]) -> None:
@@ -707,6 +722,52 @@ async def test_listening_time_keeps_same_named_artists_separate(mass: MusicAssis
         ("artist-b", "test-provider", MediaType.ARTIST, "Same Name"),
         ("artist-a", "test-provider", MediaType.ARTIST, "Same Name"),
     ]
+
+
+async def test_artist_statistics_use_library_artist_image(mass: MusicAssistant) -> None:
+    """Artist statistics show the library artist's image, which a recorded play does not store."""
+    user = await mass.webserver.auth.create_user("statistics-artist-image")
+    artist_image = MediaItemImage(
+        type=ImageType.THUMB,
+        path="https://example.com/artist.jpg",
+        provider="url",
+        remotely_accessible=True,
+    )
+    artist = await mass.music.artists.add_item_to_library(
+        Artist(
+            item_id="0",
+            provider="library",
+            name="Pictured Artist",
+            provider_mappings={_provider_mapping("artist")},
+            metadata=MediaItemMetadata(images=UniqueList([artist_image])),
+        )
+    )
+    added = await mass.music.tracks.add_item_to_library(
+        Track(
+            item_id="0",
+            provider="library",
+            name="Pictured Track",
+            duration=180,
+            provider_mappings={_provider_mapping("track")},
+            artists=UniqueList([artist]),
+        )
+    )
+    # played as the library returns it: the artists of a library track carry no image
+    track = await mass.music.tracks.get_library_item(added.item_id)
+    await mass.music.mark_item_played(track, queue_id="queue", userid=user.user_id)
+
+    with _as_user(user):
+        ranking = await mass.statistics.get_top_items(MediaType.ARTIST, period="all_time")
+        listening_time = await mass.statistics.get_listening_time(
+            period="all_time", group_by="artist"
+        )
+
+    assert [(result.item.item_id, result.item.image) for result in ranking] == [
+        (artist.item_id, artist_image)
+    ]
+    assert [
+        (result.item.item_id, result.item.image) for result in listening_time if result.item
+    ] == [(artist.item_id, artist_image)]
 
 
 @pytest.mark.parametrize("history_provider", ["test-provider", "test"])

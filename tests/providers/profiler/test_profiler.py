@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gc
 import logging
+import time
 import tracemalloc
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -18,7 +20,9 @@ from music_assistant_models.media_items import Artist, ProviderMapping
 
 from music_assistant.providers.profiler import provider as provider_module
 from music_assistant.providers.profiler.helpers import (
+    GC_LONG_PAUSE_MS,
     RECORDER_FIELDS,
+    GarbageCollectionTimer,
     LogErrorCounter,
     collect_object_census,
     finalize_recorder_entry,
@@ -105,12 +109,16 @@ async def test_report_shape(profiler: ProfilerProvider) -> None:
         "asyncio_tasks",
         "events",
         "log_errors",
+        "garbage_collection",
         "flight_recorder",
     ):
         assert section in report, f"missing section: {section}"
-    assert report["report_format_version"] == 2
+    assert report["report_format_version"] == 3
     assert report["server"]["uptime_s"] >= 0
     assert report["memory"]["rss_mb"] > 0
+    assert isinstance(report["memory"]["gc_frozen_objects"], int)
+    generations = report["garbage_collection"]["per_generation"]
+    assert [entry["generation"] for entry in generations] == list(range(len(gc.get_count())))
     # the split and cgroup figures are always present, None where the platform lacks them
     for key in ("rss_anon_mb", "rss_file_mb", "rss_shmem_mb", "cgroup_reported_mb"):
         assert key in report["memory"]
@@ -131,7 +139,7 @@ async def test_diagnostics_dump_carries_report(profiler: ProfilerProvider) -> No
     """Test that the diagnostics dump embeds the full report while the provider is loaded."""
     dump = await profiler.mass.diagnostics.get_report()
     section = dump["sections"]["provider.profiler.profiler"]
-    assert section["report_format_version"] == 2
+    assert section["report_format_version"] == 3
     assert "object_census_top" in section["memory"]
     assert section["asyncio_tasks"]["total"] > 0
     recorder = section["flight_recorder"]
@@ -196,6 +204,14 @@ async def test_measurement_tasks_running(profiler: ProfilerProvider) -> None:
     assert "profiler/report" in mass.command_handlers
 
 
+async def test_garbage_collections_are_timed(profiler: ProfilerProvider) -> None:
+    """A collection while the provider is loaded shows up in its generation."""
+    gc.collect()
+    full = profiler._gc_timer.summarize()["per_generation"][-1]
+    assert full["collections"] >= 1
+    assert full["max_ms"] > 0
+
+
 async def test_periodic_cpu_profile_opt_in(mass: MusicAssistant) -> None:
     """Test that the periodic CPU profile scheduler runs once the option is enabled."""
     await mass.config._create_provider_instance("profiler", {CONF_CPU_PROFILE_ENABLED: True})
@@ -211,10 +227,12 @@ async def test_unload_cleans_up(profiler: ProfilerProvider) -> None:
     """Test that unload cancels all tasks and removes all hooks."""
     mass = profiler.mass
     log_counter = profiler._log_counter
+    gc_timer = profiler._gc_timer
     await mass.unload_provider(profiler.instance_id)
     assert not any(task_id.startswith("profiler_") for task_id in mass._tracked_tasks)
     assert "profiler/report" not in mass.command_handlers
     assert log_counter not in logging.getLogger().handlers
+    assert gc_timer.on_collection not in gc.callbacks
     assert not yappi.is_running()
 
 
@@ -282,6 +300,27 @@ def test_log_error_counter() -> None:
     assert summary["top"][1]["source"] == "music_assistant/providers/sonos/player.py:42"
     assert "secret" not in str(summary)
     assert "Kitchen" not in str(summary)
+
+
+def test_garbage_collection_timer() -> None:
+    """Pauses add up per generation, and only a long one is listed with its time."""
+    timer = GarbageCollectionTimer()
+    timer.on_collection("start", {"generation": 0})
+    timer.on_collection("stop", {"generation": 0, "collected": 0, "uncollectable": 0})
+    timer.on_collection("start", {"generation": 2})
+    time.sleep(GC_LONG_PAUSE_MS / 1000)
+    timer.on_collection("stop", {"generation": 2, "collected": 7, "uncollectable": 0})
+    summary = timer.summarize()
+    young, _, full = summary["per_generation"]
+    assert young["collections"] == 1
+    assert young["max_ms"] < GC_LONG_PAUSE_MS
+    assert full["collections"] == 1
+    assert full["max_ms"] >= GC_LONG_PAUSE_MS
+    assert [(pause["generation"], pause["collected"]) for pause in summary["long_pauses"]] == [
+        (2, 7)
+    ]
+    assert timer.take_window_max_ms() == full["max_ms"]
+    assert timer.take_window_max_ms() == 0.0
 
 
 def test_render_markdown() -> None:

@@ -3,11 +3,13 @@ Tests for the listing an album is played from.
 
 Each source of an album lists its tracks under an item id of its own. The playback listing keeps,
 per provider instance, the id it lists each track under, on the evidence the album page trusts:
-the provider id, then the ISRC, then the position or a unique title.
+the provider id, then the ISRC, then the position or a unique title. Assembling it also links a
+library track to a streaming service's track that the strict track match finds.
 """
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -28,6 +30,8 @@ from music_assistant.controllers.music.media.album_tracks import (
 from .helpers import create_album, create_track
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from music_assistant_models.media_items import Album
 
     from music_assistant.mass import MusicAssistant
@@ -36,6 +40,7 @@ FILESYSTEM = "filesystem_local--a"
 QOBUZ = "qobuz--a"
 SPOTIFY = "spotify--a"
 TIDAL = "tidal--a"
+FILES = "filesystem_1"
 
 
 def _isrc(number: int) -> str:
@@ -416,3 +421,182 @@ async def test_an_album_outside_the_library_lists_each_track_under_its_own_id(
 
     assert [track.item_id for track in listing.tracks] == ["t1", "t2"]
     assert listing.listed_ids == {"qobuz_1": {track.uri: track.item_id for track in listing.tracks}}
+
+
+def _source_track(
+    instance: str,
+    item_id: str,
+    position: int,
+    *,
+    isrc: str | None = None,
+    name: str | None = None,
+    duration: float = 200,
+) -> Track:
+    """Return a track of the album as the given source lists it, without an ISRC by default."""
+    track = create_track(instance, item_id, name=name or f"Song {position}", duration=duration)
+    track.external_ids = {(ExternalID.ISRC, isrc)} if isrc else set()
+    track.disc_number, track.track_number = 1, position
+    return track
+
+
+async def _album_of_files(mass: MusicAssistant, source: str, *files: Track) -> Album:
+    """Add an album of local files to the library, also mapped to the album on the given source."""
+    album = create_album(FILES, "album_f")
+    album.provider_mappings.add(
+        ProviderMapping(
+            item_id="album_s",
+            provider_domain=source.split("_", maxsplit=1)[0],
+            provider_instance=source,
+        )
+    )
+    library_album = await mass.music.albums.add_item_to_library(album)
+    for file in files:
+        file.album = create_album(FILES, "album_f")
+        await mass.music.tracks.add_item_to_library(file)
+    await set_global_cache_values({"available_providers": {FILES, source}})
+    return library_album
+
+
+@contextmanager
+def _sources(
+    mass: MusicAssistant, source: str, listings: dict[str, list[Track]], streaming: bool = True
+) -> Iterator[AsyncMock]:
+    """Load the local files and the given source, each serving its listing of the album."""
+    providers = {
+        instance: SimpleNamespace(
+            instance_id=instance,
+            domain=instance.split("_", maxsplit=1)[0],
+            available=True,
+            is_streaming_provider=is_streaming,
+        )
+        for instance, is_streaming in ((FILES, False), (source, streaming))
+    }
+    fetch = AsyncMock(side_effect=lambda _item_id, instance: listings[instance])
+    with (
+        patch.object(
+            mass, "get_provider", side_effect=lambda instance, *_, **__: providers.get(instance)
+        ),
+        patch.object(mass.music.albums, "_get_provider_album_tracks", fetch),
+    ):
+        yield fetch
+
+
+def _copies(track: Track, instance: str) -> set[str]:
+    """Return the ids of a track's copies on the given instance."""
+    return {x.item_id for x in track.provider_mappings if x.provider_instance == instance}
+
+
+async def _stored_copies(mass: MusicAssistant, track: Track, instance: str) -> set[str]:
+    """Return the ids of the copies on the given instance that a library track holds stored."""
+    return _copies(await mass.music.tracks.get_library_item(track.item_id), instance)
+
+
+async def test_a_streaming_service_of_the_album_is_linked_to_its_library_tracks_by_isrc(
+    mass: MusicAssistant,
+) -> None:
+    """Library tracks of local files are linked to the service's tracks with their ISRCs."""
+    album = await _album_of_files(
+        mass,
+        "qobuz_1",
+        _source_track(FILES, "01.flac", 1, isrc=_isrc(1)),
+        _source_track(FILES, "02.flac", 2, isrc=_isrc(2)),
+    )
+    # the service's edition opens with an intro, so its other tracks sit one position later
+    qobuz = [
+        _source_track("qobuz_1", "q0", 1, isrc=_isrc(9), name="Intro"),
+        _source_track("qobuz_1", "q1", 2, isrc=_isrc(1), name="Song 1"),
+        _source_track("qobuz_1", "q2", 3, isrc=_isrc(2), name="Song 2"),
+    ]
+    files = [_source_track(FILES, "01.flac", 1), _source_track(FILES, "02.flac", 2)]
+
+    with _sources(mass, "qobuz_1", {FILES: files, "qobuz_1": qobuz}):
+        listing = await mass.music.albums.playback_listing(album.item_id, "library")
+
+    rows = listing.tracks
+    assert [row.name for row in rows] == ["Song 1", "Song 2"]
+    assert [_copies(row, "qobuz_1") for row in rows] == [{"q1"}, {"q2"}]
+    assert [await _stored_copies(mass, row, "qobuz_1") for row in rows] == [{"q1"}, {"q2"}]
+    assert listing.listed_ids["qobuz_1"] == {rows[0].uri: "q1", rows[1].uri: "q2"}
+
+
+async def test_without_isrcs_a_track_is_linked_at_its_position_under_its_title_and_length(
+    mass: MusicAssistant,
+) -> None:
+    """Without ISRCs, only a track at the same position, title and length is linked."""
+    album = await _album_of_files(
+        mass,
+        "qobuz_1",
+        _source_track(FILES, "01.flac", 1),
+        _source_track(FILES, "02.flac", 2),
+        _source_track(FILES, "03.flac", 3),
+    )
+    qobuz = [
+        _source_track("qobuz_1", "q1", 1),
+        _source_track("qobuz_1", "q2", 2, name="Another Song"),
+        _source_track("qobuz_1", "q3", 3, duration=300),
+    ]
+
+    with _sources(mass, "qobuz_1", {FILES: [], "qobuz_1": qobuz}):
+        listing = await mass.music.albums.playback_listing(album.item_id, "library")
+
+    rows = listing.tracks
+    assert [row.name for row in rows] == ["Song 1", "Song 2", "Song 3"]
+    assert [await _stored_copies(mass, row, "qobuz_1") for row in rows] == [{"q1"}, set(), set()]
+    assert [_copies(row, "qobuz_1") for row in rows] == [{"q1"}, set(), set()]
+
+
+async def test_a_library_track_with_a_copy_on_the_service_keeps_it(mass: MusicAssistant) -> None:
+    """A library track the service already has a copy of is not linked a second time."""
+    album = await _album_of_files(
+        mass,
+        "qobuz_1",
+        _source_track(FILES, "01.flac", 1, isrc=_isrc(1)),
+        _source_track(FILES, "02.flac", 2, isrc=_isrc(2)),
+    )
+    first = (await mass.music.albums.get_library_album_tracks(album.item_id))[0]
+    # the copy of the track on a compilation of the service
+    await mass.music.tracks.add_provider_mappings(
+        first.item_id,
+        [ProviderMapping(item_id="q_comp", provider_domain="qobuz", provider_instance="qobuz_1")],
+    )
+    qobuz = [
+        _source_track("qobuz_1", "q1", 1, isrc=_isrc(1)),
+        _source_track("qobuz_1", "q2", 2, isrc=_isrc(2)),
+    ]
+
+    with _sources(mass, "qobuz_1", {FILES: [], "qobuz_1": qobuz}):
+        listing = await mass.music.albums.playback_listing(album.item_id, "library")
+
+    rows = listing.tracks
+    assert [row.name for row in rows] == ["Song 1", "Song 2"]
+    assert [await _stored_copies(mass, row, "qobuz_1") for row in rows] == [{"q_comp"}, {"q2"}]
+
+
+async def test_a_local_servers_listing_links_no_library_track(mass: MusicAssistant) -> None:
+    """A source that is no streaming service pushes its own track links, so none are made."""
+    album = await _album_of_files(mass, "plex_1", _source_track(FILES, "01.flac", 1, isrc=_isrc(1)))
+    plex = [_source_track("plex_1", "p1", 1, isrc=_isrc(1))]
+
+    with _sources(mass, "plex_1", {FILES: [], "plex_1": plex}, streaming=False):
+        listing = await mass.music.albums.playback_listing(album.item_id, "library")
+
+    row = listing.tracks[0]
+    assert _copies(row, "plex_1") == set()
+    assert await _stored_copies(mass, row, "plex_1") == set()
+
+
+async def test_the_album_page_keeps_the_links_its_listing_made(mass: MusicAssistant) -> None:
+    """The album's cached tracks listing carries the copies linked while it was assembled."""
+    album = await _album_of_files(
+        mass, "qobuz_1", _source_track(FILES, "01.flac", 1, isrc=_isrc(1))
+    )
+    qobuz = [_source_track("qobuz_1", "q1", 1, isrc=_isrc(1))]
+
+    with _sources(mass, "qobuz_1", {FILES: [], "qobuz_1": qobuz}) as fetch:
+        assembled = await mass.music.albums.tracks(album.item_id, "library")
+        cached = await mass.music.albums.tracks(album.item_id, "library")
+
+    # the second listing is served from the cache
+    assert fetch.await_count == 2
+    assert [_copies(row, "qobuz_1") for row in assembled] == [{"q1"}]
+    assert [_copies(row, "qobuz_1") for row in cached] == [{"q1"}]

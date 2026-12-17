@@ -70,6 +70,7 @@ async def test_get_recommendations_static_rows_zero_backend_calls(
         "radios",
     ]
     assert [row.icon for row in rows] == ["mdi-star", "mdi-new-box", "mdi-trending-up", "mdi-radio"]
+    assert [row.enabled_by_default for row in rows] == [False, True, False, False]
     assert all(not row.items for row in rows)
 
 

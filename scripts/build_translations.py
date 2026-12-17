@@ -10,8 +10,8 @@ A string value may reference another (typically shared ``common.``) string with 
 Assistant style token ``[%key:owner::path::to::key%]`` (``::`` separates the dotted key
 segments). Such a reference declares that an owner reuses a shared string: the target is
 validated to exist and the referencing key is omitted from the generated source, so Lokalise
-translates the shared string once while the server resolves the owner's key at runtime via its
-owner -> common fallback.
+translates the shared string once. Each reference is written to
+``music_assistant/controllers/translations/references.json``, which the server follows at runtime.
 
 A duplicated key inside an authoring file would silently lose strings (JSON parsers keep only
 the last value), so the build fails loudly on duplicate keys at any nesting depth.
@@ -20,8 +20,8 @@ Standalone (no ``music_assistant`` imports) so it runs under any music-assistant
 and without the full server import chain.
 
 Usage:
-    uv run -m scripts.build_translations            # (re)generate the source file
-    uv run -m scripts.build_translations --check    # verify it is up to date (CI/pre-commit)
+    uv run -m scripts.build_translations            # (re)generate en.json and references.json
+    uv run -m scripts.build_translations --check    # verify both are up to date (CI/pre-commit)
 """
 
 from __future__ import annotations
@@ -48,6 +48,8 @@ ROOT_STRINGS_FILE = os.path.join(PACKAGE_ROOT, "strings.json")
 
 SOURCE_LANGUAGE = "en"
 SOURCE_FILE = os.path.join(TRANSLATIONS_PATH, f"{SOURCE_LANGUAGE}.json")
+# referencing key -> the key whose text it reuses, read by the TranslationController
+REFERENCES_FILE = os.path.join(CONTROLLERS_PATH, "translations", "references.json")
 COMMON_PREFIX = "common."
 # Home Assistant style reference token: [%key:owner::path::to::key%] -> owner.path.to.key
 REFERENCE_PATTERN = re.compile(r"^\[%key:(.+)%\]$")
@@ -55,6 +57,16 @@ REFERENCE_PATTERN = re.compile(r"^\[%key:(.+)%\]$")
 
 def build_translations_source() -> dict[str, str]:
     """Assemble the flat English source from all authoring strings.json files."""
+    return _resolve_references(_load_authoring_strings())[0]
+
+
+def build_translation_references() -> dict[str, str]:
+    """Return every referencing key of the authoring files, mapped to the key it reuses."""
+    return _resolve_references(_load_authoring_strings())[1]
+
+
+def _load_authoring_strings() -> dict[str, str]:
+    """Return the flattened strings of all authoring files, references still in place."""
     raw: dict[str, str] = {}
     duplicates: list[str] = []
     for prefix, path in _collect_source_files():
@@ -73,7 +85,7 @@ def build_translations_source() -> dict[str, str]:
         _flatten_into(data, prefix, raw)
     if duplicates:
         raise ValueError("Duplicate strings.json key(s):\n  " + "\n  ".join(sorted(duplicates)))
-    return _resolve_references(raw)
+    return raw
 
 
 def _collect_source_files() -> list[tuple[str, str]]:
@@ -148,31 +160,33 @@ def _flatten_into(data: dict[str, Any], prefix: str, out: dict[str, str]) -> Non
             out[full_key] = value
 
 
-def _resolve_references(raw: dict[str, str]) -> dict[str, str]:
+def _resolve_references(raw: dict[str, str]) -> tuple[dict[str, str], dict[str, str]]:
     """
-    Drop reference-valued keys after validating each points at an existing concrete string.
+    Split the reference-valued keys off after validating each points at a concrete string.
 
     A reference value ``[%key:owner::path::to::key%]`` declares that this key reuses a shared
     string defined elsewhere; the referenced key stays the single translatable source, so the
-    referencing key is left out of the generated catalog (the server resolves it at runtime via
-    its owner -> common fallback).
+    referencing key is left out of the generated catalog. Returns that catalog and a map of each
+    referencing key to the key it reuses.
 
     :param raw: The flattened catalog, still containing any reference-valued keys.
     :raises ValueError: When a reference points at a key that is not a concrete string.
     """
-    concrete = {key: value for key, value in raw.items() if not REFERENCE_PATTERN.match(value)}
-    unresolved: list[str] = []
+    concrete: dict[str, str] = {}
+    references: dict[str, str] = {}
     for key, value in raw.items():
-        if not (match := REFERENCE_PATTERN.match(value)):
-            continue
-        target = match.group(1).replace("::", ".")
-        if target not in concrete:
-            unresolved.append(f"{key} -> {target}")
+        if match := REFERENCE_PATTERN.match(value):
+            references[key] = match.group(1).replace("::", ".")
+        else:
+            concrete[key] = value
+    unresolved = [
+        f"{key} -> {target}" for key, target in references.items() if target not in concrete
+    ]
     if unresolved:
         raise ValueError(
             "Unresolved translation reference target(s): " + ", ".join(sorted(unresolved))
         )
-    return concrete
+    return concrete, references
 
 
 def _render(catalog: dict[str, str]) -> bytes:
@@ -184,30 +198,29 @@ def _render(catalog: dict[str, str]) -> bytes:
 
 
 def main() -> int:
-    """Generate (or, with --check, validate) the Lokalise source file."""
+    """Generate (or, with --check, validate) the Lokalise source file and the reference map."""
     try:
-        source = build_translations_source()
+        source, references = _resolve_references(_load_authoring_strings())
     except ValueError as err:
         print(str(err), file=sys.stderr)
         return 1
-    rendered = _render(source)
+    outputs = {SOURCE_FILE: _render(source), REFERENCES_FILE: _render(references)}
     if "--check" in sys.argv[1:]:
-        existing = b""
-        if Path(SOURCE_FILE).is_file():
-            with open(SOURCE_FILE, "rb") as file:
-                existing = file.read()
-        if existing != rendered:
-            print(
-                f"{SOURCE_FILE} is out of date. "
-                "Run `uv run -m scripts.build_translations` and commit the result.",
-                file=sys.stderr,
-            )
-            return 1
+        for path, rendered in outputs.items():
+            existing = Path(path).read_bytes() if Path(path).is_file() else b""
+            if existing != rendered:
+                print(
+                    f"{path} is out of date. "
+                    "Run `uv run -m scripts.build_translations` and commit the result.",
+                    file=sys.stderr,
+                )
+                return 1
         return 0
-    Path(TRANSLATIONS_PATH).mkdir(parents=True, exist_ok=True)
-    with open(SOURCE_FILE, "wb") as file:
-        file.write(rendered)
+    for path, rendered in outputs.items():
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_bytes(rendered)
     print(f"Wrote {len(source)} source strings to {SOURCE_FILE}")
+    print(f"Wrote {len(references)} references to {REFERENCES_FILE}")
     return 0
 
 

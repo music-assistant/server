@@ -860,14 +860,10 @@ curl -X POST {BASE_URL}/api \
                 </ol>
 
                 <div class="info-box">
-                    <strong>Availability Notice:</strong> Remote access is currently only available to users who:
-                    <ul style="margin-top: 12px;">
-                        <li>Have the Home Assistant integration configured</li>
-                        <li>Possess an active <a href="https://www.nabucasa.com/" style="color: var(--primary); text-decoration: none; font-weight: 500;">Home Assistant Cloud</a> subscription</li>
-                    </ul>
-                    This limitation exists because remote access relies on cloud-based STUN/TURN servers provided by Home Assistant Cloud
-                    to establish WebRTC connections through NAT/firewalls. These servers are expensive to host and are made available
-                    as part of the Home Assistant Cloud service.
+                    <strong>Availability:</strong> Remote access works for everyone. Without a subscription it uses public STUN servers,
+                    which can fail in complex networks (double NAT, mobile carriers, corporate firewalls). With an active
+                    <a href="https://www.nabucasa.com/link/" style="color: var(--primary); text-decoration: none; font-weight: 500;">Home Assistant Link</a>
+                    subscription, used through the Home Assistant integration, it adds TURN relay servers that work in all networks.
                 </div>
 
                 <h3>Security</h3>

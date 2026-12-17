@@ -30,6 +30,7 @@ def test_generated_artifacts_are_not_shared() -> None:
             "music_assistant/providers/spotify/manifest.json",
             "requirements_all.txt",
             "music_assistant/translations/en.json",
+            "music_assistant/controllers/translations/references.json",
         ]
     )
     assert providers == {"spotify"}

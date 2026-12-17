@@ -60,6 +60,14 @@ DEFAULT_SNAPCAST_FORMAT = AudioFormat(
     channels=2,
 )
 
+# The codecs of the built-in Snapserver, by the value of its codec setting.
+SNAPSERVER_CODEC_CONTENT_TYPES = {
+    "flac": ContentType.FLAC,
+    "ogg": ContentType.OGG,
+    "opus": ContentType.OPUS,
+    "pcm": ContentType.PCM_S16LE,
+}
+
 DEFAULT_SNAPCAST_PCM_FORMAT = AudioFormat(
     # the format that is used as intermediate pcm stream,
     # we prefer F32 here to account for volume normalization

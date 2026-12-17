@@ -83,7 +83,6 @@ async def test_recommendation_rows(provider: QobuzProvider) -> None:
     assert {row_id for row_id, row in rows.items() if row.enabled_by_default} == {
         "favorite_artist_releases",
         "new_releases",
-        "editor_picks",
     }
     assert rows["qobuzissime"].translation_key is None
     assert rows["press_awards"].translation_key == "press_awards"

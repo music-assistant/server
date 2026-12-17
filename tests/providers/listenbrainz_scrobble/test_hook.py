@@ -130,7 +130,7 @@ def _mass(
     setup_data: dict[str, str] | None = None, *, http_session: _FakeSession | None = None
 ) -> Mock:
     """Mock the server, holding the given setup data of the provider."""
-    mass = Mock()
+    mass = Mock(version="1.2.3")
     mass.config.get.return_value = setup_data or {}
     mass.config.decrypt_string.side_effect = lambda value: value
     if http_session is not None:
@@ -169,13 +169,13 @@ def _handler(session: _FakeSession) -> ListenBrainzEventHandler:
     )
 
 
-def _report() -> MediaItemPlaybackProgressReport:
+def _report(duration: float = 180) -> MediaItemPlaybackProgressReport:
     """Build a playback progress report for a fully played track."""
     return MediaItemPlaybackProgressReport(
         uri="library://track/1",
         media_type=MediaType.TRACK,
         name="track",
-        duration=180,
+        duration=duration,
         seconds_played=180,
         fully_played=True,
         is_playing=False,
@@ -321,17 +321,32 @@ async def test_an_unexpected_response_is_logged(caplog: pytest.LogCaptureFixture
     )
 
 
-async def test_a_trailing_slash_in_the_base_url_is_normalized() -> None:
-    """A configured base URL keeps a single slash before the validate-token path."""
+@pytest.mark.parametrize(
+    ("configured_url", "api_root"),
+    [
+        ("https://lb.example.com/", "https://lb.example.com"),
+        ("https://lb.example.com/1/", "https://lb.example.com"),
+        ("https://lb.example.com/1/submit-listens", "https://lb.example.com"),
+        ("https://lb.example.com/apis/listenbrainz", "https://lb.example.com/apis/listenbrainz"),
+        ("https://lb.example.com/apis/listenbrainz/1", "https://lb.example.com/apis/listenbrainz"),
+    ],
+    ids=["trailing-slash", "api-version", "submit-endpoint", "path-prefix", "prefix-and-version"],
+)
+async def test_the_base_url_is_reduced_to_the_api_root(configured_url: str, api_root: str) -> None:
+    """A base URL that holds the API version or submit endpoint still reaches the API."""
     session = _FakeSession(payload={"valid": True})
     provider = _provider(
-        {CONF_USER_TOKEN: "token", CONF_API_BASE_URL: "https://lb.example.com/"},
+        {CONF_USER_TOKEN: "token", CONF_API_BASE_URL: configured_url},
         http_session=session,
     )
 
     await provider.handle_async_init()
+    await provider.loaded_in_mass()
+    assert provider._handler is not None
+    await provider._handler._update_now_playing(_playing_report())
 
-    assert session.requested_url == "https://lb.example.com/1/validate-token"
+    assert session.requested_url == f"{api_root}/1/validate-token"
+    assert session.posted_url == f"{api_root}/1/submit-listens"
 
 
 async def test_now_playing_is_submitted_with_a_bounded_request() -> None:
@@ -372,6 +387,23 @@ async def test_a_scrobble_is_submitted_with_a_bounded_request() -> None:
     assert session.posted_json is not None
     assert session.posted_json["listen_type"] == "single"
     assert isinstance(session.posted_json["payload"][0]["listened_at"], int)
+
+
+@pytest.mark.parametrize("report", [_report(), _playing_report()], ids=["single", "playing-now"])
+async def test_submissions_identify_music_assistant(
+    report: MediaItemPlaybackProgressReport,
+) -> None:
+    """Both listen types report the application and its version in the posted JSON."""
+    session = _FakeSession()
+    await _handler(session).on_media_item_played(report)
+
+    assert session.posted_json is not None
+    info = session.posted_json["payload"][0]["track_metadata"]["additional_info"]
+    assert info["media_player"] == "Music Assistant"
+    assert info["media_player_version"] == "1.2.3"
+    assert info["submission_client"] == "Music Assistant"
+    assert info["submission_client_version"] == "1.2.3"
+    assert info["listening_from"] == "music-assistant"
 
 
 async def test_a_successful_submission_marks_the_track_scrobbled() -> None:
@@ -510,3 +542,16 @@ async def test_overlapping_rejected_reports_unload_only_once(
     assert provider._handler is None
     unload_with_error.assert_called_once()
     assert [r.levelno for r in caplog.records if r.levelno >= logging.WARNING] == [logging.WARNING]
+
+
+@pytest.mark.parametrize(("duration", "submitted"), [(180, 180), (180.0, 180), (180.6, 181)])
+async def test_the_duration_is_submitted_in_whole_seconds(duration: float, submitted: int) -> None:
+    """ListenBrainz gets a whole duration as it is, one with a fraction as the nearest second."""
+    session = _FakeSession()
+
+    await _handler(session)._scrobble(_report(duration))
+
+    assert session.posted_json is not None
+    sent = session.posted_json["payload"][0]["track_metadata"]["additional_info"]["duration"]
+    assert sent == submitted
+    assert type(sent) is int

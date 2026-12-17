@@ -125,6 +125,10 @@ async def test_get_recommendations_returns_static_rows_without_backend_calls(
     result = await provider.get_recommendations()
 
     assert [folder.item_id for folder in result] == EXPECTED_ROW_IDS
+    assert {folder.item_id for folder in result if folder.enabled_by_default} == {
+        "nicovideo_recommendations",
+        "nicovideo_following_activities",
+    }
     for folder in result:
         assert folder.provider == provider.instance_id
         assert not folder.items

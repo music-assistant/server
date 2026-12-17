@@ -7,8 +7,6 @@ from typing import TYPE_CHECKING
 import pytest
 from music_assistant_models.enums import IdentifierType
 
-from music_assistant.constants import CONF_FLOW_MODE_SAMPLE_RATE, FLOW_MODE_SAMPLE_RATE_BIT_PERFECT
-
 # the real server with fake providers, for a player whose id is also that of its protocol
 from tests.scenarios.conftest import scenario  # noqa: F401
 from tests.scenarios.harness import FakeProtocol
@@ -58,10 +56,7 @@ async def _playing_through_dlna(
                 "player_type": "protocol",
                 "enabled": True,
                 "default_name": "Kitchen",
-                "values": {
-                    "protocol_parent_id": PLAYER_ID,
-                    CONF_FLOW_MODE_SAMPLE_RATE: FLOW_MODE_SAMPLE_RATE_BIT_PERFECT,
-                },
+                "values": {"protocol_parent_id": PLAYER_ID},
             },
         }
     )
@@ -90,14 +85,3 @@ async def test_announcement_is_served_with_the_content_length_of_the_output_that
     )
 
     assert fixed_content_length is True
-
-
-async def test_flow_restart_follows_the_settings_of_the_output_that_renders(
-    scenario: Scenario,  # noqa: F811
-) -> None:
-    """The flow stream of the queue of the player restarts by its rendering protocol's settings."""
-    await _playing_through_dlna(scenario)
-
-    sample_rate_mode, _ = scenario.mass.streams.audio._flow_restart_context(PLAYER_ID, None)
-
-    assert sample_rate_mode == FLOW_MODE_SAMPLE_RATE_BIT_PERFECT

@@ -754,7 +754,7 @@ def _extend_protective_anchor(
     """
     Re-anchor a fallback's base candidate so its cut stays protective.
 
-    Old-planner protection semantics: the anchor is extended (never past the
+    The anchor is extended (never past the
     RMS-audible boundary) far enough to cover any outgoing vocal the fade
     would cut short, AND to keep a short fade's audible trim within
     ``fade_duration``. Returns the (possibly re-anchored) spec and candidate.

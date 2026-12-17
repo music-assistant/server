@@ -10,6 +10,7 @@ from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.helpers.json import SerializableType
 from music_assistant.providers.music_quiz.answer_types.base import (
+    QuizAnswerOutcome,
     QuizAnswerSubmission,
     QuizAnswerType,
 )
@@ -176,6 +177,30 @@ class MultipleChoiceAnswerType(QuizAnswerType):
             (answer.answered_at for answer in multiple_choice_state.answers.values()),
             default=None,
         )
+
+    def answer_outcomes(
+        self,
+        state: QuizRoundAnswerState,
+        started_at: float,
+        deadline: float,
+    ) -> dict[str, QuizAnswerOutcome]:
+        """
+        Return whether each locked selection was correct and when it was locked.
+
+        :param state: Answer state of a revealed round.
+        :param started_at: Timestamp at which the round started.
+        :param deadline: Timestamp at which the round stopped accepting answers.
+        :return: Outcomes keyed by player_id.
+        """
+        multiple_choice_state = self._get_state(state)
+        return {
+            player_id: QuizAnswerOutcome(
+                correct=answer.is_correct,
+                seconds=answer.answered_at - started_at,
+                seconds_to_spare=deadline - answer.answered_at,
+            )
+            for player_id, answer in multiple_choice_state.answers.items()
+        }
 
     def serialize_game_config(self, game: MusicQuizGame) -> dict[str, SerializableType]:
         """

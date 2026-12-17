@@ -2,16 +2,42 @@
 
 import asyncio
 import base64
+import hashlib
 import json
+import xml.etree.ElementTree as ET
+from collections.abc import AsyncGenerator
 from typing import Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from aiohttp import ClientSession, web
+from aiohttp.test_utils import TestServer
 from music_assistant_models.enums import ContentType, StreamType
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import Track
 
 from music_assistant.providers.tidal.streaming import TidalStreamingManager
+
+CDN_TOKEN = "secret-token"
+SEGMENT_BODY = b"segment-data" * 1000
+
+# A real Tidal manifest shape, with {cdn} standing in for the CDN base URL.
+DASH_MANIFEST_TEMPLATE = (
+    "<?xml version='1.0' encoding='UTF-8'?>"
+    '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" '
+    'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+    'xsi:schemaLocation="urn:mpeg:dash:schema:mpd:2011 DASH-MPD.xsd" '
+    'profiles="urn:mpeg:dash:profile:isoff-main:2011" type="static" '
+    'minBufferTime="PT3.993S" mediaPresentationDuration="PT2M47S">'
+    '<Period id="0"><AdaptationSet id="0" contentType="audio" mimeType="audio/mp4">'
+    '<Representation id="FLAC,44100,16" codecs="flac" bandwidth="993569" '
+    'audioSamplingRate="44100">'
+    '<SegmentTemplate timescale="44100" '
+    'initialization="{cdn}/mediatracks/ID/0.mp4?token=' + CDN_TOKEN + '" '
+    'media="{cdn}/mediatracks/ID/$Number$.mp4?token=' + CDN_TOKEN + '" startNumber="1">'
+    '<SegmentTimeline><S d="176128" r="40"/><S d="143452"/></SegmentTimeline>'
+    "</SegmentTemplate></Representation></AdaptationSet></Period></MPD>"
+)
 
 
 def _make_task_capturer() -> tuple[list[asyncio.Future[Any]], Mock]:
@@ -33,6 +59,36 @@ def _bts_manifest(**fields: Any) -> str:
     return base64.b64encode(json.dumps(fields).encode()).decode()
 
 
+def _dash_manifest(cdn: str = "https://sp-ad-fa.audio.tidal.com") -> str:
+    """Build a base64-encoded Tidal DASH manifest whose segments live on `cdn`."""
+    return base64.b64encode(DASH_MANIFEST_TEMPLATE.format(cdn=cdn).encode()).decode()
+
+
+def _dash_request(path: str) -> Mock:
+    """Return a request for `path` under a DASH route."""
+    request = Mock(spec=web.Request)
+    request.path = path
+    return request
+
+
+async def _register_dash_handler(
+    streaming_manager: TidalStreamingManager, provider_mock: Mock, mock_track: Mock, cdn: str
+) -> tuple[Any, str]:
+    """Run get_stream_details on a DASH track, return the route handler and the route dir."""
+    provider_mock.get_track.return_value = mock_track
+    provider_mock.api.get.return_value = {
+        "manifestMimeType": "application/dash+xml",
+        "manifest": _dash_manifest(cdn),
+        "audioQuality": "LOSSLESS",
+    }
+    register_mock = Mock()
+    provider_mock.mass.streams.register_dynamic_route = register_mock
+    provider_mock.mass.streams.base_url = "http://localhost:8097"
+    await streaming_manager.get_stream_details("123")
+    route_path, handler = register_mock.call_args[0][:2]
+    return handler, route_path.removesuffix("/*")
+
+
 @pytest.fixture
 def provider_mock(provider_mock: Mock) -> Mock:
     """Return the shared provider mock with the streaming quality wired."""
@@ -44,6 +100,47 @@ def provider_mock(provider_mock: Mock) -> Mock:
 def streaming_manager(provider_mock: Mock) -> TidalStreamingManager:
     """Return a TidalStreamingManager instance."""
     return TidalStreamingManager(provider_mock)
+
+
+@pytest.fixture
+async def fake_cdn() -> AsyncGenerator[tuple[TestServer, list[str]]]:
+    """
+    Serve segments like Tidal's CDN and record each request path.
+
+    The path's first part picks the behaviour: "ok", "cut-once" (first response cut
+    mid-body), "drop" (connection dropped every time) or "forbidden" (HTTP 403).
+    """
+    requests: list[str] = []
+
+    async def segment(request: web.Request) -> web.StreamResponse:
+        requests.append(request.path)
+        mode = request.match_info["mode"]
+        if mode == "forbidden":
+            return web.Response(status=403)
+        if mode == "drop" or (mode == "cut-once" and len(requests) == 1):
+            response = web.StreamResponse(headers={"Content-Length": str(len(SEGMENT_BODY))})
+            await response.prepare(request)
+            await response.write(SEGMENT_BODY[:100])
+            assert request.transport is not None
+            request.transport.close()
+            return response
+        return web.Response(body=SEGMENT_BODY)
+
+    app = web.Application()
+    app.router.add_get("/{mode}/mediatracks/ID/{name}", segment)
+    server = TestServer(app, host="127.0.0.1")
+    await server.start_server()
+    yield server, requests
+    await server.close()
+
+
+@pytest.fixture
+async def cdn_session(provider_mock: Mock) -> AsyncGenerator[ClientSession]:
+    """Give the provider a real HTTP session, with the segment retry delay removed."""
+    async with ClientSession() as session:
+        provider_mock.mass.http_session = session
+        with patch("music_assistant.providers.tidal.streaming._DASH_SEGMENT_RETRY_DELAY", 0):
+            yield session
 
 
 @pytest.fixture
@@ -187,7 +284,7 @@ async def test_get_stream_details_with_dash_manifest(
     provider_mock.get_track.return_value = mock_track
     provider_mock.api.get.return_value = {
         "manifestMimeType": "application/dash+xml",
-        "manifest": "bWFuaWZlc3REYXRh",
+        "manifest": _dash_manifest(),
         "audioQuality": "HIGH",
         "sampleRate": 44100,
         "bitDepth": 16,
@@ -197,9 +294,13 @@ async def test_get_stream_details_with_dash_manifest(
     provider_mock.mass.streams.base_url = "http://localhost:8097"
 
     stream_details = await streaming_manager.get_stream_details("123")
+    manifest_hash = hashlib.md5(
+        base64.b64decode(_dash_manifest()), usedforsecurity=False
+    ).hexdigest()
 
     assert isinstance(stream_details.path, str)
     assert stream_details.path.startswith("http://localhost:8097/tidal-dash/")
+    assert stream_details.path.endswith("/manifest.mpd")
     assert "base64" not in stream_details.path
     # Verify the route was registered
     provider_mock.mass.streams.register_dynamic_route.assert_called_once()
@@ -207,8 +308,8 @@ async def test_get_stream_details_with_dash_manifest(
     provider_mock.mass.call_later.assert_called_with(
         480,
         streaming_manager._remove_dash_route,
-        "/tidal-dash/a3aca34e43c1737c7738507842972fa9",
-        task_id="tidal-dash-cleanup-a3aca34e43c1737c7738507842972fa9",
+        f"/tidal-dash/{manifest_hash}/*",
+        task_id=f"tidal-dash-cleanup-{manifest_hash}",
     )
 
 
@@ -219,7 +320,7 @@ async def test_get_stream_details_with_dash_manifest_handler(
     provider_mock.get_track.return_value = mock_track
     provider_mock.api.get.return_value = {
         "manifestMimeType": "application/dash+xml",
-        "manifest": "bWFuaWZlc3REYXRh",
+        "manifest": _dash_manifest(),
         "audioQuality": "HIGH",
         "sampleRate": 44100,
         "bitDepth": 16,
@@ -232,10 +333,10 @@ async def test_get_stream_details_with_dash_manifest_handler(
     await streaming_manager.get_stream_details("123")
 
     # Extract the handler that was registered as second argument
-    handler = register_mock.call_args[0][1]
-    response = await handler(Mock())
+    route_path, handler = register_mock.call_args[0][:2]
+    response = await handler(_dash_request(route_path.replace("*", "manifest.mpd")))
 
-    assert response.body == b"manifestData"  # base64 decoded
+    assert response.body.startswith(b"<?xml")
     assert response.content_type == "application/dash+xml"
     # Verify Cache-Control header is set to prevent proxy caching
     assert response.headers.get("Cache-Control") == "no-cache"
@@ -248,7 +349,7 @@ async def test_get_stream_details_with_dash_manifest_duplicate_registration(
     provider_mock.get_track.return_value = mock_track
     provider_mock.api.get.return_value = {
         "manifestMimeType": "application/dash+xml",
-        "manifest": "bWFuaWZlc3REYXRh",
+        "manifest": _dash_manifest(),
         "audioQuality": "HIGH",
         "sampleRate": 44100,
         "bitDepth": 16,
@@ -270,6 +371,115 @@ async def test_get_stream_details_with_dash_manifest_duplicate_registration(
     assert provider_mock.mass.streams.register_dynamic_route.call_count == 2
     # cleanup was scheduled both times (not skipped on duplicate)
     assert call_later_mock.call_count == 2
+
+
+async def test_dash_manifest_points_segments_at_ma_route(
+    streaming_manager: TidalStreamingManager, provider_mock: Mock, mock_track: Mock
+) -> None:
+    """Test the served manifest fetches its segments through MA instead of the CDN."""
+    handler, route_dir = await _register_dash_handler(
+        streaming_manager, provider_mock, mock_track, "https://sp-ad-fa.audio.tidal.com"
+    )
+
+    response = await handler(_dash_request(f"{route_dir}/manifest.mpd"))
+    manifest = response.body.decode()
+
+    assert "tidal.com" not in manifest
+    assert CDN_TOKEN not in manifest
+    route_url = f"http://localhost:8097{route_dir}"
+    assert f'initialization="{route_url}/init.mp4"' in manifest
+    assert f'media="{route_url}/$Number$.mp4"' in manifest
+    assert '<S d="176128" r="40"/>' in manifest
+    assert "ns0:" not in manifest
+
+
+async def test_dash_manifest_keeps_its_namespace_when_another_default_is_registered(
+    streaming_manager: TidalStreamingManager,
+    provider_mock: Mock,
+    mock_track: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test the served manifest is unchanged by XML namespace prefixes registered elsewhere."""
+    # a copy of the registry, so the registration below ends with this test
+    monkeypatch.setattr(ET, "_namespace_map", dict(ET._namespace_map))  # type: ignore[attr-defined]
+    # soco registers DIDL-Lite as the default XML namespace when it is imported
+    ET.register_namespace("", "urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/")
+    handler, route_dir = await _register_dash_handler(
+        streaming_manager, provider_mock, mock_track, "https://sp-ad-fa.audio.tidal.com"
+    )
+
+    response = await handler(_dash_request(f"{route_dir}/manifest.mpd"))
+    manifest = response.body.decode()
+
+    assert '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"' in manifest
+    assert "ns0:" not in manifest
+
+
+@pytest.mark.usefixtures("cdn_session")
+async def test_dash_segment_cut_mid_body_is_retried(
+    streaming_manager: TidalStreamingManager,
+    provider_mock: Mock,
+    mock_track: Mock,
+    fake_cdn: tuple[TestServer, list[str]],
+) -> None:
+    """Test a segment whose first CDN response is cut mid-body is served whole on retry."""
+    server, requests = fake_cdn
+    handler, route_dir = await _register_dash_handler(
+        streaming_manager, provider_mock, mock_track, str(server.make_url("/cut-once"))
+    )
+
+    response = await handler(_dash_request(f"{route_dir}/7.mp4"))
+
+    assert response.status == 200
+    assert response.body == SEGMENT_BODY
+    assert response.content_type == "audio/mp4"
+    assert requests == ["/cut-once/mediatracks/ID/7.mp4"] * 2
+
+
+@pytest.mark.usefixtures("cdn_session")
+async def test_dash_segment_gives_up_after_three_attempts(
+    streaming_manager: TidalStreamingManager,
+    provider_mock: Mock,
+    mock_track: Mock,
+    fake_cdn: tuple[TestServer, list[str]],
+) -> None:
+    """Test a segment that keeps failing returns 502 and logs one warning without the token."""
+    server, requests = fake_cdn
+    handler, route_dir = await _register_dash_handler(
+        streaming_manager, provider_mock, mock_track, str(server.make_url("/drop"))
+    )
+
+    response = await handler(_dash_request(f"{route_dir}/init.mp4"))
+
+    assert response.status == 502
+    assert requests == ["/drop/mediatracks/ID/0.mp4"] * 3
+    provider_mock.logger.warning.assert_called_once()
+    warning = provider_mock.logger.warning.call_args[0]
+    message = warning[0] % warning[1:]
+    assert "123" in message
+    assert "init.mp4" in message
+    assert CDN_TOKEN not in message
+
+
+@pytest.mark.usefixtures("cdn_session")
+async def test_dash_segment_refused_by_cdn_is_not_retried(
+    streaming_manager: TidalStreamingManager,
+    provider_mock: Mock,
+    mock_track: Mock,
+    fake_cdn: tuple[TestServer, list[str]],
+) -> None:
+    """Test an HTTP 403 from the CDN is returned as 502 without asking again."""
+    server, requests = fake_cdn
+    handler, route_dir = await _register_dash_handler(
+        streaming_manager, provider_mock, mock_track, str(server.make_url("/forbidden"))
+    )
+
+    response = await handler(_dash_request(f"{route_dir}/3.mp4"))
+
+    assert response.status == 502
+    assert requests == ["/forbidden/mediatracks/ID/3.mp4"]
+    warning = provider_mock.logger.warning.call_args[0]
+    assert CDN_TOKEN not in warning[0] % warning[1:]
 
 
 async def test_get_stream_details_with_replaygain(

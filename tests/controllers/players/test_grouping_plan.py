@@ -123,6 +123,7 @@ class _World:
         ]
         view = PlayerView(
             player_id=player_id,
+            own_queue_id=player_id,
             name=f"Player {player_id}",
             type=values.pop("type", PlayerType.PLAYER),
             features=values.pop("features", frozenset({PlayerFeature.SET_MEMBERS})),
@@ -707,6 +708,50 @@ def test_a_member_that_prefers_native_grouping_groups_natively() -> None:
     world.protocols["sonos_b"] = replace(world.protocols["sonos_b"], prefers_native=True)
     world.players["b"] = replace(world.players["b"], preferred_output="airplay_b")
     assert _members(_decided(world, "s", ("b",))[0], "sonos_s") == [(("sonos_b",), ())]
+
+
+def test_a_member_that_prefers_native_grouping_joins_the_protocol_the_group_plays_on() -> None:
+    """A group playing on a protocol that groups takes such a member on that protocol."""
+    world = _World()
+    _mixed(world, leader_state=PLAYING, active_output="airplay_s", group_members=("s", "w"))
+    world.protocols["airplay_s"] = replace(
+        world.protocols["airplay_s"], group_members=("airplay_s", "airplay_w")
+    )
+    world.players["w"] = replace(world.players["w"], synced_to="s", active_output="airplay_w")
+    world.protocols["sonos_b"] = replace(world.protocols["sonos_b"], prefers_native=True)
+    assert _decided(world, "s", ("b",))[0] == [("airplay_s", ("airplay_b",), ())]
+
+
+def test_a_member_that_prefers_native_grouping_follows_a_batch_onto_a_protocol() -> None:
+    """A member asked after one that took the group onto a protocol joins that protocol too."""
+    world = _World()
+    _mixed(world)
+    world.protocols["sonos_b"] = replace(world.protocols["sonos_b"], prefers_native=True)
+    assert _decided(world, "s", ("w", "b"))[0] == [("airplay_s", ("airplay_w", "airplay_b"), ())]
+
+
+@pytest.mark.parametrize("way", ["no_grouping", "no_output"])
+def test_a_member_that_prefers_native_grouping_groups_natively_beside_a_protocol(
+    way: str,
+) -> None:
+    """
+    It groups natively when the group's protocol does not group, or it can not play on it.
+
+    :param way: What keeps it off the group's protocol.
+    """
+    world = _World()
+    _mixed(world, leader_state=PLAYING, active_output="airplay_s")
+    world.protocols["sonos_b"] = replace(world.protocols["sonos_b"], prefers_native=True)
+    if way == "no_grouping":
+        world.protocols["airplay_s"] = replace(world.protocols["airplay_s"], features=PLAYS)
+    else:
+        world.players["b"] = replace(
+            world.players["b"],
+            outputs=tuple(
+                replace(o, available=o.domain != "airplay") for o in world.players["b"].outputs
+            ),
+        )
+    assert _decided(world, "s", ("b",))[0] == [("sonos_s", ("sonos_b",), ())]
 
 
 def test_a_members_preferred_output_carries_it() -> None:

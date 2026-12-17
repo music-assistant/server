@@ -17,6 +17,7 @@ from music_assistant_models.config_entries import ProviderAccess
 from music_assistant_models.enums import ProviderSharing
 
 from music_assistant.constants import CONF_PROVIDER_ACCESS_MIGRATED, CONF_PROVIDERS
+from music_assistant.controllers.config import provider_access_migration
 from music_assistant.controllers.config.provider_access_migration import (
     _normalized_filter,
     migrate_provider_access,
@@ -26,6 +27,7 @@ from music_assistant.helpers.provider_access import visible_music_sources
 from tests.common import set_music_source_access
 
 if TYPE_CHECKING:
+    import pytest
     from music_assistant_models.auth import User
 
     from music_assistant.mass import MusicAssistant
@@ -222,6 +224,24 @@ async def test_builtin_source_is_skipped(mass: MusicAssistant) -> None:
     assert _access(mass, "builtin") is None
     assert _visible(mass, alice, ["builtin"]) == ["builtin"]
     assert _access(mass, "spotify--alice") is not None
+
+
+async def test_a_source_of_a_moved_provider_converts_before_it_is_installed(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A provider that moved to the community catalog has no manifest yet, but converts."""
+    monkeypatch.setattr(
+        provider_access_migration, "MOVED_PROVIDER_DOMAINS", frozenset({"moved_away"})
+    )
+    _prepare(mass, ["moved_away--alice"])
+    alice = await _add_user(mass, "alice", ["moved_away--alice"])
+    await _add_user(mass, "bob")
+
+    await migrate_provider_access(mass)
+
+    assert _access(mass, "moved_away--alice") == ProviderAccess(
+        owner=alice.user_id, sharing=ProviderSharing.EVERYONE
+    )
 
 
 async def test_existing_record_is_left_alone(mass: MusicAssistant) -> None:

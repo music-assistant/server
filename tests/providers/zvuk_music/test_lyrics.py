@@ -13,6 +13,7 @@ from music_assistant.providers.zvuk_music.provider import ZvukMusicProvider
 def _make_provider(lyrics_result: MagicMock | None) -> ZvukMusicProvider:
     """Create a ZvukMusicProvider mock with a preset lyrics result."""
     provider = Mock(spec=ZvukMusicProvider)
+    provider.logger = Mock()
     provider.client = Mock()
     provider.client.get_lyrics = AsyncMock(return_value=lyrics_result)
     provider.get_track_metadata = ZvukMusicProvider.get_track_metadata.__get__(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
@@ -296,6 +297,7 @@ class OpenSonicProvider(MusicProvider):
                     provider=self.instance_id,
                     name="Newest Podcast Episodes",
                     translation_key="episodes_recently_added",
+                    enabled_by_default=False,
                 )
             )
         if self._show_faves:
@@ -305,6 +307,7 @@ class OpenSonicProvider(MusicProvider):
                     provider=self.instance_id,
                     name="Starred Items",
                     translation_key="starred_items",
+                    enabled_by_default=False,
                 )
             )
         if self._show_new:
@@ -314,6 +317,7 @@ class OpenSonicProvider(MusicProvider):
                     provider=self.instance_id,
                     name="New Albums",
                     translation_key="recently_added_albums",
+                    enabled_by_default=False,
                 )
             )
         if self._show_played:
@@ -323,6 +327,7 @@ class OpenSonicProvider(MusicProvider):
                     provider=self.instance_id,
                     name="Most Played Albums",
                     translation_key="most_played_albums",
+                    enabled_by_default=False,
                 )
             )
         return recos
@@ -540,8 +545,7 @@ class OpenSonicProvider(MusicProvider):
                 if aid is not None and (album is None or album.item_id != aid):
                     album = await self.get_album(prov_album_id=aid)
                 self._set_loudness(entry)
-                lyrics: tuple[str, bool] | None = await self.get_track_lyrics(entry)
-                yield parse_track(self.logger, self.instance_id, entry, album=album, lyrics=lyrics)
+                yield parse_track(self.logger, self.instance_id, entry, album=album)
             offset += count
             results = await self.conn.search3(
                 query=query,
@@ -575,8 +579,7 @@ class OpenSonicProvider(MusicProvider):
         if sonic_album.song:
             for sonic_song in sonic_album.song:
                 self._set_loudness(sonic_song)
-                lyrics: tuple[str, bool] | None = await self.get_track_lyrics(sonic_song)
-                tracks.append(parse_track(self.logger, self.instance_id, sonic_song, lyrics=lyrics))
+                tracks.append(parse_track(self.logger, self.instance_id, sonic_song))
         return tracks
 
     @use_cache(3600 * 3)  # cache for 3 hours
@@ -670,6 +673,7 @@ class OpenSonicProvider(MusicProvider):
         async for episode in self.get_podcast_episodes(podcast_id):
             if episode.item_id == prov_episode_id:
                 return episode
+            await asyncio.sleep(0)  # yield to eventloop
         msg = f"Episode {prov_episode_id} not found"
         raise MediaNotFoundError(msg)
 

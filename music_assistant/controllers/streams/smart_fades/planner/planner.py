@@ -201,7 +201,7 @@ class SmartCrossFadePlanner(TransitionPlanner):
         """
         trigger = None
         if plan.tier is TransitionTier.QUICK_FADE:
-            # meter and tempo do not depend on the anchor, so a blend context whose
+            # meter, tempo and intro do not depend on the anchor, so a blend context whose
             # shipped candidate re-anchored into a quick fade lost its beat grid
             trigger = ctx.quick_fade_trigger or QuickFadeTrigger.BEAT_GRID
         reason = None

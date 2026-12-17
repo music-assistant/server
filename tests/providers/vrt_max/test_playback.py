@@ -33,7 +33,7 @@ from music_assistant.providers.vrt_max.provider import VrtMaxProvider
 EPISODE_ID = "/vrtmax/podcasts/radio-1/h/pod/1/1--ep/"
 
 
-def _episode(duration: int) -> PodcastEpisode:
+def _episode(duration: float) -> PodcastEpisode:
     """Build a minimal PodcastEpisode, as MA hands one to on_played."""
     return PodcastEpisode(
         item_id=EPISODE_ID,
@@ -189,6 +189,34 @@ async def test_on_played_fully_played_writes_total_duration(provider: VrtMaxProv
     )
 
     provider._client.post_resume_point.assert_awaited_once_with(target, 1800, "tok", total=1800)
+
+
+@pytest.mark.parametrize(("duration", "total"), [(1800, 1800), (1800.0, 1800), (1800.6, 1801)])
+async def test_on_played_writes_the_duration_of_the_episode_in_whole_seconds(
+    provider: VrtMaxProvider, duration: float, total: int
+) -> None:
+    """Without a duration from VRT the total is that of the episode, as the nearest second."""
+    provider._auth.enabled = True  # type: ignore[misc]
+    provider._auth.get_access_token = AsyncMock(  # type: ignore[method-assign]
+        return_value="tok"
+    )
+    target = VrtResumeTarget("mid", "name", 0)
+    provider._client.get_resume_target = AsyncMock(  # type: ignore[method-assign]
+        return_value=target
+    )
+    provider._client.post_resume_point = AsyncMock()  # type: ignore[method-assign]
+
+    await provider.on_played(
+        MediaType.PODCAST_EPISODE,
+        EPISODE_ID,
+        fully_played=True,
+        position=10,
+        media_item=_episode(duration=duration),
+    )
+
+    provider._client.post_resume_point.assert_awaited_once_with(target, total, "tok", total=total)
+    assert provider._client.post_resume_point.await_args is not None
+    assert type(provider._client.post_resume_point.await_args.kwargs["total"]) is int
 
 
 async def test_on_played_partial_writes_actual_position(provider: VrtMaxProvider) -> None:

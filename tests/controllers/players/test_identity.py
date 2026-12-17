@@ -903,7 +903,9 @@ async def test_protocol_that_takes_the_place_of_one_that_is_away_takes_its_choic
     await scenario.register(old)
     player_id = scenario.single_player(tv, old).player_id
     choices = ("preferred_output_protocol", "volume_control", "mute_control")
-    await scenario.configure_player(player_id, **dict.fromkeys(choices, "ap_old"))
+    # Seed the stored choices rather than making a new AirPlay control selection.
+    for key in choices:
+        scenario.mass.config.set_player_value(player_id, key, "ap_old")
     await scenario.unregister(old)
 
     new = airplay.protocol("ap_new", "TV", role="audio", identifiers=KITCHEN)

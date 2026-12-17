@@ -82,6 +82,10 @@ OUTPUT_FORMAT = AudioFormat(
     channels=2,
 )
 
+# FFmpeg layout names for the FLAC channel order Sendspin audio wider than stereo uses.
+# Left unnamed, FFmpeg reads 3 and 4 channels in another order.
+FLAC_ORDER_CHANNEL_LAYOUTS = {3: "3.0", 4: "quad", 5: "5.0", 6: "5.1", 7: "6.1", 8: "7.1"}
+
 # Source audio the clock bridge buffers before playback starts, to absorb network jitter.
 TARGET_LATENCY_MS = 500
 
@@ -230,7 +234,7 @@ class SendspinSources:
 
         Side-effect-free: streaming is requested from the client in
         on_source_selected, which the streams controller fires before this
-        method on the actual stream request (never on queue preload). Waits
+        method on every stream request. Waits
         for the selected source's first audio to declare its own format.
         """
         client = self._get_client(item_id)
@@ -243,12 +247,14 @@ class SendspinSources:
                 async with asyncio.timeout(COLD_START_TIMEOUT_S):
                     await session.pcm_received.wait()
             audio_format = session.output_format or OUTPUT_FORMAT
+        layout = FLAC_ORDER_CHANNEL_LAYOUTS.get(audio_format.channels)
         return StreamDetails(
             provider=self.provider.instance_id,
             item_id=item_id,
             audio_format=audio_format,
             media_type=media_type,
             stream_type=StreamType.CUSTOM,
+            extra_input_args=["-channel_layout", layout] if layout else [],
         )
 
     async def on_source_selected(
@@ -273,7 +279,7 @@ class SendspinSources:
                 if state.suppressed_autostart_claim == (owner_player_id, queue_session_id):
                     raise RuntimeError("Superseded autostart stream request")
                 autostart_queue_id = state.autostart_queue_id
-                if autostart_queue_id == owner_player_id:
+                if autostart_queue_id == self.mass.player_queues.queue_id_for(owner_player_id):
                     state.autostart_queue_id = None
                     state.autostart_queue_session_id = None
                     self._cancel_pending_autostart(source_id, cancel_running=False)
@@ -282,12 +288,14 @@ class SendspinSources:
                     if autostart_queue_id is not None:
                         autostart_session_id = (
                             state.autostart_queue_session_id
-                            or self._player_session_id(autostart_queue_id)
+                            or self._player_session_id(
+                                self.mass.player_queues.player_id_for(autostart_queue_id)
+                            )
                         )
                         state.autostart_queue_id = None
                         state.autostart_queue_session_id = None
                         state.suppressed_autostart_claim = (
-                            autostart_queue_id,
+                            self.mass.player_queues.player_id_for(autostart_queue_id),
                             autostart_session_id,
                         )
                     self._cancel_pending_autostart(source_id)
@@ -297,7 +305,7 @@ class SendspinSources:
                             # the player, so stopping the queue would leave the source
                             # published on it while resetting the queue we are preserving
                             await self.mass.players.deselect_source(
-                                autostart_queue_id,
+                                self.mass.player_queues.player_id_for(autostart_queue_id),
                                 provider_instance_id=self.provider.instance_id,
                                 source_id=source_id,
                                 playback_session_id=autostart_session_id,
@@ -305,7 +313,7 @@ class SendspinSources:
                         except (KeyError, PlayerCommandFailed, PlayerUnavailableError) as err:
                             self.logger.debug(
                                 "Failed to release autostart player %s: %s",
-                                autostart_queue_id,
+                                self.mass.player_queues.player_id_for(autostart_queue_id),
                                 err,
                             )
                 # Keep the running bridge when renderers reopen the URL for the same queue.
@@ -442,7 +450,7 @@ class SendspinSources:
         ) is None:
             return
         # the session publishes the source it was selected with, so hand it the new one
-        self.mass.players.refresh_source(session.owner_player_id, self._audio_source(client))
+        self.mass.players.audio_sources.refresh(session.owner_player_id, self._audio_source(client))
 
     def _get_client(self, client_id: str) -> SendspinClient | None:
         return self.provider.server_api.get_client(client_id)
@@ -505,7 +513,7 @@ class SendspinSources:
         store = self.provider.server_api.pairing_store
         if await store.record_by_client_id(client.client_id) is not None:
             return True
-        trusted = await store.trusted_unpaired(client.client_id)
+        trusted = await store.unpaired_approval(client.client_id)
         return trusted is not None and "source" in trusted.approved_roles
 
     def _request_reclaim(self, client_id: str, playback_session_id: str | None) -> bool:
@@ -676,7 +684,9 @@ class SendspinSources:
             await self.mass.player_queues.play_media(queue_id, uri, option=QueueOption.PLAY)
             completed = True
             if self._clients.get(client_id) is state and state.autostart_queue_id == queue_id:
-                state.autostart_queue_session_id = self._player_session_id(queue_id)
+                state.autostart_queue_session_id = self._player_session_id(
+                    self.mass.player_queues.player_id_for(queue_id)
+                )
         finally:
             if (
                 not completed
@@ -717,9 +727,11 @@ class SendspinSources:
 
         :param player_id: The player to read the session of.
         """
-        if (session := self.mass.players.get_audio_source_session(player_id)) is not None:
+        if (session := self.mass.players.audio_sources.get(player_id)) is not None:
             return session.playback_session_id
-        return self.mass.player_queues.queue_data(player_id).session_id
+        return self.mass.player_queues.queue_data(
+            self.mass.player_queues.queue_id_for(player_id)
+        ).session_id
 
     async def _resolve_autostart_target(self, client_id: str) -> tuple[str, str] | None:
         """Return the queue id and source uri to autostart, if the source is configured."""
@@ -748,7 +760,9 @@ class SendspinSources:
         target_id = (
             queue.queue_id
             if queue
-            else (player.synced_to or player.active_group or player.player_id)
+            else self.mass.player_queues.queue_id_for(
+                player.synced_to or player.active_group or player.player_id
+            )
         )
         return target_id, create_uri(MediaType.AUDIO_SOURCE, self.provider.instance_id, client_id)
 

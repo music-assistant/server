@@ -6,7 +6,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from music_assistant_models.enums import ExternalID
 
+from music_assistant.mass import MusicAssistant
 from music_assistant.providers.apple_music.media import AppleMusicMediaManager
+from tests.common import wait_for_cache_writes
 
 
 def _make_media_manager() -> tuple[AppleMusicMediaManager, MagicMock]:
@@ -30,6 +32,17 @@ def _make_media_manager() -> tuple[AppleMusicMediaManager, MagicMock]:
     provider.mass = mass
 
     return AppleMusicMediaManager(provider), api_mock
+
+
+@pytest.fixture
+async def cached_media_manager(
+    mass_minimal: MusicAssistant,
+) -> tuple[AppleMusicMediaManager, MagicMock]:
+    """Return a MediaManager backed by a real cache, together with its mock API client."""
+    await mass_minimal.cache._setup_database()
+    manager, api_mock = _make_media_manager()
+    manager.mass = mass_minimal
+    return manager, api_mock
 
 
 @pytest.mark.asyncio
@@ -71,6 +84,21 @@ async def test_get_track_by_isrc_not_found() -> None:
     result = await manager.get_track_by_external_id("USZZZ9999999", ExternalID.ISRC)
 
     assert result is None
+    api_mock.get_data.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_get_track_by_isrc_not_found_is_cached(
+    cached_media_manager: tuple[AppleMusicMediaManager, MagicMock],
+) -> None:
+    """Track lookup by an ISRC Apple Music does not have asks the API once, then the cache."""
+    manager, api_mock = cached_media_manager
+    api_mock.get_data.return_value = {"data": []}
+
+    assert await manager.get_track_by_external_id("USZZZ9999999", ExternalID.ISRC) is None
+    await wait_for_cache_writes(manager.mass)
+    assert await manager.get_track_by_external_id("USZZZ9999999", ExternalID.ISRC) is None
+
     api_mock.get_data.assert_called_once()
 
 
@@ -147,6 +175,21 @@ async def test_get_album_by_barcode() -> None:
     result = await manager.get_album_by_external_id("123456789012", ExternalID.BARCODE)
 
     assert result is not None
+
+
+@pytest.mark.asyncio
+async def test_get_album_by_upc_not_found_is_cached(
+    cached_media_manager: tuple[AppleMusicMediaManager, MagicMock],
+) -> None:
+    """Album lookup by a UPC Apple Music does not have asks the API once, then the cache."""
+    manager, api_mock = cached_media_manager
+    api_mock.get_data.return_value = {"data": []}
+
+    assert await manager.get_album_by_external_id("123456789012", ExternalID.BARCODE) is None
+    await wait_for_cache_writes(manager.mass)
+    assert await manager.get_album_by_external_id("123456789012", ExternalID.BARCODE) is None
+
+    api_mock.get_data.assert_called_once()
 
 
 @pytest.mark.asyncio

@@ -133,6 +133,8 @@ async def test_get_recommendations_returns_all_rows_without_backend_calls(
         "recently_added_albums",
         "most_played_albums",
     ]
+    # every row repeats a library row, so none is on by default
+    assert not any(folder.enabled_by_default for folder in result)
 
 
 @pytest.mark.asyncio

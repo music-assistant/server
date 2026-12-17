@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator
 from functools import partial
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from typing import Any, cast
+from unittest.mock import MagicMock, patch
 
 import pytest
 from aiosendspin.models import AudioCodec
@@ -25,45 +24,15 @@ from music_assistant_models.errors import QueueEmpty
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.constants import (
-    CONF_FLOW_MODE_SAMPLE_RATE,
-    FLOW_MODE_SAMPLE_RATE_48000,
-    FLOW_MODE_SAMPLE_RATE_96000,
-    FLOW_MODE_SAMPLE_RATE_BIT_PERFECT,
-    FLOW_MODE_SAMPLE_RATE_HIGHEST,
-    FLOW_MODE_SAMPLE_RATE_SMART,
-)
-from music_assistant.controllers.streams import StreamsController
+from music_assistant.constants import CONF_PLAYBACK_QUALITY, PlaybackQuality
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.models.player import PlayerMedia
+from music_assistant.providers.sendspin.multi_channel import SendspinMultiChannelPlayer
 from music_assistant.providers.sendspin.playback import SendspinPlaybackSession
-from music_assistant.providers.sendspin.player import (
-    CONF_PREFERRED_SENDSPIN_FORMAT,
-    SENDSPIN_FORMAT_AUTOMATIC,
-    SendspinPlayer,
-)
+from music_assistant.providers.sendspin.player import SendspinPlayer
 from music_assistant.providers.sendspin.provider import SendspinProvider
 from music_assistant.providers.squeezelite.bridge_role import SlimprotoBridgeRole
-from tests.common import MockProvider, attach_mock, mock_player_mass
-from tests.providers.sendspin.test_short_session_elapsed_anchor import _short_session
-
-_FLOW_MODES = (
-    FLOW_MODE_SAMPLE_RATE_SMART,
-    FLOW_MODE_SAMPLE_RATE_BIT_PERFECT,
-    FLOW_MODE_SAMPLE_RATE_48000,
-    FLOW_MODE_SAMPLE_RATE_96000,
-    FLOW_MODE_SAMPLE_RATE_HIGHEST,
-)
-_FLOW_MODE_PAIRS = [(leader, member) for leader in _FLOW_MODES for member in _FLOW_MODES]
-_HAND_OVER_MODES = (
-    FLOW_MODE_SAMPLE_RATE_BIT_PERFECT,
-    FLOW_MODE_SAMPLE_RATE_SMART,
-    FLOW_MODE_SAMPLE_RATE_48000,
-)
-_HAND_OVER_MODE_PAIRS = [(old, new) for old in _HAND_OVER_MODES for new in _HAND_OVER_MODES]
-
-if TYPE_CHECKING:
-    from music_assistant.models.player_protocol import PlayerProtocol
+from tests.common import offered_formats, pairs_of_every_codec
 
 PLAYER_ID = "client-1"
 MEMBER_ID = "client-2"
@@ -71,55 +40,55 @@ FLAC_48K = SupportedAudioFormat(codec=AudioCodec.FLAC, channels=2, sample_rate=4
 FLAC_44K = SupportedAudioFormat(codec=AudioCodec.FLAC, channels=2, sample_rate=44100, bit_depth=16)
 FLAC_96K = SupportedAudioFormat(codec=AudioCodec.FLAC, channels=2, sample_rate=96000, bit_depth=24)
 OPUS_48K = SupportedAudioFormat(codec=AudioCodec.OPUS, channels=2, sample_rate=48000, bit_depth=16)
+PCM_96K = SupportedAudioFormat(codec=AudioCodec.PCM, channels=2, sample_rate=96000, bit_depth=24)
 # a member that stays in the group when its leader leaves
-_OTHER_MEMBER: tuple[list[SupportedAudioFormat], str, SupportedAudioFormat | None] = (
+_OTHER_MEMBER: tuple[list[SupportedAudioFormat], str | None, SupportedAudioFormat | None] = (
     [FLAC_48K, FLAC_44K],
-    SENDSPIN_FORMAT_AUTOMATIC,
+    None,
     None,
 )
-# per member, leader first: its formats, its configured format and the format it asks for
+# per member, leader first: its formats, its playback quality and the format it asks for
 _MEMBER_SET_UPS: dict[
-    str, list[tuple[list[SupportedAudioFormat], str, SupportedAudioFormat | None]]
+    str, list[tuple[list[SupportedAudioFormat], str | None, SupportedAudioFormat | None]]
 ] = {
     "48k leader, 44.1/48k member": [
-        ([FLAC_48K], SENDSPIN_FORMAT_AUTOMATIC, None),
-        ([FLAC_48K, FLAC_44K], SENDSPIN_FORMAT_AUTOMATIC, None),
+        ([FLAC_48K], None, None),
+        ([FLAC_48K, FLAC_44K], None, None),
     ],
     "member asks 48k of 96/48k": [
-        ([FLAC_48K], SENDSPIN_FORMAT_AUTOMATIC, None),
-        ([FLAC_96K, FLAC_48K], SENDSPIN_FORMAT_AUTOMATIC, FLAC_48K),
+        ([FLAC_48K], None, None),
+        ([FLAC_96K, FLAC_48K], None, FLAC_48K),
     ],
     "member asks 44.1k of 48/44.1k": [
-        ([FLAC_48K], SENDSPIN_FORMAT_AUTOMATIC, None),
-        ([FLAC_48K, FLAC_44K], SENDSPIN_FORMAT_AUTOMATIC, FLAC_44K),
+        ([FLAC_48K], None, None),
+        ([FLAC_48K, FLAC_44K], None, FLAC_44K),
     ],
     "hi-res member": [
-        ([FLAC_48K], SENDSPIN_FORMAT_AUTOMATIC, None),
-        ([FLAC_48K, FLAC_96K, FLAC_44K], SENDSPIN_FORMAT_AUTOMATIC, None),
+        ([FLAC_48K], None, None),
+        ([FLAC_48K, FLAC_96K, FLAC_44K], None, None),
     ],
-    "hand-picked 48k member of 96/48k": [
-        ([FLAC_48K, FLAC_44K], SENDSPIN_FORMAT_AUTOMATIC, None),
-        ([FLAC_96K, FLAC_48K], "flac:48000:16:2", None),
+    "compressed member of 96/48k FLAC and Opus": [
+        ([FLAC_48K, FLAC_44K], None, None),
+        ([FLAC_96K, FLAC_48K, OPUS_48K], "compressed", None),
     ],
-    "hand-picked 96k leader": [
-        ([FLAC_48K, FLAC_96K], "flac:96000:24:2", None),
-        ([FLAC_48K, FLAC_44K], SENDSPIN_FORMAT_AUTOMATIC, None),
+    "uncompressed leader of 48k FLAC and 96k PCM": [
+        ([FLAC_48K, PCM_96K], "lossless_uncompressed", None),
+        ([FLAC_48K, FLAC_44K], None, None),
     ],
     "lossy leader, hi-res member": [
-        ([OPUS_48K, FLAC_44K], SENDSPIN_FORMAT_AUTOMATIC, None),
-        ([FLAC_96K, FLAC_48K], SENDSPIN_FORMAT_AUTOMATIC, None),
+        ([OPUS_48K, FLAC_44K], None, None),
+        ([FLAC_96K, FLAC_48K], None, None),
     ],
 }
 
 
 @pytest.mark.parametrize(
-    ("blends_items", "mixes_overlay", "bit_depth"),
-    [(False, False, 16), (True, False, 24), (False, True, 24)],
+    ("blends_items", "mixes_overlay"), [(False, False), (True, False), (False, True)]
 )
-async def test_session_that_mixes_audio_plays_in_all_the_bits(
-    monkeypatch: pytest.MonkeyPatch, blends_items: bool, mixes_overlay: bool, bit_depth: int
+async def test_session_that_mixes_audio_plays_in_the_bits_of_its_item(
+    monkeypatch: pytest.MonkeyPatch, blends_items: bool, mixes_overlay: bool
 ) -> None:
-    """A session that blends its items or mixes an overlay in has more bits than a 16-bit item."""
+    """A session that blends its items or mixes an overlay in has no more bits than its item."""
     flac_24 = SupportedAudioFormat(
         codec=AudioCodec.FLAC, channels=2, sample_rate=44100, bit_depth=24
     )
@@ -143,7 +112,7 @@ async def test_session_that_mixes_audio_plays_in_all_the_bits(
     session._start_mixes = session._get_start_mixes(media)
     await session._follow_session_sample_rate([PLAYER_ID])
 
-    assert player.session_bit_depth == bit_depth
+    assert player.session_bit_depth == 16
 
 
 async def test_session_follows_first_track_rate() -> None:
@@ -162,16 +131,22 @@ async def test_session_follows_first_track_rate() -> None:
     assert role.preferred_format == SendspinAudioFormat(44100, 16, 2)
 
 
-async def test_explicit_format_is_not_overridden() -> None:
-    """An explicitly configured Sendspin format wins over the session sample rate."""
-    player, role = _player([FLAC_44K, FLAC_48K], preferred_format="flac:48000:16:2")
+async def test_playback_quality_picks_the_codec_the_session_rate_plays_in() -> None:
+    """A level picks its codec out of the client's formats, at the session sample rate."""
+    pcm_44k = SupportedAudioFormat(
+        codec=AudioCodec.PCM, channels=2, sample_rate=44100, bit_depth=24
+    )
+    player, role = _player(
+        [FLAC_48K, FLAC_44K, PCM_96K, pcm_44k], playback_quality="lossless_uncompressed"
+    )
     session = _session(player, sample_rate=44100)
 
     await session._follow_session_sample_rate([PLAYER_ID])
     pcm_format, _ = session._select_session_pcm_formats()
 
-    assert pcm_format.sample_rate == 48000
-    assert role.preferred_format == SendspinAudioFormat(48000, 16, 2)
+    assert pcm_format.sample_rate == 44100
+    assert role.preferred_codec == AudioCodec.PCM
+    assert role.preferred_format == SendspinAudioFormat(44100, 24, 2)
 
 
 async def test_rate_missing_in_top_codec_keeps_client_default() -> None:
@@ -188,12 +163,12 @@ async def test_rate_missing_in_top_codec_keeps_client_default() -> None:
 
 
 def test_supported_rates_follow_the_codec_in_use() -> None:
-    """Only rates of the client's top codec, or of an explicit format, are reported."""
-    automatic, _ = _player([OPUS_48K, FLAC_44K])
-    explicit, _ = _player([OPUS_48K, FLAC_44K], preferred_format="flac:44100:16:2")
+    """Only rates of the codec of the playback quality, by default the top codec, are reported."""
+    by_default, _ = _player([OPUS_48K, FLAC_44K])
+    lossless, _ = _player([OPUS_48K, FLAC_44K], playback_quality="lossless_compressed")
 
-    assert automatic.supported_sample_rates == [(48000, 16)]
-    assert explicit.supported_sample_rates == [(44100, 16)]
+    assert by_default.get_supported_sample_rates() == [(48000, 16)]
+    assert lossless.get_supported_sample_rates() == [(44100, 16)]
 
 
 async def test_session_without_queue_item_returns_to_client_default() -> None:
@@ -210,11 +185,116 @@ async def test_session_without_queue_item_returns_to_client_default() -> None:
     assert role._state().preferred_format_override is None
 
 
-async def test_unlisted_explicit_format_reports_client_rates() -> None:
-    """An explicit format the client no longer lists does not limit the supported rates."""
-    player, _ = _player([FLAC_48K, FLAC_44K], preferred_format="flac:96000:24:2")
+async def test_level_the_client_does_not_offer_reports_its_top_codec_rates() -> None:
+    """A level whose codec the client does not offer reports the rates of the client's codec."""
+    player, _ = _player([FLAC_48K, FLAC_44K], playback_quality="compressed")
 
-    assert player.supported_sample_rates == [(44100, 16), (48000, 16)]
+    assert player.get_supported_sample_rates() == [(44100, 16), (48000, 16)]
+
+
+@pytest.mark.parametrize(
+    ("formats", "playback_quality", "levels", "default", "pairs"),
+    [
+        (
+            [OPUS_48K, FLAC_44K],
+            None,
+            [
+                (PlaybackQuality.COMPRESSED, ContentType.OPUS),
+                (PlaybackQuality.LOSSLESS_COMPRESSED, ContentType.FLAC),
+            ],
+            PlaybackQuality.COMPRESSED,
+            [(48000, 16)],
+        ),
+        (
+            [OPUS_48K, FLAC_44K],
+            "lossless_compressed",
+            [
+                (PlaybackQuality.COMPRESSED, ContentType.OPUS),
+                (PlaybackQuality.LOSSLESS_COMPRESSED, ContentType.FLAC),
+            ],
+            PlaybackQuality.COMPRESSED,
+            [(44100, 16)],
+        ),
+        (
+            [FLAC_96K, FLAC_48K, PCM_96K, OPUS_48K],
+            "lossless_compressed",
+            [
+                (PlaybackQuality.LOSSLESS_COMPRESSED, ContentType.FLAC),
+                (PlaybackQuality.LOSSLESS_UNCOMPRESSED, ContentType.PCM),
+                (PlaybackQuality.COMPRESSED, ContentType.OPUS),
+            ],
+            PlaybackQuality.LOSSLESS_COMPRESSED,
+            [(48000, 16), (96000, 24)],
+        ),
+        (
+            [FLAC_48K, FLAC_44K],
+            "compressed",
+            [(PlaybackQuality.LOSSLESS_COMPRESSED, ContentType.FLAC)],
+            PlaybackQuality.LOSSLESS_COMPRESSED,
+            [(44100, 16), (48000, 16)],
+        ),
+    ],
+)
+def test_formats_of_a_connected_client(
+    formats: list[SupportedAudioFormat],
+    playback_quality: str | None,
+    levels: list[tuple[PlaybackQuality, ContentType]],
+    default: PlaybackQuality,
+    pairs: list[tuple[int, int]],
+) -> None:
+    """A client offers the levels of its codecs, each in the pairs of the codec it is streamed in."""
+    player, _ = _player(formats, playback_quality=playback_quality)
+
+    assert offered_formats(player) == {
+        "levels": levels,
+        "default": default,
+        "declares_rates": True,
+        "pairs": pairs_of_every_codec(pairs),
+    }
+
+
+def test_formats_of_a_disconnected_client() -> None:
+    """A client that is not connected offers no levels, in 44.1 kHz/16 bit."""
+    player, _ = _player([FLAC_48K])
+    cast("MagicMock", player.api).roles_by_family.return_value = []
+
+    assert offered_formats(player) == {
+        "levels": [],
+        "default": PlaybackQuality.LOSSLESS_COMPRESSED,
+        "declares_rates": True,
+        "pairs": pairs_of_every_codec([(44100, 16)]),
+    }
+
+
+@pytest.mark.parametrize(
+    ("speaker_formats", "pairs"),
+    [
+        ([[FLAC_48K], [FLAC_44K, FLAC_96K]], [(44100, 16), (48000, 16), (96000, 24)]),
+        ([], [(44100, 16)]),
+    ],
+)
+def test_formats_of_a_multi_channel_player(
+    speaker_formats: list[list[SupportedAudioFormat]], pairs: list[tuple[int, int]]
+) -> None:
+    """A multi channel player plays the pairs its speakers play in the codec they are streamed in."""
+    player, _ = _player([FLAC_48K, OPUS_48K])
+    multi_channel = SendspinMultiChannelPlayer.__new__(SendspinMultiChannelPlayer)
+    multi_channel.__dict__.update(player.__dict__)
+    speaker_roles = [
+        (f"speaker-{index}", _player(formats, player_id=f"speaker-{index}")[1])
+        for index, formats in enumerate(speaker_formats)
+    ]
+
+    with patch.object(SendspinMultiChannelPlayer, "_speaker_roles", return_value=speaker_roles):
+        assert offered_formats(multi_channel) == {
+            "levels": [
+                (PlaybackQuality.LOSSLESS_COMPRESSED, ContentType.FLAC),
+                (PlaybackQuality.COMPRESSED, ContentType.OPUS),
+            ],
+            "default": PlaybackQuality.LOSSLESS_COMPRESSED,
+            "declares_rates": True,
+            "pairs": pairs_of_every_codec(pairs),
+        }
 
 
 async def test_late_joining_member_follows_session_rate() -> None:
@@ -231,22 +311,28 @@ async def test_late_joining_member_follows_session_rate() -> None:
 
 
 @pytest.mark.parametrize(
-    ("flow_mode", "expected_rate"),
-    [(FLOW_MODE_SAMPLE_RATE_SMART, 48000), (FLOW_MODE_SAMPLE_RATE_BIT_PERFECT, 44100)],
+    ("session_rate", "item_rate", "expected_rate"),
+    [
+        # a later item with a lower rate plays in the session's higher rate
+        (48000, 44100, 48000),
+        # a later item with a higher rate switches the session up to it
+        (44100, 96000, 96000),
+    ],
 )
-async def test_only_bit_perfect_switches_down_to_a_later_lower_rate_item(
-    flow_mode: str, expected_rate: int
+async def test_a_later_item_switches_the_session_only_up(
+    session_rate: int, item_rate: int, expected_rate: int
 ) -> None:
-    """Smart keeps a session's higher rate for a lower-rate later item, bit-perfect follows it."""
-    player, role = _player([FLAC_48K, FLAC_44K], flow_mode=flow_mode)
-    session = await _start_session(player, 48000)
+    """A later item of a session played item by item switches its rate only up."""
+    player, role = _player([FLAC_96K, FLAC_48K, FLAC_44K])
+    session = await _start_session(player, session_rate)
 
-    session._item_streamdetails = _flow_item("later", 44100).streamdetails
+    session._item_streamdetails = _flow_item("later", item_rate).streamdetails
     sample_rate = await session._later_item_sample_rate(session._item_streamdetails)
     await session._follow_session_sample_rate([PLAYER_ID], later_item=True)
 
     assert sample_rate == expected_rate
-    assert role.preferred_format == SendspinAudioFormat(expected_rate, 16, 2)
+    assert role.preferred_format is not None
+    assert role.preferred_format.sample_rate == expected_rate
 
 
 async def test_a_bridge_keeps_the_session_format_for_a_later_item() -> None:
@@ -310,10 +396,10 @@ async def test_group_of_48k_members_stays_at_48k() -> None:
 
 
 async def test_group_session_does_not_go_above_the_track_rate() -> None:
-    """A member with a configured 96 kHz format does not lift a 44.1 kHz track above 48 kHz."""
+    """A member whose level only plays 96 kHz does not lift a 44.1 kHz track above 48 kHz."""
     leader, _ = _player([FLAC_48K])
     member, member_role = _player(
-        [FLAC_48K, FLAC_96K], player_id=MEMBER_ID, preferred_format="flac:96000:24:2"
+        [FLAC_48K, PCM_96K], player_id=MEMBER_ID, playback_quality="lossless_uncompressed"
     )
     _group(leader, member)
     session = _session(leader, sample_rate=44100)
@@ -356,9 +442,9 @@ async def test_lossy_member_counts_with_at_most_48k(monkeypatch: pytest.MonkeyPa
     assert pcm_format.sample_rate == 48000
 
 
-async def test_hand_picked_leader_format_does_not_cap_the_group() -> None:
-    """A leader with a configured 48 kHz format keeps it, while the group runs at 96 kHz."""
-    leader, leader_role = _player([FLAC_48K, FLAC_96K], preferred_format="flac:48000:16:2")
+async def test_compressed_leader_does_not_cap_the_group() -> None:
+    """A leader set to the compressed level plays Opus at 48 kHz, while the group runs at 96 kHz."""
+    leader, leader_role = _player([FLAC_48K, FLAC_96K, OPUS_48K], playback_quality="compressed")
     member, _ = _player([FLAC_48K, FLAC_96K], player_id=MEMBER_ID)
     _group(leader, member)
     session = _session(leader, sample_rate=96000)
@@ -366,6 +452,7 @@ async def test_hand_picked_leader_format_does_not_cap_the_group() -> None:
     await session._follow_session_sample_rate([PLAYER_ID, MEMBER_ID])
     pcm_format, _ = session._select_session_pcm_formats()
 
+    assert leader_role.preferred_codec == AudioCodec.OPUS
     assert leader_role.preferred_format == SendspinAudioFormat(48000, 16, 2)
     assert pcm_format.sample_rate == 96000
 
@@ -424,15 +511,15 @@ async def test_consecutive_44k_tracks_flow_without_restart() -> None:
     assert await _flow_items_played(leader, [44100, 44100, 44100]) == ["0", "1", "2"]
 
 
-async def test_higher_track_rate_a_member_plays_restarts_the_flow() -> None:
-    """A 96 kHz track restarts the flow when a member plays 96 kHz."""
+async def test_higher_track_rate_a_member_plays_keeps_the_flow() -> None:
+    """A 96 kHz track plays on in the flow's first rate, also when a member plays 96 kHz."""
     leader, _ = _player([FLAC_48K])
     member, _ = _player([FLAC_48K, FLAC_44K], player_id=MEMBER_ID)
     hires_member, _ = _player([FLAC_48K, FLAC_96K], player_id="client-3")
     _group(leader, member, hires_member)
 
-    assert await _flow_items_played(leader, [44100, 44100, 96000]) == ["0", "1"]
-    assert await _flow_items_played(leader, [48000, 48000, 96000]) == ["0", "1"]
+    assert await _flow_items_played(leader, [44100, 44100, 96000]) == ["0", "1", "2"]
+    assert await _flow_items_played(leader, [48000, 48000, 96000]) == ["0", "1", "2"]
 
 
 async def test_higher_track_rate_no_member_plays_keeps_the_flow() -> None:
@@ -444,89 +531,33 @@ async def test_higher_track_rate_no_member_plays_keeps_the_flow() -> None:
     assert await _flow_items_played(leader, [48000, 96000, 44100]) == ["0", "1", "2"]
 
 
-async def test_96k_track_lifts_a_44k_flow_to_48k_as_for_a_lone_player() -> None:
-    """A 96 kHz track restarts a 44.1 kHz flow at 48 kHz, as for a lone 44.1/48 kHz player."""
+async def test_96k_track_plays_on_in_a_44k_flow_as_for_a_lone_player() -> None:
+    """A 96 kHz track plays on in a 44.1 kHz flow, as for a lone 44.1/48 kHz player."""
     leader, _ = _player([FLAC_48K])
     member, _ = _player([FLAC_48K, FLAC_44K], player_id=MEMBER_ID)
     _group(leader, member)
     lone_player, _ = _player([FLAC_48K, FLAC_44K], player_id="client-3")
 
-    assert await _flow_items_played(leader, [44100, 96000]) == ["0"]
-    assert await _flow_items_played(lone_player, [44100, 96000]) == ["0"]
+    assert await _flow_items_played(leader, [44100, 96000]) == ["0", "1"]
+    assert await _flow_items_played(lone_player, [44100, 96000]) == ["0", "1"]
+    # a session that starts with that track runs at 48 kHz
     assert (await _start_session(leader, 96000))._pcm_format.sample_rate == 48000
     assert (await _start_session(lone_player, 96000))._pcm_format.sample_rate == 48000
 
 
 async def test_predicted_rate_is_the_rate_a_session_start_picks() -> None:
-    """For every member set-up and rate setting, the predicted rate is what a session start picks."""
+    """For every member set-up, the predicted rate is what a session start picks."""
     for name, members in _MEMBER_SET_UPS.items():
-        for leader_mode, member_mode in _FLOW_MODE_PAIRS:
-            modes = [leader_mode] + [member_mode] * (len(members) - 1)
-            leader = _group_of(members, modes)[0]
-            for previous_rate in (44100, 96000):
-                for item_rate in (32000, 44100, 48000, 88200, 96000, 192000):
-                    running = await _start_session(leader, previous_rate)
-                    current = running._pcm_format.sample_rate
-                    item = _flow_item("next", item_rate)
+        leader = _group_of(members)[0]
+        for previous_rate in (44100, 96000):
+            for item_rate in (32000, 44100, 48000, 88200, 96000, 192000):
+                running = await _start_session(leader, previous_rate)
+                item = _flow_item("next", item_rate)
 
-                    predicted = await running.get_session_sample_rate(item.streamdetails)
-                    restarts = await _flow_restart(running)(item.streamdetails)
-                    started = (await _start_session(leader, item_rate))._pcm_format.sample_rate
+                predicted = await running.get_session_sample_rate(item.streamdetails)
+                started = (await _start_session(leader, item_rate))._pcm_format.sample_rate
 
-                    case = (name, leader_mode, member_mode, previous_rate, item_rate)
-                    assert predicted == started, case
-                    assert restarts == _restart_due(started, current, leader_mode), case
-
-
-async def test_restart_decision_follows_the_group_after_a_hand_over() -> None:
-    """After a hand-over, a flow restarts as the group that plays on would decide."""
-    for name, members in _MEMBER_SET_UPS.items():
-        for old_mode, new_mode in _HAND_OVER_MODE_PAIRS:
-            for previous_rate in (44100, 96000):
-                old_leader, new_leader, other = _group_of(
-                    [*members, _OTHER_MEMBER], [old_mode, new_mode, FLOW_MODE_SAMPLE_RATE_SMART]
-                )
-                running = await _start_session(old_leader, previous_rate)
-                current = running._pcm_format.sample_rate
-                flow_restart = _flow_restart(running)
-                await _hand_over(running, old_leader, new_leader, other)
-                for item_rate in (32000, 44100, 48000, 88200, 96000, 192000):
-                    item = _flow_item("next", item_rate)
-
-                    restarts = await flow_restart(item.streamdetails)
-                    started = (await _start_session(new_leader, item_rate))._pcm_format
-
-                    case = (name, old_mode, new_mode, previous_rate, item_rate)
-                    assert restarts == _restart_due(started.sample_rate, current, new_mode), case
-
-
-async def test_flow_restarts_by_the_mode_of_the_leader_that_plays_on() -> None:
-    """A 48 kHz flow handed from a bit-perfect leader to a smart one plays on into 44.1 kHz."""
-    leader, _ = _player([FLAC_48K], flow_mode=FLOW_MODE_SAMPLE_RATE_BIT_PERFECT)
-    member, _ = _player([FLAC_48K, FLAC_44K], player_id=MEMBER_ID)
-    _group(leader, member)
-    played_with_bit_perfect_leader = await _flow_items_played(leader, [48000, 44100])
-    session = await _start_session(leader, 48000)
-    flow_restart = _flow_restart(session)
-    await _hand_over(session, leader, member)
-
-    played = await _flow_items_played(
-        leader, [48000, 44100], flow_rate=48000, flow_restart=flow_restart
-    )
-
-    assert played_with_bit_perfect_leader == ["0"]
-    assert played == ["0", "1"]
-
-
-async def test_fixed_rate_leader_restarts_for_a_rate_a_member_plays() -> None:
-    """A leader fixed at 48 kHz restarts a 48 kHz flow for a 96 kHz track a member plays."""
-    leader, _ = _player([FLAC_96K, FLAC_48K], flow_mode=FLOW_MODE_SAMPLE_RATE_48000)
-    member, _ = _player([FLAC_48K, FLAC_96K], player_id=MEMBER_ID)
-    _group(leader, member)
-
-    assert await _flow_items_played(leader, [48000, 96000]) == ["0"]
-    assert (await _start_session(leader, 96000))._pcm_format.sample_rate == 96000
-    assert await _flow_items_played(leader, [48000, 48000, 44100]) == ["0", "1", "2"]
+                assert predicted == started, (name, previous_rate, item_rate)
 
 
 async def test_session_follows_the_rate_the_audio_arrives_in() -> None:
@@ -548,63 +579,6 @@ async def test_session_follows_the_rate_the_audio_arrives_in() -> None:
     assert member_role.preferred_format == SendspinAudioFormat(96000, 24, 2)
     assert pcm_format.sample_rate == 48000
     assert predicted == 48000
-
-
-async def test_playback_hands_its_flow_its_restart_decision(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A playback hands its flow stream its restart decision, which is no once it ended."""
-    session = _short_session(monkeypatch)
-    session.playback_task = None
-
-    await session._run_playback(MagicMock())
-
-    get_stream = cast("MagicMock", session.player.mass.streams.get_stream)
-    flow_restart = get_stream.call_args.kwargs["flow_restart"]
-    assert await flow_restart(_flow_item("next", 96000).streamdetails) is False
-
-
-def test_raw_stream_hands_its_flow_what_the_consumer_asks() -> None:
-    """The raw PCM stream of a queue hands its flow what the consumer asks for a next item."""
-    controller: Any = StreamsController.__new__(StreamsController)
-    controller.mass = MagicMock()
-    source_protocol = controller.mass.players.get_player.return_value.own_protocol
-    source_protocol.get_shared_stream.return_value = None
-    controller.audio = MagicMock()
-    controller._get_live_audio_source_session = MagicMock(return_value=None)
-    controller._get_flow_start_item = MagicMock()
-    controller._update_audio_processing_context = MagicMock()
-    controller._count_as_output_stream = lambda stream: stream
-    flow_restart = AsyncMock(return_value=False)
-    media = PlayerMedia(uri="track-1", source_id="queue-1", queue_item_id="item-1")
-
-    controller.get_stream(
-        media,
-        AudioFormat(content_type=ContentType.PCM_F32LE, sample_rate=48000),
-        player_id=PLAYER_ID,
-        force_flow_mode=True,
-        flow_restart=flow_restart,
-    )
-
-    flow_kwargs = controller.audio.get_queue_flow_stream.call_args.kwargs
-    assert flow_kwargs["flow_restart"] is flow_restart
-
-
-async def test_flow_of_an_ended_session_does_not_restart() -> None:
-    """A flow whose session has ended plays on at its rate instead of restarting."""
-    leader, _ = _player([FLAC_48K])
-    member, _ = _player([FLAC_48K, FLAC_44K, FLAC_96K], player_id=MEMBER_ID)
-    _group(leader, member)
-    session = await _start_session(leader, 44100)
-    flow_restart = _flow_restart(session)
-    assert await flow_restart(_flow_item("next", 96000).streamdetails) is True
-
-    session.playback_task = None
-    items = await _flow_items_played(
-        leader, [44100, 96000, 96000], flow_rate=44100, flow_restart=flow_restart
-    )
-
-    assert items == ["0", "1", "2"]
 
 
 def test_player_role_keeps_the_requested_format() -> None:
@@ -641,72 +615,11 @@ async def test_member_asking_48k_keeps_the_flow_at_96k_tracks() -> None:
     assert await _flow_items_played(leader, [96000, 96000]) == ["0", "1"]
 
 
-async def test_flow_follows_the_session_handed_to_a_new_leader() -> None:
-    """After its leader leaves, a flow restarts by the rates of the group that plays on."""
-    leader, _ = _player([FLAC_48K])
-    member, _ = _player([FLAC_48K, FLAC_44K], player_id=MEMBER_ID)
-    _group(leader, member)
-    session = await _start_session(leader, 44100)
-    flow_restart = _flow_restart(session)
-    await _hand_over(session, leader, member)
-
-    played = await _flow_items_played(
-        leader, [44100, 44100, 44100], flow_rate=44100, flow_restart=flow_restart
-    )
-    # the departed leader plays something on its own while the group plays on
-    solo = await _start_session(leader, 48000)
-    _flow_restart(solo)
-    played_after_solo = await _flow_items_played(
-        leader, [44100, 44100, 44100], flow_rate=44100, flow_restart=flow_restart
-    )
-
-    assert played == ["0", "1", "2"]
-    assert played_after_solo == ["0", "1", "2"]
-
-
-async def test_group_of_48k_members_restarts_as_its_leader_alone() -> None:
-    """A group of 48 kHz members takes the same restart decisions as its leader's rates."""
-    leader, _ = _player([FLAC_48K])
-    member, _ = _player([OPUS_48K], player_id=MEMBER_ID)
-    _group(leader, member)
-    session = _session(leader, sample_rate=44100)
-    await session._follow_session_sample_rate([PLAYER_ID, MEMBER_ID])
-    pcm_format, _ = session._select_session_pcm_formats()
-    flow_restart = _flow_restart(session)
-    audio = leader.mass.streams.audio
-    supported = sorted({rate for rate, _ in leader.get_supported_sample_rates()})
-
-    for next_rate in (22050, 44100, 48000, 88200, 96000, 192000):
-        item = _flow_item("next", next_rate)
-        decisions = [
-            await flow_restart(item.streamdetails),
-            audio._flow_stream_needs_restart(
-                cast("Any", item),
-                pcm_format,
-                supported,
-                FLOW_MODE_SAMPLE_RATE_SMART,
-                is_first_track=False,
-            ),
-        ]
-        assert decisions == [False, False], next_rate
-
-
-async def test_flow_of_other_players_follows_their_supported_rates() -> None:
-    """A player outside a Sendspin group restarts its flow by its own supported rates."""
-    mass = mock_player_mass()
-    _, protocol = attach_mock(MockProvider("test", mass=mass), "renderer-1")
-    protocol._attr_supported_sample_rates = [(48000, 16), (96000, 24)]
-
-    assert await _flow_items_played(protocol, [44100, 48000, 44100], 48000) == ["0", "1", "2"]
-    assert await _flow_items_played(protocol, [44100, 48000, 96000], 48000) == ["0", "1"]
-
-
 def _player(
     formats: list[SupportedAudioFormat],
     *,
     player_id: str = PLAYER_ID,
-    preferred_format: str = SENDSPIN_FORMAT_AUTOMATIC,
-    flow_mode: str = FLOW_MODE_SAMPLE_RATE_SMART,
+    playback_quality: str | None = None,
 ) -> tuple[SendspinPlayer, PlayerV1Role]:
     """Build an un-initialized SendspinPlayer around a real player role."""
     client = MagicMock(client_id=player_id)
@@ -722,10 +635,7 @@ def _player(
     audio.mass.config.get_player_dsp_config = MagicMock(  # type: ignore[method-assign]
         return_value=MagicMock(enabled=False)
     )
-    config_values = {
-        CONF_PREFERRED_SENDSPIN_FORMAT: preferred_format,
-        CONF_FLOW_MODE_SAMPLE_RATE: flow_mode,
-    }
+    config_values = {CONF_PLAYBACK_QUALITY: playback_quality}
     player = SendspinPlayer.__new__(SendspinPlayer)
     player._protocol_id = player_id
     player._player = None
@@ -744,28 +654,24 @@ def _player(
     player.mass = MagicMock()
     player.mass.streams.audio = audio
     player.mass.players.get_player.return_value = player
+    player.mass.config.get_protocol_value.side_effect = lambda _protocol_id, key, default=None: (
+        config_values.get(key, default)
+    )
     return player, role
 
 
 def _group_of(
-    members: list[tuple[list[SupportedAudioFormat], str, SupportedAudioFormat | None]],
-    modes: list[str],
+    members: list[tuple[list[SupportedAudioFormat], str | None, SupportedAudioFormat | None]],
 ) -> list[SendspinPlayer]:
     """
     Return the players of a new group set up as described, leader first.
 
-    :param members: Per player its formats, its configured format and the format it asks for.
-    :param modes: Per player its sample rate setting.
+    :param members: Per player its formats, its playback quality and the format it asks for.
     """
     players = []
-    for index, ((formats, preferred_format, requested), mode) in enumerate(
-        zip(members, modes, strict=True)
-    ):
+    for index, (formats, playback_quality, requested) in enumerate(members):
         player, role = _player(
-            formats,
-            player_id=f"client-{index}",
-            preferred_format=preferred_format,
-            flow_mode=mode,
+            formats, player_id=f"client-{index}", playback_quality=playback_quality
         )
         if requested is not None:
             role.on_initial_client_state(
@@ -786,27 +692,15 @@ def _group(*players: SendspinPlayer) -> None:
         cast("MagicMock", player.mass).players.get_player.side_effect = players_by_id.get
 
 
-async def _flow_items_played(
-    protocol: PlayerProtocol,
-    item_rates: list[int],
-    flow_rate: int | None = None,
-    flow_restart: Callable[[StreamDetails], Awaitable[bool]] | None = None,
-) -> list[str]:
+async def _flow_items_played(leader: SendspinPlayer, item_rates: list[int]) -> list[str]:
     """
-    Return the items a flow stream for a protocol plays before it ends or restarts.
+    Return the items the flow stream of a Sendspin session plays before it ends.
 
-    :param protocol: The protocol that consumes the flow stream.
+    :param leader: The player that leads the group the flow stream plays on.
     :param item_rates: The sample rates of the queue items, from the first on.
-    :param flow_rate: The rate of the flow stream; by default the rate of the Sendspin
-        session of the protocol for the first item.
-    :param flow_restart: What decides whether the flow restarts for a next item; by default
-        that of the Sendspin session started for the first item.
     """
     items = [_flow_item(str(index), rate) for index, rate in enumerate(item_rates)]
-    if flow_rate is None:
-        session = await _start_session(cast("SendspinPlayer", protocol), item_rates[0])
-        flow_rate = session._pcm_format.sample_rate
-        flow_restart = _flow_restart(session)
+    session = await _start_session(leader, item_rates[0])
 
     async def _load_next(_queue_id: str, current_id: str) -> Any:
         if (index := int(current_id) + 1) < len(items):
@@ -832,14 +726,8 @@ async def _flow_items_played(
         overlay_enabled=False,
         overlay_source=None,
     )
-    pcm_format = AudioFormat(content_type=ContentType.PCM_F32LE, sample_rate=flow_rate)
     async for _chunk in audio.get_queue_flow_stream(
-        cast("Any", queue),
-        cast("Any", items[0]),
-        pcm_format,
-        session_id="session-1",
-        protocol_player=protocol,
-        flow_restart=flow_restart,
+        cast("Any", queue), cast("Any", items[0]), session._pcm_format, session_id="session-1"
     ):
         pass
     return [entry.queue_item_id for entry in queue_data.flow_mode_stream_log]
@@ -860,52 +748,6 @@ async def _start_session(leader: SendspinPlayer, sample_rate: int) -> SendspinPl
     session._pcm_format, session._sendspin_pcm_format = session._select_session_pcm_formats()
     leader.playback_session = session
     return session
-
-
-def _flow_restart(
-    session: SendspinPlaybackSession,
-) -> Callable[[StreamDetails], Awaitable[bool]]:
-    """
-    Return what the flow stream of a session asks, with the session playing in this task.
-
-    :param session: The session that opens the flow stream.
-    """
-    session.playback_task = cast("asyncio.Task[None]", asyncio.current_task())
-    return session._flow_restart_of_this_playback()
-
-
-async def _hand_over(
-    session: SendspinPlaybackSession,
-    old_leader: SendspinPlayer,
-    new_leader: SendspinPlayer,
-    *others: SendspinPlayer,
-) -> None:
-    """
-    Hand a session over as a leader leaving its group does.
-
-    :param session: The session of the group.
-    :param old_leader: The leader that leaves the group.
-    :param new_leader: The member that leads the group from now on.
-    :param others: The other members that stay in the group.
-    """
-    _group(old_leader)
-    _group(new_leader, *others)
-    await session.transfer_to(new_leader)
-    new_leader.playback_session = session
-    old_leader.playback_session = SendspinPlaybackSession(old_leader)
-
-
-def _restart_due(started_rate: int, stream_rate: int, leader_mode: str) -> bool:
-    """
-    Return whether a flow is due to restart when a new session would start at a rate.
-
-    :param started_rate: The rate a session starting with the next item runs at.
-    :param stream_rate: The rate the flow runs at.
-    :param leader_mode: The sample rate setting of the leader of the group.
-    """
-    if leader_mode == FLOW_MODE_SAMPLE_RATE_BIT_PERFECT:
-        return started_rate != stream_rate
-    return started_rate > stream_rate
 
 
 def _flow_item(item_id: str, sample_rate: int) -> SimpleNamespace:

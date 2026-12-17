@@ -192,7 +192,7 @@ def build_stream_metadata(item: LiveItem | None, at: float) -> StreamMetadata | 
         artist=item.subtitle,
         image_url=NOW_PLAYING_IMAGE_URL.format(image_id=item.image_id) if item.image_id else None,
         duration=item.end - item.start if item.end else None,
-        elapsed_time=max(0, int(at - item.start - STREAM_DELAY)),
+        elapsed_time=max(0, at - item.start - STREAM_DELAY),
         elapsed_time_last_updated=at,
     )
 

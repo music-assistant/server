@@ -206,6 +206,7 @@ class AudioMuseAiPlugin(PluginProvider):
                 name="Inspired by recently played",
                 translation_key="inspired_by_recently_played",
                 icon="mdi-shimmer",
+                enabled_by_default=True,
             ),
         ]
 

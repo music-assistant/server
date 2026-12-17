@@ -108,6 +108,7 @@ def _music_provider(instance: str, has_slot: bool = True) -> MagicMock:
     provider.supported_features = {ProviderFeature.SEARCH}
     provider.supported_media_types = {MediaType.TRACK}
     provider.get_stream_details = AsyncMock(return_value=_streamdetails(instance))
+    provider.playing_elsewhere = AsyncMock(return_value=None)
     return provider
 
 

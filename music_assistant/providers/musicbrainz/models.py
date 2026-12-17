@@ -112,6 +112,8 @@ class MusicBrainzArtistCredit(DataClassDictMixin):
 
     name: str
     artist: MusicBrainzArtist
+    # what follows the name in the credit as written, such as " & " or " feat. "
+    joinphrase: str = ""
 
 
 @dataclass
@@ -180,6 +182,8 @@ class MusicBrainzTrack(DataClassDictMixin):
     length: int | None = None
     position: int | None = None
     recording: MusicBrainzRecording | None = None
+    # the credit of the track on its release, which may differ from that of the recording
+    artist_credit: list[MusicBrainzArtistCredit] = field(default_factory=list)
 
     @classmethod
     def from_raw(cls, data: Any) -> MusicBrainzTrack:
@@ -256,7 +260,7 @@ class MusicBrainzRelease(DataClassDictMixin):
 @dataclass
 class MusicBrainzBarcodeRelease(DataClassDictMixin):
     """
-    Release summary as listed by a barcode search or a release group browse.
+    Release summary as listed by a barcode search or a release browse.
 
     Carries the release and release-group identity plus the edition data (status,
     country, date, barcode, media formats and URL relations) a listing includes, but no
@@ -283,3 +287,15 @@ class MusicBrainzBarcodeRelease(DataClassDictMixin):
         if TYPE_CHECKING:
             alt_data = cast("dict[str, Any]", alt_data)
         return MusicBrainzBarcodeRelease.from_dict(alt_data)
+
+
+@dataclass
+class MusicBrainzReleaseLinks(DataClassDictMixin):
+    """An official release's links to albums on the music services, with what ranks its edition."""
+
+    id: str
+    release_group_id: str
+    digital: bool
+    country: str | None = None
+    date: str | None = None
+    urls: list[str] = field(default_factory=list)

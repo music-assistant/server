@@ -12,6 +12,8 @@ from music_assistant_models.media_items import Radio, SoundEffect, Track
 from music_assistant.helpers.playlists import PlaylistItem, ProviderMappingInfo
 from music_assistant.providers.builtin import BuiltinProvider
 
+SONG_TAGS = {"title": "Song", "artist": "Artist", "album": "Album"}
+
 
 class DummyMediaInfo:
     """Minimal media info stub for builtin provider tests."""
@@ -165,11 +167,11 @@ async def test_parse_item_returns_sound_effect_for_an_untagged_url() -> None:
 
 @pytest.mark.asyncio
 async def test_parse_item_returns_track_for_a_tagged_url() -> None:
-    """A plain URL carrying music tags stays a track, with its artists."""
+    """A plain URL as long and as fully tagged as a song stays a track, with its artists."""
     provider = _make_provider()
     provider._get_media_info = AsyncMock(  # type: ignore[method-assign]
         return_value=DummyMediaInfo(
-            title="Song", duration=240, artists=["Artist"], extra={"artist": "Artist"}
+            title="Song", duration=240, artists=["Artist"], extra=dict(SONG_TAGS)
         )
     )
 
@@ -181,6 +183,36 @@ async def test_parse_item_returns_track_for_a_tagged_url() -> None:
     assert isinstance(result, Track)
     assert result.name == "Song"
     assert [artist.name for artist in result.artists] == ["Artist"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("duration", "missing_tag"),
+    [
+        (29, None),
+        (240, "title"),
+        (240, "artist"),
+        (240, "album"),
+    ],
+)
+async def test_parse_item_returns_sound_effect_for_a_short_or_partly_tagged_url(
+    duration: int, missing_tag: str | None
+) -> None:
+    """A plain URL shorter than a song, or missing one of the song tags, is a one-off clip."""
+    provider = _make_provider()
+    tags = {tag: value for tag, value in SONG_TAGS.items() if tag != missing_tag}
+    provider._get_media_info = AsyncMock(  # type: ignore[method-assign]
+        return_value=DummyMediaInfo(
+            title="Doorbell", duration=duration, artists=["Artist"], extra=tags
+        )
+    )
+
+    result = await provider.parse_item(
+        "http://example.com/doorbell.mp3",
+        requested_media_type=MediaType.UNKNOWN,
+    )
+
+    assert isinstance(result, SoundEffect)
 
 
 @pytest.mark.asyncio

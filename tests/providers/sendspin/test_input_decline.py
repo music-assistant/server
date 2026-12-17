@@ -67,10 +67,9 @@ def _sendspin(scenario: Scenario, approvals: Approvals) -> Any:
     )
     provider.is_virtual_player = lambda _client_id: False
     provider.is_held_unapproved = lambda _client_id: False
-    provider.pairing_config_snapshot = lambda _client_id: None
     provider.sources = SendspinSources(provider)
 
-    async def _set_trusted_unpaired(
+    async def _set_unpaired_approval(
         client_id: str, enabled: bool, *, allow_input: bool = False
     ) -> None:
         assert enabled
@@ -78,7 +77,7 @@ def _sendspin(scenario: Scenario, approvals: Approvals) -> Any:
         if (protocol := provider.get_protocol(client_id)) is not None:
             protocol.update_state()
 
-    provider.set_trusted_unpaired = _set_trusted_unpaired
+    provider.set_unpaired_approval = _set_unpaired_approval
     return provider
 
 

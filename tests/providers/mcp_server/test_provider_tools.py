@@ -22,7 +22,6 @@ from music_assistant.providers.mcp_server.registry import TOOLS, MCPTool
 from tests.common import set_music_source_access
 from tests.providers.mcp_server.test_mcp_server import (
     HOST_IP,
-    INGRESS_IP,
     _body,
     _call,
     _create_admin,
@@ -281,13 +280,7 @@ async def test_impersonated_user_needs_the_scope(
     await mass.webserver.auth.link_user_to_provider(guest, AuthProviderType.HOME_ASSISTANT, "ha-g")
     provider = add_provider()
     message = _call(f"{DOMAIN}__save_station", {}, meta={"io.home-assistant/user_id": "ha-g"})
-    with patch(
-        "music_assistant.providers.mcp_server.auth.get_ip_addresses",
-        AsyncMock(return_value=(HOST_IP, INGRESS_IP)),
-    ):
-        response = await _post(
-            mass, message, None, peer=INGRESS_IP, ingress=True, home_assistant=True
-        )
+    response = await _from_home_assistant(mass, message)
     result = _body(response)["result"]
     assert result["isError"]
     assert "requires the library.write scope" in result["content"][0]["text"]
@@ -593,12 +586,9 @@ async def test_demo_plugin_tool(mass: MusicAssistant, admin_token: str) -> None:
 
 
 async def _from_home_assistant(mass: MusicAssistant, message: dict[str, Any]) -> web.Response:
-    """Send a message to the private endpoint as Home Assistant on the host, without token."""
-    with patch(
-        "music_assistant.providers.mcp_server.auth.get_ip_addresses",
-        AsyncMock(return_value=(HOST_IP, INGRESS_IP)),
-    ):
-        return await _post(mass, message, None, peer=INGRESS_IP, ingress=True, home_assistant=True)
+    """Send a message as Home Assistant on the host, with the token of its system user."""
+    token = await mass.webserver.auth.get_homeassistant_system_user_token()
+    return await _post(mass, message, token, peer=HOST_IP, ingress=True)
 
 
 async def _list(mass: MusicAssistant, token: str) -> dict[str, dict[str, Any]]:

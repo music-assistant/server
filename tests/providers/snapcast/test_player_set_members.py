@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from music_assistant.providers.snapcast.player import SnapCastPlayer
 from music_assistant.providers.sync_group.constants import SGP_PREFIX
+from tests.common import use_queue_id_binding
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -37,6 +38,7 @@ def _leader() -> tuple[SnapCastPlayer, MagicMock]:
     )
     player._provider = cast("SnapCastProvider", provider)
     mass = MagicMock()
+    use_queue_id_binding(mass.player_queues)
     sync_group = MagicMock(own_protocol=MagicMock(protocol_id=f"{SGP_PREFIX}abc"))
     sync_group.group_members = SYNC_GROUP_MEMBERS
     mass.players.get_player.side_effect = {SYNC_GROUP_ID: sync_group}.get

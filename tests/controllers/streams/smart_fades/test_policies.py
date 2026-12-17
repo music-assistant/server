@@ -35,7 +35,7 @@ from music_assistant.controllers.streams.smart_fades.vocal import (
     VocalMask,
 )
 from music_assistant.models.audio_analysis import AudioAnalysisData
-from tests.controllers.streams.smart_fades.conftest import build_test_candidate as _candidate
+from tests.controllers.streams.smart_fades.planner_rig import build_test_candidate as _candidate
 
 
 def _ctx(

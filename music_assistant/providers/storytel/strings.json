@@ -26,5 +26,8 @@
         "name": "Recommended Podcasts"
       }
     }
+  },
+  "manifest": {
+    "description": "Storytel, an audiobook and podcast streaming service. Storytel is also known as Mofibo in some regions."
   }
 }

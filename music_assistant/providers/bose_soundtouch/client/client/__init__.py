@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from collections.abc import AsyncGenerator, Callable
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast
@@ -13,9 +14,11 @@ from defusedxml.common import DefusedXmlException
 
 from music_assistant.providers.bose_soundtouch.client.const import (
     NOTIFICATION_PORT,
-    RECONNECT_DELAY,
+    RECONNECT_DELAY_MAX,
+    RECONNECT_DELAY_MIN,
     STRING_ENCODING,
     WS_HEARTBEAT,
+    WS_STABLE_CONNECTION,
     WS_SUBPROTOCOLS,
 )
 from music_assistant.providers.bose_soundtouch.client.exceptions import (
@@ -39,6 +42,21 @@ from .session_configuration import SessionConfiguration
 
 if TYPE_CHECKING:
     from aiohttp.client import ClientResponse
+
+
+def decode_notification(data: bytes) -> str:
+    """
+    Decode a raw websocket notification from the speaker.
+
+    The speaker sends UTF-8, but some notifications (e.g. accented metadata) carry
+    latin-1 bytes in a text frame, which a strict UTF-8 decoder rejects.
+
+    :param data: The raw frame payload.
+    """
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode(STRING_ENCODING)
 
 
 def xml_escape(value: str) -> str:
@@ -312,31 +330,46 @@ class SoundtouchDevice:
 
         :param on_connect: Called every time the channel is (re)established.
         """
+        reconnect_delay = RECONNECT_DELAY_MIN
         while True:
             # read the address on every attempt: it can change while we are connected
             uri = f"ws://{self.session_config.ip}:{NOTIFICATION_PORT}"
+            connected_at: float | None = None
             try:
+                # decode_text=False: the speaker sends latin-1 bytes in some text frames,
+                # which aiohttp's strict UTF-8 check answers by closing the connection
                 async with self.session_config.session.ws_connect(
-                    uri, protocols=WS_SUBPROTOCOLS, heartbeat=WS_HEARTBEAT
+                    uri, protocols=WS_SUBPROTOCOLS, heartbeat=WS_HEARTBEAT, decode_text=False
                 ) as websocket:
+                    connected_at = time.monotonic()
                     self.logger.debug("Connected to SoundTouch websocket: %s", uri)
                     if on_connect is not None:
                         on_connect()
+                    end_reason = "end of stream"
                     async for msg in websocket:
-                        if msg.type == WSMsgType.TEXT:
-                            yield msg.data
-                        elif msg.type == WSMsgType.BINARY:
-                            yield msg.data.decode(STRING_ENCODING)
+                        if msg.type in (WSMsgType.TEXT, WSMsgType.BINARY):
+                            yield decode_notification(msg.data)
                         elif msg.type in (WSMsgType.ERROR, WSMsgType.CLOSE, WSMsgType.CLOSED):
+                            end_reason = f"{msg.type.name} {msg.data!r}"
                             break
+                    self.logger.debug(
+                        "SoundTouch websocket of %s ended after %.1fs: %s "
+                        "(close code: %s, exception: %r)",
+                        self.session_config.ip,
+                        time.monotonic() - connected_at,
+                        end_reason,
+                        websocket.close_code,
+                        websocket.exception(),
+                    )
             except (ClientError, OSError, TimeoutError, UnicodeDecodeError) as err:
                 self.logger.debug(
-                    "SoundTouch websocket error for %s: %s. Reconnecting in %ss",
-                    self.session_config.ip,
-                    err,
-                    RECONNECT_DELAY,
+                    "SoundTouch websocket error for %s: %s", self.session_config.ip, err
                 )
-            await asyncio.sleep(RECONNECT_DELAY)
+            if connected_at is not None and time.monotonic() - connected_at >= WS_STABLE_CONNECTION:
+                reconnect_delay = RECONNECT_DELAY_MIN
+            self.logger.debug("Reconnecting to SoundTouch websocket in %ss", reconnect_delay)
+            await asyncio.sleep(reconnect_delay)
+            reconnect_delay = min(reconnect_delay * 2, RECONNECT_DELAY_MAX)
 
     async def _add_or_remove_zone_members(self, zone: Zone, *, add_members: bool = True) -> None:
         """Add or remove members to a zone."""

@@ -1,5 +1,6 @@
 """Constants for the BookOrbit provider."""
 
+import re
 from enum import StrEnum
 
 from aiohttp import hdrs
@@ -51,6 +52,10 @@ PLAYLOG_SYNC_CONCURRENCY = 8
 CONTINUE_LISTENING_LIMIT = 50
 
 API_PREFIX = "/api/v1"
+# artwork paths the provider stores, relative to the server: book covers and author photos
+ARTWORK_PATH_PATTERN = re.compile(
+    rf"{re.escape(API_PREFIX)}/(?:books/[0-9]+/cover|authors/[0-9]+/thumbnail)"
+)
 
 
 class BrowsePaths(StrEnum):

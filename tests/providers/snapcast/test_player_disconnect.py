@@ -11,6 +11,7 @@ import pytest
 from music_assistant_models.enums import PlaybackState
 
 from music_assistant.providers.snapcast.player import SnapCastPlayer
+from tests.common import use_queue_id_binding
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -54,6 +55,7 @@ def _make_player(queue_active: bool) -> SnapCastPlayer:
         queue_id="kitchen", active=queue_active, state=PlaybackState.PLAYING
     )
     mass.player_queues.stop = AsyncMock()
+    use_queue_id_binding(mass.player_queues)
     player.mass = cast("MusicAssistant", mass)
     return player
 

@@ -88,6 +88,18 @@ async def test_load_goes_ahead_when_the_login_is_not_answered() -> None:
     provider.backend.unload.assert_not_awaited()  # type: ignore[attr-defined]
 
 
+async def test_sessions_ask_for_the_country_of_the_account() -> None:
+    """Both sessions name the country of the signed-in account once it is known."""
+    provider = _make_provider()
+    await provider.handle_async_init()
+    sessions = (provider._global_session, provider._dev_session)
+    assert [session._get_country() for session in sessions] == [None, None]
+
+    provider._set_account({"id": "u1", "display_name": "tester", "country": "NL"})
+
+    assert [session._get_country() for session in sessions] == ["NL", "NL"]
+
+
 async def test_load_without_a_stored_account_still_needs_the_login() -> None:
     """Without stored account details a login Spotify does not answer fails the load."""
     provider = _make_provider()

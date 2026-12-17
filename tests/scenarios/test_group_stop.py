@@ -145,9 +145,10 @@ async def _ended_group(
     scenario: Scenario, group_type: str, *, dynamic: bool
 ) -> tuple[str, list[str], list[FakeProtocol]]:
     """
-    Play a group of Kitchen and Office until its music has just ended.
+    Play a group of Kitchen and Office until both speakers have stopped playing it.
 
-    The group then holds its members for 10 s more.
+    The group is idle within a second and holds its members for 10 s more: a sync group
+    after its music has ended, a universal group while its stream still runs.
 
     :param group_type: ``"sync_group"`` or ``"universal_group"``.
     :param dynamic: Whether its members can change; else it has a fixed member list.
@@ -160,11 +161,7 @@ async def _ended_group(
     await scenario.advance(PLAYED_SECONDS)
     for speaker in speakers:
         await scenario.report(speaker, playback_state=PlaybackState.IDLE, current_media=None)
-    for _ in range(40):
-        # a universal group looks at its members every 30 s
-        if _state(scenario, group_id).playback_state == PlaybackState.IDLE:
-            break
-        await scenario.advance(1)
+    await scenario.advance(1)
     assert _state(scenario, group_id).playback_state == PlaybackState.IDLE
     for member_id in member_ids:
         assert _state(scenario, member_id).active_group == group_id

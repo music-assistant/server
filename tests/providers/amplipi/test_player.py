@@ -9,9 +9,11 @@ import pytest
 from music_assistant_models.enums import PlaybackState, PlayerFeature
 from music_assistant_models.errors import PlayerCommandFailed
 
+from music_assistant.constants import PlaybackMethod
 from music_assistant.providers.amplipi.constants import SOURCE_DISCONNECTED, ZONE_OFF
 from music_assistant.providers.amplipi.player import AmpliPiZonePlayer
 from music_assistant.providers.amplipi.provider import AmpliPiPlayerProvider
+from tests.common import use_queue_id_binding
 
 
 def _zone(
@@ -78,6 +80,7 @@ def mock_provider() -> MagicMock:
 
     provider.mass = MagicMock()
     provider.mass.players = MagicMock()
+    use_queue_id_binding(provider.mass.player_queues)
     provider.mass.streams.resolve_stream_url = AsyncMock(return_value="http://ma/stream.flac")
     config = MagicMock()
     config.name = None
@@ -475,9 +478,9 @@ class TestVolume:
 class TestPlayStop:
     """Test the play/stop transport against the active stream."""
 
-    def test_requires_flow_mode(self, mock_provider: MagicMock) -> None:
+    def test_plays_a_queue_as_one_stream(self, mock_provider: MagicMock) -> None:
         """AmpliPi plays a single stream url, so flow mode is required."""
-        assert _make_player(mock_provider, 0).requires_flow_mode is True
+        assert _make_player(mock_provider, 0).playback_methods == {PlaybackMethod.CONTINUOUS}
 
     async def test_play_starts_active_stream(self, mock_provider: MagicMock) -> None:
         """play() should resume the stream currently bound to this zone's source."""

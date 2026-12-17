@@ -1173,6 +1173,111 @@ def test_start_error_beyond_the_maximum_is_not_jumped(late_ms: float) -> None:
     assert len(out) // FRAME_SIZE == 4800 - math.copysign(2, late_ms)
 
 
+# ---------------------------------------------------------------- SyncLoop: a step after the start
+
+# As logged on a WiiM Amp, 44.1 kHz and 163 ms start offset: (elapsed, ms after the start instant).
+# It counts 234 ms too much until a second after its start instant: the start is measured
+# from those reports, 130.5 ms early.
+STEP_START = [
+    (0, -161),
+    (0, -110),
+    (0, -59),
+    (0, -59),
+    (0, -6),
+    (172, 42),
+    (222, 92),
+    (275, 145),
+    (326, 196),
+    (576, 446),
+    (826, 696),
+]
+STEP_RATE = 44100
+
+
+def _replay(loop: SyncLoop, reports: list[tuple[int, int]]) -> None:
+    """Let a loop take in reports of (elapsed, ms after the start instant)."""
+    for elapsed_ms, at_ms in reports:
+        _at(loop, elapsed_ms, at_ms)
+
+
+def test_a_step_after_the_start_was_measured_is_the_start_error_from_then_on() -> None:
+    """The step is corrected in one jump, for what the first jump made of it already."""
+    loop = SyncLoop(STEP_RATE, FRAME_SIZE, START_US, start_jump_ms=1.0, told_us=START_US - 163_000)
+    _replay(loop, STEP_START)
+    assert loop.start_error_ms == pytest.approx(-130.5)
+    early = round(130.5 * 44.1)
+    assert loop.process(bytes(STEP_RATE * FRAME_SIZE)) == bytes((STEP_RATE + early) * FRAME_SIZE)
+
+    # from 946 ms on it plays 103.5 ms late
+    _replay(loop, [(842, 946), (1092, 1196)])
+    assert loop.start_error_ms == pytest.approx(-130.5)
+    _replay(loop, [(1342, 1446)])
+
+    assert loop.start_error_ms == pytest.approx(103.5)
+    assert loop.start_final
+    jump = round(103.5 * 44.1) + early
+    assert loop.pending_jump == jump
+    out = loop.process(_source(STEP_RATE, STEP_RATE))
+    assert _frames(out) == list(range(STEP_RATE + jump, 2 * STEP_RATE))
+    # once it plays past the jump it is on its timeline
+    assert _at(loop, 2200, 2304) == pytest.approx(0.0, abs=0.01)
+
+
+def test_a_step_later_than_that_is_no_start_error() -> None:
+    """A step that shows from a second and a half after the start instant is left to the rate."""
+    loop = SyncLoop(STEP_RATE, FRAME_SIZE, START_US, start_jump_ms=1.0, told_us=START_US - 163_000)
+    _replay(loop, [*STEP_START, (1076, 946), (1326, 1196), (1576, 1446)])
+
+    _replay(loop, [(1592, 1696), (1842, 1946), (2092, 2196)])
+
+    assert loop.start_final
+    assert loop.start_error_ms == pytest.approx(-130.5)
+    assert loop.pending_jump == -round(130.5 * 44.1)
+
+
+@pytest.mark.parametrize(
+    ("sample_rate", "offset_ms", "reports", "start_error_ms"),
+    [
+        # a WiiM Amp that steps before its start is measured, 08:44:33
+        (
+            44100,
+            139,
+            [
+                *[(0, -137), (0, -86), (39, -35), (39, -35), (89, 15), (140, 66)],
+                *[(191, 117), (241, 167), (292, 218), (145, 269), (196, 320)],
+                *[(247, 371), (299, 423), (350, 474)],
+                *[(at - 124, at) for at in (724, 974, 1224, 1474, 1724)],
+            ],
+            123.5,
+        ),
+        # a WiiM Amp that starts late after a change of sample rate, and does not step, 08:46:19
+        (
+            48000,
+            135,
+            [
+                *[(0, -133), (0, -82), (0, -82), (0, -31), (0, 11), (0, 764), (14, 774)],
+                *[(15, 775), (24, 784), (74, 834), (126, 886), (176, 936), (228, 987)],
+                *[(228, 987), (279, 1038), (330, 1089)],
+                *[(at - 759, at) for at in (1339, 1589, 1839)],
+            ],
+            758.5,
+        ),
+    ],
+)
+def test_a_start_without_a_step_after_it_was_measured_keeps_its_start_error(
+    sample_rate: int, offset_ms: int, reports: list[tuple[int, int]], start_error_ms: float
+) -> None:
+    """A player that reports where it was measured is jumped once, as it was."""
+    told_us = START_US - offset_ms * 1000
+    loop = SyncLoop(sample_rate, FRAME_SIZE, START_US, start_jump_ms=1.0, told_us=told_us)
+
+    _replay(loop, reports)
+
+    assert loop.start_final
+    assert loop.start_error_ms == pytest.approx(start_error_ms)
+    assert loop.pending_jump == round(start_error_ms * sample_rate / 1000)
+
+
 # ---------------------------------------------------------------- SyncLoop: clock jumps
 
 

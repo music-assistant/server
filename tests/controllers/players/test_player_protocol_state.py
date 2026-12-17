@@ -75,12 +75,11 @@ class TestFinalPlaybackStateWithActiveProtocol:
         controller: PlayerController,
     ) -> None:
         """
-        An IDLE audio protocol makes the player report IDLE (regression guard).
+        An IDLE audio protocol makes the player report IDLE.
 
-        Previously the player would fall through to the parent/group state when
-        the protocol was IDLE, which could create a circular state inheritance
-        in sync groups and leave the group stuck in PLAYING forever. The
-        active protocol is now the source of truth regardless of its state.
+        The active protocol is the source of truth regardless of its state: falling
+        through to the parent/group state when the protocol is IDLE could create a
+        circular state inheritance in sync groups and leave the group stuck in PLAYING.
         """
         player, native = attach_mock(provider, "native_1", "Test Player")
         # Native protocol still reports PLAYING (e.g. a Sonos that's outputting
@@ -164,7 +163,7 @@ class TestFinalPlaybackStateAudioSourceElapsed:
         native._attr_elapsed_time_last_updated = time.time()
 
         session = _source_session(42.0, time.time(), player.player_id)
-        mock_mass.players.get_audio_source_session = MagicMock(
+        mock_mass.players.audio_sources.get = MagicMock(
             side_effect=lambda pid: {player.player_id: session}.get(pid)
         )
 
@@ -198,7 +197,7 @@ class TestFinalPlaybackStateAudioSourceElapsed:
         group_protocol._attr_elapsed_time_last_updated = time.time()
 
         session = _source_session(42.0, time.time(), group.player_id)
-        mock_mass.players.get_audio_source_session = MagicMock(
+        mock_mass.players.audio_sources.get = MagicMock(
             side_effect=lambda pid: {group.player_id: session}.get(pid)
         )
 
@@ -220,7 +219,7 @@ class TestFinalPlaybackStateAudioSourceElapsed:
         native._attr_elapsed_time_last_updated = time.time()
 
         elsewhere = _source_session(42.0, time.time(), "other_player")
-        mock_mass.players.get_audio_source_session = MagicMock(
+        mock_mass.players.audio_sources.get = MagicMock(
             side_effect=lambda pid: {"other_player": elsewhere}.get(pid)
         )
 

@@ -63,7 +63,10 @@ class AppleMusicLibraryManager:
         """Retrieve library albums from the provider."""
         endpoint = "me/library/albums"
         album_items = await self.api.get_all_items(
-            endpoint, include="catalog,artists", extend="editorialNotes,dateAdded"
+            endpoint,
+            media_type=MediaType.ALBUM,
+            include="catalog,artists",
+            extend="editorialNotes,dateAdded",
         )
         album_catalog_item_ids = [
             item["id"]
@@ -105,7 +108,7 @@ class AppleMusicLibraryManager:
             "extend": "dateAdded",
         }
         async for item in self.api.iter_all_items(
-            "me/library/songs", page_size=_TRACK_PAGE_SIZE, **params
+            "me/library/songs", page_size=_TRACK_PAGE_SIZE, media_type=MediaType.TRACK, **params
         ):
             catalog_id = item.get("attributes", {}).get("playParams", {}).get("catalogId")
             if not catalog_id:

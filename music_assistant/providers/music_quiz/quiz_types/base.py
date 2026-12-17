@@ -33,7 +33,6 @@ from music_assistant.constants import (
     VARIOUS_ARTISTS_MBID,
     VARIOUS_ARTISTS_NAME,
 )
-from music_assistant.controllers.music.constants import DYNAMIC_RADIO_DYNAMIC_TARGET
 from music_assistant.controllers.music.recency import RecencyWindows
 from music_assistant.helpers.compare import compare_strings
 from music_assistant.helpers.datetime import utc
@@ -64,6 +63,7 @@ GENRE_TRACK_PAGE_SIZE = 100
 MAX_GENRE_TRACK_COUNT = 500
 MAX_SUGGESTION_COUNT = 12
 PLAYBACK_REPLACEMENT_RESERVE = 4
+MAX_SIMILAR_TRACK_COUNT = 50
 QUIZ_TRACK_RECENCY_SECONDS = 24 * 60 * 60
 MIN_RELEASE_YEAR = 1000
 RELEASE_YEAR_LOOKUP_BUDGET_SECONDS = 2.0
@@ -404,7 +404,7 @@ class QuizType(ABC):
             )
             return
         target_size = min(
-            DYNAMIC_RADIO_DYNAMIC_TARGET,
+            MAX_SIMILAR_TRACK_COUNT,
             max(
                 DYNAMIC_PLAYLIST_SAMPLE_SIZE,
                 self.config.round_count
@@ -480,10 +480,9 @@ class QuizType(ABC):
             The year is reported even when the track already carries that year or an earlier one,
             and is None when MusicBrainz knows no year or only an implausible one.
         """
-        musicbrainz = self.mass.get_provider("musicbrainz")
-        if musicbrainz is None:
+        provider = self.mass.metadata.musicbrainz
+        if provider is None:
             return track, None
-        provider = cast("MusicbrainzProvider", musicbrainz)
         isrc_year: int | None = None
         name_year: int | None = None
         # callers wait for this and MusicBrainz throttles to 10 requests per 10 seconds, so a

@@ -2,19 +2,19 @@
   "config_entries": {
     "auto_advance_on_idle": {
       "label": "Auto-advance queue when the device stops at end of track",
-      "description": "Yamaha receivers occasionally drop the queued next track and stop playback. With this enabled, MA detects the stop and advances the queue. As a side effect, a user-initiated stop within the last 4 seconds of a track will also advance to the next item; disable if you prefer the device's stop behaviour to always be respected."
+      "description": "Yamaha receivers sometimes drop the next track and stop. With this on, Music Assistant notices and starts the next track. Because of this, stopping playback in the last 4 seconds of a track also starts the next one."
     },
     "handle_source_allowed": {
-      "label": "Disable zone handling completely.",
-      "description": "This disables zone handling completely. Other options will be ignored. Enable should you encounter playback issues while e.g. playing to main. You can also hide the player from the UI by taking advantage of 'Hide the player in the user interface' dropdown."
+      "label": "Never switch the source of this zone",
+      "description": "A receiver plays from the network in only one zone at a time, so Music Assistant switches this zone to the source below when another zone needs the network, or when this zone leaves a group. Turn this on to never switch this zone, for example when that causes playback problems. The settings below are then ignored."
     },
     "main_switch_source": {
-      "label": "Switch to this non-net source when leaving a group.",
-      "description": "The zone will switch to this source when leaving a  group. It must be an input which doesn't require network connectivity."
+      "label": "Source to switch to",
+      "description": "The input this zone switches to when it has to give up the network source. Only inputs that don't use the network are listed."
     },
     "turn_off_on_leave": {
-      "label": "Turn off the zone when it leaves a group.",
-      "description": "Turn off the zone when it leaves a group."
+      "label": "Turn off this zone after switching its source",
+      "description": "Also turn this zone off when Music Assistant switches its source, for example when it leaves a group."
     }
   },
   "manifest": {

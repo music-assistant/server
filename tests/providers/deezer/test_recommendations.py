@@ -158,6 +158,10 @@ async def test_get_recommendations_static_rows_zero_backend_calls(
 
     assert [row.item_id for row in rows] == ALL_ROW_IDS
     assert [row.translation_key for row in rows] == ALL_ROW_IDS
+    assert {row.item_id for row in rows if row.enabled_by_default} == {
+        "made_for_you",
+        "new_releases",
+    }
     assert all(row.provider == provider.instance_id for row in rows)
     assert all(len(row.items) == 0 for row in rows)
     gql.get_recommendations.assert_not_awaited()

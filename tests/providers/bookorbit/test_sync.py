@@ -610,6 +610,7 @@ def _sync_details_without_mapping_details(provider: BookOrbitProvider) -> Audiob
     return AudiobookSyncDetails(
         item_id=1,
         date_added=datetime(2026, 1, 1, tzinfo=UTC),
+        images=[],
         provider_mappings={
             ProviderMapping(
                 item_id="1",
@@ -789,6 +790,7 @@ async def test_sync_library_keeps_fingerprint_when_library_write_fails(
     sync_details = AudiobookSyncDetails(
         item_id=10,
         date_added=datetime(2026, 1, 1, tzinfo=UTC),
+        images=[],
         provider_mappings={
             ProviderMapping(
                 item_id=book_id,

@@ -25,7 +25,9 @@ from music_assistant_models.errors import (
 from music_assistant_models.media_items import Album, Artist, Playlist, Track
 
 from music_assistant.constants import VARIOUS_ARTISTS_MBID, VARIOUS_ARTISTS_NAME
+from music_assistant.mass import MusicAssistant
 from music_assistant.providers.qobuz import SUPPORTED_FEATURES, VARIOUS_ARTISTS_ID, QobuzProvider
+from tests.common import wait_for_cache_writes
 
 # ---------------------------------------------------------------------------
 # Module-level fixture data — API response shapes.
@@ -127,6 +129,16 @@ def mock_provider() -> QobuzProvider:
     return provider
 
 
+@pytest.fixture
+async def cached_provider(
+    mock_provider: QobuzProvider, mass_minimal: MusicAssistant
+) -> QobuzProvider:
+    """Return the QobuzProvider, backed by a real cache."""
+    await mass_minimal.cache._setup_database()
+    mock_provider.mass = mass_minimal
+    return mock_provider
+
+
 class TestParseArtist:
     """Test _parse_artist method."""
 
@@ -225,6 +237,17 @@ class TestParseAlbum:
         assert result.metadata.copyright == "(c) Test"
         # album type
         assert result.album_type == AlbumType.ALBUM
+
+    async def test_parse_album_sample_rate_is_int(self, mock_provider: QobuzProvider) -> None:
+        """Test a 44.1 kHz album gets an integer sample rate."""
+        album_obj = deepcopy(ALBUM_OBJ)
+        album_obj["maximum_sampling_rate"] = 44.1
+
+        result = await mock_provider._parse_album(album_obj)
+
+        sample_rate = next(iter(result.provider_mappings)).audio_format.sample_rate
+        assert type(sample_rate) is int
+        assert sample_rate == 44100
 
     @pytest.mark.parametrize(
         ("product_type", "expected"),
@@ -331,6 +354,17 @@ class TestParseTrack:
         # image
         assert result.metadata.images is not None
         assert len(result.metadata.images) == 1
+
+    async def test_parse_track_sample_rate_is_int(self, mock_provider: QobuzProvider) -> None:
+        """Test a 44.1 kHz track gets an integer sample rate, as playlist files store it."""
+        track_obj = deepcopy(TRACK_OBJ)
+        track_obj["maximum_sampling_rate"] = 44.1
+
+        result = await mock_provider._parse_track(track_obj)
+
+        sample_rate = next(iter(result.provider_mappings)).audio_format.sample_rate
+        assert type(sample_rate) is int
+        assert sample_rate == 44100
 
     async def test_parse_track_performer_various_artists(
         self, mock_provider: QobuzProvider
@@ -654,21 +688,41 @@ class TestExternalIDLookup:
 
         assert result is None
 
-    async def test_album_by_barcode(self, mock_provider: QobuzProvider) -> None:
-        """A matching album search result is hydrated into a full album."""
-        barcode = "0886445085471"
-        search = AsyncMock(return_value={"albums": {"items": [{"id": 789012, "upc": barcode}]}})
-        album = await mock_provider._parse_album({**deepcopy(ALBUM_OBJ), "upc": barcode})
+    async def test_track_by_isrc_not_found_is_cached(self, cached_provider: QobuzProvider) -> None:
+        """An ISRC Qobuz does not have is searched for once, then answered from the cache."""
+        search = AsyncMock(return_value={"tracks": {"items": []}})
+        cached_provider._get_data = search  # type: ignore[method-assign]
+        lookup = cached_provider.get_track_by_external_id
+
+        assert await lookup("USRC17607839", ExternalID.ISRC) is None
+        await wait_for_cache_writes(cached_provider.mass)
+        assert await lookup("USRC17607839", ExternalID.ISRC) is None
+
+        search.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        ("external_id", "ean13"),
+        [
+            ("00-88644-50854-71", "0886445085471"),
+            ("886445085471", "0886445085471"),
+            ("5056564293643", "5056564293643"),
+        ],
+        ids=["formatted-gtin14", "upc-a", "ean-13"],
+    )
+    async def test_album_by_barcode(
+        self, mock_provider: QobuzProvider, external_id: str, ean13: str
+    ) -> None:
+        """An album is searched by its 13-digit EAN and the match is hydrated into a full album."""
+        search = AsyncMock(return_value={"albums": {"items": [{"id": 789012, "upc": ean13}]}})
+        album = await mock_provider._parse_album({**deepcopy(ALBUM_OBJ), "upc": ean13})
         mock_provider._get_data = search  # type: ignore[method-assign]
         mock_provider.get_album = AsyncMock(return_value=album)  # type: ignore[method-assign]
 
         lookup: Any = QobuzProvider.get_album_by_external_id.__wrapped__  # type: ignore[attr-defined]
-        result = await lookup(mock_provider, "00-88644-50854-71", ExternalID.BARCODE)
+        result = await lookup(mock_provider, external_id, ExternalID.BARCODE)
 
         assert result is album
-        search.assert_awaited_once_with(
-            "catalog/search", query="886445085471", type="albums", limit=25
-        )
+        search.assert_awaited_once_with("catalog/search", query=ean13, type="albums", limit=25)
         mock_provider.get_album.assert_awaited_once_with("789012")
 
     async def test_album_by_barcode_skips_stale_candidate(
@@ -754,6 +808,20 @@ class TestExternalIDLookup:
             await lookup(mock_provider, "0886445085471", ExternalID.BARCODE)
 
         assert exc_info.value.__cause__ is error
+
+    async def test_album_by_barcode_not_found_is_cached(
+        self, cached_provider: QobuzProvider
+    ) -> None:
+        """A barcode Qobuz does not have is searched for once, then answered from the cache."""
+        search = AsyncMock(return_value={"albums": {"items": []}})
+        cached_provider._get_data = search  # type: ignore[method-assign]
+        lookup = cached_provider.get_album_by_external_id
+
+        assert await lookup("0886445085471", ExternalID.BARCODE) is None
+        await wait_for_cache_writes(cached_provider.mass)
+        assert await lookup("0886445085471", ExternalID.BARCODE) is None
+
+        search.assert_awaited_once()
 
     @pytest.mark.parametrize(
         ("external_id", "external_id_type"),

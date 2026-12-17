@@ -28,6 +28,7 @@ from music_assistant.constants import (
     CONF_PROVIDER_ACCESS_MIGRATED,
     CONF_PROVIDERS,
 )
+from music_assistant.controllers.community_catalog.constants import MOVED_PROVIDER_DOMAINS
 from music_assistant.controllers.config.filesystem_consolidation import REMOVED_PROVIDER_DOMAINS
 from music_assistant.helpers.json import json_loads
 
@@ -114,8 +115,12 @@ def _access_for_source(
         return None
     domain = raw_conf["domain"]
     # an SMB or NFS source becomes a Local files source, on this start or a later one, so it
-    # gets the record of one although its provider is gone
-    if domain not in REMOVED_PROVIDER_DOMAINS and mass.get_provider_manifest(domain).builtin:
+    # gets the record of one although its provider is gone; a provider that moved to the
+    # community catalog is not registered until it is installed, after this conversion
+    if (
+        domain not in REMOVED_PROVIDER_DOMAINS | MOVED_PROVIDER_DOMAINS
+        and mass.get_provider_manifest(domain).builtin
+    ):
         # the builtin provider serves the entire household and carries no access record
         return None
     listed_by = [user_id for user_id, user in users.items() if instance_id in user.sources]

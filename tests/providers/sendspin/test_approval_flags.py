@@ -42,7 +42,6 @@ def _make_player(
     player._provider = cast(
         "SendspinProvider",
         SimpleNamespace(
-            pairing_config_snapshot=lambda _client_id: None,
             is_held_unapproved=lambda _client_id: False,
         ),
     )

@@ -16,12 +16,18 @@ import secrets
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
+from aiosendspin.models.player import MultichannelGroup, MultichannelSpeaker
+from aiosendspin.models.types import PlayerCommand
 from aiosendspin.server import VolumeChangedEvent
-from aiosendspin.server.events import ClientGroupChangedEvent
-from aiosendspin.server.roles.player.events import OutputDelayChangedEvent
+from aiosendspin.server.events import ClientAvailabilityChangedEvent, ClientGroupChangedEvent
+from aiosendspin.server.roles.player.events import (
+    MultichannelGroupChangedEvent,
+    OutputDelayChangedEvent,
+)
 from aiosendspin.server.roles.player.types import PlayerRoleProtocol
+from aiosendspin.util import FRIENDLY_NAME_MAX_BYTES, truncate_utf8
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import (
     ChannelLayout,
@@ -55,6 +61,7 @@ from .constants import (
     CONF_SPEAKER_OUTPUT_DELAY,
     CONF_SPEAKER_STATE,
     DEFAULT_SENDSPIN_STATIC_DELAY,
+    MULTI_CHANNEL_ID_PREFIX,
 )
 from .player import SendspinPlayer
 
@@ -108,9 +115,63 @@ class SetSpeaker:
     channel: SpeakerChannel
 
 
+@runtime_checkable
+class GroupStoringRole(Protocol):
+    """The player role of a speaker that reports the multichannel group it belongs to."""
+
+    @property
+    def multichannel_group(self) -> MultichannelGroup | None:
+        """Return the multichannel group the speaker reports, None for none."""
+
+    @property
+    def state_supported_commands(self) -> list[PlayerCommand]:
+        """Return the player commands the speaker accepts."""
+
+    def set_multichannel_group(self, group: MultichannelGroup | None) -> None:
+        """Store a multichannel group on the speaker, or remove it with None."""
+
+
 def new_group_id() -> str:
     """Return a new group id: 32 random bytes in base64url without padding."""
     return base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode()
+
+
+def group_id_of(protocol_id: str) -> str:
+    """
+    Return the group id of a multi-channel player.
+
+    :param protocol_id: The id of the protocol of the multi-channel player.
+    """
+    return protocol_id.removeprefix(MULTI_CHANNEL_ID_PREFIX)
+
+
+def reported_group(client: SendspinClient) -> MultichannelGroup | None:
+    """
+    Return the multichannel group a client reports, as it reported it last.
+
+    :param client: The client.
+    :return: The group, or None when it reports none.
+    """
+    role = _group_storing_role(client)
+    return role.multichannel_group if role is not None else None
+
+
+def group_store(client: SendspinClient) -> GroupStoringRole | None:
+    """
+    Return the player role through which a server stores the group of a connected client.
+
+    :param client: The client.
+    :return: The role, or None while the client is not connected or does not let a server
+        store its group.
+    """
+    role = _group_storing_role(client)
+    if (
+        not client.is_connected
+        or role is None
+        or PlayerCommand.SET_MULTICHANNEL_GROUP not in role.state_supported_commands
+    ):
+        return None
+    return role
 
 
 def layout_of(channels: Iterable[SpeakerChannel]) -> ChannelLayout | None:
@@ -173,12 +234,15 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         :param initial_hello: Optional hello payload of that client.
         """
         super().__init__(provider, protocol_id, initial_hello)
+        self.api.assigned_multichannel_group_id = group_id_of(protocol_id)
         self._attr_type = PlayerType.MULTI_CHANNEL
         self._speaker_listeners: dict[str, tuple[SendspinClient, Callable[[], None]]] = {}
         # levels and delays sent to a speaker that it has not reported back yet
         self._sent_volumes: dict[str, list[tuple[int, float]]] = {}
         self._sent_mutes: dict[str, list[tuple[bool, float]]] = {}
         self._sent_delays: dict[str, list[tuple[int, float]]] = {}
+        # the volume and mute each speaker reported last
+        self._reported_levels: dict[str, tuple[int | None, bool | None]] = {}
         # speakers that connected again, which still report the state they kept
         self._joining: set[str] = set()
         # speakers that left the group on their own, back at the next playback start
@@ -192,16 +256,6 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         }
         self._crossover = self._crossover_settings()
         self._refresh_speaker_state()
-
-    @property
-    def supported_sample_rates(self) -> list[tuple[int, int]] | None:
-        """Return the (sample_rate, bit_depth) tuples the connected speakers play."""
-        rates = {
-            (fmt.sample_rate, fmt.bit_depth)
-            for _, role in self._speaker_roles()
-            for fmt in self._top_codec_formats(role)
-        }
-        return sorted(rates) if rates else [(44100, 16)]
 
     def speaker_channel(self, client_id: str) -> SpeakerChannel | None:
         """
@@ -310,6 +364,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         self._set_aside.discard(client_id)
         for sent in (self._sent_volumes, self._sent_mutes, self._sent_delays):
             sent.pop(client_id, None)
+        self._reported_levels.pop(client_id, None)
         values = (self.mass.config.get_protocol_record(self.protocol_id) or {}).get("values") or {}
         self.mass.config.set(
             f"{CONF_PLAYER_PROTOCOLS}/{self.protocol_id}/values",
@@ -341,11 +396,17 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
             self._sent_volumes.pop(client_id, None)
             self._sent_mutes.pop(client_id, None)
             self._sent_delays.pop(client_id, None)
+            self._reported_levels.pop(client_id, None)
             if client is None:
                 self._stop_listening(client_id)
                 self._left.discard(client_id)
                 self._set_aside.discard(client_id)
         self._on_speakers_changed()
+
+    def store_group(self) -> None:
+        """Store the group of this player on each of its speakers that lets a server store it."""
+        for speaker in self._speakers:
+            self._store_group(speaker.client_id)
 
     async def volume_set(self, volume_level: int) -> None:
         """Set the volume of every speaker of this player."""
@@ -474,6 +535,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         """Apply a changed channel or output delay of a speaker, or a changed crossover."""
         channels_changed = self._take_channel_settings()
         self._load_speakers()
+        self.store_group()
         for client_id, role in self._speaker_roles():
             self._send_output_delay(client_id, role)
         crossover, self._crossover = self._crossover, self._crossover_settings()
@@ -591,6 +653,19 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         """Return whether a speaker of this player is connected."""
         client = self._sendspin_provider.server_api.get_client(client_id)
         return client is not None and client.connection is not None
+
+    def _played_sample_rates(self, player_role: PlayerRoleProtocol | None) -> list[tuple[int, int]]:
+        """
+        Return the (sample_rate, bit_depth) pairs the connected speakers play.
+
+        :param player_role: The player role of the client of this player, None while it has none.
+        """
+        rates = {
+            (fmt.sample_rate, fmt.bit_depth)
+            for _, role in self._speaker_roles()
+            for fmt in self._codec_formats(role)
+        }
+        return sorted(rates) if rates else [(44100, 16)]
 
     def _speaker_roles(self) -> list[tuple[str, PlayerRoleProtocol]]:
         """Return the player role of every connected speaker that plays with this player."""
@@ -746,6 +821,8 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         if client is None or self.player is None or provider.get_protocol(client_id) is not None:
             return
         self._listen_to(client)
+        client.assigned_multichannel_group_id = group_id_of(self.protocol_id)
+        self._store_group(client_id)
         if not client.available or (client_id in self._left and not rejoin):
             return
         self._left.discard(client_id)
@@ -772,6 +849,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
             # the first speaker brings the volume of this player
             self._attr_volume_level = role.get_player_volume()
             self._attr_volume_muted = role.get_player_muted()
+        self._reported_levels[client_id] = (role.get_player_volume(), role.get_player_muted())
         self._send_level(client_id, role)
         self._send_output_delay(client_id, role)
         role.set_preferred_format(*self._session_format(role, self._session_sample_rate))
@@ -808,6 +886,19 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
                 key = CONF_SPEAKER_OUTPUT_DELAY.format(n=number)
                 if self.mass.config.get_protocol_value(self.protocol_id, key) != delay_ms:
                     self.mass.config.set_protocol_value(self.protocol_id, key, delay_ms)
+            case MultichannelGroupChangedEvent():
+                # the record of this player wins over a group the speaker reports
+                self._store_group(client.client_id)
+            case ClientAvailabilityChangedEvent(available=True) if (
+                client.client_id not in self._joining
+                and client.previous_group_id is None
+                and not self.plays_with(client.client_id)
+            ):
+                # it was unavailable when this player took its speakers, so it never left
+                self.mass.create_task(
+                    self._join_speaker(client.client_id),
+                    task_id=f"sendspin_mc_available_{client.client_id}",
+                )
             case ClientGroupChangedEvent(new_group=group) if (
                 group is not self.api.group
                 or client.client_id in self._left
@@ -837,10 +928,6 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
             # it came back by itself, such as through its switch
             async with self._take_lock:
                 await self._take_speaker(client_id, rejoin=True)
-        elif client.available and len(client.group.clients) > 1:
-            # another group took it, such as through its switch: it belongs to this player
-            async with self._take_lock:
-                await self._take_speaker(client_id)
         else:
             # it left, as unavailable or on its own: it comes back at the next playback start
             self._left.add(client_id)
@@ -851,19 +938,24 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         Take a volume or mute a speaker reports, and give it to the other speakers.
 
         A report of a level this player sent changes nothing, so the speakers never
-        send each other's levels back and forth.
+        send each other's levels back and forth. A speaker reports its volume and mute
+        together, so a level it reports unchanged since its previous report changes nothing.
         """
+        previous_volume, previous_muted = self._reported_levels.get(client_id, (None, None))
+        self._reported_levels[client_id] = (volume, muted)
         if client_id in self._joining or not self.plays_with(client_id):
             return
         changed = False
         if (
-            not _take_echo(self._sent_volumes.setdefault(client_id, []), volume)
+            volume != previous_volume
+            and not _take_echo(self._sent_volumes.setdefault(client_id, []), volume)
             and volume != self._attr_volume_level
         ):
             self._attr_volume_level = volume
             changed = True
         if (
-            not _take_echo(self._sent_mutes.setdefault(client_id, []), muted)
+            muted != previous_muted
+            and not _take_echo(self._sent_mutes.setdefault(client_id, []), muted)
             and muted != self._attr_volume_muted
         ):
             self._attr_volume_muted = muted
@@ -911,6 +1003,22 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         ):
             _remember(sent_delays, delay_ms)
             role.set_output_delay(delay_ms)
+
+    def _store_group(self, client_id: str) -> None:
+        """Store the group of this player on a speaker of it."""
+        speaker = next((s for s in self._speakers if s.client_id == client_id), None)
+        client = self._sendspin_provider.server_api.get_client(client_id)
+        if speaker is None or client is None:
+            return
+        self._sendspin_provider.write_group(
+            client,
+            MultichannelGroup(
+                id=group_id_of(self.protocol_id),
+                # aiosendspin refuses a longer name
+                name=truncate_utf8(self.display_name, FRIENDLY_NAME_MAX_BYTES),
+                speakers=[MultichannelSpeaker(channel=speaker.channel.value)],
+            ),
+        )
 
     def _refresh_speaker_state(self) -> None:
         """Refresh what this player reports from its speakers."""
@@ -961,6 +1069,14 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
             )
         self._played_channels = played_channels
         self.update_state()
+
+
+def _group_storing_role(client: SendspinClient) -> GroupStoringRole | None:
+    """Return the player role of a client that reports its multichannel group, if it has one."""
+    return next(
+        (role for role in client.roles_by_family("player") if isinstance(role, GroupStoringRole)),
+        None,
+    )
 
 
 def _without_speaker(values: Mapping[str, Any], number: int) -> dict[str, Any]:

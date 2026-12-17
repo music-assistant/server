@@ -104,7 +104,7 @@ class TestDspChangeRestart:
     async def test_settings_change_restarts_without_checking_the_media(
         self, mock_mass: MagicMock
     ) -> None:
-        """An edit of the DSP settings restarts as before, even when the media is unknown."""
+        """An edit of the DSP settings restarts playback, even when the media is unknown."""
         controller = _controller(mock_mass, _player())
         mock_mass.player_queues.get = MagicMock(return_value=MagicMock(queue_id="player_1"))
         mock_mass.player_queues.is_playing_queue = MagicMock(return_value=False)
@@ -156,7 +156,7 @@ class TestDspChangeRestart:
         play.assert_not_awaited()
 
     async def test_group_change_restarts_a_live_audio_source(self, mock_mass: MagicMock) -> None:
-        """A live audio source is streamed by the server, so its DSP is rebuilt as before."""
+        """A live audio source is streamed by the server, so a restart rebuilds its DSP."""
         player = _player()
         player.active_source = "audiosource-1"
         controller = _controller(mock_mass, player)

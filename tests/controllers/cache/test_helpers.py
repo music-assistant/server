@@ -1,7 +1,9 @@
 """Tests for the @use_cache decorator."""
 
 import asyncio
+import copy
 import logging
+import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -331,6 +333,20 @@ async def test_model_results_are_copied_per_caller(provider: _FakeProvider) -> N
     results[0][0].played = True
     assert results[1][0].played is False
     assert results[2][0].played is False
+
+
+async def test_result_is_copied_outside_the_event_loop(provider: _FakeProvider) -> None:
+    """Test that the copy a caller gets is made in a worker thread, not in the event loop."""
+    copied_in: list[int] = []
+
+    def _deepcopy(value: Any) -> Any:
+        copied_in.append(threading.get_ident())
+        return copy.deepcopy(value)
+
+    with patch("music_assistant.controllers.cache.helpers.deepcopy", _deepcopy):
+        assert await provider.fetch_items("a") == [{"id": "a", "played": False}]
+    assert copied_in
+    assert threading.get_ident() not in copied_in
 
 
 async def test_caller_mutation_does_not_reach_the_other_callers(

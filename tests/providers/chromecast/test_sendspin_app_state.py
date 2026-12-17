@@ -75,6 +75,7 @@ def _make_bridge(
     bridge = SendspinChromecastBridge(provider, cast_player, MagicMock(), "spb_aabbccddeeff")
     client = MagicMock()
     client.is_connected = client_connected
+    client.is_paired = True
     client.group.clients = [client]
     client.group.stop = AsyncMock()
     client.ungroup = AsyncMock()
@@ -261,13 +262,33 @@ async def test_synchronized_report_of_an_app_without_connection_does_not_count()
 
 async def test_app_that_never_reports_synchronized_is_ready_after_a_while() -> None:
     """A connected app that does not report its clock is not waited for indefinitely."""
-    bridge, _ = _make_bridge(app_id=SENDSPIN_CAST_APP_ID, client_connected=False)
+    bridge, client = _make_bridge(app_id=SENDSPIN_CAST_APP_ID, client_connected=False)
     ready = bridge.reset_cast_app_ready()
 
     with patch.object(bridge_module, "CAST_APP_SYNC_TIMEOUT", 0.01):
         bridge._mark_cast_app_connected()
+    client.is_connected = True
     assert not ready.done()
     await asyncio.wait_for(ready, timeout=1)
+
+
+async def test_connected_app_is_not_ready_before_it_is_paired() -> None:
+    """An app whose connection is not paired yet gets no playback, so it is waited for."""
+    bridge, client = _make_bridge(app_id=SENDSPIN_CAST_APP_ID, client_connected=False)
+    client.is_paired = False
+    ready = bridge.reset_cast_app_ready()
+
+    with patch.object(bridge_module, "CAST_APP_SYNC_TIMEOUT", 0.01):
+        bridge._mark_cast_app_connected()
+    client.is_connected = True
+    bridge._on_cast_synced()
+    await asyncio.sleep(0.05)
+    assert not ready.done()
+
+    client.is_paired = True
+    bridge._on_cast_synced()
+    await asyncio.sleep(0)
+    assert ready.done()
 
 
 async def test_earlier_connected_report_does_not_make_a_new_launch_ready() -> None:

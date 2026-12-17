@@ -391,6 +391,32 @@ def test_parse_track_empty_artists_relationship_uses_artist_name() -> None:
     assert result.artists[0].name == "The Killers"
 
 
+@pytest.mark.parametrize(
+    ("attributes", "duration"),
+    [
+        # a fraction that is kept differs from one that is cut and from one that is rounded
+        ({"durationInMillis": 256013}, 256.013),
+        ({"durationInMillis": 275999}, 275.999),
+        ({"durationInMillis": 180000}, 180),
+        ({}, 0),
+    ],
+    ids=["fraction_below_half", "fraction_above_half", "whole", "missing"],
+)
+def test_parse_track_keeps_the_milliseconds_of_its_duration(
+    attributes: dict[str, Any], duration: float
+) -> None:
+    """A track is as long as Apple Music says, to the millisecond, and 0 when it does not say."""
+    provider = _create_provider_mock()
+    track_obj = {
+        "id": "track1",
+        "type": "songs",
+        "attributes": {"name": "Track 1", "artistName": "Artist 1", **attributes},
+        "relationships": {},
+    }
+
+    assert parse_track(provider, track_obj).duration == duration
+
+
 @pytest.mark.asyncio
 async def test_media_manager_get_playlist_applies_can_edit_hint() -> None:
     """Catalog playlist fetch should honor library editability hint when provided."""
@@ -658,6 +684,7 @@ async def test_library_tracks_request_includes_album_relations() -> None:
         include="catalog,albums,artists",
         extend="dateAdded",
         page_size=_TRACK_PAGE_SIZE,
+        media_type=MediaType.TRACK,
         **{"include[songs]": "artists,albums"},
     )
 

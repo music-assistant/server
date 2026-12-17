@@ -15,6 +15,7 @@ from music_assistant.providers.zvuk_music.provider import ZvukMusicProvider
 async def test_successful_recommendation_rows_return_unique_lists(item_id: str) -> None:
     """Successful recommendation rows preserve the ``UniqueList`` contract."""
     provider = Mock(spec=ZvukMusicProvider)
+    provider.logger = Mock()
     provider._get_for_you_playlists = AsyncMock(return_value=[])
     provider._get_editorial_playlists = AsyncMock(return_value=[])
     provider.get_recommendation_items = ZvukMusicProvider.get_recommendation_items.__get__(

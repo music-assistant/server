@@ -38,6 +38,15 @@ def _player(serves_as_file: MagicMock) -> tuple[DLNAPlayer, MagicMock]:
     return player, device
 
 
+@pytest.mark.parametrize("can_seek", [True, False])
+def test_a_renderer_seeks_in_a_file_while_it_offers_a_seek(can_seek: bool) -> None:
+    """A renderer seeks in the file it plays by itself only while it offers a seek."""
+    player, device = _player(MagicMock())
+    device.can_seek_rel_time = can_seek
+
+    assert player.can_seek_in_file is can_seek
+
+
 @pytest.mark.parametrize(("served_as_file", "flag"), [(True, "01"), (False, "00")])
 async def test_the_metadata_of_a_track_tells_whether_its_stream_answers_parts(
     served_as_file: bool, flag: str

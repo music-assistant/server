@@ -209,6 +209,22 @@ def kick_runs(
     return runs
 
 
+def first_kick_bar(profile: BandProfile, k: float) -> int | None:
+    """
+    Index of the track's first bar that carries a kick (low band), or None when none does.
+
+    A bar carries a kick when its low-band power reaches ``k`` x the track's
+    reference low power.
+
+    :param profile: The track's band profile.
+    :param k: Reference multiplier a bar's low power must reach to count.
+    """
+    import numpy as np  # noqa: PLC0415
+
+    kick = np.nonzero(profile.bar_power["low"] >= k * profile.reference["low"])[0]
+    return int(kick[0]) if len(kick) else None
+
+
 def detect_low_groove_entry(profile: BandProfile, k: float) -> float | None:
     """
     Media time where the kick (low band) enters and holds.
@@ -250,7 +266,7 @@ def instrumental_claim_confirmed(
     True when no VAD-silent bar in ``[start_s, end_s)`` holds mid-band power at
     or above ``elevated_ratio`` of the track's own mid reference. A bar inside
     ``vocal_mask`` is exempt (it is not VAD-silent, so it carries no evidence
-    against the claim). (MIR cross-check, spec section Generators.)
+    against the claim).
 
     :param profile: The claimed-instrumental deck's band profile.
     :param vocal_mask: That deck's own vocal-activity mask, in the same time

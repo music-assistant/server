@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from music_assistant_models.enums import MediaType, StreamType
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import AudioError, MediaNotFoundError
 from music_assistant_models.media_items import Radio, SearchResults
 
 from music_assistant.helpers.throttle_retry import ThrottlerManager
@@ -17,6 +17,10 @@ from music_assistant.providers.pandora import provider as provider_module
 from music_assistant.providers.pandora.constants import (
     API_RATE_LIMIT,
     API_RATE_PERIOD,
+    CONF_QUALITY,
+    PLAYBACK_SOURCE_ENDPOINT,
+    QUALITY_HIGH,
+    QUALITY_STANDARD,
     STATIONS_ENDPOINT,
 )
 from music_assistant.providers.pandora.fragments import (
@@ -25,6 +29,7 @@ from music_assistant.providers.pandora.fragments import (
     MAX_RETAINED_FRAGMENTS,
 )
 from music_assistant.providers.pandora.provider import PandoraProvider
+from music_assistant.providers.pandora.streaming import PandoraStreamingManager
 
 STATION_ID = "4360491625318318161"
 
@@ -69,8 +74,11 @@ def _provider(
     provider.logger = Mock()
     provider.http_session = Mock(closed=False)
     provider._sessions = {}
+    provider._listener_id = None
     provider._high_quality_available = False
+    provider._on_demand_available = False
     provider.throttler = ThrottlerManager(rate_limit=API_RATE_LIMIT, period=API_RATE_PERIOD)
+    provider.streaming_manager = PandoraStreamingManager(provider)
     provider._feedback_lock = asyncio.Lock()
     pending = list(payloads or [_tracks()])
     station_list = stations or []
@@ -620,7 +628,7 @@ class _LoginResponse:
         return self._payload
 
 
-async def _login(monkeypatch: pytest.MonkeyPatch, flags: list[str]) -> PandoraProvider:
+async def _login(monkeypatch: pytest.MonkeyPatch, flags: list[str] | None) -> PandoraProvider:
     """Run a real _authenticate against a canned login payload carrying the given flags."""
     provider = _provider()
     provider.http_session = _LoginResponse(  # type: ignore[assignment]
@@ -645,3 +653,143 @@ async def test_authentication_leaves_a_free_account_unentitled(
     """A login without the flag must not leave it set from a previous account."""
     provider = await _login(monkeypatch, ["adSupportedSkip"])
     assert provider._high_quality_available is False
+    assert provider._on_demand_available is False
+
+
+async def test_authentication_records_on_demand_entitlement_and_listener_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A login carrying onDemand records both the entitlement and listener id."""
+    provider = await _login(monkeypatch, ["onDemand", "highQualityStreamingAvailable"])
+    assert provider._on_demand_available is True
+    assert provider._high_quality_available is True
+    assert provider._listener_id == "listener"
+
+
+async def test_album_tracks_are_available_for_on_demand_accounts() -> None:
+    """On-demand accounts can play individual tracks from an album listing."""
+    provider = _provider()
+    provider._on_demand_available = True
+    await provider.get_dynamic_radio_tracks(STATION_ID)
+    tracks = await provider.get_album_tracks("TR:S0")
+    assert [(track.item_id, track.available) for track in tracks] == [("TR:S0", True)]
+
+
+async def test_stream_details_fall_back_to_on_demand_when_entitled() -> None:
+    """An on-demand account resolves tracks outside active radio fragments via playback/source."""
+    provider = _provider()
+    provider._on_demand_available = True
+    seen_urls: list[str] = []
+
+    async def _fake_api_request(
+        method: str,  # noqa: ARG001
+        url: str,
+        data: dict[str, Any] | None = None,  # noqa: ARG001
+        **kwargs: Any,  # noqa: ARG001
+    ) -> dict[str, Any]:
+        seen_urls.append(url)
+        return {
+            "item": {
+                "pandoraId": "TR:OD1",
+                "audioUrl": "https://audio-iad1.pandora.com/access/?token=signed",
+                "key": "AQIDBAUGBwg=",
+                "encoding": "aacplus",
+                "duration": 207,
+            }
+        }
+
+    provider._api_request = _fake_api_request  # type: ignore[method-assign, assignment]
+    details = await provider.get_stream_details("TR:OD1", MediaType.TRACK)
+    assert seen_urls == [PLAYBACK_SOURCE_ENDPOINT]
+    assert details.stream_type is StreamType.CUSTOM
+    assert details.duration == 207
+    assert details.data["key"] == "AQIDBAUGBwg="
+
+
+async def test_a_login_that_lost_on_demand_keeps_library_tracks_available(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A re-login without flags must not mark the library's catalogue tracks unavailable."""
+    provider = await _login(monkeypatch, ["onDemand"])
+    provider.http_session = _LoginResponse(  # type: ignore[assignment]
+        {"authToken": "token", "config": None}
+    )
+    await provider._authenticate("user", "secret")
+    with pytest.raises(AudioError, match="not available on this Pandora account"):
+        await provider.get_stream_details("TR:catalogue", MediaType.TRACK)
+
+
+async def test_an_account_without_on_demand_recovers_from_expired_tracks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Core drops an item for good only on MediaNotFoundError, and tries five per start."""
+    provider = await _login(monkeypatch, ["adSupportedSkip"])
+    await provider.get_dynamic_radio_tracks(STATION_ID)
+    fragment = provider._sessions[STATION_ID].current
+    assert fragment is not None
+    fragment.fetched_at -= FRAGMENT_URL_TTL_SECONDS + 1
+    for track_id in ("TR:S0", "TR:from-an-older-fragment"):
+        with pytest.raises(MediaNotFoundError):
+            await provider.get_stream_details(track_id, MediaType.TRACK)
+
+
+async def _selectable_qualities(provider: PandoraProvider) -> list[Any]:
+    """Return the audio qualities the options page lets the user pick."""
+    entries = {entry.key: entry for entry in await provider.get_config_entries()}
+    return [option.value for option in entries[CONF_QUALITY].options if not option.disabled]
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        (["highQualityStreamingAvailable"], [QUALITY_STANDARD, QUALITY_HIGH]),
+        (["adSupportedReplay", "adSupportedSkip"], [QUALITY_STANDARD]),
+        ([], [QUALITY_STANDARD, QUALITY_HIGH]),
+        (None, [QUALITY_STANDARD, QUALITY_HIGH]),
+    ],
+    ids=["paid", "free", "no flags", "null flags"],
+)
+async def test_high_quality_is_selectable_unless_the_account_lacks_it(
+    monkeypatch: pytest.MonkeyPatch, flags: list[str] | None, expected: list[str]
+) -> None:
+    """An account Pandora reports no flags for may be a paid one, so it keeps the choice."""
+    provider = await _login(monkeypatch, flags)
+    assert await _selectable_qualities(provider) == expected
+
+
+async def test_high_quality_is_selectable_before_the_login() -> None:
+    """The entries are resolved on every load before the login, when nothing is known yet."""
+    provider = PandoraProvider.__new__(PandoraProvider)
+    assert await _selectable_qualities(provider) == [QUALITY_STANDARD, QUALITY_HIGH]
+
+
+@pytest.mark.parametrize(
+    ("available", "quality", "expected"),
+    [
+        (True, QUALITY_HIGH, "mp3-hifi"),
+        (True, QUALITY_STANDARD, "aacplus"),
+        (False, QUALITY_HIGH, "aacplus"),
+        (None, QUALITY_HIGH, "aacplus"),
+    ],
+)
+async def test_high_quality_is_only_requested_when_the_account_has_it(
+    available: bool | None, quality: str, expected: str
+) -> None:
+    """A stored High outlives the account's entitlement and must fall back to Standard."""
+    provider = _provider()
+    provider.config = Mock(instance_id="pandora--test", get_value=Mock(return_value=quality))
+    provider._high_quality_available = available
+    request = AsyncMock(return_value={"tracks": _tracks()})
+    provider._api_request = request  # type: ignore[method-assign]
+    await provider.get_dynamic_radio_tracks(STATION_ID)
+    assert request.await_args is not None
+    assert request.await_args.kwargs["data"]["audioFormat"] == expected
+
+
+async def test_a_stored_high_survives_the_option_being_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The choice has to be there again when the account is upgraded."""
+    provider = await _login(monkeypatch, ["adSupportedSkip"])
+    entry = next(e for e in await provider.get_config_entries() if e.key == CONF_QUALITY)
+    assert entry.parse_value(QUALITY_HIGH, allow_none=False) == QUALITY_HIGH

@@ -4,8 +4,10 @@ import asyncio
 import logging
 import os
 import pathlib
+import sqlite3
 import time
 from collections.abc import AsyncGenerator
+from contextlib import closing
 from sqlite3 import OperationalError
 from typing import Any
 
@@ -147,6 +149,38 @@ async def test_vacuum_restores_temp_store_on_failure(
     db_connection._db.execute = original_execute  # type: ignore[method-assign]
 
     assert await _get_temp_store(db_connection) == TEMP_STORE_MEMORY
+
+
+@pytest.mark.parametrize("analyzed_rows", [None, 10])
+async def test_optimize_refreshes_missing_or_outgrown_statistics(
+    tmp_path: pathlib.Path, analyzed_rows: int | None
+) -> None:
+    """
+    Test that optimize() gives a table statistics that match its size.
+
+    The connection is new, as at startup, so no query has touched the table yet.
+    """
+    db_path = tmp_path / "stats.db"
+    with closing(sqlite3.connect(db_path)) as connection:
+        connection.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)")
+        names = [(f"item{i}",) for i in range(1000)]
+        if analyzed_rows:
+            connection.executemany("INSERT INTO items(name) VALUES (?)", names[:analyzed_rows])
+            connection.execute("ANALYZE")
+            names = names[analyzed_rows:]
+        connection.executemany("INSERT INTO items(name) VALUES (?)", names)
+        connection.commit()
+    db = DatabaseConnection(str(db_path))
+    await db.setup()
+    try:
+        await db.optimize()
+        rows = await db.get_rows_from_query(
+            "SELECT stat FROM sqlite_stat1 WHERE tbl = 'items'", limit=0
+        )
+    finally:
+        await db.close()
+
+    assert [row["stat"].split()[0] for row in rows] == ["1000"]
 
 
 def test_sqlite_tmpdir_defaults_to_storage_path(tmp_path: pathlib.Path) -> None:
