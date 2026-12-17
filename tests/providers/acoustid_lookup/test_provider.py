@@ -17,7 +17,12 @@ from music_assistant_models.errors import (
     UnsupportedSystemError,
 )
 
-from music_assistant.constants import CONF_LOG_LEVEL, DB_TABLE_PROVIDER_MAPPINGS
+from music_assistant.constants import (
+    CONF_LOG_LEVEL,
+    DB_TABLE_ARTISTS,
+    DB_TABLE_PROVIDER_MAPPINGS,
+    DB_TABLE_TRACK_ARTISTS,
+)
 from music_assistant.controllers.streams.audio_analysis import AudioAnalysisController
 from music_assistant.controllers.streams.constants import AA_TABLE_ANALYSIS
 from music_assistant.helpers.database import DatabaseConnection
@@ -2224,8 +2229,14 @@ async def test_the_nightly_scan_offers_a_track_with_a_no_match_again(tmp_path: P
     library_db = DatabaseConnection(str(tmp_path / "library.db"))
     await library_db.setup()
     await library_db.execute(
-        f"CREATE TABLE {DB_TABLE_PROVIDER_MAPPINGS}("
+        f"CREATE TABLE {DB_TABLE_PROVIDER_MAPPINGS}(item_id INTEGER, "
         "provider_item_id TEXT, provider_instance TEXT, provider_domain TEXT, media_type TEXT)"
+    )
+    await library_db.execute(
+        f"CREATE TABLE {DB_TABLE_ARTISTS}(item_id INTEGER PRIMARY KEY, name TEXT)"
+    )
+    await library_db.execute(
+        f"CREATE TABLE {DB_TABLE_TRACK_ARTISTS}(track_id INTEGER, artist_id INTEGER)"
     )
     await library_db.insert(
         DB_TABLE_PROVIDER_MAPPINGS,
