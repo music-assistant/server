@@ -271,6 +271,62 @@ async def test_get_all_empty_when_nothing_stored(cache_controller: CacheControll
     assert await cache_controller.get_all(provider="unknown", category=1) == {}
 
 
+# --- Move ---
+
+
+async def _rows_of(cache_controller: CacheController, provider: str) -> list[dict[str, Any]]:
+    """
+    Return the stored rows of a provider as they are in the database, without their row id.
+
+    :param cache_controller: The cache controller.
+    :param provider: The provider whose rows to return.
+    """
+    assert cache_controller.database is not None
+    rows = await cache_controller.database.get_rows_from_query(
+        f"SELECT * FROM {DB_TABLE_CACHE} WHERE provider = :provider ORDER BY key, category",
+        {"provider": provider},
+    )
+    return [{name: value for name, value in dict(row).items() if name != "id"} for row in rows]
+
+
+async def test_move_entries_replaces_the_entries_of_the_new_key(
+    cache_controller: CacheController,
+) -> None:
+    """The entries of the named categories move as stored; the new key's old entries go."""
+    await cache_controller.set("old", {"state": 1}, provider="test", category=0, persistent=True)
+    await cache_controller.set("old", ["item"], provider="test", category=1, expiration=60)
+    await cache_controller.set("new", {"state": 2}, provider="test", category=0)
+    await cache_controller.set("new", ["other"], provider="test", category=1)
+    await cache_controller.set("new", "kept", provider="test", category=2)
+    await cache_controller.set("old", "kept", provider="other", category=0)
+    before = {
+        (row["key"], row["category"]): row for row in await _rows_of(cache_controller, "test")
+    }
+
+    await cache_controller.move_entries("old", "new", provider="test", categories=(0, 1))
+
+    after = {(row["key"], row["category"]): row for row in await _rows_of(cache_controller, "test")}
+    assert set(after) == {("new", 0), ("new", 1), ("new", 2)}
+    assert after["new", 0] == before["old", 0] | {"key": "new"}
+    assert after["new", 1] == before["old", 1] | {"key": "new"}
+    assert after["new", 2] == before["new", 2]
+    assert await cache_controller.get("old", provider="other") == "kept"
+
+
+async def test_move_entries_without_entries_to_move_deletes_those_of_the_new_key(
+    cache_controller: CacheController,
+) -> None:
+    """A move of a key without entries leaves the new key without entries in those categories."""
+    await cache_controller.set("old", {"state": 1}, provider="test", category=0)
+    await cache_controller.set("new", ["other"], provider="test", category=1)
+
+    await cache_controller.move_entries("old", "new", provider="test", categories=(0, 1))
+
+    rows = await _rows_of(cache_controller, "test")
+    assert [(row["key"], row["category"]) for row in rows] == [("new", 0)]
+    assert await cache_controller.get("new", provider="test", category=1) is None
+
+
 # --- Delete and clear ---
 
 

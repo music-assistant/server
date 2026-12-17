@@ -6,7 +6,7 @@ import asyncio
 import os
 import sqlite3
 import time
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Iterable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -33,7 +33,7 @@ from music_assistant.controllers.cache.constants import (
 from music_assistant.controllers.tasks.context import (
     update_current_task_progress_text,
 )
-from music_assistant.helpers.database import DatabaseConnection
+from music_assistant.helpers.database import DatabaseConnection, query_params
 from music_assistant.helpers.datetime import local_clock_time_to_utc
 from music_assistant.helpers.json import (
     JSON_DECODE_EXCEPTIONS,
@@ -369,6 +369,38 @@ class CacheController(CoreController):
                 "end": prefix[:-1] + chr(ord(prefix[-1]) + 1),
             },
         )
+
+    async def move_entries(
+        self, key: str, new_key: str, provider: str, categories: Iterable[int]
+    ) -> None:
+        """
+        Move the entries of a key to another key, in place of the entries that key has.
+
+        The moved entries keep their data, expiration and persistent flag. The entries of the
+        other key are deleted first, also where the key has none to move; each of the two
+        steps is committed on its own.
+
+        :param key: The key whose entries move.
+        :param new_key: The key the entries move to.
+        :param provider: Provider id the entries are grouped by.
+        :param categories: The categories of the entries to move.
+        """
+        assert self.database is not None
+        assert key, "No key provided"
+        assert new_key, "No new key provided"
+        values = {
+            "provider": provider,
+            "key": key,
+            "new_key": new_key,
+            "categories": list(categories),
+        }
+        for statement in (
+            f"DELETE FROM {DB_TABLE_CACHE} WHERE provider = :provider AND key = :new_key "
+            "AND category IN (:categories)",
+            f"UPDATE {DB_TABLE_CACHE} SET key = :new_key WHERE provider = :provider "
+            "AND key = :key AND category IN (:categories)",
+        ):
+            await self.database.execute_write(*query_params(statement, values))
 
     async def clear(
         self,
