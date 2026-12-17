@@ -458,6 +458,10 @@ AIRPLAY_NATIVE_START_VOLUME_PROVIDERS: Final[dict[str, float]] = {
     "wiim": 0.25,
     "bose_soundtouch": 0.0,
 }
+# How long a session start waits for the native start protocol to read the level of its
+# device afresh (see AirPlayPlayer.refresh_native_start_volume) before it starts at the
+# level already known.
+AIRPLAY_NATIVE_VOLUME_REFRESH_TIMEOUT_S: Final[float] = 1.0
 
 AIRPLAY_PCM_FORMAT = AudioFormat(
     content_type=ContentType.from_bit_depth(16), sample_rate=44100, bit_depth=16

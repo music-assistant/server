@@ -411,7 +411,9 @@ class AirPlayStream:
         # its members' clock readiness.
         self.start_pending = True
         # Read before the receiver is reached: a device that sets a level of its own when
-        # a session starts may have reported it by the time the session is connected.
+        # a session starts may have reported it by the time the session is connected. A
+        # protocol that only polls the device reads its level afresh first.
+        await self.player.refresh_native_start_volume()
         self._native_start_volume = self.player.native_start_volume
         args = await self._build_cli_args(use_shared_ptp)
         self.player.logger.debug("Starting cliairplay for player %s", self.player.protocol_id)

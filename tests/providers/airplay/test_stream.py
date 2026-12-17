@@ -77,6 +77,7 @@ def _make_player() -> MagicMock:
     player.protocol_override = None
     player.volume_level = 40
     player.native_start_volume = None
+    player.refresh_native_start_volume = AsyncMock()
     player.device_info.mac_address = "AA:BB:CC:DD:EE:FF"
     player.device_info.ip_address = "192.168.1.50"
     player.device_info.manufacturer = "Acme, Inc."
@@ -3990,13 +3991,21 @@ async def test_wait_for_connection_sends_the_native_level_read_before_connecting
     """
     A device that sets a level of its own when a session starts gets its native level.
 
-    The level is the one read before the device was reached, not the one it jumped to while
-    the session was set up, and it goes out again 2 seconds later.
+    The level is the one read afresh before the device was reached, not an older one the
+    native protocol held nor the one the device jumped to while the session was set up, and
+    it goes out again 2 seconds later.
     """
     player = _make_player()
     player.owns_volume = False
     player.volume_muted = False
-    player.native_start_volume = -27.975
+    # a level from before the device was turned down on the device itself
+    player.native_start_volume = -15.0
+
+    async def refresh_native_start_volume() -> None:
+        # the native protocol reads the level of the device afresh before the session starts
+        player.native_start_volume = -27.975
+
+    player.refresh_native_start_volume = AsyncMock(side_effect=refresh_native_start_volume)
     stream = AirPlayStream(player)
     process = MagicMock(closed=False)
 

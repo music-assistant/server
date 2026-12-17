@@ -118,6 +118,11 @@ class LinkPlayPlayer(PlayerProtocol):
             await self._refresh_volume()
         await self._native_groups.refresh_leader(self, force=True)
 
+    async def refresh_volume(self) -> None:
+        """Read the level and mute of the device, which a poll only does every 30 seconds."""
+        if self._linkplay_available:
+            await self._refresh_volume()
+
     async def on_detach(self) -> None:
         """Handle logic when the protocol is detached from its player."""
         await super().on_detach()

@@ -458,6 +458,35 @@ class TestVolume:
 
         mock_client.get_player_status.assert_not_awaited()
 
+    async def test_refresh_volume_reads_the_level_and_mute_of_the_device(
+        self, mock_provider: MagicMock, mock_client: MagicMock, mock_upnp_device: MagicMock
+    ) -> None:
+        """A fresh read shows a level set on the device itself since the last poll."""
+        player = _make_shell(mock_provider, mock_client, mock_upnp_device)
+        player._linkplay_available = True
+        player._attr_volume_level = 75
+        mock_client.get_player_status.return_value = {"volume": 1, "mute": False}
+
+        await player.refresh_volume()
+
+        assert (player.volume_level, player.volume_muted) == (1, False)
+        # only the volume is read, not the reachability or the group topology of a poll
+        mock_client.get_device_info_model.assert_not_awaited()
+        mock_provider.native_groups.refresh_leader.assert_not_awaited()
+
+    async def test_refresh_volume_reads_nothing_while_the_api_is_unreachable(
+        self, mock_provider: MagicMock, mock_client: MagicMock, mock_upnp_device: MagicMock
+    ) -> None:
+        """A device whose LinkPlay API does not answer keeps the level it holds."""
+        player = _make_shell(mock_provider, mock_client, mock_upnp_device)
+        player._linkplay_available = False
+        player._attr_volume_level = 26
+
+        await player.refresh_volume()
+
+        mock_client.get_player_status.assert_not_awaited()
+        assert player.volume_level == 26
+
     async def test_volume_set_sends_the_exact_level(
         self, mock_provider: MagicMock, mock_client: MagicMock, mock_upnp_device: MagicMock
     ) -> None:
