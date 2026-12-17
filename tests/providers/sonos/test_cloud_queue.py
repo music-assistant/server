@@ -59,9 +59,6 @@ class _FakeQueues:
         self.queue.current_index = current_index
         self.queue.index_in_buffer = current_index
 
-    queue_id_for = PlayerQueuesController.queue_id_for
-    player_id_for = PlayerQueuesController.player_id_for
-
     def get(self, queue_id: str) -> MagicMock | None:
         """Return the queue for the given id."""
         return self.queue if queue_id == QUEUE_ID else None
