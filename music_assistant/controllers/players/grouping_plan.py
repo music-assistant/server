@@ -782,7 +782,7 @@ class GroupRules:
             return None
         if add and (refusal := self._stranding_refusal(leader, protocol, add)):
             return refusal
-        stranded = self._migrate_stranded(leader, protocol, add) if add else []
+        stranded = self._migrate_stranded(leader, protocol, add, lists.native_remove) if add else []
         return ProtocolLeg(
             protocol_id=protocol.protocol_id,
             add=tuple(add),
@@ -1219,7 +1219,11 @@ class GroupRules:
         )
 
     def _migrate_stranded(
-        self, parent: PlayerView, protocol: ProtocolView, add: list[str]
+        self,
+        parent: PlayerView,
+        protocol: ProtocolView,
+        add: list[str],
+        native_remove: Sequence[str],
     ) -> list[str]:
         """
         Move the leader's native members that leave its own protocol onto the protocol.
@@ -1227,6 +1231,7 @@ class GroupRules:
         :param parent: The leader.
         :param protocol: The protocol the leader will render through.
         :param add: The protocol members that join, extended with the moved ones.
+        :param native_remove: The native members the same join removes; they do not move.
         :return: The native members to release from the own protocol.
         """
         own = self.snapshot.own(parent)
@@ -1237,7 +1242,11 @@ class GroupRules:
         stranded = self._leaving_native(
             own,
             protocol,
-            [member_id for member_id in own.group_members if member_id != own.protocol_id],
+            [
+                member_id
+                for member_id in own.group_members
+                if member_id != own.protocol_id and member_id not in native_remove
+            ],
         )
         for protocol_id in self._move_to_domain(parent, protocol.domain, stranded):
             if protocol_id not in add:

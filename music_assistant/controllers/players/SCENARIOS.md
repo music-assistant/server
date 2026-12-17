@@ -1671,13 +1671,14 @@ receiver, which takes Patio and Office in one call. Den has no AirPlay receiver:
 group, and that is logged as a warning. Speakers whose own group plays on beside AirPlay, such as
 Sonos, move the same way: when Study, which only has AirPlay, is added to a Sonos Kitchen that
 plays with Office and Den, Office follows over its AirPlay receiver and leaves the Sonos group, and
-Den, without one, stays in it.
+Den, without one, stays in it. When the same call removes Office, Office leaves the group instead.
 
 - End-to-end: **possible with** two HEOS speakers with AirPlay, a HEOS speaker without it, and an
   AirPlay receiver; for Sonos, the setup of GROUP-82.
 - Proven by:
   - `test_grouping.py::test_members_on_the_leaders_own_stream_follow_it_onto_airplay`
   - `test_grouping.py::test_native_members_with_airplay_follow_their_leader_onto_it`
+  - `test_grouping.py::test_a_native_member_removed_in_the_same_call_does_not_follow_onto_airplay`
 
 ### GROUP-11 · A member that would silence another member is refused
 

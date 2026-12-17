@@ -1034,6 +1034,35 @@ async def test_native_members_with_airplay_follow_their_leader_onto_it(
     assert _state(scenario, kitchen_id).playback_state == PlaybackState.PLAYING
 
 
+async def test_a_native_member_removed_in_the_same_call_does_not_follow_onto_airplay(
+    scenario: Scenario,
+) -> None:
+    """
+    A native member that the call removes leaves the group instead of following onto AirPlay.
+
+    Kitchen plays with Office and Den on Sonos. One call adds Study, which only has AirPlay, and
+    removes Office: Kitchen's AirPlay receiver takes Study only, and Office leaves the group.
+    """
+    kitchen, kitchen_airplay, (kitchen_id, office_id, den_id, study_id) = await _sonos_with_airplay(
+        scenario
+    )
+    await scenario.mass.players.cmd_set_members(kitchen_id, player_ids_to_add=[office_id, den_id])
+    await scenario.idle()
+    await scenario.play(kitchen_id)
+
+    await scenario.mass.players.cmd_set_members(
+        kitchen_id, player_ids_to_add=[study_id], player_ids_to_remove=[office_id]
+    )
+    await scenario.idle()
+
+    assert _grouping_commands(kitchen_airplay) == [("set_members", ["airplay_study"], None)]
+    assert _grouping_commands(kitchen)[-1] == ("set_members", None, ["sonos_office"])
+    assert _state(scenario, office_id).synced_to is None
+    assert _active_output(scenario, office_id) != "airplay_office"
+    assert _state(scenario, den_id).synced_to == kitchen_id
+    assert _state(scenario, study_id).synced_to == kitchen_id
+
+
 async def test_a_protocol_switch_that_would_silence_a_member_is_refused(
     scenario: Scenario,
 ) -> None:
