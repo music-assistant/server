@@ -48,6 +48,7 @@ from music_assistant_models.enums import (
     SpeakerChannel,
 )
 from music_assistant_models.errors import (
+    InvalidConfigValueError,
     InvalidDataError,
     PlayerUnavailableError,
     SetupFailedError,
@@ -1090,22 +1091,29 @@ async def test_a_channel_set_on_a_speaker_swaps_with_the_speaker_that_had_it(
 
 
 @pytest.mark.parametrize(
-    "submitted",
+    ("submitted", "rejected"),
     [
         pytest.param(
             {"speaker_1_channel_setting": None, "speaker_2_channel_setting": None},
+            False,
             id="settings reset",
         ),
         pytest.param(
-            {"speaker_1_channel_setting": "", "speaker_2_channel_setting": ""}, id="settings blank"
+            {"speaker_1_channel_setting": "", "speaker_2_channel_setting": ""},
+            True,
+            id="settings blank",
         ),
-        pytest.param({"speaker_1_channel_setting": "rear_left"}, id="no channel of the layout"),
-        pytest.param({"speaker_1_channel": None, "speaker_2_channel": None}, id="record reset"),
-        pytest.param({"speaker_1_channel": "", "speaker_2_channel": ""}, id="record blank"),
+        pytest.param(
+            {"speaker_1_channel_setting": "rear_left"}, True, id="no channel of the layout"
+        ),
+        pytest.param(
+            {"speaker_1_channel": None, "speaker_2_channel": None}, False, id="record reset"
+        ),
+        pytest.param({"speaker_1_channel": "", "speaker_2_channel": ""}, False, id="record blank"),
     ],
 )
 async def test_a_config_save_without_a_channel_keeps_the_channels_of_a_set(
-    mass: MusicAssistant, submitted: dict[str, Any]
+    mass: MusicAssistant, submitted: dict[str, Any], rejected: bool
 ) -> None:
     """
     A save that resets or blanks the channels of a set keeps them, and its layout with them.
@@ -1116,7 +1124,11 @@ async def test_a_config_save_without_a_channel_keeps_the_channels_of_a_set(
     player, _, _ = await _compose(mass, sendspin)
     set_id = _set_of(sendspin, player).protocol_id
 
-    await mass.config.save_player_config(player.player_id, submitted)
+    if rejected:
+        with pytest.raises(InvalidConfigValueError, match="speaker_1_channel_setting"):
+            await mass.config.save_player_config(player.player_id, submitted)
+    else:
+        await mass.config.save_player_config(player.player_id, submitted)
 
     values = (mass.config.get_protocol_record(set_id) or {})["values"]
     channels = [speaker.channel for speaker in multi_channel.stored_speakers(values)]
