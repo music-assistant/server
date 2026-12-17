@@ -9,7 +9,6 @@ from music_assistant_models.dsp import (
     ParametricEQBand,  # noqa: TC002 - mashumaro resolves field types at runtime
 )
 from music_assistant_models.room_correction import (
-    RoomCorrectionOption,
     RoomCorrectionSound,
     RoomCorrectionVariant,
 )
@@ -45,7 +44,7 @@ class ProfileDetails(DataClassDictMixin):
     test_volume: int | None = None
     variant: RoomCorrectionVariant = RoomCorrectionVariant.PARAMETRIC
     sound: RoomCorrectionSound = field(default_factory=RoomCorrectionSound)
-    options: dict[RoomCorrectionOption, bool] = field(default_factory=dict)
+    options: dict[str, bool] = field(default_factory=dict)
     # the gain the profile plays with
     level_match_db: float
     peq: ProfilePeq | None = None
