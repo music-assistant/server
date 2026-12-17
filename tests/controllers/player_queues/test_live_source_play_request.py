@@ -18,8 +18,8 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 SOURCE_URI = "spotify_connect--test://audio_source/main"
@@ -54,7 +54,7 @@ def _audio_source() -> AudioSource:
 
 def _controller(*items: QueueItem) -> Any:
     """Build a bare controller holding a queue with the given items."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player.return_value.offline_by_power_control = False
     ctrl.mass.players.get_player.return_value.type = PlayerType.PLAYER

@@ -221,13 +221,18 @@ class PlayerQueueData:
 
     @classmethod
     def from_cache(
-        cls, state_data: dict[str, Any], items_data: list[dict[str, Any]]
+        cls,
+        state_data: dict[str, Any],
+        items_data: list[dict[str, Any]],
+        queue_id: str | None = None,
     ) -> PlayerQueueData:
         """
         Rebuild a `PlayerQueueData` from its cached state and items.
 
         :param state_data: The cached state dict (as written by `to_cache`).
         :param items_data: The cached queue items (as written by `items_to_cache`).
+        :param queue_id: The id the queue and its items get, in place of the one stored with
+            them; the stored one when omitted.
         """
         stored_version = state_data.get("cache_format_version")
         if stored_version is not None and stored_version != CACHE_FORMAT_VERSION:
@@ -250,6 +255,8 @@ class PlayerQueueData:
         raw_sources = queue_data.get("sources", queue_data.get("radio_source", []))
         wire = {k: v for k, v in queue_data.items() if k not in ("sources", "radio_source")}
         queue = PlayerQueue.from_dict(wire)
+        if queue_id is not None:
+            queue.queue_id = queue_id
         # reset the play-action-in-progress flag on restore (MA may have been killed mid-action)
         queue.extra_attributes[ATTR_PLAY_ACTION_IN_PROGRESS] = False
         # the hold of an announcement ended with the restart, also in a cache that still has it
@@ -286,6 +293,8 @@ class PlayerQueueData:
                 continue
             if cached_without_user:
                 item.userid = state_data.get("userid")
+            if queue_id is not None:
+                item.queue_id = queue_id
             if item.media_type == MediaType.AUDIO_SOURCE:
                 # a live source plays when it is selected on a player, never from a queue: one
                 # that a stored queue still holds stays in its place as an unavailable item

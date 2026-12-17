@@ -16,6 +16,7 @@ from music_assistant_models.streamdetails import StreamDetails
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.helpers import CompareState
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 ITEM_ID = "item1"
@@ -31,7 +32,7 @@ def _controller(
     :param state: The state of the queue and of the protocol that renders it.
     :return: The controller, its queue and the protocol that renders the queue.
     """
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     queue = PlayerQueue(
         queue_id=QUEUE_ID, active=True, display_name="Q1", available=True, items=1, state=state
     )

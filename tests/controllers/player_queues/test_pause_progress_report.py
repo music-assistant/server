@@ -15,6 +15,7 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "sonos-1"
 PROVIDER = "audiobookshelf--1"
@@ -44,7 +45,7 @@ def _book() -> QueueItem:
 
 def _controller(item: QueueItem) -> PlayerQueuesController:
     """Build a bare controller holding the audiobook, with stream loading stubbed."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     queue = PlayerQueue(
         queue_id=QUEUE_ID, active=True, display_name="Sonos", available=True, items=1

@@ -60,6 +60,7 @@ from music_assistant.providers.sync_group.player import SyncGroupPlayer
 from tests.common import (
     MockProtocol,
     MockProvider,
+    UnlinkedQueueIds,
     attach_mock,
     make_player_state,
     mock_player_mass,
@@ -2443,7 +2444,7 @@ class TestCommandOnAMemberOfASyncGroup:
         child.own_protocol.play_media.assert_not_awaited()  # type: ignore[union-attr]
 
 
-class _LoadingQueue:
+class _LoadingQueue(UnlinkedQueueIds):
     """Queue controller stand-in with one queue, whose play actions are the real decorated ones."""
 
     mass: MusicAssistant
@@ -2479,8 +2480,6 @@ class _LoadingQueue:
     def _drop_pending_step(self, queue_id: str) -> None:
         """Hold no step to drop."""
 
-    queue_id_for = PlayerQueuesController.queue_id_for
-    player_id_for = PlayerQueuesController.player_id_for
     _show_play_action = PlayerQueuesController._show_play_action
 
 

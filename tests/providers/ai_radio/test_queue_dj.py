@@ -23,7 +23,6 @@ from music_assistant_models.errors import (
 from music_assistant_models.event import MassEvent
 
 from music_assistant.constants import PlaybackMethod
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.helpers import committed_index
 from music_assistant.providers.ai_radio import queue_dj
 from music_assistant.providers.ai_radio.constants import (
@@ -42,6 +41,7 @@ from music_assistant.providers.ai_radio.models import PlannedSection
 from music_assistant.providers.ai_radio.queue_dj import AIRadioQueueDJMixin
 from music_assistant.providers.ai_radio.runtime import AIRadioRuntimeMixin
 from music_assistant.providers.ai_radio.storage import AIRadioStorageMixin
+from tests.common import UnlinkedQueueIds
 
 from .events import ProviderEventRecorder
 from .playback import playback_protocol, queue_controller, sync_group
@@ -95,11 +95,8 @@ class FakeQueueItem:
         self.extra_attributes: dict[str, Any] = dict(extra or {})
 
 
-class FakePlayerQueues:
+class FakePlayerQueues(UnlinkedQueueIds):
     """Minimal PlayerQueues controller stand-in."""
-
-    queue_id_for = PlayerQueuesController.queue_id_for
-    player_id_for = PlayerQueuesController.player_id_for
 
     def __init__(self, queue: FakeQueue, items: list[FakeQueueItem]) -> None:
         """Initialize with one queue and its items."""

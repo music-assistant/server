@@ -10,10 +10,11 @@ from __future__ import annotations
 import asyncio
 import functools
 import random
+import secrets
 import time
 from contextlib import AsyncExitStack, ExitStack, contextmanager, suppress
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
 import shortuuid
 from music_assistant_models.auth import Scope
@@ -60,6 +61,9 @@ from music_assistant.constants import (
     ATTR_PLAY_ACTION_IN_PROGRESS,
     CONF_ENTRY_PLAY_MEDIA_OVERRIDES_GROUP,
     CONF_PLAY_MEDIA_OVERRIDES_GROUP,
+    CONF_PLAYER_QUEUE_IDS,
+    CONF_PLAYER_QUEUES,
+    CONF_PLAYERS,
     MASS_LOGO_ONLINE,
     PLAYLIST_MEDIA_TYPES,
 )
@@ -83,6 +87,7 @@ from music_assistant.controllers.player_queues.constants import (
     PLAYBACK_START_TIMEOUT,
     QUEUE_CACHE_EXPIRATION,
     QUEUE_CACHE_SAVE_DELAY,
+    QUEUE_ID_PREFIX,
     QUEUE_SHUTDOWN_STOP_TIMEOUT,
     REFILL_DELAY,
     SKIP_END_MARGIN,
@@ -101,6 +106,10 @@ from music_assistant.controllers.player_queues.helpers import (
 from music_assistant.controllers.player_queues.managed_pool import ManagedPool
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver
 from music_assistant.controllers.player_queues.playback_tracker import PlaybackTrackerMixin
+from music_assistant.controllers.player_queues.queue_ids import (
+    derived_queue_id,
+    valid_queue_id_links,
+)
 from music_assistant.controllers.player_queues.queue_loader import QueueLoaderMixin
 from music_assistant.controllers.player_queues.sleep_timer import QueueSleepTimerMixin
 from music_assistant.controllers.player_queues.smart_shuffle import SmartShuffle
@@ -304,6 +313,9 @@ class PlayerQueuesController(
 
     # removes the listener for saved player configs, set while the controller runs
     _unsub_player_config_updated: Callable[[], None] | None = None
+    # whether a player whose queue has no id of its own gets one at its registration; while
+    # off, the queue of such a player keeps the player's id and nothing is stored about it
+    _mint_queue_ids: ClassVar[bool] = False
 
     def __init__(self, mass: MusicAssistant) -> None:
         """Initialize core controller."""
@@ -311,6 +323,18 @@ class PlayerQueuesController(
         # server-side per-queue records, keyed by queue_id; each bundles the wire PlayerQueue with
         # its items, dynamic-source items and runtime-only state (see PlayerQueueData)
         self._queue_data: dict[str, PlayerQueueData] = {}
+        # the id of the queue of each player whose queue has an id of its own, and the reverse;
+        # stored in the config (CONF_PLAYER_QUEUE_IDS)
+        self._queue_id_by_player: dict[str, str] = {}
+        self._player_by_queue_id: dict[str, str] = {}
+        # the links dropped while the server runs, so late events and removal steps still find
+        # the other id of a queue that went
+        self._retired_queue_id_by_player: dict[str, str] = {}
+        self._retired_player_by_queue_id: dict[str, str] = {}
+        # the new queue ids whose stored link is not on disk yet: nothing is saved under them
+        self._unsaved_queue_ids: set[str] = set()
+        # one move of a player's stored queue to its queue id at a time, by player id
+        self._adoption_locks: dict[str, asyncio.Lock] = {}
         # stateful helper services (own per-queue state + lifecycle), constructed with self
         self._autoplay = Autoplay(self)
         self._smart_shuffle = SmartShuffle(self)
@@ -325,6 +349,7 @@ class PlayerQueuesController(
     async def setup(self, config: CoreConfig) -> None:
         """Async initialize of module."""
         await super().setup(config)
+        self._load_queue_ids()
         self._unsub_player_config_updated = self.mass.subscribe(
             self._on_player_config_updated, EventType.PLAYER_CONFIG_UPDATED
         )
@@ -478,22 +503,81 @@ class PlayerQueuesController(
 
         A group player has a queue of its own; a sync child or group member gets its own
         queue here, not the queue it hears (use PlayerController.get_active_queue for that).
-        An id that is not a player is returned as it is.
+        A player whose queue has no id of its own, and an id that is not a player, are
+        returned as they are. A legacy id of a player is not resolved: it is no player.
+        The queue of a player that was removed keeps its id until the server stops.
 
-        :param player_id: The id of the player.
+        :param player_id: The exact id of the player.
         """
-        return player_id
+        if (queue_id := self._queue_id_by_player.get(player_id)) is not None:
+            return queue_id
+        return self._retired_queue_id_by_player.get(player_id, player_id)
 
     def player_id_for(self, queue_id: str) -> str:
         """
         Return the id of the player that a queue belongs to.
 
         An id that is not a queue, such as the player id a live source uses as its source id,
-        is returned as it is.
+        is returned as it is, and so is the id of a queue that has its player's id. The queue
+        of a player that was removed keeps its player until the server stops.
 
         :param queue_id: The id of the queue.
         """
+        if (player_id := self._player_by_queue_id.get(queue_id)) is not None:
+            return player_id
+        return self._retired_player_by_queue_id.get(queue_id, queue_id)
+
+    def ensure_queue_id(self, player_id: str) -> str:
+        """
+        Return the id of the queue of a player that registers, giving the queue one if needed.
+
+        The players controller calls this before the first state of the player is calculated,
+        so the player has its queue id from the start.
+
+        :param player_id: The exact id of the player.
+        """
+        if (queue_id := self._queue_id_by_player.get(player_id)) is not None:
+            return queue_id
+        # a player that registers again is done with the queue it had before it was removed
+        self._retired_queue_id_by_player.pop(player_id, None)
+        if not self._mint_queue_ids:
+            return player_id
+        queue_id = derived_queue_id(player_id)
+        if player_id not in self._stored_player_configs() and self._is_free_queue_id(
+            queue_id, player_id
+        ):
+            # a player without a stored config finds its queue by its player id alone, so
+            # nothing is stored for it
+            self._retired_player_by_queue_id.pop(queue_id, None)
+            self._bind_queue_id(player_id, queue_id)
+            return queue_id
+        queue_id = self._new_queue_id()
+        self._bind_queue_id(player_id, queue_id)
+        # the registration saves it, before anything is saved under the queue id
+        self._store_queue_id_link(player_id, queue_id)
+        self._unsaved_queue_ids.add(queue_id)
         return queue_id
+
+    def store_queue_id_link(self, player_id: str) -> None:
+        """
+        Store the link of a player to the id of its queue, as the player's config is stored now.
+
+        The queue id of a player without a stored config follows from its player id; once the
+        player has a stored config, it finds its queue id through the stored link.
+
+        :param player_id: The exact id of the player.
+        """
+        if (queue_id := self._queue_id_by_player.get(player_id)) == derived_queue_id(player_id):
+            self._store_queue_id_link(player_id, queue_id)
+
+    def drop_stored_queue_id_link(self, player_id: str) -> None:
+        """
+        Take the link store_queue_id_link stored out again, as the player's config was not stored.
+
+        :param player_id: The exact id of the player.
+        """
+        if self._queue_id_by_player.get(player_id) == derived_queue_id(player_id):
+            self._drop_queue_id_link(player_id)
 
     def get(self, queue_id: str) -> PlayerQueue | None:
         """
@@ -1661,21 +1745,26 @@ class PlayerQueuesController(
     async def on_player_register(self, player: Player) -> None:
         """Register PlayerQueue for given player/queue id."""
         queue_id = self.queue_id_for(player.player_id)
+        saved_under = queue_id
+        if queue_id != player.player_id:
+            saved_under = await self._adopt_stored_queue(player.player_id, queue_id)
         queue_data: PlayerQueueData | None = None
         # try to restore previous state
         try:
             if prev_state := await self.mass.cache.get(
-                key=queue_id,
+                key=saved_under,
                 provider=self.domain,
                 category=CACHE_CATEGORY_PLAYER_QUEUE_STATE,
             ):
                 prev_items = await self.mass.cache.get(
-                    key=queue_id,
+                    key=saved_under,
                     provider=self.domain,
                     category=CACHE_CATEGORY_PLAYER_QUEUE_ITEMS,
                     default=[],
                 )
-                queue_data = PlayerQueueData.from_cache(prev_state, prev_items)
+                queue_data = PlayerQueueData.from_cache(
+                    prev_state, prev_items, None if queue_id == player.player_id else queue_id
+                )
         except Exception as err:  # noqa: BLE001 - a broken saved queue must not block the player
             self.logger.warning(
                 "Failed to restore the queue(items) for %s - %s",
@@ -1905,7 +1994,7 @@ class PlayerQueuesController(
         self.mass.cancel_timer(f"save_queue_cache_{queue_id}")
         self.mass.cancel_task(f"save_queue_cache_{queue_id}")
         if permanent:
-            self.purge_saved_queue(queue_id)
+            self.purge_saved_queue_of_player(player_id)
         if (queue_data := self._queue_data.pop(queue_id, None)) is not None:
             # no queue removal event exists, so clients get the gone queue as idle
             queue_data.queue.state = PlaybackState.IDLE
@@ -1929,6 +2018,35 @@ class PlayerQueuesController(
                 ),
                 task_id=f"purge_saved_queue_{queue_id}_{category}",
             )
+
+    def purge_saved_queue_of_player(self, player_id: str) -> None:
+        """
+        Delete the saved queue of a player that goes for good, also what is stored under its id.
+
+        A queue without stored settings also loses its link to the player, as nothing of it
+        is left to come back to.
+
+        :param player_id: The exact id of the player (not a legacy id).
+        """
+        queue_id = self.queue_id_for(player_id)
+        for key in dict.fromkeys((queue_id, player_id)):
+            self.purge_saved_queue(key)
+        if self.mass.config.get(f"{CONF_PLAYER_QUEUES}/{queue_id}") is None:
+            self._retire_queue_id(player_id)
+
+    def forget_queue_config(self, player_id: str) -> None:
+        """
+        Delete the stored settings of the queue of a player that goes for good, and its link.
+
+        Its saved queue goes with purge_saved_queue_of_player, which a merge calls only once
+        this change of the config is saved.
+
+        :param player_id: The exact id of the player (not a legacy id).
+        """
+        if isinstance(self.mass.config.get(CONF_PLAYER_QUEUES), dict):
+            for key in dict.fromkeys((self.queue_id_for(player_id), player_id)):
+                self.mass.config.remove(f"{CONF_PLAYER_QUEUES}/{key}")
+        self._retire_queue_id(player_id)
 
     # Interaction with the streams controller
 
@@ -2558,6 +2676,9 @@ class PlayerQueuesController(
     async def _save_queue_to_cache(self, queue_id: str) -> None:
         """Persist the queue's state (and its items when changed) to the cache."""
         if (queue_data := self._queue_data.get(queue_id)) is None:
+            return
+        if queue_id in self._unsaved_queue_ids and not await self._finish_adoption(queue_id):
+            # saved once the link to its queue id is on disk
             return
         try:
             # persistent and kept for years, so neither a cache clear/reset nor the cache's clean-up
@@ -4038,3 +4159,244 @@ class PlayerQueuesController(
         if len(retired) < len(queue_data.retired_source_items):
             queue_data.retired_source_items = retired
             self._project_sources(queue_data)
+
+    def _load_queue_ids(self) -> None:
+        """Load the stored links between players and their queues, and settle their settings."""
+        stored = self.mass.config.get(CONF_PLAYER_QUEUE_IDS)
+        if stored is None:
+            # a tree that is null goes; without a tree, nothing is written
+            self.mass.config.remove(CONF_PLAYER_QUEUE_IDS)
+            return
+        links = valid_queue_id_links(stored, self._stored_player_configs())
+        if links != stored:
+            if not isinstance(stored, dict):
+                self.logger.warning("Dropping the stored queue ids, which are no mapping")
+            else:
+                for player_id, queue_id in stored.items():
+                    if links.get(player_id) != queue_id:
+                        # the player gets a new queue id at its next registration
+                        self.logger.warning(
+                            "Dropping the stored queue id %r of %s", queue_id, player_id
+                        )
+            self.mass.config.set(CONF_PLAYER_QUEUE_IDS, links)
+        for player_id, queue_id in links.items():
+            self._bind_queue_id(player_id, queue_id)
+        for player_id, queue_id in links.items():
+            try:
+                self._adopt_queue_settings(player_id, queue_id)
+            except Exception as err:  # noqa: BLE001 - one broken node must not cost the others
+                self.logger.warning("Failed to move the queue settings of %s - %s", player_id, err)
+
+    async def _adopt_stored_queue(self, player_id: str, queue_id: str) -> str:
+        """
+        Move the queue settings and the saved queue stored under a player's id to its queue's id.
+
+        Only an older version, or a move that was cut off, stores them under the player id, so
+        they replace what the queue id holds. Returns the key the saved queue of the player is
+        stored under now: the player id while the link to the queue id is not on disk. A
+        failure leaves the default settings or an empty queue for this run, never an error.
+
+        :param player_id: The id of the player that registers.
+        :param queue_id: The id of its queue, which differs from the player id.
+        """
+        async with self._adoption_locks.setdefault(player_id, asyncio.Lock()):
+            try:
+                self._adopt_queue_settings(player_id, queue_id)
+            except Exception as err:  # noqa: BLE001 - broken settings must not block the player
+                self.logger.warning("Failed to move the queue settings of %s - %s", player_id, err)
+            if not await self._save_queue_id_link(queue_id):
+                return player_id
+            if self._queue_id_by_player.get(player_id) != queue_id:
+                # the player was removed or merged away while the link was saved
+                return queue_id
+            try:
+                await self._adopt_saved_queue(player_id, queue_id)
+            except Exception as err:  # noqa: BLE001 - a broken saved queue must not block the player
+                self.logger.warning("Failed to move the saved queue of %s - %s", player_id, err)
+        return queue_id
+
+    async def _finish_adoption(self, queue_id: str) -> bool:
+        """
+        Save the link to a new queue id and move the saved queue of its player there.
+
+        Returns whether the link is on disk, so the queue can be saved under its id.
+
+        :param queue_id: The id of the queue, whose link was not on disk.
+        """
+        player_id = self.player_id_for(queue_id)
+        async with self._adoption_locks.setdefault(player_id, asyncio.Lock()):
+            if not await self._save_queue_id_link(queue_id):
+                return False
+            try:
+                # what the player id holds is in the queue now, which is saved over it next
+                await self._adopt_saved_queue(player_id, queue_id)
+            except Exception as err:  # noqa: BLE001 - a broken saved queue must not stop the save
+                self.logger.warning("Failed to move the saved queue of %s - %s", player_id, err)
+        return True
+
+    async def _save_queue_id_link(self, queue_id: str) -> bool:
+        """
+        Return whether the link to a queue id is on disk, saving the settings when it is not yet.
+
+        :param queue_id: The id of the queue.
+        """
+        if queue_id not in self._unsaved_queue_ids:
+            return True
+        try:
+            await self.mass.config.async_save()
+        except Exception as err:  # noqa: BLE001 - the queue works on in memory and is saved later
+            self.logger.warning(
+                "Failed to store the queue id of %s, its queue is saved once that works - %s",
+                self.player_id_for(queue_id),
+                err,
+            )
+            return False
+        self._unsaved_queue_ids.discard(queue_id)
+        return True
+
+    def _adopt_queue_settings(self, player_id: str, queue_id: str) -> None:
+        """
+        Move the queue settings stored under a player's id to its queue's id, in their place.
+
+        Settings that can not be read, under either id, are dropped.
+
+        :param player_id: The id of the player.
+        :param queue_id: The id of its queue, which differs from the player id.
+        """
+        queue_configs = self.mass.config.get(CONF_PLAYER_QUEUES)
+        if not isinstance(queue_configs, dict):
+            return
+        if player_id in queue_configs:
+            stored = queue_configs[player_id]
+            if _are_queue_settings(stored):
+                self.mass.config.set(
+                    f"{CONF_PLAYER_QUEUES}/{queue_id}", {**stored, "queue_id": queue_id}
+                )
+            else:
+                self.logger.warning(
+                    "Dropping the queue settings of %s, which can not be read", player_id
+                )
+            self.mass.config.remove(f"{CONF_PLAYER_QUEUES}/{player_id}")
+        if queue_id in queue_configs and not _are_queue_settings(queue_configs[queue_id]):
+            self.logger.warning(
+                "Dropping the queue settings of %s, which can not be read", queue_id
+            )
+            self.mass.config.remove(f"{CONF_PLAYER_QUEUES}/{queue_id}")
+
+    async def _adopt_saved_queue(self, player_id: str, queue_id: str) -> None:
+        """
+        Move the saved queue stored under a player's id to its queue's id, in its place.
+
+        Without a state under the player id nothing moves. A saved queue without items does not
+        replace one with items under the queue id, and goes: an older version that did not see
+        the queue under its id saved it empty. A queue the user cleared on an older version
+        comes back that way too.
+
+        :param player_id: The id of the player.
+        :param queue_id: The id of its queue, whose link is on disk.
+        """
+        cache, domain = self.mass.cache, self.domain
+        state, items = CACHE_CATEGORY_PLAYER_QUEUE_STATE, CACHE_CATEGORY_PLAYER_QUEUE_ITEMS
+        if await cache.get_expiration(key=player_id, provider=domain, category=state) is None:
+            return
+        if not await cache.has_data(
+            key=player_id, provider=domain, category=items
+        ) and await cache.has_data(key=queue_id, provider=domain, category=items):
+            # the state last: a state left alone is dropped again at the next start
+            for category in (items, state):
+                await cache.delete(key=player_id, category=category, provider=domain)
+            return
+        await cache.move_entries(player_id, queue_id, provider=domain, categories=(state, items))
+
+    def _new_queue_id(self) -> str:
+        """Return a new queue id, which no stored player and no live or retired link has."""
+        taken = (
+            self._stored_player_configs(),
+            self._queue_id_by_player,
+            self._player_by_queue_id,
+            self._retired_queue_id_by_player,
+            self._retired_player_by_queue_id,
+        )
+        queue_id = ""
+        while not queue_id or any(queue_id in ids for ids in taken):
+            queue_id = f"{QUEUE_ID_PREFIX}{secrets.token_hex(8)}"
+        return queue_id
+
+    def _is_free_queue_id(self, queue_id: str, player_id: str) -> bool:
+        """
+        Return whether no other player has, or had, a queue id.
+
+        :param queue_id: The queue id.
+        :param player_id: The id of the player that would get it.
+        """
+        return (
+            self._player_by_queue_id.get(queue_id, player_id) == player_id
+            and self._retired_player_by_queue_id.get(queue_id, player_id) == player_id
+            and queue_id not in self._stored_player_configs()
+        )
+
+    def _stored_player_configs(self) -> dict[str, Any]:
+        """Return the stored configs of the players, by player id."""
+        stored = self.mass.config.get(CONF_PLAYERS)
+        return stored if isinstance(stored, dict) else {}
+
+    def _store_queue_id_link(self, player_id: str, queue_id: str) -> None:
+        """
+        Put the link of a player to the id of its queue in the settings, for their next save.
+
+        :param player_id: The id of the player.
+        :param queue_id: The id of its queue.
+        """
+        links = self.mass.config.get(CONF_PLAYER_QUEUE_IDS)
+        # the tree is written whole: a player id is no path in the settings
+        self.mass.config.set(
+            CONF_PLAYER_QUEUE_IDS,
+            {**(links if isinstance(links, dict) else {}), player_id: queue_id},
+        )
+
+    def _drop_queue_id_link(self, player_id: str) -> None:
+        """
+        Take the link of a player to the id of its queue out of the settings, if it is there.
+
+        :param player_id: The id of the player.
+        """
+        links = self.mass.config.get(CONF_PLAYER_QUEUE_IDS)
+        if not isinstance(links, dict) or player_id not in links:
+            return
+        if remaining := {key: value for key, value in links.items() if key != player_id}:
+            self.mass.config.set(CONF_PLAYER_QUEUE_IDS, remaining)
+        else:
+            self.mass.config.remove(CONF_PLAYER_QUEUE_IDS)
+
+    def _bind_queue_id(self, player_id: str, queue_id: str) -> None:
+        """
+        Link a player to the id its queue has from now on, in memory.
+
+        :param player_id: The id of the player.
+        :param queue_id: The id of its queue.
+        """
+        self._queue_id_by_player[player_id] = queue_id
+        self._player_by_queue_id[queue_id] = player_id
+
+    def _retire_queue_id(self, player_id: str) -> None:
+        """
+        Drop the stored link of a player to its queue, which stays known until the server stops.
+
+        :param player_id: The id of the player.
+        """
+        if (queue_id := self._queue_id_by_player.pop(player_id, None)) is None:
+            return
+        self._player_by_queue_id.pop(queue_id, None)
+        self._retired_queue_id_by_player[player_id] = queue_id
+        self._retired_player_by_queue_id[queue_id] = player_id
+        self._unsaved_queue_ids.discard(queue_id)
+        self._drop_queue_id_link(player_id)
+
+
+def _are_queue_settings(stored: Any) -> bool:
+    """
+    Return whether stored settings of a queue can be read.
+
+    :param stored: The stored settings of a queue.
+    """
+    return isinstance(stored, dict) and isinstance(stored.get("values", {}), dict)

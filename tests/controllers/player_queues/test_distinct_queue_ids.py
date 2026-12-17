@@ -1,5 +1,5 @@
 """
-Tests for the ``--distinct-queue-ids`` test mode itself: its binding and its two detectors.
+Tests for the ``--distinct-queue-ids`` test mode itself: its switch and its two detectors.
 
 They run without the option, on stand-ins, so the mode is checked in every run.
 """
@@ -9,38 +9,44 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
+
+import pytest
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.players import PlayerController
 from music_assistant.mass import MusicAssistant
-from tests.common import bare_player_controller
+from tests.common import (
+    bare_player_controller,
+    bare_queue_controller,
+    bind_queue_id,
+    use_queue_id_binding,
+)
 from tests.distinct_queue_ids import (
-    QUEUE_ID_PREFIX,
     DistinctQueueIdsPlugin,
     QueueIdHits,
-    distinct_player_id_for,
-    distinct_queue_id_for,
     looks_like_queue_id,
     watch_player_registries,
     watch_queue_lookups,
 )
 
+# the queue id that _queues gives the queue of player p1
+QUEUE_ID = "mq_0123456789abcdef"
+
 
 def _queues(players: Any, queue_data: dict[str, Any] | None = None) -> PlayerQueuesController:
     """
-    Return a bare queue controller with the mode's binding, over a players controller.
+    Return a bare queue controller over a players controller, where p1 has queue QUEUE_ID.
 
     :param players: The players controller its mass holds.
     :param queue_data: The queue records it holds, by queue id.
     """
-    queues = PlayerQueuesController.__new__(PlayerQueuesController)
+    queues = bare_queue_controller()
     queues.mass = SimpleNamespace(players=players)  # type: ignore[assignment]
     queues._queue_data = queue_data or {}
-    queues.queue_id_for = MethodType(distinct_queue_id_for, queues)  # type: ignore[method-assign]
-    queues.player_id_for = MethodType(distinct_player_id_for, queues)  # type: ignore[method-assign]
+    queues._bind_queue_id("p1", QUEUE_ID)
     return queues
 
 
@@ -56,16 +62,21 @@ def _players(*player_ids: str) -> PlayerController:
     return players
 
 
-def test_the_queue_of_a_player_gets_an_id_of_its_own() -> None:
-    """The binding maps a player to a queue id of another shape, and back."""
-    queues = _queues(_players("p1"))
-
-    queue_id = queues.queue_id_for("p1")
-
-    assert queue_id == f"{QUEUE_ID_PREFIX}p1"
-    assert looks_like_queue_id(queue_id)
-    assert not looks_like_queue_id("p1")
-    assert queues.player_id_for(queue_id) == "p1"
+@pytest.mark.parametrize(
+    ("value", "is_queue_id"),
+    [
+        (QUEUE_ID, True),
+        ("p1", False),
+        ("mq_p1", False),
+        ("mq_0123456789ABCDEF", False),
+        ("mq_0123456789abcdef0", False),
+        ("playback_mq_0123456789abcdef", False),
+        (None, False),
+    ],
+)
+def test_a_queue_id_is_known_by_its_shape(value: object, is_queue_id: bool) -> None:
+    """Only the prefix and 16 lowercase hex characters, and nothing around them, is a queue id."""
+    assert looks_like_queue_id(value) is is_queue_id
 
 
 def test_an_id_that_is_no_player_or_no_queue_comes_back_as_it_is() -> None:
@@ -77,34 +88,36 @@ def test_an_id_that_is_no_player_or_no_queue_comes_back_as_it_is() -> None:
     assert queues.queue_id_for("airplay_receiver--source") == "airplay_receiver--source"
     assert queues.player_id_for("p1") == "p1"
     assert queues.queue_id_for(queues.queue_id_for("p1")) == queues.queue_id_for("p1")
-    assert players.queue_id_for_source("p1", None) == queues.queue_id_for("p1")
-    assert players.queue_id_for_source("p1", "p1") == queues.queue_id_for("p1")
-    assert players.queue_id_for_source("p1", "queueof_p2") == "queueof_p2"
+    assert players.queue_id_for_source("p1", None) == QUEUE_ID
+    assert players.queue_id_for_source("p1", "p1") == QUEUE_ID
+    assert players.queue_id_for_source("p1", "mq_fedcba9876543210") == "mq_fedcba9876543210"
 
 
-def test_a_removed_player_keeps_its_queue_id_while_its_queue_is_there() -> None:
-    """The queue of a player that left the registry is still found until it is removed."""
-    queue_id = f"{QUEUE_ID_PREFIX}p1"
-    queues = _queues(_players(), {queue_id: MagicMock()})
-
-    assert queues.queue_id_for("p1") == queue_id
-
-    queues._queue_data.pop(queue_id)
-    assert queues.queue_id_for("p1") == "p1"
-
-
-def test_a_stand_in_without_a_player_registry_keeps_the_ids_equal() -> None:
-    """A mocked queue controller knows of no player, so its binding stays the identity."""
+def test_a_hand_built_queue_gets_an_id_of_its_own_in_the_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """bind_queue_id gives a stand-in's player a new queue id while the switch is on, else none."""
+    monkeypatch.setattr(PlayerQueuesController, "_mint_queue_ids", False)
     queues = MagicMock()
-    queues.queue_id_for = MethodType(distinct_queue_id_for, queues)
-
+    use_queue_id_binding(queues)
+    assert bind_queue_id(queues, "p1") == "p1"
     assert queues.queue_id_for("p1") == "p1"
 
+    monkeypatch.setattr(PlayerQueuesController, "_mint_queue_ids", True)
+    queues = MagicMock()
+    use_queue_id_binding(queues)
+    queue_id = bind_queue_id(queues, "p1")
 
-def test_the_plugin_patches_the_binding_until_it_is_unconfigured() -> None:
-    """The mode puts its binding and its detectors on the classes and takes them off again."""
+    assert looks_like_queue_id(queue_id)
+    assert queues.queue_id_for("p1") == queue_id
+    assert queues.player_id_for(queue_id) == "p1"
+    assert bind_queue_id(queues, "p1") == queue_id
+
+
+def test_the_plugin_turns_the_switch_on_until_it_is_unconfigured() -> None:
+    """The mode turns the switch on and puts its detectors on the classes, and takes all off."""
     patched = {
-        PlayerQueuesController: ("queue_id_for", "player_id_for", "__init__"),
+        PlayerQueuesController: ("_mint_queue_ids", "__init__"),
         PlayerController: ("holds_player_lock", "_players", "_player_command_locks"),
     }
     originals = {
@@ -117,8 +130,7 @@ def test_the_plugin_patches_the_binding_until_it_is_unconfigured() -> None:
 
     plugin.pytest_configure(MagicMock())
     try:
-        assert PlayerQueuesController.queue_id_for is distinct_queue_id_for
-        assert PlayerQueuesController.player_id_for is distinct_player_id_for
+        assert PlayerQueuesController._mint_queue_ids is True
     finally:
         plugin.pytest_unconfigure(MagicMock())
 
@@ -131,7 +143,7 @@ def test_the_plugin_patches_the_binding_until_it_is_unconfigured() -> None:
 def test_the_plugin_watches_a_controller_that_a_test_builds_itself() -> None:
     """A controller that a test builds itself is watched, also once its registry is replaced."""
     plugin = DistinctQueueIdsPlugin()
-    queue_id = f"{QUEUE_ID_PREFIX}p1"
+    queue_id = QUEUE_ID
 
     plugin.pytest_configure(MagicMock())
     try:
@@ -204,7 +216,7 @@ async def test_a_queue_id_asked_for_a_held_lock_is_a_hit() -> None:
 def test_a_queue_looked_up_by_its_player_id_is_a_hit() -> None:
     """Detector 2 lists a lookup by player id, and who made it, but not one by queue id."""
     queue_data = MagicMock()
-    queues = _queues(_players("p1"), {f"{QUEUE_ID_PREFIX}p1": queue_data})
+    queues = _queues(_players("p1"), {QUEUE_ID: queue_data})
     hits = QueueIdHits()
     watch_queue_lookups(queues, hits)
 
@@ -223,7 +235,7 @@ def test_a_queue_looked_up_by_its_player_id_is_a_hit() -> None:
 
 async def test_a_lookup_in_a_task_is_traced_to_where_the_task_was_made() -> None:
     """Detector 2 follows a task to the code that made it; a timer or a callback has none."""
-    queues = _queues(_players("p1"), {f"{QUEUE_ID_PREFIX}p1": MagicMock()})
+    queues = _queues(_players("p1"), {QUEUE_ID: MagicMock()})
     added = asyncio.Event()
     queues.mass.music = MagicMock(
         playlists=MagicMock(add_playlist_tracks=AsyncMock(side_effect=lambda *_: added.set()))

@@ -35,6 +35,7 @@ from music_assistant.controllers.player_queues.media_resolver import MediaResolv
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.models.music_provider import MusicProvider
+from tests.common import bare_queue_controller
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -241,7 +242,7 @@ def _filling_item(name: str, steps: list[str]) -> QueueItem:
 
 def _bare_controller(items: list[QueueItem]) -> PlayerQueuesController:
     """Create a bare controller whose queue holds the items, on a provider with one stream."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     ctrl._queue_data = {
         QUEUE_ID: PlayerQueueData(
