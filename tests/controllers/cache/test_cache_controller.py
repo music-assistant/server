@@ -327,6 +327,42 @@ async def test_move_entries_without_entries_to_move_deletes_those_of_the_new_key
     assert await cache_controller.get("new", provider="test", category=1) is None
 
 
+async def test_move_entries_onto_their_own_key_keeps_them(
+    cache_controller: CacheController,
+) -> None:
+    """A move of a key to itself changes nothing."""
+    await cache_controller.set("same", {"state": 1}, provider="test", category=0)
+    await cache_controller.set("same", ["item"], provider="test", category=1)
+    before = await _rows_of(cache_controller, "test")
+
+    await cache_controller.move_entries("same", "same", provider="test", categories=(0, 1))
+
+    assert await _rows_of(cache_controller, "test") == before
+
+
+@pytest.mark.parametrize(
+    ("data", "holds_data"),
+    [
+        (["item"], True),
+        ({"state": 1}, True),
+        ("text", True),
+        (0, True),
+        ([], False),
+        ({}, False),
+        (None, False),
+    ],
+)
+async def test_has_data_tells_an_entry_that_holds_something_from_an_empty_one(
+    cache_controller: CacheController, data: Any, holds_data: bool
+) -> None:
+    """An entry holds data unless it is an empty list or mapping, or null."""
+    await cache_controller.set("key", data, provider="test", category=1)
+
+    assert await cache_controller.has_data("key", provider="test", category=1) is holds_data
+    assert await cache_controller.has_data("key", provider="test", category=0) is False
+    assert await cache_controller.has_data("other", provider="test", category=1) is False
+
+
 # --- Delete and clear ---
 
 

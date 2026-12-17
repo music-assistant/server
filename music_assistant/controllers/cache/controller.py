@@ -280,6 +280,28 @@ class CacheController(CoreController):
         )
         return int(rows[0]["expires"]) if rows else None
 
+    async def has_data(self, key: str, provider: str = "default", category: int = 0) -> bool:
+        """
+        Return whether a cache entry exists that holds something.
+
+        Cheap probe: the stored data is compared as it is stored, not decoded. An entry with an
+        empty list, an empty mapping or null holds nothing.
+
+        :param key: The (unique) lookup key of the cache object.
+        :param provider: Provider id to group cache objects.
+        :param category: Category to group cache objects.
+        """
+        assert self.database is not None
+        assert key, "No key provided"
+        rows = await self.database.get_rows_from_query(
+            f"SELECT 1 FROM {DB_TABLE_CACHE} "
+            "WHERE category = :category AND provider = :provider AND key = :key "
+            "AND data IS NOT NULL AND data NOT IN ('[]', '{}', 'null')",
+            {"category": category, "provider": provider, "key": key},
+            limit=1,
+        )
+        return bool(rows)
+
     async def set(
         self,
         key: str,
@@ -378,7 +400,7 @@ class CacheController(CoreController):
 
         The moved entries keep their data, expiration and persistent flag. The entries of the
         other key are deleted first, also where the key has none to move; each of the two
-        steps is committed on its own.
+        steps is committed on its own. A move of a key to itself changes nothing.
 
         :param key: The key whose entries move.
         :param new_key: The key the entries move to.
@@ -388,6 +410,8 @@ class CacheController(CoreController):
         assert self.database is not None
         assert key, "No key provided"
         assert new_key, "No new key provided"
+        if key == new_key:
+            return
         values = {
             "provider": provider,
             "key": key,
