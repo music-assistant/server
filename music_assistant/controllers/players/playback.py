@@ -808,12 +808,21 @@ class PlaybackMixin(_PlayerControllerBase):
         if active_source and not active_source.passive:
             await self.select_source(player_id, active_source.id)
             return
-        if media:
+        own_queue_id = self.mass.player_queues.queue_id_for(player.player_id)
+        # an item of the own queue that a client hands back has no playback session, which its
+        # stream needs, so the queue resumes instead
+        lacks_its_session = (
+            media is not None
+            and media.source_id == own_queue_id
+            and media.queue_item_id is not None
+            and media.queue_session_id is None
+        )
+        if media and not lacks_its_session:
             # try to re-play the current media item
             await self._handle_play_media(player.player_id, media)
             return
         # fallback: just try to resume queue playback
-        await self.mass.player_queues.resume(self.mass.player_queues.queue_id_for(player.player_id))
+        await self.mass.player_queues.resume(own_queue_id)
 
     async def _handle_play_media(self, player_id: str, media: PlayerMedia) -> None:
         """
@@ -835,9 +844,10 @@ class PlaybackMixin(_PlayerControllerBase):
             player.end_fake_pause()
             # a player that does not get to play goes idle after all
             self._schedule_fake_pause_end(player_id)
-        # set active source if media has a source_id (e.g. plugin source or mass queue source)
+        # set active source if media has a source_id (e.g. plugin source or mass queue source);
+        # a live source names the player it plays on, whose source is its queue once it ends
         if media.source_id:
-            player.set_active_mass_source(media.source_id)
+            player.set_active_mass_source(self.mass.player_queues.queue_id_for(media.source_id))
 
         # Determine output protocol to use:
         # While a session is active (playing/paused), keep using the already active

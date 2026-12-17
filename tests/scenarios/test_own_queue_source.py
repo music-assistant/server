@@ -14,6 +14,8 @@ import pytest
 from music_assistant_models.enums import PlayerFeature, RepeatMode
 from music_assistant_models.errors import PlayerCommandFailed
 
+from music_assistant.models.player import PlayerMedia
+
 from .harness import DEFAULT_FEATURES, FakeProtocol, Scenario
 from .test_commands import _names, _speaker_with_an_input
 
@@ -115,13 +117,13 @@ async def test_a_resume_of_the_queue_by_the_player_id_plays_the_queue(
 async def test_media_a_client_hands_back_plays_as_the_queue_it_came_from(
     scenario: Scenario,
 ) -> None:
-    """The current media a client holds names the queue by its player, and finds it again."""
+    """The current media a client holds names the queue by its player, and the queue resumes."""
     speaker, player_id, queue_id = await _playing_speaker(scenario)
     state = scenario.player(player_id)
     assert state is not None
     assert state.current_media is not None
-    # what a client holds: the queue named by the id of its player
-    held_media = replace(state.current_media, source_id=player_id)
+    # what a client holds: the media as it was sent, with the queue named by the id of its player
+    held_media = replace(PlayerMedia.from_dict(state.current_media.to_dict()), source_id=player_id)
     await _taken_over_by_an_app(scenario, speaker, queue_id)
     speaker.commands.clear()
 
@@ -131,7 +133,10 @@ async def test_media_a_client_hands_back_plays_as_the_queue_it_came_from(
     await scenario.idle()
     await task
 
-    assert "play_media" in _names(speaker)
+    played = [command[1] for command in speaker.commands if command[0] == "play_media"]
+    assert played
+    # the media of a playback session of the queue, which a device can fetch the stream of
+    assert await scenario.mass.streams.resolve_stream_url(speaker.protocol_id, played[-1])
     assert _holds_its_queue(scenario, player_id, queue_id)
 
 

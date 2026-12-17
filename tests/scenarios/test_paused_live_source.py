@@ -175,6 +175,13 @@ def _state(scenario: Scenario, player_id: str) -> PlayerState:
     return state
 
 
+def _has_its_queue_as_source(scenario: Scenario, player_id: str) -> bool:
+    """Return whether the own queue of a player is its source, and follows the player."""
+    queue = scenario.queue(scenario.mass.player_queues.queue_id_for(player_id))
+    assert queue is not None
+    return _state(scenario, player_id).active_source == queue.queue_id and queue.active
+
+
 def _names(speaker: FakeProtocol) -> list[str]:
     """Return the names of the playback commands a speaker got, in order."""
     return [x[0] for x in speaker.commands if x[0] in ("play_media", "play", "pause", "stop")]
@@ -331,7 +338,7 @@ async def test_a_stop_of_a_paused_live_source_lets_it_go(
     live_source.provider.on_source_released.assert_awaited_once_with(SOURCE_ID, player_id)
     state = _state(scenario, player_id)
     assert state.playback_state == PlaybackState.IDLE
-    assert state.active_source == player_id
+    assert _has_its_queue_as_source(scenario, player_id)
 
 
 async def test_a_source_that_ends_while_paused_leaves_its_player_idle(
@@ -356,7 +363,7 @@ async def test_a_source_that_ends_while_paused_leaves_its_player_idle(
 
     state = _state(scenario, player_id)
     assert state.playback_state == PlaybackState.IDLE
-    assert state.active_source == player_id
+    assert _has_its_queue_as_source(scenario, player_id)
 
 
 async def test_a_paused_live_source_that_moves_leaves_its_player_idle(
@@ -373,7 +380,7 @@ async def test_a_paused_live_source_that_moves_leaves_its_player_idle(
     assert _state(scenario, office_id).playback_state == PlaybackState.PLAYING
     state = _state(scenario, kitchen_id)
     assert state.playback_state == PlaybackState.IDLE
-    assert state.active_source == kitchen_id
+    assert _has_its_queue_as_source(scenario, kitchen_id)
 
 
 @pytest.mark.parametrize("leader_state", [PlaybackState.PLAYING, PlaybackState.PAUSED])

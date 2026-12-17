@@ -3122,8 +3122,8 @@ again, and the queue follows the player.
 
 The queue of the Den speaker is stopped and a client resumes it by the id of the player. Or an app
 took the speaker over, and a client resumes it with the media it was shown for the player, which
-names the queue by the id of the player. Either way the queue plays on the speaker again and is
-its source.
+names the queue by the id of the player and has no playback session of its own to stream from.
+Either way the queue resumes on the speaker and is its source again.
 
 - End-to-end: **possible with** a speaker in the lab with a streaming app of its own, for the
   resume with the media.

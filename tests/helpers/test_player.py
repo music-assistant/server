@@ -340,6 +340,9 @@ def test_the_own_queue_by_its_id_of_a_registering_player_is_not_known() -> None:
     )
     mass = _make_players(player)
     mass.player_queues.queue_id_for = MagicMock(side_effect=lambda pid: f"queue_of_{pid}")
+    mass.player_queues.player_id_for = MagicMock(
+        side_effect=lambda queue_id: queue_id.removeprefix("queue_of_")
+    )
 
     assert get_active_queue_or_source(mass, player) is None
 
