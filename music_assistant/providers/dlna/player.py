@@ -131,6 +131,13 @@ class DLNAPlayer(PlayerProtocol):
         return self.device is not None and self.device.can_seek_rel_time
 
     @property
+    def requires_complete_files(self) -> bool:
+        """Return whether the renderer needs every file to reach the length it declared."""
+        # a LinkPlay renderer takes a file that ends early as the end of the track and plays on
+        # gapless. Others can take it as an error: AirScreen plays the track again, Sonos S1 beeps
+        return not self._runs_linkplay_firmware()
+
+    @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED

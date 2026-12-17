@@ -47,6 +47,28 @@ def test_a_renderer_seeks_in_a_file_while_it_offers_a_seek(can_seek: bool) -> No
     assert player.can_seek_in_file is can_seek
 
 
+@pytest.mark.parametrize(
+    ("manufacturer", "requires_complete_files"),
+    [
+        # AirScreen on an Android TV box plays a track again when its file ends early
+        ("Rockchip", True),
+        (None, True),
+        # a Sonos S1 speaker beeps
+        ("Sonos, Inc.", True),
+        ("Linkplay Technology Inc.", False),
+        ("Audio Pro", False),
+    ],
+)
+def test_only_linkplay_renderers_get_a_file_that_ends_early(
+    manufacturer: str | None, requires_complete_files: bool
+) -> None:
+    """A renderer gets every file at its declared length, unless it is a LinkPlay one."""
+    player, device = _player(MagicMock())
+    device.manufacturer = manufacturer
+
+    assert player.requires_complete_files is requires_complete_files
+
+
 @pytest.mark.parametrize(("served_as_file", "flag"), [(True, "01"), (False, "00")])
 async def test_the_metadata_of_a_track_tells_whether_its_stream_answers_parts(
     served_as_file: bool, flag: str
