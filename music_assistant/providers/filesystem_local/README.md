@@ -193,7 +193,8 @@ folder, then the identification, then what the file and folder names give:
   replaces a title taken from the file name, and keeps the version that name gives (`(Live)`);
 - the identified artists, with their MusicBrainz ids, only when the file would otherwise get no
   artist at all (`[unknown]`);
-- the recording id and AcoustID id when the tags have none, and its ISRCs are added.
+- the recording id and AcoustID id when the tags have none, and the ISRCs of the recording when
+  the file's recording id is the identified one.
 
 A title tag that names another song than the identified title (compared ignoring case, punctuation
 and versions) makes the file ignore its identification entirely, ids included. A file whose tags

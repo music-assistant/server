@@ -119,6 +119,9 @@ async def test_the_tags_win_over_the_identification(mass: MusicAssistant, librar
     assert (track.name, track.version) == ("Bohemian Rhapsody", "Remastered 2011")
     assert [artist.name for artist in track.artists] == ["Queen"]
     assert track.mbid == tagged_mbid
+    assert track.get_external_id(ExternalID.ACOUSTID) == "acoustid-1"
+    # the ISRC is that of the identified recording, which is not the one the tags name
+    assert track.get_external_id(ExternalID.ISRC) is None
 
 
 async def test_a_title_tag_that_names_another_song_ignores_the_identification(

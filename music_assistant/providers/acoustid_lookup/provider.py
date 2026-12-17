@@ -63,9 +63,9 @@ NO_MATCH_RETRY_DAYS = 60
 # No-match results are stored at this version so they always read as stale and are
 # re-offered to the provider, which then gates the actual retry on NO_MATCH_RETRY_DAYS.
 NO_MATCH_ANALYSIS_VERSION = -1
-# Set in the extra_data of a no-match result once the lookup also tried to name a track without
-# title and artist by its sound alone; such a track with an older no-match result is tried again.
-NO_MATCH_NAMED_BY_SOUND_KEY = "named_by_sound"
+# Set in the extra_data of the no-match result of a track without title and artist, which the
+# lookup tried to name by its sound alone; such a track with a no-match without it is tried again.
+NO_MATCH_TRIED_BY_SOUND_KEY = "tried_by_sound"
 # A track without title and artist is only named by its sound by recordings that this many
 # submissions link to its fingerprint; a single submission can be a wrong link.
 MIN_SOURCES_TO_NAME_BY_SOUND = 2
@@ -233,6 +233,8 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
     ) -> None:
         """
         Persist the matched identifiers to the library row and (optionally) the file.
+
+        The source provider of the track is told what the track was identified as.
 
         :param streamdetails: Stream details for the analysed item.
         :param analysis: Analysis data produced by :meth:`_finalize`.
@@ -533,7 +535,7 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
                     data.expected_track_title,
                     NO_MATCH_RETRY_DAYS,
                 )
-            await self._persist_no_match(session_id)
+            await self._persist_no_match(session_id, tried_by_sound=data.unnamed)
             return None
 
         if chosen_score < min_score:
@@ -544,7 +546,7 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
                 min_score,
                 NO_MATCH_RETRY_DAYS,
             )
-            await self._persist_no_match(session_id)
+            await self._persist_no_match(session_id, tried_by_sound=data.unnamed)
             return None
 
         return AudioAnalysisData(
@@ -574,30 +576,34 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
         )
         if not stored or not stored.extra_data:
             return False
-        if unnamed and not stored.extra_data.get(NO_MATCH_NAMED_BY_SOUND_KEY):
+        if unnamed and not stored.extra_data.get(NO_MATCH_TRIED_BY_SOUND_KEY):
             # that lookup could not name a track by its sound alone, this one can
             return False
         retry_after = stored.extra_data.get("retry_after")
         return retry_after is not None and int(utc_timestamp()) < int(retry_after)
 
-    async def _persist_no_match(self, session_id: str) -> None:
+    async def _persist_no_match(self, session_id: str, tried_by_sound: bool) -> None:
         """
         Record that a track fingerprinted but found no match, scheduling a later retry.
 
         :param session_id: Active analysis session ID.
+        :param tried_by_sound: Whether the track has no title and artist of its own, so the
+            lookup tried to name it by its sound alone.
         """
         session = self._sessions.get(session_id)
         if session is None:
             return
         streamdetails = session.streamdetails
-        retry_after = int(utc_timestamp()) + NO_MATCH_RETRY_DAYS * 86400
+        extra_data: dict[str, Any] = {
+            "retry_after": int(utc_timestamp()) + NO_MATCH_RETRY_DAYS * 86400
+        }
+        if tried_by_sound:
+            extra_data[NO_MATCH_TRIED_BY_SOUND_KEY] = True
         await self.mass.streams.audio_analysis.set_audio_analysis(
             item_id=streamdetails.item_id,
             provider_instance_id_or_domain=streamdetails.provider,
             aa_provider_domain=self.domain,
-            analysis=AudioAnalysisData(
-                extra_data={"retry_after": retry_after, NO_MATCH_NAMED_BY_SOUND_KEY: True}
-            ),
+            analysis=AudioAnalysisData(extra_data=extra_data),
             analysis_version=NO_MATCH_ANALYSIS_VERSION,
             media_type=streamdetails.media_type,
         )

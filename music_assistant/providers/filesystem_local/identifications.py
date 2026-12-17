@@ -85,9 +85,9 @@ class TrackIdentifications:
         """Return the files the next sync reads again to take their identification."""
         return await self._files_to_name()
 
-    async def read_again(self, paths: frozenset[str]) -> None:
+    async def mark_read(self, paths: frozenset[str]) -> None:
         """
-        Mark files as read again, so a later sync does not read them for this anymore.
+        Take files a sync read again off the files to read again.
 
         :param paths: The relative paths of the files a sync read again.
         """

@@ -965,7 +965,7 @@ class LocalFileSystemProvider(MusicProvider):
             or files_to_name
         ):
             self._reread_paths = frozenset()
-        await self._identifications.read_again(files_to_name)
+        await self._identifications.mark_read(files_to_name)
         if various_artists_reread_due:
             self._update_config_value(CONF_VARIOUS_ARTISTS_REREAD_DUE, False, immediate=True)
         if file_names_reread_due:
@@ -3615,7 +3615,7 @@ class LocalFileSystemProvider(MusicProvider):
                 tuple(artist.name for artist in identification.artists),
                 artist_mbids if len(artist_mbids) == len(identification.artists) else (),
                 (),
-                log_label="AcoustID artists",
+                log_label="identified artists",
             )
         else:
             resolved_track_artists = await self._resolve_artists_with_mbids(
@@ -3674,8 +3674,10 @@ class LocalFileSystemProvider(MusicProvider):
                 track.mbid = identification.mbid
             if identification.acoustid and not track.get_external_id(ExternalID.ACOUSTID):
                 track.external_ids.add((ExternalID.ACOUSTID, identification.acoustid))
-            for isrc in identification.isrcs:
-                track.external_ids.add((ExternalID.ISRC, isrc))
+            # its ISRCs are those of the identified recording, not of another one the tags name
+            if track.mbid == identification.mbid:
+                for isrc in identification.isrcs:
+                    track.external_ids.add((ExternalID.ISRC, isrc))
 
         # handle (optional) loudness measurement tag(s)
         if tags.track_loudness is not None:

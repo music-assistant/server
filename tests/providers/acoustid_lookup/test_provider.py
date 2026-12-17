@@ -35,8 +35,8 @@ from music_assistant.providers.acoustid_lookup.provider import (
     CONF_USER_KEY_NOTE,
     CONF_WRITE_TAGS_BACK,
     NO_MATCH_ANALYSIS_VERSION,
-    NO_MATCH_NAMED_BY_SOUND_KEY,
     NO_MATCH_RETRY_DAYS,
+    NO_MATCH_TRIED_BY_SOUND_KEY,
     AcoustidLookupProvider,
     _AcoustidSessionData,
     _parse_response,
@@ -2017,7 +2017,7 @@ async def test_finalize_names_an_unnamed_track_by_its_sound(
 async def test_finalize_keeps_the_title_filter_for_a_named_track(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A track with an artist of its own keeps the title filter, and its no-match is marked."""
+    """A track with an artist of its own keeps the title filter; its no-match is not marked."""
     provider = _make_provider()
     _install_unidentified_track(provider)
     cast(
@@ -2029,7 +2029,24 @@ async def test_finalize_keeps_the_title_filter_for_a_named_track(
     set_aa = cast("AsyncMock", provider.mass.streams.audio_analysis.set_audio_analysis)
     assert set_aa.await_args is not None
     assert set_aa.await_args.kwargs["analysis_version"] == NO_MATCH_ANALYSIS_VERSION
-    assert set_aa.await_args.kwargs["analysis"].extra_data[NO_MATCH_NAMED_BY_SOUND_KEY] is True
+    assert NO_MATCH_TRIED_BY_SOUND_KEY not in set_aa.await_args.kwargs["analysis"].extra_data
+
+
+@pytest.mark.asyncio
+async def test_finalize_marks_the_no_match_of_an_unnamed_track(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unnamed track no recording can name is a no-match marked as tried by its sound."""
+    provider = _make_provider()
+    _install_unnamed_track(provider)
+    response = _response((0.95, [_recording("rec-queen", sources=1)]))
+
+    assert await _finalize_with(monkeypatch, provider, response) is None
+
+    set_aa = cast("AsyncMock", provider.mass.streams.audio_analysis.set_audio_analysis)
+    assert set_aa.await_args is not None
+    assert set_aa.await_args.kwargs["analysis_version"] == NO_MATCH_ANALYSIS_VERSION
+    assert set_aa.await_args.kwargs["analysis"].extra_data[NO_MATCH_TRIED_BY_SOUND_KEY] is True
 
 
 @pytest.mark.asyncio
@@ -2076,7 +2093,7 @@ async def test_no_match_cooldown_of_an_unnamed_track(
         _install_unidentified_track(provider)
     extra_data: dict[str, Any] = {"retry_after": int(utc_timestamp()) + 3600}
     if marked:
-        extra_data[NO_MATCH_NAMED_BY_SOUND_KEY] = True
+        extra_data[NO_MATCH_TRIED_BY_SOUND_KEY] = True
     cast("MagicMock", provider.mass.streams.audio_analysis).get_audio_analysis = AsyncMock(
         return_value=AudioAnalysisData(extra_data=extra_data)
     )
