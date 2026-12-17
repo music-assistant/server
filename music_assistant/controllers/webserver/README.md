@@ -585,6 +585,9 @@ Sendspin server directly is bound to nothing.
 5. Give an argument that takes a player or queue id one of the names in `PLAYER_ID_ARGUMENTS`
    ([helpers/api.py](../../helpers/api.py)). A player keeps answering to its legacy ids, and
    it is in those arguments that every API transport resolves them before the handler runs.
+   An argument that takes a queue also needs its name in `QUEUE_ID_ARGUMENTS`: a client names
+   a queue by the id of its player, and only an argument named there reaches the handler with
+   the id of that player's queue.
    `source` and `source_id` are the exception: they also take source ids that are no queue,
    so the players controller resolves them, not the dispatcher
 

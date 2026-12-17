@@ -1347,8 +1347,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             query += "AND p.userid = :userid "
             params["userid"] = user.user_id
         if queue_id:
+            # the playlog names the player a queue belongs to
             query += "AND p.queue_id = :queue_id "
-            params["queue_id"] = queue_id
+            params["queue_id"] = self.mass.player_queues.player_id_for(queue_id)
         if played_after_timestamp is not None:
             query += "AND p.timestamp >= :played_after_timestamp "
             params["played_after_timestamp"] = played_after_timestamp
@@ -2188,6 +2189,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         # the playlog is keyed by the identity the caller referenced, not the resolved one
         reference = media_item
         media_item = await self._resolve_playlog_item(media_item)
+        # the playlog and the play history name the player a queue belongs to
+        if queue_id is not None:
+            queue_id = self.mass.player_queues.player_id_for(queue_id)
 
         params = {
             "item_id": reference.item_id,
