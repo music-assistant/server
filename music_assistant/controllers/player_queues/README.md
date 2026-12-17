@@ -113,9 +113,11 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   the summary at the end of the run lists each place that looked up a queue by a player id. A
   few places take a player id on purpose (`queue_data_or_none`, `_resolve_queue_id` and the play
   action), and tests that use one id for both fail in this mode for that reason alone, so read a
-  failure before you take it for a miss. A mocked queue controller, or a stand-in that only
-  copies the lookups (`UnlinkedQueueIds` in `tests/common.py`), keeps the ids equal, so the mode
-  checks a crossing only when a test reaches it with an id that came from the binding.
+  failure before you take it for a miss. A stand-in for the queue controller that has the binding
+  (`use_queue_id_binding`, as `bare_queue_controller` and `mock_player_mass` give it) follows the
+  switch. One that only copies the lookups (`UnlinkedQueueIds`) keeps the ids equal, and a stub
+  that answers them itself gives what its test chose, so the mode checks a crossing only when a
+  test reaches it with an id that came from the binding.
 
   An API client knows a queue only by the id of its player: the webserver names each queue that
   way when it serializes a result or an event for a client (see "What a Client Receives" in the
@@ -888,6 +890,8 @@ player_queues/
 ├── state.py        # PlayerQueueData: the complete server-side per-queue record (the wire PlayerQueue
 │                   #   snapshot + items, source/enqueued media, user, stream-session + runtime fields)
 │                   #   and its cache (de)serialization; SleepTimerTarget and QueueSnapshot
+├── queue_ids.py    # the queue id that follows from a player id, for a player without a stored
+│                   #   config, and the check of the stored links between players and queue ids
 ├── helpers.py      # stateless utility layer: the previous-state snapshot type, the playback-lock /
 │                   #   in-progress-flag decorator, queue item building and origins, and pure helpers
 │                   #   (album order, dynamic-source detection, current playback speed, the committed
