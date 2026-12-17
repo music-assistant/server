@@ -75,10 +75,13 @@ async def test_command_reaches_a_queue_by_a_legacy_id_of_its_player(tmp_path: Pa
         "player_queues/play": APICommandHandler.parse("player_queues/play", play)
     }
     mass.players.resolve_player_id = lambda player_id: (
-        "queue-1" if player_id == "old-queue" else player_id
+        "player-1" if player_id == "old-player" else player_id
+    )
+    mass.player_queues.queue_id_for = lambda player_id: (
+        "queue-1" if player_id == "player-1" else player_id
     )
 
-    await server._execute_command("player_queues/play", {"queue_id": "old-queue"})
+    await server._execute_command("player_queues/play", {"queue_id": "old-player"})
 
     assert played == ["queue-1"]
 
