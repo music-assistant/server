@@ -87,8 +87,8 @@ tests use too.
 | `players_carrying(*protocols)` | the visible players carrying these protocols |
 | `single_player(*protocols)` | the one visible player carrying them, a precondition (raises `ScenarioError`) |
 | `player_of(protocol)` | the id of the player a protocol is attached to, None when none |
-| `player(id)`, `queue(id)`, `await player_config(id)` | a player state, the queue of a player, a stored player config |
-| `await saved_queue(player_id)` | the URIs of the saved items of the queue of a player, None when none were ever saved; a pending (debounced) save is written first |
+| `player(id)`, `queue(id)`, `await player_config(id)` | a player state, the queue of a player (by the id of the player, a legacy one, or the id of the queue), a stored player config |
+| `await saved_queue(id)` | the URIs of the saved items of the queue of a player (by the id of the player or of the queue), None when none were ever saved; a pending (debounced) save is written first |
 | `await player_configs()` | the stored player configs as the settings page lists them, disabled ones included |
 | `protocol_config(protocol_id)` | the stored config values of a protocol object, None when none is stored |
 | `await stored_config_mentioning(text)` | every key and value of the stored config (settings.json) that mentions the text, e.g. a protocol id |
@@ -100,6 +100,19 @@ tests use too.
 
 For a client command the DSL does not wrap, call the server's own API on `scenario.mass` (e.g.
 `await scenario.mass.players.cmd_power(player_id, True)`) and `await scenario.settle()` after it.
+
+**Queue ids.** A client names a queue by the id of its player, and so does the harness. Inside the
+server a queue can have an id of its own (`mq_` and 16 hex characters): the suite also runs with
+`pytest --distinct-queue-ids`, which gives every queue such an id (see "Ids cross through the
+binding" in the [queue controller README](../../music_assistant/controllers/player_queues/README.md)).
+Where a scenario reaches the server past what a client uses (a method of the queue controller that
+takes a queue id, a subscription on the event bus, a stored queue setting, a cache key), it names
+the queue by `queue_id = scenario.mass.player_queues.queue_id_for(player_id)`. For a player that
+goes (it is removed, merged or disconnects), take that id while the player is there, show that
+something is stored under it, and check that id afterwards: after a restart the server no longer
+knows it. A test that builds a queue by hand, without a player that registers, calls
+`bind_queue_id` from `tests/common.py` before it builds the queue and its items; a stand-in for the
+queue controller gets the binding from `use_queue_id_binding` first.
 
 What `Scenario._patch_environment()` patches:
 
@@ -156,11 +169,6 @@ async def test_native_device_attaches_as_available_player(scenario: Scenario) ->
 
 Take player ids from the observations rather than from the protocol ids: a new player gets an
 id of its own.
-
-The harness takes and gives player ids, as a client does. Where a scenario reaches an internal
-of the queue controller (a method that takes a queue id, a subscription on the event bus, a
-stored queue setting), it names the queue by `scenario.mass.player_queues.queue_id_for(player_id)`:
-in the `--distinct-queue-ids` mode a queue has an id of its own.
 
 ## The scenarios document
 

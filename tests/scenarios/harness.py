@@ -695,7 +695,7 @@ class Scenario:
         plays, and raises ScenarioError when it does not get there. The clock runs while the
         player gets there, at most PLAYBACK_START_TIMEOUT.
 
-        :param player_id: ID of the player, which is the id of its queue.
+        :param player_id: ID of the player.
         """
         if self.mass.get_provider(MUSIC_PROVIDER) is None:
             await self.mass.config._create_provider_instance(MUSIC_PROVIDER, {})
