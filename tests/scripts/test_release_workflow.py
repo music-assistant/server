@@ -12,6 +12,8 @@ import stat
 import subprocess
 import sys
 import tarfile
+import urllib.error
+import urllib.request
 import zipfile
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -25,16 +27,21 @@ from music_assistant.helpers.build_info import BUILD_INFO_FILE
 from music_assistant.helpers.catalog import CATALOG_NEW_FILE, read_new_domains
 from scripts.release_workflow import (
     APP_SECRETS_PATH,
+    BETA_WEBSITE_URL,
+    BLOG_FEED_TIMEOUT,
     OCI_REVISION_ANNOTATION,
     OCI_WHEEL_ANNOTATION,
     PROVIDERS_PATH,
+    WEBSITE_URL,
     GitRepository,
     ReleaseSource,
     ReleaseWorkflowError,
+    blog_post_url,
     channel_branch,
     compare_frontend_versions,
     compare_release_versions,
     determine_auto_release,
+    fetch_blog_post_url,
     inspect_assets,
     is_current_release,
     main,
@@ -43,6 +50,7 @@ from scripts.release_workflow import (
     resolve_release_source,
     select_release,
     set_addon_version,
+    stable_blog_post_url,
     update_addon_release,
     verify_app_secrets,
     verify_build_info,
@@ -92,6 +100,59 @@ if "--method" in sys.argv:
 else:
     print(os.environ["STUB_STABLE_SHA"])
 """
+PULL_REQUEST_URL = "https://github.com/music-assistant/server/pull/"
+BLOG_PATH = "/blog/2026/12/16/music-assistant-2-11/"
+BLOG_URL = f"https://www.music-assistant.io{BLOG_PATH}"
+BETA_BLOG_URL = f"https://beta.music-assistant.io{BLOG_PATH}"
+POST_2_11 = f"<item><title>Music Assistant 2.11: Party time</title><link>{BLOG_URL}</link></item>\n"
+# the feeds of both websites link their posts on the main website
+BLOG_FEED = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Music Assistant - News</title>
+{POST_2_11}<item><title>Community Day 2026: Save the date!</title>
+<link>https://www.music-assistant.io/blog/2026/08/13/community-day-2026-save-the-date/</link></item>
+<item><title>Music Assistant 2.10: Turn up the fun</title>
+<link>https://www.music-assistant.io/blog/2026/08/26/music-assistant-2-10/</link></item>
+</channel></rss>
+"""
+RELEASE_NOTES = """## ⚠️ Important Notes
+
+Back up before you update.
+
+---
+
+## 📦 Stable Release
+
+_Changes since [2.10.16](https://github.com/music-assistant/server/releases/tag/2.10.16)_
+
+### ⚠ Breaking Changes
+
+- Retire the local audio provider (by @chrisuthe in #5965)
+
+### 🚀 Features and enhancements
+
+- Show a WiiM stereo pair as one player (by @marcelveldt in #7988)
+
+### 🐛 Bugfixes
+
+- Fix #1 crash after a restart (by @MarvinSchenkel in #9031)
+
+### 🎨 Frontend Changes
+
+- Add a Live sources page (by @marcelveldt in [#3295](https://github.com/music-assistant/frontend/pull/3295))
+
+## :bow: Thanks to our contributors
+
+@MarvinSchenkel, @chrisuthe, @marcelveldt
+"""
+IMPORTANT_NOTES = "## ⚠️ Important Notes\n\nBack up before you update.\n\n---"
+BREAKING_CHANGES = (
+    "### ⚠ Breaking Changes\n\n"
+    f"- Retire the local audio provider (by @chrisuthe in [#5965]({PULL_REQUEST_URL}5965))"
+)
+BLOG_LINK = (
+    f"Read all about this release in our [release blog]({BLOG_URL}), or see the [release notes]"
+    "(https://github.com/music-assistant/server/releases/tag/2.11.0) for the full list of changes."
+)
 
 
 @pytest.fixture(name="repository")
@@ -870,6 +931,213 @@ def test_addon_update_replaces_duplicate_version_and_retains_three(tmp_path: Pat
     assert "# [oldest]" in first_result
 
 
+def test_addon_changelog_links_server_pull_requests(tmp_path: Path) -> None:
+    """Home Assistant does not link a bare #1234, so the changelog links each server PR."""
+    config, changelog = _addon_files(tmp_path)
+    changelog.write_text(
+        "# [2.10.16] - 01.12.2026\n\n- Fix the queue (by @a in #8800)\n", encoding="utf-8"
+    )
+    notes = (
+        "- Fix #1 crash after a restart (by @b in #9031)\n"
+        "- Fix the menu (by @c in [#2646](https://github.com/music-assistant/frontend/pull/2646))\n"
+    )
+
+    update_addon_release(
+        config, changelog, version="2.11.1", release_date="17.12.2026", notes=notes
+    )
+    first_result = changelog.read_text(encoding="utf-8")
+    update_addon_release(
+        config, changelog, version="2.11.1", release_date="17.12.2026", notes=notes
+    )
+
+    assert changelog.read_text(encoding="utf-8") == first_result
+    assert first_result == (
+        "# [2.11.1] - 17.12.2026\n\n"
+        f"- Fix #1 crash after a restart (by @b in [#9031]({PULL_REQUEST_URL}9031))\n"
+        "- Fix the menu (by @c in [#2646](https://github.com/music-assistant/frontend/pull/2646))"
+        "\n\n\n# [2.10.16] - 01.12.2026\n\n"
+        f"- Fix the queue (by @a in [#8800]({PULL_REQUEST_URL}8800))\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("notes", "blog_url", "expected"),
+    [
+        (RELEASE_NOTES, BLOG_URL, f"{IMPORTANT_NOTES}\n\n{BREAKING_CHANGES}\n\n{BLOG_LINK}"),
+        (
+            re.sub(r"### ⚠ Breaking Changes\n\n.*\n\n", "", RELEASE_NOTES),
+            BLOG_URL,
+            f"{IMPORTANT_NOTES}\n\n{BLOG_LINK}",
+        ),
+        (
+            RELEASE_NOTES.replace(f"{IMPORTANT_NOTES}\n\n", ""),
+            BLOG_URL,
+            f"{BREAKING_CHANGES}\n\n{BLOG_LINK}",
+        ),
+        ("### 🐛 Bugfixes\n\n- Fix it (by @a in #1)\n", BLOG_URL, BLOG_LINK),
+    ],
+    ids=["both-sections", "important-notes", "breaking-changes", "no-sections"],
+)
+def test_addon_changelog_of_a_release_with_a_blog_post(
+    tmp_path: Path, notes: str, blog_url: str, expected: str
+) -> None:
+    """With a blog post the entry keeps the important notes and breaking changes, then links it."""
+    config, changelog = _addon_files(tmp_path)
+
+    update_addon_release(
+        config,
+        changelog,
+        version="2.11.0",
+        release_date="16.12.2026",
+        notes=notes,
+        blog_url=blog_url,
+    )
+
+    assert changelog.read_text(encoding="utf-8") == f"# [2.11.0] - 16.12.2026\n\n{expected}\n"
+
+
+def test_addon_changelog_without_a_blog_post_keeps_the_full_notes(tmp_path: Path) -> None:
+    """Without a blog post the entry holds the full release notes, with linked pull requests."""
+    config, changelog = _addon_files(tmp_path)
+
+    update_addon_release(
+        config, changelog, version="2.11.0", release_date="16.12.2026", notes=RELEASE_NOTES
+    )
+
+    expected = RELEASE_NOTES.strip()
+    for number in ("5965", "7988", "9031"):
+        expected = expected.replace(f"#{number})", f"[#{number}]({PULL_REQUEST_URL}{number}))")
+    assert changelog.read_text(encoding="utf-8") == f"# [2.11.0] - 16.12.2026\n\n{expected}\n"
+
+
+@pytest.mark.parametrize(
+    ("channel", "version", "blog_url", "summary"),
+    [
+        ("stable", "2.11.0", BLOG_URL, True),
+        ("stable", "2.11.0", None, False),
+        ("stable", "2.11.1", BLOG_URL, False),
+        ("beta", "2.12.0b1", BLOG_URL, False),
+        ("rc", "2.11.0rc1", BLOG_URL, False),
+        ("nightly", "2.12.0.dev2026121703", BLOG_URL, False),
+    ],
+    ids=["stable-minor", "stable-minor-without-blog", "stable-patch", "beta", "rc", "nightly"],
+)
+def test_update_addon_links_the_blog_of_a_stable_minor_release(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    channel: str,
+    version: str,
+    blog_url: str | None,
+    summary: bool,
+) -> None:
+    """Only a stable X.Y.0 looks up its blog post, and the full notes stay without one."""
+    config, changelog = _addon_files(tmp_path)
+    notes = tmp_path / "notes.md"
+    notes.write_text(RELEASE_NOTES, encoding="utf-8")
+    lookups: list[str] = []
+
+    def lookup(line: str) -> str | None:
+        lookups.append(line)
+        return blog_url
+
+    monkeypatch.setattr("scripts.release_workflow.stable_blog_post_url", lookup)
+    command = ["update-addon", "--config", str(config), "--changelog", str(changelog)]
+    command += ["--channel", channel, "--version", version, "--release-date", "16.12.2026"]
+    command += ["--notes", str(notes)]
+    monkeypatch.setattr("sys.argv", ["release_workflow.py", *command])
+
+    assert main() == 0
+
+    assert lookups == (["2.11"] if version == "2.11.0" else [])
+    result = changelog.read_text(encoding="utf-8")
+    assert ("Read all about this release in our [release blog]" in result) is summary
+    assert ("### 🐛 Bugfixes" in result) is not summary
+
+
+def test_release_workflow_tells_the_addon_update_its_channel() -> None:
+    """The add-on update needs the channel to know whether the release has a blog post."""
+    workflow = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))
+    step = _workflow_step(workflow, "update_addon", "Update add-on release")
+
+    assert step["env"]["CHANNEL"] == "${{ inputs.channel }}"
+    assert '--channel "$CHANNEL"' in step["run"]
+
+
+@pytest.mark.parametrize(
+    ("feed", "line", "website", "expected"),
+    [
+        (BLOG_FEED, "2.11", WEBSITE_URL, BLOG_URL),
+        (BLOG_FEED, "2.11", BETA_WEBSITE_URL, BETA_BLOG_URL),
+        (
+            BLOG_FEED,
+            "2.10",
+            WEBSITE_URL,
+            "https://www.music-assistant.io/blog/2026/08/26/music-assistant-2-10/",
+        ),
+        # matched by title when the link has another slug
+        (
+            BLOG_FEED.replace("music-assistant-2-11/", "party-time/"),
+            "2.11",
+            WEBSITE_URL,
+            "https://www.music-assistant.io/blog/2026/12/16/party-time/",
+        ),
+        # 2.1 never matches the 2.10 post
+        (BLOG_FEED, "2.1", WEBSITE_URL, None),
+        (BLOG_FEED, "2.12", WEBSITE_URL, None),
+    ],
+)
+def test_blog_post_url(feed: str, line: str, website: str, expected: str | None) -> None:
+    """The blog post of a release line is found by its link or title, on the given website."""
+    assert blog_post_url(feed, line, website) == expected
+
+
+def test_blog_feed_is_read_with_a_user_agent_the_website_accepts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The website refuses Python's default user agent, so the feed request names ours."""
+    sent: list[urllib.request.Request] = []
+
+    def urlopen(request: urllib.request.Request, timeout: float) -> io.BytesIO:
+        assert timeout == BLOG_FEED_TIMEOUT
+        sent.append(request)
+        return io.BytesIO(BLOG_FEED.encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+    assert fetch_blog_post_url("2.11", WEBSITE_URL) == BLOG_URL
+    assert [request.full_url for request in sent] == [f"{WEBSITE_URL}/blog/rss.xml"]
+    assert sent[0].get_header("User-agent", "").startswith("MusicAssistantRelease ")
+
+
+@pytest.mark.parametrize(
+    ("feeds", "expected"),
+    [
+        ({WEBSITE_URL: BLOG_FEED, BETA_WEBSITE_URL: BLOG_FEED}, BLOG_URL),
+        (
+            {WEBSITE_URL: BLOG_FEED.replace(POST_2_11, ""), BETA_WEBSITE_URL: BLOG_FEED},
+            BETA_BLOG_URL,
+        ),
+        ({BETA_WEBSITE_URL: BLOG_FEED}, BETA_BLOG_URL),
+        ({}, None),
+    ],
+    ids=["website", "website-without-post", "website-unreachable", "none"],
+)
+def test_stable_blog_post_url_uses_the_beta_website_until_the_website_has_it(
+    monkeypatch: pytest.MonkeyPatch, feeds: dict[str, str], expected: str | None
+) -> None:
+    """A stable release line links the website's post, or the beta website's until then."""
+
+    def urlopen(request: urllib.request.Request, **_kwargs: object) -> io.BytesIO:
+        website = request.full_url.removesuffix("/blog/rss.xml")
+        if website not in feeds:
+            raise urllib.error.URLError("unreachable")
+        return io.BytesIO(feeds[website].encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+    assert stable_blog_post_url("2.11") == expected
+
+
 def test_addon_version_update_leaves_the_rest_of_the_config_alone(tmp_path: Path) -> None:
     """The dev add-on follows the nightly version without gaining a changelog."""
     config = tmp_path / "config.yaml"
@@ -1597,6 +1865,12 @@ def _release_lines(path: Path) -> dict[str, str]:
     for branch in ("stable", "rc"):
         _set_remote_branch(path, branch, commits[branch])
     return commits
+
+
+def _addon_files(tmp_path: Path) -> tuple[Path, Path]:
+    config = tmp_path / "config.yaml"
+    config.write_text("name: Test\nversion: old\nstage: stable\n", encoding="utf-8")
+    return config, tmp_path / "CHANGELOG.md"
 
 
 def _set_remote_branch(path: Path, branch: str, sha: str) -> None:

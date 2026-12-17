@@ -1568,6 +1568,7 @@ jobs:
       - name: Update add-on release
         env:
           ADDON_FOLDER: ${{ steps.channel.outputs.folder }}
+          CHANNEL: ${{ inputs.channel }}
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
         run: |
@@ -1580,6 +1581,7 @@ jobs:
           python3 .release-workflow/scripts/release_workflow.py update-addon \
             --config "addon-repo/$ADDON_FOLDER/config.yaml" \
             --changelog "addon-repo/$ADDON_FOLDER/CHANGELOG.md" \
+            --channel "$CHANNEL" \
             --version "$VERSION" \
             --release-date "$release_date" \
             --notes "$RUNNER_TEMP/release-notes.md" \
