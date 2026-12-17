@@ -1465,6 +1465,9 @@ class StreamsAudio:
         """
         Parse (player specific) output format details for given format string.
 
+        WAV goes out as raw PCM to a player that does not read its header (see
+        `PlayerProtocol.reads_wav_header`).
+
         :param output_format_str: The codec the player asked for.
         :param player: The player the audio is encoded for.
         :param content_sample_rate: Sample rate of the internal PCM being encoded.
@@ -5602,7 +5605,9 @@ class StreamsAudio:
                 16 if source_bit_depth <= 16 else 24 if source_bit_depth <= 24 else 32
             )
             output_bit_depth = min(output_bit_depth, source_container_bit_depth)
-        if output_format_str == "pcm":
+        if output_format_str == "pcm" or (
+            content_type == ContentType.WAV and not player.reads_wav_header
+        ):
             content_type = ContentType.from_bit_depth(output_bit_depth)
 
         output_channels_str = self.get_output_channels(player, player.protocol_id)

@@ -160,9 +160,9 @@ DEFAULTS: list[Any] = [
     pytest.param(
         SqueezelitePlayer,
         {"_sample_rates": (44100, 48000), "client": MagicMock(device_type="squeezeplay")},
-        UNCOMPRESSED,
-        WAV,
-        WAV,
+        LOSSLESS,
+        FLAC,
+        FLAC,
         MP3,
         WAV,
         id="squeezelite",
