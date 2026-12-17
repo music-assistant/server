@@ -265,6 +265,12 @@ def equalizer_apo(profile: StoredProfile) -> str | None:
     return "\n".join(lines) + "\n"
 
 
+def write_json(path: str, data: dict[str, Any]) -> None:
+    """Write JSON to a file through a temporary file, so a reader never sees half of it (blocking)."""
+    Path(f"{path}.tmp").write_text(json_dumps(data), encoding="utf-8")
+    Path(f"{path}.tmp").replace(path)
+
+
 def _delete_folder(folder: str) -> None:
     """
     Remove a folder with all of its contents that can be removed (blocking).
@@ -379,9 +385,3 @@ def _correction_filename(profile: StoredProfile, before: int = 0) -> str:
     """
     revision = profile.correction.revision - before
     return CORRECTION_FILENAME if revision <= 0 else f"correction_{revision}.wav"
-
-
-def write_json(path: str, data: dict[str, Any]) -> None:
-    """Write JSON to a file through a temporary file, so a reader never sees half of it (blocking)."""
-    Path(f"{path}.tmp").write_text(json_dumps(data), encoding="utf-8")
-    Path(f"{path}.tmp").replace(path)
