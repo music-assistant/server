@@ -458,7 +458,6 @@ class LiveSources:
                 **_audio_source_headers(source_name, output_format.output_format_str),
             },
         )
-        resp.content_type = get_mime_type(output_format.output_format_str)
         if player.requires_content_length:
             resp.content_length = calculate_content_length(
                 output_format, DECLARED_STREAM_LENGTH_SECONDS
