@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from aiohttp import web
+from aiosxm.proxy import make_routes
 from music_assistant_models.enums import ContentType, MediaType, StreamType
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import AudioFormat
@@ -14,10 +16,18 @@ from .constants import (
     STREAM_EXPIRATION,
     STREAM_METADATA_UPDATE_INTERVAL,
 )
-from .parsers import THUMB_SIZE, parse_stream_metadata, split_track_item_id
+from .parsers import THUMB_SIZE, parse_stream_metadata, split_track_item_id, track_item_id
 
 if TYPE_CHECKING:
+    from aiohttp.typedefs import Handler
+    from aiosxm import SxmStream
+    from aiosxm import Track as SxmTrack
+
     from .provider import SiriusXMProvider
+
+# Not aiosxm's track routes: they walk the station queue from its cursor, which
+# the provider's refills have already moved past, so tracks come from our cache.
+TRACK_ROUTE = "/track/{entity_type}/{entity_id}/{track_id}"
 
 
 class SiriusXMStreamingManager:
@@ -29,6 +39,19 @@ class SiriusXMStreamingManager:
         self.mass = provider.mass
         self.instance_id = provider.instance_id
         self.logger = provider.logger
+
+    def proxy_routes(self) -> list[tuple[str, str, Handler]]:
+        """Return the routes of the local stream proxy."""
+        return [
+            *(
+                route
+                for route in make_routes(self.provider.client, stream_only=True)
+                if "/track/" not in route[1]
+            ),
+            ("GET", f"{TRACK_ROUTE}/playlist.m3u8", self._get_track_playlist),
+            ("GET", f"{TRACK_ROUTE}/key", self._get_track_key),
+            ("GET", f"{TRACK_ROUTE}/{{segment_file:.+\\.aac}}", self._get_track_segment),
+        ]
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """
@@ -127,8 +150,8 @@ class SiriusXMStreamingManager:
         bitrate = self.provider.preferred_bitrate
         if _is_hls(track.url):
             path = (
-                f"{self.provider.proxy_base_url}/stream/{entity_type}/{entity_id}"
-                f"/track/{track_id}/playlist.m3u8?bitrate={bitrate}"
+                f"{self.provider.proxy_base_url}/track/{entity_type}/{entity_id}"
+                f"/{track_id}/playlist.m3u8?bitrate={bitrate}"
             )
             content_type = ContentType.AAC
         else:
@@ -147,6 +170,43 @@ class SiriusXMStreamingManager:
             allow_seek=True,
             expiration=STREAM_EXPIRATION,
         )
+
+    async def _get_track_playlist(self, request: web.Request) -> web.Response:
+        """Serve a queued track's media playlist, with its key pointed back at this proxy."""
+        stream, track = await self._resolve_track(request)
+        key_url = request.path.removesuffix("playlist.m3u8") + "key"
+        playlist = await stream.get_track_playlist(
+            track, key_url, request.query.get("bitrate", BITRATE_256)
+        )
+        return web.Response(body=playlist.encode(), content_type="application/vnd.apple.mpegurl")
+
+    async def _get_track_key(self, request: web.Request) -> web.Response:
+        """Serve a queued track's decryption key."""
+        stream, track = await self._resolve_track(request)
+        return web.Response(
+            body=await stream.get_track_key(track), content_type="application/octet-stream"
+        )
+
+    async def _get_track_segment(self, request: web.Request) -> web.Response:
+        """Serve one segment of a queued track."""
+        stream, track = await self._resolve_track(request)
+        try:
+            segment = await stream.get_track_segment(
+                track, request.match_info["segment_file"], self.provider.preferred_bitrate
+            )
+        except ValueError as err:
+            raise web.HTTPBadRequest(text=str(err)) from err
+        return web.Response(body=segment, content_type="audio/aac")
+
+    async def _resolve_track(self, request: web.Request) -> tuple[SxmStream, SxmTrack]:
+        """Look up the station stream and the cached track a proxy request names."""
+        entity_type = request.match_info["entity_type"]
+        entity_id = request.match_info["entity_id"]
+        track_id = request.match_info["track_id"]
+        track = await self.provider.get_queue_track(track_item_id(entity_type, entity_id, track_id))
+        if track is None or not track.url:
+            raise web.HTTPNotFound(text=f"Track {track_id} is no longer available")
+        return await self.provider.client.get_stream(entity_type, entity_id), track
 
 
 def _is_hls(url: str) -> bool:
