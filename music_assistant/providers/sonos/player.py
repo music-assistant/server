@@ -3118,6 +3118,16 @@ class SonosPlayer(PlayerProtocol):
         airplay = self.mass.players.get_protocol(airplay_id)
         return airplay if airplay is not None and airplay.provider.domain == "airplay" else None
 
+    def _airplay_session_pending(self) -> bool:
+        """Return whether the AirPlay session of a derived active output does not play yet."""
+        airplay = self._airplay_output()
+        return (
+            airplay is not None
+            and self.player is not None
+            and self.player.active_output_protocol != airplay.protocol_id
+            and airplay.playback_state not in RENDERING_STATES
+        )
+
     async def _leave_native_session(self) -> None:
         """Leave the session of the native group this speaker coordinates, if it is ours and live."""
         group = self.group_controller
@@ -3162,7 +3172,7 @@ class SonosPlayer(PlayerProtocol):
         Add the native group members back that an AirPlay start on this speaker took out.
 
         :param members: The members to keep in the group; each one is taken out once it is
-            back in the group, or no longer ours to restore.
+            back in the group while AirPlay plays, or no longer ours to restore.
         """
         changed = asyncio.Event()
 
@@ -3186,13 +3196,16 @@ class SonosPlayer(PlayerProtocol):
         ]
         try:
             async with asyncio.timeout(AIRPLAY_GROUP_RESTORE_TIMEOUT):
-                # the speaker knows at once that its members left, but holds its groups
-                # event back for seconds
-                await self._refresh_groups()
                 while members:
+                    # the speaker knows at once that its members left, but holds its groups
+                    # event back for seconds
+                    await self._refresh_groups()
                     changed.clear()
                     await self._rejoin_returned_members(members)
                     await changed.wait()
+                    # a rejoin answers with group events of its own: give the speaker's
+                    # grouping a moment to settle before it is read again
+                    await asyncio.sleep(GROUPS_POLL_INTERVAL)
         except TimeoutError:
             sonos_player = self.client.player
             if sonos_player.is_coordinator and (
@@ -3250,6 +3263,10 @@ class SonosPlayer(PlayerProtocol):
             # a member the old group moved to is refused as an invalid player for a moment
             # after it reconnected; the next group or player event tries again
             self.logger.debug("Could not restore the AirPlay group of %s yet: %s", self.name, err)
+            return
+        if self._airplay_session_pending():
+            # a derived transport starts AirPlay only after the start returned, and Sonos drops
+            # the members again when it does: they stay watched until that session plays
             return
         members.difference_update(x for x in returned if x in sonos_player.group_members)
 
