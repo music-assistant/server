@@ -647,9 +647,11 @@ A longer overlap usually wins. With energy data on both tracks, `overlap_penalty
 
 The alternative must survive the same checks, keep the tempo treatment and avoid increasing vocal or kick clashes. It must cover the incoming build as far as the original did, up to the earlier of the sustained rise or the groove, and leave room for the quiet intro.
 
-A shorter blend or cut keeps the groove within a bar of the handover if the original reached that far. A blend also compares the incoming bar around each possible handover. It keeps the longer mix if the earlier bar has less than 70% of the original bar's average RMS level.
+An earlier handover can expose a pause after a loud first note, even at the same fade length. If the incoming music is quiet in the last third of the fade, the selector checks that it has reached its sustained rise and avoids moving the handover from an audible bar into a quiet one.
 
-A segue leaves room for the outgoing quiet tail after the incoming build. Without a detected groove it allows up to twice the quiet intro to reach the sustained rise. If the incoming music is still quiet in the last third before that rise, the longer segue stays in place.
+A blend or cut keeps the groove within a bar of the handover if the original reached that far. A blend also compares the incoming bar around each possible handover. It keeps the longer mix if the earlier bar has less than 70% of the original bar's average RMS level.
+
+A segue leaves room for the outgoing quiet tail after the incoming build. Without a detected groove it allows up to twice the quiet intro to reach the sustained rise.
 
 A blend or cut can keep another bar of the outgoing song by ending on a nearby later downbeat with the same incoming cue. A cut or filter out can start the incoming song earlier to keep an opening phrase. A tie keeps the initial choice.
 

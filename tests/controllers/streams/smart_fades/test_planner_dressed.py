@@ -374,6 +374,20 @@ class TestDressedLeavesTheOtherStyles:
         assert plan.style is TransitionStyle.SEGUE
         assert plan == _plan_undressed(monkeypatch, out, inc)
 
+    def test_segue_carries_the_pause_between_a_loud_pickup_and_the_groove(self) -> None:
+        """A loud first note must not leave the rest of the intro silent."""
+        out = _track(120.0)
+        out.band_rms_low = _envelope(0.5, (210.0, DURATION, 0.01))
+        inc = _track(140.0, rms=_envelope(0.5, (2.3, 12.0, 0.0)))
+        inc.key, inc.mode = "F#", "major"
+        inc.band_rms_low = _envelope(0.5, (0.0, 12.0, 0.0))
+        inc.band_rms_low_mid = inc.band_rms_mid = inc.band_rms_high = inc.rms_energy
+
+        plan = _plan(out, inc)
+
+        assert plan.style is TransitionStyle.SEGUE
+        assert plan.crossfade_duration >= 12.0
+
 
 def test_the_plan_line_names_the_dressed_style_and_the_cut_it_replaced(
     caplog: pytest.LogCaptureFixture,
