@@ -26,6 +26,7 @@ from aiosendspin.models.types import (
     PairingCodeFormat,
     PairMethod,
     PlayerCommand,
+    has_role_family,
     role_family,
 )
 from aiosendspin.noise.driver import HandshakeAbortedError
@@ -1423,11 +1424,17 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
 
     def is_silent_client(self, client_id: str) -> bool:
         """
-        Return whether a client renders no audio: a virtual or a multi-channel player.
+        Return whether a client renders no audio.
+
+        That is a virtual or a multi-channel player, or a client without the player role,
+        such as a display or a visualizer.
 
         :param client_id: The client id.
         """
-        return client_id in self._virtual_players or client_id.startswith(MULTI_CHANNEL_ID_PREFIX)
+        if client_id in self._virtual_players or client_id.startswith(MULTI_CHANNEL_ID_PREFIX):
+            return True
+        client = self.server_api.get_client(client_id)
+        return client is not None and not has_role_family("player", client.negotiated_role_ids)
 
     def speaker_output(self, client_id: str) -> tuple[str, SpeakerChannel | None, bool]:
         """
