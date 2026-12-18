@@ -12,11 +12,18 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 import aiohttp
 import pytest
 from music_assistant_models.config_entries import MULTI_VALUE_SPLITTER
-from music_assistant_models.enums import MediaType, PlaybackState, PlayerFeature
+from music_assistant_models.enums import (
+    IdentifierType,
+    MediaType,
+    PlaybackState,
+    PlayerFeature,
+    ProtocolRole,
+)
 from music_assistant_models.errors import PlayerCommandFailed, ResourceBusyError
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.constants import CONF_IP_ADDRESS
+from music_assistant.controllers.players.matching import DeviceIdentity
 from music_assistant.providers.raumfeld.constants import (
     CONF_RESTART_ON_JOIN,
     GROUP_SETTLE_TIME,
@@ -3088,3 +3095,231 @@ async def test_a_speaker_that_does_not_answer_has_no_version() -> None:
     ):
         await provider._read_software_versions(["Bar"])
     assert provider.room_software_version("Bar") is None
+
+
+# A renderer that returns under a new id, so its old output is dropped and the room absorbs it
+
+
+def _output(
+    protocol_id: str,
+    domain: str,
+    identifiers: set[tuple[IdentifierType, str]],
+    *,
+    available: bool,
+    player_id: str | None,
+) -> MagicMock:
+    """Build a stand-in for a cast/dlna output of a device."""
+    output = MagicMock()
+    output.protocol_id = protocol_id
+    output.name = protocol_id
+    output.available = available
+    output.underlying_protocol_id = None
+    output.role = ProtocolRole.AUDIO
+    output.provider_id = domain
+    output.provider = MagicMock(domain=domain)
+    output.identifiers = frozenset(identifiers)
+    output.player = MagicMock(player_id=player_id) if player_id is not None else None
+    return output
+
+
+def _superseded_provider(
+    room: str,
+    renderer_udn: str,
+    renderer_ip: str,
+    attached: list[MagicMock],
+    elsewhere: list[MagicMock],
+) -> tuple[RaumfeldPlayerProvider, RaumfeldPlayer, MagicMock]:
+    """
+    Build a provider whose room holds the given outputs, with others on their own players.
+
+    :param room: The room name.
+    :param renderer_udn: The UDN of the room's current renderer.
+    :param renderer_ip: The IP of the room's current renderer.
+    :param attached: The outputs attached to the room's player.
+    :param elsewhere: The outputs on other players (a renderer back under a new id).
+    """
+    provider = RaumfeldPlayerProvider.__new__(RaumfeldPlayerProvider)
+    provider.config = MagicMock(instance_id="raumfeld")
+    provider.logger = MagicMock()
+    room_player = _player(room)
+    room_player._provider = provider
+    owner = cast("MagicMock", room_player.player)
+    owner.attached_protocols = {output.protocol_id: output for output in attached}
+    for output in attached:
+        output.player = owner
+    mass = MagicMock()
+    provider.mass = mass
+    players = mass.players
+    players.get_protocol.side_effect = lambda pid: (
+        room_player if pid == room_player.protocol_id else None
+    )
+    players.iter_protocols.return_value = [*attached, *elsewhere]
+    players.remove_protocol = AsyncMock()
+    players.merge_players = AsyncMock()
+    holders = {output.player.player_id for output in elsewhere if output.player is not None}
+    players.get_player.side_effect = lambda pid: MagicMock() if pid in holders else None
+    speaker = DeviceIdentity(
+        identifiers=frozenset(
+            {
+                (IdentifierType.UUID, renderer_udn.removeprefix("uuid:")),
+                (IdentifierType.IP_ADDRESS, renderer_ip),
+            }
+        ),
+        domains=frozenset({"raumfeld"}),
+        native=True,
+    )
+    provider._room_renderer_udn = MagicMock(return_value=renderer_udn)  # type: ignore[method-assign]
+    provider._speaker_identity = MagicMock(return_value=speaker)  # type: ignore[method-assign]
+    return provider, room_player, mass
+
+
+async def test_a_room_absorbs_its_dlna_renderer_that_returned_under_a_new_udn() -> None:
+    """A renderer back under a new UPnP UDN drops its old, unavailable output off the room."""
+    udn = "dce87e2d-5860-4c92-8421-d4656456894a"
+    ip = "192.168.1.41"
+    mac = "50:65:83:5A:D6:9F"
+    cast_out = _output(
+        "56c5f36b",
+        "chromecast",
+        {(IdentifierType.CAST_UUID, "56c5f36b"), (IdentifierType.IP_ADDRESS, ip)},
+        available=True,
+        player_id=None,
+    )
+    stale_dlna = _output(
+        "uuid:15341bac-298a-46d0-a61a-c780879c449d",
+        "dlna",
+        {
+            (IdentifierType.UUID, "15341bac-298a-46d0-a61a-c780879c449d"),
+            (IdentifierType.IP_ADDRESS, ip),
+        },
+        available=False,
+        player_id=None,
+    )
+    fresh_dlna = _output(
+        f"uuid:{udn}",
+        "dlna",
+        {
+            (IdentifierType.UUID, udn),
+            (IdentifierType.IP_ADDRESS, ip),
+            (IdentifierType.MAC_ADDRESS, mac),
+        },
+        available=True,
+        player_id="pl_speaker_tv",
+    )
+    provider, room_player, mass = _superseded_provider(
+        "TV", f"uuid:{udn}", ip, [cast_out, stale_dlna], [fresh_dlna]
+    )
+
+    await provider._drop_superseded_outputs({"TV": room_player.protocol_id})
+
+    mass.players.remove_protocol.assert_awaited_once_with(stale_dlna.protocol_id)
+    mass.players.merge_players.assert_awaited_once_with(
+        cast("MagicMock", room_player.player).player_id, "pl_speaker_tv"
+    )
+
+
+async def test_a_room_absorbs_a_cast_and_dlna_that_both_returned_under_new_ids() -> None:
+    """Both outputs that changed id are dropped, and the player holding the new ones is merged."""
+    udn = "f12e6cb8-47a3-4ba4-9fc4-206a05b13655"
+    ip = "192.168.1.43"
+    mac = "D8:C4:6A:24:DD:35"
+    stale_cast = _output(
+        "83b20ca0",
+        "chromecast",
+        {(IdentifierType.CAST_UUID, "83b20ca0"), (IdentifierType.IP_ADDRESS, ip)},
+        available=False,
+        player_id=None,
+    )
+    stale_dlna = _output(
+        "uuid:cced8852-4468-483e-a68b-4871be235fd2",
+        "dlna",
+        {
+            (IdentifierType.UUID, "cced8852-4468-483e-a68b-4871be235fd2"),
+            (IdentifierType.IP_ADDRESS, ip),
+        },
+        available=False,
+        player_id=None,
+    )
+    fresh_cast = _output(
+        "44f4d50f",
+        "chromecast",
+        {
+            (IdentifierType.CAST_UUID, "44f4d50f"),
+            (IdentifierType.IP_ADDRESS, ip),
+            (IdentifierType.MAC_ADDRESS, mac),
+        },
+        available=True,
+        player_id="pl_fitness_cast",
+    )
+    fresh_dlna = _output(
+        f"uuid:{udn}",
+        "dlna",
+        {(IdentifierType.UUID, udn), (IdentifierType.IP_ADDRESS, ip)},
+        available=True,
+        player_id="pl_fitness_cast",
+    )
+    provider, room_player, mass = _superseded_provider(
+        "Fitnessruimte", f"uuid:{udn}", ip, [stale_cast, stale_dlna], [fresh_cast, fresh_dlna]
+    )
+
+    await provider._drop_superseded_outputs({"Fitnessruimte": room_player.protocol_id})
+
+    assert {call.args[0] for call in mass.players.remove_protocol.await_args_list} == {
+        stale_cast.protocol_id,
+        stale_dlna.protocol_id,
+    }
+    mass.players.merge_players.assert_awaited_once_with(
+        cast("MagicMock", room_player.player).player_id, "pl_fitness_cast"
+    )
+
+
+async def test_a_stale_output_stays_while_its_device_is_only_offline() -> None:
+    """An unavailable output with no replacement elsewhere is a device that is just off, kept."""
+    udn = "dce87e2d-5860-4c92-8421-d4656456894a"
+    ip = "192.168.1.41"
+    offline_dlna = _output(
+        f"uuid:{udn}",
+        "dlna",
+        {(IdentifierType.UUID, udn), (IdentifierType.IP_ADDRESS, ip)},
+        available=False,
+        player_id=None,
+    )
+    provider, room_player, mass = _superseded_provider("TV", f"uuid:{udn}", ip, [offline_dlna], [])
+
+    await provider._drop_superseded_outputs({"TV": room_player.protocol_id})
+
+    mass.players.remove_protocol.assert_not_awaited()
+    mass.players.merge_players.assert_not_awaited()
+
+
+async def test_the_output_of_another_switched_off_speaker_is_not_dropped() -> None:
+    """A room keeps a second speaker's output while it is off, even as its renderer changes id."""
+    renderer = "7210fba1-0000-0000-0000-000000000040"
+    room_ip = "192.168.1.40"
+    # the room holds the DLNA of a second speaker that is simply switched off (other IP)
+    other_speaker = _output(
+        "uuid:aaaa1111-0000-0000-0000-0000000000ff",
+        "dlna",
+        {
+            (IdentifierType.UUID, "aaaa1111-0000-0000-0000-0000000000ff"),
+            (IdentifierType.IP_ADDRESS, "192.168.1.99"),
+        },
+        available=False,
+        player_id=None,
+    )
+    # the room's own renderer is reachable under a new id elsewhere (shares the room's IP)
+    fresh = _output(
+        f"uuid:{renderer}",
+        "dlna",
+        {(IdentifierType.UUID, renderer), (IdentifierType.IP_ADDRESS, room_ip)},
+        available=True,
+        player_id="pl_bank_dlna",
+    )
+    provider, room_player, mass = _superseded_provider(
+        "Bank", f"uuid:{renderer}", room_ip, [other_speaker], [fresh]
+    )
+
+    await provider._drop_superseded_outputs({"Bank": room_player.protocol_id})
+
+    mass.players.remove_protocol.assert_not_awaited()
+    mass.players.merge_players.assert_not_awaited()
