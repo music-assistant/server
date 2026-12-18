@@ -911,7 +911,8 @@ too.
 An AirPlay receiver that reports only the address of its host joined the Kitchen speaker's
 player. The user takes it off: it gets a new player, Studio, available with its AirPlay output,
 and clients are told about it and its queue. Kitchen keeps its id, name and own output, and an
-output choice that named the receiver falls back to its default. Found again, also after a
+output choice that named the receiver falls back to its default. Kitchen also keeps its queue with
+what is in it, and Studio starts with an empty queue of its own. Found again, also after a
 restart, the receiver goes to its new player. When the user merges the two players, the receiver
 is back on Kitchen.
 
@@ -919,6 +920,7 @@ is back on Kitchen.
   shairport-sync next to Squeezelite.
 - Proven by:
   - `tests/controllers/players/test_unlink.py::test_unlinked_protocol_gets_a_player_of_its_own`
+  - `tests/controllers/players/test_unlink.py::test_unlinked_protocol_leaves_the_queue_with_its_player`
   - `tests/controllers/players/test_unlink.py::test_unlinked_protocol_stays_on_its_player`
   - `tests/controllers/players/test_unlink.py::test_unlink_then_merge_back_puts_the_protocol_back`
 
@@ -1735,7 +1737,8 @@ Den has a Cast and a DLNA receiver and no protocol of its own. The Cast group Do
 speaker group the Cast devices form themselves, plays on Den's Cast receiver. Den shows that it
 plays, and later that it is paused, at the position of Downstairs, as clients and Home Assistant
 read it. A group Music Assistant forms of the same member, which takes its state from its
-members, leaves Den with its own state.
+members, leaves Den with its own state. Either way clients see Downstairs as Den's source, by the
+id of Downstairs.
 
 - End-to-end: **possible with** a Cast group that holds a Cast receiver of another brand.
 - Proven by: `test_grouping.py::test_a_member_of_a_speaker_group_of_its_own_shows_what_the_group_plays`
@@ -1749,6 +1752,7 @@ it plays.
 
 The user creates the sync group Downstairs of Kitchen and Office and plays it. Kitchen leads,
 Office follows Kitchen, Kitchen shows Downstairs as the group it plays for, and Downstairs plays.
+Clients see both members play the queue of Downstairs, by the id of Downstairs.
 
 - End-to-end: **yes**. A sync group of two Squeezelite players.
 - Proven by: `test_grouping.py::test_a_sync_group_groups_its_members_on_a_leader_when_it_plays`
@@ -3146,7 +3150,7 @@ examples the Den speaker plays its own queue.
 
 A client selects the own queue of the Den speaker as its source while the speaker plays it, by the
 id of the player or without naming a source. The speaker is not stopped and plays on from its
-queue.
+queue. Clients see that queue as Den's source by the id of Den, as Den's source list names it.
 
 - End-to-end: **yes**.
 - Proven by: `test_own_queue_source.py::test_a_player_that_is_handed_its_own_queue_again_plays_on`

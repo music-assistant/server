@@ -86,7 +86,7 @@ async def _insert_play(mass: MusicAssistant, item_id: str, timestamp: int, useri
 @pytest.mark.asyncio
 async def test_radio_enqueue_builds_bounded_pool(e2e_mass: MusicAssistant) -> None:
     """A radio-flagged enqueue turns the queue into a small bounded pool, not the whole library."""
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     seed = await test_prov.get_track("0_0_0")
@@ -109,7 +109,7 @@ async def test_radio_enqueue_builds_bounded_pool(e2e_mass: MusicAssistant) -> No
 @pytest.mark.asyncio
 async def test_refill_gates_recent_and_weights_by_multiplicity(e2e_mass: MusicAssistant) -> None:
     """A managed-pool refill excludes recently-played tracks and favours the higher-multiplicity source."""
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     queue = e2e_mass.player_queues.get(queue_id)
@@ -146,7 +146,7 @@ async def test_refill_gates_recent_and_weights_by_multiplicity(e2e_mass: MusicAs
 @pytest.mark.asyncio
 async def test_refill_dedupes_only_active_tail_not_played_history(e2e_mass: MusicAssistant) -> None:
     """A track in the played history can return on refill; only the current+unplayed tail is deduped."""
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     queue = e2e_mass.player_queues.get(queue_id)
@@ -180,7 +180,7 @@ async def test_finite_source_materializes_and_plays_through_once(
     """A finite source is materialized once and dequeued progressively until it is exhausted."""
     # shrink the per-refill target so a single 20-track album is dequeued over several refills
     monkeypatch.setattr(managed_pool, "MANAGED_POOL_TARGET", 5)
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     queue = e2e_mass.player_queues.get(queue_id)
@@ -210,7 +210,7 @@ async def test_finite_source_materializes_and_plays_through_once(
 @pytest.mark.asyncio
 async def test_recency_denied_track_rotates_to_back_not_dropped(e2e_mass: MusicAssistant) -> None:
     """A recency-denied finite-source track is kept for a fair second chance, not dropped."""
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     queue = e2e_mass.player_queues.get(queue_id)
@@ -258,7 +258,7 @@ async def test_source_heard_this_week_keeps_share_until_played_through(
 ) -> None:
     """A finite source heard this week keeps its share and retires only once all of it played."""
     monkeypatch.setattr(managed_pool, "MANAGED_POOL_TARGET", 6)
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     e2e_mass.player_queues.queue_data(queue_id).userid = TEST_USER
@@ -317,7 +317,7 @@ async def test_large_finite_source_is_paged_and_bounded(
     """A source larger than the per-source cap is paged in as it drains, bounding internal state."""
     # a cap far below the album size forces paging: the deque must never hold the whole album
     monkeypatch.setattr(managed_pool, "MANAGED_POOL_SOURCE_CAP", 5)
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     queue = e2e_mass.player_queues.get(queue_id)
@@ -349,7 +349,7 @@ async def test_large_finite_source_is_paged_and_bounded(
 @pytest.mark.asyncio
 async def test_dynamic_source_is_not_materialized(e2e_mass: MusicAssistant) -> None:
     """A dynamic-playlist source self-manages and is never materialized; only finite ones are."""
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     queue = e2e_mass.player_queues.get(queue_id)
@@ -380,7 +380,7 @@ async def test_failed_fetch_keeps_finite_source(
     e2e_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A finite source whose fetch fails stays in the mix and plays once a later fetch succeeds."""
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     e2e_mass.player_queues.queue_data(queue_id).userid = TEST_USER
@@ -422,7 +422,7 @@ async def test_finite_source_without_tracks_is_retired(
     e2e_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, outcome: list[Track] | Exception
 ) -> None:
     """A finite source that has no tracks, or no longer exists, leaves the mix."""
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     e2e_mass.player_queues.queue_data(queue_id).userid = TEST_USER
@@ -450,7 +450,7 @@ async def test_failed_page_in_keeps_the_rest_of_a_large_source(
 ) -> None:
     """A page-in that fails is retried on the next refill, so a large source still plays through."""
     monkeypatch.setattr(managed_pool, "MANAGED_POOL_SOURCE_CAP", 5)
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     e2e_mass.player_queues.queue_data(queue_id).userid = TEST_USER
@@ -476,7 +476,7 @@ async def test_not_found_while_its_service_is_not_loaded_keeps_source(
     e2e_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A source reported not found while none of its services is loaded stays in the mix."""
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     e2e_mass.player_queues.queue_data(queue_id).userid = TEST_USER
@@ -536,7 +536,7 @@ async def test_not_found_for_a_limited_user_counts_only_their_services(
     kept: bool,
 ) -> None:
     """For a user limited to some music sources, only their own services can report a source gone."""
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     user = User(user_id="limited", username="limited", role=UserRole.USER)
