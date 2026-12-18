@@ -1113,6 +1113,7 @@ class RaumfeldPlayerProvider(PlayerProvider):
         owners = self._renderer_rooms(rooms)
         await self._remove_left_rooms(ids, owners)
         await self._release_moved_outputs(ids, owners)
+        await self._drop_superseded_outputs(ids)
 
     async def _remove_left_rooms(self, ids: dict[str, str], owners: dict[str, str]) -> None:
         """
@@ -1272,6 +1273,92 @@ class RaumfeldPlayerProvider(PlayerProvider):
         if self._released_outputs is not None:
             self._released_outputs[output.protocol_id] = speaker_udn
         return True
+
+    async def _drop_superseded_outputs(self, ids: dict[str, str]) -> None:
+        """
+        Remove a room's cast/dlna output that its speaker left behind under an old id.
+
+        A Teufel speaker that regenerates its UPnP UDN, or its Chromecast that gets a new
+        cast id, returns under a new protocol id. The output under the old id stays attached
+        to the room's player, unavailable, and holds the one slot its domain has there, so
+        the output under the new id can neither attach to the room nor be merged into it and
+        becomes a standalone duplicate. When the speaker is plainly back under a new id - the
+        unavailable output still matches the room's current renderer (a renderer that only
+        changed its id keeps its IP), and a reachable output of the same domain that belongs
+        to that renderer exists on another player - the stale output is removed and that
+        player is merged into the room, so the room absorbs the renderer again. An unavailable
+        output that does not match the renderer belongs to another speaker of the room that is
+        only switched off, so it is left in place.
+
+        :param ids: The protocol id of each room the host lists now, by room name.
+        """
+        for room, protocol_id in ids.items():
+            protocol = self.get_protocol(protocol_id)
+            if not isinstance(protocol, RaumfeldPlayer) or protocol.player is None:
+                continue
+            renderer_udn = self._room_renderer_udn(room)
+            if renderer_udn is None:
+                continue
+            player_id = protocol.player.player_id
+            speaker = self._speaker_identity(renderer_udn)
+            holders: set[str] = set()
+            stale: list[PlayerProtocol] = []
+            for output in self._room_outputs(protocol):
+                if output.available:
+                    continue
+                if not identifiers_match(self._output_identity(output), speaker):
+                    # belongs to another speaker of the room that is only switched off
+                    continue
+                fresh = self._superseding_output(output, player_id, speaker)
+                if fresh is None:
+                    continue
+                stale.append(output)
+                if fresh.player is not None:
+                    holders.add(fresh.player.player_id)
+            for output in stale:
+                self.logger.info(
+                    "%s came back under a new id in room %s; removing the stale output",
+                    output.name,
+                    room,
+                )
+                await self.mass.players.remove_protocol(output.protocol_id)
+            for holder_id in holders:
+                if self.mass.players.get_player(holder_id) is None:
+                    # a held output attaches to the room itself once the slot is free
+                    continue
+                try:
+                    await self.mass.players.merge_players(player_id, holder_id)
+                except MusicAssistantError as err:
+                    self.logger.debug("Could not add %s to room %s: %r", holder_id, room, err)
+                    continue
+                self.logger.info("Room %s took back its renderer under its new id", room)
+
+    def _superseding_output(
+        self, stale: PlayerProtocol, room_player_id: str, speaker: DeviceIdentity
+    ) -> PlayerProtocol | None:
+        """
+        Return a reachable output that is the room's renderer back under a new id, or ``None``.
+
+        That is an available protocol of the same domain as the stale output, on another
+        player, whose identifiers match the room's current renderer.
+
+        :param stale: The unavailable output of the room, under the renderer's old id.
+        :param room_player_id: Id of the room's player.
+        :param speaker: What the host tells about the room's current renderer.
+        """
+        domain = stale.provider.domain
+        for candidate in self.mass.players.iter_protocols():
+            if (
+                candidate.protocol_id == stale.protocol_id
+                or not candidate.available
+                or candidate.provider.domain != domain
+            ):
+                continue
+            if candidate.player is not None and candidate.player.player_id == room_player_id:
+                continue
+            if identifiers_match(self._output_identity(candidate), speaker):
+                return candidate
+        return None
 
     async def _load_released_outputs(self) -> dict[str, str]:
         """Return the outputs taken off a room before, read from the cache once."""
