@@ -3122,8 +3122,9 @@ class LocalFileSystemProvider(MusicProvider):
             f"SELECT pm.provider_item_id, album_tracks.album_id, artists.name AS artist_name "
             f"FROM {DB_TABLE_PROVIDER_MAPPINGS} pm "
             f"LEFT JOIN {DB_TABLE_ALBUM_TRACKS} album_tracks ON album_tracks.track_id = pm.item_id "
-            f"AND album_tracks.album_id IN (SELECT item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
-            "WHERE media_type = 'album' AND provider_instance = :instance_id) "
+            f"AND EXISTS (SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} album_pm "
+            "WHERE album_pm.item_id = album_tracks.album_id "
+            "AND album_pm.media_type = 'album' AND album_pm.provider_instance = :instance_id) "
             f"LEFT JOIN {DB_TABLE_TRACK_ARTISTS} track_artists "
             "ON track_artists.track_id = pm.item_id "
             f"LEFT JOIN {DB_TABLE_ARTISTS} artists ON artists.item_id = track_artists.artist_id "
@@ -3158,9 +3159,10 @@ class LocalFileSystemProvider(MusicProvider):
             f"SELECT pm.provider_item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} pm "
             "WHERE pm.media_type = 'track' AND pm.provider_instance = :instance_id "
             f"AND NOT EXISTS (SELECT 1 FROM {DB_TABLE_ALBUM_TRACKS} album_tracks "
-            "WHERE album_tracks.track_id = pm.item_id AND album_tracks.album_id IN ("
-            f"SELECT item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
-            "WHERE media_type = 'album' AND provider_instance = :instance_id))"
+            "WHERE album_tracks.track_id = pm.item_id "
+            f"AND EXISTS (SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} album_pm "
+            "WHERE album_pm.item_id = album_tracks.album_id "
+            "AND album_pm.media_type = 'album' AND album_pm.provider_instance = :instance_id))"
         )
         folders: set[str] = set()
         for db_row in await self.mass.music.database.get_rows_from_query(
