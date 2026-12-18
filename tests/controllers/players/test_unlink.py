@@ -86,6 +86,10 @@ async def test_unlinked_protocol_gets_a_player_of_its_own(scenario: Scenario) ->
         match.player_id, **{CONF_PREFERRED_OUTPUT_PROTOCOL: "ap_studio"}
     )
     scenario.clear_events()
+    queues_added_on_the_bus: list[str | None] = []
+    scenario.mass.subscribe(
+        lambda event: queues_added_on_the_bus.append(event.object_id), EventType.QUEUE_ADDED
+    )
 
     new_id = await scenario.mass.players.unlink_protocol("ap_studio")
     await scenario.settle()
@@ -121,6 +125,8 @@ async def test_unlinked_protocol_gets_a_player_of_its_own(scenario: Scenario) ->
         Event(EventType.PLAYER_ADDED, new_id),
         Event(EventType.QUEUE_ADDED, new_id),
     ]
+    # inside the server the queue goes by its own id
+    assert queues_added_on_the_bus == [scenario.mass.player_queues.queue_id_for(new_id)]
     # the choice that named the protocol falls back to its default
     assert (
         scenario.mass.config.get_player_value(match.player_id, CONF_PREFERRED_OUTPUT_PROTOCOL)
