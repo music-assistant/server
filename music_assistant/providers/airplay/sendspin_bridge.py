@@ -263,10 +263,17 @@ def _admits(silent: _BridgeTransport, audible: list[_BridgeTransport]) -> bool:
 
 def _supported_formats(airplay_player: AirPlayPlayer) -> list[SupportedAudioFormat]:
     """
-    Return the PCM formats an AirPlay player takes now, as Sendspin names them, its default first.
+    Return the PCM formats every device an AirPlay player is heard on takes now.
+
+    As Sendspin names them, in the order of the first of those devices, its default first; the
+    44.1 kHz / 16-bit base when they have none in common.
 
     :param airplay_player: The AirPlay player the bridge is for.
     """
+    first, *others = [endpoint.stream_pcm_formats for endpoint in airplay_player.endpoints] or [[]]
+    common_formats = [
+        pcm_format for pcm_format in first if all(pcm_format in formats for formats in others)
+    ]
     return [
         SupportedAudioFormat(
             codec=AudioCodec.PCM,
@@ -274,7 +281,7 @@ def _supported_formats(airplay_player: AirPlayPlayer) -> list[SupportedAudioForm
             sample_rate=pcm_format.sample_rate,
             bit_depth=pcm_format.bit_depth,
         )
-        for pcm_format in airplay_player.stream_pcm_formats
+        for pcm_format in common_formats or [AIRPLAY_PCM_FORMAT]
     ]
 
 

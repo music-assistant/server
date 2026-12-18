@@ -52,13 +52,16 @@ class _FakeQueues(UnlinkedQueueIds):
 
     def __init__(self, items: list[QueueItem], current_index: int = 0) -> None:
         self.items = items
+        self.queue_id = QUEUE_ID
+        # a server without stored players, for a test that gives the queue an id of its own
+        self.mass = MagicMock()
         self.queue = MagicMock()
         self.queue.current_index = current_index
         self.queue.index_in_buffer = current_index
 
     def get(self, queue_id: str) -> MagicMock | None:
         """Return the queue for the given id."""
-        return self.queue if queue_id == QUEUE_ID else None
+        return self.queue if queue_id == self.queue_id else None
 
     def queue_data_or_none(self, queue_id: str) -> None:
         """Return no record of the queue: it plays in no session."""
@@ -99,7 +102,7 @@ class _FakeQueues(UnlinkedQueueIds):
             media_type=MediaType.TRACK,
             title=queue_item.name,
             queue_item_id=queue_item.queue_item_id,
-            source_id=QUEUE_ID,
+            source_id=self.queue_id,
         )
 
 
@@ -458,6 +461,37 @@ async def test_each_round_of_a_repeating_track_gets_an_id_of_its_own() -> None:
 
     assert first.wire_ids == ["track0@0", "track0@0~r1"]
     assert second.wire_ids == ["track0@0~r1", "track0@0~r2"]
+
+
+async def test_each_round_of_a_repeating_track_has_a_playlist_url_of_its_own() -> None:
+    """
+    Test every round of a track on repeat is served under a playlist url of its own.
+
+    The speaker reads the playlist of the play it is in again before it fetches the next round,
+    and takes the parts it has not fetched yet for more of that play.
+    """
+    playlist = "http://ma/single/session/queue/pos/0/speaker.flac/index.m3u8"
+    player = _make_player_on_real_queues(1, RepeatMode.ONE)
+    cast("AsyncMock", player.mass.streams.resolve_stream_url).return_value = playlist
+    cast("AsyncMock", player.mass.streams.resolve_stream_url).side_effect = None
+
+    first = await player.build_cloud_queue_window("track0@0")
+    second = await player.build_cloud_queue_window("track0@0~r1")
+
+    assert [x.uri for x in first.items] == [f"{playlist}?round=0", f"{playlist}?round=1"]
+    assert [x.uri for x in second.items] == [f"{playlist}?round=1", f"{playlist}?round=2"]
+
+
+async def test_a_track_that_goes_out_as_a_file_names_no_round() -> None:
+    """Test the url of a file stays as it is: the speaker fetches the next file from byte 0."""
+    file = "http://ma/single/session/queue/pos/0/speaker.flac"
+    player = _make_player_on_real_queues(1, RepeatMode.ONE)
+    cast("AsyncMock", player.mass.streams.resolve_stream_url).return_value = file
+    cast("AsyncMock", player.mass.streams.resolve_stream_url).side_effect = None
+
+    window = await player.build_cloud_queue_window("track0@0")
+
+    assert [x.uri for x in window.items] == [file, file]
 
 
 async def test_the_rounds_of_repeat_all_agree_from_window_to_window() -> None:

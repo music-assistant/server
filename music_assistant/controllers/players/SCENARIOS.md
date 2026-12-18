@@ -2033,6 +2033,28 @@ Office go first.
   - `test_group_stop.py::test_a_group_that_is_stopped_after_its_music_ended_frees_its_members`
   - `test_group_stop.py::test_a_member_of_a_fixed_group_whose_music_ended_plays_its_own_music_at_once`
 
+### GROUP-83 · A group that ends while it plays stops its queue
+
+Downstairs is a dynamic sync group that plays with Kitchen leading. When Kitchen is ungrouped as
+its last member, or all its members are removed at once, Kitchen stops and the queue of Downstairs
+stops as at a stop of Downstairs, without another command to a speaker. The queue then prepares no
+next track, so a music service such as Spotify streams no audio that nobody hears. Once Kitchen is
+a member again, a play on Downstairs plays on from where the music stopped. The queue also stops
+when a playing Downstairs, a sync group or a universal group, is ungrouped, or when a member of a
+sync group with a fixed member list is ungrouped. On a protocol that can not hand the session over,
+Downstairs forms anew two seconds after Kitchen left, with the members that are left: its queue
+stops as well when they leave before then, or when none of them can lead, as a screen that only
+follows the group.
+
+- End-to-end: **yes**. Two virtual Squeezelite players, and once more two AirPlay receivers, whose
+  session a member takes over; after the stop the server log shows no next track being prepared.
+- Proven by:
+  - `test_group_stop.py::test_a_sync_group_whose_last_member_leaves_while_it_plays_stops_its_queue`
+  - `test_group_stop.py::test_a_sync_group_whose_last_members_leave_before_it_plays_on_stops_its_queue`
+  - `test_group_stop.py::test_a_sync_group_left_without_a_member_that_can_lead_stops_its_queue`
+  - `test_group_stop.py::test_a_sync_group_whose_last_member_left_plays_on_from_there_when_it_is_played`
+  - `test_group_stop.py::test_a_group_whose_session_is_released_while_it_plays_stops_its_queue`
+
 ### GROUP-21 · A group comes back after a restart with its members
 
 The user created the sync group or the universal group Group Z of Player A and Player B, with a

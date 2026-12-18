@@ -42,9 +42,9 @@ def pytest_addoption(parser: pytest.Parser) -> None:
             "Check that queue and player ids cross through the binding of the queue controller "
             "(queue_id_for, player_id_for): give the queue of a player that registers an id of "
             "its own ('mq_' and 16 hex characters), fail a test in which a queue id reaches the "
-            "player registry or the player locks of the players controller, and list at the end "
-            "where a queue was looked up by a player id. Tests that use one id for both fail in "
-            "this mode for that reason alone. See "
+            "player registry or the player locks of the players controller, or in which server "
+            "code looks up a queue by a player id, and list both at the end. Tests that use one "
+            "id for both fail in this mode for that reason alone. See "
             "music_assistant/controllers/player_queues/README.md."
         ),
     )

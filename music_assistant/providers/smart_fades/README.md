@@ -33,7 +33,7 @@ PCM chunks (1s, any sample rate)
    Concatenate all feature blocks
         │
         ▼
-   Beat This model inference (quantized, 30s windows)
+   Beat This model inference (30s windows)
         │
         ▼
    DBN postprocessor (numba semi-Markov Viterbi decoding)
@@ -60,7 +60,7 @@ The feature extractor aligns the start of each audio segment to a `hop_length` (
 
 #### 4. Windowed model inference at finalize
 
-Unlike the feature extraction (which runs incrementally per block), model inference runs on the concatenated features when the track ends. The Beat This! transformer (`small0` checkpoint, dynamically quantized to qint8) predicts a long track as fixed 30-second windows — the length it was trained on — overlapping by the 6 frames its predictions are unreliable on, which are then stitched back into one sequence. That windowing is Beat This!'s own (`split_piece` / `aggregate_prediction`); running the windows here rather than inside `Spect2Frames` gives identical results while keeping each offload short, so a finalize never holds the shared analysis slot for a whole track's inference. While a player is streaming, the provider also idles between windows for as long as the previous one took, so beat inference does not occupy a core continuously.
+Unlike the feature extraction (which runs incrementally per block), model inference runs on the concatenated features when the track ends. The Beat This! transformer (`small0` checkpoint) predicts a long track as fixed 30-second windows — the length it was trained on — overlapping by the 6 frames its predictions are unreliable on, which are then stitched back into one sequence. That windowing is Beat This!'s own (`split_piece` / `aggregate_prediction`); running the windows here rather than inside `Spect2Frames` gives identical results while keeping each offload short, so a finalize never holds the shared analysis slot for a whole track's inference. While a player is streaming, the provider also idles between windows for as long as the previous one took, so beat inference does not occupy a core continuously.
 
 The DBN postprocessor, a reimplementation of madmom's `DBNDownBeatTrackingProcessor` using Viterbi decoding over a bar-pointer HMM, then converts the stitched frame-level logits to beat/downbeat timestamps in a single offload. Its Viterbi decoding needs the whole sequence and cannot be windowed.
 

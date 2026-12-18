@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 import sys
-from types import ModuleType
+from types import MethodType, ModuleType
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -14,10 +14,17 @@ from music_assistant_models.enums import MediaType, StreamType
 from music_assistant_models.errors import (
     InvalidDataError,
     LoginFailed,
+    ResourceTemporarilyUnavailable,
+    RetriesExhausted,
     UnsupportedSystemError,
 )
 
-from music_assistant.constants import CONF_LOG_LEVEL, DB_TABLE_PROVIDER_MAPPINGS
+from music_assistant.constants import (
+    CONF_LOG_LEVEL,
+    DB_TABLE_ARTISTS,
+    DB_TABLE_PROVIDER_MAPPINGS,
+    DB_TABLE_TRACK_ARTISTS,
+)
 from music_assistant.controllers.streams.audio_analysis import AudioAnalysisController
 from music_assistant.controllers.streams.constants import AA_TABLE_ANALYSIS
 from music_assistant.helpers.database import DatabaseConnection
@@ -35,6 +42,7 @@ from music_assistant.providers.acoustid_lookup.provider import (
     CONF_USER_KEY,
     CONF_USER_KEY_NOTE,
     CONF_WRITE_TAGS_BACK,
+    MAX_RECORDINGS_TO_COMPLETE,
     NO_MATCH_ANALYSIS_VERSION,
     NO_MATCH_RETRY_DAYS,
     NO_MATCH_TRIED_BY_SOUND_KEY,
@@ -43,6 +51,10 @@ from music_assistant.providers.acoustid_lookup.provider import (
     _parse_response,
     _pick_recording_by_sound,
 )
+from music_assistant.providers.musicbrainz.api_client import MusicBrainzAPIClient
+from music_assistant.providers.musicbrainz.models import MusicBrainzRecording
+from music_assistant.providers.musicbrainz.provider import MusicbrainzProvider
+from tests.common import use_real_create_task
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -1970,11 +1982,14 @@ def test_pick_recording_by_sound_needs_a_track_duration() -> None:
 
 
 async def _finalize_with(
-    monkeypatch: pytest.MonkeyPatch, provider: AcoustidLookupProvider, response: dict[str, Any]
+    monkeypatch: pytest.MonkeyPatch,
+    provider: AcoustidLookupProvider,
+    response: dict[str, Any],
+    duration: int = 355,
 ) -> AudioAnalysisData | None:
     """Run a session for the provider's library track with the given lookup answer."""
     _install_fake_chromaprint(monkeypatch, _FakeFingerprinter())
-    streamdetails = _make_streamdetails(duration=355)
+    streamdetails = _make_streamdetails(duration=duration)
     assert await provider._start_analysis("session", streamdetails, _make_audio_format())
     provider._sessions["session"] = AnalysisSessionData(
         streamdetails=streamdetails, audio_format=_make_audio_format()
@@ -2224,8 +2239,14 @@ async def test_the_nightly_scan_offers_a_track_with_a_no_match_again(tmp_path: P
     library_db = DatabaseConnection(str(tmp_path / "library.db"))
     await library_db.setup()
     await library_db.execute(
-        f"CREATE TABLE {DB_TABLE_PROVIDER_MAPPINGS}("
+        f"CREATE TABLE {DB_TABLE_PROVIDER_MAPPINGS}(item_id INTEGER, "
         "provider_item_id TEXT, provider_instance TEXT, provider_domain TEXT, media_type TEXT)"
+    )
+    await library_db.execute(
+        f"CREATE TABLE {DB_TABLE_ARTISTS}(item_id INTEGER PRIMARY KEY, name TEXT)"
+    )
+    await library_db.execute(
+        f"CREATE TABLE {DB_TABLE_TRACK_ARTISTS}(track_id INTEGER, artist_id INTEGER)"
     )
     await library_db.insert(
         DB_TABLE_PROVIDER_MAPPINGS,
@@ -2266,3 +2287,359 @@ async def test_the_nightly_scan_offers_a_track_with_a_no_match_again(tmp_path: P
         await library_db.close()
 
     assert [candidate["item_id"] for candidate in candidates] == ["Downloads/track_0042.mp3"]
+
+
+# ---------------------------------------------------------------------------
+# Recordings without names, completed from MusicBrainz
+# ---------------------------------------------------------------------------
+
+# Kevin MacLeod - Monkeys Spinning Monkeys, as AcoustID answered it: an id and sources only
+NAMELESS_ID = "5b7672f2-5e6a-42e1-ab42-b0d4bb6d8f94"
+NAMELESS_DURATION = 125
+
+
+def _nameless(rec_id: str = NAMELESS_ID, sources: int = 16) -> dict[str, Any]:
+    """Build a recording of an AcoustID result that holds only its id and sources."""
+    return {"id": rec_id, "sources": sources}
+
+
+def _mb_recording(
+    rec_id: str = NAMELESS_ID,
+    title: str = "Monkeys Spinning Monkeys",
+    length: int | None = 125000,
+    artist_credit: list[dict[str, Any]] | None = None,
+) -> MusicBrainzRecording:
+    """Build the MusicBrainz details of a recording, from the raw answer of its API."""
+    raw: dict[str, Any] = {
+        "id": rec_id,
+        "title": title,
+        "length": length,
+        "artist-credit": [
+            {
+                "name": "Kevin MacLeod",
+                "joinphrase": "",
+                "artist": {
+                    "id": "artist-kevin",
+                    "name": "Kevin MacLeod",
+                    "sort-name": "MacLeod, Kevin",
+                },
+            }
+        ]
+        if artist_credit is None
+        else artist_credit,
+    }
+    return MusicBrainzRecording.from_raw(raw)
+
+
+def _install_musicbrainz(
+    provider: AcoustidLookupProvider, *answers: MusicBrainzRecording | Exception
+) -> AsyncMock:
+    """Have MusicBrainz answer the details requests with the given answers; return the call."""
+    details = AsyncMock(side_effect=list(answers) if answers else None)
+    if not answers:
+        details.side_effect = lambda rec_id: _mb_recording(rec_id)
+    cast("MagicMock", provider.mass).metadata.musicbrainz = MagicMock(get_recording_details=details)
+    return details
+
+
+def _no_match_extra_data(provider: AcoustidLookupProvider) -> dict[str, Any] | None:
+    """Return the extra data of the no-match the provider stored, None when it stored none."""
+    set_aa = cast("AsyncMock", provider.mass.streams.audio_analysis.set_audio_analysis)
+    if set_aa.await_args is None:
+        return None
+    assert set_aa.await_args.kwargs["analysis_version"] == NO_MATCH_ANALYSIS_VERSION
+    extra_data: dict[str, Any] = set_aa.await_args.kwargs["analysis"].extra_data
+    return extra_data
+
+
+@pytest.mark.asyncio
+async def test_an_unnamed_track_is_named_by_a_recording_completed_from_musicbrainz(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A recording without names is named from MusicBrainz, artists as credited."""
+    provider = _make_provider()
+    _install_unnamed_track(provider, title="track 0045")
+    _install_file_tags(monkeypatch)
+    details = _install_musicbrainz(
+        provider,
+        _mb_recording(
+            artist_credit=[
+                {
+                    "name": "K. MacLeod",
+                    "joinphrase": " & ",
+                    "artist": {"id": "artist-kevin", "name": "Kevin MacLeod", "sort-name": "x"},
+                },
+                {
+                    "name": "Friend",
+                    "joinphrase": "",
+                    "artist": {"id": "artist-friend", "name": "A Friend", "sort-name": "y"},
+                },
+            ]
+        ),
+    )
+
+    result = await _finalize_with(
+        monkeypatch, provider, _response((0.98, [_nameless()])), duration=NAMELESS_DURATION
+    )
+
+    assert result is not None
+    assert result.extra_data is not None
+    assert result.extra_data["mbid"] == NAMELESS_ID
+    assert result.extra_data["acoustid"] == "acoustid-0"
+    assert result.extra_data["title"] == "Monkeys Spinning Monkeys"
+    assert result.extra_data["artists"] == [
+        {"name": "K. MacLeod", "mbid": "artist-kevin"},
+        {"name": "Friend", "mbid": "artist-friend"},
+    ]
+    assert result.extra_data["release_groups"] == []
+    details.assert_awaited_once_with(NAMELESS_ID)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(_mb_recording(length=200000), id="length_outside_the_tolerance"),
+        pytest.param(_mb_recording(length=None), id="no_length"),
+        pytest.param(InvalidDataError("unknown recording"), id="unknown_to_musicbrainz"),
+    ],
+)
+async def test_a_completed_recording_that_cannot_confirm_the_track_names_nothing(
+    monkeypatch: pytest.MonkeyPatch, answer: MusicBrainzRecording | Exception
+) -> None:
+    """A recording MusicBrainz cannot confirm the track with is no witness; a no-match is stored."""
+    provider = _make_provider()
+    _install_unnamed_track(provider, title="track 0045")
+    _install_file_tags(monkeypatch)
+    details = _install_musicbrainz(provider, answer)
+
+    result = await _finalize_with(
+        monkeypatch, provider, _response((0.98, [_nameless()])), duration=NAMELESS_DURATION
+    )
+
+    assert result is None
+    details.assert_awaited_once_with(NAMELESS_ID)
+    no_match = _no_match_extra_data(provider)
+    assert no_match is not None
+    assert no_match[NO_MATCH_TRIED_BY_SOUND_KEY] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(RetriesExhausted("Retries exhausted"), id="retries_exhausted"),
+        pytest.param(ResourceTemporarilyUnavailable(backoff_time=30), id="unavailable"),
+        pytest.param(
+            aiohttp.ClientResponseError(MagicMock(), (), status=504, message="Gateway Timeout"),
+            id="http_504",
+        ),
+        pytest.param(aiohttp.ClientConnectionError("connection reset"), id="connection"),
+        pytest.param(TimeoutError(), id="timeout"),
+    ],
+)
+async def test_a_temporary_musicbrainz_failure_stores_nothing_and_is_tried_again(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    """An answer MusicBrainz could not complete for now gives no result and no no-match."""
+    provider = _make_provider()
+    _install_unnamed_track(provider, title="track 0045")
+    _install_file_tags(monkeypatch)
+    _install_musicbrainz(provider, error, _mb_recording())
+    response = _response((0.98, [_nameless()]))
+
+    assert await _finalize_with(monkeypatch, provider, response, NAMELESS_DURATION) is None
+    assert _no_match_extra_data(provider) is None
+
+    result = await _finalize_with(monkeypatch, provider, response, NAMELESS_DURATION)
+
+    assert result is not None
+    assert result.extra_data is not None
+    assert result.extra_data["mbid"] == NAMELESS_ID
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mb_title", "expected_mbid"),
+    [
+        pytest.param("Monkeys Spinning Monkeys", NAMELESS_ID, id="agreeing_names_keep_the_name"),
+        pytest.param("Another Song", None, id="disagreeing_names_block_it"),
+    ],
+)
+async def test_a_completed_recording_is_a_witness_like_any_other(
+    monkeypatch: pytest.MonkeyPatch, mb_title: str, expected_mbid: str | None
+) -> None:
+    """A completed recording counts with the named ones: agreeing it backs, disagreeing it blocks."""
+    provider = _make_provider()
+    _install_unnamed_track(provider, title="track 0045")
+    _install_file_tags(monkeypatch)
+    _install_musicbrainz(provider, _mb_recording(title=mb_title))
+    named = _recording(
+        "rec-named",
+        "Monkeys Spinning Monkeys",
+        artists=[{"id": "artist-kevin", "name": "Kevin MacLeod"}],
+        duration=NAMELESS_DURATION,
+        sources=3,
+    )
+    response = _response((0.98, [named, _nameless(sources=16)]))
+
+    result = await _finalize_with(monkeypatch, provider, response, NAMELESS_DURATION)
+
+    assert (result.extra_data["mbid"] if result and result.extra_data else None) == expected_mbid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mb_title", "named"),
+    [
+        pytest.param("Monkeys Spinning Monkeys", True, id="matching_title_gives_the_artists"),
+        pytest.param("Another Song", False, id="other_title_is_refused"),
+    ],
+)
+async def test_a_title_tag_without_artist_is_matched_by_a_completed_recording(
+    monkeypatch: pytest.MonkeyPatch, mb_title: str, *, named: bool
+) -> None:
+    """A track with a title tag but no artist needs the MusicBrainz title to match its own."""
+    provider = _make_provider()
+    _install_unnamed_track(provider, title="Monkeys Spinning Monkeys")
+    _install_file_tags(monkeypatch, title="Monkeys Spinning Monkeys")
+    details = _install_musicbrainz(provider, _mb_recording(title=mb_title))
+
+    result = await _finalize_with(
+        monkeypatch, provider, _response((0.98, [_nameless()])), NAMELESS_DURATION
+    )
+
+    details.assert_awaited_once_with(NAMELESS_ID)
+    if not named:
+        assert result is None
+        return
+    assert result is not None
+    assert result.extra_data is not None
+    assert result.extra_data["mbid"] == NAMELESS_ID
+    assert result.extra_data["artists"] == [{"name": "Kevin MacLeod", "mbid": "artist-kevin"}]
+
+
+@pytest.mark.asyncio
+async def test_a_track_with_an_artist_asks_musicbrainz_nothing_before_a_match(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recordings without names are only completed for a track without a known artist."""
+    provider = _make_provider()
+    _install_unidentified_track(provider)
+    track = cast("MagicMock", provider.mass.music.tracks).get_library_item_by_prov_id.return_value
+    track.name = "Monkeys Spinning Monkeys"
+    track.artists = [MagicMock()]
+    track.artists[0].name = "Kevin MacLeod"
+    details = _install_musicbrainz(provider)
+
+    result = await _finalize_with(
+        monkeypatch, provider, _response((0.98, [_nameless()])), NAMELESS_DURATION
+    )
+
+    assert result is None
+    details.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_only_recordings_that_may_name_the_track_are_completed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Too few sources, a low score or a title of its own: such a recording is not fetched."""
+    provider = _make_provider()
+    _install_unnamed_track(provider, title="track 0045")
+    _install_file_tags(monkeypatch)
+    details = _install_musicbrainz(provider)
+    response = _response(
+        (
+            0.98,
+            [
+                _nameless("rec-one-source", sources=1),
+                _nameless("rec-enough-sources", sources=2),
+                _recording("rec-named", "Monkeys Spinning Monkeys", duration=NAMELESS_DURATION),
+            ],
+        ),
+        (0.50, [_nameless("rec-low-score", sources=30)]),
+    )
+
+    await _finalize_with(monkeypatch, provider, response, NAMELESS_DURATION)
+
+    assert [call.args[0] for call in details.await_args_list] == ["rec-enough-sources"]
+
+
+@pytest.mark.asyncio
+async def test_the_recordings_one_track_completes_are_capped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Past the cap a recording without names stays as it is."""
+    provider = _make_provider()
+    _install_unnamed_track(provider, title="track 0045")
+    _install_file_tags(monkeypatch)
+    details = _install_musicbrainz(provider)
+    rec_ids = [f"rec-{index}" for index in range(MAX_RECORDINGS_TO_COMPLETE + 2)]
+    response = _response((0.98, [_nameless(rec_id) for rec_id in rec_ids]))
+
+    await _finalize_with(monkeypatch, provider, response, NAMELESS_DURATION)
+
+    assert [call.args[0] for call in details.await_args_list] == rec_ids[
+        :MAX_RECORDINGS_TO_COMPLETE
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_track_named_from_musicbrainz_costs_one_details_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The completion and the extras after the match share one cached MusicBrainz request."""
+    monkeypatch.setattr(AcoustidLookupProvider, "_maybe_set_album_release_group", AsyncMock())
+    provider = _make_provider()
+    _install_unnamed_track(provider, title="track 0045")
+    _install_file_tags(monkeypatch)
+    mass = cast("MagicMock", provider.mass)
+    use_real_create_task(mass)
+    stored: dict[tuple[str, str], Any] = {}
+
+    async def get_with_freshness(key: str, provider: str, **_kwargs: Any) -> tuple[Any, bool, bool]:
+        found = (provider, key) in stored
+        return stored.get((provider, key)), found, found
+
+    async def cache_set(key: str, data: Any, provider: str, **_kwargs: Any) -> None:
+        stored[(provider, key)] = data
+
+    mass.cache.get_with_freshness = get_with_freshness
+    mass.cache.set = cache_set
+    response = MagicMock(status=200)
+    response.json = AsyncMock(
+        return_value={
+            "id": NAMELESS_ID,
+            "title": "Monkeys Spinning Monkeys",
+            "length": 125000,
+            "isrcs": ["USUAN1100123"],
+            "artist-credit": [
+                {
+                    "name": "Kevin MacLeod",
+                    "joinphrase": "",
+                    "artist": {"id": "artist-kevin", "name": "Kevin MacLeod", "sort-name": "x"},
+                }
+            ],
+        }
+    )
+    request = MagicMock()
+    request.__aenter__ = AsyncMock(return_value=response)
+    request.__aexit__ = AsyncMock(return_value=False)
+    mass.http_session.get = MagicMock(return_value=request)
+    musicbrainz = MagicMock(_api_client=MusicBrainzAPIClient(mass))
+    musicbrainz.get_recording_details = MethodType(
+        MusicbrainzProvider.get_recording_details, musicbrainz
+    )
+    mass.metadata.musicbrainz = musicbrainz
+
+    analysis = await _finalize_with(
+        monkeypatch, provider, _response((0.98, [_nameless()])), NAMELESS_DURATION
+    )
+    assert analysis is not None
+    await provider.post_analysis(_make_streamdetails(), analysis)
+
+    assert mass.http_session.get.call_count == 1
+    set_identifiers = cast("AsyncMock", mass.music.tracks.set_identifiers)
+    assert set_identifiers.await_args is not None
+    assert set_identifiers.await_args.kwargs["isrcs"] == ["USUAN1100123"]

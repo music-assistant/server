@@ -11,6 +11,7 @@ import asyncio
 import logging
 import os
 import re
+import sys
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, suppress
 from dataclasses import dataclass
@@ -122,7 +123,9 @@ from music_assistant.controllers.streams.hls_stream import (
     HLS_CODECS,
     INIT_SEGMENT_NAME,
     PLAYLIST_NAME,
+    ROUND_QUERY,
     SEGMENT_SUFFIX,
+    START_QUERY,
     HlsStream,
     encode_format_of,
     encoder_args,
@@ -959,9 +962,9 @@ class StreamsController(CoreController):
         """
         Return whether a player resumes a queue item by itself after a pause.
 
-        That is an item served in parts (see `serves_in_parts`), and a track, podcast episode
-        or audiobook that goes out as a live HLS stream, which waits for its player. A radio
-        station or live source runs on while its player pauses: a pause there is a stop.
+        That is an item served in parts (see `serves_in_parts`), and any item but a radio
+        station that goes out as a live HLS stream, which waits for its player. A radio
+        station runs on while its player pauses: a pause there is a stop.
 
         :param player: The player that fetches the stream.
         :param queue_item: The queue item the stream carries.
@@ -2137,7 +2140,12 @@ class StreamsController(CoreController):
         # kept under the id the url names: the protocol that renders it can change in between
         url_player_id = request.match_info["player_id"]
         key = _queue_item_key(request, queue_item)
+        from_first_byte = _asks_from_first_byte(request)
+        if not from_first_byte:
+            key = key._replace(start_position=self._play_start(queue, queue_item))
         file = self._file_streams.get(url_player_id, key)
+        if file is None and not from_first_byte:
+            file = self._file_streams.get(url_player_id, key, any_start=True)
         if file is not None and file.output_format.content_type != plan.output_format.content_type:
             # a url names the codec of its file: the item was fetched in another one before,
             # by a url that was made for another item at its position or before it was loaded
@@ -2148,6 +2156,7 @@ class StreamsController(CoreController):
             frames, mix = self._declared_length(
                 request,
                 queue_item,
+                key.start_position,
                 player,
                 plan.pcm_format,
                 plan.output_format,
@@ -2155,7 +2164,13 @@ class StreamsController(CoreController):
                 plan.standard_crossfade_duration,
             )
             profile = pacing_profile(queue_item.media_type, queue_item.streamdetails.is_realtime)
-            file = FileStream(plan.pcm_format, plan.output_format, frames, FILE_HEAD_START[profile])
+            file = FileStream(
+                plan.pcm_format,
+                plan.output_format,
+                frames,
+                FILE_HEAD_START[profile],
+                key.start_position,
+            )
             file.mix = mix
             self._file_streams.add(url_player_id, key, file)
         if file.mix is not None and (max_size := file.mix.max_size) is not None:
@@ -2203,6 +2218,67 @@ class StreamsController(CoreController):
             # waits out a stream that already ended
             resp.force_close()
         return resp
+
+    def _play_start(self, queue: PlayerQueue, queue_item: QueueItem) -> int:
+        """
+        Return the position in a queue item that the play of it its player is in started at.
+
+        :param queue: The queue the item plays on.
+        :param queue_item: The queue item, with its stream details resolved.
+        """
+        assert queue_item.streamdetails is not None
+        if (
+            queue.current_item is not None
+            and queue.current_item.queue_item_id == queue_item.queue_item_id
+        ):
+            # the next play of an item that repeats itself moves the start of its stream
+            # details while the play before it runs on
+            return int(self.mass.player_queues.current_play_start(queue.queue_id))
+        return int(queue_item.streamdetails.seek_position)
+
+    def _hls_stream_key(
+        self, request: web.Request, queue: PlayerQueue | None, queue_item: QueueItem
+    ) -> KeptStreamKey:
+        """
+        Return what makes the VOD HLS stream a request for a queue item asks for.
+
+        A playlist url that names the first round of the item's load asks for the play of the
+        item its player is in. Any other request asks for the stream from where the item's
+        stream details start.
+
+        :param request: The request for a part of the stream.
+        :param queue: The queue the item plays on, if it still exists.
+        :param queue_item: The queue item, with its stream details resolved.
+        """
+        key = _queue_item_key(request, queue_item)
+        if queue is None or request.query.get(ROUND_QUERY) != "0":
+            return key
+        # the speaker reads the playlist of the play it is in again before it fetches the next
+        # round, under the url of its own round: the next play of an item that repeats itself
+        # moved the start of its stream details by then
+        return key._replace(start_position=self._play_start(queue, queue_item))
+
+    def _kept_hls_stream(
+        self, request: web.Request, url_player_id: str, key: KeptStreamKey
+    ) -> HlsStream | None:
+        """
+        Return the kept HLS stream a request for a part of a queue item goes to, if it exists.
+
+        A part goes to the stream it names the start of while that is kept, and otherwise to
+        the stream from where the item's stream details start: a player can not have a stream
+        made from a start it names.
+
+        :param request: The request for a part of the stream.
+        :param url_player_id: The id the player fetches the stream under.
+        :param key: The item, its playback and the position its stream details start at.
+        """
+        if (named_start := _named_hls_start(request)) is not None and (
+            hls := self._hls_streams.get_exact(
+                url_player_id, key._replace(start_position=named_start)
+            )
+        ) is not None:
+            return hls
+        return self._hls_streams.get(url_player_id, key)
 
     async def _send_file_part(
         self,
@@ -2418,7 +2494,7 @@ class StreamsController(CoreController):
             return
         # the audio that is decoded is all of the item once its source is read out
         decoded = buffer.first_buffered_chunk + buffer.duration_available
-        declared = int(queue_item.streamdetails.seek_position) + file.seconds
+        declared = file.start_position + file.seconds
         if (cut_off := round(decoded - declared, 3)) > 0:
             self.logger.debug(
                 "%s has %s%s seconds more audio than its file declared, which is cut off",
@@ -2431,6 +2507,7 @@ class StreamsController(CoreController):
         self,
         request: web.Request,
         queue_item: QueueItem,
+        start_position: int,
         player: PlayerProtocol,
         pcm_format: AudioFormat,
         output_format: AudioFormat,
@@ -2442,6 +2519,8 @@ class StreamsController(CoreController):
 
         :param request: The request the file or HLS stream is made for.
         :param queue_item: The queue item, with its stream details resolved.
+        :param start_position: The position in the item the file or HLS stream starts at, in
+            seconds.
         :param player: The protocol that renders the stream for the player that fetches it.
         :param pcm_format: PCM format the audio is read in.
         :param output_format: Format of the file or HLS stream.
@@ -2452,9 +2531,7 @@ class StreamsController(CoreController):
         :return: The declared length in frames, and the stream of the track with its mixes
             for a track that is mixed with its neighbours.
         """
-        assert queue_item.streamdetails is not None
-        start_position = int(queue_item.streamdetails.seek_position)
-        frames = declared_frames(queue_item, output_format.sample_rate)
+        frames = declared_frames(queue_item, output_format.sample_rate, start_position)
         end_ms = start_position * 1000 + -(-frames * 1000 // output_format.sample_rate)
         # what a mix is made from at most; a declared length can be a second too long
         tail_ms = end_ms - (standard_crossfade_duration + 1) * 1000
@@ -2523,11 +2600,12 @@ class StreamsController(CoreController):
             return await self._serve_live_item(request, queue, queue_item, player, plan)
         # kept under the id the url names: the protocol that renders it can change in between
         url_player_id = request.match_info["player_id"]
-        key = _queue_item_key(request, queue_item)
-        if (hls := self._hls_streams.get(url_player_id, key)) is None:
+        key = self._hls_stream_key(request, queue, queue_item)
+        if (hls := self._kept_hls_stream(request, url_player_id, key)) is None:
             frames, mix = self._declared_length(
                 request,
                 queue_item,
+                key.start_position,
                 player,
                 plan.pcm_format,
                 plan.output_format,
@@ -2544,6 +2622,7 @@ class StreamsController(CoreController):
                 queue_item.name,
                 self.logger,
                 realtime=profile == PacingProfile.REALTIME,
+                start_position=key.start_position,
             )
             hls.mix = mix
             self._hls_streams.add(url_player_id, key, hls)
@@ -3196,7 +3275,7 @@ class StreamsController(CoreController):
         assert queue_item.streamdetails is not None
         if stream.mix is not None:
             return stream.mix.read(start_ms * stream.pcm_format.pcm_sample_size // 1000, wanted)
-        start_position = int(queue_item.streamdetails.seek_position)
+        start_position = stream.start_position
         return self.audio.get_queue_item_stream(
             queue_item=queue_item,
             pcm_format=stream.pcm_format,
@@ -3572,10 +3651,12 @@ class StreamsController(CoreController):
         assert queue_item.streamdetails is not None
         if "hls_part" in request.match_info:
             url_player_id = request.match_info["player_id"]
-            hls_key = _queue_item_key(request, queue_item)
+            hls_key = self._hls_stream_key(
+                request, self.mass.player_queues.get(queue_item.queue_id), queue_item
+            )
             live_key = _live_item_key(request, queue_item)
             declares_length = (
-                self._hls_streams.get(url_player_id, hls_key) is None
+                self._kept_hls_stream(request, url_player_id, hls_key) is None
                 and self._live_hls_streams.get(url_player_id, live_key) is None
             )
         else:
@@ -3908,6 +3989,36 @@ def _queue_item_key(request: web.Request, queue_item: QueueItem) -> KeptStreamKe
         queue_item.queue_item_id,
         int(queue_item.streamdetails.seek_position),
     )
+
+
+def _asks_from_first_byte(request: web.Request) -> bool:
+    """
+    Return whether a request for the file of a queue item asks for it from its first byte.
+
+    Such a request can start a play of the item, from where its stream details start. A player
+    asks for every other part within a play it started before.
+
+    :param request: The request for the file.
+    """
+    part = parse_range(request.headers.get("Range"), sys.maxsize)
+    return part is None or part.start == 0
+
+
+def _named_hls_start(request: web.Request) -> int | None:
+    """
+    Return the start of the HLS stream a request for a part of it names, None for the playlist.
+
+    Every other part names the start of the stream its playlist listed it in, none for the start
+    of the item. A start that can not be read names no stream.
+
+    :param request: The request for a part of the stream.
+    """
+    if request.match_info["hls_part"] == PLAYLIST_NAME:
+        return None
+    try:
+        return int(request.query.get(START_QUERY, 0))
+    except ValueError:
+        return None
 
 
 def _live_item_key(request: web.Request, queue_item: QueueItem) -> KeptStreamKey:

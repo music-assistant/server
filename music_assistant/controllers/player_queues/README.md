@@ -109,10 +109,11 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   To check one, run the tests that reach it with `pytest --distinct-queue-ids`. That turns the
   switch on: a player that registers gets a queue id of its own, and a test that builds a queue
   by hand gives it one with `bind_queue_id` (`tests/common.py`). A test fails when a key shaped
-  like a queue id reaches the player registry or a player lock of the players controller, and
-  the summary at the end of the run lists each place that looked up a queue by a player id. A
-  few places take a player id on purpose (`queue_data_or_none`, `_resolve_queue_id` and the play
-  action), and tests that use one id for both fail in this mode for that reason alone, so read a
+  like a queue id reaches the player registry or a player lock of the players controller, or when
+  server code asks the queue controller for a queue by a player id. The summary at the end of the
+  run lists the places of both. A few places take a player id on purpose (`queue_data_or_none`,
+  `_resolve_queue_id` and the play action), so such a lookup for a call traced to a test is only
+  counted. Tests that use one id for both fail in this mode for that reason alone, so read a
   failure before you take it for a miss. A stand-in for the queue controller that has the binding
   (`use_queue_id_binding`, as `bare_queue_controller` and `mock_player_mass` give it) follows the
   switch. One that only copies the lookups (`UnlinkedQueueIds`) keeps the ids equal, and a stub
@@ -357,6 +358,15 @@ single continuous stream of concatenated items, so the player's cumulative strea
 position must be mapped back to a per-track index and per-track elapsed time. A track that repeats
 is in that stream once per pass, and each pass keeps a position of its own. A position past the
 end of a stream that was streamed to its end stays at the end of its last item.
+
+Outside flow mode the player reports the time of its play of the current item, which is added to
+the position that play started at (`current_play_start`). A track that repeats itself shares its
+stream details between its plays, and the next play loads (or a fade into it starts) while the
+play before it runs on: the queue keeps the start of that play (`running_play`) until the player
+counts back from its last seconds, or reports a time past the end of the track. After a seek
+within that play, the queue waits for the player to report the position the seek went to, 10
+seconds at most, before it takes a report for that count back: until then a report can still be
+from before the seek.
 
 A queue whose player goes idle on its last item, with that item played (or, in flow mode,
 streamed) to its end, is taken for ended 5 seconds later, unless it plays again by then: it is

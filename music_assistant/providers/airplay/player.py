@@ -312,13 +312,12 @@ class AirPlayPlayer(PlayerProtocol):
     def hires_playback_enabled(self) -> bool:
         """Return if 24-bit hi-res playback is possible and enabled for this player."""
         if self.carries_set:
-            # a set plays on its speakers, and a stereo pair also on the speaker that carries it
+            # the toggle of a set decides for all of its speakers, as far as their route allows
             endpoints = self.endpoints
-            return bool(endpoints) and all(
-                endpoint._hires_enabled_here
-                if endpoint is self
-                else endpoint.hires_playback_enabled
-                for endpoint in endpoints
+            return (
+                bool(endpoints)
+                and self._hires_enabled_here
+                and all(endpoint._hires_route for endpoint in endpoints)
             )
         return self._hires_enabled_here
 
@@ -685,7 +684,7 @@ class AirPlayPlayer(PlayerProtocol):
                 key=CONF_ENABLE_HIRES,
                 type=ConfigEntryType.BOOLEAN,
                 default_value=self._hires_default_enabled,
-                hidden=not self._hires_route or self.carries_set,
+                hidden=not self._hires_route,
                 category="protocol_generic",
                 requires_reload=True,
             )
@@ -1310,7 +1309,7 @@ class AirPlayPlayer(PlayerProtocol):
     @property
     def stream_pcm_formats(self) -> list[AudioFormat]:
         """Return the PCM formats this player's cliairplay process takes, its default first."""
-        # the speakers of a set decide whether it plays 24-bit; its own device is not heard
+        # the Apple TV of a set is not heard, so it keeps the base format
         if not self.hires_playback_enabled or not self.renders_audio:
             return [AIRPLAY_PCM_FORMAT]
         # 24-bit: the binary expects raw s32le input on stdin (--bitdepth 24)
@@ -2330,6 +2329,9 @@ class AirPlayPlayer(PlayerProtocol):
     @property
     def _hires_default_enabled(self) -> bool:
         """Return the per-device default for the 24-bit toggle."""
+        # the speakers of a set are HomePods, which default to 16-bit
+        if self.carries_set:
+            return False
         return bool(self.advertised_audio_formats & AIRPLAY_HIRES_AUDIO_FORMATS) and (
             default_hires_enabled(self.device_info.manufacturer or "", self.device_info.model or "")
         )

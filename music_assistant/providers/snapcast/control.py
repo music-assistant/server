@@ -304,7 +304,7 @@ class MusicAssistantControl:
         }
         image_url: str | None = None
         if current_queue_item and (media_item := current_queue_item.get("media_item")):
-            if proxy_id := current_queue_item.get("image", {}).get("proxy_id"):
+            if proxy_id := (current_queue_item.get("image") or {}).get("proxy_id"):
                 image_url = (
                     # we prefer the streamserver for the imageproxy because it is enabled by default
                     # where the api server is by default protected

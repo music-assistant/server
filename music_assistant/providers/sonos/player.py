@@ -74,7 +74,11 @@ from music_assistant.controllers.player_queues.constants import (
     LOST_FLOW_RESTART_WINDOW,
 )
 from music_assistant.controllers.streams.constants import STREAM_HEAD_START, PacingProfile
-from music_assistant.controllers.streams.hls_stream import is_hls_url, stream_url_codec
+from music_assistant.controllers.streams.hls_stream import (
+    ROUND_QUERY,
+    is_hls_url,
+    stream_url_codec,
+)
 from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.helpers.wake_on_lan import send_magic_packet
@@ -1458,6 +1462,10 @@ class SonosPlayer(PlayerProtocol):
             last_index = next_item.queue_item_id
             last_position = next_index
 
+        items = [
+            self._media_in_round(media, wire_id)
+            for media, wire_id in zip(items, wire_ids, strict=True)
+        ]
         window = SonosQueueWindow(
             items=items,
             wire_ids=wire_ids,
@@ -2510,6 +2518,20 @@ class SonosPlayer(PlayerProtocol):
         # so a report on either cannot be read as the other
         return f"{wire_id}~{index}"
 
+    def _media_in_round(self, media: PlayerMedia, wire_id: str) -> PlayerMedia:
+        """
+        Return the media of a window item under the playlist url of the repeat round it plays in.
+
+        :param media: The media of the item, with its stream url.
+        :param wire_id: The id the item is served under in the window.
+        """
+        if not is_hls_url(media.uri):
+            return media
+        # the speaker reads the playlist of the item it plays again before it fetches the next
+        # one, and takes the parts it has not fetched yet for more of the same play: a round
+        # that shares its url with the round before would be read as more of that one
+        return replace(media, uri=f"{media.uri}?{ROUND_QUERY}={self._repeat_round(wire_id)}")
+
     @staticmethod
     def _repeat_round(wire_item_id: str) -> int:
         """Return the repeat round an id the speaker reports was served in, 0 for the first."""
@@ -2556,8 +2578,15 @@ class SonosPlayer(PlayerProtocol):
         self.group_queue_id = queue_id
 
     def _queue_url_id(self) -> str:
-        """Return the id the loaded cloud queue and its stream urls are served under."""
+        """Return the id the loaded cloud queue is served under."""
         return self.group_queue_id or self.protocol_id
+
+    def _stream_url_player_id(self) -> str:
+        """Return the player the stream urls of the loaded cloud queue are asked for under."""
+        if self.group_queue_id:
+            # the group's player, so a stream follows the speaker that leads the group now
+            return self.mass.player_queues.player_id_for(self.group_queue_id)
+        return self.protocol_id
 
     def _forget_queue(self) -> None:
         """Forget the MA queue or other stream the speaker played, on either path."""
@@ -2813,8 +2842,8 @@ class SonosPlayer(PlayerProtocol):
             or self._item_pauses_in_place(queue_item_id)
         ):
             return
-        seek_position = queue_item.streamdetails.seek_position if queue_item.streamdetails else 0
-        position = seek_position + group.position * queue.playback_speed
+        play_start = self.mass.player_queues.current_play_start(queue_id)
+        position = play_start + group.position * queue.playback_speed
         # a task keeps the context it is created in: the resume starts no group
         with self.mass.players.without_member_power_on():
             self.mass.create_task(
@@ -2982,7 +3011,7 @@ class SonosPlayer(PlayerProtocol):
         """Return the one cloud queue item a queue in flow mode plays as, from its first item."""
         return replace(
             media,
-            uri=await self.mass.streams.resolve_stream_url(self._queue_url_id(), media),
+            uri=await self.mass.streams.resolve_stream_url(self._stream_url_player_id(), media),
             queue_item_id=FLOW_ITEM_ID,
             # the stream runs on past its first item, so it shows no track and has no end
             title="Music Assistant",
@@ -3097,7 +3126,7 @@ class SonosPlayer(PlayerProtocol):
         # such a fetch right away.
         media.queue_session_id = self._loaded_session_id
         media.uri = await self.mass.streams.resolve_stream_url(
-            self._queue_url_id(), media, queue_index=queue_index
+            self._stream_url_player_id(), media, queue_index=queue_index
         )
         return media
 
