@@ -26,6 +26,11 @@ binding unchanged.
 The detectors see a crossing only when a test reaches it with an id that came from the binding.
 Code that is tested with a mocked players controller alone, or with ids the test wrote out
 itself, is not checked by them.
+
+For a test that builds a players controller by hand this means two things. The first detector
+goes by the shape of a key alone, so no player of a test has an id of ``mq_`` and 16 hex
+characters. And the controller keeps a watched copy of the dict a test gives it as its player
+registry or player locks, so a test adds to ``controller._players``, not to the dict it gave.
 """
 
 from __future__ import annotations

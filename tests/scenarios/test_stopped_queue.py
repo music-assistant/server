@@ -114,7 +114,7 @@ class _DynamicSource:
         Make the queue of a player one that was started from a dynamic playlist.
 
         :param scenario: The scenario the queue belongs to.
-        :param player_id: ID of the player, which is the id of its queue.
+        :param player_id: ID of the player whose queue it is.
         :param tracks: The tracks the playlist hands back when the queue asks for more.
         :param monkeypatch: Puts the playlist in the place of the music provider's.
         """

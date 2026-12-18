@@ -73,7 +73,8 @@ async def _cache_queue(mass: MusicAssistant, queue_id: str, state: Any) -> None:
     Store the cached state of a queue, as the queue controller persists it.
 
     :param mass: The MusicAssistant instance to store it in.
-    :param queue_id: The id of the queue, which is the id of its player.
+    :param queue_id: The key the state is stored under: the id of the queue, or the id of its
+        player as an older version stored it.
     :param state: The cached state.
     """
     await mass.cache.set(
@@ -106,7 +107,7 @@ def _group(group_id: Any, members: Any, provider: str = "sync_group") -> dict[st
     """
     Return the stored record of a group with the given configured members.
 
-    :param group_id: The id of the group's player, which is the id of its queue.
+    :param group_id: The id of the group's player.
     :param members: The stored member list.
     :param provider: The instance id of its provider.
     """
