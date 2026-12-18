@@ -923,10 +923,13 @@ async def test_idle_unsaved_result_stops_its_preview_and_stays(
     monkeypatch.setattr(mass.config, "follow_dsp_change", AsyncMock())
     session = await start_session(controller)
     await measure_to_result(session)
-    monkeypatch.setattr(controller_module, "IDLE_CLOSE_SECONDS", 0.01)
     await controller.preview(session.session_id, PARAMETRIC)
+    # idle only once the preview plays, which can take longer than the idle time
+    monkeypatch.setattr(controller_module, "IDLE_CLOSE_SECONDS", 0.01)
+    preview_ended = next_event(mass, lambda data: data.preview is None)
+    controller._arm_idle_close(session.session_id)
 
-    await next_event(mass, lambda data: data.preview is None)
+    await preview_ended
 
     assert [listed.state for listed in controller.list_sessions()] == [SessionState.RESULT]
 
@@ -959,9 +962,12 @@ async def test_idle_unsaved_result_lets_the_dsp_go_until_its_next_command(
     monkeypatch.setattr(mass.config, "follow_dsp_change", AsyncMock())
     session = await start_session(controller)
     await measure_to_result(session)
-    monkeypatch.setattr(controller_module, "IDLE_CLOSE_SECONDS", 0.01)
     await controller.preview(session.session_id, PARAMETRIC)
-    await next_event(mass, lambda data: data.preview is None)
+    # idle only once the preview plays, which can take longer than the idle time
+    monkeypatch.setattr(controller_module, "IDLE_CLOSE_SECONDS", 0.01)
+    preview_ended = next_event(mass, lambda data: data.preview is None)
+    controller._arm_idle_close(session.session_id)
+    await preview_ended
     idle = mass.streams.audio.is_dsp_live(PLAYER_ID)
     monkeypatch.setattr(controller_module, "IDLE_CLOSE_SECONDS", 60)
 
