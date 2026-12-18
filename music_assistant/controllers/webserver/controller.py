@@ -659,14 +659,19 @@ class WebserverController(CoreController):
             if route == (path, method):
                 del self._webrtc_channel_routes[name]
 
-    def get_webrtc_channel_route(self, name: str) -> str | None:
+    def get_webrtc_channel_route(self, session_id: str, name: str) -> str | None:
         """
-        Return the local path of the WebSocket route registered under a WebRTC channel name.
+        Return the local path of the WebSocket route a WebRTC session may open under a name.
 
+        :param session_id: The WebRTC gateway session opening the channel.
         :param name: The channel name from a ``ws:<name>:<unique id>`` data channel label.
+        :return: The path, or None when no route is registered under that name or the
+            session's API channel has not signed in.
         """
         route = self._webrtc_channel_routes.get(name)
-        return route[0] if route else None
+        if route is None or self._webrtc_session_user(session_id) is None:
+            return None
+        return route[0]
 
     def register_websocket_client(self, client: WebsocketClientHandler) -> None:
         """Register a WebSocket client for tracking."""

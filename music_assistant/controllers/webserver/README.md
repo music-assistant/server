@@ -356,7 +356,8 @@ two kinds of handlers:
   route registered with `register_dynamic_route(..., webrtc_channel=<name>)`. The MilkDrop
   visualizer registers `milkdrop_visualizer` this way. The registration lives on the webserver,
   so it holds whether remote access is on or not and survives a gateway restart; the gateway
-  looks the name up each time a channel opens. Only the name picks the route, the unique id
+  looks the name up each time a channel opens, and only for a session whose API channel has
+signed in. Only the name picks the route, the unique id
   lets one session hold several of these channels at once. A label with an unknown name or no
   id is refused, also when it is the first channel of the session. The route authenticates
   the client itself, as it does for a local connection.

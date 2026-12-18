@@ -173,7 +173,7 @@ class WebRTCGateway:
         {"urls": "stun:stun.cloudflare.com:3478"},
     ]
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         http_session: aiohttp.ClientSession,
         remote_id: str,
@@ -188,7 +188,7 @@ class WebRTCGateway:
             [str, aiohttp.ClientWebSocketResponse], contextlib.AbstractContextManager[None]
         ]
         | None = None,
-        websocket_route_callback: Callable[[str], str | None] | None = None,
+        websocket_route_callback: Callable[[str, str], str | None] | None = None,
     ) -> None:
         """
         Initialize the WebRTC Gateway.
@@ -206,9 +206,9 @@ class WebRTCGateway:
         :param ice_servers_callback: Optional callback to fetch fresh ICE servers for each session.
         :param sendspin_forwarding_callback: Callback returning, for a session id and the
             WebSocket its Sendspin channel is forwarded over, what to hold while it is.
-        :param websocket_route_callback: Callback returning, for the name in a
-            ``ws:<name>:<unique id>`` channel label, the local WebSocket path to bridge that
-            channel to, or None when no route is registered under that name.
+        :param websocket_route_callback: Callback returning, for a session id and the name in
+            a ``ws:<name>:<unique id>`` channel label, the local WebSocket path to bridge that
+            channel to, or None when the session may not open it.
         """
         self.http_session = http_session
         self.signaling_url = signaling_url
@@ -871,7 +871,11 @@ class WebRTCGateway:
     def _accept_websocket_route_channel(self, session: WebRTCSession, channel: DataChannel) -> None:
         """Bridge a ws:<name>:<unique id> channel to the WebSocket route registered as name."""
         name, _, open_id = channel.label.removeprefix(CHANNEL_WEBSOCKET_PREFIX).partition(":")
-        path = self._websocket_route_callback(name) if self._websocket_route_callback else None
+        path = (
+            self._websocket_route_callback(session.session_id, name)
+            if self._websocket_route_callback
+            else None
+        )
         if not open_id or path is None or channel.label in session.channels:
             self.logger.warning(
                 "Refusing data channel '%s' for session %s", channel.label, session.session_id

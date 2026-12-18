@@ -1755,7 +1755,8 @@ def _websocket_route_gateway(
 ) -> WebRTCGateway:
     """Create a routing gateway with one registered WebSocket route, milkdrop_visualizer."""
     gateway = _routing_gateway(cert_pems, http_session)
-    gateway._websocket_route_callback = {"milkdrop_visualizer": "/milkdrop_visualizer"}.get
+    routes = {"milkdrop_visualizer": "/milkdrop_visualizer"}
+    gateway._websocket_route_callback = lambda _session_id, name: routes.get(name)
     return gateway
 
 
@@ -1892,10 +1893,10 @@ async def test_remote_access_gateway_looks_up_websocket_routes_on_the_webserver(
 
     assert manager.gateway is not None
     assert manager.gateway._websocket_route_callback is not None
-    assert manager.gateway._websocket_route_callback("milkdrop_visualizer") == (
+    assert manager.gateway._websocket_route_callback("session-a", "milkdrop_visualizer") == (
         "/milkdrop_visualizer"
     )
-    webserver.get_webrtc_channel_route.assert_called_once_with("milkdrop_visualizer")
+    webserver.get_webrtc_channel_route.assert_called_once_with("session-a", "milkdrop_visualizer")
 
 
 def _proxy_request(request_id: str, path: str) -> str:
