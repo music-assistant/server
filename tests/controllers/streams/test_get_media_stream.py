@@ -29,6 +29,7 @@ from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.constants import (
     HLS_RADIO_INPUT_BURST,
+    HLS_RADIO_INPUT_CATCHUP,
     HLS_RADIO_SEGMENT_RETRIES,
     LIVE_SOURCE_INPUT_BURST,
     RADIO_BUFFER_SIZE,
@@ -2180,7 +2181,7 @@ async def test_radio_stream_keeps_its_station_title_over_a_restart(
 
 @pytest.mark.asyncio
 async def test_hls_radio_input_reads_ahead_of_realtime(monkeypatch: pytest.MonkeyPatch) -> None:
-    """HLS radio is read at playback pace with a head start that rides out a segment reload."""
+    """HLS radio is read at playback pace with a head start, and makes up a slow segment reload."""
     audio = _make_audio_controller()
 
     async def _get_hls_substream(_url: str) -> SimpleNamespace:
@@ -2214,6 +2215,8 @@ async def test_hls_radio_input_reads_ahead_of_realtime(monkeypatch: pytest.Monke
         "1",
         "-readrate_initial_burst",
         str(HLS_RADIO_INPUT_BURST),
+        "-readrate_catchup",
+        str(HLS_RADIO_INPUT_CATCHUP),
     ]
     assert HLS_RADIO_INPUT_BURST < RADIO_BUFFER_SIZE
 
