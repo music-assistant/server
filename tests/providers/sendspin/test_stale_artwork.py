@@ -127,3 +127,21 @@ async def test_group_change_resends_the_current_artwork(artwork_role: Mock) -> N
 
     artwork_role.set_album_artwork.assert_awaited_once_with(album_image)
     artwork_role.set_artist_artwork.assert_awaited_once_with(artist_image)
+
+
+@pytest.mark.parametrize("artist", [False, True])
+async def test_undecodable_artwork_clears_the_channel(artwork_role: Mock, artist: bool) -> None:
+    """An image that Pillow refuses to decode while thumbnailing clears the channel."""
+    player = _player(
+        AsyncMock(side_effect=ValueError("Decompressed data too large for PngImagePlugin"))
+    )
+
+    with patch("music_assistant.providers.sendspin.player.is_track", return_value=True):
+        if artist:
+            await SendspinPlayer._send_artist_artwork(player, _track_item(), generation=0)
+        else:
+            media = PlayerMedia(uri="radio", image_url="new-album")
+            await SendspinPlayer._send_album_artwork(player, media, generation=0)
+
+    setter = artwork_role.set_artist_artwork if artist else artwork_role.set_album_artwork
+    setter.assert_awaited_once_with(None)
