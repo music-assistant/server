@@ -803,6 +803,11 @@ def track_durations_agree(base_track: Track, compare_track: Track) -> bool:
     return not _track_durations_conflict(base_track, compare_track, _ISRC_DURATION_TOLERANCE)
 
 
+def track_versions_conflict(base_track: Track, compare_track: Track) -> bool:
+    """Return whether the versions of two tracks name different recordings, such as a live take."""
+    return _track_versions_conflict(_track_version(base_track), _track_version(compare_track))
+
+
 def compare_playlist(
     base_item: Playlist | ItemMapping,
     compare_item: Playlist | ItemMapping,

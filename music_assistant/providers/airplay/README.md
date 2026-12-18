@@ -889,7 +889,7 @@ When the Sendspin provider is enabled, an AirPlay player is registered as an ext
           │ rides on the AirPlay protocol
           │                            │
 ┌─────────▼───────────┐     ┌──────────▼──────────┐
-│ Sendspin PushStream │────▶│ BridgePlayerRole    │
+│ Sendspin PushStream │────▶│ AirPlayBridgeRole   │
 │  (timing/sync)      │     │      │              │
 └─────────────────────┘     │      ▼              │
                             │ AirPlay CLI Process │
@@ -900,11 +900,15 @@ When the Sendspin provider is enabled, an AirPlay player is registered as an ext
 
 The bridge consists of:
 
-- **`BridgePlayerRole`**: A custom Sendspin role that receives audio chunks from PushStream
+- **`AirPlayBridgeRole`**: A custom Sendspin role that receives audio chunks from PushStream
 - **`SendspinAirPlayBridge`**: Manages the bridge for a single AirPlay player
 - **`_BridgeTransport`**: The stream the bridge feeds one AirPlay device: the player itself, or
   each speaker and the Apple TV of a home theater set, each with its own anchor and writer
 - **`SendspinBridgeManager`**: Manages bridges for all AirPlay players
+
+### Audio format
+
+The role lists the PCM formats the CLI takes for the player (`AirPlayPlayer.stream_pcm_formats`): 24-bit at each sample rate the receiver lists while 24-bit playback is on, else 44.1 kHz / 16-bit. The list is read again whenever Sendspin asks for it, so the formats of a receiver probed after the bridge registered and a changed 24-bit setting count from the next session on. Sendspin picks one of them for each session, as it does for a native player that follows the sample rate of what it plays, and hands the role a 24-bit sample in 32 bits, which is what the CLI takes at 24-bit. Every device of the bridge is fed that one format; a kept CLI only takes the next stream in the format it was started with, so a session in another format starts it over.
 
 ### Start leads
 

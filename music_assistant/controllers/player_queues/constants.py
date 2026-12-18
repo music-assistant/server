@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from enum import StrEnum
 
 from music_assistant_models.enums import AlbumType, MediaType
@@ -141,6 +142,10 @@ CACHE_CATEGORY_PLAYER_QUEUE_STATE = 0
 CACHE_CATEGORY_PLAYER_QUEUE_ITEMS = 1
 # the saved state and items of a queue are user data, not a disposable cache: keep them for years
 QUEUE_CACHE_EXPIRATION = 86400 * 3650
+# A queue that has an id of its own, rather than its player's, has the prefix and 16 random
+# hex characters.
+QUEUE_ID_PREFIX = "mq_"
+QUEUE_ID_PATTERN = re.compile(rf"{QUEUE_ID_PREFIX}[0-9a-f]{{16}}")
 
 # A play command is only complete once the player actually reports playback: several player
 # implementations return from play_media as soon as the start command is out while the device

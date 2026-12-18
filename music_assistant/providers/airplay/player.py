@@ -1307,15 +1307,12 @@ class AirPlayPlayer(PlayerProtocol):
             self._attr_elapsed_time_last_updated = time.time()
         self.update_state()
 
-    def get_stream_pcm_format(self, session_pcm_format: AudioFormat) -> AudioFormat:
-        """
-        Return the PCM format to feed this player's cliairplay process.
-
-        :param session_pcm_format: The PCM format of the (shared) stream session.
-        """
+    @property
+    def stream_pcm_formats(self) -> list[AudioFormat]:
+        """Return the PCM formats this player's cliairplay process takes, its default first."""
         # the speakers of a set decide whether it plays 24-bit; its own device is not heard
         if not self.hires_playback_enabled or not self.renders_audio:
-            return AIRPLAY_PCM_FORMAT
+            return [AIRPLAY_PCM_FORMAT]
         # 24-bit: the binary expects raw s32le input on stdin (--bitdepth 24)
         # and truncates to 24-bit ALAC internally.
         # only the 24-bit rates the receiver lists (Shairport Sync decodes 48 kHz
@@ -1325,16 +1322,22 @@ class AirPlayPlayer(PlayerProtocol):
             for bit, sample_rate in AIRPLAY_HIRES_FORMATS.items()
             if self.advertised_audio_formats & bit
         ] or list(AIRPLAY_HIRES_FORMATS.values())
+        return [
+            AudioFormat(content_type=ContentType.PCM_S32LE, sample_rate=sample_rate, bit_depth=24)
+            for sample_rate in listed_rates
+        ]
+
+    def get_stream_pcm_format(self, session_pcm_format: AudioFormat) -> AudioFormat:
+        """
+        Return the PCM format to feed this player's cliairplay process.
+
+        :param session_pcm_format: The PCM format of the (shared) stream session.
+        """
+        formats = self.stream_pcm_formats
         # an unlisted session rate falls back to the first listed one
-        sample_rate = (
-            session_pcm_format.sample_rate
-            if session_pcm_format.sample_rate in listed_rates
-            else listed_rates[0]
-        )
-        return AudioFormat(
-            content_type=ContentType.PCM_S32LE,
-            sample_rate=sample_rate,
-            bit_depth=24,
+        return next(
+            (fmt for fmt in formats if fmt.sample_rate == session_pcm_format.sample_rate),
+            formats[0],
         )
 
     @property

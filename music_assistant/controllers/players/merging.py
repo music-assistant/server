@@ -287,12 +287,9 @@ class PlayerMergingMixin(_PlayerControllerBase):
             }
             config.set(f"{CONF_PLAYER_QUEUES}/{kept_queue_id}", kept_queue)
         self._update_group_memberships(absorb_id, keep_id)
-        for key in (
-            f"{CONF_PLAYERS}/{absorb_id}",
-            f"{CONF_PLAYER_DSP}/{absorb_id}",
-            f"{CONF_PLAYER_QUEUES}/{absorbed_queue_id}",
-        ):
+        for key in (f"{CONF_PLAYERS}/{absorb_id}", f"{CONF_PLAYER_DSP}/{absorb_id}"):
             config.remove(key)
+        self.mass.player_queues.forget_queue_config(absorb_id)
         self._build_legacy_id_index()
 
     async def _unlink_protocol(self, protocol_id: str, player_id: str) -> str:

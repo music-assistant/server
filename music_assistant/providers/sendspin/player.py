@@ -3601,6 +3601,13 @@ class SendspinPlayer(SendspinBasePlayer):
             item_start_us = self.playback_session.item_start_us(queue_item.queue_item_id, now_us)
             if item_start_us is None or queue_item.streamdetails is None:
                 return None
+            if (
+                queue.current_item is not None
+                and queue.current_item.queue_item_id == queue_item.queue_item_id
+            ):
+                # the next play of an item that repeats itself moves the start of its stream
+                # details while the play before it runs on
+                return item_start_us, self.mass.player_queues.current_play_start(queue.queue_id)
             return item_start_us, queue_item.streamdetails.seek_position
         timeline_start_us = self.playback_session.flow_track_anchor_us(0)
         if timeline_start_us is None:

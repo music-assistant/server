@@ -22,13 +22,13 @@ from music_assistant_models.player import PlayerMedia
 from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.constants import ATTR_GROUP_MEMBERS
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.models.player import Player
 from music_assistant.providers.sonos import player as player_module
 from music_assistant.providers.sonos.cloud_queue import SonosCloudQueue
 from music_assistant.providers.sonos.player import SonosPlayer
 from music_assistant.providers.sonos.provider import SonosPlayerProvider
 from music_assistant.providers.sync_group.player import SyncGroupPlayer
+from tests.common import UnlinkedQueueIds
 from tests.providers.sonos.test_cloud_queue import (
     QUEUE_ID,
     _FakeQueues,
@@ -129,11 +129,8 @@ def _own_item(item_id: str) -> QueueItem:
     return item
 
 
-class _Queues:
+class _Queues(UnlinkedQueueIds):
     """The queues the speakers read, by queue id."""
-
-    queue_id_for = PlayerQueuesController.queue_id_for
-    player_id_for = PlayerQueuesController.player_id_for
 
     def __init__(self, queues: dict[str, _FakeQueues]) -> None:
         self._queues = queues

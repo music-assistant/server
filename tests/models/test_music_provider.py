@@ -143,10 +143,10 @@ def test_a_held_stream_slot_names_the_player_and_stays_a_capacity_error() -> Non
     """The refusal tells the user and the client which player holds the slot."""
     provider = _make_provider(_SingleStreamProvider)
     holder = PlayerQueue(
-        queue_id="kitchen", active=True, display_name="Kitchen", available=True, items=1
+        queue_id="queue_of_kitchen", active=True, display_name="Kitchen", available=True, items=1
     )
 
-    err = ProviderStreamHeldError(provider, holder)
+    err = ProviderStreamHeldError(provider, holder, "kitchen")
 
     assert isinstance(err, ProviderStreamLimitError)
     assert err.error_code == 29

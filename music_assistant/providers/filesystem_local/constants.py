@@ -227,6 +227,10 @@ CACHE_CATEGORY_FOLDER_RELEASES: Final[int] = 11
 CACHE_CATEGORY_ALBUM_RELEASES: Final[int] = 12
 # the folders and albums MusicBrainz could not be asked for yet, in one entry
 CACHE_CATEGORY_RELEASES_TO_ASK: Final[int] = 13
+# the recording each file was identified as by its sound, per file
+CACHE_CATEGORY_TRACK_IDENTIFICATIONS: Final[int] = 15
+# the identified files without artist the next sync reads again, in one entry
+CACHE_CATEGORY_FILES_TO_NAME: Final[int] = 16
 
 # a registration is only ever refreshed by actually reading the file again, never on a timer,
 # so it must not expire under normal operation: an infrequently-touched item (an unchanged NFO

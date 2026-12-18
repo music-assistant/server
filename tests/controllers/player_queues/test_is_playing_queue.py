@@ -12,13 +12,14 @@ from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 BASE_URL = "http://ma.local:8097"
 
 
 def _controller() -> PlayerQueuesController:
     """Create a bare controller holding streaming queues q1 and q2 with one item each."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.signal_update = Mock()  # type: ignore[method-assign]
     ctrl.mass = MagicMock()
     ctrl.mass.streams.base_url = BASE_URL

@@ -56,7 +56,6 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.constants import EXTERNAL_ID_PROVIDER
 from music_assistant.controllers.music import MusicController
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.helpers import build_queue_item
 from music_assistant.controllers.player_queues.managed_pool import ManagedPool
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver, ResolvedItem
@@ -81,7 +80,7 @@ from music_assistant.providers.musicbrainz.models import (
     MusicBrainzRelation,
     MusicBrainzUrl,
 )
-from tests.common import set_music_source_access
+from tests.common import bare_queue_controller, set_music_source_access
 from tests.controllers.music.helpers import ISRC, create_album
 from tests.providers.musicbrainz.helpers import RADIOHEAD_MBID, answer_listenbrainz, own_throttler
 
@@ -315,7 +314,7 @@ def _controller(music: MusicController, userid: str | None = None) -> Any:
     :param music: The music controller the queue looks its tracks up with.
     :param userid: The user the queue plays for; None for anonymous playback.
     """
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = Mock()
     ctrl.mass = MagicMock()
     ctrl.mass.music = music

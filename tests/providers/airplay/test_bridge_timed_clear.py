@@ -19,7 +19,11 @@ from aiosendspin.noise.trust_store import InMemoryServerPairingStore
 from aiosendspin.server import SendspinServer
 from aiosendspin.server.audio import AudioFormat
 
-from music_assistant.providers.airplay.constants import AIRPLAY_GROUP_START_LEAD_MS, ClockReadiness
+from music_assistant.providers.airplay.constants import (
+    AIRPLAY_GROUP_START_LEAD_MS,
+    AIRPLAY_PCM_FORMAT,
+    ClockReadiness,
+)
 from music_assistant.providers.airplay.sendspin_bridge import (
     BRIDGE_COLD_START_LEAD_MS,
     BRIDGE_MIN_BUFFER_MS,
@@ -79,6 +83,7 @@ class _Cli:
         stream.connected = True
         stream.ended_cleanly = False
         stream.receiver_closed = False
+        stream.pcm_format = AIRPLAY_PCM_FORMAT
         stream.connect = AsyncMock()
         stream.wait_for_connection = AsyncMock()
         stream.stop = AsyncMock()

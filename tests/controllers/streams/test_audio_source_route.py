@@ -30,7 +30,7 @@ from music_assistant.controllers.players.state_updates import PLAYER_UPDATE_DEBO
 from music_assistant.controllers.streams import StreamsController
 from music_assistant.controllers.streams.constants import PacingProfile, output_pacing_args
 from music_assistant.controllers.streams.live_sources import LiveSources
-from music_assistant.helpers.audio import calculate_content_length
+from music_assistant.helpers.audio import calculate_content_length, get_mime_type
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.models.player import PlayerMedia
 from music_assistant.models.plugin import PluginProvider
@@ -427,7 +427,7 @@ async def test_a_player_that_needs_a_head_start_gets_the_live_source_with_one(
     passthrough = MagicMock(return_value="wav")
     module = "music_assistant.controllers.streams.live_sources"
     monkeypatch.setattr(f"{module}.audio_source_head_start", with_head_start)
-    monkeypatch.setattr(f"{module}._wav_passthrough_stream", passthrough)
+    monkeypatch.setattr(f"{module}._pcm_passthrough_stream", passthrough)
 
     await ctrl._live_sources._prepare_audio_source_stream(
         SimpleNamespace(match_info={"fmt": "wav"}), player, session, MagicMock(), "tok-1"
@@ -440,6 +440,97 @@ async def test_a_player_that_needs_a_head_start_gets_the_live_source_with_one(
     else:
         with_head_start.assert_not_called()
         passthrough.assert_called_once_with("audio-input", output_format)
+
+
+@pytest.mark.parametrize(
+    ("pcm_content_type", "output_content_type", "header_size"),
+    [
+        (ContentType.PCM_S24LE, ContentType.WAV, 44),
+        # a player that does not read a WAV header
+        (ContentType.PCM_S24LE, ContentType.PCM_S24LE, 0),
+        # the same depth in another sample format
+        (ContentType.PCM_F32LE, ContentType.PCM_S32LE, None),
+    ],
+)
+async def test_a_player_that_takes_the_pcm_of_a_live_source_gets_it_without_ffmpeg(
+    monkeypatch: pytest.MonkeyPatch,
+    pcm_content_type: ContentType,
+    output_content_type: ContentType,
+    header_size: int | None,
+) -> None:
+    """The PCM goes out as it comes, after a WAV header only for a WAV; other PCM is encoded."""
+    session = _session()
+    ctrl, _provider, player, _store = _controller(session)
+    ctrl.audio = MagicMock()
+    bit_depth = 24 if pcm_content_type == ContentType.PCM_S24LE else 32
+    pcm_format = AudioFormat(content_type=pcm_content_type, sample_rate=48000, bit_depth=bit_depth)
+    output_format = AudioFormat(
+        content_type=output_content_type, sample_rate=48000, bit_depth=bit_depth
+    )
+    ctrl.audio.select_pcm_format = AsyncMock(return_value=pcm_format)
+    ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
+    pcm = b"\x01" * 600
+
+    async def _source() -> AsyncGenerator[bytes]:
+        yield pcm
+
+    ctrl.audio.get_audio_source_stream.return_value = _source()
+    ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
+    player.requires_content_length = False
+    player.shows_stream_titles = False
+    player.live_stream_head_start.return_value = 0
+    response = SimpleNamespace(prepare=AsyncMock(), content_type=None, content_length=None)
+    monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))
+    encode = MagicMock(return_value="encoded-audio")
+    monkeypatch.setattr(
+        "music_assistant.controllers.streams.live_sources.get_ffmpeg_stream", encode
+    )
+
+    _resp, audio = await ctrl._live_sources._prepare_audio_source_stream(
+        SimpleNamespace(match_info={"fmt": "wav"}), player, session, MagicMock(), "tok-1"
+    )
+
+    if header_size is None:
+        assert audio == "encoded-audio"
+        return
+    encode.assert_not_called()
+    sent = b"".join([chunk async for chunk in audio])
+    assert sent.startswith(b"RIFF") is bool(header_size)
+    assert sent[header_size:] == pcm
+
+
+class _UnsentStreamResponse(web.StreamResponse):
+    """A real response that builds its headers but sends nothing."""
+
+    async def prepare(self, request: Any) -> None:
+        """Send nothing."""
+
+
+async def test_a_live_source_names_each_parameter_of_its_format_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Content-Type of a live source stream is the mime type of its format, as it is."""
+    session = _session()
+    ctrl, _provider, player, _store = _controller(session)
+    ctrl.audio = MagicMock()
+    output_format = AudioFormat(content_type=ContentType.WAV, sample_rate=48000, bit_depth=24)
+    ctrl.audio.select_pcm_format = AsyncMock(
+        return_value=AudioFormat(
+            content_type=ContentType.PCM_S24LE, sample_rate=48000, bit_depth=24
+        )
+    )
+    ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
+    ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
+    player.requires_content_length = False
+    player.shows_stream_titles = False
+    player.live_stream_head_start.return_value = 0
+    monkeypatch.setattr(web, "StreamResponse", _UnsentStreamResponse)
+
+    resp, _audio = await ctrl._live_sources._prepare_audio_source_stream(
+        SimpleNamespace(match_info={"fmt": "wav"}), player, session, MagicMock(), "tok-1"
+    )
+
+    assert resp.headers["Content-Type"] == get_mime_type(output_format.output_format_str)
 
 
 @pytest.mark.parametrize("requires_content_length", [True, False])

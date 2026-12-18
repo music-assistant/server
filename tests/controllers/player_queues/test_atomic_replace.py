@@ -28,6 +28,7 @@ from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.models.player import Player
+from tests.common import bare_queue_controller
 
 NEW_TRACKS = ["n1", "n2", "n3"]
 PLAYING_TRACKS = ["p1", "p2", "p3"]
@@ -65,7 +66,7 @@ def _playlist(item_id: str = "pl1", *, dynamic: bool = False) -> Playlist:
 
 def _controller(**queue_kwargs: Any) -> Any:
     """Build a bare controller whose queue "q1" is playing, with the resolver stubbed."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = Mock()
     ctrl.mass = MagicMock()
     ctrl.mass.music.playlists.has_dynamic_album_feed = AsyncMock(return_value=False)

@@ -829,6 +829,7 @@ class PlayerConfigMixin:
             saved = await self._save_player_config(player_id, values)
         except Exception:
             self.remove(f"{CONF_PLAYERS}/{player_id}")
+            self.mass.player_queues.drop_stored_queue_id_link(player_id)
             for protocol_id, record in previous.items():
                 if record is None:
                     self.remove_protocol_record(protocol_id)
@@ -1146,6 +1147,8 @@ class PlayerConfigMixin:
             default_name=get_device_name(player.own_protocol, player.audio_protocols),
             values={CONF_SESSION_ONLY: True, CONF_CREATED_AT: time.time_ns()},
         )
+        # the player keeps its queue id, now that it has a stored config
+        self.mass.player_queues.store_queue_id_link(player_id)
         previous: dict[str, dict[str, Any] | None] = {}
         for protocol in player.attached_protocols.values():
             previous[protocol.protocol_id] = deepcopy(

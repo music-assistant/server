@@ -27,12 +27,11 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.controllers.music import MusicController
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.provider_access import playback_user_or_stand_in
-from tests.common import set_music_source_access
+from tests.common import bare_queue_controller, set_music_source_access
 
 GET_CURRENT_USER = "music_assistant.controllers.player_queues.queue_loader.get_current_user"
 USER_ID = "listener"
@@ -72,7 +71,7 @@ def _controller() -> Any:
     The requested item is handed straight back by the stubbed media resolver, so a play that
     is not refused ends up as exactly that one item on the queue.
     """
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = Mock()
     ctrl.mass = MagicMock()
     ctrl.mass.music.playlists.has_dynamic_album_feed = AsyncMock(return_value=False)

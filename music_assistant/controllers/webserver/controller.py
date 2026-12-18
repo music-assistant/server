@@ -54,8 +54,6 @@ from music_assistant_models.errors import (
     ResourceTemporarilyUnavailable,
     RetriesExhausted,
 )
-from music_assistant_models.media_items.metadata import IMAGE_PROXY_ID_RESOLVER
-from music_assistant_models.translations import TRANSLATION_RESOLVER
 from yarl import URL
 
 from music_assistant.constants import (
@@ -99,6 +97,7 @@ from music_assistant.models.core_controller import CoreController
 
 from .api_docs import generate_commands_json, generate_openapi_spec, generate_schemas_json
 from .auth import AuthenticationManager
+from .helpers.api_output import api_output_context
 from .helpers.auth_middleware import (
     get_authenticated_user,
     has_scope,
@@ -1132,21 +1131,13 @@ class WebserverController(CoreController):
         headers: dict[str, str] | None = None,
     ) -> web.Response:
         """
-        Serialize a command result to a JSON response with the per-request resolvers bound.
+        Serialize a command result to a JSON response the way an API client receives it.
 
-        Sets the image-proxy resolver (for ``proxy_id`` injection) and the translation
-        resolver (to localize human-readable fields) for the given locale during dict
-        serialization, then resets them.
+        The result is serialized inside api_output_context for the given locale, which injects
+        ``proxy_id``, localizes human-readable fields and names each queue by its player.
         """
-        token = IMAGE_PROXY_ID_RESOLVER.set(self.mass.metadata.get_image_proxy_id)
-        token_loc = TRANSLATION_RESOLVER.set(
-            partial(self.mass.translations.get_translation, locale=locale)
-        )
-        try:
+        with api_output_context(self.mass, locale):
             return web.json_response(result, status=status, headers=headers, dumps=json_dumps)
-        finally:
-            IMAGE_PROXY_ID_RESOLVER.reset(token)
-            TRANSLATION_RESOLVER.reset(token_loc)
 
     async def _handle_api_intro(self, request: web.Request) -> web.Response:
         """Handle request for API introduction/documentation page."""

@@ -18,6 +18,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.helpers.api import APICommandHandler
 from music_assistant.providers.snapcast.socket_server import SnapcastSocketServer
+from tests.common import bind_queue_id, use_queue_id_binding
 
 
 def _fake_compute_image_id(provider: str, path: str) -> str:
@@ -84,6 +85,29 @@ async def test_command_reaches_a_queue_by_a_legacy_id_of_its_player(tmp_path: Pa
     await server._execute_command("player_queues/play", {"queue_id": "old-player"})
 
     assert played == ["queue-1"]
+
+
+async def test_player_command_with_the_queue_id_runs_for_the_player_of_that_queue(
+    tmp_path: Path,
+) -> None:
+    """A player command, which the control script sends with its queue id, runs for its player."""
+    server = _make_server(tmp_path / "control.sock")
+    skipped: list[str] = []
+
+    async def next_track(player_id: str) -> None:
+        skipped.append(player_id)
+
+    mass = cast("MagicMock", server.mass)
+    mass.command_handlers = {
+        "players/cmd/next": APICommandHandler.parse("players/cmd/next", next_track)
+    }
+    mass.players.resolve_player_id = lambda player_id: player_id
+    use_queue_id_binding(mass.player_queues)
+    queue_id = bind_queue_id(mass.player_queues, "player-1")
+
+    await server._execute_command("players/cmd/next", {"player_id": queue_id})
+
+    assert skipped == ["player-1"]
 
 
 async def test_command_runs_as_the_server(tmp_path: Path) -> None:

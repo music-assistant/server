@@ -867,7 +867,9 @@ the AirPlay one. The kept player carries both receivers, also after a restart. W
 players have a name or a setting, the kept player's stays; a name, a setting, DSP and queue
 settings only the other one had are carried over, and nothing of it is stored under its own id
 any more. A group that listed it, and a user limited to it, name the kept player from then on.
-When it played, its device is stopped and its saved queue goes.
+The kept player keeps its own queue, and the saved queue of the other one goes. When that one
+played its own queue, its device is stopped; a group it played in keeps playing, with the kept
+player as its member.
 
 - End-to-end: **possible with** two players that may be one, such as an AirPlay and a DLNA
   receiver.
@@ -877,6 +879,8 @@ When it played, its device is stopped and its saved queue goes.
   - `tests/controllers/players/test_merge.py::test_merge_carries_over_what_only_the_absorbed_player_has`
   - `tests/controllers/players/test_merge.py::test_merge_moves_group_memberships_and_user_filters`
   - `tests/controllers/players/test_merge.py::test_merge_of_a_player_that_plays_stops_its_queue`
+  - `tests/controllers/players/test_merge.py::test_merge_of_a_group_member_keeps_it_in_its_group`
+  - `tests/controllers/player_queues/test_queue_ids.py::test_a_merge_deletes_the_queue_of_the_absorbed_player_and_keeps_the_other`
 
 ### MERGE-9 · A merged player's old id keeps working for clients
 
@@ -1049,14 +1053,15 @@ its queue and its settings go, and clients are told it is removed.
 
 ### REMOVE-3 · A removed player whose device is still there comes back with its defaults
 
-The user named the Living player Kitchen, then removes it. Clients are told it is removed. Its
-provider finds the device again, and clients are told about a player added under a new
-id, available, with the default name Living.
+The user named the Living player Kitchen, then removes it. Clients are told it is removed, and
+its saved queue and its queue settings are gone. Its provider finds the device again, and clients
+are told about a player added under a new id, available, with the default name Living.
 
 - End-to-end: **yes**. Remove a virtual player whose container keeps running.
 - Proven by:
   - `test_lifecycle.py::test_removed_player_of_a_present_device_comes_back_as_new`
   - `test_lifecycle.py::test_a_player_the_user_removes_is_announced_as_removed`
+  - `tests/controllers/player_queues/test_queue_ids.py::test_removing_a_player_deletes_its_saved_queue_settings_and_link`
 
 ### REMOVE-4 · A disabled player leaves the players and comes back with its id when enabled
 
@@ -1176,10 +1181,11 @@ attaches, and the player of Patio is removed.
 ## Browser and app players
 
 A browser or app player has the id of its client and is the same player in every session. Until
-it is used, nothing of it is stored and it exists only while it is connected. Once it is used (the
-user customised it, it played, or a plugin keeps it for something the user set up), it is stored
-and stays like the player of a device: unavailable while its client is away. The examples use a
-browser connected through Sendspin.
+it is used, nothing of it but the settings of its queue is stored and it exists only while it is
+connected. Once it is used (the user customised it, its queue still has items when its browser
+disconnects, or a plugin keeps it for something the user set up), it is stored and stays like the
+player of a device: unavailable while its client is away. The examples use a browser connected
+through Sendspin.
 
 ### WEB-1 · A browser player exists while it is connected and leaves nothing stored
 
@@ -1299,6 +1305,17 @@ stays saved.
 
 - End-to-end: **possible with** a Sendspin client that connects as a browser player.
 - Proven by: `test_lifecycle.py::test_a_browser_player_whose_queue_was_cleared_is_removed_when_its_client_disconnects`
+
+### WEB-17 · A browser player that goes when its browser disconnects finds its queue settings again
+
+The user sets the queue of a browser player that has not played to repeat, and turns Smart
+Shuffle on for it. When the server stops abruptly (a crash) while the browser is connected, the
+browser finds its queue as it was. That does not keep the player: when the browser disconnects,
+its saved queue goes and nothing of the player stays stored (WEB-4). The settings of its queue
+stay: when the browser connects again, its queue has Smart Shuffle on.
+
+- End-to-end: **possible with** a Sendspin client that connects as a browser player.
+- Proven by: `tests/controllers/player_queues/test_queue_ids.py::test_a_browser_finds_its_queue_by_its_player_id_with_nothing_stored_for_it`
 
 ### WEB-14 · A browser player an older version stored without changes keeps its saved queue
 
@@ -1521,7 +1538,8 @@ source. It is still the source after the 5 s have passed.
 ## Grouping speakers
 
 Players are grouped through the protocol that can carry the group: their own protocol when they
-are of one make, else an audio protocol they share, such as AirPlay. Most examples use speakers of
+are of one make, else an audio protocol they share, such as AirPlay. Once one member needs that
+audio protocol, every member that has it joins on it. Most examples use speakers of
 one make that can all group with each other (Kitchen, Office, Den), and speakers of two makes that
 share an AirPlay receiver (Lounge, Study).
 
@@ -1625,6 +1643,25 @@ receiver, Study shows as synced to Lounge, and both have their AirPlay receiver 
   AirPlay receiver on their host.
 - Proven by: `test_grouping.py::test_speakers_of_different_makes_group_over_a_shared_audio_protocol`
 
+### GROUP-82 · Members join the audio protocol their group needs, whatever their order
+
+Kitchen and Office are Sonos speakers with an AirPlay receiver, Den is a Sonos speaker without
+one, and Study only has AirPlay. The user adds Office and Study to Kitchen, in either order: Study
+needs AirPlay, so Kitchen's AirPlay receiver takes Study and Office, and Kitchen's own protocol
+takes nobody. Den, added with them, has no AirPlay receiver and joins Kitchen on its own protocol.
+Office and Den alone need no AirPlay: they both join Kitchen on its own protocol. A sync group of
+Sonos speakers with a Sendspin bridge and a speaker that only has Sendspin plays them all over
+Sendspin the same way when it starts.
+
+- End-to-end: **possible with** two Sonos speakers with AirPlay, a Sonos speaker without it and an
+  AirPlay receiver; the sync group also needs a Sendspin bridge on the Sonos speakers and a Sendspin
+  client.
+- Proven by:
+  - `test_grouping.py::test_members_join_the_audio_protocol_the_group_needs_in_any_order`
+  - `test_grouping.py::test_a_member_without_the_groups_audio_protocol_joins_natively_beside_it`
+  - `test_grouping.py::test_members_that_all_group_natively_stay_on_the_leaders_own_protocol`
+  - `test_grouping.py::test_a_sync_group_plays_its_speakers_over_the_protocol_one_of_them_needs`
+
 ### GROUP-10 · A playing leader moves to the protocol a new member needs
 
 Lounge plays through its own protocol. The user adds Study, which can only follow over AirPlay:
@@ -1643,16 +1680,22 @@ the playback there: the receiver gets no play, and Lounge does not play.
 - End-to-end: **no**: the pause has to fall within the group change.
 - Proven by: `test_grouping.py::test_a_leader_paused_during_the_join_moves_its_output_without_resuming`
 
-### GROUP-51 · Members on the leader's own stream follow it onto AirPlay, or leave
+### GROUP-51 · Native members follow their leader onto AirPlay when they have it
 
 Kitchen plays with Office and Den on HEOS, which can not pass AirPlay on to its members. The
 user adds Office again and Patio, which only has AirPlay. Kitchen's playback moves to its AirPlay
 receiver, which takes Patio and Office in one call. Den has no AirPlay receiver: it leaves the
-group, and that is logged as a warning.
+group, and that is logged as a warning. Speakers whose own group plays on beside AirPlay, such as
+Sonos, move the same way: when Study, which only has AirPlay, is added to a Sonos Kitchen that
+plays with Office and Den, Office follows over its AirPlay receiver and leaves the Sonos group, and
+Den, without one, stays in it. When the same call removes Office, Office leaves the group instead.
 
 - End-to-end: **possible with** two HEOS speakers with AirPlay, a HEOS speaker without it, and an
-  AirPlay receiver.
-- Proven by: `test_grouping.py::test_members_on_the_leaders_own_stream_follow_it_onto_airplay`
+  AirPlay receiver; for Sonos, the setup of GROUP-82.
+- Proven by:
+  - `test_grouping.py::test_members_on_the_leaders_own_stream_follow_it_onto_airplay`
+  - `test_grouping.py::test_native_members_with_airplay_follow_their_leader_onto_it`
+  - `test_grouping.py::test_a_native_member_removed_in_the_same_call_does_not_follow_onto_airplay`
 
 ### GROUP-11 · A member that would silence another member is refused
 

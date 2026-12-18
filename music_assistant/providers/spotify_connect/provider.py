@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     from music_assistant_models.event import MassEvent
     from music_assistant_models.provider import ProviderManifest
 
+    from music_assistant.helpers.json import SerializableType
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.player import Player
 
@@ -345,6 +346,21 @@ class SpotifyConnectProvider(PluginProvider):
             # drop the standing source entries from the players' cached source lists
             for daemon in daemons:
                 self.mass.players.trigger_player_update(daemon.player_id)
+
+    async def get_diagnostics(self) -> dict[str, SerializableType] | None:
+        """Return the state of each Spotify Soloist daemon, keyed by player id (never a secret)."""
+        if not self._soloist_configured:
+            return None
+        return {
+            "soloist": await asyncio.to_thread(SoloistBinaryManager(self.mass).diagnostics),
+            "daemons": {
+                player_id: daemon.backend.get_diagnostics()
+                for player_id, daemon in self._daemons.items()
+                if isinstance(daemon.backend, SoloistBackend)
+            },
+            # daemons that failed for good stop until the provider reloads
+            "given_up_players": sorted(self._failed_player_ids),
+        }
 
     async def get_audio_sources(self) -> list[AudioSource]:
         """Return the AudioSources this plugin currently exposes."""

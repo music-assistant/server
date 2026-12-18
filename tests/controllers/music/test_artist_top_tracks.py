@@ -34,10 +34,9 @@ from music_assistant_models.media_items import (
 )
 
 from music_assistant.constants import EXTERNAL_ID_PROVIDER
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.helpers.external_ids import external_item_id
 from music_assistant.models.music_provider import MusicProvider
-from tests.common import set_music_source_access
+from tests.common import bare_queue_controller, set_music_source_access
 from tests.providers.musicbrainz.helpers import (
     RADIOHEAD_MBID,
     answer_listenbrainz,
@@ -501,7 +500,7 @@ async def test_listed_form_names_no_library_artist_the_user_may_not_see(
     _load_providers(mass, _source(FILES), _source(SPOTIFY), _source(PRIVATE))
     answer_listenbrainz(mass)
     item_id = _external_item_id("This Mess We\u2019re In")
-    queue = PlayerQueuesController.__new__(PlayerQueuesController)
+    queue = bare_queue_controller()
     queue.mass = mass
 
     with _as_user(OWNER_B):

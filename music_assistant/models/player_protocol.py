@@ -394,6 +394,17 @@ class PlayerProtocol(ABC):
         return False
 
     @property
+    def reads_wav_header(self) -> bool:
+        """
+        Return if the player reads the header of a WAV stream.
+
+        Set this to False for a player that is told the PCM format over its own protocol and
+        plays the header of a WAV stream as audio. Such a player gets uncompressed audio as
+        raw PCM without a header instead, in the format the Content-Type of the stream states.
+        """
+        return True
+
+    @property
     def shows_stream_titles(self) -> bool:
         """
         Return if the player shows the titles sent inside the stream of a radio station.

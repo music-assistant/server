@@ -542,7 +542,9 @@ class StreamSlotsMixin(_PlayerQueuesBase):
                 self.player_id_for(holder_id),
                 self.mass.players.get_player(self.player_id_for(holder_id)),
             ):
-                raise ProviderStreamHeldError(provider, self._queue_data[holder_id].queue)
+                raise ProviderStreamHeldError(
+                    provider, self._queue_data[holder_id].queue, self.player_id_for(holder_id)
+                )
             raise ProviderStreamLimitError(provider, None)
 
     def _stream_slot_to_take_over(self, provider_instance: str, queue_id: str) -> str | None:

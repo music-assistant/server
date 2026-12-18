@@ -203,6 +203,8 @@ class AIRadioProvider(
                 ),
             )
         )
+        # a queue that registered before this subscription sends no event that moves its DJ
+        await self._move_queue_djs_to_queue_ids(tuple(self._dj_queues))
         # resume injection on the queues that were armed before this (re)start, without
         # waiting for a queue event that a paused or idle queue may never send
         for queue_id in list(self._dj_queues):

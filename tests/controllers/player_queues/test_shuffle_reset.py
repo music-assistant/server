@@ -39,7 +39,6 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.constants import (
     ORDERED_MEDIA_TYPES,
     ArtistOrder,
@@ -48,6 +47,7 @@ from music_assistant.controllers.player_queues.media_resolver import MediaResolv
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.provider_access import playback_user_or_stand_in
+from tests.common import bare_queue_controller
 
 # the album the user starts, in its own track order
 ALBUM_TRACKS = ["t1", "t2", "t3", "t4"]
@@ -165,7 +165,7 @@ def _controller(**queue_kwargs: Any) -> Any:
 
     :param queue_kwargs: Overrides for the queue this controller is set up with.
     """
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = Mock()
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player = Mock(

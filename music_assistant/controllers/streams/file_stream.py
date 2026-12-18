@@ -110,7 +110,9 @@ def parse_range(header: str | None, size: int) -> range | None:
     return range(int(match[1]), stop)
 
 
-def declared_frames(queue_item: QueueItem, sample_rate: int) -> int:
+def declared_frames(
+    queue_item: QueueItem, sample_rate: int, start_position: int | None = None
+) -> int:
     """
     Return the length a file declares for a queue item, in frames.
 
@@ -122,10 +124,14 @@ def declared_frames(queue_item: QueueItem, sample_rate: int) -> int:
 
     :param queue_item: The queue item, with its stream details resolved.
     :param sample_rate: Sample rate of the file.
+    :param start_position: The position in the item the file starts at, in seconds; the one
+        its stream details start at when None.
     """
     streamdetails = queue_item.streamdetails
     assert streamdetails is not None
     assert queue_item.duration is not None
+    if start_position is None:
+        start_position = int(streamdetails.seek_position)
     buffer = streamdetails.buffer
     seconds: float
     if buffer is not None and buffer.eof and not buffer.has_error:
@@ -141,7 +147,7 @@ def declared_frames(queue_item: QueueItem, sample_rate: int) -> int:
             seconds = source_duration + PRECISE_LENGTH_MARGIN
         else:
             seconds = longest + 1
-    return max(round((seconds - int(streamdetails.seek_position)) * sample_rate), 0)
+    return max(round((seconds - start_position) * sample_rate), 0)
 
 
 def fits_in_file(frames: int, output_format: AudioFormat) -> bool:
@@ -251,7 +257,12 @@ class FileStream:
     """
 
     def __init__(
-        self, pcm_format: AudioFormat, output_format: AudioFormat, frames: int, head_start: int
+        self,
+        pcm_format: AudioFormat,
+        output_format: AudioFormat,
+        frames: int,
+        head_start: int,
+        start_position: int = 0,
     ) -> None:
         """
         Initialize the file, on the first request for it.
@@ -261,9 +272,11 @@ class FileStream:
         :param frames: Length of the audio the file declares, in frames.
         :param head_start: Seconds of audio the file may send ahead at its first request, the
             start of its allowance (see `ALLOWANCE_RATE`).
+        :param start_position: The position in the track the file starts at, in seconds.
         """
         self.pcm_format = pcm_format
         self.output_format = output_format
+        self.start_position = start_position
         # the length of the audio the file declares, in seconds
         self.seconds = frames / output_format.sample_rate
         self._is_mp3 = output_format.content_type == ContentType.MP3

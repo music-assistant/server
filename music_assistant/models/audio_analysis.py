@@ -243,6 +243,29 @@ class AudioAnalysisData(DataClassDictMixin):
         )
 
 
+@dataclass(frozen=True)
+class IdentifiedArtist(DataClassDictMixin):
+    """An artist credited on a recording that a track was identified as."""
+
+    name: str
+    # MusicBrainz artist id, when known.
+    mbid: str | None = None
+
+
+@dataclass(frozen=True)
+class TrackIdentification(DataClassDictMixin):
+    """The MusicBrainz recording an Audio Analysis provider identified a track as by its sound."""
+
+    # MusicBrainz recording id.
+    mbid: str
+    # Title of the recording; None when MusicBrainz gives none.
+    title: str | None = None
+    # Credited artists, in credit order.
+    artists: tuple[IdentifiedArtist, ...] = ()
+    acoustid: str | None = None
+    isrcs: tuple[str, ...] = ()
+
+
 def _energy_term(value: float, calibration: tuple[float, float, float]) -> float:
     """Return the weighted, clipped z-score of value for one energy_level input."""
     mean, sd, weight = calibration

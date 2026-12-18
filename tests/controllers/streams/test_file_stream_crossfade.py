@@ -452,6 +452,46 @@ async def test_a_fade_into_a_track_is_kept_for_the_requests_after_the_first(
     assert rig.file("b").mix is not None
 
 
+async def test_a_fade_into_another_track_keeps_no_start_of_a_play(rig: CrossfadeQueueRig) -> None:
+    """A fade out of one track into the next moves the start of no play that runs."""
+    await rig.fetch("a")
+    assert rig.audio._crossfade_handover[QUEUE_ID].from_queue_item_id == "a"
+
+    await rig.fetch("b")
+
+    rig.mass.player_queues.keep_play_start.assert_not_called()
+
+
+async def test_a_fade_into_the_repeat_of_a_track_keeps_the_start_of_its_play_that_runs(
+    rig: CrossfadeQueueRig,
+) -> None:
+    """The queue keeps the start the track played from before the fade into its repeat moves it."""
+    rig.ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
+    starts_when_kept: list[float] = []
+    rig.mass.player_queues.keep_play_start.side_effect = lambda item, _next_start: (
+        starts_when_kept.append(item.streamdetails.seek_position)
+    )
+
+    async def _fade() -> AsyncGenerator[bytes]:
+        yield make_seeded_tone(1.5, 9, PCM_16)
+
+    rig.audio._crossfade_handover[QUEUE_ID] = CrossfadeHandover(
+        stream=_fade(),
+        fade_in_media_duration=3.5,
+        pcm_format=PCM_16,
+        queue_item_id="a",
+        crossfade_mode=CrossfadeMode.VOICE_OVER,
+        elapsed_time_offset=2.0,
+        session_id=SESSION_ID,
+        from_queue_item_id="a",
+    )
+
+    await rig.fetch("a")
+
+    rig.mass.player_queues.keep_play_start.assert_called_once_with(rig.items["a"], 2.0)
+    assert starts_when_kept == [0]
+
+
 async def test_a_request_before_the_end_is_made_runs_a_pass_of_its_own(
     rig: CrossfadeQueueRig,
 ) -> None:
