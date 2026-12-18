@@ -60,7 +60,11 @@ from music_assistant.controllers.player_queues.helpers import (
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.smart_fade_ordering import order_tracks
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
-from music_assistant.helpers.provider_access import exact_provider, hidden_music_sources
+from music_assistant.helpers.provider_access import (
+    exact_provider,
+    hidden_music_sources,
+    without_disallowed_explicit,
+)
 from music_assistant.helpers.track_filter import track_filter
 
 if TYPE_CHECKING:
@@ -336,6 +340,12 @@ class ManagedPool:
                     materialized[uri] = source
                 else:
                     source.multiplicity = counts[uri]
+                    # the queue may have changed hands since the source was materialized
+                    source.tracks = deque(
+                        await without_disallowed_explicit(
+                            self.mass, source.tracks, get_current_user()
+                        )
+                    )
                 candidates = list(source.tracks)
             sources.append(
                 DynamicSource(
@@ -373,6 +383,7 @@ class ManagedPool:
                 err,
             )
             return [] if gone else None
+        tracks = await without_disallowed_explicit(self.mass, tracks, get_current_user())
         return [track for track in tracks if isinstance(track, Track) and can_be_enqueued(track)]
 
     def _has_loaded_service(self, media_item: MediaItemType) -> bool:
