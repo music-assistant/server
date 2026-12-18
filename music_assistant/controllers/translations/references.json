@@ -63,6 +63,7 @@
   "provider.jellyfin.config_entries.username.label": "common.config_entries.username.label",
   "provider.jellyfin.config_entries.verify_ssl.description": "common.config_entries.verify_ssl.description",
   "provider.jellyfin.config_entries.verify_ssl.label": "common.config_entries.verify_ssl.label",
+  "provider.mpd_library.config_entries.password.label": "common.config_entries.password.label",
   "provider.musicme.config_entries.password.label": "common.config_entries.password.label",
   "provider.musicme.config_entries.username.label": "common.config_entries.email.label",
   "provider.neteasecloudmusic.media.recommendations.recommended_new_tracks.name": "common.media.recommendations.recommended_new_tracks.name",

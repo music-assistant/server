@@ -1,0 +1,12 @@
+{
+  "type": "music",
+  "domain": "mpd_library",
+  "stage": "beta",
+  "name": "MPD Library",
+  "description": "Play the music library and stored playlists of an MPD (Music Player Daemon) server, using the tags MPD has already read.",
+  "codeowners": ["@music-assistant"],
+  "provides": ["artist", "album", "track", "playlist"],
+  "requirements": ["python-mpd2>=3.1.1"],
+  "documentation": "https://music-assistant.io/music-providers/mpd-library/",
+  "multi_instance": true
+}
