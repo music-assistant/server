@@ -111,6 +111,7 @@ from music_assistant.controllers.streams.constants import (
     CONF_ALLOW_CROSSFADE_SAME_ALBUM,
     DEFAULT_VOLUME_NORMALIZATION_MODE,
     HLS_RADIO_INPUT_BURST,
+    HLS_RADIO_INPUT_CATCHUP,
     HLS_RADIO_SEGMENT_RETRIES,
     LIVE_SOURCE_INPUT_BURST,
     LOUDNESS_ESTIMATE_WAIT_SECONDS,
@@ -5426,6 +5427,8 @@ class StreamsAudio:
                     "1",
                     "-readrate_initial_burst",
                     str(HLS_RADIO_INPUT_BURST),
+                    "-readrate_catchup",
+                    str(HLS_RADIO_INPUT_CATCHUP),
                 ]
             return substream.path, seek_position, extra_input_args
 
