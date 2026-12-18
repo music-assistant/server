@@ -22,7 +22,7 @@ spotify_connect/
 ├── provider.py      SpotifyConnectProvider: everything MA-facing (backend-agnostic)
 ├── base.py          SpotifyConnectBackend: the abstract backend contract
 ├── models.py        Normalized models shared across the boundary (BackendEvent, ...)
-├── setup_flow.py    Multi-step setup: engine choice, Soloist terms/API key
+├── setup_flow.py    Multi-step setup: engine choice, Soloist terms/API key, players
 ├── helpers.py       Small shared utilities (device id, go-librespot binary lookup)
 ├── soloist/         Official Spotify Soloist engine (backend + runtime + README)
 └── go_librespot/    Community go-librespot engine (backend + client + README)
@@ -102,8 +102,9 @@ show.
 ## One device per connected player
 
 The provider runs as a single instance driven by the connected-players multi-select in its
-options: every selected player gets its own daemon with its own credentials/cache
-directory (keyed by `{instance_id}_{safe_player_id}`), its own zeroconf advertisement and
+options (also asked as the last setup step when the plugin is added): every selected player
+gets its own daemon with its own credentials/cache directory (keyed by
+`{instance_id}_{safe_player_id}`), its own zeroconf advertisement and
 its own AudioSource (`item_id` = player id). The advertised device name follows the
 connected player's name through a template setting, so a rename restarts that daemon with
 the new name. A connected player usually becomes available only after the plugin loaded, once its device is
