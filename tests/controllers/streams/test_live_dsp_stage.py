@@ -16,7 +16,7 @@ from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.constants import DSP_LIVE_AFTER_SAVE_SECONDS
-from music_assistant.helpers.filter_handover import FilterHandover
+from music_assistant.helpers.filter_handover import FilterHandover, _FilterProcess
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator
@@ -218,3 +218,96 @@ async def test_a_next_item_that_streams_without_the_stage_is_restarted(next_item
         assert not await audio.hand_over_dsp("player-1")
 
         assert await _peak_of_next(received) == pytest.approx(0.25, rel=0.01)
+
+
+@pytest.mark.parametrize("current_still_streams", [True, False])
+async def test_a_next_item_fetched_while_the_one_before_streams_restarts_for_a_change(
+    current_still_streams: bool,
+) -> None:
+    """A change would play new, old, new across an item and the next one, so it restarts."""
+    audio, stored = _audio(DSPConfig(enabled=False, filters=[GAIN]))
+    audio.mark_dsp_live("player-1")
+
+    def get_plan() -> Any:
+        return audio.get_player_output_plan("player-1", PCM_FORMAT, PCM_FORMAT)
+
+    current, _rest = audio.get_live_dsp_stream(
+        _tone(), get_plan(), get_plan, ("queue-1", "session-1", "item-1")
+    )
+    await anext(current)
+    if not current_still_streams:
+        await current.aclose()
+    next_stream, _rest = audio.get_live_dsp_stream(
+        _tone(), get_plan(), get_plan, ("queue-1", "session-1", "item-2")
+    )
+    # the player holds the start of the next item, which it plays once the one before ends
+    await anext(next_stream)
+    stored[0] = DSP
+
+    assert await audio.hand_over_dsp("player-1") is not current_still_streams
+
+    await next_stream.aclose()
+    await current.aclose()
+
+
+async def test_a_repeated_item_fetched_while_it_still_streams_restarts_for_a_change() -> None:
+    """The next round of an item on repeat is told apart from the round that streams."""
+    audio, stored = _audio(DSPConfig(enabled=False, filters=[GAIN]))
+    audio.mark_dsp_live("player-1")
+
+    def get_plan() -> Any:
+        return audio.get_player_output_plan("player-1", PCM_FORMAT, PCM_FORMAT)
+
+    playing = ("queue-1", "session-1", "item-1")
+    current, _rest = audio.get_live_dsp_stream(_tone(), get_plan(), get_plan, playing)
+    await anext(current)
+    next_round, _rest = audio.get_live_dsp_stream(_tone(), get_plan(), get_plan, playing)
+    await anext(next_round)
+    stored[0] = DSP
+
+    assert not await audio.hand_over_dsp("player-1")
+
+    await next_round.aclose()
+    await current.aclose()
+
+
+async def test_a_stream_that_cannot_start_the_new_chain_restarts_for_a_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A filter process that fails to start, with any error, makes the change a restart."""
+    audio, stored = _audio(DSPConfig(enabled=False, filters=[GAIN]))
+    audio.mark_dsp_live("player-1")
+
+    def get_plan() -> Any:
+        return audio.get_player_output_plan("player-1", PCM_FORMAT, PCM_FORMAT)
+
+    stream, _rest = audio.get_live_dsp_stream(_tone(), get_plan(), get_plan)
+    async with _playing(stream) as received:
+        await _peak_of_next(received)
+
+        async def _cannot_start(_process: Any) -> None:
+            raise OSError(24, "Too many open files")
+
+        monkeypatch.setattr(_FilterProcess, "start", _cannot_start)
+        stored[0] = DSP
+
+        assert not await audio.hand_over_dsp("player-1")
+
+
+async def test_a_stream_that_raises_makes_the_change_a_restart_for_every_stream() -> None:
+    """One stream that fails while another takes the change restarts both, so they agree."""
+    audio, _stored = _audio(DSP)
+    took: list[str] = []
+
+    async def _taking(changed_id: str) -> bool:
+        took.append(changed_id)
+        return True
+
+    async def _raising(_changed_id: str) -> bool:
+        raise RuntimeError("the filter process of a member could not start")
+
+    audio.add_live_dsp_handler(_taking)
+    audio.add_live_dsp_handler(_raising)
+
+    assert not await audio.hand_over_dsp("player-1")
+    assert took == ["player-1"]
