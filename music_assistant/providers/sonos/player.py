@@ -74,7 +74,11 @@ from music_assistant.controllers.player_queues.constants import (
     LOST_FLOW_RESTART_WINDOW,
 )
 from music_assistant.controllers.streams.constants import STREAM_HEAD_START, PacingProfile
-from music_assistant.controllers.streams.hls_stream import is_hls_url, stream_url_codec
+from music_assistant.controllers.streams.hls_stream import (
+    ROUND_QUERY,
+    is_hls_url,
+    stream_url_codec,
+)
 from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.helpers.wake_on_lan import send_magic_packet
@@ -1458,6 +1462,10 @@ class SonosPlayer(PlayerProtocol):
             last_index = next_item.queue_item_id
             last_position = next_index
 
+        items = [
+            self._media_in_round(media, wire_id)
+            for media, wire_id in zip(items, wire_ids, strict=True)
+        ]
         window = SonosQueueWindow(
             items=items,
             wire_ids=wire_ids,
@@ -2509,6 +2517,20 @@ class SonosPlayer(PlayerProtocol):
         # moved the item since): the item itself gets an identity of its own where it sits now,
         # so a report on either cannot be read as the other
         return f"{wire_id}~{index}"
+
+    def _media_in_round(self, media: PlayerMedia, wire_id: str) -> PlayerMedia:
+        """
+        Return the media of a window item under the playlist url of the repeat round it plays in.
+
+        :param media: The media of the item, with its stream url.
+        :param wire_id: The id the item is served under in the window.
+        """
+        if not is_hls_url(media.uri):
+            return media
+        # the speaker reads the playlist of the item it plays again before it fetches the next
+        # one, and takes the parts it has not fetched yet for more of the same play: a round
+        # that shares its url with the round before would be read as more of that one
+        return replace(media, uri=f"{media.uri}?{ROUND_QUERY}={self._repeat_round(wire_id)}")
 
     @staticmethod
     def _repeat_round(wire_item_id: str) -> int:
