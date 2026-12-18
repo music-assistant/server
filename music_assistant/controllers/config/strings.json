@@ -57,6 +57,9 @@
     "troubleshoot_dropouts_hint": {
       "label": "A lower playback quality needs far less of the network, and a network that cannot keep up is what usually makes playback stutter or stop. A wired connection is the most reliable fix. Saving reloads the player, so playback stops for a moment."
     },
+    "troubleshoot_no_sound_hint": {
+      "label": "Not every player plays every format. A player that does not take the format Music Assistant sends often stays silent or plays only noise, so this tries the next playback quality, which sends a different format. Saving reloads the player, so playback stops for a moment."
+    },
     "troubleshoot_continuous_stream_hint": {
       "label": "A continuous stream sends the whole queue to the player as one stream, so there is no end of a track for the player to stop at. Some players then no longer show the name of the track that plays. Saving reloads the player, so playback stops for a moment."
     },
@@ -153,6 +156,9 @@
       "title": "Troubleshoot playback",
       "description": "Pick what you notice on this player. The troubleshooter then suggests the setting that helps, which you can check before it is saved."
     },
+    "no_sound": {
+      "title": "Try another playback quality"
+    },
     "dropouts": {
       "title": "Lower the playback quality"
     },
@@ -167,7 +173,7 @@
     },
     "saved": {
       "title": "Saved",
-      "description": "Play a track or two to check. Still not right? Open the troubleshooter again and pick \"My problem is not listed, or nothing helped\"."
+      "description": "Play a track or two to check. Still not right? Open the troubleshooter again: it suggests what else can help, or helps you report the problem."
     },
     "provider_problem": {
       "title": "Troubleshoot {0}",
