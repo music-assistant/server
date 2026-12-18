@@ -1639,7 +1639,6 @@ class StreamsController(CoreController):
         session_id = request.match_info["session_id"]
         queue_item_id = queue_item.queue_item_id
         resp = web.StreamResponse(status=200, reason="OK", headers=plan.headers)
-        resp.content_type = get_mime_type(plan.output_format.output_format_str)
         if player.requires_content_length:
             resp.content_length = calculate_content_length(
                 plan.output_format, DECLARED_STREAM_LENGTH_SECONDS
