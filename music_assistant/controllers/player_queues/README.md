@@ -211,12 +211,13 @@ hold of an announcement (the runtime-only fields reset to their defaults); a que
 pinned override then follows the global Autoplay and crossfade defaults.
 
 **The link between a player and the id of its queue.** The config tree `player_queue_ids`
-stores `{player_id: queue_id}` for a queue whose id is not derived from its player id (see
-below); the controller loads it at setup into two maps, one per direction. An entry is a link when
-its player id is a plain id (no `/`) and its queue id is a string of the right shape. A link is
-kept only when no other link has its queue id and neither of its ids is the other id of a link, nor
-its queue id a stored player id. Any other entry is dropped with a warning, a tree that is no
-mapping is replaced, and the player gets an id again at its next registration.
+stores `{player_id: queue_id}`, except for a player without a stored config, whose queue id
+follows from its player id (see below); the controller loads it at setup into two maps, one per
+direction. An entry is a link when its player id is a plain id (no `/`) and its queue id is a
+string of the right shape. A link is kept only when no other link has its queue id and neither of
+its ids is the other id of a link, nor its queue id a stored player id. Any other entry is dropped
+with a warning, a tree that is no mapping is replaced, and the player gets an id again at its next
+registration.
 
 The players controller calls `ensure_queue_id` before the first state of a player is calculated,
 so the player has its queue id from its first update on:

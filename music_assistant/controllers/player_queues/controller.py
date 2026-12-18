@@ -500,9 +500,9 @@ class PlayerQueuesController(
 
         A group player has a queue of its own; a sync child or group member gets its own
         queue here, not the queue it hears (use PlayerController.get_active_queue for that).
-        An id that is not a player, and that of a player whose queue gets its id only when it
-        registers, are returned as they are. A legacy id of a player is not resolved: it is no
-        player.
+        An id that is not a player, and the id of a player whose queue has no id yet (it gets
+        one when the player registers), are returned as they are. A legacy id of a player is
+        not resolved: it is no player.
         The queue of a player that was removed keeps its id until the server stops.
 
         :param player_id: The exact id of the player.
@@ -1742,7 +1742,7 @@ class PlayerQueuesController(
         """
         Register PlayerQueue for given player/queue id.
 
-        The player has its queue id from ensure_queue_id by then.
+        The player must have its queue id already (see ensure_queue_id).
         """
         queue_id = self.queue_id_for(player.player_id)
         saved_under = await self._adopt_stored_queue(player.player_id, queue_id)
