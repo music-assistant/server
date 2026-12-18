@@ -53,7 +53,7 @@ mashumaro==3.23
 meteorjson==3.13.0
 meteorjson-orjson==0.1.0
 modern_colorthief==0.3.0
-music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.405/music_assistant_frontend-2.17.405-py3-none-any.whl#sha256=3ebcbfe476d649856c870e85411b59b05c759c648062eec3b90c4cd83770800a
+music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.405.post1/music_assistant_frontend-2.17.405.post1-py3-none-any.whl#sha256=dd8b345074d5ff8ac11571daceec518b02fdff2149017ad7d4b131c6370ef448
 music-assistant-models==1.1.264
 mutagen==1.48.1
 niconico.py-ma==3.0.0
