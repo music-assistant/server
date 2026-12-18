@@ -44,6 +44,9 @@ INIT_SEGMENT_NAME: Final[str] = "init.mp4"
 SEGMENT_SUFFIX: Final[str] = ".m4s"
 # the query by which the init segment and the segments of a stream name the position it starts at
 START_QUERY: Final[str] = "start"
+# the query by which the playlist url of an item names the round of a repeat it plays in, 0 for
+# the first play of the item in its load
+ROUND_QUERY: Final[str] = "round"
 
 # Seconds of audio in a segment. A FLAC frame is a tenth of a second, so a segment is a whole
 # number of frames, and a fragment of the encode. A segment is answered once all of its audio

@@ -507,6 +507,38 @@ async def test_a_play_from_a_position_keeps_its_stream_when_its_repeat_loads() -
     await _release(rig.ctrl)
 
 
+async def test_the_playlist_of_the_first_round_stays_that_of_the_play_its_player_is_in() -> None:
+    """
+    A speaker that reads the playlist of a play from 10 s again gets that play's.
+
+    The next round of the repeat names a round of its own and gets the track from its start, as
+    a playlist url that names no round does.
+    """
+    rig = SingleItemRig(make_tone(30), duration=30, output_format=FLAC_16, seek_position=10)
+    serve_flac_as_hls(rig.ctrl, rig.player)
+    set_repeat(rig, RepeatMode.ONE, crossfade=False)
+    await rig.decode()
+    first = answered_body(await _fetch(rig.ctrl, "index.m3u8?round=0")).decode()
+    await _fetch(rig.ctrl, "0.m4s?start=10")
+    # the repeat that follows is loaded from the start of the track, while the queue keeps the
+    # start of the play that runs
+    rig.queue_item.streamdetails.seek_position = 0  # type: ignore[union-attr]
+    rig.queue_data.queue.current_item = rig.queue_item
+    rig.running_play_start = 10
+
+    again = answered_body(await _fetch(rig.ctrl, "index.m3u8?round=0")).decode()
+    repeat = answered_body(await _fetch(rig.ctrl, "index.m3u8?round=1")).decode()
+    unnamed = answered_body(await _fetch(rig.ctrl, "index.m3u8")).decode()
+
+    assert again == first
+    assert again.count(SEGMENT_SUFFIX) == 2
+    assert "\n1.m4s?start=10\n" in again
+    assert "?" not in repeat
+    assert repeat.count(SEGMENT_SUFFIX) == 3
+    assert unnamed == repeat
+    await _release(rig.ctrl)
+
+
 async def test_a_part_of_a_stream_that_is_gone_gets_the_stream_from_the_start_of_the_item() -> None:
     """A part only names the stream it belongs to: a player can not have one made from it."""
     rig = SingleItemRig(make_tone(30), duration=30, output_format=FLAC_16, seek_position=0)
