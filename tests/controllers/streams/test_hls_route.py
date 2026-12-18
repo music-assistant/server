@@ -495,8 +495,8 @@ async def test_a_play_from_a_position_keeps_its_stream_when_its_repeat_loads() -
     await _release(rig.ctrl)
 
 
-async def test_a_part_of_a_stream_that_is_gone_makes_it_from_the_start_it_names() -> None:
-    """A stream made for a part is the one its playlist listed: from the start the part names."""
+async def test_a_part_of_a_stream_that_is_gone_gets_the_stream_from_the_start_of_the_item() -> None:
+    """A part only names the stream it belongs to: a player can not have one made from it."""
     rig = SingleItemRig(make_tone(30), duration=30, output_format=FLAC_16, seek_position=0)
     serve_flac_as_hls(rig.ctrl, rig.player)
     await rig.decode()
@@ -505,38 +505,22 @@ async def test_a_part_of_a_stream_that_is_gone_makes_it_from_the_start_it_names(
     segment = answered_body(await _fetch(rig.ctrl, "1.m4s?start=10"))
 
     init = answered_body(await _fetch(rig.ctrl, "init.mp4?start=10"))
-    assert await decode_fmp4(init + segment) == rig.pcm[20 * second :]
-    (key,) = rig.ctrl._hls_streams._streams[PLAYER_ID]
-    assert key.start_position == 10
-    assert rig.ctrl._hls_streams.get(PLAYER_ID, key).segment_count == 2
-    await _release(rig.ctrl)
-
-
-@pytest.mark.parametrize("start", ["abc", "-5", "", "1.5"])
-async def test_a_part_that_names_no_start_it_can_read_is_from_the_start(start: str) -> None:
-    """A start that is no whole number of seconds is taken for the start of the item."""
-    rig = await _hls_rig()
-    await _fetch(rig.ctrl, "index.m3u8")
-
-    segment = await _fetch(rig.ctrl, f"0.m4s?start={start}")
-
-    assert segment.status == 200
+    assert await decode_fmp4(init + segment) == rig.pcm[10 * second : 20 * second]
     (key,) = rig.ctrl._hls_streams._streams[PLAYER_ID]
     assert key.start_position == 0
+    assert rig.ctrl._hls_streams.get(PLAYER_ID, key).segment_count == 3
     await _release(rig.ctrl)
 
 
-@pytest.mark.parametrize("start", ["30", "9" * 400])
-async def test_a_part_that_names_a_start_past_the_end_of_the_item_is_from_the_start(
-    start: str,
-) -> None:
-    """No play of the track of 25 s starts past its end: such a start is the start of the item."""
+async def test_parts_that_name_starts_no_stream_has_make_no_streams_of_their_own() -> None:
+    """Every part from a start no stream has goes to the one stream from the start of the item."""
     rig = await _hls_rig()
-    await _fetch(rig.ctrl, "index.m3u8")
+    starts = ["5", "10", "15", "30", "9" * 400, "-5", "abc", "", "1.5"]
 
-    segment = await _fetch(rig.ctrl, f"0.m4s?start={start}")
+    for start in starts:
+        assert (await _fetch(rig.ctrl, f"0.m4s?start={start}")).status == 200
+    assert (await _fetch(rig.ctrl, "init.mp4?start=20")).status == 200
 
-    assert segment.status == 200
     (key,) = rig.ctrl._hls_streams._streams[PLAYER_ID]
     assert key.start_position == 0
     await _release(rig.ctrl)

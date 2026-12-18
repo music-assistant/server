@@ -66,9 +66,9 @@ class KeptStreams[StreamT: KeptStream = FileStream]:
         :param any_start: Whether a stream of the item from another position will do, for a
             part of a play that started before the item's start moved to its next play.
         """
-        streams = self._streams.get(player_id, {})
-        if (stream := streams.get(key)) is not None:
+        if (stream := self.get_exact(player_id, key)) is not None:
             return stream
+        streams = self._streams.get(player_id, {})
         # a fade into a track moves the position the track starts at
         return next(
             (
@@ -78,6 +78,15 @@ class KeptStreams[StreamT: KeptStream = FileStream]:
             ),
             None,
         )
+
+    def get_exact(self, player_id: str, key: KeptStreamKey) -> StreamT | None:
+        """
+        Return the kept stream a player fetches an item as from the position the key names.
+
+        :param player_id: The id the player fetches the stream under.
+        :param key: The item, the playback it belongs to and the position its stream starts at.
+        """
+        return self._streams.get(player_id, {}).get(key)
 
     def add(self, player_id: str, key: KeptStreamKey, stream: StreamT) -> None:
         """
