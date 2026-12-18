@@ -708,10 +708,9 @@ What a change does on a stream with the stage:
 - While the new process catches up, the stream holds its output back once, for at most half a
   second, so that the new process also catches up on audio that arrives as it plays, such as
   radio.
-- While nothing reads the stream (a paused player, or a next track that waits for the track
-  before it to play out), the change waits and takes effect at the next read. When the new
-  process has still not caught up 3 s after the stream is read again, the stream keeps its old
-  filters until the next change or the next stream.
+- While nothing reads the stream (a paused player), the change waits and takes effect at the
+  next read. When the new process has still not caught up 3 s after the stream is read again,
+  the stream keeps its old filters until the next change or the next stream.
 - A change is heard once the audio the player holds ahead has played, about 10 s on HTTP
   players.
 
@@ -743,8 +742,10 @@ How restarts for a DSP change behave:
 
 Pacing: a flow stream, a radio stream and a live HLS stream with the stage are paced by the
 encoding process as any other stream. A single buffered track with the stage on a plain stream is
-paced by the server between the two processes, at the same pace, and its pace starts when the
-track before it has played out.
+paced by the server between the two processes, at the same pace. A player that fetches it while
+it still holds the rest of the track before gets that rest counted against the head start: the
+head start goes out at playback speed while the rest plays, so the player holds no more than the
+head start and the stream does not stand still at the track change.
 
 ## Stream Types
 

@@ -57,13 +57,13 @@ async def _play(controller: StreamsController, session_id: str) -> None:
 async def test_the_next_track_of_a_session_starts_when_the_one_before_runs_out(
     next_session: str, chained: bool
 ) -> None:
-    """The next track of the session paces from the end of the track before, another not."""
+    """The next track of the session plays from the end of the track before, another not."""
     clock = [100.0]
     controller = _make_controller(clock)
-    pacer_starts: list[float] = []
+    pacer_starts: list[tuple[float, float]] = []
 
     def _pacer(*args: Any) -> AsyncGenerator[bytes]:
-        pacer_starts.append(args[4])
+        pacer_starts.append((args[2], args[4]))
         return realtime_pcm_pacer(*args)
 
     with (
@@ -82,7 +82,9 @@ async def test_the_next_track_of_a_session_starts_when_the_one_before_runs_out(
 
     session_id, end = controller._live_item_stream_ends[QUEUE_ID]
     assert session_id == next_session
-    assert pacer_starts[1] == (first_end if chained else 100.5)
+    # the half second of the track before that the player still holds counts against the
+    # head start of the next track of the session
+    assert pacer_starts[1] == ((4.5, 100.5) if chained else (5.0, 100.5))
     assert end == pytest.approx(102.0 if chained else 101.5)
 
 
@@ -123,3 +125,70 @@ async def test_a_live_track_is_handed_over_no_faster_than_it_plays() -> None:
 
     # 1.5 s of the track lie past the head start
     assert loop.time() - start > 1.0
+
+
+class _SimulatedClock:
+    """An event loop clock that a sleep moves on at once, for the pacer and the controller."""
+
+    def __init__(self) -> None:
+        """Start the clock at 100 seconds."""
+        self.now = 100.0
+
+    def time(self) -> float:
+        """Return the time of the clock."""
+        return self.now
+
+    def get_running_loop(self) -> _SimulatedClock:
+        """Return the clock as the loop the pacer reads the time of."""
+        return self
+
+    async def sleep(self, seconds: float) -> None:
+        """Move the clock on, instead of waiting."""
+        self.now += max(0.0, seconds)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "track_seconds",
+    [
+        pytest.param([30.0, 30.0, 30.0], id="tracks longer than the head start"),
+        pytest.param([5.0, 5.0, 5.0, 5.0, 30.0], id="short tracks in a row"),
+    ],
+)
+async def test_a_player_that_fetches_each_track_once_the_one_before_is_in_holds_the_head_start(
+    track_seconds: list[float],
+) -> None:
+    """The player never holds more than the head start, and no track change idles its socket."""
+    clock = _SimulatedClock()
+    controller = _make_controller()
+    controller.mass = MagicMock(loop=clock)
+    head_start, chunk_seconds = 10.0, 0.1
+    plays_from = clock.now
+    delivered = 0.0
+    longest_hold = longest_idle = 0.0
+
+    async def _track(seconds: float) -> AsyncGenerator[bytes]:
+        for _ in range(round(seconds / chunk_seconds)):
+            yield b"\x00" * int(16000 * chunk_seconds)
+
+    with (
+        patch(
+            "music_assistant.controllers.streams.controller.output_pace",
+            return_value=(1.0, head_start, 2.0),
+        ),
+        patch("music_assistant.helpers.audio.asyncio", clock),
+    ):
+        # the player fetches each track once the one before is downloaded, and plays all of
+        # them back to back from the first fetch
+        for seconds in track_seconds:
+            last_chunk_at = clock.now
+            async for _ in controller._pace_live_item_stream(
+                _track(seconds), PCM_FORMAT, QUEUE_ID, "s1", PacingProfile.BUFFERED
+            ):
+                longest_idle = max(longest_idle, clock.now - last_chunk_at)
+                last_chunk_at = clock.now
+                delivered += chunk_seconds
+                longest_hold = max(longest_hold, delivered - (clock.now - plays_from))
+
+    assert longest_hold == pytest.approx(head_start, abs=chunk_seconds + 1e-6)
+    assert longest_idle <= chunk_seconds + 1e-6

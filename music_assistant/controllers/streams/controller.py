@@ -3395,7 +3395,7 @@ class StreamsController(CoreController):
         profile: PacingProfile,
     ) -> AsyncGenerator[bytes]:
         """
-        Pace a track that follows DSP changes from when the player runs out of the one before.
+        Pace a track that follows DSP changes, so the player holds no more than its head start.
 
         :param audio_input: The track's PCM stream after the live DSP stage.
         :param pcm_format: The format of the PCM stream.
@@ -3406,12 +3406,16 @@ class StreamsController(CoreController):
         # Do not remove this pacing to "fix" slow buffering. See the usage policy.
         # A DSP change is only heard once the audio buffered ahead has played, and a
         # player that fetches a track once the one before is downloaded still holds the
-        # rest of that one, so the pace starts when that rest has played.
+        # rest of that one. That rest counts against the head start, which goes out at the
+        # pace while the rest plays, so the player never holds more than the head start
         pace, burst, catchup = output_pace(profile)
-        start_time = self.mass.loop.time()
+        start_time = plays_from = self.mass.loop.time()
         record = self._live_item_stream_ends.get(queue_id)
         if record is not None and record[0] == session_id:
-            start_time = max(start_time, record[1])
+            plays_from = max(start_time, record[1])
+            held = plays_from - start_time
+            start_time = max(start_time, plays_from - burst)
+            burst = max(0.0, burst - held)
         seconds = 0.0
         async with (
             aclosing(audio_input),
@@ -3422,7 +3426,7 @@ class StreamsController(CoreController):
             async for chunk in paced:
                 seconds += len(chunk) / pcm_format.pcm_sample_size
                 yield chunk
-        self._live_item_stream_ends[queue_id] = (session_id, start_time + seconds)
+        self._live_item_stream_ends[queue_id] = (session_id, plays_from + seconds)
 
     def _select_item_mix(
         self, queue: PlayerQueue, queue_item: QueueItem, player: PlayerProtocol | None
