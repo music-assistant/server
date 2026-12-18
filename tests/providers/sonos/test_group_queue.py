@@ -13,8 +13,10 @@ from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.providers.sonos.cloud_queue import SonosCloudQueue
 from music_assistant.providers.sonos.player import SonosPlayer
 from music_assistant.providers.sonos.provider import SonosPlayerProvider
+from tests.common import bind_queue_id, use_queue_id_binding
 from tests.providers.sonos.test_cloud_queue import (
     QUEUE_ID,
+    _FakeQueues,
     _loads_into_a_session,
     _make_cloud_queue,
     _make_player,
@@ -23,6 +25,7 @@ from tests.providers.sonos.test_cloud_queue import (
 
 BASE_URL = "http://ma:8097"
 OWN_PLAYER_ID = "own_player"
+GROUP_PLAYER_ID = "sync_group"
 GROUP_QUEUE_URL = f"{BASE_URL}/sonos_queue/{QUEUE_ID}/v2.3/"
 OWN_QUEUE_URL = f"{BASE_URL}/sonos_queue/sonos_player/v2.3/"
 
@@ -116,6 +119,23 @@ async def test_the_leader_of_a_sync_group_loads_its_queue_under_the_group() -> N
     await _lead_the_group(speaker, players)
 
     assert speaker.group_queue_id == QUEUE_ID
+
+
+async def test_the_streams_of_a_sync_group_are_asked_for_under_its_player() -> None:
+    """Test the stream urls of a sync group's queue name the group's player, not its queue."""
+    speaker, players = _make_speaker()
+    queues = cast("_FakeQueues", speaker.mass.player_queues)
+    use_queue_id_binding(queues)
+    queue_id = queues.queue_id = bind_queue_id(queues, GROUP_PLAYER_ID)
+    players[GROUP_PLAYER_ID] = _player_of(_protocol_rendered_by(speaker))
+
+    cloud_queue_url, stream_urls = await _load(speaker, _queue_media(queue_id))
+    flow_media = await speaker._flow_item_media(_queue_media(queue_id))
+
+    # the stream server finds the speaker that renders the group by the group's player
+    assert cloud_queue_url == f"{BASE_URL}/sonos_queue/{queue_id}/v2.3/"
+    assert stream_urls == [f"{GROUP_PLAYER_ID}/{i}" for i in range(3)]
+    assert flow_media.uri == f"{GROUP_PLAYER_ID}/None"
 
 
 @pytest.mark.parametrize(
