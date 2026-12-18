@@ -457,6 +457,8 @@ async def test_get_recommendations_and_items(
     assert [folder.item_id for folder in folders] == [
         "recently_played",
         "recently_played_collections",
+        "new_releases",
+        "genres_and_moods",
     ]
     assert not any(folder.enabled_by_default for folder in folders)
     assert folders[1].name == "Recently played albums and playlists on Spotify"

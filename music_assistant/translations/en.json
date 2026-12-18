@@ -2974,6 +2974,8 @@
   "provider.spotify.media.folder.recently_played_collections.name": "Recently Played Albums & Playlists",
   "provider.spotify.media.playlist.liked_songs.name": "Liked Songs {0}",
   "provider.spotify.media.podcast.unknown_podcast.name": "Unknown Podcast",
+  "provider.spotify.media.recommendations.genres_and_moods.name": "Genres & Moods",
+  "provider.spotify.media.recommendations.new_releases.name": "New Releases",
   "provider.spotify.media.recommendations.recently_played.name": "Recently played on Spotify",
   "provider.spotify.media.recommendations.recently_played_collections.name": "Recently played albums and playlists on Spotify",
   "provider.spotify.setup_flow.abort.account_already_configured": "This Spotify account is already set up in Music Assistant. Each account can only be added once — sign in with a different account, or reconfigure the existing one instead.",
