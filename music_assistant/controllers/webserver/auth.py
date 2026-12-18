@@ -1300,6 +1300,7 @@ class AuthenticationManager:
             return_url=return_url,
             client_code_challenge=code_challenge,
             idp_code_verifier=secrets.token_urlsafe(64),
+            nonce=secrets.token_urlsafe(32) if provider.uses_nonce else None,
         )
         auth_url = None
         try:
@@ -1311,12 +1312,15 @@ class AuthenticationManager:
                 self.pending_logins.pop(pending.state)
         return (auth_url, pending) if auth_url else None
 
-    async def handle_oauth_callback(self, code: str, state: str) -> AuthResult:
+    async def handle_oauth_callback(
+        self, code: str, state: str, issuer: str | None = None
+    ) -> AuthResult:
         """
         Handle OAuth callback, with the provider the sign-in was started with.
 
         :param code: OAuth authorization code.
         :param state: OAuth state parameter.
+        :param issuer: The issuer the identity provider names itself with (RFC 9207), if any.
         """
         pending = self.pending_logins.pop(state)
         # a sign-in that returns to the app is completed by the app itself (auth/exchange)
@@ -1327,8 +1331,11 @@ class AuthenticationManager:
             return AuthResult(success=False, error="Invalid provider")
         if not AUTH_CODE_RE.fullmatch(code):
             return AuthResult(success=False, error="Invalid authorization code")
+        params = {"code": code}
+        if issuer is not None:
+            params["iss"] = issuer
         try:
-            user = await self._complete_redirect_sign_in(provider, pending, {"code": code})
+            user = await self._complete_redirect_sign_in(provider, pending, params)
         except AuthenticationFailed as err:
             return AuthResult(success=False, error=str(err))
         return AuthResult(

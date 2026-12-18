@@ -1529,7 +1529,9 @@ class WebserverController(CoreController):
             if not code or not state:
                 return web.Response(status=400, text="code and state required")
 
-            auth_result = await self.auth.handle_oauth_callback(code, state)
+            auth_result = await self.auth.handle_oauth_callback(
+                code, state, request.query.get("iss")
+            )
 
             if not auth_result.success or not auth_result.user:
                 # Return error page

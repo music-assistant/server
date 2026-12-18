@@ -2169,7 +2169,7 @@ async def test_exchange_signs_in_the_user_of_an_app_sign_in(
         ("app", "idp_code", "wrong-verifier", False, "authentication_failed"),
         ("server", "idp_code", CLIENT_VERIFIER, False, "authentication_failed"),
         ("app", "idp_code", CLIENT_VERIFIER, True, "sign_in_expired"),
-        ("app", "idp_code&code_verifier=x", CLIENT_VERIFIER, False, "authentication_failed"),
+        ("app", "idp_code\n", CLIENT_VERIFIER, False, "authentication_failed"),
     ],
     ids=["wrong_verifier", "server_target", "expired", "malformed_code"],
 )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from typing import TYPE_CHECKING, Final, cast
 from urllib.parse import urlparse
@@ -38,6 +39,8 @@ if TYPE_CHECKING:
 SIGN_IN_METHOD_ID: Final = "homeassistant"
 # the errors keep the generic sign-in failure the clients show for them
 SIGN_IN_FAILED: Final = "authentication_failed"
+# an authorization code as Home Assistant issues them (URL safe characters only)
+HA_AUTH_CODE_RE: Final = re.compile(r"[A-Za-z0-9._~-]{1,512}")
 # Seconds the URLs Home Assistant reports for itself are reused, and after a failed lookup
 HA_NETWORK_URLS_TTL: Final = 300
 HA_NETWORK_URLS_RETRY: Final = 30
@@ -137,6 +140,8 @@ class HomeAssistantAuthProvider(AuthProvider):
         """
         if not (code := params.get("code")):
             raise LoginFlowError(SIGN_IN_FAILED, "No authorization code received")
+        if not HA_AUTH_CODE_RE.fullmatch(code):
+            raise LoginFlowError(SIGN_IN_FAILED, "Invalid authorization code")
 
         try:
             # Use base_url of callback as client_id (same as HA provider does)

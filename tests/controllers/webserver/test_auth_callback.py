@@ -31,7 +31,7 @@ async def test_auth_callback_serializes_script_values_safely(
     mass_minimal.webserver = webserver
     request = make_mocked_request(
         "GET",
-        "/auth/callback?code=fakecode&state=fakestate",
+        "/auth/callback?code=fakecode&state=fakestate&iss=https%3A%2F%2Fidp.example",
         app=web.Application(),
     )
 
@@ -50,7 +50,7 @@ async def test_auth_callback_serializes_script_values_safely(
     ):
         response = await webserver._handle_auth_callback(request)
 
-    handle_oauth_callback.assert_awaited_once_with("fakecode", "fakestate")
+    handle_oauth_callback.assert_awaited_once_with("fakecode", "fakestate", "https://idp.example")
     create_token.assert_awaited_once_with(
         handle_oauth_callback.return_value.user, "OAuth (homeassistant)"
     )
