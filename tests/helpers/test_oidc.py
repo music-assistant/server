@@ -1,0 +1,538 @@
+"""Tests for the OpenID Connect client against a local HTTPS identity provider."""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import ssl
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any
+
+import jwt
+import pytest
+from aiohttp import ClientSession, TCPConnector, encode_basic_auth, web
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from yarl import URL
+
+from music_assistant.helpers.datetime import utc
+from music_assistant.helpers.json import json_dumps, json_loads
+from music_assistant.helpers.oidc import OIDCClient, OIDCError
+from music_assistant.helpers.pkce import pkce_challenge
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from aiohttp.pytest_plugin import AiohttpServer
+
+CLIENT_ID = "music-assistant"
+CLIENT_SECRET = "oidc-test-client-secret"
+REDIRECT_URI = "https://music.example/auth/callback"
+STATE = "w.state"
+NONCE = "nonce-of-this-sign-in"
+CODE_VERIFIER = "v" * 64
+CODE = "authorization-code"
+ACCESS_TOKEN = "oidc-test-access"
+
+
+@dataclass
+class IdentityProvider:
+    """An OpenID Connect provider whose responses a test can change."""
+
+    session: ClientSession
+    key: rsa.RSAPrivateKey
+    issuer: str = ""
+    kid: str = "first-key"
+    claim_overrides: dict[str, Any] = field(default_factory=dict)
+    missing_claims: set[str] = field(default_factory=set)
+    metadata_overrides: dict[str, Any] = field(default_factory=dict)
+    signing_key: Any = None
+    id_token: str | None = None
+    published_keys: dict[str, Any] | None = None
+    token_status: int = 200
+    token_body: bytes | None = None
+    userinfo_subject: str = "subject-1"
+    discovery_requests: int = 0
+    keys_requests: int = 0
+    token_requests: int = 0
+    userinfo_requests: int = 0
+    token_form: dict[str, str] = field(default_factory=dict)
+    token_authorization: str = ""
+
+    def sign_id_token(self) -> str:
+        """Return an ID token for the current claims, signed with the current key."""
+        now = utc().timestamp()
+        claims = {
+            "iss": self.issuer,
+            "aud": CLIENT_ID,
+            "sub": "subject-1",
+            "iat": now,
+            "exp": now + 300,
+            "nonce": NONCE,
+            "preferred_username": "listener",
+            "name": "A Listener",
+            **self.claim_overrides,
+        }
+        for name in self.missing_claims:
+            claims.pop(name, None)
+        return jwt.encode(
+            claims,
+            self.key if self.signing_key is None else self.signing_key,
+            algorithm="RS256",
+            headers={"kid": self.kid},
+        )
+
+    async def discovery(self, request: web.Request) -> web.Response:
+        """Serve the discovery document."""
+        self.discovery_requests += 1
+        return web.json_response(
+            {
+                "issuer": self.issuer,
+                "authorization_endpoint": f"{self.issuer}authorize",
+                "token_endpoint": f"{self.issuer}token",
+                "jwks_uri": f"{self.issuer}jwks",
+                "userinfo_endpoint": f"{self.issuer}userinfo",
+                "response_types_supported": ["code"],
+                "id_token_signing_alg_values_supported": ["RS256", "HS256", "none"],
+                "code_challenge_methods_supported": ["S256"],
+                "token_endpoint_auth_methods_supported": [
+                    "client_secret_basic",
+                    "client_secret_post",
+                    "none",
+                ],
+                **self.metadata_overrides,
+            }
+        )
+
+    async def keys(self, request: web.Request) -> web.Response:
+        """Serve the public key set."""
+        self.keys_requests += 1
+        if self.published_keys is not None:
+            return web.json_response(self.published_keys)
+        public_key = json_loads(jwt.algorithms.RSAAlgorithm.to_jwk(self.key.public_key()))
+        return web.json_response(
+            {"keys": [{**public_key, "kid": self.kid, "alg": "RS256", "use": "sig"}]}
+        )
+
+    async def token(self, request: web.Request) -> web.Response:
+        """Exchange the code, only for the right verifier and redirect URI."""
+        self.token_requests += 1
+        self.token_form = {key: str(value) for key, value in (await request.post()).items()}
+        self.token_authorization = request.headers.get("Authorization", "")
+        if self.token_body is not None:
+            return web.Response(
+                body=self.token_body, status=self.token_status, content_type="application/json"
+            )
+        if (
+            self.token_form.get("code_verifier") != CODE_VERIFIER
+            or self.token_form.get("redirect_uri") != REDIRECT_URI
+        ):
+            return web.json_response({"error": "invalid_grant"}, status=400)
+        return web.json_response(
+            {
+                "id_token": self.id_token or self.sign_id_token(),
+                "access_token": ACCESS_TOKEN,
+                "token_type": "Bearer",
+            },
+            status=self.token_status,
+        )
+
+    async def userinfo(self, request: web.Request) -> web.Response:
+        """Serve profile claims for the access token."""
+        self.userinfo_requests += 1
+        assert request.headers["Authorization"] == f"Bearer {ACCESS_TOKEN}"
+        return web.json_response(
+            {
+                "sub": self.userinfo_subject,
+                "preferred_username": "profile-listener",
+                "name": "Profile Name",
+                "email": "listener@example.com",
+                "email_verified": True,
+            }
+        )
+
+
+@pytest.fixture
+async def idp(aiohttp_server: AiohttpServer, tmp_path: Path) -> AsyncIterator[IdentityProvider]:
+    """Start an identity provider over HTTPS with a certificate only the test session trusts."""
+    tls_key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "localhost")])
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(tls_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(utc() - timedelta(minutes=1))
+        .not_valid_after(utc() + timedelta(days=1))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]),
+            critical=False,
+        )
+        .sign(tls_key, hashes.SHA256())
+    )
+    certificate_pem = certificate.public_bytes(serialization.Encoding.PEM)
+    certificate_path, key_path = tmp_path / "tls.pem", tmp_path / "tls.key"
+    certificate_path.write_bytes(certificate_pem)
+    key_path.write_bytes(
+        tls_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    server_ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ssl.load_cert_chain(certificate_path, key_path)
+    client_ssl = ssl.create_default_context(cadata=certificate_pem.decode())
+    async with ClientSession(connector=TCPConnector(ssl=client_ssl)) as session:
+        identity_provider = IdentityProvider(
+            session, rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        )
+        app = web.Application()
+        app.router.add_get("/issuer/.well-known/openid-configuration", identity_provider.discovery)
+        app.router.add_get("/issuer/jwks", identity_provider.keys)
+        app.router.add_post("/issuer/token", identity_provider.token)
+        app.router.add_get("/issuer/userinfo", identity_provider.userinfo)
+        server = await aiohttp_server(app, ssl=server_ssl)
+        identity_provider.issuer = str(server.make_url("/issuer/"))
+        yield identity_provider
+
+
+@pytest.fixture
+def client(idp: IdentityProvider) -> OIDCClient:
+    """Return a confidential client for the test identity provider."""
+    return OIDCClient(idp.session, idp.issuer, CLIENT_ID, CLIENT_SECRET)
+
+
+async def authenticate(client: OIDCClient, code: str = CODE) -> dict[str, Any]:
+    """Complete a sign-in with the values the authorization request was sent with."""
+    return await client.authenticate(
+        code, redirect_uri=REDIRECT_URI, nonce=NONCE, code_verifier=CODE_VERIFIER
+    )
+
+
+def sign_with(
+    idp: IdentityProvider, key: rsa.RSAPrivateKey, *, omit_kid: bool = False, **claims: Any
+) -> str:
+    """Return the provider's ID token with changed claims, signed with the given key."""
+    original = idp.sign_id_token()
+    payload = {**jwt.decode(original, options={"verify_signature": False}), **claims}
+    headers = jwt.get_unverified_header(original)
+    if omit_kid:
+        headers.pop("kid")
+    return jwt.encode(payload, key, algorithm="RS256", headers=headers)
+
+
+async def test_authorization_url_carries_pkce_nonce_state_and_scopes(
+    idp: IdentityProvider,
+) -> None:
+    """The authorization request asks for a code with PKCE S256, the nonce and openid."""
+    client = OIDCClient(idp.session, idp.issuer, CLIENT_ID, CLIENT_SECRET, scopes="profile email")
+    url = URL(
+        await client.authorization_url(
+            redirect_uri=REDIRECT_URI, state=STATE, nonce=NONCE, code_verifier=CODE_VERIFIER
+        )
+    )
+    assert url.with_query(None) == URL(f"{idp.issuer}authorize")
+    assert dict(url.query) == {
+        "response_type": "code",
+        "client_id": CLIENT_ID,
+        "redirect_uri": REDIRECT_URI,
+        "scope": "openid profile email",
+        "state": STATE,
+        "nonce": NONCE,
+        "code_challenge": pkce_challenge(CODE_VERIFIER),
+        "code_challenge_method": "S256",
+    }
+
+
+async def test_code_exchange_returns_the_verified_claims(
+    client: OIDCClient, idp: IdentityProvider
+) -> None:
+    """The code is exchanged with the verifier and Basic credentials, and the claims verify."""
+    claims = await authenticate(client)
+    assert (claims["sub"], claims["preferred_username"]) == ("subject-1", "listener")
+    assert idp.token_form["code"] == CODE
+    assert idp.token_authorization == encode_basic_auth(CLIENT_ID, CLIENT_SECRET)
+    assert "client_secret" not in idp.token_form
+    assert idp.userinfo_requests == 0
+
+
+@pytest.mark.parametrize("method", ["client_secret_post", "none"])
+async def test_registered_client_authentication_methods(idp: IdentityProvider, method: str) -> None:
+    """A client authenticates at the token endpoint the way it was registered."""
+    secret = "" if method == "none" else CLIENT_SECRET
+    client = OIDCClient(idp.session, idp.issuer, CLIENT_ID, secret, client_auth_method=method)
+    await authenticate(client)
+    assert idp.token_form["client_id"] == CLIENT_ID
+    assert ("client_secret" in idp.token_form) == (method == "client_secret_post")
+    assert not idp.token_authorization
+
+
+@pytest.mark.parametrize(
+    ("claim", "value"),
+    [
+        ("iss", "https://another-issuer.example/"),
+        ("aud", "another-client"),
+        ("aud", [CLIENT_ID, "another-client"]),
+        ("azp", "another-client"),
+        ("nonce", "another-nonce"),
+        ("nonce", "non-ascii-é"),
+        ("sub", ""),
+        ("sub", "s" * 256),
+        ("exp", 1),
+        ("iat", 999999999999),
+        ("iat", True),
+        ("at_hash", "wrong-hash"),
+        ("at_hash", "non-ascii-é"),
+        ("c_hash", "wrong-hash"),
+    ],
+)
+async def test_untrusted_id_token_claims_are_rejected(
+    client: OIDCClient, idp: IdentityProvider, claim: str, value: Any
+) -> None:
+    """A correctly signed ID token still has to be for this issuer, client and sign-in."""
+    idp.claim_overrides[claim] = value
+    with pytest.raises(OIDCError):
+        await authenticate(client)
+
+
+@pytest.mark.parametrize("claim", ["iss", "sub", "aud", "exp", "iat", "nonce"])
+async def test_required_id_token_claims_cannot_be_left_out(
+    client: OIDCClient, idp: IdentityProvider, claim: str
+) -> None:
+    """Every claim OpenID Connect requires in an ID token must be there."""
+    idp.missing_claims.add(claim)
+    with pytest.raises(OIDCError):
+        await authenticate(client)
+
+
+async def test_matching_token_hashes_are_accepted(
+    client: OIDCClient, idp: IdentityProvider
+) -> None:
+    """The at_hash and c_hash of the real access token and code verify."""
+    rs256 = jwt.get_algorithm_by_name("RS256")
+    for name, value in (("at_hash", ACCESS_TOKEN), ("c_hash", CODE)):
+        digest = rs256.compute_hash_digest(value.encode())
+        idp.claim_overrides[name] = jwt.utils.base64url_encode(digest[:16]).decode()
+    assert (await authenticate(client))["sub"] == "subject-1"
+
+
+@pytest.mark.parametrize("algorithm", ["HS256", "none"])
+async def test_symmetric_and_unsigned_id_tokens_are_rejected(
+    client: OIDCClient, idp: IdentityProvider, algorithm: str
+) -> None:
+    """Listing HS256 or none in discovery does not make such ID tokens acceptable."""
+    claims = jwt.decode(idp.sign_id_token(), options={"verify_signature": False})
+    key = "a-shared-secret-of-thirty-two-bytes!" if algorithm == "HS256" else ""
+    idp.id_token = jwt.encode(claims, key, algorithm=algorithm, headers={"kid": idp.kid})
+    with pytest.raises(OIDCError):
+        await authenticate(client)
+
+
+async def test_a_token_signed_with_another_key_is_rejected(
+    client: OIDCClient, idp: IdentityProvider
+) -> None:
+    """A matching key ID and valid claims do not replace a valid signature."""
+    idp.signing_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    with pytest.raises(OIDCError, match="signature"):
+        await authenticate(client)
+
+
+@pytest.mark.parametrize("case", ["algorithm-list", "critical-extension", "malformed"])
+async def test_unusable_id_token_headers_are_rejected(
+    client: OIDCClient, idp: IdentityProvider, case: str
+) -> None:
+    """A malformed token, an algorithm that is not a name or a critical extension is refused."""
+    headers = {
+        "algorithm-list": {"alg": ["RS256"], "kid": idp.kid},
+        "critical-extension": {"alg": "RS256", "kid": idp.kid, "crit": ["exp"]},
+    }
+    if case == "malformed":
+        idp.id_token = "not-a-jwt"
+    else:
+        encoded_header = jwt.utils.base64url_encode(json_dumps(headers[case]).encode()).decode()
+        idp.id_token = ".".join([encoded_header, *idp.sign_id_token().split(".")[1:]])
+    with pytest.raises(OIDCError):
+        await authenticate(client)
+
+
+async def test_a_sign_in_without_a_nonce_is_refused(client: OIDCClient) -> None:
+    """An empty nonce or code verifier would turn off the replay checks."""
+    with pytest.raises(ValueError, match="nonce"):
+        await client.authorization_url(
+            redirect_uri=REDIRECT_URI, state=STATE, nonce="", code_verifier=CODE_VERIFIER
+        )
+    with pytest.raises(ValueError, match="nonce"):
+        await client.authenticate(CODE, redirect_uri=REDIRECT_URI, nonce=NONCE, code_verifier="")
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"issuer": "https://another-issuer.example/"},
+        {"token_endpoint": "http://insecure.example/token"},
+        {"jwks_uri": "https://user:secret@example.com/jwks"},
+        {"userinfo_endpoint": "http://insecure.example/userinfo"},
+        {"response_types_supported": ["token"]},
+        {"code_challenge_methods_supported": ["plain"]},
+        {"token_endpoint_auth_methods_supported": ["private_key_jwt"]},
+        {"id_token_signing_alg_values_supported": ["HS256"]},
+    ],
+)
+async def test_unusable_discovery_documents_are_rejected(
+    client: OIDCClient, idp: IdentityProvider, override: dict[str, Any]
+) -> None:
+    """Discovery cannot switch issuers or turn off TLS, PKCE or the registered client auth."""
+    idp.metadata_overrides.update(override)
+    with pytest.raises(OIDCError):
+        await client.authorization_url(
+            redirect_uri=REDIRECT_URI, state=STATE, nonce=NONCE, code_verifier=CODE_VERIFIER
+        )
+    with pytest.raises(OIDCError):
+        await authenticate(client)
+    assert idp.token_requests == 0
+
+
+async def test_discovery_and_keys_are_cached(client: OIDCClient, idp: IdentityProvider) -> None:
+    """Sign-ins reuse the discovery document and key set."""
+    await authenticate(client)
+    await authenticate(client)
+    assert (idp.discovery_requests, idp.keys_requests) == (1, 1)
+
+
+@pytest.mark.parametrize("omit_kid", [False, True])
+@pytest.mark.parametrize("new_kid", [False, True])
+async def test_a_key_rotation_refreshes_the_key_set_once(
+    client: OIDCClient, idp: IdentityProvider, omit_kid: bool, new_kid: bool
+) -> None:
+    """After a rotation, a token with a new, reused or missing key ID still verifies."""
+    await authenticate(client)
+    idp.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    if new_kid:
+        idp.kid = "rotated-key"
+    idp.id_token = sign_with(idp, idp.key, omit_kid=omit_kid)
+    assert (await authenticate(client))["sub"] == "subject-1"
+    assert (idp.discovery_requests, idp.keys_requests) == (1, 2)
+
+
+async def test_forged_tokens_cannot_make_every_sign_in_fetch_the_keys(
+    client: OIDCClient, idp: IdentityProvider
+) -> None:
+    """Concurrent tokens with bad signatures share one refresh and stay rejected."""
+    await authenticate(client)
+    idp.id_token = sign_with(idp, rsa.generate_private_key(public_exponent=65537, key_size=2048))
+    results = await asyncio.gather(
+        *(authenticate(client) for _ in range(6)), return_exceptions=True
+    )
+    assert all(isinstance(result, OIDCError) for result in results)
+    assert idp.keys_requests == 2
+    idp.published_keys = {"keys": []}
+    idp.kid = "unpublished-key"
+    idp.id_token = None
+    for _ in range(3):
+        with pytest.raises(OIDCError, match="no single key"):
+            await authenticate(client)
+    assert idp.keys_requests == 2
+
+
+async def test_invalid_claims_do_not_refresh_the_keys(
+    client: OIDCClient, idp: IdentityProvider
+) -> None:
+    """A correctly signed token with a wrong audience fails without fetching the keys again."""
+    await authenticate(client)
+    idp.claim_overrides["aud"] = "another-client"
+    with pytest.raises(OIDCError):
+        await authenticate(client)
+    assert idp.keys_requests == 1
+
+
+@pytest.mark.parametrize("published", ["none", "two"])
+async def test_a_key_set_without_exactly_one_match_is_rejected(
+    client: OIDCClient, idp: IdentityProvider, published: str
+) -> None:
+    """The key that verifies a token is never guessed from several candidates."""
+    public_key = jwt.algorithms.RSAAlgorithm.to_jwk(idp.key.public_key(), as_dict=True)
+    public_key.update({"kid": idp.kid, "alg": "RS256", "use": "sig"})
+    idp.published_keys = {"keys": [] if published == "none" else [public_key, public_key]}
+    with pytest.raises(OIDCError, match="no single key"):
+        await authenticate(client)
+    assert idp.keys_requests == 2
+
+
+async def test_userinfo_fills_in_profile_claims_the_id_token_leaves_out(
+    client: OIDCClient, idp: IdentityProvider
+) -> None:
+    """Profile claims come from UserInfo only when absent from the signed ID token."""
+    idp.missing_claims.add("preferred_username")
+    claims = await authenticate(client)
+    assert claims["preferred_username"] == "profile-listener"
+    assert claims["name"] == "A Listener"
+    assert (claims["email"], claims["email_verified"]) == ("listener@example.com", True)
+    assert idp.userinfo_requests == 1
+
+
+async def test_userinfo_for_another_subject_is_rejected(
+    client: OIDCClient, idp: IdentityProvider
+) -> None:
+    """UserInfo cannot mix another account's profile into the sign-in."""
+    idp.missing_claims.add("preferred_username")
+    idp.userinfo_subject = "someone-else"
+    with pytest.raises(OIDCError, match="subject"):
+        await authenticate(client)
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (400, b'{"error": "invalid_grant"}'),
+        (302, b""),
+        (200, b"not json"),
+        (200, b'["a list"]'),
+        (200, b'{"access_token": "only-an-access-token", "token_type": "Bearer"}'),
+        (200, b'{"id_token": "x", "access_token": "y", "token_type": "mac"}'),
+        (200, b'{"id_token": "x", "access_token": "y", "token_type": "Bearer", "error": "e"}'),
+        (200, b'{"padding": "' + b"x" * (1024 * 1024) + b'"}'),
+    ],
+)
+async def test_failed_or_invalid_token_responses_raise(
+    client: OIDCClient, idp: IdentityProvider, status: int, body: bytes
+) -> None:
+    """Every way the token endpoint can fail is reported as a failed sign-in."""
+    idp.token_status, idp.token_body = status, body
+    with pytest.raises(OIDCError):
+        await authenticate(client)
+
+
+async def test_an_unreachable_provider_raises() -> None:
+    """A provider that cannot be reached is reported as a failed sign-in."""
+    async with ClientSession() as session:
+        client = OIDCClient(session, "https://127.0.0.1:9/issuer/", CLIENT_ID, CLIENT_SECRET)
+        with pytest.raises(OIDCError, match="could not be reached"):
+            await authenticate(client)
+
+
+@pytest.mark.parametrize(
+    ("issuer", "secret", "kwargs", "error"),
+    [
+        ("http://idp.example/", CLIENT_SECRET, {}, "issuer"),
+        ("https://idp.example/?tenant=1", CLIENT_SECRET, {}, "issuer"),
+        ("https://idp.example/", "", {}, "client secret"),
+        (
+            "https://idp.example/",
+            CLIENT_SECRET,
+            {"client_auth_method": "private_key_jwt"},
+            "client authentication method",
+        ),
+        ("https://idp.example/", CLIENT_SECRET, {"scopes": 'profile "email"'}, "scopes"),
+    ],
+)
+def test_invalid_client_configuration_is_rejected(
+    issuer: str, secret: str, kwargs: dict[str, Any], error: str
+) -> None:
+    """A client is only created for an https issuer, a usable auth method and valid scopes."""
+    with pytest.raises(ValueError, match=error):
+        OIDCClient(None, issuer, CLIENT_ID, secret, **kwargs)  # type: ignore[arg-type]
