@@ -109,7 +109,8 @@ def served_duration(media: PlayerMedia, stream_url: str) -> int | None:
     duration = media.duration
     if "/flow/" not in stream_url:
         duration = media.stream_duration or duration
-    return None if duration is None else round(duration)
+    # a media item without a length (an endless sound effect) carries 0
+    return round(duration) if duration else None
 
 
 def get_available_player(mass: MusicAssistant, player_id: str) -> Player | None:
