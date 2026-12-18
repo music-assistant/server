@@ -183,7 +183,7 @@ async def test_a_wav_track_is_served_as_a_file(scenario: Scenario) -> None:
     assert protocol.player is not None
     await _save(scenario, {CONF_PLAYBACK_QUALITY: Quality.LOSSLESS_UNCOMPRESSED.value})
     queue_item = QueueItem(
-        queue_id=protocol.player.player_id,
+        queue_id=scenario.mass.player_queues.queue_id_for(protocol.player.player_id),
         queue_item_id="q1",
         name="Song",
         duration=TRACK_LENGTH,
@@ -200,7 +200,7 @@ async def test_a_flac_track_is_served_as_an_hls_stream_with_its_length(scenario:
     assert protocol.player is not None
     await _save(scenario, {CONF_PLAYBACK_QUALITY: Quality.LOSSLESS_COMPRESSED.value})
     queue_item = QueueItem(
-        queue_id=protocol.player.player_id,
+        queue_id=scenario.mass.player_queues.queue_id_for(protocol.player.player_id),
         queue_item_id="q1",
         name="Song",
         duration=TRACK_LENGTH,

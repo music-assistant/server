@@ -156,10 +156,15 @@ def _queue(queue_id: str = PLAYER_ID, **values: Any) -> QueueSnapshot:
     )
 
 
-def _queue_item(**values: Any) -> QueueItem:
-    """Return an item of the player's queue."""
+def _queue_item(queue_id: str = PLAYER_ID, **values: Any) -> QueueItem:
+    """
+    Return an item of a queue.
+
+    :param queue_id: Id of the queue that holds the item.
+    :param values: Values of the item.
+    """
     item_values: dict[str, Any] = {"queue_item_id": "item_1", "name": "Item", "duration": 200}
-    return QueueItem(queue_id=PLAYER_ID, **(item_values | values))
+    return QueueItem(queue_id=queue_id, **(item_values | values))
 
 
 def _audio_source(**values: Any) -> AudioSource:
@@ -1142,7 +1147,7 @@ class TestOwnQueueWithAnIdOfItsOwn:
 
     def test_own_queue_shows_its_item(self) -> None:
         """The own queue is found under its id, and its item is the media of the player."""
-        queue = _queue(OWN_QUEUE_ID, current_item=_queue_item(name="Mine"))
+        queue = _queue(OWN_QUEUE_ID, current_item=_queue_item(OWN_QUEUE_ID, name="Mine"))
 
         state = _derive(own_queue_id=OWN_QUEUE_ID, queues={OWN_QUEUE_ID: queue})
 
@@ -2214,7 +2219,7 @@ class TestCurrentMedia:
         state = _derive(
             active_mass_source="queue_x",
             queues={
-                "queue_x": _queue("queue_x", current_item=_queue_item(name="Theirs")),
+                "queue_x": _queue("queue_x", current_item=_queue_item("queue_x", name="Theirs")),
                 PLAYER_ID: _queue(current_item=_queue_item(name="Mine")),
             },
         )
@@ -2359,7 +2364,7 @@ class TestMediaQueue:
         queues = {
             queue_id: _queue(
                 queue_id,
-                current_item=_queue_item(),
+                current_item=_queue_item(queue_id),
                 item_image_url=f"http://img/{queue_id}.jpg",
             )
             for queue_id in (PLAYER_ID, "queue_x")
