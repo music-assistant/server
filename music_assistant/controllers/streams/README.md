@@ -392,6 +392,7 @@ The traits are properties of a player's protocol (`PlayerProtocol`, `Delivery` a
 - A track gets the length an earlier stream measured: every stream that decodes a track from its start to its end keeps what it measured for a year, under the uri of the provider's item (`store_measured_duration` in `helpers/audio.py`). It is looked up while the source is opened and never waited for, and it stands over the length ffmpeg reads, which can be rounded to whole seconds or a little off.
 - Only a length ffmpeg reads that is more than `MEASURED_LENGTH_TOLERANCE_SECONDS` (in `source_length.py`) from the measured one stands over it: the audio behind the item is another then (a replaced file, another version of the track), and the stream that decodes it to its end replaces the measured length.
 - A stream that starts at a position its seek only lands near (a seek by byte offset, or one the source takes itself) gets neither the length ffmpeg reads nor a measured one: such a stream may hold more audio than the length of the whole item leaves from that position.
+- A source that ffmpeg loops (`-stream_loop` in its input args: an ambient sound, an HLS station) gets no length from ffmpeg, which reports the length of one pass of its input (`FFMpeg.parsed_duration` stays None).
 
 ### A Track as a File
 

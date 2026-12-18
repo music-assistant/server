@@ -242,9 +242,13 @@ def test_a_track_played_from_its_start_gets_its_duration(url: str) -> None:
     assert served_duration(media, url) == 198
 
 
-def test_media_without_a_duration_has_none() -> None:
+@pytest.mark.parametrize("url", [_FLOW_URL, _SINGLE_URL], ids=["flow", "single_item"])
+@pytest.mark.parametrize("duration", [None, 0], ids=["none", "zero"])
+def test_media_without_a_duration_has_none(url: str, duration: float | None) -> None:
     """A radio station or other endless stream has no duration to tell."""
-    assert served_duration(PlayerMedia(uri="library://radio/1"), _FLOW_URL) is None
+    media = PlayerMedia(uri="library://radio/1", duration=duration)
+
+    assert served_duration(media, url) is None
 
 
 @pytest.mark.parametrize(

@@ -1462,6 +1462,36 @@ async def test_abort_survives_send_signal_racing_process_exit() -> None:
     assert ffmpeg.closed
 
 
+# -- _log_reader_task (source duration) --
+
+
+@pytest.mark.parametrize(
+    ("extra_input_args", "expected_duration"),
+    [([], 30.0), (["-stream_loop", "-1"], None)],
+)
+async def test_log_reader_takes_no_duration_from_a_looping_input(
+    extra_input_args: list[str], expected_duration: float | None
+) -> None:
+    """The duration of an input is parsed, unless it loops: then it is that of one pass."""
+    ffmpeg = FFMpeg(
+        audio_input="-",
+        input_format=_PCM_FORMAT,
+        output_format=_PCM_FORMAT,
+        extra_input_args=extra_input_args,
+    )
+
+    async def fake_stderr() -> AsyncGenerator[str]:
+        yield "[mp3 @ 0x7c91010000] Estimating duration from bitrate, this may be inaccurate"
+        yield "  Duration: 00:00:30.00, start: 0.000000, bitrate: 1103 kb/s"
+
+    ffmpeg.iter_stderr = fake_stderr  # type: ignore[method-assign]
+
+    await ffmpeg._log_reader_task()
+
+    assert ffmpeg.parsed_duration == expected_duration
+    assert ffmpeg.duration_estimated is (expected_duration is not None)
+
+
 # -- _log_reader_task (relayed ffmpeg lines) --
 
 

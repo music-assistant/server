@@ -149,6 +149,8 @@ class FFMpeg(AsyncProcess):
         self._log_line_handler = log_line_handler
         self.concat_error = False  # switch to True if concat demuxer fails on MultiPartFiles
         self._uses_concat_demuxer = "concat" in (extra_input_args or [])
+        # a looping input reports the length of one pass, not the length of the stream
+        self._loops_input = "-stream_loop" in (extra_input_args or [])
         # Audio format details for the input and output stream as detected from ffmpeg's
         # own stderr probe output. input_stream_info is also mirrored onto self.input_format
         # so callers that share the AudioFormat (e.g. streamdetails) pick up the corrected
@@ -156,7 +158,7 @@ class FFMpeg(AsyncProcess):
         self.input_stream_info: FFMpegStreamInfo | None = None
         self.output_stream_info: FFMpegStreamInfo | None = None
         # Source duration in seconds as detected from the ffmpeg input log line,
-        # or None if not yet parsed / not reported (e.g. live radio streams).
+        # or None if not yet parsed / not reported (e.g. live radio streams) or the input loops.
         self.parsed_duration: float | None = None
         # ffmpeg only guessed the duration from the bitrate, as it does without a header
         self.duration_estimated = False
@@ -279,9 +281,9 @@ class FFMpeg(AsyncProcess):
 
             # Source duration is reported separately from the stream info. Useful when
             # the provider didn't supply one (some podcast feeds report total_time=0).
-            if "Estimating duration from bitrate" in line:
+            if "Estimating duration from bitrate" in line and not self._loops_input:
                 self.duration_estimated = True
-            if self.parsed_duration is None:
+            if self.parsed_duration is None and not self._loops_input:
                 duration = parse_ffmpeg_duration(line)
                 if duration is not None:
                     self.parsed_duration = duration
