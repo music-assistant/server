@@ -1891,11 +1891,11 @@ class StreamsController(CoreController):
         session_id = request.match_info["session_id"]
         if (
             request.method == "GET"
-            and request.headers.get("Range")
-            and (range_start := request.http_range.start)
             and (stream_sent := self._queue_stream_requests.stream_bytes_sent(player_id))
             and stream_sent[0] == request.path
-            and range_start <= stream_sent[1]
+            and request.headers.get("Range")
+            # a suffix range (bytes=-N) has a negative start: a probe of the end, no continuation
+            and 0 < (range_start := request.http_range.start or 0) <= stream_sent[1]
             and self.mass.player_queues.restart_lost_flow_stream(
                 queue_id, session_id, queue_item_id=queue_item_id
             )

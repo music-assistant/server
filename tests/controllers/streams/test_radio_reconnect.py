@@ -54,7 +54,10 @@ def _reconnect(
     request.path = path
     request.headers = {}
     if range_start is not None:
-        request.headers = {"Range": f"bytes={range_start}-"}
+        # a negative start is a suffix range: the last bytes of the stream
+        request.headers = {
+            "Range": f"bytes={range_start}" if range_start < 0 else f"bytes={range_start}-"
+        }
         request.http_range = slice(range_start, None)
     return controller, request
 
@@ -93,13 +96,23 @@ async def test_past_the_restart_limit_a_radio_continuation_gets_a_new_stream() -
         (0, (ITEM_PATH, BYTES_SENT), "GET", MediaType.RADIO),
         # more than the player was ever sent
         (BYTES_SENT + 1, (ITEM_PATH, BYTES_SENT), "GET", MediaType.RADIO),
+        # a probe of the end of the stream
+        (-128, (ITEM_PATH, BYTES_SENT), "GET", MediaType.RADIO),
         # the player got another stream than the one it asks for
         (1000, (OTHER_ITEM_PATH, BYTES_SENT), "GET", MediaType.RADIO),
         (BYTES_SENT, (ITEM_PATH, BYTES_SENT), "HEAD", MediaType.RADIO),
         # a track ends by itself: its Range requests are no continuation of a lost stream
         (BYTES_SENT, (ITEM_PATH, BYTES_SENT), "GET", MediaType.TRACK),
     ],
-    ids=["no_range", "range_from_start", "beyond_bytes_sent", "another_stream", "probe", "track"],
+    ids=[
+        "no_range",
+        "range_from_start",
+        "beyond_bytes_sent",
+        "suffix_range",
+        "another_stream",
+        "probe",
+        "track",
+    ],
 )
 async def test_a_request_that_continues_no_lost_radio_stream_is_served(
     range_start: int | None, sent: tuple[str, int], method: str, media_type: MediaType
