@@ -36,31 +36,29 @@ def test_target_starts_long_track_preset_one() -> None:
 
 
 def test_target_starts_long_track_thorough_evenly_spaced() -> None:
-    """Long track + Thorough → 8 windows from skip mark to track tail."""
+    """Thorough leaves the final 15 seconds out when all eight windows fit."""
     duration = 240.0
     result = compute_clap_target_starts(duration, 8, SR)
     assert len(result) == 8
     assert result[0] == CLAP_SKIP_SECONDS * SR
-    assert result[-1] == int((duration - CLAP_WINDOW_SECONDS) * SR)
-    assert all(result[i] < result[i + 1] for i in range(7))
+    assert result[-1] + CLAP_WINDOW_SECONDS * SR == 225 * SR
+    assert all(result[i + 1] - result[i] >= CLAP_WINDOW_SECONDS * SR for i in range(7))
 
 
 def test_target_starts_short_track_caps_effective_n() -> None:
-    """A 60s track can only fit 2 non-overlapping 7s windows past the 45s skip."""
-    sr = SR
-    result = compute_clap_target_starts(60.0, 8, sr)
-    assert len(result) == 2
-    assert result[0] == CLAP_SKIP_SECONDS * sr
-    assert result[1] == int((60.0 - CLAP_WINDOW_SECONDS) * sr)
+    """Thorough trims only the spare second rather than losing the second window."""
+    assert compute_clap_target_starts(60.0, 8, SR) == [45 * SR, 52 * SR]
 
 
 def test_target_starts_balanced_preset_three_windows_long_track() -> None:
-    """Balanced preset (N=3) returns 3 evenly spaced starts on a long track."""
-    duration = 120.0
-    result = compute_clap_target_starts(duration, 3, SR)
-    assert len(result) == 3
-    assert result[0] == CLAP_SKIP_SECONDS * SR
-    assert result[-1] == int((duration - CLAP_WINDOW_SECONDS) * SR)
+    """Balanced fits three complete windows between 15% and 85% of the track."""
+    assert compute_clap_target_starts(120.0, 3, SR) == [18 * SR, 56 * SR + SR // 2, 95 * SR]
+
+
+def test_target_starts_balanced_short_track() -> None:
+    """Balanced keeps the single-window fallback and the capped two-window budget."""
+    assert compute_clap_target_starts(58.0, 3, SR) == [45 * SR]
+    assert compute_clap_target_starts(60.0, 3, SR) == [9 * SR, 44 * SR]
 
 
 def test_target_starts_exactly_skip_plus_window_collapses_to_single() -> None:
