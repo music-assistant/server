@@ -224,8 +224,8 @@ class WebserverController(CoreController):
         """Initialize instance."""
         super().__init__(mass)
         self._server = Webserver(self.logger, enable_dynamic_routes=True)
-        # WebRTC channel name -> (path, method) of the dynamic route it is bridged to
-        self._webrtc_channel_routes: dict[str, tuple[str, str]] = {}
+        # WebRTC channel name -> (GET path, accepts the bare name as a fixed label)
+        self._webrtc_channel_routes: dict[str, tuple[str, bool]] = {}
         self.clients: set[WebsocketClientHandler] = set()
         # The Sendspin connections this webserver forwards, keyed on the socket address
         # each was dialed from
@@ -614,6 +614,7 @@ class WebserverController(CoreController):
         method: str = "*",
         *,
         webrtc_channel: str | None = None,
+        fixed_webrtc_label: bool = False,
     ) -> Callable[[], None]:
         """
         Register a dynamic route on the webserver, returns a callback that unregisters it.
@@ -624,7 +625,12 @@ class WebserverController(CoreController):
         :param webrtc_channel: Name under which remote access clients may open this WebSocket
             route, with data channel label ``ws:<name>:<unique id>``. The route then must serve
             GET on a fixed path, and the name must be unique and must not contain a colon.
+        :param fixed_webrtc_label: Also accept the bare name for existing clients. All labels
+            for this route share one channel slot per session.
         """
+        if fixed_webrtc_label and webrtc_channel in (None, "ma-api", "sendspin", "http_proxy"):
+            msg = f"Invalid fixed WebRTC channel name {webrtc_channel!r}"
+            raise ValueError(msg)
         if webrtc_channel is None:
             return self._server.register_dynamic_route(path, handler, method)
         if not webrtc_channel or ":" in webrtc_channel:
@@ -637,12 +643,12 @@ class WebserverController(CoreController):
             msg = f"WebRTC channel {webrtc_channel} already registered."
             raise RuntimeError(msg)
         remove_route = self._server.register_dynamic_route(path, handler, method)
-        route = (path, method)
+        route = (path, fixed_webrtc_label)
         self._webrtc_channel_routes[webrtc_channel] = route
 
         def _remove() -> None:
-            remove_route()
-            if self._webrtc_channel_routes.get(webrtc_channel) == route:
+            if self._webrtc_channel_routes.get(webrtc_channel) is route:
+                remove_route()
                 del self._webrtc_channel_routes[webrtc_channel]
 
         return _remove
@@ -656,8 +662,13 @@ class WebserverController(CoreController):
         """
         self._server.unregister_dynamic_route(path, method)
         for name, route in list(self._webrtc_channel_routes.items()):
-            if route == (path, method):
+            if method == "GET" and route[0] == path:
                 del self._webrtc_channel_routes[name]
+
+    def is_fixed_webrtc_label(self, name: str) -> bool:
+        """Return whether the registered route uses one fixed channel label per session."""
+        route = self._webrtc_channel_routes.get(name)
+        return route is not None and route[1]
 
     def get_webrtc_channel_route(self, session_id: str, name: str) -> str | None:
         """

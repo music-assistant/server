@@ -55,8 +55,6 @@ if TYPE_CHECKING:
 # The client connects here to push its audio; the announcement itself is served from
 # the stream server, whose route only ever carries the session id.
 LIVE_ANNOUNCEMENT_ROUTE = "/live_announcement"
-# Remote access clients reach the route over a WebRTC data channel registered under this name.
-LIVE_ANNOUNCEMENT_WEBRTC_CHANNEL = "live_announcement"
 LIVE_ANNOUNCEMENT_STREAM_PATH = "/live_announcement/{session_id}.wav"
 
 # Live audio is always uncompressed 16-bit PCM; only the rate and channel count vary,
@@ -193,7 +191,8 @@ class LiveAnnouncementManager:
             LIVE_ANNOUNCEMENT_ROUTE,
             self.handle_ws,
             "GET",
-            webrtc_channel=LIVE_ANNOUNCEMENT_WEBRTC_CHANNEL,
+            webrtc_channel="live_announcement",
+            fixed_webrtc_label=True,
         )
 
     async def close(self) -> None:

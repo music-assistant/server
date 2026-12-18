@@ -1638,15 +1638,12 @@ async def test_live_announcement_channel_bridges_to_the_webserver(
     """A live announcement channel reaches the webserver route that takes the audio."""
     http_session = _FakeHttpSession()
     sendspin_forwarding = Mock()
-    gateway = _routing_gateway(
+    gateway = _live_announcement_gateway(
         cert_pems,
         http_session,
+        "announce-session",
         local_ws_url=local_ws_url,
         sendspin_forwarding_callback=sendspin_forwarding,
-    )
-    # the webserver resolves the name the live announcement route registered
-    gateway._websocket_route_callback = lambda _session_id, name: (
-        "/live_announcement" if name == "live_announcement" else None
     )
     _session, pc = _register_routed_session(gateway, "announce-session")
     channel = _FakeBidiChannel(label="live_announcement")
@@ -1876,10 +1873,14 @@ LIVE_ANNOUNCEMENT_URL = "ws://127.0.0.1:8095/live_announcement"
 
 
 def _live_announcement_gateway(
-    cert_pems: tuple[str, str], http_session: _FakeHttpSession, signed_in_session: str
+    cert_pems: tuple[str, str],
+    http_session: _FakeHttpSession,
+    signed_in_session: str,
+    **kwargs: Any,
 ) -> WebRTCGateway:
     """Create a routing gateway where only the given session may open live_announcement."""
-    gateway = _routing_gateway(cert_pems, http_session)
+    gateway = _routing_gateway(cert_pems, http_session, **kwargs)
+    gateway._is_fixed_label = lambda name: name == "live_announcement"
     gateway._websocket_route_callback = lambda session_id, name: (
         "/live_announcement"
         if name == "live_announcement" and session_id == signed_in_session
@@ -1888,30 +1889,44 @@ def _live_announcement_gateway(
     return gateway
 
 
+@pytest.mark.parametrize(
+    ("first_label", "second_label"),
+    [
+        ("live_announcement", "live_announcement"),
+        ("live_announcement", "ws:live_announcement:2"),
+        ("ws:live_announcement:1", "live_announcement"),
+        ("ws:live_announcement:1", "ws:live_announcement:2"),
+    ],
+)
 async def test_a_session_holds_one_live_announcement_channel_at_a_time(
     cert_pems: tuple[str, str],
+    first_label: str,
+    second_label: str,
 ) -> None:
     """A second live_announcement is refused while one is open; once it ends, a new one opens."""
     http_session = _FakeHttpSession()
     gateway = _live_announcement_gateway(cert_pems, http_session, "announce-session")
     session, pc = _register_routed_session(gateway, "announce-session")
-    first = _FakeBidiChannel(label="live_announcement")
+    first = _FakeBidiChannel(label=first_label)
     pc.offer_channel(_FakeBidiChannel())
     pc.offer_channel(first)
     try:
         await _wait_for(lambda: LIVE_ANNOUNCEMENT_URL in http_session.websockets)
         local_ws = http_session.websockets[LIVE_ANNOUNCEMENT_URL]
 
-        second = _FakeBidiChannel(label="live_announcement")
+        second = _FakeBidiChannel(label=second_label)
         pc.offer_channel(second)
-        await _wait_for(lambda: second.closed)
+        await _wait_for(
+            lambda: second.closed or http_session.dialed.count(LIVE_ANNOUNCEMENT_URL) > 1
+        )
+        assert second.closed
         assert first.closed is False
 
         # the clip ends: the bridge goes, the session stays and a new clip can start
         first.close()
         await _wait_for(lambda: local_ws.closed and "live_announcement" not in session.channels)
         assert "announce-session" in gateway.sessions
-        pc.offer_channel(_FakeBidiChannel(label="live_announcement"))
+        pc.offer_channel(_FakeBidiChannel(label=second_label))
         await _wait_for(lambda: "live_announcement" in session.channels)
         await _wait_for(lambda: http_session.dialed.count(LIVE_ANNOUNCEMENT_URL) == 2)
     finally:

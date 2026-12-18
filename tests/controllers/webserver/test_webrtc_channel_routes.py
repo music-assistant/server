@@ -41,6 +41,7 @@ async def test_a_channel_route_is_found_on_the_webserver(
     webserver.register_dynamic_route("/viz", _handler, "GET", webrtc_channel="viz")
 
     assert webserver.get_webrtc_channel_route(_SESSION, "viz") == "/viz"
+    assert not webserver.is_fixed_webrtc_label("viz")
     assert "GET./viz" in _route_keys(webserver)
     # a route without a channel name is not reachable over remote access
     webserver.register_dynamic_route("/plain", _handler, "GET")
@@ -123,6 +124,18 @@ async def test_a_session_that_has_not_signed_in_gets_no_channel_route(
     assert webserver.get_webrtc_channel_route(session_id, "viz") is None
 
 
+@pytest.mark.parametrize("name", [None, "ma-api", "sendspin", "http_proxy"])
+async def test_fixed_label_requires_a_non_reserved_name(
+    webserver: WebserverController, name: str | None
+) -> None:
+    """A fixed label must not shadow an existing transport channel."""
+    with pytest.raises(ValueError, match="fixed WebRTC channel"):
+        webserver.register_dynamic_route(
+            "/clip", _handler, "GET", webrtc_channel=name, fixed_webrtc_label=True
+        )
+    assert not _route_keys(webserver)
+
+
 @pytest.mark.usefixtures("signed_in")
 async def test_live_announcements_own_their_webrtc_channel(
     webserver: WebserverController,
@@ -132,9 +145,11 @@ async def test_live_announcements_own_their_webrtc_channel(
 
     for _reload in range(2):
         manager.setup()
+        assert webserver.is_fixed_webrtc_label("live_announcement")
         assert webserver.get_webrtc_channel_route(_SESSION, "live_announcement") == (
             "/live_announcement"
         )
         await manager.close()
+        assert not webserver.is_fixed_webrtc_label("live_announcement")
         assert webserver.get_webrtc_channel_route(_SESSION, "live_announcement") is None
         assert "GET./live_announcement" not in _route_keys(webserver)

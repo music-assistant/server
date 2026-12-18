@@ -246,6 +246,7 @@ class RemoteAccessManager:
             # Pass callback to bind the player on a session's Sendspin channel to its API channel
             sendspin_forwarding_callback=self._forwarded_sendspin_connection,
             websocket_route_callback=self.webserver.get_webrtc_channel_route,
+            is_fixed_label=self.webserver.is_fixed_webrtc_label,
         )
 
         try:

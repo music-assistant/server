@@ -344,26 +344,24 @@ Remote access enables users to connect to their Music Assistant instance from an
 ### Data Channels
 
 A single remote session multiplexes several WebRTC data channels over one peer connection.
-The gateway routes each incoming channel by its label through a label -> handler table, with
-two kinds of handlers:
+The gateway routes each incoming channel by its label:
 
 - **Bridged**: the channel is pumped both ways to a local WebSocket
   - `sendspin`: the built-in Sendspin server (web player)
 - **Served in-process**: handled by the gateway itself, without a local WebSocket
   - `http_proxy`: proxied HTTP requests (album art and other assets)
-- **Registered by a provider**: a `ws:<name>:<unique id>` channel is bridged to the WebSocket
+- **Registered routes**: a `ws:<name>:<unique id>` channel is bridged to the WebSocket
   route registered with `register_dynamic_route(..., webrtc_channel=<name>)`. The MilkDrop
   visualizer registers `milkdrop_visualizer` this way. The registration lives on the webserver,
   so it holds whether remote access is on or not and survives a gateway restart; the gateway
   looks the name up each time a channel opens, and only for a session whose API channel has
-signed in. Only the name picks the route, the unique id
-  lets one session hold several of these channels at once. A label with an unknown name or no
+  signed in. The name picks the route. By default, distinct IDs let one session hold several
+  channels for the same route at once. A label with an unknown name or no
   id is refused, also when it is the first channel of the session. The route authenticates
   the client itself, as it does for a local connection.
-- **Legacy fixed label**: `live_announcement` is what deployed frontends open for a live
-  announcement. The gateway resolves it like `ws:live_announcement:<id>`, to the route the
-  streams controller registers under that name, with the same sign-in check. Only one such
-  channel per session can be open at a time. New routes do not get a fixed label.
+- **Fixed label**: live announcements opt into `fixed_webrtc_label=True` for deployed clients.
+  `live_announcement` and `ws:live_announcement:<id>` share one slot per signed-in session.
+  Closing either frees the slot for the next announcement.
 
 When one of these channels or its local WebSocket closes, only that channel is torn down and
 the session stays up.
