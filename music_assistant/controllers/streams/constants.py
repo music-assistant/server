@@ -231,6 +231,12 @@ REALTIME_COLD_START_MAX_REMAINING: Final[int] = 60
 # Streams of a player that start within this long after its last DSP save follow later DSP changes
 DSP_LIVE_AFTER_SAVE_SECONDS: Final[float] = 300.0
 
+# The latest a DSP change that a playing stream takes without a restart may be heard: the head
+# start the player holds, and a margin for a player that reports its position coarsely. A stream
+# the player holds more of (it paused without closing the stream, or reports a position that
+# sticks) restarts for the change instead, which is heard sooner
+DSP_LIVE_MAX_HEARD_IN_SECONDS: Final[float] = STREAM_HEAD_START[PacingProfile.BUFFERED] + 5.0
+
 
 def output_pace(profile: PacingProfile) -> tuple[float, float, float]:
     """Return the pace, the head start in seconds and the catch-up pace of a stream of a profile."""

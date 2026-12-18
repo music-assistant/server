@@ -15,7 +15,10 @@ from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.controllers.streams.audio import LiveDspAnswer, StreamsAudio
-from music_assistant.controllers.streams.constants import DSP_LIVE_AFTER_SAVE_SECONDS
+from music_assistant.controllers.streams.constants import (
+    DSP_LIVE_AFTER_SAVE_SECONDS,
+    DSP_LIVE_MAX_HEARD_IN_SECONDS,
+)
 from music_assistant.helpers.filter_handover import FilterHandover, _FilterProcess
 
 if TYPE_CHECKING:
@@ -156,6 +159,40 @@ async def test_a_dsp_change_is_heard_when_the_player_plays_the_frame_it_starts_a
         stored[0] = DSP
 
         assert await audio.hand_over_dsp("player-1") == 502.0
+
+
+@pytest.mark.parametrize(
+    ("heard_in", "taken"),
+    [
+        pytest.param(11.0, True, id="the head start the player holds"),
+        pytest.param(DSP_LIVE_MAX_HEARD_IN_SECONDS, True, id="at the bound"),
+        pytest.param(41.0, False, id="a player that paused without closing the stream"),
+    ],
+)
+async def test_a_dsp_change_heard_later_than_the_bound_restarts(
+    monkeypatch: pytest.MonkeyPatch, heard_in: float, taken: bool
+) -> None:
+    """A change the player would hear long after the head start restarts, which is sooner."""
+    audio, stored = _audio(DSPConfig(enabled=False, filters=[GAIN]))
+    audio.mark_dsp_live("player-1")
+    now = audio.mass.loop.time()
+
+    async def _hand_over(_handover: FilterHandover, _filter_params: Any) -> int:
+        return 0
+
+    monkeypatch.setattr(FilterHandover, "hand_over", _hand_over)
+
+    def get_plan() -> Any:
+        return audio.get_player_output_plan("player-1", PCM_FORMAT, PCM_FORMAT)
+
+    stream, _rest = audio.get_live_dsp_stream(
+        _tone(), get_plan(), get_plan, heard_at=lambda seconds: now + heard_in + seconds
+    )
+    async with _playing(stream) as received:
+        await _peak_of_next(received)
+        stored[0] = DSP
+
+        assert await audio.hand_over_dsp("player-1") == (now + heard_in if taken else None)
 
 
 @pytest.mark.parametrize(

@@ -111,6 +111,7 @@ from music_assistant.controllers.streams.constants import (
     CONF_ALLOW_CROSSFADE_SAME_ALBUM,
     DEFAULT_VOLUME_NORMALIZATION_MODE,
     DSP_LIVE_AFTER_SAVE_SECONDS,
+    DSP_LIVE_MAX_HEARD_IN_SECONDS,
     HLS_RADIO_INPUT_BURST,
     HLS_RADIO_INPUT_CATCHUP,
     HLS_RADIO_SEGMENT_RETRIES,
@@ -5883,7 +5884,11 @@ class StreamsAudio:
                 return LiveDspAnswer(taken=False)
             if frame is None or heard_at is None:
                 return LiveDspAnswer(taken=True)
-            return LiveDspAnswer(True, heard_at(frame / handover.input_format.sample_rate))
+            heard = heard_at(frame / handover.input_format.sample_rate)
+            if heard is not None and heard - self.mass.loop.time() > DSP_LIVE_MAX_HEARD_IN_SECONDS:
+                # the player holds far more of the stream than its head start
+                return LiveDspAnswer(taken=False)
+            return LiveDspAnswer(True, heard)
 
         async def _hand_over(changed_id: str) -> LiveDspAnswer | None:
             return await _follow_plan() if changed_id == dsp_config_id else None
