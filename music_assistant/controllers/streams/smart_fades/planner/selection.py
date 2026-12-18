@@ -18,6 +18,7 @@ import logging
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from statistics import fmean
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
 from music_assistant.controllers.streams.smart_fades.helpers import (
@@ -26,10 +27,12 @@ from music_assistant.controllers.streams.smart_fades.helpers import (
 )
 from music_assistant.controllers.streams.smart_fades.models import (
     DRESSED_STYLES,
+    TransitionPlan,
     TransitionStyle,
 )
+from music_assistant.controllers.streams.smart_fades.vocal import SHORT_FADE_SECONDS
 
-from .candidates import Candidate, _both_decks_kick, _covered_seconds
+from .candidates import Candidate, _both_decks_kick, _covered_seconds, _quiet_over
 from .context import TransitionContext
 from .policies import (
     VOCAL_PICKUP_SECONDS,
@@ -171,8 +174,11 @@ class CandidateSelector:
     ) -> ScoredCandidate:
         """Prefer a clearer handover when it outweighs the original length advantage."""
         original = winner.candidate
-        penalty = overlap_penalty(original, ctx)
-        if not penalty or len(survivors) == 1:
+        if ctx.segue is None or len(survivors) == 1:
+            return winner
+        # A later rise can only reduce the penalty. Skip smoothing the whole
+        # track when even an immediate start would leave the winner alone.
+        if not overlap_penalty(original, ctx, rise=0.0):
             return winner
         # A ramp with no beat to match can still be rebuilt with different timings.
         if original.plan.tempo_plan and not _both_decks_kick(ctx, original.plan):
@@ -185,13 +191,18 @@ class CandidateSelector:
             MIX_OUT_ENERGY_FRACTION,
             incoming.beats_per_bar,
         )
+        penalty = overlap_penalty(original, ctx, rise)
+        if not penalty:
+            return winner
         entry = ctx.natural_entry
         if not entry and original.plan.style is TransitionStyle.SEGUE:
             # Without a groove, keep the outgoing track until the intro builds
             # or its quiet part fits before the midpoint of the fade.
-            assert ctx.segue is not None
             entry = 2 * ctx.segue.quiet_head
         entry = min(rise, entry)
+        if ctx.natural_entry and original.plan.style is TransitionStyle.SEGUE:
+            # The outgoing song needs to carry the intro before its own quiet tail.
+            entry += ctx.segue.quiet_tail
         best = winner
         best_cost = winner.total_penalty + penalty
         for other in survivors:
@@ -199,8 +210,10 @@ class CandidateSelector:
                 continue
             if not _comparable_overlap(original, other.candidate, ctx, entry):
                 continue
-            cost = other.total_penalty + overlap_penalty(other.candidate, ctx)
-            if cost < best_cost:
+            cost = other.total_penalty + overlap_penalty(other.candidate, ctx, rise)
+            if cost < best_cost and _supports_handover(
+                original.plan, other.candidate.plan, ctx, rise
+            ):
                 best, best_cost = other, cost
         if best is winner:
             return winner
@@ -319,6 +332,66 @@ def _comparable_overlap(
         and skipped_opening_vocals(ctx, start, cue) > VOCAL_PICKUP_SECONDS
         and _covered_seconds(vocals.windows, 0.0, start)
         <= VocalTruncationPolicy.max_truncated_vocal
+    )
+
+
+def _supports_handover(
+    plan: TransitionPlan, alt: TransitionPlan, ctx: TransitionContext, rise: float
+) -> bool:
+    """Check what would carry the music at the end of a shorter overlap."""
+    duration = alt.crossfade_duration
+    if duration >= plan.crossfade_duration:
+        return True
+    cue = plan.fadein_trim_start or 0.0
+    start = alt.fadein_trim_start or 0.0
+    original = cue + plan.crossfade_duration
+    finish = start + duration
+    if plan.style is TransitionStyle.SEGUE:
+        return finish >= rise or not _quiet_over(
+            ctx.incoming.analysis, finish - duration / 3, finish
+        )
+    if plan.style is TransitionStyle.FILTER_OUT:
+        return start != cue or not _supports_last_line(plan, ctx, start + duration / 3)
+
+    incoming = ctx.incoming
+    bar = incoming.beats_per_bar * 60.0 / incoming.bpm
+    # A loud opening can precede the groove by several bars.
+    if finish + bar < ctx.natural_entry <= original + bar:
+        return False
+    rms = incoming.analysis.rms_energy
+    length = incoming.analysis.duration
+    if plan.style is not TransitionStyle.BLEND or not rms or not length:
+        return True
+
+    # Compare the same song at full gain, including the first beats it plays alone.
+    step = length / len(rms)
+
+    def level(at: float) -> float:
+        first = max(0, int((at - bar / 2) / step))
+        last = max(first + 1, int((at + bar / 2) / step))
+        return fmean(rms[first:last]) if first < len(rms) else 0.0
+
+    return level(finish) >= MIX_OUT_ENERGY_FRACTION * level(original)
+
+
+def _supports_last_line(plan: TransitionPlan, ctx: TransitionContext, half_gain: float) -> bool:
+    """Keep a short filter sweep under a lone closing phrase that has room to finish."""
+    assert ctx.segue is not None
+    out, inc = ctx.vocal_out_scoring, ctx.vocal_in_scoring
+    if (
+        not ctx.vocal_collision_reliable
+        or not out
+        or not inc
+        or plan.crossfade_duration > SHORT_FADE_SECONDS
+    ):
+        return False
+    end = plan.outgoing_end
+    cue = plan.fadein_trim_start or 0.0
+    return (
+        _covered_seconds(out.windows, end - plan.crossfade_duration, end) > VOCAL_PICKUP_SECONDS
+        and _covered_seconds(inc.windows, cue, cue + plan.crossfade_duration)
+        <= VOCAL_PICKUP_SECONDS
+        and (out.last_end() <= end - VOCAL_PICKUP_SECONDS or half_gain < ctx.segue.quiet_head)
     )
 
 

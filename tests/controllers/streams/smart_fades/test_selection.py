@@ -462,6 +462,29 @@ class TestOverlapChoice:
 
         assert _pick(ctx, long, short).candidate is long
 
+    def test_keep_a_delayed_groove_after_an_early_rise(self) -> None:
+        """A loud pickup can land several bars before the drums arrive."""
+        ctx = dataclasses.replace(_overlap_context("F#"), natural_entry=14.0)
+        ctx.incoming.analysis.rms_energy = [0.2] + [1.0] * 59
+        ctx.incoming.analysis.duration = 60.0
+        long = build_test_candidate(duration=16.0, fade_end=45.0)
+        short = build_test_candidate(duration=8.0, fade_end=45.0, bars=4)
+
+        assert _pick(ctx, long, short).candidate is long
+        assert _pick(dataclasses.replace(ctx, natural_entry=10.0), long, short).candidate is short
+
+    def test_blend_hands_over_in_a_break(self) -> None:
+        """Measure the bar at full incoming gain relative to the original handover."""
+        ctx = _overlap_context("F#")
+        ctx.incoming.analysis.duration = 60.0
+        ctx.incoming.analysis.rms_energy = [1.0] * 10 + [0.3] * 2 + [1.0] * 48
+        long = build_test_candidate(duration=16.0, fade_end=45.0, fadein_trim=3.0)
+        short = build_test_candidate(duration=8.0, fade_end=45.0, bars=4, fadein_trim=3.0)
+
+        assert _pick(ctx, long, short).candidate is long
+        ctx.incoming.analysis.rms_energy = [0.3] * 60
+        assert _pick(ctx, long, short).candidate is short
+
     def test_count_only_the_loud_part_of_a_distant_key_overlap(self) -> None:
         """Either track can be quiet for much of the overlap."""
         ctx = dataclasses.replace(
@@ -514,6 +537,25 @@ class TestOverlapChoice:
 
         assert _pick(ctx, long, short).candidate is short
         assert _pick(dataclasses.replace(ctx, fade_onset=27.0), long, short).candidate is long
+
+    def test_a_quiet_intro_leaves_room_for_the_last_line(self) -> None:
+        """An exposed line needs no shorter fade when the incoming sound is still quiet."""
+        ctx = dataclasses.replace(_overlap_context(), vocal_out_scoring=VocalMask([(39.0, 42.0)]))
+        ctx.incoming.analysis.duration = 60.0
+        ctx.incoming.analysis.rms_energy = [0.4] * 15 + [1.0] * 45
+        long = build_test_candidate(duration=16.0, fade_end=45.0)
+        short = build_test_candidate(duration=8.0, fade_end=45.0, bars=4)
+
+        assert _pick(ctx, long, short).candidate is long
+
+    def test_a_quiet_outro_leaves_room_for_the_opening_line(self) -> None:
+        """Only the part sung against the energetic outro risks being buried."""
+        ctx = dataclasses.replace(_overlap_context(), vocal_in_scoring=VocalMask([(2.0, 5.0)]))
+        long = build_test_candidate(duration=16.0, fade_end=45.0)
+        short = build_test_candidate(duration=8.0, fade_end=45.0, bars=4)
+
+        assert _pick(ctx, long, short).candidate is short
+        assert _pick(dataclasses.replace(ctx, mix_out_anchor=31.0), long, short).candidate is long
 
     def test_preserve_an_opening_phrase_on_an_unmatched_cut(self) -> None:
         """A reliable opening vocal can justify an earlier entry."""
@@ -598,6 +640,46 @@ class TestOverlapChoice:
         assert result.candidate is short
         assert result.replaced_cut is cut
 
+    @pytest.mark.parametrize(
+        ("end", "quiet_head", "shorten"),
+        [(44.0, 0.0, False), (45.0, 0.0, True), (45.0, 1.5, False)],
+    )
+    def test_short_filter_under_a_lone_closing_line(
+        self, end: float, quiet_head: float, shorten: bool
+    ) -> None:
+        """Keep a gradual sweep unless the singer and incoming music reach the handover."""
+        ctx = dataclasses.replace(
+            _overlap_context(),
+            tier=TransitionTier.QUICK_FADE,
+            vocal_out_scoring=VocalMask([(37.0, end)]),
+            vocal_in_scoring=VocalMask([]),
+            kick_out=((37.0, 45.0),),
+            kick_in=((0.0, 8.0),),
+            segue=SegueFacts(
+                quiet_tail=0.0, quiet_head=quiet_head, snapped_out=False, overlap=quiet_head
+            ),
+        )
+        long = build_test_candidate(
+            duration=8.0,
+            fade_end=45.0,
+            bars=4,
+            ideal=4,
+            tier=ctx.tier,
+            style=TransitionStyle.FILTER_OUT,
+            rhythm_clash=1.3,
+        )
+        short = build_test_candidate(
+            duration=4.0,
+            fade_end=45.0,
+            bars=2,
+            ideal=4,
+            tier=ctx.tier,
+            style=TransitionStyle.FILTER_OUT,
+            rhythm_clash=0.6,
+        )
+
+        assert _pick(ctx, long, short).candidate is (short if shorten else long)
+
     def test_a_shorter_segue_must_still_cover_the_cut(self) -> None:
         """A clashing key cannot reopen a segue below the replacement floor."""
         ctx = dataclasses.replace(_overlap_context("F#"), tier=TransitionTier.QUICK_FADE)
@@ -620,6 +702,33 @@ class TestOverlapChoice:
 
         assert _pick(ctx, long, short).candidate is long
         assert _pick(dataclasses.replace(ctx, natural_entry=9.0), long, short).candidate is short
+
+    def test_segue_leaves_room_for_the_quiet_tail_after_the_groove(self) -> None:
+        """The outgoing music can fade away before a nominally long enough segue ends."""
+        ctx = dataclasses.replace(
+            _overlap_context("F#"),
+            tier=TransitionTier.QUICK_FADE,
+            natural_entry=7.0,
+            segue=SegueFacts(quiet_tail=4.5, quiet_head=0.0, snapped_out=True, overlap=4.5),
+        )
+        ctx.incoming.analysis.duration = 60.0
+        ctx.incoming.analysis.rms_energy = [0.5] * 8 + [1.0] * 52
+        long, medium, short = _segue(15.0), _segue(12.0), _segue(10.0)
+
+        assert _pick(ctx, long, medium, short).candidate is medium
+
+    def test_segue_ends_in_a_quiet_passage_after_a_pickup(self) -> None:
+        """A few early notes can put the quiet head well before the sustained rise."""
+        ctx = dataclasses.replace(
+            _overlap_context("F#"),
+            tier=TransitionTier.QUICK_FADE,
+            segue=SegueFacts(quiet_tail=0.0, quiet_head=2.0, snapped_out=False, overlap=2.0),
+        )
+        ctx.incoming.analysis.duration = 60.0
+        ctx.incoming.analysis.rms_energy = [0.2] * 2 + [0.5] * 3 + [0.2] * 8 + [1.0] * 47
+        long, short = _segue(15.0), _segue(9.0)
+
+        assert _pick(ctx, long, short).candidate is long
 
     def test_preserve_the_tempo_match_and_the_original_ending(self) -> None:
         """Neither a different anchor nor a ramp that would lose a kick is comparable."""

@@ -642,10 +642,14 @@ A segue may also run up to 15 seconds over loud material when neither deck sings
 A longer overlap usually wins. With energy data on both tracks, `overlap_penalty()` weighs that preference against the music lost or obscured in the transition.
 
 - Distant keys can shorten a blend with more than four loud bars together, or a segue with more than two. The quiet intro and outro do not count. A missing key carries no penalty.
-- A filter out can use two bars when the longer sweep still leaves both kicks audible together.
-- On blends, cuts and filter outs, the selector counts vocals that play below half gain, leaving out the quiet intro. A cue past that intro can skip a phrase that carries into the louder music. Those skipped seconds, including the quiet pickup, cost twice as much as seconds at low gain. A mastered fade that plays as recorded gets no extra fade penalty.
+- A filter out can use two bars when the longer sweep still leaves both kicks audible together. If the sweep already lasts eight seconds or less, a lone closing line keeps its space when it ends before the handover or the incoming track would still be quiet at half gain.
+- On blends, cuts and filter outs, the selector counts vocals below half gain while the other track can mask them. It leaves out the quiet intro, the time before the incoming music builds and the time after the outgoing music falls away. A cue past the quiet intro can skip a phrase that carries into the louder music. Those skipped seconds, including the quiet pickup, cost twice as much as seconds at low gain. A mastered fade that plays as recorded gets no extra fade penalty.
 
-The alternative must survive the same checks, keep the tempo treatment and avoid increasing vocal or kick clashes. It must cover the incoming build as far as the original did, up to the earlier of the sustained rise or the groove, and leave room for the quiet intro. When a segue has no detected groove to aim for, it allows up to twice the quiet intro to reach that rise.
+The alternative must survive the same checks, keep the tempo treatment and avoid increasing vocal or kick clashes. It must cover the incoming build as far as the original did, up to the earlier of the sustained rise or the groove, and leave room for the quiet intro.
+
+A shorter blend or cut keeps the groove within a bar of the handover if the original reached that far. A blend also compares the incoming bar around each possible handover. It keeps the longer mix if the earlier bar has less than 70% of the original bar's average RMS level.
+
+A segue leaves room for the outgoing quiet tail after the incoming build. Without a detected groove it allows up to twice the quiet intro to reach the sustained rise. If the incoming music is still quiet in the last third before that rise, the longer segue stays in place.
 
 A blend or cut can keep another bar of the outgoing song by ending on a nearby later downbeat with the same incoming cue. A cut or filter out can start the incoming song earlier to keep an opening phrase. A tie keeps the initial choice.
 

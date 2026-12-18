@@ -281,7 +281,7 @@ def default_policies() -> tuple[Policy, ...]:
     )
 
 
-def overlap_penalty(candidate: Candidate, ctx: TransitionContext) -> float:
+def overlap_penalty(candidate: Candidate, ctx: TransitionContext, rise: float) -> float:
     """Weigh lost phrases and crowded overlaps against length within the winning style."""
     plan = candidate.plan
     if ctx.segue is None or plan.style is TransitionStyle.ECHO_OUT:
@@ -311,7 +311,7 @@ def overlap_penalty(candidate: Candidate, ctx: TransitionContext) -> float:
     # A clash and a vocal at low gain can be the same phrase. Count missing
     # music separately so a shared trim cannot hide a difference in the mix.
     if ctx.vocal_collision_reliable:
-        penalty = max(penalty, _vocal_penalty(plan, ctx, ratio, entry))
+        penalty = max(penalty, _vocal_penalty(plan, ctx, ratio, entry, rise))
         penalty += _SKIPPED_VOCAL_PENALTY_PER_SECOND * skipped_opening_vocals(ctx, 0.0, entry)
     if plan.style in (TransitionStyle.BLEND, TransitionStyle.CUT):
         penalty += _TRIM_PENALTY_PER_SECOND * max(0.0, trim - _TRIM_GRACE_S)
@@ -329,20 +329,23 @@ def skipped_opening_vocals(ctx: TransitionContext, start: float, cue: float) -> 
 
 
 def _vocal_penalty(
-    plan: TransitionPlan, ctx: TransitionContext, ratio: float, entry: float
+    plan: TransitionPlan, ctx: TransitionContext, ratio: float, entry: float, rise: float
 ) -> float:
-    """Penalize vocal seconds that play below half gain."""
+    """Count low-gain vocals only while the other track can mask them."""
     assert ctx.segue is not None
     duration = plan.crossfade_duration
-    # Equal power puts the first and last thirds below half gain on the respective decks.
+    end = plan.outgoing_end
+    # Equal power puts the incoming first third and outgoing last third below
+    # half gain. The outgoing deck crosses its source bins at the matched tempo.
     masked = 0.0
     if ctx.vocal_out_scoring and _choose_fadeout_curve(ctx, plan) != "nofade":
-        end = plan.outgoing_end
-        masked += (
-            _covered_seconds(ctx.vocal_out_scoring.windows, end - duration * ratio / 3, end) / ratio
-        )
+        span = min(duration / 3, max(0.0, entry + duration - rise))
+        masked += _covered_seconds(ctx.vocal_out_scoring.windows, end - span * ratio, end) / ratio
     if ctx.vocal_in_scoring:
+        until = entry + duration / 3
+        if ctx.mix_out_anchor is not None:
+            until = min(until, entry + duration - (end - ctx.mix_out_anchor) / ratio)
         masked += _covered_seconds(
-            ctx.vocal_in_scoring.windows, max(ctx.segue.quiet_head, entry), entry + duration / 3
+            ctx.vocal_in_scoring.windows, max(ctx.segue.quiet_head, entry), until
         )
     return _VOCAL_PENALTY_PER_SECOND * max(0.0, masked - VOCAL_PICKUP_SECONDS)
