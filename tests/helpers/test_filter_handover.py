@@ -208,6 +208,29 @@ async def test_filter_process_that_dies_ends_the_stream_with_an_error() -> None:
             await _play_and_kill()
 
 
+async def test_writes_after_the_filter_process_died_keep_no_input() -> None:
+    """Input written after the filter process died is refused, and none of it is kept."""
+    chunk = _tone(1)[:CHUNK_FRAMES].tobytes()
+    handover = FilterHandover(PCM_FORMAT, ["volume=0.5"])
+    await handover.start()
+    await handover.write(chunk)
+    handover._active.ffmpeg.proc.kill()  # type: ignore[union-attr]
+    async with asyncio.timeout(10):
+        while not handover._active.input_closed:
+            with suppress(AudioError):
+                await handover.write(chunk)
+            await asyncio.sleep(0.01)
+    kept = sum(len(pcm) for pcm in handover._history)
+
+    for _ in range(100):
+        with pytest.raises(AudioError):
+            await handover.write(chunk)
+
+    assert sum(len(pcm) for pcm in handover._history) == kept
+    assert handover._active._queue.qsize() <= 1
+    await handover.close()
+
+
 async def test_cancelled_reads_lose_no_output() -> None:
     """A cancelled read keeps every frame for the read of an exact size that follows it."""
     tone = _tone(30)
