@@ -324,6 +324,9 @@ class SingleItemRig:
         self.player.get_supported_sample_rates.return_value = [(44100, 16), (48000, 24)]
         # the pacing arguments of every encode that was started
         self.pacing: list[list[str]] = []
+        # the start the queue keeps of a play that runs on while the next play of the track
+        # loaded, None while the play the player is in starts where the stream details do
+        self.running_play_start: float | None = None
 
         ctrl = self.ctrl = real_streams_controller(MagicMock(), MagicMock(), ROUTE_STUBS)
         # a spy: tests check what the route logs
@@ -348,6 +351,7 @@ class SingleItemRig:
         ctrl.mass.player_queues.queue_data.return_value = self.queue_data
         ctrl.mass.player_queues.queue_data_or_none.return_value = self.queue_data
         ctrl.mass.player_queues.get_item.return_value = self.queue_item
+        ctrl.mass.player_queues.current_play_start.side_effect = self._current_play_start
         ctrl.mass.players.get_output_protocol.return_value = self.player
         ctrl.mass.config.get_raw_core_config_value.return_value = 8
         ctrl.audio.select_pcm_format = AsyncMock(return_value=pcm_format)
@@ -463,6 +467,12 @@ class SingleItemRig:
         return self.buffer.get_stream(
             output_format=pcm_format, seek_position_ms=seek_position_ms, exact_seek=True
         )
+
+    def _current_play_start(self, _queue_id: str) -> float:
+        if self.running_play_start is not None:
+            return self.running_play_start
+        assert self.queue_item.streamdetails is not None
+        return self.queue_item.streamdetails.seek_position
 
 
 def require_complete_files(
