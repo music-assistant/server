@@ -122,6 +122,7 @@ def _make_mock_mass() -> MagicMock:
     mass = mock_player_mass()
     players = mass.players
     players._handle_cmd_stop = AsyncMock()
+    players._stop_player_or_its_queue = AsyncMock()
     players._handle_cmd_resume = AsyncMock()
     players._handle_play_media = AsyncMock()
     players.cmd_set_members = AsyncMock()
@@ -5155,6 +5156,7 @@ class TestOrderOfStopAndRelease:
         players.schedule_active_output_protocol_clear = MagicMock(
             side_effect=lambda _player: calls.append("clear")
         )
+        players._stop_player_or_its_queue.side_effect = lambda _player: calls.append("stop queue")
         _run_scheduled_tasks(mass)
         return sgp, calls
 
@@ -5184,7 +5186,11 @@ class TestOrderOfStopAndRelease:
         sgp._cancel_reform_timer()
 
     async def test_a_group_no_member_can_lead_ends_in_the_same_order(self) -> None:
-        """A leader that leaves only offline members behind releases them first as well."""
+        """
+        A leader that leaves only offline members behind releases them first as well.
+
+        The queue of the group stops once the group is dissolved.
+        """
         mass = _make_mock_mass()
         sgp, calls = self._group(mass, "airplay", "sonos")
         member = mass.players.get_player("m2")
@@ -5194,7 +5200,7 @@ class TestOrderOfStopAndRelease:
         with patch.object(sgp, "update_state"):
             await sgp._dynamic_leader_switch("leader")
 
-        assert calls == ["release", "stop", "clear"]
+        assert calls == ["release", "stop", "clear", "stop queue"]
         assert sgp.sync_leader is None
         assert sgp.is_active_session is False
 

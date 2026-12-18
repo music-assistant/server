@@ -430,5 +430,8 @@ class GroupCommandsMixin(_PlayerControllerBase):
         async with self.get_player_lock(group.player_id, PlayerLockPurpose.PLAYBACK):
             if group.power_control != PLAYER_CONTROL_NONE:
                 await self._handle_cmd_power(group.player_id, False)
+            elif group.playback_state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
+                # as at a power off, a group that plays stops along with its queue
+                await self._stop_player_or_its_queue(group)
             else:
                 await self._handle_cmd_stop(group.player_id)

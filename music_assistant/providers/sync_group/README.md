@@ -341,7 +341,9 @@ A leader can leave the live session outside Music Assistant while the session pl
 
 ### Removing Last Member
 
-If the last member is removed, the group is dissolved (leader stopped, sync_leader cleared).
+If the last member is removed, the group is dissolved (leader stopped, sync_leader cleared) and its
+queue stops, as at a stop of the group. The same goes for a leader that is removed while no other
+member can lead the group.
 
 ## Feature Inheritance
 

@@ -1,22 +1,29 @@
-"""What a stop does with a group that plays nothing but still holds its members."""
+"""What a stop does with a group, also one that plays nothing but still holds its members."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 from music_assistant_models.constants import PLAYER_CONTROL_FAKE
 from music_assistant_models.enums import PlaybackState
 
+from music_assistant.controllers.streams.audio import StreamsAudio
+
 from .harness import TEST_TRACK_URI, FakeProtocol, Scenario
-from .test_grouping import _group, _player_id, _speakers, _state, _stop
+from .test_grouping import _group, _load_music, _player_id, _speakers, _state, _stop
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine
     from typing import Any
 
+    from music_assistant_models.queue_item import QueueItem
+
 # how long (in seconds) the group played before its leader left
 PLAYED_SECONDS = 30
+# another track of the server's test music provider than the one play() plays
+OTHER_TRACK_URI = "test://track/1_1_1"
 
 
 async def _run(scenario: Scenario, command: Coroutine[Any, Any, None]) -> None:
@@ -211,3 +218,171 @@ async def test_a_member_of_a_fixed_group_whose_music_ended_plays_its_own_music_a
     for player_id in (kitchen_id, office_id):
         assert _state(scenario, player_id).active_group is None
     await _stop(scenario, office_id)
+
+
+async def _playing_group(
+    scenario: Scenario, group_type: str, *names: str, dynamic: bool = True
+) -> tuple[str, list[str]]:
+    """
+    Play a group of the given speakers for PLAYED_SECONDS, with a second track after the first.
+
+    :param group_type: ``"sync_group"`` or ``"universal_group"``.
+    :param names: The names of the speakers, which become its members.
+    :param dynamic: Whether its members can change; else it has a fixed member list.
+    :return: The id of the group, and those of its members.
+    """
+    _, speakers = await _speakers(scenario, *names)
+    member_ids = [_player_id(scenario, speaker) for speaker in speakers]
+    group_id = await _group(scenario, group_type, *member_ids, dynamic=dynamic)
+    await _load_music(scenario)
+    queues = scenario.mass.player_queues
+    await _run(
+        scenario,
+        queues.play_media(queues.queue_id_for(group_id), [TEST_TRACK_URI, OTHER_TRACK_URI]),
+    )
+    assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    await scenario.advance(PLAYED_SECONDS)
+    scenario.timeline.clear()
+    return group_id, member_ids
+
+
+async def _prepares_next_track(scenario: Scenario, group_id: str) -> bool:
+    """
+    Return whether the queue of a group prepares the audio of its next track.
+
+    Asks it the way the source of the current track does once all of its audio has arrived,
+    which a live source such as Spotify delivers at the speed it plays.
+
+    :param group_id: The group.
+    """
+    queues = scenario.mass.player_queues
+    queue_id = queues.queue_id_for(group_id)
+    queue = queues.get(queue_id)
+    assert queue is not None
+    assert queue.current_item is not None
+    reasons: list[str] = []
+
+    async def _get_audio_buffer(
+        _audio: StreamsAudio, _item: QueueItem, *_args: Any, reason: str = "", **_kwargs: Any
+    ) -> None:
+        reasons.append(reason)
+
+    with patch.object(StreamsAudio, "get_audio_buffer", _get_audio_buffer):
+        preparation = queues.prepare_next_audio_buffer(queue_id, queue.current_item.queue_item_id)
+        if preparation is not None:
+            await preparation
+    return "prepare_next" in reasons
+
+
+@pytest.mark.parametrize(
+    ("command", "hands_over", "commands_sent"),
+    [
+        ("ungroup of its last member", True, [("sonos_kitchen", "stop")]),
+        ("ungroup of its last member", False, [("sonos_kitchen", "stop")]),
+        (
+            "removal of all its members",
+            True,
+            [("sonos_kitchen", "set_members"), ("sonos_kitchen", "stop")],
+        ),
+        (
+            "removal of all its members",
+            False,
+            [("sonos_kitchen", "stop"), ("sonos_kitchen", "set_members")],
+        ),
+    ],
+)
+async def test_a_sync_group_whose_last_member_leaves_while_it_plays_stops_its_queue(
+    scenario: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    hands_over: bool,
+    commands_sent: list[tuple[str, str]],
+) -> None:
+    """
+    A sync group whose members all leave while it plays stops its queue along with its leader.
+
+    The queue prepares no next track anymore, and no speaker gets a command for that stop.
+
+    :param command: How the members leave.
+    :param hands_over: Whether the protocol the group plays on can hand its session over to
+        another leader, so the group looks for one; else it would form anew.
+    :param commands_sent: The commands the speakers get, in order.
+    """
+    monkeypatch.setattr(FakeProtocol, "can_hand_over_session", property(lambda _: hands_over))
+    names = ["Kitchen"] if command == "ungroup of its last member" else ["Kitchen", "Office"]
+    group_id, member_ids = await _playing_group(scenario, "sync_group", *names)
+    players = scenario.mass.players
+
+    if command == "ungroup of its last member":
+        await _run(scenario, players.cmd_ungroup(member_ids[0]))
+    else:
+        await _run(scenario, players.cmd_set_members(group_id, player_ids_to_remove=member_ids))
+
+    assert [(protocol_id, sent[0]) for protocol_id, sent in scenario.timeline] == commands_sent
+    assert _state(scenario, group_id).playback_state == PlaybackState.IDLE
+    assert _state(scenario, group_id).group_members == []
+    assert not await _prepares_next_track(scenario, group_id)
+
+
+@pytest.mark.parametrize("hands_over", [True, False])
+async def test_a_sync_group_whose_last_member_left_plays_on_from_there_when_it_is_played(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, hands_over: bool
+) -> None:
+    """
+    A play on a sync group whose last member left, and came back, plays on where it stopped.
+
+    :param hands_over: Whether the protocol the group plays on can hand its session over to
+        another leader.
+    """
+    monkeypatch.setattr(FakeProtocol, "can_hand_over_session", property(lambda _: hands_over))
+    group_id, (kitchen_id, office_id) = await _playing_group(
+        scenario, "sync_group", "Kitchen", "Office"
+    )
+    players = scenario.mass.players
+    queues = scenario.mass.player_queues
+    queue = queues.get(queues.queue_id_for(group_id))
+    assert queue is not None
+    await _run(scenario, players.cmd_ungroup(office_id))
+    stopped_at = queue.corrected_elapsed_time
+    await _run(scenario, players.cmd_ungroup(kitchen_id))
+    await scenario.advance(60)
+    await _run(scenario, players.cmd_set_members(group_id, player_ids_to_add=[kitchen_id]))
+
+    await _run(scenario, players.cmd_play(group_id))
+
+    assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    assert queue.current_index == 0
+    # it played on from there for the second the play took
+    assert queue.corrected_elapsed_time == pytest.approx(stopped_at + 1, abs=0.5)
+    await _stop(scenario, group_id)
+
+
+@pytest.mark.parametrize(
+    ("group_type", "dynamic", "ungrouped"),
+    [
+        ("sync_group", True, "the group"),
+        ("universal_group", True, "the group"),
+        ("sync_group", False, "a member"),
+    ],
+)
+async def test_a_group_whose_session_is_released_while_it_plays_stops_its_queue(
+    scenario: Scenario, group_type: str, dynamic: bool, ungrouped: str
+) -> None:
+    """
+    A playing group that is ungrouped stops its queue, as does a fixed one a member leaves.
+
+    The queue prepares no next track anymore.
+
+    :param group_type: The type of the group.
+    :param dynamic: Whether its members can change; else it has a fixed member list.
+    :param ungrouped: What is ungrouped.
+    """
+    group_id, member_ids = await _playing_group(
+        scenario, group_type, "Kitchen", "Office", dynamic=dynamic
+    )
+
+    target_id = group_id if ungrouped == "the group" else member_ids[1]
+    await _run(scenario, scenario.mass.players.cmd_ungroup(target_id))
+
+    assert _state(scenario, group_id).playback_state == PlaybackState.IDLE
+    assert not await _prepares_next_track(scenario, group_id)

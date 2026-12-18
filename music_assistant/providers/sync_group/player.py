@@ -841,6 +841,7 @@ class SyncGroupPlayer(PlayerProtocol):
                     # the syncgroup. Use internal handler to stop the sync leader directly,
                     # bypassing group redirect that would loop back to this player.
                     await self._stop_and_dissolve(leader)
+                    await self._stop_queue()
                 else:
                     # just a regular member(s) added/removed action,
                     # we can simply update the syncgroup members on the sync leader.
@@ -1696,6 +1697,8 @@ class SyncGroupPlayer(PlayerProtocol):
         if resume_playback and self._attr_group_members:
             self._reform_protocol_domain = preferred_protocol_domain
             self._schedule_reform_timer()
+        elif not self._attr_group_members:
+            await self._stop_queue()
 
     async def _stop_and_dissolve(self, leader: Player) -> None:
         """
@@ -1712,6 +1715,12 @@ class SyncGroupPlayer(PlayerProtocol):
             return
         await self._stop_departing_leader(leader)
         await self._dissolve_syncgroup()
+
+    async def _stop_queue(self) -> None:
+        """Stop the queue of the group, once the group is dissolved without a member to play on."""
+        # Stopping the devices leaves the session of the queue open, which keeps loading audio
+        # (a track ahead, too). With the group dissolved, this stop reaches no device anymore.
+        await self.mass.players._stop_player_or_its_queue(self._group_player)
 
     def _members_outside_session(self, leader: Player) -> list[str]:
         """
@@ -1916,6 +1925,7 @@ class SyncGroupPlayer(PlayerProtocol):
                 old_leader.name,
             )
             await self._stop_and_dissolve(old_leader)
+            await self._stop_queue()
             return None
 
         # A seamless handoff requires the new leader to already be a sync_client of
