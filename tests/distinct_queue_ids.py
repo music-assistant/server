@@ -11,9 +11,13 @@ that has it on, and two detectors watch where the ids end up:
 - A key shaped like a queue id in the player registry or the player locks of the players
   controller is a queue id used as a player id. The test fails at teardown, with the stack of
   each such key.
-- A lookup of a queue by the id of a player whose queue has another id, from code outside
-  ``tests/``, is listed in a summary at the end of the run. It needs triage: a few lookups take a
-  player id on purpose (``queue_data_or_none``, ``_resolve_queue_id`` and the play action).
+- A lookup of a queue by the id of a player whose queue has another id, for server code that
+  called the queue controller, is a player id used as a queue id. The test fails at teardown,
+  with each such lookup and the server code that asked for it. A few lookups take a player id on
+  purpose (``queue_data_or_none``, ``_resolve_queue_id`` and the play action), so one for a call
+  made by a test is only counted.
+
+The summary at the end of the run lists the hits of both detectors by place.
 
 The ids differ for a player that registered through the players controller (on a real server),
 and for one a test gave a queue id itself (``bind_queue_id`` in ``tests/common.py``, which a test
@@ -183,26 +187,38 @@ class DistinctQueueIdsPlugin:
 
     @pytest.fixture(autouse=True)
     def distinct_queue_ids_detectors(self, request: pytest.FixtureRequest) -> Generator[None]:
-        """Fail the test when a queue id reached a player registry; pass on the lookup hits."""
+        """
+        Fail the test on a hit of either detector; pass on the hits for the summary.
+
+        A lookup by a player id for a call made by a test is only counted.
+        """
         self._hits.clear()
         yield
         registry_hits = list(self._hits.registry)
         lookup_hits = list(self._hits.lookups)
         self._hits.clear()
+        server_lookups = [hit for hit in lookup_hits if not hit[3]]
         request.node.user_properties.append(
             (_REGISTRY_HITS, [site for _key, site, _stack in registry_hits])
         )
-        request.node.user_properties.append(
-            (_LOOKUP_HITS, [hit[1:3] for hit in lookup_hits if not hit[3]])
-        )
+        request.node.user_properties.append((_LOOKUP_HITS, [hit[1:3] for hit in server_lookups]))
         tests_own_lookups = sum(1 for hit in lookup_hits if hit[3])
         request.node.user_properties.append((_TEST_LOOKUPS, tests_own_lookups))
+        failures = []
         if registry_hits:
             stacks = "\n".join(
                 f"queue id {key!r} used as a player id at {site}:\n{stack}"
                 for key, site, stack in registry_hits
             )
-            pytest.fail(f"a queue id reached the players controller\n{stacks}", pytrace=False)
+            failures.append(f"a queue id reached the players controller\n{stacks}")
+        if server_lookups:
+            lookups = "\n".join(
+                f"player id {key!r} found a queue at {lookup}, asked by {entry}"
+                for key, lookup, entry, _from_tests in server_lookups
+            )
+            failures.append(f"server code looked up a queue by a player id\n{lookups}")
+        if failures:
+            pytest.fail("\n".join(failures), pytrace=False)
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         """Collect the hits of a test, also from the report of an xdist worker."""
@@ -228,8 +244,8 @@ class DistinctQueueIdsPlugin:
         )
         _write_groups(terminalreporter, self._registry_hits)
         terminalreporter.write_line(
-            f"lookups of a queue by a player id: {len(self._lookup_hits)} from server code, "
-            f"{self._lookups_by_tests} from a call made by a test"
+            f"lookups of a queue by a player id: {len(self._lookup_hits)} from server code "
+            f"(each fails its test), {self._lookups_by_tests} from a call made by a test"
         )
         _write_groups(terminalreporter, self._lookup_hits)
 

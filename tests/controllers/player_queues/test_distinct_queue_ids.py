@@ -7,8 +7,10 @@ They run without the option, on stand-ins, so the mode is checked in every run.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import sys
 import threading
+from collections.abc import Generator
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -60,6 +62,20 @@ def _players(*player_ids: str) -> PlayerController:
     for player_id in player_ids:
         players._players[player_id] = MagicMock(player_id=player_id, available=True, enabled=True)
     return players
+
+
+def _detectors(plugin: DistinctQueueIdsPlugin) -> Generator[None]:
+    """
+    Return the detectors fixture of a plugin, set up as for a test; the next step tears it down.
+
+    :param plugin: The plugin whose fixture to run.
+    """
+    request = MagicMock()
+    request.node.user_properties = []
+    fixture = inspect.unwrap(DistinctQueueIdsPlugin.distinct_queue_ids_detectors)
+    detectors: Generator[None] = fixture(plugin, request)
+    next(detectors)
+    return detectors
 
 
 @pytest.mark.parametrize(
@@ -271,3 +287,53 @@ async def test_a_lookup_in_a_task_is_traced_to_where_the_task_was_made() -> None
     assert timer_entry.startswith("not known")
     assert not callback_from_tests
     assert callback_entry.startswith("not known")
+
+
+def test_a_lookup_by_a_player_id_for_server_code_fails_the_test() -> None:
+    """Detector 2 fails the test at teardown, naming the id, the lookup and the code that asked."""
+    players = _players("p1")
+    queues = _queues(players, {QUEUE_ID: MagicMock()})
+    players.mass = SimpleNamespace(player_queues=queues)  # type: ignore[assignment]
+    plugin = DistinctQueueIdsPlugin()
+    watch_queue_lookups(queues, plugin._hits)
+    detectors = _detectors(plugin)
+    # the active source names a queue, here by the id of its player instead
+    listener = MagicMock(player_id="p2", synced_to=None, active_group=None, active_source="p1")
+
+    assert players.get_active_queue(listener) is not None
+
+    with pytest.raises(pytest.fail.Exception) as failure:
+        next(detectors, None)
+    [header, lookup] = str(failure.value).splitlines()
+    assert header == "server code looked up a queue by a player id"
+    assert lookup.startswith("player id 'p1' found a queue at ")
+    assert "in queue_data_or_none, asked by music_assistant/controllers/players/" in lookup
+    assert lookup.endswith("in get_active_queue")
+
+
+def test_a_lookup_by_a_player_id_for_a_test_does_not_fail_it() -> None:
+    """Detector 2 only counts a lookup by a player id for a call made by a test."""
+    plugin = DistinctQueueIdsPlugin()
+    queues = _queues(_players("p1"), {QUEUE_ID: MagicMock()})
+    watch_queue_lookups(queues, plugin._hits)
+    detectors = _detectors(plugin)
+
+    queues.get("p1")
+    assert [from_tests for *_, from_tests in plugin._hits.lookups] == [True]
+
+    assert next(detectors, None) is None
+
+
+def test_a_test_without_a_hit_passes() -> None:
+    """The detectors fail no test in which no id crossed without the binding."""
+    plugin = DistinctQueueIdsPlugin()
+    players = _players("p1")
+    queues = _queues(players, {QUEUE_ID: MagicMock()})
+    watch_player_registries(players, plugin._hits)
+    watch_queue_lookups(queues, plugin._hits)
+    detectors = _detectors(plugin)
+
+    assert players.get_player(queues.player_id_for(QUEUE_ID)) is not None
+    assert queues.get(queues.queue_id_for("p1")) is not None
+
+    assert next(detectors, None) is None

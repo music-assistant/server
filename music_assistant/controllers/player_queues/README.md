@@ -109,10 +109,11 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   To check one, run the tests that reach it with `pytest --distinct-queue-ids`. That turns the
   switch on: a player that registers gets a queue id of its own, and a test that builds a queue
   by hand gives it one with `bind_queue_id` (`tests/common.py`). A test fails when a key shaped
-  like a queue id reaches the player registry or a player lock of the players controller, and
-  the summary at the end of the run lists each place that looked up a queue by a player id. A
-  few places take a player id on purpose (`queue_data_or_none`, `_resolve_queue_id` and the play
-  action), and tests that use one id for both fail in this mode for that reason alone, so read a
+  like a queue id reaches the player registry or a player lock of the players controller, or when
+  server code asks the queue controller for a queue by a player id. The summary at the end of the
+  run lists the places of both. A few places take a player id on purpose (`queue_data_or_none`,
+  `_resolve_queue_id` and the play action), so such a lookup for a call made by a test is only
+  counted. Tests that use one id for both fail in this mode for that reason alone, so read a
   failure before you take it for a miss. A stand-in for the queue controller that has the binding
   (`use_queue_id_binding`, as `bare_queue_controller` and `mock_player_mass` give it) follows the
   switch. One that only copies the lookups (`UnlinkedQueueIds`) keeps the ids equal, and a stub
