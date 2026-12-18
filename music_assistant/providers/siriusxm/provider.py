@@ -8,7 +8,6 @@ from contextlib import suppress
 from typing import TYPE_CHECKING
 
 from aiosxm import AuthenticationError, NotEntitledError, SxmClient, SxmError
-from aiosxm.proxy import make_routes
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType, MediaType, ProviderFeature
 from music_assistant_models.errors import (
@@ -149,7 +148,7 @@ class SiriusXMProvider(MusicProvider):
         await self._server.setup(
             bind_ip=PROXY_BIND_IP,
             bind_port=0,
-            static_routes=make_routes(self.client, stream_only=True),
+            static_routes=self.streaming_manager.proxy_routes(),
         )
         self._proxy_base_url = f"http://{PROXY_BIND_IP}:{self._server.port}"
         self.logger.debug("SiriusXM stream proxy listening on %s", self._proxy_base_url)

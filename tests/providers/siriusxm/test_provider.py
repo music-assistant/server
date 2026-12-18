@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 import time
 from itertools import count
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from aiosxm import ArtistStation, NowPlaying, Talent
+from aiohttp import web
+from aiosxm import ArtistStation, NowPlaying, SxmClient, Talent
 from aiosxm import SearchResults as SxmSearchResults
 from music_assistant_models.enums import MediaType, StreamType
 from music_assistant_models.errors import MediaNotFoundError, UnsupportedFeaturedException
@@ -23,9 +25,10 @@ from music_assistant.providers.siriusxm.constants import (
 )
 from music_assistant.providers.siriusxm.parsers import queue_item_id, track_item_id
 
-from .conftest import CHANNEL_ID, STATION_ID, make_channel, make_track
+from .conftest import CHANNEL_ID, STATION_ID, XTRA_CHANNEL_ID, make_channel, make_track
 
 if TYPE_CHECKING:
+    from aiohttp.test_utils import TestClient
     from aiosxm import Track as SxmTrack
 
     from music_assistant.providers.siriusxm.provider import SiriusXMProvider
@@ -248,6 +251,72 @@ async def test_get_stream_details(provider: SiriusXMProvider) -> None:
     assert streamdetails.stream_metadata is not None
     assert streamdetails.stream_metadata.title == "Le Freak"
     assert streamdetails.stream_metadata_update_callback is not None
+
+
+async def test_xtra_track_streams_after_the_next_batch(
+    provider: SiriusXMProvider, aiohttp_client: Any
+) -> None:
+    """
+    A queued Xtra track still plays once the station's next batch has been fetched.
+
+    Fetching a batch moves SiriusXM's cursor past the tracks already queued, so a
+    track must not be looked up by walking the station from its cursor.
+    """
+    tunes = count()
+
+    async def request(method: str, url: str, **_kwargs: Any) -> Any:
+        if url.endswith("/tuneSource"):
+            first = next(tunes) * 3 + 1
+            ids = [f"x{n}" for n in range(first, first + 3)]
+            return {
+                "sequenceToken": f"after-{ids[-1]}",
+                "streams": [
+                    {
+                        "id": track_id,
+                        "metadata": {"xtra": {"items": [{"id": track_id, "name": track_id}]}},
+                        "urls": [{"url": f"https://cdn.test/{track_id}/master.m3u8"}],
+                    }
+                    for track_id in ids
+                ],
+            }
+        if url.endswith("/master.m3u8"):
+            return "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=256000\n256k/media.m3u8\n"
+        if url.endswith("/media.m3u8"):
+            return '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="cdn-key"\n#EXTINF:10,\nseg_1.aac\n'
+        if url.endswith("/seg_1.aac"):
+            return b"audio"
+        if "/playback/key/" in url:
+            return {"key": base64.b64encode(b"secret").decode()}
+        raise AssertionError(f"unexpected request {method} {url}")
+
+    client = SxmClient("user", "pass")
+    client.request = request  # type: ignore[method-assign]
+    provider.client = client
+    playlist_id = queue_item_id("channel-xtra", XTRA_CHANNEL_ID)
+
+    await provider.get_playlist_tracks(playlist_id)
+    await provider.get_stream_details(
+        track_item_id("channel-xtra", XTRA_CHANNEL_ID, "x1"), MediaType.TRACK
+    )
+    # MA tops the queue up shortly after the first track starts
+    await provider.get_playlist_tracks(playlist_id)
+    streamdetails = await provider.get_stream_details(
+        track_item_id("channel-xtra", XTRA_CHANNEL_ID, "x2"), MediaType.TRACK
+    )
+
+    app = web.Application()
+    for method, path, handler in provider.streaming_manager.proxy_routes():
+        app.router.add_route(method, path, handler)
+    http: TestClient[web.Request, web.Application] = await aiohttp_client(app)
+    assert isinstance(streamdetails.path, str)
+    playlist_url = streamdetails.path.removeprefix(provider.proxy_base_url)
+    track_url = playlist_url.split("?")[0].removesuffix("playlist.m3u8")
+
+    resp = await http.get(playlist_url)
+    assert resp.status == 200
+    assert f'URI="{track_url}key"' in await resp.text()
+    assert await (await http.get(f"{track_url}key")).read() == b"secret"
+    assert await (await http.get(f"{track_url}seg_1.aac")).read() == b"audio"
 
 
 @pytest.mark.usefixtures("stub_client")
