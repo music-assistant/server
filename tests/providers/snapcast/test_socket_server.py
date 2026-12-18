@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from unittest.mock import MagicMock
 
 from music_assistant_models.auth import User, UserRole
-from music_assistant_models.enums import ImageType
+from music_assistant_models.enums import ImageType, RepeatMode
 from music_assistant_models.media_items import MediaItemImage
 from music_assistant_models.media_items.metadata import IMAGE_PROXY_ID_RESOLVER
 
@@ -18,6 +18,9 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.helpers.api import APICommandHandler
 from music_assistant.providers.snapcast.socket_server import SnapcastSocketServer
+
+if TYPE_CHECKING:
+    from tests.scenarios.harness import Scenario
 
 
 def _fake_compute_image_id(provider: str, path: str) -> str:
@@ -81,6 +84,34 @@ async def test_command_reaches_a_queue_by_a_legacy_id_of_its_player(tmp_path: Pa
     await server._execute_command("player_queues/play", {"queue_id": "old-queue"})
 
     assert played == ["queue-1"]
+
+
+async def test_repeat_from_snapcast_keeps_the_queue_readable(
+    scenario: Scenario, tmp_path: Path
+) -> None:
+    """A repeat mode set from a Snapcast client is stored as a repeat mode the queue can report."""
+    snapcast = await scenario.add_provider("snapcast")
+    amp = snapcast.protocol("snapcast-amp", "Amp")
+    await scenario.register(amp)
+    await scenario.idle()
+    queue_id = scenario.single_player(amp).player_id
+    server = SnapcastSocketServer(
+        mass=scenario.mass,
+        queue_id=queue_id,
+        socket_path=str(tmp_path / "control.sock"),
+        streamserver_ip="127.0.0.1",
+        streamserver_port=8097,
+    )
+
+    # the control script sends the repeat mode as plain text
+    for repeat_mode in ("all", "one", "off"):
+        await server._execute_command(
+            "player_queues/repeat", {"queue_id": queue_id, "repeat_mode": repeat_mode}
+        )
+        queue = await server._execute_command("player_queues/get", {"queue_id": queue_id})
+
+        assert queue.repeat_mode is RepeatMode(repeat_mode)
+        assert server._serialize(queue)["repeat_mode"] == repeat_mode
 
 
 async def test_command_runs_as_the_server(tmp_path: Path) -> None:
