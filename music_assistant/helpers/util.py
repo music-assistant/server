@@ -532,7 +532,10 @@ keyword_pattern = re.compile("title=|artist=")
 title_pattern = re.compile(r"title=\"(?P<title>.*?)\"")
 artist_pattern = re.compile(r"artist=\"(?P<artist>.*?)\"")
 dot_com_pattern = re.compile(r"(?P<netloc>\(?\w+\.(?:\w+\.)?(\w{2,3})\)?)")
-ad_pattern = re.compile(r"((ad|advertisement)_)|^AD\s\d+$|ADBREAK", flags=re.IGNORECASE)
+# 'text="Spot Block' is the iHeartRadio cart of an ad break
+ad_pattern = re.compile(
+    r'((ad|advertisement)_)|^AD\s\d+$|ADBREAK|text="Spot Block', flags=re.IGNORECASE
+)
 title_artist_order_pattern = re.compile(r"(?P<title>.+)\sBy:\s(?P<artist>.+)", flags=re.IGNORECASE)
 # German format used by some stations: "Track" von Artist
 german_von_pattern = re.compile(r'^"(?P<title>[^"]+)"\s+von\s+(?P<artist>.+)$', flags=re.IGNORECASE)
@@ -543,6 +546,8 @@ english_by_pattern = re.compile(
     r'^"(?P<title>[^"]+)"\s+by\s+(?P<artist>.+?)(?:\s+from\s+"(?P<album>[^"]*)")?$',
     flags=re.IGNORECASE,
 )
+# iHeartRadio ICY cart: Artist - text="Track" song_spot="M" MediaBaseId="..." ...
+iheart_cart_pattern = re.compile(r'^(?P<artist>.+?)\s+-\s+text="(?P<title>.*?)"\s+song_spot=')
 multi_space_pattern = re.compile(r"\s{2,}")
 end_junk_pattern = re.compile(r"(.+?)(\s\W+)$")
 
@@ -984,14 +989,21 @@ def parse_station_stream_title(line: str) -> tuple[str, str, str | None] | None:
     Parse stream titles that name the track in a known station format.
 
     Recognises '"Track" by Artist from "Album"' (album optional), the German
-    '"Track" von Artist' and the "Artist~Track~Album~Year~..." fields of the Italian
-    RadioMediaset stations.
+    '"Track" von Artist', the "Artist~Track~Album~Year~..." fields of the Italian
+    RadioMediaset stations and the 'Artist - text="Track" song_spot=...' cart of
+    iHeartRadio stations.
 
     :param line: Raw (uncleaned) stream title.
     :returns: Tuple of (title, artist, album), or None when the line is not in one of
         these formats. ``album`` is None when the station omits it.
     """
     stripped = line.strip()
+    if match := iheart_cart_pattern.match(stripped):
+        # the fields are already clean, and stripping a dotcom would cut a "97.1WASH" ID
+        title = match.group("title").strip()
+        artist = match.group("artist").strip()
+        if title and artist:
+            return title, artist, None
     if match := english_by_pattern.match(stripped):
         title = multi_strip(match.group("title"))
         artist = multi_strip(match.group("artist")).strip('"')
