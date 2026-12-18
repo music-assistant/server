@@ -15,7 +15,7 @@ def _players(*, own_queue_prefix: str | None = None) -> PlayerController:
     Return a players controller over a queue controller that binds queue and player ids.
 
     :param own_queue_prefix: Give the queue of a player this prefix before the player's id,
-        instead of the player's own id as the server does.
+        instead of the player's own id that the binding gives for a player without a link.
     """
     players = bare_player_controller()
     mass = MagicMock()
@@ -45,6 +45,6 @@ def test_any_other_source_is_returned_as_it_is(source: str) -> None:
 
 
 @pytest.mark.parametrize(("source", "expected"), [(None, "kitchen"), ("living", "living")])
-def test_the_own_queue_has_the_players_id(source: str | None, expected: str) -> None:
-    """With the server's binding the own queue of a player has the player's id."""
+def test_without_a_link_the_own_queue_is_the_players_id(source: str | None, expected: str) -> None:
+    """For a player without a link the binding gives the player's id as its own queue."""
     assert _players().queue_id_for_source("kitchen", source) == expected
