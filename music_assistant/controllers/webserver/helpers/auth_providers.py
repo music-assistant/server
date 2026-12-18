@@ -159,13 +159,14 @@ async def get_or_create_ha_user(
     avatar_url: str | None,
     *,
     allow_create: bool,
+    match_username: bool = True,
 ) -> User | None:
     """
     Get the user of a Home Assistant account, linking or creating it as needed.
 
-    A user not yet linked to the Home Assistant account is matched by username. An enabled
-    user gets its display name and avatar refreshed from the given details, a disabled user
-    is returned untouched for the caller to refuse.
+    A user not yet linked to the Home Assistant account is matched by username, unless
+    match_username is False. An enabled user gets its display name and avatar refreshed from
+    the given details, a disabled user is returned untouched for the caller to refuse.
 
     :param mass: MusicAssistant instance.
     :param ha_user_id: Home Assistant user ID.
@@ -173,11 +174,13 @@ async def get_or_create_ha_user(
     :param display_name: Display name from Home Assistant, if any.
     :param avatar_url: Avatar URL from Home Assistant, if any.
     :param allow_create: Whether to create a user when none matches.
+    :param match_username: Whether an unlinked user may be matched by username. When False the
+        username is only used to create a new user, and a user that already holds it is refused.
     :return: The user, which may be a disabled one, or None if none matches and
         allow_create is False.
     :raises AuthenticationFailed: If the role of a new user can not be read from Home Assistant.
     :raises HomeAssistantLinkRefused: If the user matched by username may not be linked to the
-        Home Assistant account, or the username is reserved.
+        Home Assistant account, or the username is reserved or, without matching, taken.
     """
     auth = mass.webserver.auth
     # Check if user already linked to HA
@@ -185,7 +188,7 @@ async def get_or_create_ha_user(
         AuthProviderType.HOME_ASSISTANT, ha_user_id, include_disabled=True
     )
     linked = user is not None
-    if not user:
+    if not user and match_username:
         # Check if a user with this username already exists (from built-in provider)
         user = await auth.get_user_by_username(username, include_disabled=True)
     if user:
@@ -218,6 +221,15 @@ async def get_or_create_ha_user(
         LOGGER.warning(
             "Refused to create a user for Home Assistant user %s: the username is reserved",
             ha_user_id,
+        )
+        raise HomeAssistantLinkRefused(
+            HA_LINK_REFUSED_MESSAGE, translation_key="home_assistant_link_refused"
+        )
+    if not match_username and await auth.get_user_by_username(username, include_disabled=True):
+        LOGGER.warning(
+            "Refused to create a user for Home Assistant user %s: the username %s is taken",
+            ha_user_id,
+            username,
         )
         raise HomeAssistantLinkRefused(
             HA_LINK_REFUSED_MESSAGE, translation_key="home_assistant_link_refused"
