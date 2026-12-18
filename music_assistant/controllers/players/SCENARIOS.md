@@ -57,6 +57,7 @@ every scenario test once and that every test it names exists.
 - [A pause, a stop and the end of a queue](#a-pause-a-stop-and-the-end-of-a-queue) (PAUSE)
 - [A pause on a player that can not pause](#a-pause-on-a-player-that-can-not-pause) (PAUSE)
 - [A live source that pauses](#a-live-source-that-pauses) (SOURCE)
+- [A player's own queue as its source](#a-players-own-queue-as-its-source) (SOURCE)
 
 ## A device appears
 
@@ -3155,3 +3156,54 @@ speakers are idle and free again; a stop also ends the session of Spotify.
   - `test_paused_live_source.py::test_a_paused_sync_group_lets_its_speakers_go_at_the_pause_timeout`
   - `test_paused_live_source.py::test_a_stop_of_a_paused_sync_group_lets_the_source_go`
   - `test_paused_live_source.py::test_a_sync_group_whose_source_ends_while_paused_goes_idle`
+
+## A player's own queue as its source
+
+Every player has a queue of its own, which is its source whenever nothing else is. Clients name
+that queue by the id of its player, as the player's source list does, while the player holds it by
+the id of the queue. A command that names the queue the way a client does reaches it. In the
+examples the Den speaker plays its own queue.
+
+### SOURCE-8 · A player that is handed the queue it plays keeps playing
+
+A client selects the own queue of the Den speaker as its source while the speaker plays it, by the
+id of the player or without naming a source. The speaker is not stopped and plays on from its
+queue.
+
+- End-to-end: **yes**.
+- Proven by: `test_own_queue_source.py::test_a_player_that_is_handed_its_own_queue_again_plays_on`
+
+### SOURCE-9 · The own queue selected again after an app took over is the one the player follows
+
+An app on the Den speaker takes it over from its queue, and a client selects the own queue again,
+by the id of the player or without naming a source. The player has its own queue as its source
+again, and the queue follows the player.
+
+- End-to-end: **possible with** a speaker in the lab with a streaming app of its own.
+- Proven by:
+  `test_own_queue_source.py::test_a_player_that_selects_its_queue_back_holds_it_by_the_queue_id`
+
+### SOURCE-10 · A resume that names the own queue the way a client does plays the queue
+
+The queue of the Den speaker is stopped and a client resumes it by the id of the player. Or an app
+took the speaker over, and a client resumes it with the media it was shown for the player, which
+names the queue by the id of the player and has no playback session of its own to stream from.
+Either way the queue resumes on the speaker and is its source again.
+
+- End-to-end: **possible with** a speaker in the lab with a streaming app of its own, for the
+  resume with the media.
+- Proven by:
+  - `test_own_queue_source.py::test_a_resume_of_the_queue_by_the_player_id_plays_the_queue`
+  - `test_own_queue_source.py::test_media_a_client_hands_back_plays_as_the_queue_it_came_from`
+
+### SOURCE-11 · Shuffle and repeat for the own queue reach it while it is the source
+
+A client turns shuffle or repeat on for the source of the Den speaker and names its own queue by
+the id of the player: the queue shuffles or repeats. Once an app on the speaker has taken it over,
+the command is refused because that source no longer plays there, and the queue is left as it was.
+
+- End-to-end: **possible with** a speaker in the lab with a streaming app of its own, for the
+  refusal.
+- Proven by:
+  - `test_own_queue_source.py::test_a_queue_command_aimed_at_the_queue_by_the_player_id_reaches_it`
+  - `test_own_queue_source.py::test_a_queue_command_aimed_at_a_queue_that_lost_the_player_is_refused`
