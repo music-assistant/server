@@ -160,7 +160,9 @@ class ConfigChangesMixin(_PlayerControllerBase):
         # checked before the playback state, which a player that restarts reports as not playing.
         # One that does not report playing yet gets the time a stream has to deliver its audio
         settling = since_restart < DSP_RESTART_SETTLE_SECONDS or (
-            player.playback_state != PlaybackState.PLAYING and since_restart < STREAM_START_TIMEOUT
+            player.playback_state != PlaybackState.PLAYING
+            and since_restart < STREAM_START_TIMEOUT
+            and not self._halted_by_command(player)
         )
         if not after_group_change and settling:
             # the restarted stream may read this config itself, else the follow-up applies it
@@ -307,8 +309,14 @@ class ConfigChangesMixin(_PlayerControllerBase):
         if self.mass.streams.audio.dsp_read_since(dsp_config_id, changed_at):
             return
         player = self.get_player(player_id)
-        if retries > 0 and player and player.playback_state != PlaybackState.PLAYING:
-            # the restarted player may not report playing yet, which the change only waits for
+        if (
+            retries > 0
+            and player
+            and player.playback_state != PlaybackState.PLAYING
+            and not self._halted_by_command(player)
+        ):
+            # the restarted player may not report playing yet, which the change only waits for.
+            # A stop or pause command since then ends the wait, as nothing will play
             self.mass.call_later(
                 DSP_RESTART_SETTLE_SECONDS,
                 self._dsp_change_after_restart,
@@ -319,6 +327,13 @@ class ConfigChangesMixin(_PlayerControllerBase):
             )
             return
         await self.on_player_dsp_change(player_id)
+
+    def _halted_by_command(self, player: Player) -> bool:
+        """Return whether a stop or pause command halted the queue of a player since it played."""
+        if (queue := self.get_active_queue(player)) is None:
+            return False
+        queue_data = self.mass.player_queues.queue_data_or_none(queue.queue_id)
+        return queue_data is not None and queue_data.halted_by_command
 
     async def _resume_queue_after_dsp_change(self, queue_id: str) -> None:
         """Resume a queue to apply a DSP change, unless it was emptied or stopped meanwhile."""

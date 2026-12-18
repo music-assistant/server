@@ -28,6 +28,8 @@ def mock_mass() -> Iterator[MagicMock]:
     mass.player_queues.is_playing_queue = MagicMock(return_value=True)
     mass.config.get_player_dsp_config_id = MagicMock(side_effect=lambda player_id: player_id)
     mass.player_queues.player_id_for = MagicMock(side_effect=lambda queue_id: queue_id)
+    # no stop or pause command halted a queue
+    mass.player_queues.queue_data_or_none.return_value.halted_by_command = False
     yield mass
     for scheduled in mass.create_task.call_args_list:
         target = scheduled.args[0] if scheduled.args else None
@@ -176,6 +178,25 @@ class TestDspChangeRestart:
             else []
         )
 
+    async def test_settings_change_on_a_player_stopped_after_a_restart_waits_for_nothing(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A DSP change on a player whose queue a stop or pause halted after a restart is done."""
+        player = _player()
+        controller = _controller(mock_mass, player)
+        mock_mass.player_queues.get = MagicMock(return_value=MagicMock(queue_id="player_1"))
+        await controller.on_player_dsp_change("player_1")
+        mock_mass.call_later.reset_mock()
+        # past the settle time, so only the not yet playing restart could hold the change
+        controller._dsp_restarted_at["player_1"] -= DSP_RESTART_SETTLE_SECONDS
+        player.playback_state = PlaybackState.PAUSED
+        mock_mass.player_queues.queue_data_or_none.return_value.halted_by_command = True
+
+        await controller.on_player_dsp_change("player_1")
+
+        assert mock_mass.call_later.call_args_list == []
+        _stop_and_play(controller)[1].assert_not_awaited()
+
     async def test_group_change_during_a_restart_restarts_at_once(
         self, mock_mass: MagicMock
     ) -> None:
@@ -257,6 +278,20 @@ class TestDspChangeRestart:
         )
         # waiting never starts playback of a player the user stopped
         assert len(mock_mass.call_later.call_args_list) == len(waits)
+        _stop_and_play(controller)[1].assert_not_awaited()
+
+    async def test_a_follow_up_stops_waiting_once_a_command_halted_the_queue(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A DSP change that waits for a restarted player ends when the user stops or pauses it."""
+        controller = _controller(mock_mass, _player(playback_state=PlaybackState.IDLE))
+        mock_mass.player_queues.get = MagicMock(return_value=MagicMock(queue_id="player_1"))
+        mock_mass.streams.audio.dsp_read_since = MagicMock(return_value=False)
+        mock_mass.player_queues.queue_data_or_none.return_value.halted_by_command = True
+
+        await controller._dsp_change_after_restart("player_1", 1.0, 2)
+
+        assert mock_mass.call_later.call_args_list == []
         _stop_and_play(controller)[1].assert_not_awaited()
 
     async def test_does_nothing_when_not_playing(self, mock_mass: MagicMock) -> None:

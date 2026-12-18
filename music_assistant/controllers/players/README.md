@@ -466,7 +466,8 @@ A saved DSP setting that a playing stream has to restart for restarts it once (s
 while the restarted player does not report playing yet (at most 30 seconds), restarts nothing at
 once. One follow-up checks once that time is over, and restarts again only when the restarted
 stream read the DSP setting before that save. So a run of saves during a restart costs at most
-one more restart.
+one more restart. A player whose queue a stop or pause command halted after the restart is not
+taken for one that still starts: a save then waits for nothing, and the next play reads it.
 
 The edge lives on the protocol record and nowhere else: a player finds its protocols through the
 records that name it.
