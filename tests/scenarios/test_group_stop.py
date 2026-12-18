@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pytest
 from music_assistant_models.constants import PLAYER_CONTROL_FAKE
-from music_assistant_models.enums import PlaybackState
+from music_assistant_models.enums import PlaybackState, PlayerType
 
 from music_assistant.controllers.streams.audio import StreamsAudio
 
@@ -221,7 +221,11 @@ async def test_a_member_of_a_fixed_group_whose_music_ended_plays_its_own_music_a
 
 
 async def _playing_group(
-    scenario: Scenario, group_type: str, *names: str, dynamic: bool = True
+    scenario: Scenario,
+    group_type: str,
+    *names: str,
+    dynamic: bool = True,
+    screens: tuple[str, ...] = (),
 ) -> tuple[str, list[str]]:
     """
     Play a group of the given speakers for PLAYED_SECONDS, with a second track after the first.
@@ -229,9 +233,14 @@ async def _playing_group(
     :param group_type: ``"sync_group"`` or ``"universal_group"``.
     :param names: The names of the speakers, which become its members.
     :param dynamic: Whether its members can change; else it has a fixed member list.
+    :param screens: The names of the speakers that are screens, which follow a group but
+        never lead it.
     :return: The id of the group, and those of its members.
     """
     _, speakers = await _speakers(scenario, *names)
+    for name, speaker in zip(names, speakers, strict=True):
+        if name in screens:
+            await scenario.report(speaker, type=PlayerType.DISPLAY)
     member_ids = [_player_id(scenario, speaker) for speaker in speakers]
     group_id = await _group(scenario, group_type, *member_ids, dynamic=dynamic)
     await _load_music(scenario)
@@ -321,6 +330,62 @@ async def test_a_sync_group_whose_last_member_leaves_while_it_plays_stops_its_qu
     assert [(protocol_id, sent[0]) for protocol_id, sent in scenario.timeline] == commands_sent
     assert _state(scenario, group_id).playback_state == PlaybackState.IDLE
     assert _state(scenario, group_id).group_members == []
+    assert not await _prepares_next_track(scenario, group_id)
+
+
+async def test_a_sync_group_whose_last_members_leave_before_it_plays_on_stops_its_queue(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A sync group whose members all leave before it plays on with a new leader stops its queue.
+
+    Its protocol can not hand the session over, so the group would form anew two seconds after
+    its leader left. The queue prepares no next track anymore, and no speaker gets a command
+    for that stop.
+    """
+    monkeypatch.setattr(FakeProtocol, "can_hand_over_session", property(lambda _: False))
+    group_id, (kitchen_id, office_id) = await _playing_group(
+        scenario, "sync_group", "Kitchen", "Office"
+    )
+    players = scenario.mass.players
+
+    await _run(scenario, players.cmd_ungroup(kitchen_id))
+    await _run(scenario, players.cmd_ungroup(office_id))
+    await scenario.advance(60)
+
+    assert [(protocol_id, sent[0]) for protocol_id, sent in scenario.timeline] == [
+        ("sonos_kitchen", "stop"),
+        ("sonos_kitchen", "set_members"),
+    ]
+    assert _state(scenario, group_id).playback_state == PlaybackState.IDLE
+    assert _state(scenario, group_id).group_members == []
+    assert not await _prepares_next_track(scenario, group_id)
+
+
+async def test_a_sync_group_left_without_a_member_that_can_lead_stops_its_queue(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A sync group whose leader leaves while only a screen is left stops its queue.
+
+    Its protocol can not hand the session over, so the group would form anew two seconds after
+    its leader left, but a screen never leads a group. The screen stays a member, the queue
+    prepares no next track anymore, and no speaker gets a command for that stop.
+    """
+    monkeypatch.setattr(FakeProtocol, "can_hand_over_session", property(lambda _: False))
+    group_id, (kitchen_id, screen_id) = await _playing_group(
+        scenario, "sync_group", "Kitchen", "Screen", screens=("Screen",)
+    )
+
+    await _run(scenario, scenario.mass.players.cmd_ungroup(kitchen_id))
+    await scenario.advance(60)
+
+    assert [(protocol_id, sent[0]) for protocol_id, sent in scenario.timeline] == [
+        ("sonos_kitchen", "stop"),
+        ("sonos_kitchen", "set_members"),
+    ]
+    assert _state(scenario, group_id).playback_state == PlaybackState.IDLE
+    assert _state(scenario, group_id).group_members == [screen_id]
     assert not await _prepares_next_track(scenario, group_id)
 
 

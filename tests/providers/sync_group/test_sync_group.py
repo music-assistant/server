@@ -4786,6 +4786,7 @@ class TestDebouncedReform:
         assert sgp._reform_task is None
         mass.players.cmd_resume.assert_not_awaited()
         mass.players._handle_play_media.assert_not_awaited()
+        mass.players._stop_player_or_its_queue.assert_awaited_once_with(sgp._group_player)
 
     def _setup_offline_leader_with_stale_members(
         self, mass: MagicMock
@@ -4862,6 +4863,7 @@ class TestDebouncedReform:
         assert "still report synced_to after recovery attempts" in caplog.text
         assert sgp.sync_leader is None
         mass.players.cmd_resume.assert_not_awaited()
+        mass.players._stop_player_or_its_queue.assert_awaited_once_with(sgp._group_player)
 
     async def test_cascaded_unjoins_coalesce_into_single_reform(self) -> None:
         """A second unjoin within the window re-arms it: one re-form, final member list."""
@@ -4932,6 +4934,7 @@ class TestDebouncedReform:
             await asyncio.gather(pending, return_exceptions=True)
 
         play.assert_not_awaited()
+        mass.players._stop_player_or_its_queue.assert_awaited_once_with(sgp._group_player)
 
     async def test_a_skipped_reform_logs_why(self, caplog: pytest.LogCaptureFixture) -> None:
         """A re-form that finds nothing to do says so instead of returning silently."""
@@ -4955,6 +4958,7 @@ class TestDebouncedReform:
 
         play.assert_not_awaited()
         assert "the group was re-formed meanwhile" in caplog.text
+        mass.players._stop_player_or_its_queue.assert_not_awaited()
 
     async def test_explicit_play_supersedes_pending_reform(self) -> None:
         """A user play during the window forms right away; the pending re-form is dropped."""

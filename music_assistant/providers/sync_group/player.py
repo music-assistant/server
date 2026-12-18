@@ -787,6 +787,7 @@ class SyncGroupPlayer(PlayerProtocol):
                     # nothing left to re-form for: dropping the pending re-form also
                     # ends the group's claim on the session
                     self._cancel_reform_timer()
+                    await self._stop_queue()
         else:
             # use _handle_set_members directly to avoid the redirect loop
             # (cmd_set_members redirects sync-leader targets back to this syncgroup)
@@ -2614,6 +2615,7 @@ class SyncGroupPlayer(PlayerProtocol):
                     self.display_name,
                     stuck_members,
                 )
+                await self._stop_queue()
                 return
             # serialize with (un)group and playback commands targeting this group.
             # A cancellation (another unjoin re-arming the window, an explicit
@@ -2643,6 +2645,7 @@ class SyncGroupPlayer(PlayerProtocol):
                         "Not re-forming syncgroup %s: none of its members can lead right now",
                         self.display_name,
                     )
+                    await self._stop_queue()
                     return
                 self.logger.info(
                     "Re-forming syncgroup %s with %s member(s) and resuming playback",
