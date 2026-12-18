@@ -359,6 +359,20 @@ def test_context_tier_folds_kick_anchor_like_the_old_planner() -> None:
     assert plan.metrics.audible_outgoing_trim <= plan.crossfade_duration
 
 
+def test_context_kick_anchor_keeps_eighth_downbeat() -> None:
+    """The downbeat at the kick cutoff counts toward the minimum for a blend."""
+    # This fractional buffer offset rounds the eighth downbeat past its anchor in float32.
+    duration = 241.9
+    low = np.where(np.linspace(0, duration, 1800) < 214.0, 1.0, 0.05)
+    out = analysis_with_bands(low, 0.5, 0.5, 0.3, duration=duration, bpm=126.0)
+    inc = analysis_with_bands(1.0, 0.5, 0.5, 0.3, bpm=126.0)
+
+    context = _context(out, inc)
+
+    assert context.default_anchor == context.kick_anchor
+    assert context.tier is TransitionTier.FULL_BLEND
+
+
 def _quiet_from(start: float, duration: float = 240.0) -> np.ndarray:
     """Build a 1800-bin rms array that is loud before media ``start`` and quiet after."""
     bins = np.full(1800, 0.5, dtype=np.float32)

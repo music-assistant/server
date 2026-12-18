@@ -98,8 +98,8 @@ class Deck:
 
     analysis: AudioAnalysisData
     bpm: float
-    beats: npt.NDArray[np.float32]
-    downbeats: npt.NDArray[np.float32]
+    beats: npt.NDArray[np.float64]
+    downbeats: npt.NDArray[np.float64]
     # time signature numerator; callers fall back to 4 when analysis omits it
     beats_per_bar: int = 4
 

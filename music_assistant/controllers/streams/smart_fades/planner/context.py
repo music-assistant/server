@@ -232,9 +232,9 @@ def build_transition_context(
 
     # AudioAnalysisData stores the grids as plain float lists (numpy-free model);
     # the planner works in numpy, so convert once here.
-    incoming_beats = np.asarray(fade_in_analysis.beats, dtype=np.float32)
+    incoming_beats = np.asarray(fade_in_analysis.beats, dtype=np.float64)
     incoming_downbeats = (
-        np.asarray(fade_in_analysis.downbeats, dtype=np.float32)
+        np.asarray(fade_in_analysis.downbeats, dtype=np.float64)
         if fade_in_analysis.downbeats is not None
         else incoming_beats
     )
@@ -252,11 +252,11 @@ def build_transition_context(
         bpm=fade_out_analysis.bpm,
         # Raw full-track grids; the shift to buffer-local coordinates happens
         # in _cue_outgoing_tail where the actual buffer length is known
-        beats=np.asarray(fade_out_analysis.beats, dtype=np.float32),
+        beats=np.asarray(fade_out_analysis.beats, dtype=np.float64),
         downbeats=(
-            np.asarray(fade_out_analysis.downbeats, dtype=np.float32)
+            np.asarray(fade_out_analysis.downbeats, dtype=np.float64)
             if fade_out_analysis.downbeats is not None
-            else np.array([], dtype=np.float32)
+            else np.array([], dtype=np.float64)
         ),
         beats_per_bar=fade_out_analysis.beats_per_bar or 4,
     )
@@ -432,7 +432,7 @@ def _cue_outgoing_tail(
     buffer_duration: float,
     logger: logging.Logger,
 ) -> tuple[
-    float, float, float, float, float | None, npt.NDArray[np.float32], npt.NDArray[np.float32]
+    float, float, float, float, float | None, npt.NDArray[np.float64], npt.NDArray[np.float64]
 ]:
     """
     Anchor the outgoing tail at its energy mix-out point, snapped to a downbeat.
@@ -522,7 +522,7 @@ def _cue_outgoing_tail(
 def _snap_anchor(
     anchor: float,
     buffer_duration: float,
-    grid_downbeats: npt.NDArray[np.float32],
+    grid_downbeats: npt.NDArray[np.float64],
     outgoing: Deck,
 ) -> float:
     """Snap a tail anchor back to the last real downbeat within ~2 bars, or to the buffer end."""
@@ -687,7 +687,7 @@ def _segue_facts(
 
 
 def _snap_segue_point(
-    point: float, downbeats: npt.NDArray[np.float32], bar_seconds: float, *, later: bool
+    point: float, downbeats: npt.NDArray[np.float64], bar_seconds: float, *, later: bool
 ) -> tuple[float, bool]:
     """
     Snap a segue point to the nearest downbeat on one side within one bar, on a regular grid only.
@@ -864,7 +864,7 @@ def _choose_tier_with_trigger(
     return cross_meter, TransitionTier.TEMPO_BLEND, None
 
 
-def _tail_is_blendable(downbeats: npt.NDArray[np.float32]) -> bool:
+def _tail_is_blendable(downbeats: npt.NDArray[np.float64]) -> bool:
     """Return True when the anchored tail has enough regular downbeats for a blend."""
     import numpy as np  # noqa: PLC0415
 
