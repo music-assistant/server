@@ -846,6 +846,14 @@ How it follows the volume:
 - A volume change never restarts playback. When no stream takes the new boost, the next stream
   plays it. A stream that started before loudness was switched on has no stage, and switching
   it on is a save, which restarts playback as a first save does.
+- A stream takes the new boost also where it would restart for a DSP save: when the player
+  holds more of it than the head start, and when it is a next track that the player fetched
+  while the track before still streams, whose start already handed out keeps the old boost.
+- A track that goes out as a file has no stage, so each request for it is encoded with the boost
+  of the volume at that moment. A player that goes on with a file in a new request after a
+  volume change (a reconnect, or a seek back to the start, whose first 1 MB the server keeps
+  and sends again as it was) hears the bass step there, without the 20 ms crossfade of a
+  handover.
 - AirPlay, Snapcast, universal groups and MSX build their own stream from the DSP filters and
   take no handover, so there the boost follows the volume at the next stream, as after a play,
   a skip or a seek.

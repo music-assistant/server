@@ -185,15 +185,16 @@ async def test_a_dsp_change_is_heard_when_the_player_plays_the_frame_it_starts_a
 
 
 @pytest.mark.parametrize(
-    ("heard_in", "taken"),
+    ("heard_in", "heard_late", "taken"),
     [
-        pytest.param(11.0, True, id="the head start the player holds"),
-        pytest.param(DSP_LIVE_MAX_HEARD_IN_SECONDS, True, id="at the bound"),
-        pytest.param(41.0, False, id="a player that paused without closing the stream"),
+        pytest.param(11.0, False, True, id="the head start the player holds"),
+        pytest.param(DSP_LIVE_MAX_HEARD_IN_SECONDS, False, True, id="at the bound"),
+        pytest.param(41.0, False, False, id="a player that paused without closing the stream"),
+        pytest.param(41.0, True, True, id="a loudness change, which may be heard late"),
     ],
 )
 async def test_a_dsp_change_heard_later_than_the_bound_restarts(
-    monkeypatch: pytest.MonkeyPatch, heard_in: float, taken: bool
+    monkeypatch: pytest.MonkeyPatch, heard_in: float, heard_late: bool, taken: bool
 ) -> None:
     """A change the player would hear long after the head start restarts, which is sooner."""
     audio, stored = _audio(DSPConfig(enabled=False, filters=[GAIN]))
@@ -204,10 +205,7 @@ async def test_a_dsp_change_heard_later_than_the_bound_restarts(
         return 0
 
     monkeypatch.setattr(FilterHandover, "hand_over", _hand_over)
-
-    def get_plan() -> Any:
-        return audio.get_player_output_plan("player-1", PCM_FORMAT, PCM_FORMAT)
-
+    get_plan = partial(audio.get_player_output_plan, "player-1", PCM_FORMAT, PCM_FORMAT)
     stream, _rest = audio.get_live_dsp_stream(
         _tone(), get_plan(), get_plan, heard_at=lambda seconds: now + heard_in + seconds
     )
@@ -215,7 +213,9 @@ async def test_a_dsp_change_heard_later_than_the_bound_restarts(
         await _peak_of_next(received)
         stored[0] = DSP
 
-        assert await audio.hand_over_dsp("player-1") == (now + heard_in if taken else None)
+        heard = await audio.hand_over_dsp("player-1", heard_late=heard_late)
+
+        assert heard == (now + heard_in if taken else None)
 
 
 @pytest.mark.parametrize(
@@ -331,9 +331,17 @@ async def test_a_next_item_that_streams_without_the_stage_is_restarted(next_item
         assert await _peak_of_next(received) == pytest.approx(0.25, rel=0.01)
 
 
-@pytest.mark.parametrize("current_still_streams", [True, False])
+@pytest.mark.parametrize(
+    ("current_still_streams", "heard_late", "restarts"),
+    [
+        (True, False, True),
+        (False, False, False),
+        # a loudness change never restarts, so the next item takes it as well
+        (True, True, False),
+    ],
+)
 async def test_a_next_item_fetched_while_the_one_before_streams_restarts_for_a_change(
-    current_still_streams: bool,
+    current_still_streams: bool, heard_late: bool, restarts: bool
 ) -> None:
     """A change would play new, old, new across an item and the next one, so it restarts."""
     audio, stored = _audio(DSPConfig(enabled=False, filters=[GAIN]))
@@ -354,7 +362,7 @@ async def test_a_next_item_fetched_while_the_one_before_streams_restarts_for_a_c
     await anext(next_stream)
     stored[0] = DSP
 
-    assert (await audio.hand_over_dsp("player-1") is None) is current_still_streams
+    assert (await audio.hand_over_dsp("player-1", heard_late=heard_late) is None) is restarts
 
     await next_stream.aclose()
     await current.aclose()

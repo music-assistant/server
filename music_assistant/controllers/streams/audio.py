@@ -5893,14 +5893,20 @@ class StreamsAudio:
             open_stages = self._open_item_stages.setdefault(playing[:2], [])
             open_stages.append(handover)
 
-        async def _follow_plan() -> LiveDspAnswer:
+        async def _follow_plan(heard_late: bool = False) -> LiveDspAnswer:
             plan = get_output_plan(publish=False)
             if plan.filter_params[plan.dsp_param_count :] != rest:
                 return LiveDspAnswer(taken=False)
-            if handed_out and open_stages is not None and open_stages[0] is not handover:
+            if (
+                not heard_late
+                and handed_out
+                and open_stages is not None
+                and open_stages[0] is not handover
+            ):
                 # a next item the player fetched while the one before still streams: what it
                 # handed out plays after audio of the item before that would take the change,
-                # so the change would be heard, then not, then heard again
+                # so the change would be heard, then not, then heard again. A change that may
+                # be heard late (loudness) is taken, as it never restarts playback
                 return LiveDspAnswer(taken=False)
             try:
                 frame = await handover.hand_over(plan.filter_params[: plan.dsp_param_count])
@@ -5912,13 +5918,17 @@ class StreamsAudio:
             if frame is None or heard_at is None:
                 return LiveDspAnswer(taken=True)
             heard = heard_at(frame / handover.input_format.sample_rate)
-            if heard is not None and heard - self.mass.loop.time() > DSP_LIVE_MAX_HEARD_IN_SECONDS:
+            if (
+                not heard_late
+                and heard is not None
+                and heard - self.mass.loop.time() > DSP_LIVE_MAX_HEARD_IN_SECONDS
+            ):
                 # the player holds far more of the stream than its head start
                 return LiveDspAnswer(taken=False)
             return LiveDspAnswer(True, heard)
 
-        async def _hand_over(changed_id: str, _heard_late: bool) -> LiveDspAnswer | None:
-            return await _follow_plan() if changed_id == dsp_config_id else None
+        async def _hand_over(changed_id: str, heard_late: bool) -> LiveDspAnswer | None:
+            return await _follow_plan(heard_late) if changed_id == dsp_config_id else None
 
         remove_handler = self.add_live_dsp_handler(_hand_over)
         try:
