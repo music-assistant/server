@@ -77,6 +77,7 @@ pycryptodome==3.24.0
 pyheos==1.0.6
 pyjwt[crypto]>=2.10.1
 pylast==7.1.0
+pyloudnorm==0.2.0
 python-fullykiosk==0.0.15
 python-google-drive-api==0.2.1
 python-mpd2>=3.1.1
