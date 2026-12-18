@@ -1,0 +1,483 @@
+"""Test the login support of the Podcast RSS Feed provider."""
+
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from typing import Any
+from unittest.mock import AsyncMock, Mock, patch
+
+import aiohttp
+import pytest
+from aiohttp import encode_basic_auth, web
+from aiohttp.test_utils import TestServer
+from music_assistant_models.enums import MediaType, ProviderType
+from music_assistant_models.errors import LoginFailed
+from music_assistant_models.provider import ProviderManifest
+
+from music_assistant.constants import CONF_PASSWORD, CONF_PROVIDERS, CONF_USERNAME
+from music_assistant.helpers.podcast_parsers import (
+    get_podcastparser_dict,
+    resolve_login_protected_stream_url,
+)
+from music_assistant.mass import MusicAssistant
+from music_assistant.providers.podcastfeed import (
+    CONF_FEED_URL,
+    SUPPORTED_FEATURES,
+    PodcastMusicprovider,
+    setup_flow,
+)
+from music_assistant.providers.podcastfeed.setup_flow import (
+    _apply_submitted_values,
+    _validate_setup_data,
+)
+
+LOGIN = encode_basic_auth("listener@example.com", "secret")
+WRONG_LOGIN = encode_basic_auth("listener@example.com", "wrong")
+FEED = b"""<?xml version="1.0"?>
+<rss version="2.0"><channel><title>Members Show</title>
+<item><title>Episode 1</title><guid>ep1</guid>
+<enclosure url="https://example.com/ep1.mp3" type="audio/mpeg"/></item>
+</channel></rss>"""
+
+
+class _HostChain:
+    """Local stand-ins for a tracker, a login protected host and a CDN, recording each request."""
+
+    def __init__(self, *, login_host_serves_audio: bool = False) -> None:
+        """Initialize the chain."""
+        self.login_host_serves_audio = login_host_serves_audio
+        self.authorization_by_host: dict[str, list[str | None]] = {
+            "tracker": [],
+            "login_host": [],
+            "cdn": [],
+        }
+        self.tracker_url = ""
+        self.login_host_url = ""
+        self.cdn_url = ""
+
+    def app(self, host: str, handler: Callable[[web.Request], web.Response]) -> web.Application:
+        """Return an app for one host that records the Authorization header it receives."""
+
+        async def record_and_handle(request: web.Request) -> web.Response:
+            self.authorization_by_host[host].append(request.headers.get("Authorization"))
+            return handler(request)
+
+        app = web.Application()
+        app.router.add_route("GET", "/{tail:.*}", record_and_handle)
+        return app
+
+    def tracker(self, _request: web.Request) -> web.Response:
+        """Redirect to the login protected host, like a download tracker does."""
+        raise web.HTTPFound(f"{self.login_host_url}/streamlink/ep1.mp3")
+
+    def login_host(self, request: web.Request) -> web.Response:
+        """Ask for the login, then hand out a tokenized CDN link or the audio itself."""
+        if request.headers.get("Authorization") != LOGIN:
+            return web.Response(status=401, headers={"WWW-Authenticate": 'Basic realm="Members"'})
+        if self.login_host_serves_audio:
+            return web.Response(body=b"audio", content_type="audio/mpeg")
+        raise web.HTTPFound(f"{self.cdn_url}/ep1.mp3?token=abc")
+
+    def cdn(self, _request: web.Request) -> web.Response:
+        """Serve the audio."""
+        return web.Response(body=b"audio", content_type="audio/mpeg")
+
+
+@asynccontextmanager
+async def _serve_chain(chain: _HostChain) -> AsyncIterator[aiohttp.ClientSession]:
+    """Serve each host of the chain on its own port, so each is a separate origin."""
+    servers = [
+        TestServer(chain.app("tracker", chain.tracker)),
+        TestServer(chain.app("login_host", chain.login_host)),
+        TestServer(chain.app("cdn", chain.cdn)),
+    ]
+    for server in servers:
+        await server.start_server()
+    chain.tracker_url, chain.login_host_url, chain.cdn_url = (
+        str(server.make_url("")).rstrip("/") for server in servers
+    )
+    try:
+        async with aiohttp.ClientSession() as session:
+            yield session
+    finally:
+        for server in servers:
+            await server.close()
+
+
+def _provider(
+    session: aiohttp.ClientSession, enclosure_url: str, feed_authorization: str | None = LOGIN
+) -> PodcastMusicprovider:
+    """Return a provider serving one episode, bypassing the feed fetch."""
+    mass = Mock()
+    mass.http_session = session
+    manifest = Mock(domain="podcastfeed")
+    config = Mock(instance_id="podcastfeed--test", enabled=True)
+    config.get_value.side_effect = lambda key, default=None: (
+        "INFO" if key == "log_level" else default
+    )
+    provider = PodcastMusicprovider(mass, manifest, config, SUPPORTED_FEATURES)
+    provider.feed_url = "https://example.com/feed.xml"
+    provider.podcast_id = "testpodcast"
+    provider.feed_authorization = feed_authorization
+    provider.parsed_podcast = {
+        "title": "Members Show",
+        "episodes": [{"guid": "ep1", "enclosures": [{"url": enclosure_url}]}],
+    }
+    return provider
+
+
+async def test_login_only_reaches_the_host_that_asks_for_it() -> None:
+    """The tracker and the CDN never see the login, and the stream starts at the CDN link."""
+    chain = _HostChain()
+    async with _serve_chain(chain) as session:
+        provider = _provider(session, f"{chain.tracker_url}/redirect.mp3")
+        details = await provider.get_stream_details("ep1", MediaType.PODCAST_EPISODE)
+
+    assert details.path == f"{chain.cdn_url}/ep1.mp3?token=abc"
+    assert details.extra_input_args == []
+    assert chain.authorization_by_host == {
+        "tracker": [None],
+        "login_host": [None, LOGIN],
+        "cdn": [],
+    }
+
+
+async def test_login_goes_with_a_stream_served_by_the_host_that_asks_for_it() -> None:
+    """A host that serves the audio after the login gets the login from ffmpeg as well."""
+    chain = _HostChain(login_host_serves_audio=True)
+    async with _serve_chain(chain) as session:
+        provider = _provider(session, f"{chain.tracker_url}/redirect.mp3")
+        details = await provider.get_stream_details("ep1", MediaType.PODCAST_EPISODE)
+
+    assert details.path == f"{chain.login_host_url}/streamlink/ep1.mp3"
+    assert details.extra_input_args == ["-headers", f"Authorization: {LOGIN}\r\n"]
+    assert chain.authorization_by_host["tracker"] == [None]
+
+
+async def test_rejected_login_raises_login_failed() -> None:
+    """A wrong password is reported as a failed login."""
+    chain = _HostChain()
+    async with _serve_chain(chain) as session:
+        with pytest.raises(LoginFailed):
+            await resolve_login_protected_stream_url(
+                session=session,
+                url=f"{chain.tracker_url}/redirect.mp3",
+                authorization=WRONG_LOGIN,
+            )
+
+
+async def test_signed_episode_link_reaches_the_host_unchanged() -> None:
+    """A percent-encoded signature in the episode link is sent exactly as the feed gives it."""
+    signed_query = "sig=a%2Fb%3D"
+
+    async def login_host(request: web.Request) -> web.Response:
+        if request.raw_path.partition("?")[2] != signed_query:
+            return web.Response(status=403)
+        if request.headers.get("Authorization") != LOGIN:
+            return web.Response(status=401, headers={"WWW-Authenticate": 'Basic realm="Members"'})
+        return web.Response(body=b"audio", content_type="audio/mpeg")
+
+    app = web.Application()
+    app.router.add_get("/ep1.mp3", login_host)
+    server = TestServer(app)
+    await server.start_server()
+    episode_url = f"{str(server.make_url('')).rstrip('/')}/ep1.mp3?{signed_query}"
+    try:
+        async with aiohttp.ClientSession() as session:
+            stream_url, login_needed = await resolve_login_protected_stream_url(
+                session=session, url=episode_url, authorization=LOGIN
+            )
+    finally:
+        await server.close()
+
+    assert stream_url == episode_url
+    assert login_needed
+
+
+async def test_login_follows_a_redirect_that_stays_on_the_login_host() -> None:
+    """A redirect on the host that checked the login keeps the login for the next address."""
+    authorization_by_path: dict[str, list[str | None]] = {"/streamlink": [], "/files/ep1.mp3": []}
+
+    async def login_host(request: web.Request) -> web.Response:
+        authorization_by_path[request.path].append(request.headers.get("Authorization"))
+        if request.headers.get("Authorization") != LOGIN:
+            return web.Response(status=401, headers={"WWW-Authenticate": 'Basic realm="Members"'})
+        if request.path == "/streamlink":
+            raise web.HTTPFound("/files/ep1.mp3")
+        return web.Response(body=b"audio", content_type="audio/mpeg")
+
+    app = web.Application()
+    app.router.add_get("/{tail:.*}", login_host)
+    server = TestServer(app)
+    await server.start_server()
+    host_url = str(server.make_url("")).rstrip("/")
+    try:
+        async with aiohttp.ClientSession() as session:
+            stream_url, login_needed = await resolve_login_protected_stream_url(
+                session=session, url=f"{host_url}/streamlink", authorization=LOGIN
+            )
+    finally:
+        await server.close()
+
+    assert stream_url == f"{host_url}/files/ep1.mp3"
+    assert login_needed
+    assert authorization_by_path == {"/streamlink": [None, LOGIN], "/files/ep1.mp3": [LOGIN]}
+
+
+async def test_episode_without_login_keeps_its_enclosure_url() -> None:
+    """Without a login the enclosure url is streamed as is, without resolving it first."""
+    chain = _HostChain()
+    async with _serve_chain(chain) as session:
+        provider = _provider(session, f"{chain.tracker_url}/redirect.mp3")
+        provider.feed_authorization = None
+        details = await provider.get_stream_details("ep1", MediaType.PODCAST_EPISODE)
+
+    assert details.path == f"{chain.tracker_url}/redirect.mp3"
+    assert details.extra_input_args == []
+    assert chain.authorization_by_host["tracker"] == []
+
+
+@asynccontextmanager
+async def _serve_feed(query: str = "") -> AsyncIterator[tuple[aiohttp.ClientSession, str]]:
+    """
+    Serve a feed that needs the login.
+
+    :param query: Query the feed url carries, which the feed only accepts unchanged.
+    """
+
+    async def feed(request: web.Request) -> web.Response:
+        if request.raw_path.partition("?")[2] != query:
+            return web.Response(status=403)
+        if request.headers.get("Authorization") != LOGIN:
+            return web.Response(status=401, headers={"WWW-Authenticate": "Basic"})
+        return web.Response(body=FEED, content_type="application/rss+xml")
+
+    app = web.Application()
+    app.router.add_get("/feed.xml", feed)
+    server = TestServer(app)
+    await server.start_server()
+    try:
+        async with aiohttp.ClientSession() as session:
+            feed_url = str(server.make_url("/feed.xml"))
+            yield session, f"{feed_url}?{query}" if query else feed_url
+    finally:
+        await server.close()
+
+
+async def test_feed_is_fetched_with_the_login() -> None:
+    """A feed behind a login is read with the login."""
+    async with _serve_feed() as (session, feed_url):
+        parsed = await get_podcastparser_dict(
+            session=session, feed_url=feed_url, authorization=LOGIN
+        )
+    assert parsed["title"] == "Members Show"
+
+
+async def test_signed_feed_url_reaches_the_host_unchanged() -> None:
+    """A percent-encoded signature in the feed url is sent exactly as it was entered."""
+    async with _serve_feed(query="token=a%2Fb%3D") as (session, feed_url):
+        parsed = await get_podcastparser_dict(
+            session=session, feed_url=feed_url, authorization=LOGIN
+        )
+    assert parsed["title"] == "Members Show"
+
+
+async def test_feed_that_moved_to_another_host_is_fetched_with_the_login() -> None:
+    """A feed redirected to another host is fetched there with the login once that host asks."""
+    new_host_authorization: list[str | None] = []
+
+    async def new_host(request: web.Request) -> web.Response:
+        new_host_authorization.append(request.headers.get("Authorization"))
+        if request.headers.get("Authorization") != LOGIN:
+            return web.Response(status=401, headers={"WWW-Authenticate": "Basic"})
+        return web.Response(body=FEED, content_type="application/rss+xml")
+
+    new_app = web.Application()
+    new_app.router.add_get("/feed.xml", new_host)
+    new_server = TestServer(new_app)
+    await new_server.start_server()
+    new_feed_url = str(new_server.make_url("/feed.xml"))
+
+    async def old_host(_request: web.Request) -> web.Response:
+        raise web.HTTPMovedPermanently(new_feed_url)
+
+    old_app = web.Application()
+    old_app.router.add_get("/feed.xml", old_host)
+    old_server = TestServer(old_app)
+    await old_server.start_server()
+    try:
+        async with aiohttp.ClientSession() as session:
+            parsed = await get_podcastparser_dict(
+                session=session,
+                feed_url=str(old_server.make_url("/feed.xml")),
+                authorization=LOGIN,
+            )
+    finally:
+        await old_server.close()
+        await new_server.close()
+
+    assert parsed["title"] == "Members Show"
+    assert new_host_authorization == [None, LOGIN]
+
+
+async def test_feed_that_moved_and_rejects_the_login_is_asked_only_once_more() -> None:
+    """A feed whose new host also rejects the login is retried once and reports a failed login."""
+    new_host_authorization: list[str | None] = []
+
+    async def new_host(request: web.Request) -> web.Response:
+        new_host_authorization.append(request.headers.get("Authorization"))
+        return web.Response(status=401, headers={"WWW-Authenticate": "Basic"})
+
+    new_app = web.Application()
+    new_app.router.add_get("/feed.xml", new_host)
+    new_server = TestServer(new_app)
+    await new_server.start_server()
+    new_feed_url = str(new_server.make_url("/feed.xml"))
+
+    async def old_host(_request: web.Request) -> web.Response:
+        raise web.HTTPMovedPermanently(new_feed_url)
+
+    old_app = web.Application()
+    old_app.router.add_get("/feed.xml", old_host)
+    old_server = TestServer(old_app)
+    await old_server.start_server()
+    try:
+        async with aiohttp.ClientSession() as session:
+            with pytest.raises(LoginFailed):
+                await get_podcastparser_dict(
+                    session=session,
+                    feed_url=str(old_server.make_url("/feed.xml")),
+                    authorization=LOGIN,
+                )
+    finally:
+        await old_server.close()
+        await new_server.close()
+
+    assert new_host_authorization == [None, LOGIN]
+
+
+async def test_feed_rejecting_the_login_raises_login_failed() -> None:
+    """A feed that rejects the login reports a failed login, not an unavailable feed."""
+    async with _serve_feed() as (session, feed_url):
+        with pytest.raises(LoginFailed):
+            await get_podcastparser_dict(
+                session=session,
+                feed_url=feed_url,
+                authorization=WRONG_LOGIN,
+            )
+
+
+async def test_login_in_feed_url_is_used_for_the_feed_and_its_episodes() -> None:
+    """A feed added with the login in its url loads, and keeps that login for its episodes."""
+    async with _serve_feed() as (session, feed_url):
+        url_with_login = feed_url.replace("://", "://listener%40example.com:secret@", 1)
+        provider = _provider(session, "https://example.com/ep1.mp3", feed_authorization=None)
+        provider.get_setup_value = Mock(  # type: ignore[method-assign]
+            side_effect=lambda key, default=None: {CONF_FEED_URL: url_with_login}.get(key, default)
+        )
+        provider._cache_get_podcast = Mock(  # type: ignore[method-assign]
+            side_effect=lambda: get_podcastparser_dict(
+                session=session,
+                feed_url=provider.feed_url,
+                authorization=provider.feed_authorization,
+            )
+        )
+        await provider.handle_async_init()
+
+    assert provider.feed_authorization == LOGIN
+    assert provider.parsed_podcast["title"] == "Members Show"
+
+
+@pytest.mark.parametrize(
+    ("stored", "submitted", "expected"),
+    [
+        pytest.param(
+            {},
+            {CONF_FEED_URL: "https://x/feed", CONF_USERNAME: "me", CONF_PASSWORD: "pw"},
+            {CONF_FEED_URL: "https://x/feed", CONF_USERNAME: "me", CONF_PASSWORD: "pw"},
+            id="new login",
+        ),
+        pytest.param(
+            {CONF_FEED_URL: "https://x/feed", CONF_USERNAME: "me", CONF_PASSWORD: "pw"},
+            {CONF_FEED_URL: "https://x/feed2", CONF_USERNAME: "me", CONF_PASSWORD: None},
+            {CONF_FEED_URL: "https://x/feed2", CONF_USERNAME: "me", CONF_PASSWORD: "pw"},
+            id="blank password keeps the stored one",
+        ),
+        pytest.param(
+            {CONF_FEED_URL: "https://x/feed", CONF_USERNAME: "me", CONF_PASSWORD: "pw"},
+            {CONF_FEED_URL: "https://x/feed", CONF_USERNAME: "", CONF_PASSWORD: ""},
+            {CONF_FEED_URL: "https://x/feed", CONF_USERNAME: None, CONF_PASSWORD: None},
+            id="cleared username removes the login",
+        ),
+    ],
+)
+def test_submitted_login_is_merged_into_setup_data(
+    stored: dict[str, Any], submitted: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    """The login fields are merged so a reconfigure does not need the password again."""
+    setup_data = dict(stored)
+    _apply_submitted_values(setup_data, submitted)
+    assert setup_data == expected
+
+
+def test_login_in_feed_url_is_refused_for_a_new_feed_only() -> None:
+    """A new feed must use the login fields; an existing feed keeps its url."""
+    setup_data = {CONF_FEED_URL: "https://me:pw@example.com/feed.xml"}
+    assert _validate_setup_data(setup_data, is_new_setup=True) == "login_in_feed_url"
+    assert _validate_setup_data(setup_data, is_new_setup=False) is None
+
+
+def test_login_in_both_feed_url_and_fields_is_refused() -> None:
+    """A login is taken from the feed url or from the fields, never from both."""
+    setup_data = {CONF_FEED_URL: "https://me:pw@example.com/feed.xml", CONF_USERNAME: "me"}
+    assert _validate_setup_data(setup_data, is_new_setup=False) == "login_in_feed_url_and_fields"
+
+
+def test_username_with_colon_is_refused() -> None:
+    """Basic auth cannot carry a colon in the username."""
+    setup_data = {CONF_FEED_URL: "https://example.com/feed.xml", CONF_USERNAME: "a:b"}
+    assert _validate_setup_data(setup_data, is_new_setup=False) == "username_has_colon"
+
+
+async def test_reconfigure_clearing_the_username_removes_the_stored_login(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """A login cleared on reconfigure is gone from the stored setup data, not kept by the merge."""
+    instance_id = "podcastfeed--test"
+    mass_minimal._provider_manifests["podcastfeed"] = ProviderManifest(
+        type=ProviderType.MUSIC,
+        domain="podcastfeed",
+        name="Podcast RSS Feed",
+        description="",
+        codeowners=[],
+    )
+    encrypt = mass_minimal.config.encrypt_string
+    mass_minimal.config.set(
+        f"{CONF_PROVIDERS}/{instance_id}",
+        {
+            "type": "music",
+            "domain": "podcastfeed",
+            "instance_id": instance_id,
+            "enabled": True,
+            "values": {},
+            "setup_data": {
+                CONF_FEED_URL: encrypt("https://example.com/feed.xml"),
+                CONF_USERNAME: encrypt("me"),
+                CONF_PASSWORD: encrypt("pw"),
+            },
+        },
+    )
+    with (
+        patch.object(
+            mass_minimal.config, "_get_setup_flow_module", AsyncMock(return_value=setup_flow)
+        ),
+        patch.object(mass_minimal, "load_provider_config", AsyncMock()),
+    ):
+        step = await mass_minimal.config.reconfigure_provider(instance_id)
+        await mass_minimal.config.submit_setup_flow(
+            step.flow_id,
+            {CONF_FEED_URL: "https://example.com/feed.xml", CONF_USERNAME: "", CONF_PASSWORD: ""},
+        )
+
+    setup_data = mass_minimal.config.get(f"{CONF_PROVIDERS}/{instance_id}/setup_data")
+    assert setup_data[CONF_USERNAME] is None
+    assert setup_data[CONF_PASSWORD] is None
