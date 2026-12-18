@@ -114,6 +114,9 @@ class FilterHandover:
         """
         if self._input_ended or self._closed:
             return
+        if self._active.input_closed:
+            # nothing reads or replays input any more, so none is kept
+            raise AudioError("The filter process stopped while the stream plays")
         pcm = self._carry + pcm
         whole = len(pcm) - len(pcm) % self._in_frame_size
         pcm, self._carry = pcm[:whole], pcm[whole:]
