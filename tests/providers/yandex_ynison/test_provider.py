@@ -100,10 +100,6 @@ except ImportError:
 
     def use_queue_id_binding(queues: Any) -> None:
         """Give a stand-in for the queue controller the real binding between queue and player ids."""
-        queues._queue_id_by_player = {}
-        queues._player_by_queue_id = {}
-        queues._retired_queue_id_by_player = {}
-        queues._retired_player_by_queue_id = {}
         queues.queue_id_for = MethodType(PlayerQueuesController.queue_id_for, queues)
         queues.player_id_for = MethodType(PlayerQueuesController.player_id_for, queues)
 
