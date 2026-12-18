@@ -478,9 +478,11 @@ their channels in order.
   it reports the mono sum of a center speaker, and a player that splits the bass is never shown
   as bit perfect.
 - While a main speaker is away the other main speakers play every channel, and while the
-  subwoofer is away the main speakers play the full range; such a change starts the stream
-  again, as a DSP change does. A set is unavailable while none of its main speakers is
-  connected, and the playback it leads stops then. The subwoofer is in the group only while a
+  subwoofer is away the main speakers play the full range. In a session that sends less ahead
+  after a DSP save of the set (see [Sending ahead](#sending-ahead)) the speakers that play on
+  switch to their new channels without a restart; in any other session such a change starts the
+  stream again. A set is unavailable while none of its main speakers is connected, and the
+  playback it leads stops then. The subwoofer is in the group only while a
   main speaker is, so it never plays on alone, also not for a player the set follows; it is
   back with the first main speaker. The silent client gets no pipeline and does not count for
   the sample rate of the session.
