@@ -306,7 +306,7 @@ def test_a_lookup_by_a_player_id_for_server_code_fails_the_test() -> None:
         next(detectors, None)
     [header, lookup] = str(failure.value).splitlines()
     assert header == "server code looked up a queue by a player id"
-    assert lookup.startswith("player id 'p1' found a queue at ")
+    assert lookup.startswith("player id 'p1' used for a queue lookup at ")
     assert "in queue_data_or_none, asked by music_assistant/controllers/players/" in lookup
     assert lookup.endswith("in get_active_queue")
 

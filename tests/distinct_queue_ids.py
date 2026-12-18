@@ -15,7 +15,8 @@ that has it on, and two detectors watch where the ids end up:
   called the queue controller, is a player id used as a queue id. The test fails at teardown,
   with each such lookup and the server code that asked for it. A few lookups take a player id on
   purpose (``queue_data_or_none``, ``_resolve_queue_id`` and the play action), so one for a call
-  made by a test is only counted.
+  traced to a test is only counted. A lookup whose caller is not known, such as one made in a
+  callback of the loop, fails the test too.
 
 The summary at the end of the run lists the hits of both detectors by place.
 
@@ -213,7 +214,7 @@ class DistinctQueueIdsPlugin:
             failures.append(f"a queue id reached the players controller\n{stacks}")
         if server_lookups:
             lookups = "\n".join(
-                f"player id {key!r} found a queue at {lookup}, asked by {entry}"
+                f"player id {key!r} used for a queue lookup at {lookup}, asked by {entry}"
                 for key, lookup, entry, _from_tests in server_lookups
             )
             failures.append(f"server code looked up a queue by a player id\n{lookups}")
@@ -237,7 +238,7 @@ class DistinctQueueIdsPlugin:
                 self._lookups_by_tests += cast("int", value)
 
     def pytest_terminal_summary(self, terminalreporter: pytest.TerminalReporter) -> None:
-        """List where a queue id was used as a player id, and where a player id found a queue."""
+        """List where a queue id was used as a player id, and a player id for a queue lookup."""
         terminalreporter.section("distinct queue ids")
         terminalreporter.write_line(
             f"queue ids used as a player id: {len(self._registry_hits)} (each fails its test)"
