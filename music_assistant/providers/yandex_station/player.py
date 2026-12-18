@@ -41,6 +41,7 @@ from .constants import (
     CONF_INTERCEPT_ENABLED,
     CONF_INTERCEPT_FEATURE_ENABLED,
     CONF_INTERCEPT_MIRROR_VOLUME,
+    CONF_INTERCEPT_MUTE_STATION,
     CONF_INTERCEPT_TARGET,
     CONF_VOICE_CONTROL,
 )
@@ -356,6 +357,12 @@ class YandexStationPlayer(PlayerProtocol):
                 key=CONF_INTERCEPT_TARGET,
                 type=ConfigEntryType.STRING,
                 options=target_options,
+                required=False,
+            ),
+            ConfigEntry(
+                key=CONF_INTERCEPT_MUTE_STATION,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=True,
                 required=False,
             ),
             ConfigEntry(
@@ -680,6 +687,11 @@ class YandexStationPlayer(PlayerProtocol):
         return bool(self._config.get_value(CONF_INTERCEPT_MIRROR_VOLUME, True))
 
     @property
+    def _intercept_mute_station(self) -> bool:
+        """Whether the Station is muted while the intercept target plays."""
+        return bool(self._config.get_value(CONF_INTERCEPT_MUTE_STATION, True))
+
+    @property
     def _voice_resume_task_id(self) -> str:
         """Scheduler id of the auto-resume after an Alice request."""
         return f"yandex_station_voice_resume_{self.protocol_id}"
@@ -868,6 +880,8 @@ class YandexStationPlayer(PlayerProtocol):
                     alice.ended == AliceActivity.REQUEST
                     or (alice.ended == AliceActivity.PHRASE and self._station_unmuted_for_phrase)
                 )
+                and self._intercept_mute_station
+                and self._saved_station_volume is not None
                 and not self._station_muted_by_intercept
             ):
                 try:
@@ -1023,23 +1037,28 @@ class YandexStationPlayer(PlayerProtocol):
                 await self._pause_target(clear_session=True, clear_debounce=False)
             return
 
-        # Silence the Station via setVolume(0) only — no `stop` command.
-        # Crucial difference from one-shot intercept: a stopped Station
-        # halts its own queue and stops emitting playerState updates, so
-        # we'd never see the next track Alice queued.  Keeping it muted
-        # but playing means Glagol keeps ticking with each new track ID,
-        # which we forward to the target → continuous handoff for the
-        # whole Alice session.  Saved volume is captured ONCE at session
-        # start and restored only when the session actually ends.
+        # Silence the Station via setVolume(0) only when muting is enabled —
+        # no `stop` command.  Crucial difference from one-shot intercept: a
+        # stopped Station halts its own queue and stops emitting playerState
+        # updates, so we'd never see the next track Alice queued.  Keeping it
+        # (muted but) playing means Glagol keeps ticking with each new track
+        # ID, which we forward to the target → continuous handoff for the
+        # whole Alice session.  Saved volume is captured once before the first
+        # mute of a session and restored only when the session was muted and
+        # actually ends.
         is_session_start = not self._intercept_active
         if is_session_start:
-            self._saved_station_volume = getattr(self, "_attr_volume_level", None)
+            self._saved_station_volume = (
+                getattr(self, "_attr_volume_level", None) if self._intercept_mute_station else None
+            )
         try:
             # Mute only when not already muted: skips redundant WS traffic
             # for back-to-back track handoffs in the same session, but does
             # re-mute after an alice-active unmute brought the Station
             # back to its saved volume.
-            if not self._station_muted_by_intercept:
+            if self._intercept_mute_station and not self._station_muted_by_intercept:
+                if self._saved_station_volume is None:
+                    self._saved_station_volume = getattr(self, "_attr_volume_level", None)
                 # YandexGlagol.send() returns {"error": ...} on transport
                 # failures (timeout / disconnected / etc.) instead of
                 # raising.  Without _raise_if_failed we'd start the target
@@ -1054,7 +1073,7 @@ class YandexStationPlayer(PlayerProtocol):
                 media=track_uri,
                 option=QueueOption.REPLACE,
             )
-        except Exception as exc:  # noqa: BLE001 - any failed handoff must unmute the station
+        except Exception as exc:  # noqa: BLE001 - any failed handoff must clean up the session
             _LOGGER.warning(
                 "[%s] intercept handoff failed for %r: %s",
                 self.protocol_id,
@@ -1133,18 +1152,19 @@ class YandexStationPlayer(PlayerProtocol):
         relaxed-feature contract: only PLAY_MEDIA is required, the rest
         gracefully degrade).
 
-        During an active session the Station is held at vol=0 by us, so
-        we skip mirroring that — otherwise the self-induced mute would
-        silence the target.  A user-initiated unmute (vol > 0 via the
-        Yandex app or "Алиса, громче") clears the self-mute flag and
-        updates the saved baseline so we don't restore a stale volume
-        when the session ends.
+        During an active session where we muted the Station it is held at
+        vol=0 by us, so we skip mirroring that — otherwise the self-induced
+        mute would silence the target.  With muting disabled, volume changes
+        (including 0) mirror like any other user action.  A user-initiated
+        unmute (vol > 0 via the Yandex app or "Алиса, громче") clears the
+        self-mute flag and updates the saved baseline so we don't restore a
+        stale volume when the session ends.
         """
         target_id = self._intercept_target_player_id
         if vol is None or not target_id:
             return
         target_vol = round(vol * 100)
-        if self._intercept_active and target_vol == 0:
+        if self._intercept_active and self._station_muted_by_intercept and target_vol == 0:
             return
         # Differentiate "stale pre-mute volume reading from the WS update
         # we're processing" (target_vol == saved_station_volume) from
@@ -1154,8 +1174,8 @@ class YandexStationPlayer(PlayerProtocol):
         # changes as a user action that should clear the self-mute flag.
         if (
             self._intercept_active
-            and target_vol > 0
             and self._station_muted_by_intercept
+            and target_vol > 0
             and target_vol != self._saved_station_volume
         ):
             self._station_muted_by_intercept = False
