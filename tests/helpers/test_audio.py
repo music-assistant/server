@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -185,12 +186,12 @@ def test_build_concat_filelist_starts_the_first_part_at_the_inpoint() -> None:
 
 
 def test_no_code_builds_a_loudnorm_filter() -> None:
-    """Loudness is measured with ebur128 only, so no source names the loudnorm filter."""
+    """Reject FFmpeg's loudnorm filter, not the Python package pyloudnorm."""
     package = Path(audio_helper.__file__).parents[1]
     offenders = [
         str(path.relative_to(package))
         for path in sorted(package.rglob("*.py"))
-        if "loudnorm" in path.read_text(encoding="utf-8")
+        if re.search(r"\bloudnorm\b", path.read_text(encoding="utf-8"))
     ]
     assert offenders == []
 
