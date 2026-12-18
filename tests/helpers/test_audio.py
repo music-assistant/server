@@ -21,6 +21,7 @@ from music_assistant.helpers.audio import (
     calculate_content_length,
     create_streaming_wave_header,
     get_measured_duration,
+    get_mime_type,
     realtime_pcm_pacer,
     resolve_output_player_ids,
     store_measured_duration,
@@ -64,6 +65,22 @@ def test_wav_content_length_counts_its_header() -> None:
     assert calculate_content_length(wav, 10) == 44 + 10 * 48000 * 6
     assert calculate_content_length(pcm, 10) == 10 * 48000 * 6
     assert len(create_streaming_wave_header(wav)) == 44
+
+
+@pytest.mark.parametrize(
+    ("content_type", "mime_type"),
+    [
+        (ContentType.WAV, "audio/wav"),
+        (ContentType.PCM_S24LE, "audio/pcm;codec=pcm;rate=96000;bitrate=24;channels=2"),
+        (ContentType.FLAC, "audio/flac"),
+        (ContentType.MP3, "audio/mpeg"),
+    ],
+)
+def test_mime_type_of_a_stream_format(content_type: ContentType, mime_type: str) -> None:
+    """A WAV stream is named without its format, raw PCM states it for the player."""
+    fmt = AudioFormat(content_type=content_type, sample_rate=96000, bit_depth=24)
+
+    assert get_mime_type(fmt.output_format_str) == mime_type
 
 
 def test_uncompressed_length_of_a_duration_with_a_fraction_ends_on_a_frame() -> None:
