@@ -664,7 +664,7 @@ class WebserverController(CoreController):
         Return the local path of the WebSocket route a WebRTC session may open under a name.
 
         :param session_id: The WebRTC gateway session opening the channel.
-        :param name: The channel name from a ``ws:<name>:<unique id>`` data channel label.
+        :param name: The channel name from a ``ws:<name>:<unique id>`` or legacy fixed label.
         :return: The path, or None when no route is registered under that name or the
             session's API channel has not signed in.
         """

@@ -33,7 +33,6 @@ from aiolibdatachannel import (
 )
 
 from music_assistant.constants import MASS_LOGGER_NAME, VERBOSE_LOG_LEVEL
-from music_assistant.controllers.streams.live_announcements import LIVE_ANNOUNCEMENT_ROUTE
 
 if TYPE_CHECKING:
     from aiolibdatachannel import DataChannel
@@ -90,10 +89,12 @@ HTTP_PROXY_DROPPED_HEADERS: Final = frozenset(
 
 # Labels of the data channels the gateway routes, next to the client's own API channel
 CHANNEL_SENDSPIN = "sendspin"
-CHANNEL_LIVE_ANNOUNCEMENT = "live_announcement"
 CHANNEL_HTTP_PROXY = "http_proxy"
 # Prefix of the labels that open a WebSocket route a plugin registered: ws:<name>:<unique id>
 CHANNEL_WEBSOCKET_PREFIX = "ws:"
+# Fixed labels deployed clients open, mapped to the registered WebSocket route name they reach.
+# Kept for those clients only: new routes use ws:<name>:<unique id> labels.
+LEGACY_WEBSOCKET_ROUTE_LABELS = {"live_announcement": "live_announcement"}
 
 
 class _BridgeTarget(NamedTuple):
@@ -222,15 +223,10 @@ class WebRTCGateway:
         self._sendspin_forwarding_callback = sendspin_forwarding_callback
         self._websocket_route_callback = websocket_route_callback
 
-        # Data channel label -> the handler that serves it. The bridged labels each name a
-        # local WebSocket; the live announcement route sits on the same webserver as the
-        # ma-api WebSocket. The http proxy is served in-process instead of bridged.
+        # Data channel label -> the handler that serves it. The sendspin label is bridged to a
+        # local WebSocket; the http proxy is served in-process instead of bridged.
         self._channel_handlers: dict[str, _ChannelHandler] = {
             CHANNEL_SENDSPIN: self._bridge_sendspin,
-            CHANNEL_LIVE_ANNOUNCEMENT: partial(
-                self._bridge_websocket,
-                target=_BridgeTarget(_ws_url_for_path(self.local_ws_url, LIVE_ANNOUNCEMENT_ROUTE)),
-            ),
             CHANNEL_HTTP_PROXY: self._serve_http_proxy,
         }
 
@@ -852,7 +848,9 @@ class WebRTCGateway:
                 served = _ServedChannel(label=channel.label, channel=channel)
                 session.channels[channel.label] = served
                 session.pc.spawn_task(handler(session, served, channel))
-            elif channel.label.startswith(CHANNEL_WEBSOCKET_PREFIX):
+            elif channel.label.startswith(CHANNEL_WEBSOCKET_PREFIX) or (
+                channel.label in LEGACY_WEBSOCKET_ROUTE_LABELS
+            ):
                 self._accept_websocket_route_channel(session, channel)
             elif session.data_channel is None:
                 # the browser opens its API channel first, whatever label it gives it
@@ -869,14 +867,19 @@ class WebRTCGateway:
                 channel.close()
 
     def _accept_websocket_route_channel(self, session: WebRTCSession, channel: DataChannel) -> None:
-        """Bridge a ws:<name>:<unique id> channel to the WebSocket route registered as name."""
-        name, _, open_id = channel.label.removeprefix(CHANNEL_WEBSOCKET_PREFIX).partition(":")
+        """Bridge a ws:<name>:<unique id> or legacy channel to the WebSocket route it names."""
+        name = LEGACY_WEBSOCKET_ROUTE_LABELS.get(channel.label)
+        if name is None:
+            route_name, _, open_id = channel.label.removeprefix(CHANNEL_WEBSOCKET_PREFIX).partition(
+                ":"
+            )
+            name = route_name if open_id else None
         path = (
             self._websocket_route_callback(session.session_id, name)
-            if self._websocket_route_callback
+            if self._websocket_route_callback and name is not None
             else None
         )
-        if not open_id or path is None or channel.label in session.channels:
+        if path is None or channel.label in session.channels:
             self.logger.warning(
                 "Refusing data channel '%s' for session %s", channel.label, session.session_id
             )

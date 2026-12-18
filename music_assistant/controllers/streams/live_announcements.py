@@ -55,6 +55,8 @@ if TYPE_CHECKING:
 # The client connects here to push its audio; the announcement itself is served from
 # the stream server, whose route only ever carries the session id.
 LIVE_ANNOUNCEMENT_ROUTE = "/live_announcement"
+# Remote access clients reach the route over a WebRTC data channel registered under this name.
+LIVE_ANNOUNCEMENT_WEBRTC_CHANNEL = "live_announcement"
 LIVE_ANNOUNCEMENT_STREAM_PATH = "/live_announcement/{session_id}.wav"
 
 # Live audio is always uncompressed 16-bit PCM; only the rate and channel count vary,
@@ -188,7 +190,10 @@ class LiveAnnouncementManager:
         # this route rides on the webserver instead of the stream server because it is
         # the only one of the two that is authenticated (and reachable over https).
         self._unregister = self.mass.webserver.register_dynamic_route(
-            LIVE_ANNOUNCEMENT_ROUTE, self.handle_ws, "GET"
+            LIVE_ANNOUNCEMENT_ROUTE,
+            self.handle_ws,
+            "GET",
+            webrtc_channel=LIVE_ANNOUNCEMENT_WEBRTC_CHANNEL,
         )
 
     async def close(self) -> None:

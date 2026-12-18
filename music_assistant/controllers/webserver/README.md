@@ -349,7 +349,6 @@ two kinds of handlers:
 
 - **Bridged**: the channel is pumped both ways to a local WebSocket
   - `sendspin`: the built-in Sendspin server (web player)
-  - `live_announcement`: the live announcement route on the local webserver
 - **Served in-process**: handled by the gateway itself, without a local WebSocket
   - `http_proxy`: proxied HTTP requests (album art and other assets)
 - **Registered by a provider**: a `ws:<name>:<unique id>` channel is bridged to the WebSocket
@@ -361,6 +360,10 @@ signed in. Only the name picks the route, the unique id
   lets one session hold several of these channels at once. A label with an unknown name or no
   id is refused, also when it is the first channel of the session. The route authenticates
   the client itself, as it does for a local connection.
+- **Legacy fixed label**: `live_announcement` is what deployed frontends open for a live
+  announcement. The gateway resolves it like `ws:live_announcement:<id>`, to the route the
+  streams controller registers under that name, with the same sign-in check. Only one such
+  channel per session can be open at a time. New routes do not get a fixed label.
 
 When one of these channels or its local WebSocket closes, only that channel is torn down and
 the session stays up.
