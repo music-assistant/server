@@ -272,6 +272,18 @@ async def test_an_item_that_is_no_hls_stream_with_its_length_settles_nothing(cha
     assert not rig.ctrl.pauses_in_place(rig.player, rig.queue_item)
 
 
+@pytest.mark.parametrize("takes_hls", [True, False])
+async def test_a_sound_effect_as_a_live_hls_stream_waits_for_its_player(takes_hls: bool) -> None:
+    """A sound effect, such as an AI Radio clip, is resumed by a player that gets it as HLS."""
+    rig = await _hls_rig()
+    rig.queue_item.media_item = MagicMock(media_type=MediaType.SOUND_EFFECT)
+    if not takes_hls:
+        rig.player.playable_formats = [PlayableFormat(ContentType.FLAC, (44100,), (16,))]
+
+    assert rig.ctrl.item_delivery(rig.player, rig.queue_item, ContentType.FLAC) == Delivery.STREAM
+    assert rig.ctrl.pauses_in_place(rig.player, rig.queue_item) is takes_hls
+
+
 async def test_a_codec_without_declared_deliveries_goes_by_the_traits_of_the_player() -> None:
     """A WAV of a player that fetches files is a file, also next to FLAC as HLS."""
     rig = await _hls_rig()
