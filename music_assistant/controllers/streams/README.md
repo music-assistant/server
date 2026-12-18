@@ -726,6 +726,11 @@ Playback restarts instead:
   the audio back over half a second longer than the one that plays.
 - when no stream of the player is open: the current track was handed over in full and the next
   one is not fetched yet, or it is the last track
+- when the player fetched the next track while the stream of the track before still runs, and
+  the next one handed out audio: that audio would play the old filters between the new ones of
+  both tracks. The same holds for the next round of a track on repeat
+- when a stream fails to take the change with any error, such as a filter process that cannot
+  start, also when another stream of the player took it
 
 How restarts for a DSP change behave:
 

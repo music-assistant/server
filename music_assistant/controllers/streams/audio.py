@@ -1015,6 +1015,9 @@ class StreamsAudio:
         # the queue session and its items (None for a flow stream) that stream without a live
         # DSP stage, by DSP config id
         self._streams_without_stage: dict[str, tuple[str, str, set[str | None]]] = {}
+        # the open single item streams with the stage of each queue session, in the order
+        # they started
+        self._open_item_stages: dict[tuple[str, str], list[object]] = {}
         # the items whose volume normalization left its limiting to the DSP, by queue item id
         self._limiting_left_to_dsp: WeakValueDictionary[str, StreamDetails] = WeakValueDictionary()
         # the queue session that read a DSP config last and when its first output plan did,
@@ -1082,7 +1085,9 @@ class StreamsAudio:
             output_plan.input_format, output_plan.filter_params[:count], self.logger
         )
         rest = output_plan.filter_params[count:]
-        stream = self._live_dsp_stream(handover, audio_input, dsp_config_id, get_output_plan, rest)
+        stream = self._live_dsp_stream(
+            handover, audio_input, dsp_config_id, get_output_plan, rest, playing
+        )
         return stream, rest
 
     def is_dsp_live(self, dsp_config_id: str | None) -> bool:
@@ -1101,9 +1106,20 @@ class StreamsAudio:
         if self._dsp_lost_normalization_limiting(dsp_config_id):
             return False
         results = await asyncio.gather(
-            *(handler(dsp_config_id) for handler in list(self._live_dsp_handlers))
+            *(handler(dsp_config_id) for handler in list(self._live_dsp_handlers)),
+            return_exceptions=True,
         )
-        handled = [result for result in results if result is not None]
+        handled: list[bool] = []
+        for result in results:
+            if isinstance(result, BaseException):
+                # a stream that failed to take the change counts as one that did not, so the
+                # caller restarts playback and every stream of the config gets the same DSP
+                self.logger.warning(
+                    "A stream of %s could not take a DSP change: %r", dsp_config_id, result
+                )
+                handled.append(False)
+            elif result is not None:
+                handled.append(result)
         return bool(handled) and all(handled) and not self._plays_without_stage(dsp_config_id)
 
     def add_live_dsp_handler(
@@ -5806,6 +5822,7 @@ class StreamsAudio:
         dsp_config_id: str | None,
         get_output_plan: Callable[[], AudioOutputPlan],
         rest: list[str | ComplexFilter],
+        playing: tuple[str, str, str | None] | None,
     ) -> AsyncGenerator[bytes]:
         """
         Run a stream through a handover that follows changes of the DSP config it plays.
@@ -5815,11 +5832,23 @@ class StreamsAudio:
         :param dsp_config_id: The player whose DSP config the stream plays.
         :param get_output_plan: Return the output plan of the stream as it is now.
         :param rest: The filter params of the final process, a change of which needs a restart.
+        :param playing: The queue id, session id and queue item id (None for a flow stream) the
+            stream plays.
         """
+        handed_out = False
+        open_stages: list[object] | None = None
+        if playing is not None and playing[2] is not None:
+            open_stages = self._open_item_stages.setdefault(playing[:2], [])
+            open_stages.append(handover)
 
         async def _follow_plan() -> bool:
             plan = get_output_plan()
             if plan.filter_params[plan.dsp_param_count :] != rest:
+                return False
+            if handed_out and open_stages is not None and open_stages[0] is not handover:
+                # a next item the player fetched while the one before still streams: what it
+                # handed out plays after audio of the item before that would take the change,
+                # so the change would be heard, then not, then heard again
                 return False
             try:
                 await handover.hand_over(plan.filter_params[: plan.dsp_param_count])
@@ -5842,9 +5871,14 @@ class StreamsAudio:
                 raise
             async with aclosing(handover.iter_stream(audio_input)) as stream:
                 async for chunk in stream:
+                    handed_out = True
                     yield chunk
         finally:
             remove_handler()
+            if open_stages is not None:
+                open_stages.remove(handover)
+                if not open_stages and playing is not None:
+                    self._open_item_stages.pop(playing[:2], None)
             await handover.close()
 
     def _get_crossover_params(
