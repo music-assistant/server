@@ -647,7 +647,7 @@ A longer overlap usually wins. With energy data on both tracks, `overlap_penalty
 
 The alternative must survive the same checks, keep the tempo treatment and avoid increasing vocal or kick clashes. It must cover the incoming build as far as the original did, up to the earlier of the sustained rise or the groove, and leave room for the quiet intro.
 
-An earlier handover can expose a pause after a loud first note, even at the same fade length. If the incoming music is quiet in the last third of the fade, the selector checks that it has reached its sustained rise and avoids moving the handover from an audible bar into a quiet one.
+An earlier handover can expose a pause after a loud first note, even at the same fade length. From the last third of the proposed fade through the original handover, a full bar below -12 dB relative to the incoming track's sustained level counts as a pause. The selector keeps music under it. If the incoming music is quiet in the last third, the selector also checks that it has reached its sustained rise and avoids moving the handover from an audible bar into a quiet one.
 
 A blend or cut keeps the groove within a bar of the handover if the original reached that far. A blend also compares the incoming bar around each possible handover. It keeps the longer mix if the earlier bar has less than 70% of the original bar's average RMS level.
 

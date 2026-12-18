@@ -15,6 +15,7 @@ log always shows the complete scoreboard, not just whichever rule fired first.
 from __future__ import annotations
 
 import logging
+import math
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -24,6 +25,7 @@ from music_assistant.constants import VERBOSE_LOG_LEVEL
 from music_assistant.controllers.streams.smart_fades.helpers import (
     MIX_OUT_ENERGY_FRACTION,
     detect_rise_point,
+    sustained_energy_floor,
 )
 from music_assistant.controllers.streams.smart_fades.models import (
     DRESSED_STYLES,
@@ -46,6 +48,10 @@ from .policies import (
 # A winning cut gives way to a dressed transition once both decks' kicks overlap, weighted
 # by the fade's gain, for more than this many outgoing beats
 _DRESSING_CLASH_BEATS: float = 1.0
+
+# A ringing note can carry the intro. Treat a whole bar below -12 dB
+# relative to the track's sustained level as a pause.
+_PAUSE_FRACTION = 10 ** (-12 / 20)
 
 
 @dataclass(frozen=True, slots=True)
@@ -365,6 +371,9 @@ def _supports_handover(
     length = incoming.analysis.duration
     if not rms or not length:
         return True
+    step = length / len(rms)
+    if _exposes_quiet_bar(rms, step, finish - duration / 3, original, bar):
+        return False
     # A loud pickup can be followed by a pause. Check the last third, when
     # the outgoing gain is low, and the bar around the handover itself.
     if _quiet_over(incoming.analysis, finish - duration / 3, finish):
@@ -380,14 +389,30 @@ def _supports_handover(
         return True
 
     # Compare the same song at full gain, including the first beats it plays alone.
-    step = length / len(rms)
-
     def level(at: float) -> float:
         first = max(0, int((at - bar / 2) / step))
         last = max(first + 1, int((at + bar / 2) / step))
         return fmean(rms[first:last]) if first < len(rms) else 0.0
 
     return level(finish) >= MIX_OUT_ENERGY_FRACTION * level(original)
+
+
+def _exposes_quiet_bar(
+    rms: list[float], step: float, start: float, original: float, bar: float
+) -> bool:
+    """Look for a pause from half outgoing gain through the original handover."""
+    import numpy as np  # noqa: PLC0415
+
+    first, last = math.ceil(start / step), int(original / step)
+    if (last - first) * step < bar:
+        return False
+    floor = _PAUSE_FRACTION * sustained_energy_floor(np.asarray(rms, dtype=np.float32))
+    run = 0
+    for level in rms[first:last]:
+        run = run + 1 if level < floor else 0
+        if run * step >= bar:
+            return True
+    return False
 
 
 def _supports_last_line(plan: TransitionPlan, ctx: TransitionContext, half_gain: float) -> bool:
