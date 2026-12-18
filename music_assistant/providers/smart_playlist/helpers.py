@@ -15,7 +15,6 @@ from music_assistant_models.errors import InvalidDataError
 from music_assistant.helpers.json import json_dumps, json_loads
 
 LOGIC_AND = "AND"
-FETCH_LIMIT = 2000
 LOGIC_OR = "OR"
 DEFAULT_TRACK_LIMIT = 100
 MAX_SEEDS = 10
