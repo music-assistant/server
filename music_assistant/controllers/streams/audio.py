@@ -286,6 +286,8 @@ class CrossfadeHandover:
     source: AsyncGenerator[bytes] | None = None
     # Queue session the mix was made in; only a request of that session plays it
     session_id: str | None = None
+    # the queue item the mix fades out of: the same item for the repeat of an item
+    from_queue_item_id: str | None = None
 
     async def close(self) -> None:
         """Release a mix continuation nothing is going to consume."""
@@ -2186,6 +2188,10 @@ class StreamsAudio:
         resumed = handover is None and bool(streamdetails.seek_position)
         exact_buffer_seek = handover is not None
         if handover:
+            if handover.from_queue_item_id == queue_item.queue_item_id:
+                # the fade into the next play of an item that repeats itself moves the start of
+                # the play that runs
+                self.mass.player_queues.keep_play_start(queue_item, handover.elapsed_time_offset)
             # reported media-time (TRIM + CF) is decoupled from the raw buffer seek below (X)
             streamdetails.seek_position = handover.elapsed_time_offset
             # continue the boundary mix live where the outgoing stream stopped
@@ -2423,6 +2429,7 @@ class StreamsAudio:
                         elapsed_time_offset=fade_in_share_seconds(crossfade_timing)
                         * fade_in_playback_speed,
                         session_id=session_id,
+                        from_queue_item_id=queue_item.queue_item_id,
                     )
 
                     _next_item = next_queue_item

@@ -118,6 +118,29 @@ async def test_a_seek_goes_to_the_position_in_a_file_that_starts_later(
     assert queue.resume_pos == 30
 
 
+async def test_a_seek_in_a_play_from_a_position_goes_to_its_file_after_its_repeat_loads() -> None:
+    """The repeat loads the track from its start: the file that plays still starts at 30 s."""
+    ctrl, queue, protocol = _controller(seek_position=30)
+    assert queue.current_item is not None
+
+    async def _from_the_start(
+        queue_item: QueueItem, seek_position: int, **_kwargs: object
+    ) -> StreamDetails:
+        assert queue_item.streamdetails is not None
+        queue_item.streamdetails.seek_position = seek_position
+        return queue_item.streamdetails
+
+    ctrl.mass.streams.audio.get_stream_details = AsyncMock(side_effect=_from_the_start)  # type: ignore[method-assign]
+    ctrl.logger = MagicMock()
+    await ctrl._load_item(queue.current_item)
+
+    await ctrl.seek(QUEUE_ID, 45)
+
+    protocol.seek.assert_awaited_once_with(15)
+    ctrl._play_index.assert_not_awaited()  # type: ignore[attr-defined]
+    assert queue.elapsed_time == 45
+
+
 async def test_a_paused_player_seeks_in_its_file_and_stays_paused() -> None:
     """A paused player seeks by itself, and a later resume of the queue goes on from there."""
     ctrl, queue, protocol = _controller(state=PlaybackState.PAUSED)

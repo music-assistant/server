@@ -3188,7 +3188,7 @@ class PlayerQueuesController(
             current_item is None
             or current_item.streamdetails is None
             # the file of an item starts where its playback started
-            or position < int(current_item.streamdetails.seek_position)
+            or position < int(self.current_play_start(queue_id))
             or self._queue_data[queue_id].transitioning
             or self._parse_player_current_item_id(queue_id, queue_player)
             != current_item.queue_item_id
@@ -3219,15 +3219,16 @@ class PlayerQueuesController(
         :param protocol: The protocol from `_get_file_seek_protocol`.
         :param position: The position in the current item to seek to, in seconds.
         """
-        current_item = queue.current_item
-        assert current_item is not None
-        assert current_item.streamdetails is not None
+        queue_data = self._queue_data[queue.queue_id]
+        play_start = self.current_play_start(queue.queue_id)
         if queue.state == PlaybackState.PAUSED:
             queue.resume_pos = position
         # a seek within the item must not keep its position from before
-        self._move_position_in_item(self._queue_data[queue.queue_id], position)
+        self._move_position_in_item(queue_data, position)
+        # a seek back in the play is no start of its next play, nor is a report from before it
+        self._seek_running_play(queue_data, position - play_start)
         self._repin_sleep_timer(queue.queue_id)
-        await protocol.seek(position - int(current_item.streamdetails.seek_position))
+        await protocol.seek(position - int(play_start))
 
     def _clear(self, queue_id: str, skip_stop: bool = False) -> None:
         """Drop the queue's items and playback position, leaving user settings untouched."""

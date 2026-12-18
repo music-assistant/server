@@ -2813,8 +2813,8 @@ class SonosPlayer(PlayerProtocol):
             or self._item_pauses_in_place(queue_item_id)
         ):
             return
-        seek_position = queue_item.streamdetails.seek_position if queue_item.streamdetails else 0
-        position = seek_position + group.position * queue.playback_speed
+        play_start = self.mass.player_queues.current_play_start(queue_id)
+        position = play_start + group.position * queue.playback_speed
         # a task keeps the context it is created in: the resume starts no group
         with self.mass.players.without_member_power_on():
             self.mass.create_task(

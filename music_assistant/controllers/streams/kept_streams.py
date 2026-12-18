@@ -57,12 +57,14 @@ class KeptStreams[StreamT: KeptStream = FileStream]:
         """Initialize instance."""
         self._streams: dict[str, dict[KeptStreamKey, StreamT]] = {}
 
-    def get(self, player_id: str, key: KeptStreamKey) -> StreamT | None:
+    def get(self, player_id: str, key: KeptStreamKey, *, any_start: bool = False) -> StreamT | None:
         """
         Return the kept stream a player fetches an item as, if it exists.
 
         :param player_id: The id the player fetches the stream under.
         :param key: The item and the playback it belongs to.
+        :param any_start: Whether a stream of the item from another position will do, for a
+            part of a play that started before the item's start moved to its next play.
         """
         streams = self._streams.get(player_id, {})
         if (stream := streams.get(key)) is not None:
@@ -72,7 +74,7 @@ class KeptStreams[StreamT: KeptStream = FileStream]:
             (
                 stream
                 for known, stream in streams.items()
-                if stream.mix is not None and known[:3] == key[:3]
+                if (any_start or stream.mix is not None) and known[:3] == key[:3]
             ),
             None,
         )

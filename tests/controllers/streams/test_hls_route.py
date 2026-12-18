@@ -9,14 +9,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
-from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType
+from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType, RepeatMode
 from music_assistant_models.errors import AudioError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.controllers.streams import hls_stream
 from music_assistant.controllers.streams.controller import StreamsController
-from music_assistant.controllers.streams.hls_stream import HlsStream, encode_silence
+from music_assistant.controllers.streams.hls_stream import SEGMENT_SUFFIX, HlsStream, encode_silence
 from music_assistant.controllers.streams.kept_streams import KeptStreamKey
 from music_assistant.models.player_protocol import Delivery, PlayableFormat
 from tests.controllers.streams.route_rig import (
@@ -39,6 +39,7 @@ from tests.controllers.streams.route_rig import (
     make_mixed_pair,
     make_tone,
     serve_flac_as_hls,
+    set_repeat,
 )
 
 if TYPE_CHECKING:
@@ -115,7 +116,8 @@ def _request(
     """
     Build a request of the player for a part of the HLS stream of a track.
 
-    :param part: The playlist, the init segment or a segment.
+    :param part: The playlist, the init segment or a segment, with the query its playlist
+        gives it.
     :param item_id: The queue item id of the track.
     :param method: The method of the request.
     :param queue_index: The queue position the url names the item by, None for its id.
@@ -128,7 +130,7 @@ def _request(
         "queue_id": QUEUE_ID,
         "player_id": PLAYER_ID,
         "fmt": "flac",
-        "hls_part": part,
+        "hls_part": part.partition("?")[0],
     }
     if queue_index is None:
         match_info["queue_item_id"] = item_id
@@ -464,6 +466,80 @@ async def test_the_hls_streams_of_a_session_go_when_the_queue_moves_past_it() ->
 
     assert rig.ctrl._hls_streams._streams == {}
     assert not hls.in_use
+
+
+async def test_a_play_from_a_position_keeps_its_stream_when_its_repeat_loads() -> None:
+    """The parts of a play from 10 s name its stream, also once the repeat that follows has one."""
+    rig = SingleItemRig(make_tone(30), duration=30, output_format=FLAC_16, seek_position=10)
+    serve_flac_as_hls(rig.ctrl, rig.player)
+    set_repeat(rig, RepeatMode.ONE, crossfade=False)
+    await rig.decode()
+    second = rig.pcm_format.pcm_sample_size
+    playlist = answered_body(await _fetch(rig.ctrl, "index.m3u8")).decode()
+    init = answered_body(await _fetch(rig.ctrl, "init.mp4?start=10"))
+    await _fetch(rig.ctrl, "0.m4s?start=10")
+    # the repeat that follows is loaded from the start of the track, and its playlist fetched
+    rig.queue_item.streamdetails.seek_position = 0  # type: ignore[union-attr]
+    repeat = answered_body(await _fetch(rig.ctrl, "index.m3u8")).decode()
+
+    segment = answered_body(await _fetch(rig.ctrl, "1.m4s?start=10"))
+    first = answered_body(await _fetch(rig.ctrl, "0.m4s"))
+
+    assert await decode_fmp4(init + segment) == rig.pcm[20 * second :]
+    assert await decode_fmp4(init + first) == rig.pcm[: 10 * second]
+    assert '#EXT-X-MAP:URI="init.mp4?start=10"' in playlist
+    assert "\n1.m4s?start=10\n" in playlist
+    # a stream from the start of the item lists its parts as it always did
+    assert "?" not in repeat
+    assert repeat.count(SEGMENT_SUFFIX) == 3
+    await _release(rig.ctrl)
+
+
+async def test_a_part_of_a_stream_that_is_gone_makes_it_from_the_start_it_names() -> None:
+    """A stream made for a part is the one its playlist listed: from the start the part names."""
+    rig = SingleItemRig(make_tone(30), duration=30, output_format=FLAC_16, seek_position=0)
+    serve_flac_as_hls(rig.ctrl, rig.player)
+    await rig.decode()
+    second = rig.pcm_format.pcm_sample_size
+
+    segment = answered_body(await _fetch(rig.ctrl, "1.m4s?start=10"))
+
+    init = answered_body(await _fetch(rig.ctrl, "init.mp4?start=10"))
+    assert await decode_fmp4(init + segment) == rig.pcm[20 * second :]
+    (key,) = rig.ctrl._hls_streams._streams[PLAYER_ID]
+    assert key.start_position == 10
+    assert rig.ctrl._hls_streams.get(PLAYER_ID, key).segment_count == 2
+    await _release(rig.ctrl)
+
+
+@pytest.mark.parametrize("start", ["abc", "-5", "", "1.5"])
+async def test_a_part_that_names_no_start_it_can_read_is_from_the_start(start: str) -> None:
+    """A start that is no whole number of seconds is taken for the start of the item."""
+    rig = await _hls_rig()
+    await _fetch(rig.ctrl, "index.m3u8")
+
+    segment = await _fetch(rig.ctrl, f"0.m4s?start={start}")
+
+    assert segment.status == 200
+    (key,) = rig.ctrl._hls_streams._streams[PLAYER_ID]
+    assert key.start_position == 0
+    await _release(rig.ctrl)
+
+
+@pytest.mark.parametrize("start", ["30", "9" * 400])
+async def test_a_part_that_names_a_start_past_the_end_of_the_item_is_from_the_start(
+    start: str,
+) -> None:
+    """No play of the track of 25 s starts past its end: such a start is the start of the item."""
+    rig = await _hls_rig()
+    await _fetch(rig.ctrl, "index.m3u8")
+
+    segment = await _fetch(rig.ctrl, f"0.m4s?start={start}")
+
+    assert segment.status == 200
+    (key,) = rig.ctrl._hls_streams._streams[PLAYER_ID]
+    assert key.start_position == 0
+    await _release(rig.ctrl)
 
 
 async def test_an_episode_waits_for_the_length_of_its_source_once() -> None:

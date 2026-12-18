@@ -520,6 +520,9 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                 queue_item, seek_position_ms=int(seek_position * 1000)
             )
 
+        if not is_start:
+            # the next play of an item that repeats itself moves the start of the play that runs
+            self.keep_play_start(queue_item, seek_position)
         # Fetch streamdetails (reuses existing if buffer is still valid for the seek).
         queue_item.streamdetails = await self.mass.streams.audio.get_stream_details(
             queue_item=queue_item,

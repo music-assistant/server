@@ -356,6 +356,15 @@ position must be mapped back to a per-track index and per-track elapsed time. A 
 is in that stream once per pass, and each pass keeps a position of its own. A position past the
 end of a stream that was streamed to its end stays at the end of its last item.
 
+Outside flow mode the player reports the time of its play of the current item, which is added to
+the position that play started at (`current_play_start`). A track that repeats itself shares its
+stream details between its plays, and the next play loads (or a fade into it starts) while the
+play before it runs on: the queue keeps the start of that play (`running_play`) until the player
+counts back from its last seconds, or reports a time past the end of the track. After a seek
+within that play, the queue waits for the player to report the position the seek went to, 10
+seconds at most, before it takes a report for that count back: until then a report can still be
+from before the seek.
+
 A queue whose player goes idle on its last item, with that item played (or, in flow mode,
 streamed) to its end, is taken for ended 5 seconds later, unless it plays again by then: it is
 refilled from its dynamic source when it has one, and marked as ended otherwise. A pause or a

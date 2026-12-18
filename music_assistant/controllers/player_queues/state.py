@@ -55,6 +55,20 @@ class SleepTimerTarget(NamedTuple):
     stop_position: float
 
 
+class RunningPlay(NamedTuple):
+    """A play of a queue's current item that runs on while the item's next play is loaded."""
+
+    session_id: str
+    queue_item_id: str
+    # the position in the item the play started at, and how far it got, in seconds
+    start: float
+    reached: float = 0
+    # the position from the start of the play a seek in it went to, while the player can still
+    # report from before it, and the monotonic time of the seek
+    seek_target: float | None = None
+    seek_time: float = 0
+
+
 @dataclass(slots=True)
 class PlayerQueueData:
     """The complete server-side record for a queue: the wire `PlayerQueue` plus all server-only state."""
@@ -127,6 +141,9 @@ class PlayerQueueData:
     # the play log entry the player's flow stream position was last found in; each pass of a
     # repeating item has an entry of its own
     flow_log_entry_playing: PlayLogEntry | None = None
+    # the play of the current item that runs on while the stream details of an item that repeats
+    # itself already start its next play
+    running_play: RunningPlay | None = None
     # queue_item_id most recently handed to the player as the next item
     next_item_id_enqueued: str | None = None
     # the player can still replace the next item it was handed, until shortly before it plays
