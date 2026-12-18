@@ -114,6 +114,6 @@ async def _crossfades(
             standard_crossfade_duration=STANDARD_CROSSFADE_DURATION,
         )
     )
-    if handover := audio._crossfade_handover.pop(player_id, None):
+    if handover := audio._crossfade_handover.pop(current.queue_id, None):
         await handover.close()
     return mixer.build.await_count == 1
